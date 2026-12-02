@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, inTauri, isAgent, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
-import { Logo, usePoll } from "./ui";
+import { ConfirmHost, Logo, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
 import { RepoView, type RepoTab } from "./views/RepoView";
@@ -54,6 +54,7 @@ export function App() {
 
   return (
     <div className="app">
+      <ConfirmHost />
       <aside className="sidebar">
         <div className="side-top">
           <Logo />

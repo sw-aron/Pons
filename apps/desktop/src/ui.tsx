@@ -211,3 +211,55 @@ export function DiffView({ diff, truncated }: { diff: string; truncated?: boolea
     </div>
   );
 }
+
+// Confirmation dialogs. The macOS webview Tauri uses silently answers "no" to
+// `window.confirm`, so we draw our own. Call `confirmDialog(...)` anywhere;
+// <ConfirmHost /> (mounted once in App) shows it.
+interface ConfirmRequest {
+  message: string;
+  ok: string;
+  resolve: (yes: boolean) => void;
+}
+let showConfirm: ((req: ConfirmRequest) => void) | null = null;
+
+export function confirmDialog(message: string, ok = "Continue"): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (showConfirm) showConfirm({ message, ok, resolve });
+    else resolve(window.confirm(message));
+  });
+}
+
+export function ConfirmHost() {
+  const [req, setReq] = useState<ConfirmRequest | null>(null);
+  useEffect(() => {
+    showConfirm = setReq;
+    return () => {
+      showConfirm = null;
+    };
+  }, []);
+  useEffect(() => {
+    if (!req) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") answer(false);
+      if (e.key === "Enter") answer(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+  if (!req) return null;
+  const answer = (yes: boolean) => {
+    req.resolve(yes);
+    setReq(null);
+  };
+  return (
+    <div className="modal-backdrop" onClick={() => answer(false)}>
+      <div className="modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <p>{req.message}</p>
+        <div className="row" style={{ justifyContent: "flex-end", marginTop: 16 }}>
+          <button className="btn" onClick={() => answer(false)}>Cancel</button>
+          <button className="btn primary" autoFocus onClick={() => answer(true)}>{req.ok}</button>
+        </div>
+      </div>
+    </div>
+  );
+}

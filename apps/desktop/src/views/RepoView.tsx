@@ -4,7 +4,7 @@
 import { useMemo, useState } from "react";
 import { api, actorLabel, isAgent, short, timeAgo, type AgentRun, type WhyHunk } from "../api";
 import type { Go } from "../App";
-import { Empty, ErrorBox, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { confirmDialog, Empty, ErrorBox, Spinner, StatusMark, useAction, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
 
 export type RepoTab = "code" | "history" | "agents";
@@ -20,8 +20,8 @@ export function RepoView(props: {
   const { repo, name, tab, go, agents, onRemoved } = props;
   const action = useAction();
   const setTab = (t: RepoTab) => go({ kind: "repo", repo, tab: t });
-  const forget = () => {
-    if (!window.confirm(`Remove ${name} from Pons's list? Its files and lanes are untouched.`)) return;
+  const forget = async () => {
+    if (!(await confirmDialog(`Remove ${name} from Pons's list? Its files and lanes are untouched.`, "Forget"))) return;
     void action.run("forget", async () => {
       await api.repoRemove(repo);
       onRemoved();
@@ -41,7 +41,7 @@ export function RepoView(props: {
         <RemoteControls repo={repo} />
         <button className="btn small" onClick={() => go({ kind: "new", repo })}>New lane</button>
         <button className="btn ghost small" onClick={() => api.reveal(repo)} title={repo}>Reveal</button>
-        <button className="btn ghost small" onClick={forget}>Forget</button>
+        <button className="btn ghost small" onClick={() => void forget()}>Forget</button>
       </TopBar>
       <ErrorBox error={action.error} />
       <div className="content" style={{ overflow: tab === "code" ? "hidden" : "auto" }}>
@@ -67,17 +67,17 @@ function RemoteControls({ repo }: { repo: string }) {
         : s.ahead ? `${s.ahead} to push`
           : s.behind ? `${s.behind} to fetch`
             : "in sync";
-  const flip = () => {
+  const flip = async () => {
     const next = s.authority === "git" ? "local" : "git";
     const explain = next === "git"
       ? `Make ${s.remote} the source of truth? Pons lines trunk up with it and pushes after every landing.`
       : `Make Pons the source of truth? ${s.remote} becomes a mirror that only moves when you push.`;
-    if (!window.confirm(explain)) return;
+    if (!(await confirmDialog(explain, next === "git" ? `Let ${s.remote} own trunk` : "Let Pons own trunk"))) return;
     void action.run("authority", async () => { await api.setAuthority(repo, next); await status.reload(); });
   };
   return (
     <>
-      <button className="chip" style={{ cursor: "pointer" }} onClick={flip}
+      <button className="chip" style={{ cursor: "pointer" }} onClick={() => void flip()}
         title={action.error ?? `Authority: ${s.authority === "git" ? `${s.remote} is the source of truth` : "Pons is the source of truth"}. Click to switch.`}>
         {s.authority === "git" ? `${s.remote} owns trunk` : "Pons owns trunk"} · {state}
       </button>

@@ -413,3 +413,16 @@ table.plain th {
 }
 table.plain td { padding: 8px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
 table.plain tr:last-child td { border-bottom: 0; }
+
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 50;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.45);
+}
+.modal {
+  width: min(440px, calc(100vw - 32px));
+  padding: 20px; border-radius: 12px;
+  background: var(--bg); border: 1px solid var(--border);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.3);
+}
+.modal p { margin: 0; line-height: 1.5; }

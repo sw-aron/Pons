@@ -5,7 +5,7 @@
 import { useState } from "react";
 import { api, actorLabel, isAgent, short, timeAgo, type AgentRun, type TestOutcome } from "../api";
 import type { Go } from "../App";
-import { CheckList, DiffView, Empty, ErrorBox, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { CheckList, confirmDialog, DiffView, Empty, ErrorBox, Spinner, StatusMark, useAction, usePoll } from "../ui";
 
 export function LaneView(props: {
   repo: string;
@@ -65,8 +65,8 @@ export function LaneView(props: {
       }
       await after();
     });
-  const doRemove = () => {
-    if (!window.confirm(`Remove lane "${lane}"? Its working copy is deleted and unlanded work is dropped.`)) return;
+  const doRemove = async () => {
+    if (!(await confirmDialog(`Remove lane "${lane}"? Its working copy is deleted and unlanded work is dropped.`, "Remove"))) return;
     void action.run("remove", async () => {
       await api.laneRemove(repo, lane);
       go({ kind: "repo", repo, tab: "code" });
@@ -103,7 +103,7 @@ export function LaneView(props: {
     <>
       <TopBar title={lane} crumb={repoName}>
         <button className="btn ghost small" onClick={() => api.reveal(r.path)} title={r.path}>Reveal</button>
-        <button className="btn ghost small" onClick={doRemove} disabled={!!busy}>Remove</button>
+        <button className="btn ghost small" onClick={() => void doRemove()} disabled={!!busy}>Remove</button>
       </TopBar>
       <div className="content">
         <div className="page">
