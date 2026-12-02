@@ -151,6 +151,16 @@ impl NotifyWatcher {
     /// state, so starting a watcher never replays old events. Repos that
     /// can't be read are skipped this time.
     pub async fn poll(&mut self) -> Vec<Notification> {
+        let out = self.poll_all().await;
+        match notify::read_settings() {
+            Ok(settings) => settings.filter(out),
+            Err(_) => out,
+        }
+    }
+
+    /// [`poll`](Self::poll) without the `pons notify` filter (the main chat
+    /// has its own switches, see `chat::events`).
+    pub async fn poll_all(&mut self) -> Vec<Notification> {
         let repos = pons_core::registry::list().unwrap_or_default();
         let mut out = Vec::new();
         let mut seen = HashMap::new();
@@ -167,10 +177,7 @@ impl NotifyWatcher {
             seen.insert(entry.path.clone(), next);
         }
         self.prev = seen;
-        match notify::read_settings() {
-            Ok(settings) => settings.filter(out),
-            Err(_) => out,
-        }
+        out
     }
 
     /// Forget every snapshot (the next poll only records).

@@ -327,6 +327,17 @@ pub enum Request {
     /// Start a new Claude Code session for the main chat; the old transcript
     /// is archived.
     ChatReset,
+    /// Which Pons events wake the main chat (see `chat::events`): with no
+    /// fields, the settings; `on` sets the master switch, `enable` and
+    /// `disable` switch notification kinds (`all` for every kind).
+    ChatEvents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        enable: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        disable: Vec<String>,
+    },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -343,6 +354,7 @@ impl Request {
                 | Request::ChatStatus
                 | Request::ChatStop { .. }
                 | Request::ChatReset
+                | Request::ChatEvents { .. }
         )
     }
 }
@@ -394,6 +406,17 @@ pub fn execute_chat(
             json(&status)
         }
         Request::ChatReset => json(&chat::reset(root)?),
+        Request::ChatEvents {
+            on,
+            enable,
+            disable,
+        } => {
+            if on.is_none() && enable.is_empty() && disable.is_empty() {
+                json(&chat::events::settings(root))
+            } else {
+                json(&chat::events::set(root, on, &enable, &disable)?)
+            }
+        }
         other => Err(format!("not a chat request: {other:?}")),
     }
 }
@@ -412,6 +435,14 @@ pub struct LaneCloneSettings {
 impl Request {
     /// Whether the request changes the repo (used for logging and, later, permissions).
     pub fn is_write(&self) -> bool {
+        if let Request::ChatEvents {
+            on,
+            enable,
+            disable,
+        } = self
+        {
+            return on.is_some() || !enable.is_empty() || !disable.is_empty();
+        }
         !matches!(
             self,
             Request::Ping
@@ -487,9 +518,10 @@ impl Request {
             | Request::IssueSyncApply { .. } => Action::Publish,
             // The chat starts agents and lands; ponsd also requires
             // maintainer to send (see `agent_start_allowed`).
-            Request::ChatSend { .. } | Request::ChatStop { .. } | Request::ChatReset => {
-                Action::AgentStart
-            }
+            Request::ChatSend { .. }
+            | Request::ChatStop { .. }
+            | Request::ChatReset
+            | Request::ChatEvents { .. } => Action::AgentStart,
             _ => Action::Write,
         }
     }
@@ -535,7 +567,10 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatLog { .. }
         | Request::ChatStatus
         | Request::ChatStop { .. }
-        | Request::ChatReset) => execute_chat(repo.root(), request, &chat::ensure_local_runner),
+        | Request::ChatReset
+        | Request::ChatEvents { .. }) => {
+            execute_chat(repo.root(), request, &chat::ensure_local_runner)
+        }
         Request::Lanes => json(repo.lanes().await.map_err(err)?),
         Request::Status { lane } => json(repo.lane(&lane).await.map_err(err)?),
         Request::LaneNew {

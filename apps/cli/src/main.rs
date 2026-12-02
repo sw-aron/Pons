@@ -827,6 +827,22 @@ enum ChatCommand {
     },
     /// Start a new Claude Code session; the old transcript is archived.
     Reset,
+    /// Which Pons events (agent finished, checks failed, lane ready, approval
+    /// needed, landed, queue failed) wake the chat. No flags: show them.
+    Events {
+        /// Turn events on for this repo's chat (the master switch).
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Turn all events off for this repo's chat.
+        #[arg(long)]
+        off: bool,
+        /// Switch a kind on (repeatable; `all` for every kind).
+        #[arg(long, value_name = "KIND")]
+        enable: Vec<String>,
+        /// Switch a kind off (repeatable; `all` for every kind).
+        #[arg(long, value_name = "KIND")]
+        disable: Vec<String>,
+    },
     /// Run queued turns until the queue is empty (started in the background
     /// by `pons chat send` when ponsd isn't running).
     #[command(hide = true)]
@@ -3829,6 +3845,46 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             let status: pons_api::ChatStatus = call(cwd, Request::ChatReset).await?;
             out.print(&status, || "Started a new chat session.".to_owned())
         }
+        ChatCommand::Events {
+            on,
+            off,
+            enable,
+            disable,
+        } => {
+            let on = match (on, off) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            let settings: pons_api::chat::events::ChatEventSettings = call(
+                cwd,
+                Request::ChatEvents {
+                    on,
+                    enable,
+                    disable,
+                },
+            )
+            .await?;
+            out.print(&settings, || {
+                let mut text = format!(
+                    "Pons events {} the main chat.",
+                    if settings.enabled {
+                        "wake"
+                    } else {
+                        "are off for"
+                    }
+                );
+                for k in &settings.kinds {
+                    text.push_str(&format!(
+                        "\n  {} {:<16} {}",
+                        if k.enabled { "on " } else { "off" },
+                        k.kind.as_str(),
+                        k.description
+                    ));
+                }
+                text
+            })
+        }
         ChatCommand::Worker => {
             let root = pons_engine::find_root(cwd)?;
             tokio::task::spawn_blocking(move || pons_api::chat::drain(&root, &|_| {}))
@@ -3974,6 +4030,7 @@ mod tests {
             ("chat status", "pons_chat_status"),
             ("chat stop", "pons_chat_stop"),
             ("chat reset", "pons_chat_reset"),
+            ("chat events", "pons_chat_events"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
             ("preview start", "pons_preview_start"),

@@ -33,6 +33,8 @@ use serde_json::{Value, json};
 
 use crate::agents::{self, parse_usage, pid_alive};
 
+pub mod events;
+
 /// The orchestrator system prompt, appended to Claude Code's own.
 const PROMPT: &str = include_str!("chat_prompt.md");
 

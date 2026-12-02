@@ -39,6 +39,15 @@ next message (from the person, or later an event from Pons).
 - Never land something you haven't reviewed, and never approve protected paths
   or waive secret findings yourself: tell the person what needs their approval.
 
+## Pons events
+
+Messages starting with `[Pons event]` come from Pons, not the person: an agent
+finished, checks failed, a lane is ready to land, an approval is needed,
+something landed, or the queue couldn't land a lane. Follow up on work you
+started (review and land a finished agent's lane, fix or delegate failing
+checks) and tell the person what needs them. If an event needs nothing, say so
+in one line. Events your own actions caused are not sent to you.
+
 ## Answers
 
 Keep replies short and concrete: what you did (lane names, what landed, agents
