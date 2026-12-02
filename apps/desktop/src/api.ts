@@ -73,6 +73,23 @@ export interface LandOutcome {
   commit_id: string;
   trunk: string;
   next_change_id: string;
+  pushed_to?: string | null;
+  push_error?: string | null;
+}
+export interface RemoteStatus {
+  authority: "git" | "local";
+  remote: string | null;
+  trunk: string;
+  trunk_commit_id: string;
+  remote_commit_id: string | null;
+  ahead: number;
+  behind: number;
+}
+export interface FetchOutcome extends RemoteStatus {
+  fast_forwarded: boolean;
+  rebased: number;
+  diverged: boolean;
+  conflict: string | null;
 }
 export interface TestedLanding {
   test: TestOutcome;
@@ -189,6 +206,10 @@ export const api = {
   why: (repo: string, path: string, lane: string | null) =>
     request<WhyOutcome>(repo, "why", { path, line: null, lane }),
   files: (repo: string, lane: string | null) => request<FileList>(repo, "files", { lane }),
+  remote: (repo: string) => request<RemoteStatus>(repo, "authority", { set: null, remote: null }),
+  setAuthority: (repo: string, set: "git" | "local") => request<RemoteStatus>(repo, "authority", { set, remote: null }),
+  fetch: (repo: string) => request<FetchOutcome>(repo, "fetch"),
+  push: (repo: string) => request<{ remote: string; pushed: boolean; commit_id: string }>(repo, "push"),
   test: (repo: string, lane: string) => call<TestOutcome>("test", { repo, lane }),
   landTested: (repo: string, lane: string) => call<TestedLanding>("land_tested", { repo, lane }),
 

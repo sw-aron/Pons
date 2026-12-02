@@ -46,11 +46,22 @@ export function LaneView(props: {
       if (withChecks) {
         const out = await api.landTested(repo, lane);
         setTest(out.test);
-        setNotice(out.land ? `Landed on ${out.land.trunk} at ${short(out.land.commit_id, 10)}.` : "Not landed: some checks didn't pass.");
+        setNotice(
+          out.land
+            ? `Landed on ${out.land.trunk} at ${short(out.land.commit_id, 10)}` +
+                (out.land.pushed_to ? ` and pushed to ${out.land.pushed_to}` : "") +
+                (out.land.push_error ? `, but NOT pushed: ${out.land.push_error}` : "") + "."
+            : "Not landed: some checks didn't pass.",
+        );
       } else {
         const out = await api.land(repo, lane);
         setTest(null);
-        setNotice(`Landed on ${out.trunk} at ${short(out.commit_id, 10)}. The lane continues with a fresh change.`);
+        setNotice(
+          `Landed on ${out.trunk} at ${short(out.commit_id, 10)}` +
+            (out.pushed_to ? ` and pushed to ${out.pushed_to}` : "") +
+            (out.push_error ? `, but NOT pushed: ${out.push_error}` : "") +
+            ". The lane continues with a fresh change.",
+        );
       }
       await after();
     });

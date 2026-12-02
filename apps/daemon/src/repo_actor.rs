@@ -122,6 +122,29 @@ fn run(
                     }
                 }
                 Msg::FilesChanged(paths) => {
+                    // Plain git moved HEAD or a branch (a commit, pull or
+                    // checkout in the main checkout): bring it onto trunk.
+                    if paths.iter().any(|p| moves_git_refs(p, &root)) {
+                        match repo.adopt().await {
+                            Ok(a) if !a.adopted.is_empty() => log(&format!(
+                                "{}: adopted {} git commit(s) onto trunk",
+                                root.display(),
+                                a.adopted.len()
+                            )),
+                            Ok(a) => {
+                                if let Some(pending) = a.pending {
+                                    log(&format!(
+                                        "{}: not adopting git commits: {pending}",
+                                        root.display()
+                                    ));
+                                }
+                            }
+                            Err(e) => log(&format!(
+                                "{}: adopting git commits failed: {e}",
+                                root.display()
+                            )),
+                        }
+                    }
                     for lane in affected_workspaces(&paths, &watched) {
                         match repo.snapshot(lane.as_deref()).await {
                             Ok(outcome) if outcome.changed => log(&format!(
@@ -204,6 +227,16 @@ fn affected_workspaces(paths: &[PathBuf], watched: &Watched) -> Vec<Option<Strin
     out
 }
 
+/// Whether a change under the repo's `.git` moved HEAD or a ref.
+fn moves_git_refs(path: &Path, root: &Path) -> bool {
+    match path.strip_prefix(root.join(".git")) {
+        Ok(rel) => {
+            rel == Path::new("HEAD") || rel == Path::new("packed-refs") || rel.starts_with("refs")
+        }
+        Err(_) => false,
+    }
+}
+
 fn is_bookkeeping(path: &Path) -> bool {
     path.components().any(|c| match c {
         Component::Normal(name) => name == ".jj" || name == ".git" || name == ".pons",
@@ -214,6 +247,21 @@ fn is_bookkeeping(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spots_git_ref_moves() {
+        let root = Path::new("/repo");
+        assert!(moves_git_refs(Path::new("/repo/.git/HEAD"), root));
+        assert!(moves_git_refs(
+            Path::new("/repo/.git/refs/heads/main"),
+            root
+        ));
+        assert!(!moves_git_refs(
+            Path::new("/repo/.git/objects/ab/cdef"),
+            root
+        ));
+        assert!(!moves_git_refs(Path::new("/repo/src/HEAD"), root));
+    }
 
     #[test]
     fn maps_changes_to_workspaces() {

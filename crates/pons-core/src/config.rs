@@ -28,6 +28,9 @@ pub struct RepoConfig {
     pub lanes_dir: Option<String>,
     /// Stable random id for this repo, used for default paths.
     pub repo_id: String,
+    /// The git remote trunk syncs with. Defaults to `origin` when it exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +57,7 @@ impl RepoConfig {
             trunk,
             lanes_dir: None,
             repo_id,
+            remote: None,
         }
     }
 

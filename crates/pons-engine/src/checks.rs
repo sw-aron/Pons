@@ -120,7 +120,7 @@ impl PonsRepo {
 
         let workdir = std::env::temp_dir()
             .join("pons-checks")
-            .join(&self.config.repo_id)
+            .join(&self.config.borrow().repo_id)
             .join(format!("{lane_name}-{}-{}", std::process::id(), nanos()));
         if let Some(parent) = workdir.parent() {
             std::fs::create_dir_all(parent)

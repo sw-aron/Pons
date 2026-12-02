@@ -169,19 +169,41 @@ lane's unlanded work.
 Conflicts are written with git-style markers (`<<<<<<<`, `=======`,
 `>>>>>>>`), which editors, merge tools and agents understand.
 
+**Plain git still works in the main checkout.** Pons adopts what git does
+there: the daemon notices HEAD or a branch moving, and so does every snapshot,
+sync, new lane and land.
+- **Commits made on top of trunk** are fast-forwarded onto it.
+- **Commits made on an older trunk** are rebased onto the current one, along
+  with any uncommitted edits.
+- **Commits that would conflict** are left alone and reported. `git rebase
+  <trunk>` and resolve, and Pons picks them up.
+- **Commits on another branch** (`git checkout -b feature`) are the user's
+  business and are never adopted.
+- **Moving trunk with git itself** (`git pull` on a checked-out trunk) is
+  picked up too.
+
+Adopted commits are recorded as landings in lane `(git)` with their git
+author; commits fetched from the remote are recorded in lane `(remote)`.
+
 ## Authority modes
 
 | | `git` (default) | `local` |
 |---|---|---|
 | Source of truth for trunk | the git remote (e.g. GitHub) | Pons |
-| Landing | lands locally, then pushes trunk; a rejected push means fetch, rebase, retry | lands locally; remotes get trunk pushed as a mirror |
-| Fetching | fetch the remote before landing | remotes are never authoritative |
-| Storage | can be a thin cache (milestone 4+) | full history locally |
+| Landing | fetch, land on the remote's trunk, push; a rejected push means fetch, rebase, retry (3 tries) | lands locally only |
+| `pons fetch` | fast-forwards trunk; unpushed landings are rebased onto new remote commits (lanes and the main checkout are carried along) | fast-forwards trunk only; never rewrites, reports divergence |
+| `pons push` | happens on every land | mirrors trunk when you ask; never forces |
+| Storage | can be a thin cache (later) | full history locally |
 
-Flipping (`pons authority set local|git`, milestone 4) is a short handoff:
-freeze landings, sync both sides, switch direction, unfreeze. It's safe because
-change ids are kept in git (header and trailers) and every Pons commit is an
-ordinary git commit.
+The remote is `origin` unless set with `pons authority --remote <name>`. With
+no remote, both modes behave like `local`. Offline, a landing still lands
+locally and reports why it wasn't pushed.
+
+Flipping (`pons authority git|local`) reconciles first. Switching to `git`
+fetches, rebases any local-only landings onto the remote, and pushes. Switching
+to `local` takes whatever the remote has (fast-forward only), then stops
+talking to it. It's safe because change ids are kept in git (header and
+trailers) and every Pons commit is an ordinary git commit.
 
 ## API
 
@@ -207,6 +229,9 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
 | Known repos | `pons repos list\|add\|rm` | `pons_repos`, `pons_repo_add`, `pons_repo_remove` |
 | Shared-assets inventory | `pons assets` | `pons_assets` |
+| Adopt plain git commits (automatic) | `pons adopt` | `pons_adopt` |
+| Fetch / push the git remote | `pons fetch`, `pons push` | `pons_fetch`, `pons_push` |
+| Who owns trunk | `pons authority [git\|local] [--remote]` | `pons_authority` |
 | Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
 | Manage the daemon | `pons daemon install\|uninstall\|status` | `pons_daemon_install`, `pons_daemon_uninstall`, `pons_daemon_status` |
 
@@ -406,10 +431,20 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
 - Moved to later milestones: checks after landing (auto-revert or a fix lane),
   and simulated client interactions (M4 or M5).
 
-**M4: git bridge and scale.** Fetch and push for remotes, both authority modes
-and the flip command, adopting plain `git commit`s made in the main checkout
-(its HEAD is detached, so today they don't move trunk), copy-on-write lanes (APFS `clonefile`, Linux reflinks),
-shared build caches across lanes, and the Linux-kernel benchmark in CI.
+**M4: git bridge and scale.**
+- Part 1, the git bridge (done):
+  - plain `git commit`s in the main checkout are adopted
+  - `pons fetch` and `pons push`
+  - both authority modes, and `pons authority` to flip between them
+  - landing fetches and pushes under git authority
+  - lanes are carried along when trunk is rebased
+  - remote status, Fetch and Push in the app
+- Part 2, scale:
+  - copy-on-write lanes (APFS `clonefile`, Linux reflinks)
+  - shared build caches across lanes
+  - the Linux-kernel benchmark in CI
+- Later: pull requests on GitHub as an alternative to landing directly, and
+  adopting merge commits.
 
 **M5: remote and team.** An authenticated remote transport for the daemon
 (Cloudflare Tunnel plus Access first, end-to-end encryption after; Tailscale as

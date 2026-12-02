@@ -124,6 +124,25 @@ enum Command {
     /// MCP servers, skills, agents, instructions and env keys across your
     /// config and every registered repo. Never shows secret values.
     Assets,
+    /// Bring plain `git commit`s made in the main checkout onto trunk.
+    /// Pons does this automatically; this shows what happened.
+    Adopt,
+    /// Fetch the git remote and bring trunk up to date with it.
+    Fetch,
+    /// Push trunk to the git remote. Never forces.
+    Push,
+    /// Show or change who owns trunk.
+    ///
+    /// git: the remote (e.g. GitHub) is the source of truth; landing fetches
+    /// first and pushes after. local: Pons is the source of truth; the remote
+    /// is a mirror that moves when you `pons push`.
+    Authority {
+        #[arg(value_enum)]
+        set: Option<AuthorityArg>,
+        /// Which git remote to sync with (default: origin).
+        #[arg(long)]
+        remote: Option<String>,
+    },
     /// Start coding agents in their own lanes and watch them work.
     #[command(subcommand)]
     Agent(AgentCommand),
@@ -163,6 +182,12 @@ enum LaneCommand {
     },
     /// Remove a lane and delete its working copy.
     Rm { name: String },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum AuthorityArg {
+    Git,
+    Local,
 }
 
 #[derive(Subcommand)]
@@ -500,6 +525,68 @@ async fn run(cli: Cli) -> Result<()> {
             let run = pons_api::agent_stop(&cwd, &lane).map_err(|e| anyhow!(e))?;
             out.print(&run, || format!("Stopped the agent in lane {}", run.lane))
         }
+        Command::Adopt => {
+            let outcome: pons_engine::AdoptOutcome = call(&cwd, Request::Adopt).await?;
+            out.print(&outcome, || {
+                let mut text = if outcome.adopted.is_empty() {
+                    "No new git commits to adopt.".to_owned()
+                } else {
+                    format!(
+                        "Adopted {} git commit(s) onto trunk{} (now {})",
+                        outcome.adopted.len(),
+                        if outcome.rebased {
+                            ", rebased onto the latest trunk"
+                        } else {
+                            ""
+                        },
+                        short(&outcome.trunk_commit_id)
+                    )
+                };
+                if let Some(pending) = &outcome.pending {
+                    text.push_str(&format!("\nNot adopted: {pending}"));
+                }
+                text
+            })
+        }
+        Command::Fetch => {
+            let f: pons_engine::FetchOutcome = call(&cwd, Request::Fetch).await?;
+            let remote = f.status.remote.as_deref().unwrap_or("the remote");
+            out.print(&f, || {
+                let mut text = if f.fast_forwarded {
+                    format!("Trunk moved forward to {remote}'s ({})", short(&f.status.trunk_commit_id))
+                } else if f.rebased > 0 {
+                    format!("Rebased {} unpushed landing(s) onto {remote}'s new commits", f.rebased)
+                } else {
+                    format!("Fetched {remote}")
+                };
+                text.push_str(&format!("\n{}", render_remote(&f.status)));
+                if let Some(conflict) = &f.conflict {
+                    text.push_str(&format!("\nConflict: {conflict}"));
+                } else if f.diverged {
+                    text.push_str("\nTrunk and the remote have diverged; with local authority, Pons leaves the remote alone. `pons authority git` reconciles them.");
+                }
+                text
+            })
+        }
+        Command::Push => {
+            let p: pons_engine::PushOutcome = call(&cwd, Request::Push).await?;
+            out.print(&p, || {
+                if p.pushed {
+                    format!("Pushed trunk to {} ({})", p.remote, short(&p.commit_id))
+                } else {
+                    format!("{} already has trunk ({})", p.remote, short(&p.commit_id))
+                }
+            })
+        }
+        Command::Authority { set, remote } => {
+            let set = set.map(|a| match a {
+                AuthorityArg::Git => pons_core::config::Authority::Git,
+                AuthorityArg::Local => pons_core::config::Authority::Local,
+            });
+            let status: pons_engine::RemoteStatus =
+                call(&cwd, Request::Authority { set, remote }).await?;
+            out.print(&status, || render_remote(&status))
+        }
         Command::Mcp => mcp::serve(cwd).await,
         Command::Daemon(DaemonCommand::Install) => {
             let message = service::install()?;
@@ -626,13 +713,44 @@ fn repo_relative(here: &Here, cwd: &Path, file: &str) -> Result<String> {
 }
 
 fn render_landed(landed: &LandOutcome) -> String {
-    format!(
+    let mut text = format!(
         "Landed lane {} on {} at {}\n  change {}\n  lane continues with change {}",
         landed.lane,
         landed.trunk,
         short(&landed.commit_id),
         short(&landed.change_id),
         short(&landed.next_change_id)
+    );
+    if let Some(remote) = &landed.pushed_to {
+        text.push_str(&format!("\n  pushed to {remote}"));
+    }
+    if let Some(err) = &landed.push_error {
+        text.push_str(&format!("\n  NOT pushed: {err}"));
+    }
+    text
+}
+
+fn render_remote(s: &pons_engine::RemoteStatus) -> String {
+    let who = match s.authority {
+        pons_core::config::Authority::Git => "git (the remote is the source of truth)",
+        pons_core::config::Authority::Local => {
+            "local (Pons is the source of truth; the remote is a mirror)"
+        }
+    };
+    let remote = match (&s.remote, &s.remote_commit_id) {
+        (None, _) => "no git remote".to_owned(),
+        (Some(r), None) => format!("{r} (no {} there yet)", s.trunk),
+        (Some(r), Some(_)) => match (s.ahead, s.behind) {
+            (0, 0) => format!("{r}, in sync"),
+            (a, 0) => format!("{r}, {a} commit(s) to push"),
+            (0, b) => format!("{r}, {b} commit(s) to fetch"),
+            (a, b) => format!("{r}, diverged ({a} ahead, {b} behind)"),
+        },
+    };
+    format!(
+        "authority: {who}\nremote:    {remote}\ntrunk:     {} at {}",
+        s.trunk,
+        short(&s.trunk_commit_id)
     )
 }
 
@@ -959,6 +1077,10 @@ mod tests {
             ("repos add", "pons_repo_add"),
             ("repos rm", "pons_repo_remove"),
             ("assets", "pons_assets"),
+            ("adopt", "pons_adopt"),
+            ("fetch", "pons_fetch"),
+            ("push", "pons_push"),
+            ("authority", "pons_authority"),
             ("agent start", "pons_agent_start"),
             ("agent list", "pons_agents"),
             ("agent log", "pons_agent_log"),

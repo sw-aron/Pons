@@ -212,6 +212,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
           return landings;
         case "why":
           return { ...why, path: String(req.params?.path) };
+        case "authority":
+          return { authority: "git", remote: "origin", trunk: "main", trunk_commit_id: "791b9b985751", remote_commit_id: "791b9b985751", ahead: 0, behind: 0 };
         case "files":
           return { revision: "trunk", commit_id: "791b9b98", files };
         default:

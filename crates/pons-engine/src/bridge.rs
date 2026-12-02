@@ -1,0 +1,810 @@
+//! The git bridge: keeping trunk in step with plain git and with remotes.
+//!
+//! - **Adopting.** Commits made with plain git in the main checkout (whose
+//!   HEAD Pons keeps detached) are brought onto trunk: fast-forwarded when
+//!   they sit on top of it, rebased when trunk has moved on, and left alone
+//!   (and reported) if that rebase conflicts. Moving the trunk branch with
+//!   git (`git pull`, a commit on a checked-out trunk) is picked up too.
+//! - **Remotes.** `fetch` brings in the remote's trunk; `push` sends ours.
+//!   Under `authority = "git"` the remote is the source of truth: landing
+//!   fetches first and pushes after, and local landings that raced a push are
+//!   rebased onto the remote. Under `authority = "local"` Pons is the source
+//!   of truth and the remote is a mirror that only moves when you push.
+//!
+//! For now this shells out to the git CLI for network operations and
+//! ancestry questions, which is fast and uses the user's git credentials.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use jj_lib::backend::CommitId;
+use jj_lib::commit::Commit;
+use jj_lib::git;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::RefTarget;
+use jj_lib::ref_name::{RefName, WorkspaceName, WorkspaceNameBuf};
+use jj_lib::repo::Repo as _;
+use jj_lib::rewrite::rebase_commit;
+use jj_lib::transaction::Transaction;
+use pons_core::config::Authority;
+use pons_core::{Actor, Landing, Provenance};
+use serde::{Deserialize, Serialize};
+
+use crate::checks::git_output;
+use crate::error::{Context, Error, Result};
+use crate::repo::{PonsRepo, import_options, now};
+
+/// Landings recorded for commits that reached trunk through plain git.
+const GIT_LANE: &str = "(git)";
+/// Landings recorded for commits that came from the remote.
+const REMOTE_LANE: &str = "(remote)";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdoptOutcome {
+    /// Commits that reached trunk, oldest first (after any rebase).
+    pub adopted: Vec<String>,
+    /// Whether they had to be rebased because trunk had moved on.
+    pub rebased: bool,
+    /// Commits in the main checkout that couldn't be brought onto trunk, and why.
+    pub pending: Option<String>,
+    pub trunk_commit_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteStatus {
+    pub authority: Authority,
+    /// None when the repo has no git remote.
+    pub remote: Option<String>,
+    pub trunk: String,
+    pub trunk_commit_id: String,
+    /// The remote's trunk as of the last fetch.
+    pub remote_commit_id: Option<String>,
+    /// Commits on our trunk that the remote doesn't have.
+    pub ahead: usize,
+    /// Commits on the remote's trunk that we don't have.
+    pub behind: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchOutcome {
+    /// Trunk moved forward to the remote's.
+    pub fast_forwarded: bool,
+    /// Local landings rebased onto the remote's new commits (git authority).
+    pub rebased: usize,
+    /// Both sides have commits the other lacks and they weren't reconciled:
+    /// under local authority (by design) or because the rebase conflicted.
+    pub diverged: bool,
+    pub conflict: Option<String>,
+    #[serde(flatten)]
+    pub status: RemoteStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushOutcome {
+    pub remote: String,
+    /// False when the remote already had our trunk.
+    pub pushed: bool,
+    pub commit_id: String,
+}
+
+impl PonsRepo {
+    // ---------- adopting plain git commits ----------
+
+    /// Bring git changes into Pons: refs moved by git, and commits made with
+    /// plain git in the main checkout. Cheap when nothing changed.
+    pub async fn adopt(&self) -> Result<AdoptOutcome> {
+        let trunk_name = self.trunk_name();
+        let old_trunk = {
+            let repo = self.load_repo().await?;
+            self.trunk_commit(&repo).await.ok().map(|c| c.id().hex())
+        };
+
+        // Phase 1: import git's refs and HEAD, and put the main checkout's
+        // working-copy commit on top of whatever git HEAD now is.
+        let mut ws = self.load_workspace(&self.root)?;
+        let repo = ws
+            .repo_loader()
+            .load_at_head(None)
+            .await
+            .ctx("loading repo")?;
+        let mut tx = repo.start_transaction();
+        git::import_refs(tx.repo_mut(), &import_options())
+            .await
+            .ctx("importing git refs")?;
+        git::import_head(tx.repo_mut(), WorkspaceName::DEFAULT, &self.root)
+            .await
+            .ctx("importing git HEAD")?;
+        let head = tx
+            .repo_mut()
+            .view()
+            .git_head(WorkspaceName::DEFAULT)
+            .as_normal()
+            .cloned();
+        let old_wc = default_wc(&tx).await?;
+        let mut new_wc = None;
+        if let Some(head_id) = head
+            && old_wc.parent_ids().first() != Some(&head_id)
+        {
+            let head_commit = tx
+                .repo_mut()
+                .store()
+                .get_commit_async(&head_id)
+                .await
+                .ctx("reading git HEAD")?;
+            let parent_tree = match old_wc.parent_ids().first() {
+                Some(p) => Some(
+                    tx.repo_mut()
+                        .store()
+                        .get_commit_async(p)
+                        .await
+                        .ctx("reading parent")?
+                        .tree_ids()
+                        .clone(),
+                ),
+                None => None,
+            };
+            // jj abandons an empty, undescribed working-copy commit by
+            // itself; anything else is recaptured by the next snapshot, since
+            // the files on disk are untouched.
+            let discardable =
+                old_wc.description().is_empty() && parent_tree.as_ref() == Some(old_wc.tree_ids());
+            let wc = tx
+                .repo_mut()
+                .check_out(WorkspaceName::DEFAULT.to_owned(), &head_commit)
+                .await
+                .ctx("following git HEAD")?;
+            if !discardable {
+                tx.repo_mut().record_abandoned_commit(&old_wc);
+            }
+            tx.repo_mut()
+                .rebase_descendants()
+                .await
+                .ctx("rebasing descendants")?;
+            new_wc = Some(wc);
+        }
+        if tx.repo_mut().has_changes() {
+            let repo = tx
+                .commit("pons: import git changes")
+                .await
+                .ctx("committing git import")?;
+            if let Some(wc) = &new_wc {
+                let mut locked = ws
+                    .start_working_copy_mutation()
+                    .await
+                    .ctx("locking working copy")?;
+                locked
+                    .locked_wc()
+                    .reset(wc)
+                    .await
+                    .ctx("recording working copy")?;
+                locked
+                    .finish(repo.op_id().clone())
+                    .await
+                    .ctx("saving working copy")?;
+            }
+        }
+
+        let mut outcome = AdoptOutcome::default();
+        // Trunk moved by git itself (a commit on a checked-out trunk, `git pull`).
+        let repo = self.load_repo().await?;
+        let trunk = self.trunk_commit(&repo).await?;
+        if let Some(old) = &old_trunk
+            && *old != trunk.id().hex()
+            && is_ancestor(&self.root, old, &trunk.id().hex())
+        {
+            let ids = rev_list(&self.root, &format!("{old}..{}", trunk.id().hex()))?;
+            self.record_git_landings(&ids, GIT_LANE)?;
+            outcome.adopted.extend(ids);
+        }
+
+        // Phase 2: commits in the main checkout that aren't on trunk yet.
+        if let Some(branch) = symbolic_head(&self.root)
+            && branch != trunk_name
+        {
+            outcome.trunk_commit_id = trunk.id().hex();
+            let ahead = rev_list(&self.root, &format!("{}..HEAD", trunk.id().hex()))?;
+            if !ahead.is_empty() {
+                outcome.pending = Some(format!(
+                    "the main checkout is on branch {branch:?}; Pons only adopts commits made on {trunk_name} or a detached HEAD"
+                ));
+            }
+            return Ok(outcome);
+        }
+        let wc = self.default_wc_commit(&repo).await?;
+        let Some(parent) = wc.parent_ids().first().map(|p| p.hex()) else {
+            outcome.trunk_commit_id = trunk.id().hex();
+            return Ok(outcome);
+        };
+        let pending = rev_list(&self.root, &format!("{}..{parent}", trunk.id().hex()))?;
+        if pending.is_empty() {
+            outcome.trunk_commit_id = trunk.id().hex();
+            return Ok(outcome);
+        }
+        if !rev_list(
+            &self.root,
+            &format!("--merges {}..{parent}", trunk.id().hex()),
+        )?
+        .is_empty()
+        {
+            outcome.pending = Some(
+                "the main checkout has merge commits that aren't on trunk; Pons can't adopt merges yet".into(),
+            );
+            outcome.trunk_commit_id = trunk.id().hex();
+            return Ok(outcome);
+        }
+
+        if is_ancestor(&self.root, &trunk.id().hex(), &parent) {
+            // Fast-forward: the commits sit right on top of trunk.
+            let mut tx = repo.start_transaction();
+            tx.repo_mut().set_local_bookmark_target(
+                RefName::new(&trunk_name),
+                RefTarget::normal(cid(&parent)?),
+            );
+            export(&mut tx)?;
+            tx.commit("pons: adopt git commits")
+                .await
+                .ctx("committing adoption")?;
+            self.record_git_landings(&pending, GIT_LANE)?;
+            outcome.adopted.extend(pending);
+            outcome.trunk_commit_id = parent;
+            return Ok(outcome);
+        }
+
+        // Trunk moved on (e.g. a lane landed): rebase the commits onto it.
+        self.snapshot_path(&self.root).await?;
+        let mut ws = self.load_workspace(&self.root)?;
+        let repo = ws
+            .repo_loader()
+            .load_at_head(None)
+            .await
+            .ctx("loading repo")?;
+        let trunk = self.trunk_commit(&repo).await?;
+        let old_wc = self.default_wc_commit(&repo).await?;
+        let first = repo
+            .store()
+            .get_commit_async(&cid(&pending[0])?)
+            .await
+            .ctx("reading commit")?;
+        let mut tx = repo.start_transaction();
+        rebase_commit(tx.repo_mut(), first, vec![trunk.id().clone()])
+            .await
+            .ctx("rebasing onto trunk")?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .ctx("rebasing descendants")?;
+        let new_wc = default_wc(&tx).await?;
+        let new_head = new_wc.parent_ids()[0].clone();
+        if chain_has_conflict(&tx, &new_head, trunk.id()).await? || new_wc.tree().has_conflict() {
+            outcome.pending = Some(format!(
+                "{} git commit(s) in the main checkout conflict with trunk; run `git rebase {trunk_name}` there, resolve, and Pons will pick them up",
+                pending.len()
+            ));
+            outcome.trunk_commit_id = trunk.id().hex();
+            return Ok(outcome);
+        }
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new(&trunk_name),
+            RefTarget::normal(new_head.clone()),
+        );
+        git::reset_head(
+            tx.repo_mut(),
+            WorkspaceName::DEFAULT,
+            &self.root,
+            (Some(&old_wc), &new_wc),
+        )
+        .await
+        .ctx("setting git HEAD")?;
+        export(&mut tx)?;
+        let repo = tx
+            .commit("pons: adopt git commits (rebased)")
+            .await
+            .ctx("committing adoption")?;
+        ws.check_out(repo.op_id().clone(), None, &new_wc)
+            .await
+            .ctx("updating files")?;
+        let ids = rev_list(
+            &self.root,
+            &format!("{}..{}", trunk.id().hex(), new_head.hex()),
+        )?;
+        self.record_git_landings(&ids, GIT_LANE)?;
+        outcome.adopted.extend(ids);
+        outcome.rebased = true;
+        outcome.trunk_commit_id = new_head.hex();
+        Ok(outcome)
+    }
+
+    async fn default_wc_commit(
+        &self,
+        repo: &std::sync::Arc<jj_lib::repo::ReadonlyRepo>,
+    ) -> Result<Commit> {
+        let id = repo
+            .view()
+            .get_wc_commit_id(WorkspaceName::DEFAULT)
+            .cloned()
+            .ok_or_else(|| Error::Invalid("the main checkout has no working-copy commit".into()))?;
+        repo.store()
+            .get_commit_async(&id)
+            .await
+            .ctx("reading working copy")
+    }
+
+    /// Record commits that reached trunk outside a lane, with their git author.
+    fn record_git_landings(&self, ids: &[String], lane: &str) -> Result<()> {
+        for id in ids {
+            if self.meta.landing_for_commit(id)?.is_some() {
+                continue;
+            }
+            let info = git_output(&self.root, &["log", "-1", "--format=%an%x00%s", id])?;
+            let (author, subject) = info.trim_end().split_once('\0').unwrap_or(("unknown", ""));
+            // Commits Pons landed elsewhere carry their own change id; plain
+            // git commits get jj's.
+            let change = git_output(
+                &self.root,
+                &[
+                    "log",
+                    "-1",
+                    "--format=%(trailers:key=Pons-Change,valueonly)",
+                    id,
+                ],
+            )
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+            self.meta.insert_landing(&Landing {
+                change_id: if change.is_empty() {
+                    id.clone()
+                } else {
+                    change
+                },
+                lane: lane.to_owned(),
+                commit_id: id.clone(),
+                intent: subject.to_owned(),
+                provenance: Provenance {
+                    actor: Actor::human(author),
+                    thread: None,
+                },
+                landed_at: now(),
+            })?;
+        }
+        Ok(())
+    }
+
+    // ---------- remotes ----------
+
+    /// The git remote trunk syncs with: the configured one, else `origin`.
+    pub fn remote(&self) -> Option<String> {
+        if let Some(remote) = self.config.borrow().remote.clone() {
+            return Some(remote);
+        }
+        let remotes = git_output(&self.root, &["remote"]).unwrap_or_default();
+        remotes
+            .lines()
+            .any(|r| r == "origin")
+            .then(|| "origin".to_owned())
+    }
+
+    fn require_remote(&self) -> Result<String> {
+        self.remote().ok_or_else(|| {
+            Error::Invalid(
+                "this repo has no git remote; add one with `git remote add origin <url>`".into(),
+            )
+        })
+    }
+
+    /// Where trunk stands against the remote, as of the last fetch.
+    pub async fn remote_status(&self) -> Result<RemoteStatus> {
+        let repo = self.load_repo().await?;
+        let trunk = self.trunk_commit(&repo).await?.id().hex();
+        let remote = self.remote();
+        let remote_commit = remote
+            .as_ref()
+            .and_then(|r| remote_trunk(&self.root, r, &self.trunk_name()));
+        let (ahead, behind) = match &remote_commit {
+            Some(r) => (
+                count(&self.root, &format!("{r}..{trunk}")),
+                count(&self.root, &format!("{trunk}..{r}")),
+            ),
+            None => (0, 0),
+        };
+        Ok(RemoteStatus {
+            authority: self.config.borrow().authority,
+            remote,
+            trunk: self.trunk_name(),
+            trunk_commit_id: trunk,
+            remote_commit_id: remote_commit,
+            ahead,
+            behind,
+        })
+    }
+
+    /// Fetch the remote and bring trunk up to date with it.
+    pub async fn fetch(&self) -> Result<FetchOutcome> {
+        let remote = self.require_remote()?;
+        self.adopt().await?;
+        git_output(&self.root, &["fetch", "--quiet", &remote]).map_err(|e| match e {
+            Error::Backend { message, .. } => {
+                Error::Invalid(format!("fetching from {remote} failed: {message}"))
+            }
+            other => other,
+        })?;
+        let repo = self.load_repo().await?;
+        let mut tx = repo.start_transaction();
+        git::import_refs(tx.repo_mut(), &import_options())
+            .await
+            .ctx("importing fetched refs")?;
+        if tx.repo_mut().has_changes() {
+            tx.commit(format!("pons: fetch {remote}"))
+                .await
+                .ctx("committing fetch")?;
+        }
+
+        let trunk_name = self.trunk_name();
+        let mut outcome = FetchOutcome {
+            fast_forwarded: false,
+            rebased: 0,
+            diverged: false,
+            conflict: None,
+            status: self.remote_status().await?,
+        };
+        let Some(theirs) = outcome.status.remote_commit_id.clone() else {
+            return Ok(outcome);
+        };
+        let ours = outcome.status.trunk_commit_id.clone();
+        if theirs == ours || is_ancestor(&self.root, &theirs, &ours) {
+            return Ok(outcome);
+        }
+        if is_ancestor(&self.root, &ours, &theirs) {
+            let repo = self.load_repo().await?;
+            let mut tx = repo.start_transaction();
+            tx.repo_mut().set_local_bookmark_target(
+                RefName::new(&trunk_name),
+                RefTarget::normal(cid(&theirs)?),
+            );
+            export(&mut tx)?;
+            tx.commit(format!("pons: fast-forward {trunk_name} to {remote}"))
+                .await
+                .ctx("committing fast-forward")?;
+            self.record_git_landings(
+                &rev_list(&self.root, &format!("{ours}..{theirs}"))?,
+                REMOTE_LANE,
+            )?;
+            outcome.fast_forwarded = true;
+        } else if self.config.borrow().authority == Authority::Git {
+            match self.rebase_trunk_onto(&theirs).await? {
+                Ok(n) => outcome.rebased = n,
+                Err(why) => {
+                    outcome.diverged = true;
+                    outcome.conflict = Some(why);
+                }
+            }
+        } else {
+            outcome.diverged = true;
+        }
+        outcome.status = self.remote_status().await?;
+        Ok(outcome)
+    }
+
+    /// Rebase our trunk-only commits onto `onto` (the remote's trunk),
+    /// carrying lanes and the main checkout along. Returns how many commits
+    /// moved, or why it couldn't (a conflict) with nothing changed.
+    async fn rebase_trunk_onto(&self, onto: &str) -> Result<std::result::Result<usize, String>> {
+        // Capture unrecorded edits everywhere first; working copies get rewritten below.
+        self.snapshot_path(&self.root).await?;
+        for lane in self.meta.list_lanes()? {
+            self.snapshot_path(Path::new(&lane.path)).await?;
+        }
+        let repo = self.load_repo().await?;
+        let trunk = self.trunk_commit(&repo).await?;
+        let ours = rev_list(&self.root, &format!("{onto}..{}", trunk.id().hex()))?;
+        if !rev_list(
+            &self.root,
+            &format!("--merges {onto}..{}", trunk.id().hex()),
+        )?
+        .is_empty()
+        {
+            return Ok(Err(
+                "trunk has merge commits the remote doesn't; Pons can't rebase merges yet".into(),
+            ));
+        }
+        let before: BTreeMap<WorkspaceNameBuf, CommitId> = repo.view().wc_commit_ids().clone();
+        let first = repo
+            .store()
+            .get_commit_async(&cid(&ours[0])?)
+            .await
+            .ctx("reading commit")?;
+        let onto_id = cid(onto)?;
+        let mut tx = repo.start_transaction();
+        rebase_commit(tx.repo_mut(), first, vec![onto_id.clone()])
+            .await
+            .ctx("rebasing onto the remote")?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .ctx("rebasing descendants")?;
+        // The trunk bookmark follows its rewritten commit automatically.
+        let new_trunk = tx
+            .repo_mut()
+            .view()
+            .get_local_bookmark(RefName::new(&self.trunk_name()))
+            .as_normal()
+            .cloned()
+            .ok_or_else(|| Error::TrunkConflicted(self.trunk_name()))?;
+        if chain_has_conflict(&tx, &new_trunk, &onto_id).await? {
+            return Ok(Err(format!(
+                "your unpushed landings conflict with new commits on the remote ({} commit(s)); nothing was changed",
+                ours.len()
+            )));
+        }
+        let moved = self.move_workspaces(&mut tx, &before).await?;
+        export(&mut tx)?;
+        let repo = tx
+            .commit("pons: rebase trunk onto remote")
+            .await
+            .ctx("committing rebase")?;
+        for (path, commit) in moved {
+            // Check out with this workspace's own store (jj requires one store per comparison).
+            let mut ws = self.load_workspace(&path)?;
+            let ws_repo = ws
+                .repo_loader()
+                .load_at_head(None)
+                .await
+                .ctx("loading repo")?;
+            let commit = ws_repo
+                .store()
+                .get_commit_async(commit.id())
+                .await
+                .ctx("reading working copy")?;
+            ws.check_out(repo.op_id().clone(), None, &commit)
+                .await
+                .ctx("updating working copy")?;
+        }
+        let new_ids = rev_list(&self.root, &format!("{onto}..{}", new_trunk.hex()))?;
+        for (old, new) in ours.iter().zip(&new_ids) {
+            self.meta.update_landing_commit(old, new)?;
+        }
+        Ok(Ok(ours.len()))
+    }
+
+    /// After a rewrite, point each moved workspace's git HEAD at its new
+    /// change and return the working copies whose files need updating.
+    async fn move_workspaces(
+        &self,
+        tx: &mut Transaction,
+        before: &BTreeMap<WorkspaceNameBuf, CommitId>,
+    ) -> Result<Vec<(PathBuf, Commit)>> {
+        let after = tx.repo_mut().view().wc_commit_ids().clone();
+        let mut moved = Vec::new();
+        for (name, new_id) in &after {
+            let Some(old_id) = before.get(name) else {
+                continue;
+            };
+            if old_id == new_id {
+                continue;
+            }
+            let path = if name.as_str() == WorkspaceName::DEFAULT.as_str() {
+                self.root.clone()
+            } else {
+                match self.meta.get_lane(name.as_str())? {
+                    Some(lane) => PathBuf::from(lane.path),
+                    None => continue,
+                }
+            };
+            let store = tx.repo_mut().store().clone();
+            let old = store
+                .get_commit_async(old_id)
+                .await
+                .ctx("reading working copy")?;
+            let new = store
+                .get_commit_async(new_id)
+                .await
+                .ctx("reading working copy")?;
+            git::reset_head(tx.repo_mut(), name, &path, (Some(&old), &new))
+                .await
+                .ctx("setting git HEAD")?;
+            moved.push((path, new));
+        }
+        Ok(moved)
+    }
+
+    /// Send our trunk to the remote. Never forces.
+    pub async fn push(&self) -> Result<PushOutcome> {
+        let remote = self.require_remote()?;
+        let status = self.remote_status().await?;
+        if status.remote_commit_id.as_deref() == Some(status.trunk_commit_id.as_str()) {
+            return Ok(PushOutcome {
+                remote,
+                pushed: false,
+                commit_id: status.trunk_commit_id,
+            });
+        }
+        let refspec = format!("{}:refs/heads/{}", status.trunk_commit_id, status.trunk);
+        let out = Command::new("git")
+            .args(["push", "--quiet", &remote, &refspec])
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(crate::error::io_err("running git push"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("rejected")
+                || stderr.contains("non-fast-forward")
+                || stderr.contains("fetch first")
+            {
+                return Err(Error::PushRejected { remote });
+            }
+            return Err(Error::Invalid(format!(
+                "pushing to {remote} failed: {}",
+                stderr.trim()
+            )));
+        }
+        // Keep the remote-tracking ref current without another fetch.
+        let _ = git_output(
+            &self.root,
+            &[
+                "update-ref",
+                &format!("refs/remotes/{remote}/{}", status.trunk),
+                &status.trunk_commit_id,
+            ],
+        );
+        Ok(PushOutcome {
+            remote,
+            pushed: true,
+            commit_id: status.trunk_commit_id,
+        })
+    }
+
+    /// Whether landing should talk to the remote.
+    pub(crate) fn syncs_with_remote(&self) -> bool {
+        self.config.borrow().authority == Authority::Git && self.remote().is_some()
+    }
+
+    /// Show, or switch, who owns trunk: the git remote or Pons.
+    pub async fn set_authority(
+        &self,
+        authority: Option<Authority>,
+        remote: Option<String>,
+    ) -> Result<RemoteStatus> {
+        if let Some(remote) = remote {
+            git_output(&self.root, &["remote", "get-url", &remote])
+                .map_err(|_| Error::Invalid(format!("no git remote named {remote:?}")))?;
+            self.update_config(|c| c.remote = Some(remote))?;
+        }
+        match authority {
+            Some(Authority::Git) => {
+                self.require_remote()?;
+                self.update_config(|c| c.authority = Authority::Git)?;
+                // Line trunk up with the remote, then publish what only we have.
+                let fetched = self.fetch().await?;
+                if let Some(conflict) = fetched.conflict {
+                    return Err(Error::Invalid(format!(
+                        "switched to git authority, but trunk couldn't be lined up with the remote: {conflict}"
+                    )));
+                }
+                if fetched.status.ahead > 0 {
+                    self.push().await?;
+                }
+            }
+            Some(Authority::Local) => {
+                self.update_config(|c| c.authority = Authority::Local)?;
+                if self.remote().is_some() {
+                    // Take what the remote has (fast-forward only) before going our own way.
+                    let _ = self.fetch().await;
+                }
+            }
+            None => {}
+        }
+        self.remote_status().await
+    }
+}
+
+async fn default_wc(tx: &Transaction) -> Result<Commit> {
+    let id = tx
+        .base_repo()
+        .view()
+        .get_wc_commit_id(WorkspaceName::DEFAULT)
+        .cloned();
+    let id = match tx_view_wc(tx) {
+        Some(id) => id,
+        None => {
+            id.ok_or_else(|| Error::Invalid("the main checkout has no working-copy commit".into()))?
+        }
+    };
+    tx.base_repo()
+        .store()
+        .get_commit_async(&id)
+        .await
+        .ctx("reading working copy")
+}
+
+fn tx_view_wc(tx: &Transaction) -> Option<CommitId> {
+    tx.repo()
+        .view()
+        .get_wc_commit_id(WorkspaceName::DEFAULT)
+        .cloned()
+}
+
+/// Whether any commit from `head` back to (not including) `base` is conflicted.
+async fn chain_has_conflict(tx: &Transaction, head: &CommitId, base: &CommitId) -> Result<bool> {
+    let store = tx.base_repo().store().clone();
+    let mut id = head.clone();
+    for _ in 0..10_000 {
+        if &id == base {
+            return Ok(false);
+        }
+        let commit = store.get_commit_async(&id).await.ctx("reading commit")?;
+        if commit.tree().has_conflict() {
+            return Ok(true);
+        }
+        match commit.parent_ids().first() {
+            Some(parent) => id = parent.clone(),
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+fn cid(hex: &str) -> Result<CommitId> {
+    CommitId::try_from_hex(hex).ok_or_else(|| Error::Invalid(format!("not a commit id: {hex:?}")))
+}
+
+fn export(tx: &mut Transaction) -> Result<()> {
+    let stats = git::export_refs(tx.repo_mut()).ctx("exporting to git")?;
+    if !stats.failed_bookmarks.is_empty() {
+        return Err(Error::Backend {
+            context: "exporting to git",
+            message: format!("could not update git refs: {:?}", stats.failed_bookmarks),
+        });
+    }
+    Ok(())
+}
+
+fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(root)
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// `git rev-list --reverse <args>`, oldest first. `args` may include flags.
+fn rev_list(root: &Path, args: &str) -> Result<Vec<String>> {
+    let mut argv = vec!["rev-list", "--reverse"];
+    argv.extend(args.split_whitespace());
+    Ok(git_output(root, &argv)?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+fn count(root: &Path, range: &str) -> usize {
+    git_output(root, &["rev-list", "--count", range])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn remote_trunk(root: &Path, remote: &str, trunk: &str) -> Option<String> {
+    git_output(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/remotes/{remote}/{trunk}"),
+        ],
+    )
+    .ok()
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+}
+
+/// The branch git HEAD is attached to, or None when detached.
+fn symbolic_head(root: &Path) -> Option<String> {
+    git_output(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}

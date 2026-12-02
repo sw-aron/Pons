@@ -224,3 +224,26 @@ async fn concurrent_clients_are_serialized_per_repo() {
     );
     drop(daemon);
 }
+
+/// A plain `git commit` in the main checkout reaches trunk with no pons command.
+#[tokio::test]
+async fn daemon_adopts_plain_git_commits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fixture(tmp.path()).await;
+    let socket = tmp.path().join("ponsd.sock");
+    let mut daemon = Daemon::start(&socket).await;
+    let mut client = daemon.client().await;
+    // Opening the repo starts its watcher.
+    client.call(&root, Request::Lanes).await.unwrap();
+    daemon.wait_for_log("serving").await;
+
+    std::fs::write(root.join("README.md"), "# demo\n\nedited with plain git\n").unwrap();
+    git(&root, &["commit", "--quiet", "-am", "plain git edit"]);
+    daemon.wait_for_log("adopted 1 git commit").await;
+    assert_eq!(
+        git(&root, &["rev-parse", "main"]),
+        git(&root, &["rev-parse", "HEAD"])
+    );
+    let log = client.call(&root, Request::Log { limit: 5 }).await.unwrap();
+    assert_eq!(log[0]["intent"], "plain git edit");
+}

@@ -79,6 +79,19 @@ pub enum Request {
     },
     /// Delete a prepared checkout without recording anything.
     CheckDiscard { plan: CheckPlan },
+    /// Bring plain git commits made in the main checkout onto trunk
+    /// (normally automatic).
+    Adopt,
+    /// Fetch the git remote and bring trunk up to date with it.
+    Fetch,
+    /// Push trunk to the git remote (never forces).
+    Push,
+    /// Show or change who owns trunk (`git` remote or `local` Pons) and
+    /// which remote to use.
+    Authority {
+        set: Option<pons_core::config::Authority>,
+        remote: Option<String>,
+    },
 }
 
 impl Request {
@@ -159,6 +172,12 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::CheckPrepare { lane } => json(repo.check_plan(&lane).await.map_err(err)?),
         Request::CheckRecord { plan, results } => {
             json(repo.record_checks(&plan, &results).map_err(err)?)
+        }
+        Request::Adopt => json(repo.adopt().await.map_err(err)?),
+        Request::Fetch => json(repo.fetch().await.map_err(err)?),
+        Request::Push => json(repo.push().await.map_err(err)?),
+        Request::Authority { set, remote } => {
+            json(repo.set_authority(set, remote).await.map_err(err)?)
         }
         Request::CheckDiscard { plan } => {
             pons_engine::discard_plan(&plan);

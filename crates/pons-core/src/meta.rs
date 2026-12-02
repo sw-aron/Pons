@@ -236,6 +236,15 @@ impl MetaStore {
 }
 
 impl MetaStore {
+    /// A landed commit was rebased (e.g. onto new commits from the remote).
+    pub fn update_landing_commit(&self, old: &str, new: &str) -> Result<(), MetaError> {
+        self.conn.execute(
+            "UPDATE landings SET commit_id = ?2 WHERE commit_id = ?1",
+            params![old, new],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_check(&self, check: &CheckResult) -> Result<(), MetaError> {
         self.conn.execute(
             "INSERT INTO checks (lane, change_id, commit_id, tree_id, parent_id, name, kind, status,

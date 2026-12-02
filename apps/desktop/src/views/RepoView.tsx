@@ -38,6 +38,7 @@ export function RepoView(props: {
           ))}
         </div>
         <span style={{ width: 8 }} />
+        <RemoteControls repo={repo} />
         <button className="btn small" onClick={() => go({ kind: "new", repo })}>New lane</button>
         <button className="btn ghost small" onClick={() => api.reveal(repo)} title={repo}>Reveal</button>
         <button className="btn ghost small" onClick={forget}>Forget</button>
@@ -48,6 +49,48 @@ export function RepoView(props: {
         {tab === "history" && <HistoryTab repo={repo} />}
         {tab === "agents" && <AgentsTab repo={repo} agents={agents} go={go} />}
       </div>
+    </>
+  );
+}
+
+// ---------- remote ----------
+
+function RemoteControls({ repo }: { repo: string }) {
+  const status = usePoll(() => api.remote(repo), [repo], 15000);
+  const action = useAction();
+  const s = status.data;
+  if (!s) return null;
+  if (!s.remote) return <span className="chip" title="Add one with `git remote add origin <url>`">no remote</span>;
+  const state =
+    s.remote_commit_id === null ? "not pushed yet"
+      : s.ahead && s.behind ? `diverged ${s.ahead}↑ ${s.behind}↓`
+        : s.ahead ? `${s.ahead} to push`
+          : s.behind ? `${s.behind} to fetch`
+            : "in sync";
+  const flip = () => {
+    const next = s.authority === "git" ? "local" : "git";
+    const explain = next === "git"
+      ? `Make ${s.remote} the source of truth? Pons lines trunk up with it and pushes after every landing.`
+      : `Make Pons the source of truth? ${s.remote} becomes a mirror that only moves when you push.`;
+    if (!window.confirm(explain)) return;
+    void action.run("authority", async () => { await api.setAuthority(repo, next); await status.reload(); });
+  };
+  return (
+    <>
+      <button className="chip" style={{ cursor: "pointer" }} onClick={flip}
+        title={action.error ?? `Authority: ${s.authority === "git" ? `${s.remote} is the source of truth` : "Pons is the source of truth"}. Click to switch.`}>
+        {s.authority === "git" ? `${s.remote} owns trunk` : "Pons owns trunk"} · {state}
+      </button>
+      <button className="btn ghost small" disabled={!!action.busy}
+        onClick={() => void action.run("fetch", async () => { await api.fetch(repo); await status.reload(); })}>
+        {action.busy === "fetch" ? <Spinner /> : null} Fetch
+      </button>
+      {s.ahead > 0 && (
+        <button className="btn ghost small" disabled={!!action.busy} title={action.error ?? undefined}
+          onClick={() => void action.run("push", async () => { await api.push(repo); await status.reload(); })}>
+          {action.busy === "push" ? <Spinner /> : null} Push
+        </button>
+      )}
     </>
   );
 }

@@ -8,12 +8,14 @@
 //!
 //! [jj-lib]: https://docs.rs/jj-lib
 
+mod bridge;
 mod checks;
 mod error;
 mod inspect;
 mod repo;
 mod settings;
 
+pub use bridge::{AdoptOutcome, FetchOutcome, PushOutcome, RemoteStatus};
 pub use checks::{CheckPlan, TestOutcome, discard_plan, run_checks};
 pub use error::{Error, Result};
 pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};

@@ -30,6 +30,10 @@ pub enum Error {
     LandConflict { lane: String, path: PathBuf },
     #[error("checks required before landing: {0}")]
     ChecksRequired(String),
+    #[error(
+        "{remote} has commits Pons doesn't have yet, so the push was refused; run `pons fetch` to bring them in"
+    )]
+    PushRejected { remote: String },
     #[error("invalid input: {0}")]
     Invalid(String),
     #[error(transparent)]

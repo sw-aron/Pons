@@ -138,6 +138,16 @@ pub struct AgentListArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AuthorityArgs {
+    /// "git" (the remote is the source of truth) or "local" (Pons is). Omit to just show the status.
+    pub set: Option<String>,
+    /// Which git remote to sync with (default: origin).
+    pub remote: Option<String>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct RepoRemoveArgs {
     /// The repo's path, as listed by pons_repos.
     pub path: String,
@@ -437,6 +447,63 @@ Use it to delegate work in parallel; check on it with pons_agents / pons_agent_l
     ) -> Result<CallToolResult, McpError> {
         let repo = self.repo(args.repo);
         Self::reply(pons_api::agent_stop(&repo, &args.lane))
+    }
+
+    #[tool(
+        description = "Bring plain `git commit`s made in the repo's main checkout onto trunk (Pons does this automatically; this reports what happened and anything it couldn't adopt)."
+    )]
+    async fn pons_adopt(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::Adopt).await
+    }
+
+    #[tool(description = "Fetch the git remote (e.g. GitHub) and bring trunk up to date with it.")]
+    async fn pons_fetch(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::Fetch).await
+    }
+
+    #[tool(
+        description = "Push trunk to the git remote. Never forces; if the remote has new commits, fetch first."
+    )]
+    async fn pons_push(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::Push).await
+    }
+
+    #[tool(
+        description = "Show or change who owns trunk: \"git\" (the remote is the source of truth; landing fetches first and pushes after) \
+or \"local\" (Pons is; the remote is a mirror updated by pons_push). Also shows ahead/behind counts against the remote."
+    )]
+    async fn pons_authority(
+        &self,
+        Parameters(args): Parameters<AuthorityArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let set = match args.set.as_deref() {
+            None => None,
+            Some("git") => Some(pons_core::config::Authority::Git),
+            Some("local") => Some(pons_core::config::Authority::Local),
+            Some(other) => {
+                return Err(McpError::invalid_params(
+                    format!("authority must be \"git\" or \"local\", not {other:?}"),
+                    None,
+                ));
+            }
+        };
+        self.run(
+            args.repo,
+            Request::Authority {
+                set,
+                remote: args.remote,
+            },
+        )
+        .await
     }
 
     #[tool(

@@ -38,7 +38,9 @@ const MAX_NEW_FILE_SIZE: u64 = 1 << 20;
 /// A Pons-managed repository, opened from its root or from inside a lane.
 pub struct PonsRepo {
     pub(crate) root: PathBuf,
-    pub(crate) config: RepoConfig,
+    /// Behind a RefCell so settings like the authority can change while the
+    /// daemon has the repo open.
+    pub(crate) config: std::cell::RefCell<RepoConfig>,
     pub(crate) meta: MetaStore,
     pub(crate) settings: UserSettings,
 }
@@ -91,6 +93,12 @@ pub struct LandOutcome {
     pub trunk: String,
     /// The fresh, empty change the lane continues with.
     pub next_change_id: String,
+    /// The remote it was pushed to (git authority).
+    #[serde(default)]
+    pub pushed_to: Option<String>,
+    /// Why pushing failed; the change is still landed locally.
+    #[serde(default)]
+    pub push_error: Option<String>,
 }
 
 impl PonsRepo {
@@ -195,7 +203,7 @@ impl PonsRepo {
         let meta = MetaStore::open(&pons_dir.join("pons.db"))?;
         Ok(Self {
             root,
-            config,
+            config: config.into(),
             meta,
             settings,
         })
@@ -214,7 +222,7 @@ impl PonsRepo {
         let settings = user_settings()?;
         Ok(Self {
             root,
-            config,
+            config: config.into(),
             meta,
             settings,
         })
@@ -224,28 +232,36 @@ impl PonsRepo {
         &self.root
     }
 
-    pub fn config(&self) -> &RepoConfig {
-        &self.config
+    /// A copy of the current repo config.
+    pub fn config(&self) -> RepoConfig {
+        self.config.borrow().clone()
+    }
+
+    pub(crate) fn trunk_name(&self) -> String {
+        self.config.borrow().trunk.clone()
+    }
+
+    /// Change the config and save it.
+    pub(crate) fn update_config(&self, change: impl FnOnce(&mut RepoConfig)) -> Result<()> {
+        let mut config = self.config.borrow_mut();
+        change(&mut config);
+        config.save(&self.root.join(PONS_DIR).join("config.toml"))?;
+        Ok(())
     }
 
     /// Change where new lanes are created (existing lanes stay where they are).
     pub fn set_lanes_dir(&mut self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir).map_err(io_err(format!("creating {}", dir.display())))?;
         let dir = dunce_canonicalize(dir)?;
-        self.config.lanes_dir = Some(dir.to_string_lossy().into_owned());
-        self.config
-            .save(&self.root.join(PONS_DIR).join("config.toml"))?;
-        Ok(())
+        self.update_config(|c| c.lanes_dir = Some(dir.to_string_lossy().into_owned()))
     }
 
     /// Directory that holds lane working copies.
     pub fn lanes_dir(&self) -> PathBuf {
-        match &self.config.lanes_dir {
+        let config = self.config.borrow();
+        match &config.lanes_dir {
             Some(dir) => PathBuf::from(dir),
-            None => home_dir()
-                .join(".pons")
-                .join("lanes")
-                .join(&self.config.repo_id),
+            None => home_dir().join(".pons").join("lanes").join(&config.repo_id),
         }
     }
 
@@ -263,6 +279,8 @@ impl PonsRepo {
                 "a lane needs an intent (what the change is for)".into(),
             ));
         }
+        // Start from trunk including any plain git commits made meanwhile.
+        self.adopt().await?;
         if self.meta.get_lane(name)?.is_some() {
             return Err(Error::LaneExists(name.to_owned()));
         }
@@ -348,7 +366,11 @@ impl PonsRepo {
     pub async fn snapshot(&self, lane: Option<&str>) -> Result<SnapshotOutcome> {
         let path = match lane {
             Some(name) => PathBuf::from(self.require_lane(name)?.path),
-            None => self.root.clone(),
+            None => {
+                // Plain `git commit`s in the main checkout go onto trunk first.
+                self.adopt().await?;
+                self.root.clone()
+            }
         };
         self.snapshot_path(&path).await
     }
@@ -450,6 +472,9 @@ impl PonsRepo {
     /// All lanes that haven't been removed, with their live state. Snapshots
     /// each lane first so the view matches what's on disk.
     pub async fn lanes(&self) -> Result<Vec<LaneView>> {
+        // Keep "behind trunk" honest after plain git commits. A problem here
+        // shouldn't hide the lanes, so errors are ignored.
+        let _ = self.adopt().await;
         let lanes = self.meta.list_lanes()?;
         for lane in &lanes {
             self.snapshot_path(Path::new(&lane.path)).await?;
@@ -472,7 +497,45 @@ impl PonsRepo {
     /// Put a lane's change on trunk: snapshot it, rebase it onto the trunk tip,
     /// add provenance trailers, move trunk to it, and export to git. The lane
     /// then continues with a fresh empty change.
+    /// Put a lane's change on trunk. Under git authority with a remote, this
+    /// fetches first and pushes after (retrying if someone pushed meanwhile).
     pub async fn land(&self, name: &str) -> Result<LandOutcome> {
+        self.adopt().await?;
+        let remote = self.syncs_with_remote();
+        if remote {
+            // Best effort: offline, the change still lands locally and the
+            // push error is reported.
+            let _ = self.fetch().await;
+        }
+        let mut outcome = self.land_local(name).await?;
+        if remote {
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                match self.push().await {
+                    Ok(pushed) => {
+                        outcome.pushed_to = Some(pushed.remote);
+                        outcome.commit_id = pushed.commit_id;
+                        break;
+                    }
+                    Err(Error::PushRejected { .. }) if attempts < 3 => {
+                        // Someone pushed first: rebase onto theirs and try again.
+                        if let Some(conflict) = self.fetch().await?.conflict {
+                            outcome.push_error = Some(conflict);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        outcome.push_error = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn land_local(&self, name: &str) -> Result<LandOutcome> {
         let lane = self.require_lane(name)?;
         let lane_path = PathBuf::from(&lane.path);
         self.snapshot_path(&lane_path).await?;
@@ -572,7 +635,8 @@ impl PonsRepo {
             .rebase_descendants()
             .await
             .ctx("rebasing descendants")?;
-        let trunk_name = RefName::new(&self.config.trunk);
+        let trunk_name_owned = self.trunk_name();
+        let trunk_name = RefName::new(&trunk_name_owned);
         tx.repo_mut()
             .set_local_bookmark_target(trunk_name, RefTarget::normal(landed.id().clone()));
         let next = tx
@@ -628,8 +692,10 @@ impl PonsRepo {
             lane: name.to_owned(),
             change_id,
             commit_id: landed.id().hex(),
-            trunk: self.config.trunk.clone(),
+            trunk: self.trunk_name(),
             next_change_id,
+            pushed_to: None,
+            push_error: None,
         })
     }
 
@@ -708,6 +774,17 @@ impl PonsRepo {
     /// current trunk tip, carrying its unlanded work along. Conflicts are
     /// written into the working copy to resolve in place.
     pub async fn sync(&self, lane: Option<&str>) -> Result<SyncOutcome> {
+        let adopted = self.adopt().await?;
+        if lane.is_none()
+            && let Some(pending) = adopted.pending
+        {
+            return Err(Error::Invalid(format!(
+                "can't sync the main checkout: {pending}"
+            )));
+        }
+        if self.syncs_with_remote() {
+            let _ = self.fetch().await;
+        }
         let (path, label) = match lane {
             Some(name) => (
                 PathBuf::from(self.require_lane(name)?.path),
@@ -811,7 +888,7 @@ impl PonsRepo {
             .ok_or_else(|| Error::NoSuchLane(name.to_owned()))
     }
 
-    fn load_workspace(&self, path: &Path) -> Result<Workspace> {
+    pub(crate) fn load_workspace(&self, path: &Path) -> Result<Workspace> {
         let loader = DefaultWorkspaceLoaderFactory
             .create(path)
             .ctx("finding workspace")?;
@@ -833,11 +910,10 @@ impl PonsRepo {
     }
 
     pub(crate) async fn trunk_commit(&self, repo: &Arc<ReadonlyRepo>) -> Result<Commit> {
-        let target = repo
-            .view()
-            .get_local_bookmark(RefName::new(&self.config.trunk));
+        let trunk_name = self.trunk_name();
+        let target = repo.view().get_local_bookmark(RefName::new(&trunk_name));
         if !target.is_resolved() {
-            return Err(Error::TrunkConflicted(self.config.trunk.clone()));
+            return Err(Error::TrunkConflicted(trunk_name));
         }
         let id = match target.as_normal() {
             Some(id) => id.clone(),
@@ -846,7 +922,7 @@ impl PonsRepo {
                 .git_head(WorkspaceName::DEFAULT)
                 .as_normal()
                 .cloned()
-                .ok_or_else(|| Error::NoTrunk(self.config.trunk.clone()))?,
+                .ok_or_else(|| Error::NoTrunk(trunk_name.clone()))?,
         };
         repo.store()
             .get_commit_async(&id)
@@ -924,7 +1000,10 @@ pub fn find_root(start: &Path) -> Result<PathBuf> {
     Err(Error::NotARepo(start))
 }
 
-async fn parent_commits(repo: &Arc<ReadonlyRepo>, commit: &Commit) -> Result<Vec<Commit>> {
+pub(crate) async fn parent_commits(
+    repo: &Arc<ReadonlyRepo>,
+    commit: &Commit,
+) -> Result<Vec<Commit>> {
     let mut parents = Vec::new();
     for id in commit.parent_ids() {
         parents.push(
@@ -937,7 +1016,7 @@ async fn parent_commits(repo: &Arc<ReadonlyRepo>, commit: &Commit) -> Result<Vec
     Ok(parents)
 }
 
-fn import_options() -> GitImportOptions {
+pub(crate) fn import_options() -> GitImportOptions {
     GitImportOptions {
         abandon_unreachable_commits: true,
         record_synthetic_predecessors: false,
