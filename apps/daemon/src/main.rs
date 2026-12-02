@@ -13,6 +13,7 @@ mod access;
 mod events;
 mod remote;
 mod repo_actor;
+mod watch;
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;

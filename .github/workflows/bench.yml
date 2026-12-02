@@ -38,8 +38,8 @@ jobs:
           git config --global user.email "bench@example.invalid"
           git config --global init.defaultBranch main
 
-      - name: Build pons (release)
-        run: cargo build --release -p pons-cli
+      - name: Build pons and ponsd (release)
+        run: cargo build --release -p pons-cli -p pons-daemon
 
       - name: Run the benchmark
         env:

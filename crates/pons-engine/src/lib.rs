@@ -13,6 +13,8 @@ mod checks;
 mod cow;
 pub use cow::enabled as cow_enabled;
 mod error;
+mod fsmonitor;
+pub use fsmonitor::FsMonitor;
 mod inspect;
 mod issues;
 mod lane_index;

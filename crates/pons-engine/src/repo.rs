@@ -11,8 +11,10 @@ use jj_lib::commit::Commit;
 use jj_lib::default_backend_factories::{
     default_backend_factories, default_working_copy_factories, default_working_copy_factory,
 };
+use jj_lib::fsmonitor::FsmonitorSettings;
 use jj_lib::git::{self, GitImportOptions, GitSubprocessOptions};
 use jj_lib::gitignore::GitIgnoreFile;
+use jj_lib::local_working_copy::LockedLocalWorkingCopy;
 use jj_lib::matchers::{EverythingMatcher, NothingMatcher};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
@@ -31,6 +33,7 @@ use pons_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Context, Error, Result, io_err};
+use crate::fsmonitor::{FsMonitor, fsmonitor_paths, tree_key};
 use crate::settings::user_settings;
 
 /// New untracked files larger than this are left untracked (jj's default).
@@ -44,6 +47,9 @@ pub struct PonsRepo {
     pub(crate) config: std::cell::RefCell<RepoConfig>,
     pub(crate) meta: MetaStore,
     pub(crate) settings: UserSettings,
+    /// The daemon's file watcher, when there is one: it lets snapshots look
+    /// only at changed paths. See [`crate::fsmonitor`].
+    pub(crate) fsmonitor: Option<Arc<dyn FsMonitor>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +58,10 @@ pub struct SnapshotOutcome {
     pub changed: bool,
     pub change_id: String,
     pub commit_id: String,
+    /// How many changed paths a file watcher supplied, when the snapshot
+    /// only looked at those (through `ponsd`). Absent after a full scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watched_paths: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +245,7 @@ impl PonsRepo {
             config: config.into(),
             meta,
             settings,
+            fsmonitor: None,
         };
         // `reset` above records the files without stat data, so the first
         // snapshot hashes every file (1.6 s on the Linux kernel). Pay that
@@ -260,7 +271,14 @@ impl PonsRepo {
             config: config.into(),
             meta,
             settings,
+            fsmonitor: None,
         })
+    }
+
+    /// Let snapshots of watched workspaces look only at the paths `monitor`
+    /// reports as changed. Used by `ponsd`, which watches every workspace.
+    pub fn set_fsmonitor(&mut self, monitor: Arc<dyn FsMonitor>) {
+        self.fsmonitor = Some(monitor);
     }
 
     pub fn root(&self) -> &Path {
@@ -502,6 +520,7 @@ impl PonsRepo {
     }
 
     pub(crate) async fn snapshot_path(&self, path: &Path) -> Result<SnapshotOutcome> {
+        let mut t = crate::timing::Phases::new("snapshot");
         let mut ws = self.load_workspace(path)?;
         let repo = ws
             .repo_loader()
@@ -524,15 +543,7 @@ impl PonsRepo {
             .get_commit_async(&wc_id)
             .await
             .ctx("reading working-copy commit")?;
-
-        let base_ignores = self.base_ignores()?;
-        let options = SnapshotOptions {
-            base_ignores,
-            progress: None,
-            start_tracking_matcher: &EverythingMatcher,
-            force_tracking_matcher: &NothingMatcher,
-            max_new_file_size: MAX_NEW_FILE_SIZE,
-        };
+        t.mark("load");
 
         let mut locked = ws
             .start_working_copy_mutation()
@@ -545,28 +556,86 @@ impl PonsRepo {
                 path.display()
             )));
         }
+        t.mark("lock");
+
+        // With a file watcher, only look at what it saw change. From here on
+        // the monitor has handed over its list, so it must hear how this ends.
+        let mut watched_paths = None;
+        if let Some(monitor) = &self.fsmonitor {
+            let changed = monitor.begin_snapshot(path, &tree_key(locked.locked_wc().old_tree()));
+            t.mark("watcher sync");
+            if let Some(changed) = changed {
+                // Anything but jj's local working copy scans everything.
+                if let Some(local) = locked.locked_wc().downcast_mut::<LockedLocalWorkingCopy>() {
+                    watched_paths = Some(changed.len());
+                    local.replace_fsmonitor_settings(FsmonitorSettings::Test {
+                        changed_files: fsmonitor_paths(&changed),
+                    });
+                }
+            }
+        }
+        let result = self
+            .finish_snapshot(&repo, &ws_name, &wc_commit, locked, &mut t)
+            .await;
+        if let Some(monitor) = &self.fsmonitor {
+            match &result {
+                Ok((_, tree)) => monitor.end_snapshot(path, Some(tree)),
+                Err(_) => monitor.end_snapshot(path, None),
+            }
+        }
+        let (mut outcome, _) = result?;
+        outcome.watched_paths = watched_paths;
+        Ok(outcome)
+    }
+
+    /// The rest of [`PonsRepo::snapshot_path`], with the working copy locked:
+    /// scan, record a new snapshot if anything changed, save the working
+    /// copy. Also returns the [`tree_key`] the working copy records after.
+    async fn finish_snapshot(
+        &self,
+        repo: &Arc<ReadonlyRepo>,
+        ws_name: &WorkspaceName,
+        wc_commit: &Commit,
+        mut locked: jj_lib::workspace::LockedWorkspace<'_>,
+        t: &mut crate::timing::Phases,
+    ) -> Result<(SnapshotOutcome, String)> {
+        let base_ignores = self.base_ignores()?;
+        let options = SnapshotOptions {
+            base_ignores,
+            progress: None,
+            start_tracking_matcher: &EverythingMatcher,
+            force_tracking_matcher: &NothingMatcher,
+            max_new_file_size: MAX_NEW_FILE_SIZE,
+        };
         let (new_tree, _stats) = locked
             .locked_wc()
             .snapshot(&options)
             .await
             .ctx("snapshotting")?;
+        t.mark("scan");
+        let key = tree_key(&new_tree);
         if new_tree.tree_ids() == wc_commit.tree().tree_ids() {
             // Still save the working-copy state: its stat cache may have changed.
             locked
                 .finish(repo.op_id().clone())
                 .await
                 .ctx("saving working copy")?;
-            return Ok(SnapshotOutcome {
-                changed: false,
-                change_id: wc_commit.change_id().reverse_hex(),
-                commit_id: wc_commit.id().hex(),
-            });
+            t.mark("save");
+            return Ok((
+                SnapshotOutcome {
+                    changed: false,
+                    change_id: wc_commit.change_id().reverse_hex(),
+                    commit_id: wc_commit.id().hex(),
+                    watched_paths: None,
+                },
+                key,
+            ));
         }
 
         let mut tx = repo.start_transaction();
         let new_commit = tx
             .repo_mut()
-            .rewrite_commit(&wc_commit)
+            .rewrite_commit(wc_commit)
             .set_tree(new_tree)
             .write()
             .await
@@ -583,11 +652,16 @@ impl PonsRepo {
             .finish(repo.op_id().clone())
             .await
             .ctx("saving working copy")?;
-        Ok(SnapshotOutcome {
-            changed: true,
-            change_id: new_commit.change_id().reverse_hex(),
-            commit_id: new_commit.id().hex(),
-        })
+        t.mark("record");
+        Ok((
+            SnapshotOutcome {
+                changed: true,
+                change_id: new_commit.change_id().reverse_hex(),
+                commit_id: new_commit.id().hex(),
+                watched_paths: None,
+            },
+            key,
+        ))
     }
 
     /// All lanes that haven't been removed, with their live state. Snapshots
