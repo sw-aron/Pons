@@ -153,6 +153,22 @@ pub struct CanArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct NotifySetArgs {
+    /// agent_finished, checks_failed, lane_ready, approval_needed, landed or queue_failed.
+    pub kind: String,
+    /// true switches it on, false off.
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NotifyTestArgs {
+    /// The kind to sample (default agent_finished).
+    pub kind: Option<String>,
+    /// true builds the notification without showing it.
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct TokenRevokeArgs {
     /// Token id from pons_remote_token_list (or its name, when unique).
     pub id: String,
@@ -1862,6 +1878,40 @@ settings, secrets, tokens), optionally in a repo and capped by a token scope; ex
         Parameters(_): Parameters<NoArgs>,
     ) -> Result<CallToolResult, McpError> {
         Self::reply(crate::remote::status().await)
+    }
+
+    #[tool(
+        description = "List notification kinds (agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed) and whether each is on. \
+The Pons app and ponsd's /v1/events follow these settings."
+    )]
+    async fn pons_notify_list(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::notify_list())
+    }
+
+    #[tool(
+        description = "Switch a notification kind on or off. A person's preference: only change it when asked."
+    )]
+    async fn pons_notify_set(
+        &self,
+        Parameters(args): Parameters<NotifySetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::notify_set(&args.kind, args.enabled))
+    }
+
+    #[tool(
+        description = "Show a sample notification of a kind on this machine (osascript on macOS), or only build it with dry_run."
+    )]
+    async fn pons_notify_test(
+        &self,
+        Parameters(args): Parameters<NotifyTestArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::notify_test(
+            args.kind.as_deref(),
+            args.dry_run.unwrap_or(false),
+        ))
     }
 
     #[tool(description = "Stop ponsd and remove its background service.")]

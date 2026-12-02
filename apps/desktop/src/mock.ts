@@ -3,7 +3,7 @@
 
 import type {
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  PublishStatus, QueueEntry, Review, RunTotals, SecretInfo, WhyOutcome,
+  NotifyKindSetting, PublishStatus, QueueEntry, Review, RunTotals, SecretInfo, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -406,6 +406,31 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       mockMcp[agent].registered = true;
       return { command, ok: true, code: 0, output: `(preview) would run: ${command}\nAdded stdio MCP server pons with command: pons mcp` };
     }
+    case "notify_list":
+      return notifySettings;
+    case "notify_set": {
+      const row = notifySettings.find((k) => k.kind === args.kind);
+      if (!row) throw `unknown notification kind "${String(args.kind)}"`;
+      row.enabled = Boolean(args.enabled);
+      return notifySettings;
+    }
+    case "notify_test":
+      return null;
+    case "update_status":
+      return {
+        enabled: false,
+        reason: "browser preview (try ?simulate-update or window.ponsSimulateUpdate())",
+        current_version: "0.1.0",
+        ready: simulatedUpdate,
+        last_error: null,
+      };
+    case "update_check":
+      simulateUpdate();
+      return simulatedUpdate;
+    case "update_restart":
+      await sleep(300);
+      window.location.reload();
+      return null;
     case "repos":
       return [
         { path: REPO, name: "demo", added_at: now },
@@ -573,5 +598,31 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       }
     default:
       throw `The sample repo doesn't support "${command}" in the browser preview.`;
+  }
+}
+
+// Notifications and updates in the browser preview. There's no OS
+// notification here; the update toast can be simulated with
+// `?simulate-update` in the URL or `window.ponsSimulateUpdate("0.2.0")`.
+const notifySettings: NotifyKindSetting[] = [
+  { kind: "agent_finished", enabled: true, description: "An agent finished (exit code and cost)" },
+  { kind: "checks_failed", enabled: true, description: "A check failed on a lane" },
+  { kind: "lane_ready", enabled: true, description: "A lane is ready to land (checks pass, nothing blocks it)" },
+  { kind: "approval_needed", enabled: true, description: "A lane touches protected paths and needs your approval" },
+  { kind: "landed", enabled: true, description: "A lane landed on trunk" },
+  { kind: "queue_failed", enabled: true, description: "The landing queue couldn't land a lane" },
+];
+
+let simulatedUpdate: UpdateInfo | null = null;
+
+function simulateUpdate(version = "0.2.0") {
+  simulatedUpdate = { version, current_version: "0.1.0", notes: "A sample update in the browser preview." };
+  window.dispatchEvent(new CustomEvent("pons://update-ready", { detail: simulatedUpdate }));
+}
+
+if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
+  (window as unknown as { ponsSimulateUpdate: (v?: string) => void }).ponsSimulateUpdate = simulateUpdate;
+  if (new URLSearchParams(window.location.search).has("simulate-update")) {
+    setTimeout(() => simulateUpdate(), 1500);
   }
 }

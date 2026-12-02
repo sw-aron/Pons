@@ -33,5 +33,11 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "PONS_UPDATER_PUBKEY_PLACEHOLDER: the owner replaces this with the contents of the .key.pub from `npx tauri signer generate` (see Auto-update in docs/SPEC.md). Until then the updater stays off.",
+      "endpoints": ["https://github.com/sw-aron/Pons/releases/latest/download/latest.json"]
+    }
   }
 }

@@ -326,6 +326,31 @@ enum Command {
     /// Remote access to ponsd: device tokens and status.
     #[command(subcommand)]
     Remote(RemoteCommand),
+    /// Notifications (agent finished, checks failed, lane ready, approval
+    /// needed, landed, queue failed): which kinds are on. The app and ponsd's
+    /// /v1/events follow these settings (~/.pons/notify.toml).
+    #[command(subcommand)]
+    Notify(NotifyCommand),
+}
+
+#[derive(Subcommand)]
+enum NotifyCommand {
+    /// Every notification kind and whether it's on.
+    List,
+    /// Switch a kind on or off: agent_finished, checks_failed, lane_ready,
+    /// approval_needed, landed or queue_failed.
+    Set {
+        kind: String,
+        #[arg(value_enum)]
+        state: OnOff,
+    },
+    /// Show a sample notification of a kind (default agent_finished).
+    Test {
+        kind: Option<String>,
+        /// Build it without showing it.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1839,6 +1864,31 @@ async fn run(cli: Cli) -> Result<()> {
             let revoked = remote::token_revoke(&id).map_err(|e| anyhow!(e))?;
             out.print(&revoked, || {
                 format!("Revoked token {} ({})", revoked.id, revoked.name)
+            })
+        }
+        Command::Notify(NotifyCommand::List) => {
+            let kinds = pons_api::notify_list().map_err(|e| anyhow!(e))?;
+            out.print(&kinds, || render_notify(&kinds))
+        }
+        Command::Notify(NotifyCommand::Set { kind, state }) => {
+            let kinds =
+                pons_api::notify_set(&kind, matches!(state, OnOff::On)).map_err(|e| anyhow!(e))?;
+            out.print(&kinds, || render_notify(&kinds))
+        }
+        Command::Notify(NotifyCommand::Test { kind, dry_run }) => {
+            let test = pons_api::notify_test(kind.as_deref(), dry_run).map_err(|e| anyhow!(e))?;
+            out.print(&test, || {
+                let mut text = format!(
+                    "{}\n  {}\n({})",
+                    test.notification.title, test.notification.body, test.detail
+                );
+                if !test.enabled {
+                    text.push_str(&format!(
+                        "\nNote: {} is off, so Pons wouldn't show these.",
+                        test.notification.kind
+                    ));
+                }
+                text
             })
         }
     }
@@ -3430,6 +3480,21 @@ fn render_ask(a: &pons_api::AskOutcome) -> String {
     out.trim_end().to_owned()
 }
 
+fn render_notify(kinds: &[pons_core::notify::KindSetting]) -> String {
+    kinds
+        .iter()
+        .map(|k| {
+            format!(
+                "{:<4} {:<16} {}",
+                if k.enabled { "on" } else { "off" },
+                k.kind.as_str(),
+                k.description
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
@@ -3535,6 +3600,9 @@ mod tests {
             ("remote user set", "pons_remote_user_set"),
             ("remote user rm", "pons_remote_user_remove"),
             ("remote can", "pons_remote_can"),
+            ("notify list", "pons_notify_list"),
+            ("notify set", "pons_notify_set"),
+            ("notify test", "pons_notify_test"),
             // `pons mcp` is the MCP server itself.
             ("mcp", ""),
         ];

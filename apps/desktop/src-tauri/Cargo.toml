@@ -21,4 +21,6 @@ pons-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13", features = [] }
-tokio = { workspace = true, features = ["net"] }
+tauri-plugin-notification = "2.8"
+tauri-plugin-updater = "2.14"
+tokio = { workspace = true, features = ["net", "time"] }

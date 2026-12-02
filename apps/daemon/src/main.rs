@@ -91,6 +91,13 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
         log(&format!("remote: listening on http://{addr}"));
     }
 
+    let notify_every = std::env::var("PONS_NOTIFY_INTERVAL_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(10));
+    tokio::spawn(events::watch_notifications(notify_every));
+
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing SIGTERM handler")?;
     loop {

@@ -15,6 +15,7 @@ mod ask;
 mod cost;
 mod fix;
 mod issues;
+mod notify;
 mod publish;
 mod queue;
 mod secrets;
@@ -30,6 +31,10 @@ pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, 
 pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
 pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
 pub use issues::{IssueCreated, IssueSyncOutcome, github_repo, issue_sync, sync_landed_issue};
+pub use notify::{
+    NotifyTest, NotifyWatcher, notify_list, notify_set, notify_test, show_os,
+    snapshot as notify_snapshot,
+};
 pub use queue::{QueueLaneResult, QueueRun, queue_run};
 pub use secrets::{
     ImportOutcome, ImportSkip, ScopeArgs, SecretInfo, SecretRunOptions, SecretRunOutcome, StaleRun,

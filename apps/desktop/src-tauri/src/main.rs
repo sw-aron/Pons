@@ -8,6 +8,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod notifications;
+mod updates;
+
 use std::path::{Path, PathBuf};
 
 use pons_api::Request;
@@ -24,12 +27,18 @@ fn json<T: serde::Serialize>(value: T) -> Reply {
 async fn pons(repo: String, request: Value) -> Reply {
     let request: Request =
         serde_json::from_value(request).map_err(|e| format!("bad request: {e}"))?;
-    pons_api::dispatch(Path::new(&repo), request).await
+    notifications::record_request(&repo, &request);
+    let reply = pons_api::dispatch(Path::new(&repo), request.clone()).await;
+    notifications::record_request(&repo, &request);
+    reply
 }
 
 #[tauri::command]
 async fn test(repo: String, lane: String) -> Reply {
-    json(pons_api::test(Path::new(&repo), &lane).await?)
+    notifications::record_action(&repo, Some(&lane));
+    let outcome = pons_api::test(Path::new(&repo), &lane).await;
+    notifications::record_action(&repo, Some(&lane));
+    json(outcome?)
 }
 
 /// Sync, test and land if green. `allow_secrets` waives secret-scan findings
@@ -37,7 +46,10 @@ async fn test(repo: String, lane: String) -> Reply {
 #[tauri::command(rename_all = "snake_case")]
 async fn land_tested(repo: String, lane: String, allow_secrets: Option<Vec<String>>) -> Reply {
     let allow = allow_secrets.unwrap_or_default();
-    json(pons_api::land_tested_with(Path::new(&repo), &lane, &allow, None).await?)
+    notifications::record_action(&repo, Some(&lane));
+    let outcome = pons_api::land_tested_with(Path::new(&repo), &lane, &allow, None).await;
+    notifications::record_action(&repo, Some(&lane));
+    json(outcome?)
 }
 
 /// Approve a lane's protected changes. Only sent on a person's click (the
@@ -49,6 +61,7 @@ async fn approve(repo: String, lane: String, confirm_human: bool) -> Reply {
             "approving protected changes needs confirm_human, set on a person's click".into(),
         );
     }
+    notifications::record_action(&repo, Some(&lane));
     pons_api::dispatch(
         Path::new(&repo),
         Request::Approve {
@@ -62,7 +75,10 @@ async fn approve(repo: String, lane: String, confirm_human: bool) -> Reply {
 /// Land every queued lane in order (runs here, like `pons queue run`).
 #[tauri::command]
 async fn queue_run(repo: String) -> Reply {
-    json(pons_api::queue_run(Path::new(&repo)).await?)
+    notifications::record_action(&repo, None);
+    let outcome = pons_api::queue_run(Path::new(&repo)).await;
+    notifications::record_action(&repo, None);
+    json(outcome?)
 }
 
 /// Send unpublished landings through pull requests; `wait` polls CI until
@@ -211,6 +227,7 @@ fn agent_log(repo: String, lane: String) -> Reply {
 
 #[tauri::command]
 fn agent_stop(repo: String, lane: String) -> Reply {
+    notifications::record_action(&repo, Some(&lane));
     json(pons_api::agent_stop(Path::new(&repo), &lane)?)
 }
 
@@ -418,6 +435,13 @@ fn use_login_shell_path() {
 fn main() {
     use_login_shell_path();
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| {
+            updates::start(app.handle());
+            notifications::start(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             pons,
             test,
@@ -449,6 +473,12 @@ fn main() {
             tour_state_set,
             mcp_status,
             mcp_register,
+            notifications::notify_list,
+            notifications::notify_set,
+            notifications::notify_test,
+            updates::update_status,
+            updates::update_check,
+            updates::update_restart,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Pons app");
