@@ -13,6 +13,16 @@ interface Rect {
 }
 
 const PAD = 6;
+/** Keep the ring's 2px border inside the window, even for parts at its edge. */
+const EDGE = 2;
+
+function ringBox(hole: { top: number; left: number; width: number; height: number }) {
+  const left = Math.max(EDGE, hole.left - PAD);
+  const top = Math.max(EDGE, hole.top - PAD);
+  const right = Math.min(window.innerWidth - EDGE, hole.left + hole.width + PAD);
+  const bottom = Math.min(window.innerHeight - EDGE, hole.top + hole.height + PAD);
+  return { top, left, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
+}
 const GAP = 12;
 const CARD_W = 340;
 
@@ -160,12 +170,9 @@ export function Spotlight(props: {
 
   return (
     <div className={`tour-layer ${hole ? "" : "dim"}`} onClick={(e) => e.stopPropagation()}>
-      {hole && (
-        <div
-          className="tour-hole"
-          style={{ top: hole.top - PAD, left: hole.left - PAD, width: hole.width + PAD * 2, height: hole.height + PAD * 2 }}
-        />
-      )}
+      {/* The overlay covers the title bar; keep the top strip draggable. */}
+      <div className="tour-drag" data-tauri-drag-region />
+      {hole && <div className="tour-hole" style={ringBox(hole)} />}
       <div
         ref={cardRef}
         className="tour-card"
@@ -176,20 +183,18 @@ export function Spotlight(props: {
         tabIndex={-1}
         style={{ top: pos.top, left: pos.left, width: CARD_W }}
       >
-        <div className="row small-text faint" style={{ marginBottom: 6 }}>
-          {step.group ? (
-            <span className="grow ellipsis">
-              <span className="acc-text" style={{ fontWeight: 600 }}>{step.group}</span>
-              {step.groupNote ? ` · ${step.groupNote}` : ""}
-            </span>
-          ) : (
-            <span className="grow" />
-          )}
-          <span aria-live="polite">
+        {step.group && (
+          <div className="small-text faint ellipsis" style={{ marginBottom: 4 }}>
+            <span className="acc-text" style={{ fontWeight: 600 }}>{step.group}</span>
+            {step.groupNote ? ` · ${step.groupNote}` : ""}
+          </div>
+        )}
+        <div className="tour-head">
+          <h3 id="tour-title" className="tour-title">{step.title}</h3>
+          <span className="small-text faint tour-count" aria-live="polite">
             {hasGroups ? `${groupPos} of ${groupSteps.length}` : `${index + 1} of ${steps.length}`}
           </span>
         </div>
-        <h3 id="tour-title" className="tour-title">{step.title}</h3>
         <p id="tour-text" className="tour-text"><TourText text={step.text} /></p>
         {note}
         <div className="row" style={{ marginTop: 14 }}>
