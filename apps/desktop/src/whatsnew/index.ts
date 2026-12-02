@@ -22,6 +22,38 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.1",
+    date: "2026-12-02",
+    items: [
+      {
+        title: "Updates install themselves",
+        text: "Pons checks for a new version every minute, downloads it in the background and offers a one-click restart that reopens where you were. This note arriving means it worked.",
+      },
+      {
+        title: "Notifications",
+        text: "Pons tells you when an agent finishes, checks fail, a lane is ready, an approval is needed, a landing goes through or a queue run fails. Switch each kind on or off in Settings.",
+      },
+      {
+        title: "Lane previews",
+        text: "Run a lane's dev server on its own port and try the change before landing it. Pons picks the command from pons.toml or package.json.",
+        anchor: "preview",
+      },
+      {
+        title: "Change sets",
+        text: "Lanes in several repos can be reviewed and landed together: every repo's checks run first, and nothing lands unless they all pass (pons set).",
+      },
+      {
+        title: "Polish",
+        text: "Window controls inside the app, quieter borders, a reason on every disabled button, Add remote for repos without one, Push right after a local landing, and agent answers shown apart from tool warnings.",
+        anchor: "remote",
+      },
+      {
+        title: "A normal installer",
+        text: "Releases now include a .dmg for first installs.",
+      },
+    ],
+  },
+  {
     version: "0.2.0",
     date: "2026-12-01",
     items: [
