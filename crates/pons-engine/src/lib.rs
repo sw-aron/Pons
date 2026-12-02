@@ -15,6 +15,7 @@ pub use cow::enabled as cow_enabled;
 mod error;
 mod inspect;
 mod issues;
+mod lane_index;
 mod notes;
 mod publish;
 mod queue;
@@ -23,6 +24,7 @@ mod runs;
 mod scope;
 mod secrets;
 mod settings;
+mod timing;
 mod undo;
 
 pub use bridge::{AdoptOutcome, AdoptedMerge, FetchOutcome, PushOutcome, RemoteStatus};

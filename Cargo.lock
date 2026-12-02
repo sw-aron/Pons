@@ -4017,6 +4017,7 @@ name = "pons-engine"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "gix",
  "jj-lib",
  "libc",
  "pons-core",
