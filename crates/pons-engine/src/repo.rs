@@ -113,6 +113,9 @@ pub struct LandOutcome {
     /// Why pushing failed; the change is still landed locally.
     #[serde(default)]
     pub push_error: Option<String>,
+    /// PR mode: landed locally, waiting for `pons publish`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publish_pending: bool,
 }
 
 impl PonsRepo {
@@ -567,11 +570,10 @@ impl PonsRepo {
         self.view_lane(&repo, lane).await
     }
 
-    /// Put a lane's change on trunk: snapshot it, rebase it onto the trunk tip,
-    /// add provenance trailers, move trunk to it, and export to git. The lane
-    /// then continues with a fresh empty change.
     /// Put a lane's change on trunk. Under git authority with a remote, this
     /// fetches first and pushes after (retrying if someone pushed meanwhile).
+    /// With `land_via = "pr"` it fetches but doesn't push: `pons publish`
+    /// sends the landing through a pull request later.
     pub async fn land(&self, name: &str) -> Result<LandOutcome> {
         self.land_with(name, &LandOptions::default()).await
     }
@@ -586,7 +588,11 @@ impl PonsRepo {
             let _ = self.fetch().await;
         }
         let mut outcome = self.land_local(name, options).await?;
-        if remote {
+        // PR mode: the landing stays local until `pons publish`.
+        if remote && !self.pushes_on_land() {
+            outcome.publish_pending = true;
+        }
+        if remote && self.pushes_on_land() {
             let mut attempts = 0;
             loop {
                 attempts += 1;
@@ -779,6 +785,7 @@ impl PonsRepo {
             next_change_id,
             pushed_to: None,
             push_error: None,
+            publish_pending: false,
         })
     }
 

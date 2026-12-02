@@ -70,6 +70,8 @@ export interface LandOutcome {
   next_change_id: string;
   pushed_to?: string | null;
   push_error?: string | null;
+  /** PR mode: landed locally, waiting for `pons publish`. */
+  publish_pending?: boolean;
 }
 export interface RemoteStatus {
   authority: "git" | "local";
@@ -79,6 +81,8 @@ export interface RemoteStatus {
   remote_commit_id: string | null;
   ahead: number;
   behind: number;
+  /** How landings reach the remote under git authority. */
+  land_via?: "push" | "pr";
 }
 export interface TestedLanding {
   test: TestOutcome;

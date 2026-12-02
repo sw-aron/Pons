@@ -293,12 +293,12 @@ fn citations(answer: &str, context: &AskContext) -> (Vec<String>, Vec<String>) {
         .iter()
         .filter_map(|c| c.change_id.clone().map(|id| (id, c.lane.clone())))
         .collect();
-    known.extend(
-        context
-            .recent_landings
-            .iter()
-            .map(|l| (l.landing.change_id.clone(), Some(l.landing.lane.clone()))),
-    );
+    known.extend(context.recent_landings.iter().map(|l| {
+        (
+            l.landing.landing.change_id.clone(),
+            Some(l.landing.landing.lane.clone()),
+        )
+    }));
     for (id, lane) in &known {
         if id.len() >= 8 && lower.contains(&id[..8].to_lowercase()) {
             push(&mut ids, id);

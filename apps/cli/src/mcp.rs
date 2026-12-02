@@ -235,6 +235,22 @@ pub struct AuthorityArgs {
     pub set: Option<String>,
     /// Which git remote to sync with (default: origin).
     pub remote: Option<String>,
+    /// How landings reach the remote under git authority: "push" (push trunk on every land) or
+    /// "pr" (land locally; pons_publish sends landings through pull requests). Omit to keep.
+    pub land_via: Option<String>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PublishArgs {
+    /// Only report what's waiting to be published, without contacting GitHub.
+    pub status: Option<bool>,
+    /// Keep polling CI until everything is published or something fails (default false:
+    /// go as far as possible without waiting and return).
+    pub wait: Option<bool>,
+    /// With wait: give up after this many seconds (default 1800).
+    pub timeout_secs: Option<u64>,
     /// Path inside the repo. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -848,7 +864,8 @@ Use it to delegate work in parallel; check on it with pons_agents / pons_agent_l
 
     #[tool(
         description = "Show or change who owns trunk: \"git\" (the remote is the source of truth; landing fetches first and pushes after) \
-or \"local\" (Pons is; the remote is a mirror updated by pons_push). Also shows ahead/behind counts against the remote."
+or \"local\" (Pons is; the remote is a mirror updated by pons_push). land_via \"pr\" makes landing local-only and publishes \
+through pull requests (pons_publish), for protected branches. Also shows ahead/behind counts against the remote."
     )]
     async fn pons_authority(
         &self,
@@ -865,14 +882,46 @@ or \"local\" (Pons is; the remote is a mirror updated by pons_push). Also shows 
                 ));
             }
         };
+        let land_via = match args.land_via.as_deref() {
+            None => None,
+            Some(v) => Some(
+                v.parse::<pons_core::config::LandVia>()
+                    .map_err(|e| McpError::invalid_params(e.0, None))?,
+            ),
+        };
         self.run(
             args.repo,
             Request::Authority {
                 set,
                 remote: args.remote,
+                land_via,
             },
         )
         .await
+    }
+
+    #[tool(
+        description = "PR mode (land_via \"pr\"): publish local landings to GitHub through pull requests, one at a time, oldest first. \
+Pushes the landing to a pons/<lane>-<change> branch, opens a pull request, and squash-merges it once its checks pass; the squash \
+commit then replaces the local landing on trunk with the same change id and provenance. Without wait, goes as far as it can \
+without waiting on CI and reports \"waiting\"; call again later. status=true only lists unpublished landings and their PR state."
+    )]
+    async fn pons_publish(
+        &self,
+        Parameters(args): Parameters<PublishArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        if args.status.unwrap_or(false) {
+            return Self::reply(pons_api::publish_status(&repo).await);
+        }
+        let mut options = pons_api::PublishOptions {
+            wait: args.wait.unwrap_or(false),
+            ..Default::default()
+        };
+        if let Some(t) = args.timeout_secs {
+            options.timeout_secs = t;
+        }
+        Self::reply(pons_api::publish(&repo, &options).await)
     }
 
     #[tool(

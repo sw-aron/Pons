@@ -16,6 +16,44 @@ pub enum Authority {
     Local,
 }
 
+/// How a landing reaches the remote under git authority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LandVia {
+    /// Landing pushes trunk to the remote directly.
+    #[default]
+    Push,
+    /// Landing stays local; `pons publish` sends each landing through a
+    /// pull request with a squash merge (for protected branches).
+    Pr,
+}
+
+impl LandVia {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LandVia::Push => "push",
+            LandVia::Pr => "pr",
+        }
+    }
+}
+
+impl std::str::FromStr for LandVia {
+    type Err = crate::ParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "push" => Ok(LandVia::Push),
+            "pr" => Ok(LandVia::Pr),
+            other => Err(crate::ParseError(format!(
+                "land_via must be \"push\" or \"pr\", not {other:?}"
+            ))),
+        }
+    }
+}
+
+fn is_push(v: &LandVia) -> bool {
+    *v == LandVia::Push
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoConfig {
     /// Config format version.
@@ -40,6 +78,10 @@ pub struct RepoConfig {
     /// included, is cloned copy-on-write so lanes start warm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lane_clone_skip: Vec<String>,
+    /// Under git authority: push trunk on every land (`push`), or land
+    /// locally and publish through pull requests (`pr`, see `pons publish`).
+    #[serde(default, skip_serializing_if = "is_push")]
+    pub land_via: LandVia,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +119,7 @@ impl RepoConfig {
             remote: None,
             lane_clone: true,
             lane_clone_skip: Vec::new(),
+            land_via: LandVia::Push,
         }
     }
 
@@ -113,5 +156,19 @@ mod tests {
         assert_eq!(RepoConfig::load(&path).unwrap(), config);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("authority = \"git\""), "{text}");
+        assert!(
+            !text.contains("land_via"),
+            "the default is left out: {text}"
+        );
+
+        let mut pr = config.clone();
+        pr.land_via = LandVia::Pr;
+        pr.save(&path).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("land_via = \"pr\"")
+        );
+        assert_eq!(RepoConfig::load(&path).unwrap(), pr);
     }
 }

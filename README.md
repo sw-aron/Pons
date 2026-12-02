@@ -59,6 +59,16 @@ pons lane scope auth-fix --set 'src/auth/**' 'docs/*.md'            # change it 
 pons approve auth-fix        # a person signs off on changes to [protect] paths in pons.toml
 ```
 
+Protected `main` on GitHub (pull requests and CI required)? Land locally as
+usual and publish through squash-merged pull requests:
+
+```sh
+pons authority --land-via pr  # landing stays local and instant
+pons land                     # on local trunk; lanes can sync onto it
+pons publish --wait           # one PR per landing, squash-merged when CI passes (needs `gh`)
+pons publish --status         # what's waiting: no PR yet, waiting on CI, failed
+```
+
 ## Agents (MCP)
 
 ```sh
