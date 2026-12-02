@@ -28,11 +28,36 @@ export interface FileChange {
   path: string;
   kind: "added" | "modified" | "deleted" | "conflict";
 }
+export interface LaneScope {
+  globs: string[];
+  exclusive: boolean;
+}
+export interface HandoffNote {
+  lane: string;
+  text: string;
+  /** `kind:name[@model]` */
+  actor: string;
+  change_id: string;
+  updated_at: number;
+}
+export type IssueState = "open" | "closed";
+export interface IssueRef {
+  id: number;
+  key: string;
+  number: number | null;
+  title: string;
+  url: string | null;
+  state: IssueState;
+  labels: string[];
+}
 export interface LaneView extends Lane {
   commit_id: string;
   files: FileChange[];
   has_conflict: boolean;
   on_trunk_tip: boolean;
+  scope?: LaneScope | null;
+  note?: HandoffNote | null;
+  issue?: IssueRef | null;
 }
 export type CheckStatus = "pass" | "fail" | "error";
 export interface CheckResult {
@@ -59,6 +84,224 @@ export interface Review extends LaneView {
   require_checks: boolean;
   ready: boolean;
   blockers: string[];
+  out_of_scope?: string[];
+  protected_files?: string[];
+  approval?: Approval | null;
+  secrets?: SecretFinding[];
+  runs?: RunTotals | null;
+}
+export interface Approval {
+  lane: string;
+  change_id: string;
+  commit_id: string;
+  tree_id: string;
+  parent_id: string;
+  actor: Actor;
+  files: string[];
+  created_at: number;
+}
+export interface SecretFinding {
+  path: string;
+  line: number;
+  kind: string;
+  /** First few characters and the length; never the secret. */
+  redacted: string;
+}
+export interface RunTotals {
+  runs: number;
+  fix_runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cost_usd: number | null;
+  runs_without_cost: number;
+  duration_ms: number;
+  agents: string[];
+}
+export interface RunUsage {
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  cost_usd: number | null;
+  num_turns: number | null;
+}
+export interface AgentRunRecord extends RunUsage {
+  id: string;
+  lane: string;
+  change_id: string;
+  agent: string;
+  model: string | null;
+  kind: string;
+  task: string;
+  started_at: number;
+  ended_at: number | null;
+  duration_ms: number | null;
+  exit_code: number | null;
+}
+export interface CostGroup extends RunTotals {
+  /** The lane name, or `agent@model`. */
+  key: string;
+}
+export interface CostReport {
+  lane: string | null;
+  since_days: number | null;
+  total: RunTotals;
+  by_lane: CostGroup[];
+  by_agent: CostGroup[];
+  runs: AgentRunRecord[];
+}
+export interface Checkpoint {
+  commit_id: string;
+  time: number;
+  operation: string;
+  files: FileChange[];
+  summary: string;
+  current: boolean;
+}
+export interface CheckpointList {
+  lane: string;
+  change_id: string;
+  checkpoints: Checkpoint[];
+}
+export interface UndoOutcome {
+  lane: string;
+  change_id: string;
+  restored: string;
+  previous_commit_id: string;
+  commit_id: string;
+  files: FileChange[];
+  has_conflict: boolean;
+}
+export interface QueueEntry {
+  lane: string;
+  position: number;
+  status: "queued" | "failed";
+  reason: string | null;
+  added_at: number;
+  updated_at: number;
+}
+export interface QueueLaneResult {
+  lane: string;
+  landed: boolean;
+  commit_id: string | null;
+  reason: string | null;
+  test: TestOutcome | null;
+}
+export interface QueueRun {
+  results: QueueLaneResult[];
+  queue: QueueEntry[];
+}
+export type PublishState = "unpublished" | "checks_pending" | "checks_failed" | "blocked" | "merged";
+export interface PrRecord {
+  number: number;
+  url: string;
+  branch: string;
+  head_commit: string;
+  state: PublishState;
+  detail?: string | null;
+  merged_commit?: string | null;
+  updated_at: number;
+}
+export interface UnpublishedLanding {
+  change_id: string;
+  lane: string;
+  commit_id: string;
+  intent: string;
+  message: string;
+  state: PublishState;
+  pr: PrRecord | null;
+  issue?: number | null;
+}
+export interface PublishStatus {
+  land_via: LandVia;
+  authority: "git" | "local";
+  remote: string | null;
+  trunk: string;
+  root: string;
+  landings: UnpublishedLanding[];
+  fetch_error: string | null;
+}
+export interface PublishAction {
+  change_id: string;
+  action: "opened_pr" | "pushed_branch" | "checks_pending" | "checks_failed" | "blocked" | "merged";
+  pr_url: string | null;
+  detail: string | null;
+}
+export interface PublishOutcome {
+  actions: PublishAction[];
+  merged: number;
+  done: boolean;
+  waiting: boolean;
+  timed_out: boolean;
+  failed: string | null;
+  status: PublishStatus;
+}
+export type LandVia = "push" | "pr";
+export interface IssueComment {
+  id: number;
+  url: string | null;
+  author: string;
+  body: string;
+  created_at: number;
+}
+export interface Issue {
+  id: number;
+  number: number | null;
+  url: string | null;
+  key: string;
+  title: string;
+  body: string;
+  state: IssueState;
+  labels: string[];
+  milestone: string | null;
+  assignee: string | null;
+  author: string;
+  created_at: number;
+  updated_at: number;
+  pending_sync: boolean;
+  comments: IssueComment[];
+}
+export interface IssueEdit {
+  title?: string | null;
+  body?: string | null;
+  add_labels?: string[];
+  remove_labels?: string[];
+  milestone?: string | null;
+  assignee?: string | null;
+  state?: IssueState | null;
+}
+export interface IssueSyncOutcome {
+  github_repo: string;
+  pulled_new: number;
+  pulled_updated: number;
+  created: { id: number; number: number; url: string }[];
+  pushed_updated: number;
+  pushed_comments: number;
+  errors: string[];
+  cursor: string | null;
+}
+export interface StaleRun {
+  repo: string;
+  lane: string;
+  agent: string;
+  pid: number;
+  version: number;
+}
+/** A secret's metadata. The value never leaves the keychain. */
+export interface SecretInfo {
+  name: string;
+  description?: string | null;
+  global: boolean;
+  repos?: string[];
+  created_at: number;
+  rotated_at?: number | null;
+  version: number;
+  grants?: string[];
+  in_scope: boolean | null;
+  stale_runs: StaleRun[];
 }
 export interface TestOutcome {
   lane: string;
@@ -75,6 +318,8 @@ export interface LandOutcome {
   next_change_id: string;
   pushed_to?: string | null;
   push_error?: string | null;
+  publish_pending?: boolean;
+  issue?: IssueRef | null;
 }
 export interface RemoteStatus {
   authority: "git" | "local";
@@ -84,6 +329,7 @@ export interface RemoteStatus {
   remote_commit_id: string | null;
   ahead: number;
   behind: number;
+  land_via?: LandVia;
 }
 export interface FetchOutcome extends RemoteStatus {
   fast_forwarded: boolean;
@@ -92,6 +338,7 @@ export interface FetchOutcome extends RemoteStatus {
   conflict: string | null;
 }
 export interface TestedLanding {
+  sync?: SyncOutcome;
   test: TestOutcome;
   land: LandOutcome | null;
 }
@@ -108,6 +355,13 @@ export interface Landing {
   intent: string;
   provenance: Provenance;
   landed_at: number;
+  /** PR mode only: whether the remote has it, and its pull request. */
+  published?: boolean | null;
+  publish_state?: PublishState | null;
+  pr_url?: string | null;
+  pr_number?: number | null;
+  publish_detail?: string | null;
+  runs?: RunTotals | null;
 }
 export interface WhyHunk {
   start_line: number;
@@ -152,6 +406,15 @@ export interface AgentRun {
   started_at: number;
   running: boolean;
   exit_code: number | null;
+  id?: string;
+  kind?: string;
+  change_id?: string | null;
+  ended_at?: number | null;
+  duration_ms?: number | null;
+  usage?: RunUsage | null;
+  recorded?: boolean;
+  scope?: string[];
+  secrets?: { name: string; version: number }[];
 }
 export interface AgentLog extends AgentRun {
   output: string;
@@ -197,13 +460,62 @@ export const api = {
 
   lanes: (repo: string) => request<LaneView[]>(repo, "lanes"),
   review: (repo: string, lane: string) => request<Review>(repo, "review", { lane }),
-  laneNew: async (repo: string, name: string, intent: string) =>
-    request<LaneView>(repo, "lane_new", { name, intent, actor: await call<string>("whoami"), thread: null }),
+  whoami: () => call<string>("whoami"),
+  laneNew: async (repo: string, name: string, intent: string, opts: { scope?: string[]; exclusive?: boolean; issue?: string | null } = {}) =>
+    request<LaneView>(repo, "lane_new", {
+      name, intent, actor: await call<string>("whoami"), thread: null,
+      scope: opts.scope ?? [], exclusive: opts.exclusive ?? false, issue: opts.issue ?? null,
+    }),
+  laneScope: (repo: string, lane: string, change: { set?: string[] | null; clear?: boolean; exclusive?: boolean | null }) =>
+    request<LaneView>(repo, "lane_scope", { lane, set: change.set ?? null, clear: change.clear ?? false, exclusive: change.exclusive ?? null }),
+  /** Human-only: call only from a click, after a confirmation. */
+  approve: (repo: string, lane: string) => call<Approval>("approve", { repo, lane, confirm_human: true }),
+  note: (repo: string, lane: string) => request<HandoffNote | null>(repo, "note", { lane }),
+  noteSet: async (repo: string, lane: string, text: string) =>
+    request<HandoffNote | null>(repo, "note", { lane, text, clear: false, actor: await call<string>("whoami") }),
+  noteClear: (repo: string, lane: string) => request<null>(repo, "note", { lane, clear: true }),
+  checkpoints: (repo: string, lane: string) => request<CheckpointList>(repo, "checkpoints", { lane }),
+  undo: (repo: string, lane: string, to: string | null) => request<UndoOutcome>(repo, "undo", { lane, to }),
+  scan: (repo: string, lane: string) =>
+    request<{ lane: string; commit_id: string; findings: SecretFinding[]; allowed: SecretFinding[] }[]>(repo, "scan", { lane }),
+
+  queue: (repo: string) => request<QueueEntry[]>(repo, "queue_list"),
+  queueAdd: (repo: string, lanes: string[]) => request<QueueEntry[]>(repo, "queue_add", { lanes }),
+  queueRemove: (repo: string, lane: string) => request<QueueEntry[]>(repo, "queue_remove", { lane }),
+  queueRun: (repo: string) => call<QueueRun>("queue_run", { repo }),
+
+  cost: (repo: string, lane: string | null = null, sinceDays: number | null = null) =>
+    request<CostReport>(repo, "cost", { lane, since_days: sinceDays }),
+
+  publishStatus: (repo: string, fetch = false) => request<PublishStatus>(repo, "publish_status", { fetch }),
+  publish: (repo: string, wait: boolean) => call<PublishOutcome>("publish", { repo, wait }),
+
+  issues: (repo: string, state: IssueState | null, label: string | null = null, milestone: string | null = null) =>
+    request<Issue[]>(repo, "issue_list", { state, label, milestone }),
+  issue: (repo: string, issue: string) => request<Issue>(repo, "issue_show", { issue }),
+  issueNew: async (repo: string, title: string, body: string, labels: string[], milestone: string | null, assignee: string | null) =>
+    request<Issue>(repo, "issue_new", { title, body, labels, milestone, assignee, author: await call<string>("whoami") }),
+  issueEdit: (repo: string, issue: string, edit: IssueEdit) => request<Issue>(repo, "issue_edit", { issue, edit }),
+  issueComment: async (repo: string, issue: string, body: string) =>
+    request<Issue>(repo, "issue_comment", { issue, body, author: await call<string>("whoami") }),
+  issueSync: (repo: string) => call<IssueSyncOutcome>("issue_sync", { repo }),
+
+  secrets: (repo: string | null) => call<SecretInfo[]>("secret_list", { repo }),
+  /** The value goes to the keychain once; nothing returns it. */
+  secretSet: (name: string, value: string, repo: string | null, global: boolean, description: string | null) =>
+    call<SecretInfo>("secret_set", { name, value, repo, global, description }),
+  secretRotate: (name: string, value: string) => call<SecretInfo>("secret_rotate", { name, value }),
+  secretRemove: (name: string) => call<boolean>("secret_remove", { name }),
+  /** Human-only: call only from a click, after a confirmation. */
+  secretGrant: (name: string, to: string) => call<SecretInfo>("secret_grant", { name, to, confirm_human: true }),
+  secretRevoke: (name: string, from: string) => call<SecretInfo>("secret_revoke", { name, from }),
+  openUrl: (url: string) => (inTauri ? call<void>("open_url", { url }) : Promise.resolve(void window.open(url, "_blank"))),
   describe: (repo: string, lane: string, intent: string) =>
     request<LaneView>(repo, "lane_describe", { lane, intent }),
   laneRemove: (repo: string, lane: string) => request<unknown>(repo, "lane_remove", { lane }),
   sync: (repo: string, lane: string | null) => request<SyncOutcome>(repo, "sync", { lane }),
-  land: (repo: string, lane: string) => request<LandOutcome>(repo, "land", { lane }),
+  land: (repo: string, lane: string, allowSecrets: string[] = []) =>
+    request<LandOutcome>(repo, "land", { lane, allow_secrets: allowSecrets }),
   log: (repo: string, limit = 100) => request<Landing[]>(repo, "log", { limit }),
   why: (repo: string, path: string, lane: string | null) =>
     request<WhyOutcome>(repo, "why", { path, line: null, lane }),
@@ -213,11 +525,15 @@ export const api = {
   fetch: (repo: string) => request<FetchOutcome>(repo, "fetch"),
   push: (repo: string) => request<{ remote: string; pushed: boolean; commit_id: string }>(repo, "push"),
   test: (repo: string, lane: string) => call<TestOutcome>("test", { repo, lane }),
-  landTested: (repo: string, lane: string) => call<TestedLanding>("land_tested", { repo, lane }),
+  landTested: (repo: string, lane: string, allowSecrets: string[] = []) =>
+    call<TestedLanding>("land_tested", { repo, lane, allow_secrets: allowSecrets }),
 
   agents: (repo: string | null) => call<AgentRun[]>("agents", { repo }),
-  agentStart: (repo: string, lane: string, task: string, agent: string, model: string | null) =>
-    call<AgentRun>("agent_start", { repo, lane, task, agent, model }),
+  agentStart: (repo: string, lane: string, task: string, agent: string, model: string | null,
+    opts: { scope?: string[]; exclusive?: boolean; issue?: string | null } = {}) =>
+    call<AgentRun>("agent_start", {
+      repo, lane, task, agent, model, scope: opts.scope ?? [], exclusive: opts.exclusive ?? false, issue: opts.issue ?? null,
+    }),
   agentLog: (repo: string, lane: string) => call<AgentLog>("agent_log", { repo, lane }),
   agentStop: (repo: string, lane: string) => call<AgentRun>("agent_stop", { repo, lane }),
 };
@@ -247,6 +563,34 @@ export function timeAgo(unixSeconds: number): string {
   if (s < 3600) return `${Math.floor(s / 60)}m ago`;
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return `${Math.floor(s / 86400)}d ago`;
+}
+
+/** "$0.42, 38k tokens, 6 min" (a `+` after the cost when some runs reported tokens only). */
+export function costLine(t: RunTotals | null | undefined): string {
+  if (!t || !t.runs) return "no agent runs";
+  const parts: string[] = [];
+  if (t.cost_usd !== null) parts.push(`$${t.cost_usd.toFixed(2)}${t.runs_without_cost ? "+" : ""}`);
+  parts.push(`${tokens(t.total_tokens)} tokens`);
+  parts.push(duration(t.duration_ms));
+  return parts.join(", ");
+}
+
+export function tokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(n);
+}
+
+export function duration(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  return `${(s / 3600).toFixed(1)} h`;
+}
+
+/** Split "a, b\nc" into globs or labels. */
+export function splitList(text: string): string[] {
+  return text.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
 }
 
 export function slug(text: string): string {

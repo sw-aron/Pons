@@ -426,3 +426,25 @@ table.plain tr:last-child td { border-bottom: 0; }
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.3);
 }
 .modal p { margin: 0; line-height: 1.5; }
+
+/* M5 lane panels */
+.note-card { border-color: var(--acc-border); }
+.note-card .card-head { background: var(--acc-softer); border-radius: 10px 10px 0 0; }
+.note-text { white-space: pre-wrap; user-select: text; line-height: 1.5; }
+.acc-text { color: var(--acc-text); }
+.scope-editor { flex-basis: 100%; margin-top: 4px; }
+.cost-line { margin-top: 6px; }
+.clickable-title { cursor: pointer; user-select: none; }
+.modal p { white-space: pre-wrap; }
+.chip-x { cursor: pointer; opacity: 0.55; font-size: 10px; }
+.chip-x:hover { opacity: 1; }
+.chip-input { height: 20px; width: 90px; font-size: 11.5px; border-radius: 999px; padding: 0 8px; }
+
+/* Cost */
+.stat-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.stat { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; min-width: 0; }
+.stat-value { font-size: 22px; font-weight: 600; margin: 2px 0; font-variant-numeric: tabular-nums; }
+.bar { height: 4px; border-radius: 2px; background: var(--bg-raised); margin: 5px 0 4px; overflow: hidden; }
+.bar > div { height: 100%; background: var(--acc); border-radius: 2px; }
+.secret-row { padding: 12px 14px; border-top: 1px solid var(--border); }
+.card-head + .secret-row { border-top: 0; }

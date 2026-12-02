@@ -1,7 +1,10 @@
 // A sample repo for running the UI in a plain browser (no Tauri). Only used
 // when `inTauri` is false.
 
-import type { AgentRun, Asset, Landing, LaneView, Review, WhyOutcome } from "./api";
+import type {
+  AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
+  PublishStatus, QueueEntry, Review, RunTotals, SecretInfo, WhyOutcome,
+} from "./api";
 
 const now = Math.floor(Date.now() / 1000);
 const REPO = "/Users/you/code/demo";
@@ -26,6 +29,15 @@ const lanes: LaneView[] = [
     ],
     has_conflict: false,
     on_trunk_tip: true,
+    scope: { globs: ["src/auth/**"], exclusive: true },
+    note: {
+      lane: "auth-refresh",
+      text: "Refresh now shares one in-flight request. Done: the fix and a test for two concurrent refreshes.\nNext: the logout path still races; left a TODO in session.ts. pons.toml change needs your approval.",
+      actor: "agent:claude@claude-opus-5-5",
+      change_id: "zrrkxvylplulmnop",
+      updated_at: now - 240,
+    },
+    issue: { id: 3, key: "#42", number: 42, title: "Token refresh races across tabs", url: "https://github.com/you/demo/issues/42", state: "open", labels: ["type: bug", "P1: high"] },
   },
   {
     name: "docs-setup",
@@ -36,9 +48,12 @@ const lanes: LaneView[] = [
     status: "open",
     created_at: now - 7200,
     commit_id: "b014549f352f0000",
-    files: [{ path: "README.md", kind: "modified" }],
+    files: [{ path: "README.md", kind: "modified" }, { path: "docs/setup.md", kind: "added" }],
     has_conflict: false,
     on_trunk_tip: false,
+    scope: null,
+    note: null,
+    issue: null,
   },
   {
     name: "parser-edge",
@@ -49,9 +64,12 @@ const lanes: LaneView[] = [
     status: "open",
     created_at: now - 300,
     commit_id: "1f8cc65368bf1111",
-    files: [{ path: "src/config/parse.ts", kind: "conflict" }],
+    files: [{ path: "src/config/parse.ts", kind: "conflict" }, { path: "src/auth/session.ts", kind: "modified" }],
     has_conflict: true,
     on_trunk_tip: true,
+    scope: { globs: ["src/config/**"], exclusive: false },
+    note: null,
+    issue: { id: 5, key: "L5", number: null, title: "Config parser crashes on empty input", url: null, state: "open", labels: ["type: bug"] },
   },
 ];
 
@@ -89,8 +107,60 @@ new file mode 100644
 +
 `;
 
+function totals(runs: AgentRunRecord[]): RunTotals {
+  const t: RunTotals = {
+    runs: 0, fix_runs: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+    total_tokens: 0, cost_usd: null, runs_without_cost: 0, duration_ms: 0, agents: [],
+  };
+  for (const r of runs) {
+    t.runs++;
+    if (r.kind === "fix") t.fix_runs++;
+    t.input_tokens += r.input_tokens ?? 0;
+    t.output_tokens += r.output_tokens ?? 0;
+    t.cache_read_tokens += r.cache_read_tokens ?? 0;
+    t.cache_write_tokens += r.cache_write_tokens ?? 0;
+    t.total_tokens += (r.input_tokens ?? 0) + (r.output_tokens ?? 0) + (r.cache_read_tokens ?? 0) + (r.cache_write_tokens ?? 0);
+    if (r.cost_usd !== null) t.cost_usd = (t.cost_usd ?? 0) + r.cost_usd;
+    else if (r.input_tokens !== null) t.runs_without_cost++;
+    t.duration_ms += r.duration_ms ?? 0;
+    const label = r.model ? `${r.agent}@${r.model}` : r.agent;
+    if (!t.agents.includes(label)) t.agents.push(label);
+  }
+  return t;
+}
+
+const run = (id: string, lane: string, change: string, agent: string, model: string | null, kind: string, task: string,
+  ago: number, mins: number, inTok: number, outTok: number, cache: number, cost: number | null): AgentRunRecord => ({
+  id, lane, change_id: change, agent, model, kind, task, started_at: now - ago, ended_at: now - ago + mins * 60,
+  duration_ms: mins * 60000, exit_code: 0, input_tokens: inTok, output_tokens: outTok, cache_read_tokens: cache,
+  cache_write_tokens: Math.round(cache / 10), cost_usd: cost, num_turns: Math.round(mins * 2),
+});
+
+const runs: AgentRunRecord[] = [
+  run("r1", "auth-cache", "mxnlutxsvlrp", "claude", "claude-opus-5-5", "task", "Cache the session lookup per request", 90000, 9, 21000, 6400, 180000, 0.61),
+  run("r2", "ci", "olturlyntzmk", "codex", "gpt-6", "task", "Run tests on every push", 175000, 4, 12000, 3100, 40000, null),
+  run("r3", "auth-refresh", "zrrkxvylplulmnop", "claude", "claude-opus-5-5", "task", "Fix the token refresh race when two tabs refresh at once", 1800, 6, 18000, 5200, 140000, 0.42),
+  run("r4", "auth-refresh", "zrrkxvylplulmnop", "claude", "claude-sonnet-5-5", "fix", "Fix failing check: tests", 900, 2, 7000, 1500, 52000, 0.08),
+  run("r5", "parser-edge", "qwerpoiuasdfzxcv", "codex", "gpt-6", "task", "Handle empty input in the config parser", 300, 5, 15000, 2800, 60000, null),
+];
+
+const approvals: Record<string, boolean> = {};
+
 function review(lane: string): Review {
   const view = lanes.find((l) => l.name === lane) ?? lanes[0];
+  const rules = view.name === "auth-refresh"
+    ? { out_of_scope: [], protected_files: ["pons.toml"] }
+    : view.name === "parser-edge"
+      ? { out_of_scope: ["src/auth/session.ts"], protected_files: [] }
+      : { out_of_scope: [], protected_files: [] };
+  const approval = approvals[view.name]
+    ? { lane: view.name, change_id: view.change_id, commit_id: view.commit_id, tree_id: "t", parent_id: "p", actor: you, files: rules.protected_files, created_at: now - 5 }
+    : null;
+  const secrets = view.name === "docs-setup"
+    ? [{ path: "docs/setup.md", line: 14, kind: "Stripe secret key", redacted: "sk_live…32 chars" },
+       { path: "docs/setup.md", line: 22, kind: "password assignment", redacted: "pass…18 chars" }]
+    : [];
+  const laneRuns = runs.filter((r) => r.change_id === view.change_id);
   const blocked = view.has_conflict || !view.on_trunk_tip;
   return {
     ...view,
@@ -115,25 +185,123 @@ function review(lane: string): Review {
         : [],
     configured_checks: ["tests", "tester"],
     require_checks: true,
-    ready: !blocked && view.name === "auth-refresh",
-    blockers: view.has_conflict
+    ...rules,
+    approval,
+    secrets,
+    runs: laneRuns.length ? totals(laneRuns) : null,
+    ready: !blocked && view.name === "auth-refresh" && !!approval,
+    blockers: [
+      ...(rules.out_of_scope.length ? [`out of scope (${view.scope?.globs.join(", ")}): ${rules.out_of_scope.join(", ")}`] : []),
+      ...(rules.protected_files.length && !approval ? [`needs human approval: ${rules.protected_files.join(", ")}; a human runs \`pons approve ${view.name}\``] : []),
+      ...(secrets.length ? ["possible secrets: docs/setup.md:14 (Stripe secret key), docs/setup.md:22 (password assignment)"] : []),
+    ].concat(view.has_conflict
       ? ["has conflicts to resolve"]
       : !view.on_trunk_tip
         ? ["behind trunk; run `pons sync docs-setup` then `pons test docs-setup`"]
         : view.name === "auth-refresh"
           ? []
-          : ["checks not passed: tests (not run), tester (not run)"],
+          : ["checks not passed: tests (not run), tester (not run)"]),
   };
 }
 
 const landings: Landing[] = [
+  { change_id: "pqmzvnwotrsk", lane: "rate-limit", commit_id: "9d1e7c02aa41", intent: "Rate-limit the login endpoint",
+    provenance: { actor: claude, thread: "t3code:thread/77ce10" }, landed_at: now - 1200,
+    published: false, publish_state: "checks_pending", pr_url: "https://github.com/you/demo/pull/58", pr_number: 58, publish_detail: null },
   { change_id: "lskznypqrlns", lane: "greeting", commit_id: "3ca50cee9eb3", intent: "Add a greeting line",
-    provenance: { actor: you, thread: null }, landed_at: now - 3600 },
+    provenance: { actor: you, thread: null }, landed_at: now - 3600,
+    published: false, publish_state: "unpublished", pr_url: null, pr_number: null, publish_detail: null },
   { change_id: "mxnlutxsvlrp", lane: "auth-cache", commit_id: "fc38cc1ab2d4", intent: "Cache the session lookup per request",
-    provenance: { actor: claude, thread: "t3code:thread/41ab09" }, landed_at: now - 86400 },
+    provenance: { actor: claude, thread: "t3code:thread/41ab09" }, landed_at: now - 86400,
+    published: true, publish_state: "merged", pr_url: "https://github.com/you/demo/pull/55", pr_number: 55, publish_detail: null },
   { change_id: "olturlyntzmk", lane: "ci", commit_id: "a1e644d72cf2", intent: "Run tests on every push",
-    provenance: { actor: codex, thread: null }, landed_at: now - 172800 },
+    provenance: { actor: codex, thread: null }, landed_at: now - 172800,
+    published: true, publish_state: null, pr_url: null, pr_number: null, publish_detail: null },
 ];
+
+let queue: QueueEntry[] = [
+  { lane: "auth-refresh", position: 1, status: "queued", reason: null, added_at: now - 400, updated_at: now - 400 },
+  { lane: "parser-edge", position: 2, status: "failed", reason: "lane \"parser-edge\" conflicts with trunk after syncing; resolve the conflicts in the lane, then land again", added_at: now - 900, updated_at: now - 200 },
+];
+
+function publishStatus(): PublishStatus {
+  return {
+    land_via: "pr", authority: "git", remote: "origin", trunk: "main", root: REPO, fetch_error: null,
+    landings: [
+      { change_id: "pqmzvnwotrsk", lane: "rate-limit", commit_id: "9d1e7c02aa41", intent: "Rate-limit the login endpoint",
+        message: "Rate-limit the login endpoint", state: "checks_pending", issue: 51,
+        pr: { number: 58, url: "https://github.com/you/demo/pull/58", branch: "pons/rate-limit-pqmzvnwo", head_commit: "9d1e7c02aa41", state: "checks_pending", updated_at: now - 60 } },
+      { change_id: "lskznypqrlns", lane: "greeting", commit_id: "3ca50cee9eb3", intent: "Add a greeting line",
+        message: "Add a greeting line", state: "unpublished", pr: null },
+    ],
+  };
+}
+
+let nextIssue = 7;
+const issues: Issue[] = [
+  { id: 3, number: 42, url: "https://github.com/you/demo/issues/42", key: "#42", title: "Token refresh races across tabs",
+    body: "Two tabs refreshing at the same moment both write a token; the older one can win and log the user out.\n\nRepro: open two tabs, wait for expiry.",
+    state: "open", labels: ["type: bug", "P1: high"], milestone: "M2", assignee: "you", author: "human:you",
+    created_at: now - 260000, updated_at: now - 1800, pending_sync: false,
+    comments: [
+      { id: 1, url: "https://github.com/you/demo/issues/42#issuecomment-1", author: "human:sam", body: "Seeing this daily on staging.", created_at: now - 200000 },
+      { id: 2, url: null, author: "agent:claude@claude-opus-5-5", body: "Working on it in lane auth-refresh.", created_at: now - 1700 },
+    ] },
+  { id: 4, number: 51, url: "https://github.com/you/demo/issues/51", key: "#51", title: "Rate-limit the login endpoint",
+    body: "Brute force protection: 10 attempts per minute per IP.", state: "open", labels: ["type: feature", "area: auth"],
+    milestone: "M2", assignee: null, author: "human:you", created_at: now - 400000, updated_at: now - 1200, pending_sync: false, comments: [] },
+  { id: 5, number: null, url: null, key: "L5", title: "Config parser crashes on empty input",
+    body: "`parse(\"\")` throws instead of returning defaults.", state: "open", labels: ["type: bug"], milestone: null, assignee: null,
+    author: "agent:codex@gpt-6", created_at: now - 3000, updated_at: now - 3000, pending_sync: true, comments: [] },
+  { id: 6, number: 39, url: "https://github.com/you/demo/issues/39", key: "#39", title: "Document local setup",
+    body: "", state: "closed", labels: ["type: docs"], milestone: "M1", assignee: null, author: "human:you",
+    created_at: now - 900000, updated_at: now - 86400, pending_sync: false, comments: [] },
+];
+
+function findIssue(sel: unknown): Issue {
+  const key = String(sel);
+  const i = issues.find((x) => x.key === key || String(x.number) === key.replace(/^#/, "") || `L${x.id}` === key);
+  if (!i) throw `no issue ${key}`;
+  return i;
+}
+
+function costReport(sinceDays: number | null): CostReport {
+  const list = runs.filter((r) => sinceDays === null || r.started_at >= now - sinceDays * 86400).sort((a, b) => a.started_at - b.started_at);
+  const group = (key: (r: AgentRunRecord) => string): CostGroup[] => {
+    const m = new Map<string, AgentRunRecord[]>();
+    for (const r of list) m.set(key(r), [...(m.get(key(r)) ?? []), r]);
+    return [...m.entries()].map(([k, rs]) => ({ key: k, ...totals(rs) })).sort((a, b) => (b.cost_usd ?? 0) - (a.cost_usd ?? 0));
+  };
+  return {
+    lane: null, since_days: sinceDays, total: totals(list), runs: list,
+    by_lane: group((r) => r.lane), by_agent: group((r) => (r.model ? `${r.agent}@${r.model}` : r.agent)),
+  };
+}
+
+function checkpoints(lane: string): CheckpointList {
+  const view = lanes.find((l) => l.name === lane) ?? lanes[0];
+  return {
+    lane, change_id: view.change_id,
+    checkpoints: [
+      { commit_id: view.commit_id, time: now - 120, operation: `pons: snapshot ${lane}`, files: view.files, summary: "src/auth/refresh.test.ts added", current: true },
+      { commit_id: "a8c1f00d93e2", time: now - 600, operation: `pons: snapshot ${lane}`, files: view.files.slice(0, 1), summary: "src/auth/refresh.ts modified (+8 −3)", current: false },
+      { commit_id: "4b2e9a17c0d5", time: now - 1500, operation: `pons: snapshot ${lane}`, files: view.files.slice(0, 1), summary: "src/auth/refresh.ts modified (+2)", current: false },
+      { commit_id: "e01c7d3b5f68", time: now - 1800, operation: `pons: lane new ${lane}`, files: [], summary: "started from trunk", current: false },
+    ],
+  };
+}
+
+const secrets: SecretInfo[] = [
+  { name: "STRIPE_KEY", description: "Test-mode key for checkout tests", global: false, repos: [REPO], created_at: now - 600000,
+    rotated_at: now - 7200, version: 3, grants: ["agent:claude", "lane:payments"], in_scope: null,
+    stale_runs: [{ repo: REPO, lane: "parser-edge", agent: "codex", pid: 4242, version: 2 }] },
+  { name: "DATABASE_URL", description: null, global: false, repos: [REPO, "/Users/you/code/flowform"], created_at: now - 900000,
+    rotated_at: null, version: 1, grants: ["all-agents"], in_scope: null, stale_runs: [] },
+  { name: "OPENAI_API_KEY", description: "For the eval harness", global: true, repos: [], created_at: now - 100000,
+    rotated_at: null, version: 1, grants: [], in_scope: null, stale_runs: [] },
+];
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const why: WhyOutcome = {
   path: "src/auth/refresh.ts",
@@ -184,6 +352,7 @@ const files = [
 export async function mock(command: string, args: Record<string, unknown>): Promise<unknown> {
   await Promise.resolve();
   const req = (args.request ?? {}) as { method?: string; params?: Record<string, unknown> };
+  const p = req.params ?? {};
   switch (command) {
     case "repos":
       return [
@@ -201,7 +370,67 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "whoami":
       return "human:you";
     case "test":
+      await sleep(1200);
       return { lane: args.lane, commit_id: "6007ef09", config_source: "trunk", results: review(String(args.lane)).checks, passed: true };
+    case "approve":
+      if (args.confirm_human !== true) throw "approving protected changes needs confirm_human";
+      approvals[String(args.lane)] = true;
+      return review(String(args.lane)).approval;
+    case "queue_run": {
+      await sleep(2500);
+      const results = queue.filter((q) => q.status === "queued").map((q) => ({
+        lane: q.lane, landed: true, commit_id: "c0ffee1234abcd", reason: null,
+        test: { lane: q.lane, commit_id: "c0ffee12", config_source: "trunk", results: review(q.lane).checks, passed: true },
+      }));
+      queue = queue.filter((q) => q.status !== "queued");
+      return { results, queue };
+    }
+    case "publish":
+      await sleep(args.wait ? 4000 : 1500);
+      return {
+        actions: [
+          { change_id: "pqmzvnwotrsk", action: args.wait ? "merged" : "checks_pending", pr_url: "https://github.com/you/demo/pull/58", detail: null },
+          { change_id: "lskznypqrlns", action: "opened_pr", pr_url: "https://github.com/you/demo/pull/59", detail: null },
+        ],
+        merged: args.wait ? 1 : 0, done: false, waiting: true, timed_out: false, failed: null, status: publishStatus(),
+      };
+    case "issue_sync":
+      await sleep(1500);
+      for (const i of issues) if (i.pending_sync) { i.pending_sync = false; i.number = 60; i.key = "#60"; i.url = "https://github.com/you/demo/issues/60"; }
+      return { github_repo: "you/demo", pulled_new: 0, pulled_updated: 1, created: [{ id: 5, number: 60, url: "https://github.com/you/demo/issues/60" }], pushed_updated: 0, pushed_comments: 1, errors: [], cursor: null };
+    case "agent_start":
+      return { ...agents[0], lane: args.lane, task: args.task, agent: args.agent, running: true };
+    case "secret_list":
+      return secrets.map((s) => ({ ...s, in_scope: args.repo ? s.global || (s.repos ?? []).includes(String(args.repo)) : null }));
+    case "secret_set": {
+      const existing = secrets.find((s) => s.name === args.name);
+      if (existing) { existing.version++; existing.rotated_at = now; return existing; }
+      const s: SecretInfo = { name: String(args.name), description: (args.description as string) ?? null, global: !!args.global,
+        repos: args.global ? [] : [String(args.repo)], created_at: Math.floor(Date.now() / 1000), rotated_at: null, version: 1, grants: [], in_scope: null, stale_runs: [] };
+      secrets.push(s);
+      return s;
+    }
+    case "secret_rotate": {
+      const s = secrets.find((x) => x.name === args.name)!;
+      s.version++; s.rotated_at = Math.floor(Date.now() / 1000);
+      return s;
+    }
+    case "secret_remove": {
+      const i = secrets.findIndex((x) => x.name === args.name);
+      if (i >= 0) secrets.splice(i, 1);
+      return i >= 0;
+    }
+    case "secret_grant": {
+      if (args.confirm_human !== true) throw "granting a secret needs confirm_human";
+      const s = secrets.find((x) => x.name === args.name)!;
+      s.grants = [...(s.grants ?? []).filter((g) => g !== args.to), String(args.to)];
+      return s;
+    }
+    case "secret_revoke": {
+      const s = secrets.find((x) => x.name === args.name)!;
+      s.grants = (s.grants ?? []).filter((g) => g !== args.from);
+      return s;
+    }
     case "pons":
       switch (req.method) {
         case "lanes":
@@ -209,13 +438,84 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
         case "review":
           return review(String(req.params?.lane));
         case "log":
-          return landings;
+          return landings.map((l) => {
+            const rs = runs.filter((r) => r.change_id === l.change_id);
+            return { ...l, runs: rs.length ? totals(rs) : null };
+          });
         case "why":
           return { ...why, path: String(req.params?.path) };
         case "authority":
-          return { authority: "git", remote: "origin", trunk: "main", trunk_commit_id: "791b9b985751", remote_commit_id: "791b9b985751", ahead: 0, behind: 0 };
+          return { authority: "git", remote: "origin", trunk: "main", trunk_commit_id: "791b9b985751", remote_commit_id: "791b9b985751", ahead: 2, behind: 0, land_via: "pr" };
         case "files":
           return { revision: "trunk", commit_id: "791b9b98", files };
+        case "lane_new":
+          return lanes[0];
+        case "lane_scope": {
+          const lane = lanes.find((l) => l.name === p.lane)!;
+          lane.scope = p.clear ? null : { globs: (p.set as string[]) ?? lane.scope?.globs ?? [], exclusive: (p.exclusive as boolean) ?? lane.scope?.exclusive ?? false };
+          return lane;
+        }
+        case "note": {
+          const lane = lanes.find((l) => l.name === p.lane)!;
+          if (p.clear) lane.note = null;
+          else if (typeof p.text === "string")
+            lane.note = { lane: lane.name, text: p.text, actor: String(p.actor), change_id: lane.change_id, updated_at: Math.floor(Date.now() / 1000) };
+          return lane.note ?? null;
+        }
+        case "checkpoints":
+          return checkpoints(String(p.lane));
+        case "undo":
+          return { lane: p.lane, change_id: "x", restored: p.to ?? "a8c1f00d93e2", previous_commit_id: "6007ef098bbb", commit_id: "77aa00bb11cc", files: [], has_conflict: false };
+        case "scan":
+          return [{ lane: p.lane, commit_id: "6007ef09", findings: review(String(p.lane)).secrets, allowed: [] }];
+        case "land":
+          return { lane: p.lane, change_id: "x", commit_id: "5e5e5e5e5e5e", trunk: "main", next_change_id: "y", publish_pending: true };
+        case "queue_list":
+          return queue;
+        case "queue_add":
+          for (const lane of p.lanes as string[]) {
+            const q = queue.find((e) => e.lane === lane);
+            if (q) { q.status = "queued"; q.reason = null; }
+            else queue.push({ lane, position: queue.length + 1, status: "queued", reason: null, added_at: now, updated_at: now });
+          }
+          return queue;
+        case "queue_remove":
+          queue = queue.filter((q) => q.lane !== p.lane);
+          return queue;
+        case "cost":
+          return costReport((p.since_days as number | null) ?? null);
+        case "publish_status":
+          if (p.fetch) await sleep(800);
+          return publishStatus();
+        case "issue_list":
+          return issues
+            .filter((i) => (!p.state || i.state === p.state) && (!p.label || i.labels.includes(String(p.label))) && (!p.milestone || i.milestone === p.milestone))
+            .sort((a, b) => (a.state === b.state ? b.updated_at - a.updated_at : a.state === "open" ? -1 : 1));
+        case "issue_show":
+          return findIssue(p.issue);
+        case "issue_new": {
+          const id = nextIssue++;
+          const i: Issue = { id, number: null, url: null, key: `L${id}`, title: String(p.title), body: String(p.body ?? ""), state: "open",
+            labels: (p.labels as string[]) ?? [], milestone: (p.milestone as string) ?? null, assignee: (p.assignee as string) ?? null,
+            author: String(p.author), created_at: Math.floor(Date.now() / 1000), updated_at: Math.floor(Date.now() / 1000), pending_sync: true, comments: [] };
+          issues.push(i);
+          return i;
+        }
+        case "issue_edit": {
+          const i = findIssue(p.issue);
+          const e = p.edit as IssueEdit;
+          if (e.state) i.state = e.state;
+          if (e.title) i.title = e.title;
+          i.labels = [...i.labels.filter((l) => !(e.remove_labels ?? []).includes(l)), ...(e.add_labels ?? []).filter((l) => !i.labels.includes(l))];
+          i.pending_sync = true;
+          return i;
+        }
+        case "issue_comment": {
+          const i = findIssue(p.issue);
+          i.comments.push({ id: Date.now(), url: null, author: String(p.author), body: String(p.body), created_at: Math.floor(Date.now() / 1000) });
+          i.pending_sync = true;
+          return i;
+        }
         default:
           throw `The sample repo doesn't support "${req.method}" in the browser preview.`;
       }

@@ -3,9 +3,10 @@
 // output is shown too.
 
 import { useState } from "react";
-import { api, actorLabel, isAgent, short, timeAgo, type AgentRun, type TestOutcome } from "../api";
+import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentRun, type TestOutcome } from "../api";
 import type { Go } from "../App";
-import { CheckList, confirmDialog, DiffView, Empty, ErrorBox, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { CheckList, confirmDialog, DiffView, Empty, ErrorBox, IssueChips, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { Checkpoints, findingKey, NoteCard, RulesPanel, ScopeChip, SecretFindings } from "./LanePanels";
 
 export function LaneView(props: {
   repo: string;
@@ -20,6 +21,8 @@ export function LaneView(props: {
   const [notice, setNotice] = useState<string | null>(null);
   const [test, setTest] = useState<TestOutcome | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
+  const [waived, setWaived] = useState<string[]>([]);
+  const queue = usePoll(() => api.queue(repo), [repo], 10000);
 
   const r = review.data;
   const repoName = repo.split("/").pop();
@@ -43,27 +46,39 @@ export function LaneView(props: {
   const doLand = (withChecks: boolean) =>
     action.run(withChecks ? "land-test" : "land", async () => {
       setNotice(null);
+      const allow = waived.filter((k) => (r?.secrets ?? []).some((f) => findingKey(f) === k));
       if (withChecks) {
-        const out = await api.landTested(repo, lane);
+        const out = await api.landTested(repo, lane, allow);
         setTest(out.test);
         setNotice(
           out.land
             ? `Landed on ${out.land.trunk} at ${short(out.land.commit_id, 10)}` +
                 (out.land.pushed_to ? ` and pushed to ${out.land.pushed_to}` : "") +
-                (out.land.push_error ? `, but NOT pushed: ${out.land.push_error}` : "") + "."
+                (out.land.push_error ? `, but NOT pushed: ${out.land.push_error}` : "") +
+                (out.land.publish_pending ? ". Waiting to be published through a pull request" : "") +
+                (out.land.issue ? `. ${out.land.issue.key} updated` : "") + "."
             : "Not landed: some checks didn't pass.",
         );
       } else {
-        const out = await api.land(repo, lane);
+        const out = await api.land(repo, lane, allow);
         setTest(null);
         setNotice(
           `Landed on ${out.trunk} at ${short(out.commit_id, 10)}` +
             (out.pushed_to ? ` and pushed to ${out.pushed_to}` : "") +
             (out.push_error ? `, but NOT pushed: ${out.push_error}` : "") +
+            (out.publish_pending ? ". Waiting to be published through a pull request" : "") +
+            (out.issue ? `. ${out.issue.key} updated` : "") +
             ". The lane continues with a fresh change.",
         );
       }
+      setWaived([]);
       await after();
+    });
+  const doQueue = () =>
+    action.run("queue", async () => {
+      await api.queueAdd(repo, [lane]);
+      await queue.reload();
+      setNotice("Added to the landing queue. Run it from the repo's Landing tab.");
     });
   const doRemove = async () => {
     if (!(await confirmDialog(`Remove lane "${lane}"? Its working copy is deleted and unlanded work is dropped.`, "Remove"))) return;
@@ -98,6 +113,12 @@ export function LaneView(props: {
 
   const busy = action.busy;
   const canLand = r.files.length > 0 && !r.has_conflict;
+  const queued = (queue.data ?? []).find((q) => q.lane === lane);
+  const panelBlocker = (b: string) =>
+    (b.startsWith("out of scope") && (r.out_of_scope ?? []).length > 0) ||
+    (b.startsWith("needs human approval") && (r.protected_files ?? []).length > 0) ||
+    (b.startsWith("possible secrets") && (r.secrets ?? []).length > 0);
+  const blockers = r.blockers.filter((b) => !panelBlocker(b));
 
   return (
     <>
@@ -135,8 +156,24 @@ export function LaneView(props: {
             {r.provenance.thread && <span className="chip mono" title="Conversation that produced this change">{r.provenance.thread}</span>}
             <span className="chip mono" title={r.change_id}>change {short(r.change_id)}</span>
             <span className="chip">{r.on_trunk_tip ? "on trunk tip" : "behind trunk"}</span>
+            <ScopeChip repo={repo} lane={lane} scope={r.scope} onChanged={() => void after()} />
+            {r.issue && <IssueChips issue={r.issue} />}
+            {queued && (
+              <span className={`chip ${queued.status === "failed" ? "strong" : "acc"}`} title={queued.reason ?? undefined}>
+                {queued.status === "failed" ? "queue: failed" : "queued to land"}
+              </span>
+            )}
             <span className="faint small-text">started {timeAgo(r.created_at)}</span>
           </div>
+          <div className="cost-line small-text faint" title={r.runs ? `${r.runs.runs} runs (${r.runs.fix_runs} fix) · ${r.runs.agents.join(", ")}` : "No agent run Pons started has worked on this change"}>
+            {r.runs?.runs ? (
+              <>cost {costLine(r.runs)} · {r.runs.runs} {r.runs.runs === 1 ? "run" : "runs"}: {r.runs.agents.join(", ")}</>
+            ) : (
+              "No agent cost on this change"
+            )}
+          </div>
+
+          <NoteCard repo={repo} lane={lane} note={r.note} onChanged={() => void after()} />
 
           {agent && <AgentPanel repo={repo} run={agent} onChanged={onAgentsChanged} />}
 
@@ -156,6 +193,10 @@ export function LaneView(props: {
             <button className="btn" disabled={!!busy} onClick={() => void doSync()}>
               {busy === "sync" && <Spinner />} Sync with trunk
             </button>
+            <button className="btn" disabled={!!busy || !canLand || queued?.status === "queued"} onClick={() => void doQueue()}
+              title="Land it in order with other lanes, from the repo's Landing tab">
+              {busy === "queue" && <Spinner />} {queued?.status === "failed" ? "Retry in queue" : queued ? "In queue" : "Add to queue"}
+            </button>
           </div>
           {busy === "test" || busy === "land-test" ? (
             <div className="faint small-text" style={{ marginTop: 8 }}>
@@ -174,11 +215,17 @@ export function LaneView(props: {
                 <span className="status">!</span>
                 <div>
                   <b>Not ready yet</b>
-                  <ul>{r.blockers.map((b) => <li key={b}>{b}</li>)}</ul>
+                  {blockers.length > 0 && <ul>{blockers.map((b) => <li key={b}>{b}</li>)}</ul>}
+                  {blockers.length < r.blockers.length && (
+                    <div className="muted small-text">{blockers.length ? "More below." : "See the items below."}</div>
+                  )}
                 </div>
               </div>
             )}
           </div>
+
+          <RulesPanel repo={repo} lane={lane} review={r} onChanged={() => void after()} />
+          <SecretFindings findings={r.secrets ?? []} waived={waived} setWaived={setWaived} />
 
           {(r.configured_checks.length > 0 || test) && (
             <div className="section">
@@ -218,6 +265,8 @@ export function LaneView(props: {
           <div className="section">
             <DiffView diff={r.diff} truncated={r.diff_truncated} />
           </div>
+
+          <Checkpoints repo={repo} lane={lane} version={r.commit_id} onChanged={() => void after()} />
         </div>
       </div>
     </>

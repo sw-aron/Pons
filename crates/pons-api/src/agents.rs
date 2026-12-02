@@ -537,31 +537,46 @@ fn read_state(path: &Path) -> Option<AgentRun> {
 
 fn with_live_state(mut run: AgentRun) -> AgentRun {
     let exit_file = Path::new(&run.log).with_extension("exit");
-    match std::fs::read_to_string(&exit_file) {
-        // An empty file is a write still in progress (older wrappers wrote it
-        // in place).
-        Ok(code) if !code.trim().is_empty() => {
-            run.running = false;
-            run.exit_code = code.trim().parse().ok();
-            if run.ended_at.is_none()
-                && let Ok(modified) = std::fs::metadata(&exit_file).and_then(|m| m.modified())
-                && let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH)
-            {
-                let ended_ms = since_epoch.as_millis() as i64;
-                run.ended_at = Some(ended_ms / 1000);
-                run.duration_ms = Some((ended_ms - run.started_at * 1000).max(0) as u64);
-            }
-            if run.usage.is_none() {
-                let text = std::fs::read(&run.log).unwrap_or_default();
-                let parsed = parse_usage(&String::from_utf8_lossy(&text));
-                run.usage = Some(parsed.usage);
-                if run.model.is_none() {
-                    run.model = parsed.model;
-                }
-            }
+    // An empty file is a write still in progress (older wrappers wrote it in
+    // place), so it counts as no exit file yet.
+    let read_exit = || {
+        std::fs::read_to_string(&exit_file)
+            .ok()
+            .filter(|code| !code.trim().is_empty())
+    };
+    let code = match read_exit() {
+        Some(code) => code,
+        None if pid_alive(run.pid) => {
+            run.running = true;
+            return run;
         }
-        _ => {
-            run.running = pid_alive(run.pid);
+        // The wrapper may have written the file and exited between the first
+        // read and the liveness check, so look once more before calling the
+        // run dead without an exit code.
+        None => match read_exit() {
+            Some(code) => code,
+            None => {
+                run.running = false;
+                return run;
+            }
+        },
+    };
+    run.running = false;
+    run.exit_code = code.trim().parse().ok();
+    if run.ended_at.is_none()
+        && let Ok(modified) = std::fs::metadata(&exit_file).and_then(|m| m.modified())
+        && let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        let ended_ms = since_epoch.as_millis() as i64;
+        run.ended_at = Some(ended_ms / 1000);
+        run.duration_ms = Some((ended_ms - run.started_at * 1000).max(0) as u64);
+    }
+    if run.usage.is_none() {
+        let text = std::fs::read(&run.log).unwrap_or_default();
+        let parsed = parse_usage(&String::from_utf8_lossy(&text));
+        run.usage = Some(parsed.usage);
+        if run.model.is_none() {
+            run.model = parsed.model;
         }
     }
     run

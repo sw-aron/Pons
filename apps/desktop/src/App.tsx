@@ -9,7 +9,7 @@ import { AddRepo } from "./views/AddRepo";
 
 export type Route =
   | { kind: "lane"; repo: string; lane: string }
-  | { kind: "new"; repo: string }
+  | { kind: "new"; repo: string; issue?: string }
   | { kind: "repo"; repo: string; tab: RepoTab }
   | { kind: "assets" }
   | { kind: "add" };
@@ -105,7 +105,7 @@ export function App() {
             onAgentsChanged={agents.reload} />
         )}
         {route?.kind === "new" && (
-          <NewLane key={route.repo} repo={route.repo} go={go} onAgentsChanged={agents.reload} />
+          <NewLane key={`${route.repo}/${route.issue ?? ""}`} repo={route.repo} issue={route.issue} go={go} onAgentsChanged={agents.reload} />
         )}
         {route?.kind === "repo" && (
           <RepoView key={route.repo} repo={route.repo} tab={route.tab} go={go}
