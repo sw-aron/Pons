@@ -315,22 +315,43 @@ impl Request {
 }
 
 impl Request {
-    /// The token scope a remote caller needs for this request (see
-    /// `pons_core::remote`). Reads need `read`; approving protected paths,
-    /// changing who owns trunk and initializing repos need `admin`;
-    /// everything else needs `write`.
-    pub fn required_scope(&self) -> pons_core::remote::Scope {
-        use pons_core::remote::Scope;
+    /// What kind of action this is, for remote permissions (see
+    /// `pons_core::permissions`): reads; lane work (contributor); landing,
+    /// checks, the queue and talking to the git remote (maintainer);
+    /// approvals and settings (owner).
+    pub fn action(&self) -> pons_core::permissions::Action {
+        use pons_core::permissions::Action;
         match self {
-            Request::Approve { .. } | Request::Init { .. } => Scope::Admin,
-            Request::Authority {
-                set,
-                remote,
-                land_via,
-            } if set.is_some() || remote.is_some() || land_via.is_some() => Scope::Admin,
-            r if r.is_write() => Scope::Write,
-            _ => Scope::Read,
+            r if !r.is_write() => Action::Read,
+            Request::Approve { .. } => Action::Approve,
+            Request::Init { .. } | Request::Authority { .. } | Request::LaneClone { .. } => {
+                Action::Settings
+            }
+            Request::Land { .. }
+            | Request::CheckPrepare { .. }
+            | Request::CheckRecord { .. }
+            | Request::CheckDiscard { .. }
+            | Request::QueueAdd { .. }
+            | Request::QueueRemove { .. }
+            | Request::QueueFail { .. } => Action::Land,
+            Request::Adopt
+            | Request::Fetch
+            | Request::Push
+            | Request::PublishStatus { .. }
+            | Request::PublishBranch { .. }
+            | Request::PublishRecord { .. }
+            | Request::IssueSyncApply { .. } => Action::Publish,
+            _ => Action::Write,
         }
+    }
+
+    /// The token scope a remote caller needs for this request (see
+    /// `pons_core::remote`): the scope of [`Request::action`]'s role. Reads
+    /// need `read`; approving protected paths and changing settings
+    /// (authority, lane clones, init) need `admin`; everything else needs
+    /// `write`.
+    pub fn required_scope(&self) -> pons_core::remote::Scope {
+        self.action().min_role().scope()
     }
 }
 
@@ -1023,6 +1044,56 @@ mod tests {
             .required_scope(),
             Scope::Admin
         );
+        // Changing lane-clone settings is a setting now (owner, admin).
+        assert_eq!(
+            Request::LaneClone {
+                set: Some(true),
+                skip: None
+            }
+            .required_scope(),
+            Scope::Admin
+        );
+    }
+
+    #[test]
+    fn remote_actions() {
+        use pons_core::permissions::Action;
+        assert_eq!(Request::Lanes.action(), Action::Read);
+        assert_eq!(
+            Request::LaneDescribe {
+                lane: "a".into(),
+                intent: "x".into()
+            }
+            .action(),
+            Action::Write
+        );
+        assert_eq!(
+            Request::Land {
+                lane: "a".into(),
+                allow_secrets: Vec::new()
+            }
+            .action(),
+            Action::Land
+        );
+        assert_eq!(Request::QueueAdd { lanes: vec![] }.action(), Action::Land);
+        assert_eq!(Request::Push.action(), Action::Publish);
+        assert_eq!(
+            Request::PublishStatus { fetch: true }.action(),
+            Action::Publish
+        );
+        assert_eq!(
+            Request::PublishStatus { fetch: false }.action(),
+            Action::Read
+        );
+        assert_eq!(
+            Request::Approve {
+                lane: "a".into(),
+                actor: "human:x".into()
+            }
+            .action(),
+            Action::Approve
+        );
+        assert_eq!(Request::Init { lanes_dir: None }.action(), Action::Settings);
     }
 
     #[test]

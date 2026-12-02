@@ -129,10 +129,18 @@ pons remote token create --name phone --scope write # shown once; only a hash is
 pons remote status
 curl -H "Authorization: Bearer pons_..." -d '{"id":1,"repo":"/path/to/repo","method":"lanes"}' \
   http://127.0.0.1:7878/v1/rpc
+
+# Per-user permissions (~/.pons/permissions.toml); the token scope still caps them.
+pons remote user set phone --role contributor
+pons remote user set email:alice@example.com --role maintainer   # a Cloudflare Access identity
+pons remote user set '*' --role viewer --repo ~/src/app          # everyone else, in one repo
+pons remote can phone land --repo ~/src/app                      # no: land needs maintainer
 ```
 
-Scopes are `read`, `write` and `admin` (approvals and authority changes). See
-"Remote access" in [docs/SPEC.md](docs/SPEC.md).
+Scopes are `read`, `write` and `admin`; roles are `viewer`, `contributor`,
+`maintainer` (land, checks, push/publish) and `owner` (approvals, settings,
+secrets). With Cloudflare Access on, ponsd verifies the Access JWT's signature
+against the team's keys. See "Remote access" in [docs/SPEC.md](docs/SPEC.md).
 
 ## Repository layout
 

@@ -108,6 +108,38 @@ pub struct CfAccess {
     pub team_domain: String,
     /// The Access application's audience (AUD) tag.
     pub aud: String,
+    /// Where to fetch the signing keys (JWKS). Default:
+    /// `https://<team_domain>/cdn-cgi/access/certs`. Meant for tests: ponsd
+    /// accepts only `https://` URLs or `http://` on a loopback address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certs_url: Option<String>,
+}
+
+impl CfAccess {
+    pub fn new(team_domain: impl Into<String>, aud: impl Into<String>) -> Self {
+        CfAccess {
+            team_domain: team_domain.into(),
+            aud: aud.into(),
+            certs_url: None,
+        }
+    }
+
+    /// `https://<team>`: the issuer Access puts in its JWTs.
+    pub fn issuer(&self) -> String {
+        format!(
+            "https://{}",
+            self.team_domain
+                .trim_start_matches("https://")
+                .trim_end_matches('/')
+        )
+    }
+
+    /// The JWKS URL: `certs_url`, else the team's `/cdn-cgi/access/certs`.
+    pub fn certs_url(&self) -> String {
+        self.certs_url
+            .clone()
+            .unwrap_or_else(|| format!("{}/cdn-cgi/access/certs", self.issuer()))
+    }
 }
 
 /// `~/.pons/remote.toml`.
@@ -145,7 +177,9 @@ pub fn config_path() -> PathBuf {
     pons_home().join("remote.toml")
 }
 
-fn read_toml<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T, RemoteError> {
+pub(crate) fn read_toml<T: Default + serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<T, RemoteError> {
     match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text).map_err(|e| RemoteError::Parse {
             path: path.display().to_string(),
@@ -157,7 +191,7 @@ fn read_toml<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T,
 }
 
 /// Write then rename, with the file private to this user from the start.
-fn write_private(path: &Path, text: &str) -> Result<(), RemoteError> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), RemoteError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io(format!("creating {}", dir.display())))?;
     }
@@ -200,7 +234,7 @@ fn write_tokens(tokens: Vec<TokenRecord>) -> Result<(), RemoteError> {
 }
 
 /// Device names become `human:<name>` actors, so keep them simple.
-fn validate_name(name: &str) -> Result<(), RemoteError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), RemoteError> {
     let ok = !name.is_empty()
         && name.len() <= 64
         && name

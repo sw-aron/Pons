@@ -79,16 +79,16 @@ impl FromStr for Actor {
             .split_once(':')
             .ok_or_else(|| ParseError(format!("actor {s:?} must look like kind:name[@model]")))?;
         let kind: ActorKind = kind.parse()?;
+        // Humans have no model, so a human's whole name is the rest: an
+        // email (`human:alice@example.com`, a Cloudflare Access identity).
         let (name, model) = match rest.split_once('@') {
+            _ if kind == ActorKind::Human => (rest, None),
             Some((name, model)) if !model.is_empty() => (name, Some(model.to_owned())),
             Some((name, _)) => (name, None),
             None => (rest, None),
         };
-        if name.is_empty() {
+        if name.is_empty() || name.starts_with('@') {
             return Err(ParseError(format!("actor {s:?} has an empty name")));
-        }
-        if kind == ActorKind::Human && model.is_some() {
-            return Err(ParseError(format!("human actor {s:?} cannot have a model")));
         }
         Ok(Actor {
             kind,
@@ -271,15 +271,24 @@ mod tests {
 
     #[test]
     fn actor_round_trips() {
-        for s in ["human:aron", "agent:claude", "agent:claude@claude-opus-5-5"] {
+        for s in [
+            "human:aron",
+            "human:alice@example.com",
+            "agent:claude",
+            "agent:claude@claude-opus-5-5",
+        ] {
             let actor: Actor = s.parse().unwrap();
             assert_eq!(actor.to_string(), s);
         }
+        // A human's name may be an email; humans never have a model.
+        let alice: Actor = "human:alice@example.com".parse().unwrap();
+        assert_eq!(alice.name, "alice@example.com");
+        assert_eq!(alice.model, None);
     }
 
     #[test]
     fn actor_rejects_bad_input() {
-        for s in ["claude", "robot:x", "agent:", "human:aron@gpt"] {
+        for s in ["claude", "robot:x", "agent:", "human:", "human:@x"] {
             assert!(s.parse::<Actor>().is_err(), "{s} should be rejected");
         }
     }

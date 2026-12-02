@@ -53,7 +53,8 @@ Two ideas beyond a single repo:
 ## Non-goals for v1
 
 - Replacing git's on-disk format (v1 stores git objects; see Storage).
-- Multi-user permissions, hosted service, web UI.
+- Multi-user permissions beyond `ponsd`'s remote roles (see "Remote access"),
+  hosted service, web UI.
 - Windows support (macOS and Linux first).
 
 ## Concepts
@@ -426,6 +427,8 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Serve remote clients over HTTP | `pons daemon serve-remote [--listen <addr>] [--off] [--cf-team-domain --cf-aud] [--no-cf-access]` | `pons_daemon_serve_remote` |
 | Remote device tokens | `pons remote token create --name <device> [--scope read\|write\|admin]`, `pons remote token list`, `pons remote token revoke <id>` | `pons_remote_token_create`, `pons_remote_token_list`, `pons_remote_token_revoke` |
 | Remote access status | `pons remote status` | `pons_remote_status` |
+| Remote permissions | `pons remote user list`, `pons remote user set <principal> --role viewer\|contributor\|maintainer\|owner [--repo <path>]`, `pons remote user rm <principal> [--repo <path>]` | `pons_remote_user_list`, `pons_remote_user_set`, `pons_remote_user_remove` |
+| May a principal do an action | `pons remote can <principal> <action> [--repo <path>] [--scope read\|write\|admin]` | `pons_remote_can` |
 
 **Baseline rule: everything a user can do is also an MCP tool.** A unit test
 in `apps/cli` walks every CLI command and fails if one has no MCP tool.
@@ -488,13 +491,14 @@ Bind to localhost; the intended deployment is Cloudflare Tunnel to
 | Endpoint | Auth | What |
 |---|---|---|
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
-| `GET /v1/whoami` | read | the calling token's `{id, name, scope}` |
+| `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log` (read); `test`, `land_tested`, `agent_start`, `agent_stop` (write). Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `test`, `land_tested` (land). Reply `{"result"}` or `{"error"}` |
 | `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot), and a keep-alive comment every 15 s |
 
-HTTP status codes are for the transport (401 unauthenticated, 403 scope or
-repo not allowed, 429 rate limited, 400 bad JSON); a request that ran but
+HTTP status codes are for the transport (401 unauthenticated, 403 not
+permitted or repo not registered, 429 rate limited, 400 bad JSON, 500 when
+`permissions.toml` can't be read); a request that ran but
 failed is a 200 with `error`. Ops' repo requests go back through ponsd's own
 socket (ponsd sets `$PONS_SOCKET` and `PONS_DAEMON=require` for itself), so
 each repo keeps a single writer. Agent output isn't streamed yet: clients
@@ -509,21 +513,67 @@ revoking takes effect at once. Requests send `Authorization: Bearer <token>`;
 the presented token's hash is compared with every stored hash in constant
 time. Token management is host-only: it is not reachable over HTTP.
 
-**Scopes** (`Request::required_scope`):
-- `read`: requests with `is_write() == false` (lanes, status, review, log,
-  why, files, cost, issues, reading settings) and the read ops.
-- `write`: everything else, including landing, syncing, checks, starting and
-  stopping agents (which runs an agent on the host: treat a write token as
-  shell access), except:
-- `admin`: approving protected paths, and changing authority (`set`,
-  `remote` or `land_via`). Over remote, an approval's actor is always
-  `human:<token name>`, whatever the client sends, so the device is recorded
-  as the approving human. `init` is refused over remote (host only).
+**Scopes** are the token's upper bound (`Request::required_scope`, derived
+from the request's action below): `read` covers viewer actions, `write`
+contributor and maintainer actions (landing, checks, starting agents: treat a
+write token as shell access unless its principal's role is lower), `admin`
+everything, including approvals and settings. `init` is refused over remote
+(host only).
+
+**Permissions** (#16, `pons_core::permissions`). Every remote request and op
+is an action (`Request::action`), and each action needs a role:
+
+| Role | May |
+|---|---|
+| `viewer` | `read`: anything with `is_write() == false` (lanes, status, review, log, why, files, cost, issues, reading settings), the read ops, `/v1/events`, `/v1/whoami` |
+| `contributor` | also `write` (create, describe, remove, sync, snapshot and scope lanes; undo; notes; issue new/edit/comment) and `agent-start` (start/stop agents), but only Claude Code in a scoped lane (`agent_start` op with `scope`), whose permission rules confine its edits and give it no shell |
+| `maintainer` | also `land` (land, `test`/`land_tested`, check steps, the landing queue), `publish` (fetch, push, adopt, PR publishing, issue-sync apply) and any agent |
+| `owner` | also `approve` (protected paths), `settings` (authority, lane clones, init), `secrets` and `tokens` |
+
+Principals: a device token by name (`phone`; `token:<name>` also works), a
+Cloudflare Access identity (`email:alice@example.com`, the lowercased
+`email` claim of a verified assertion), `*` (everyone without an entry) and
+`local`. A remote caller's principal is its Access email when the assertion
+has one (people), else its token's name (no Access, or an Access service
+token); the token is then just the device credential and the cap.
+`~/.pons/permissions.toml` (0600) holds roles:
+
+```toml
+[users]
+phone = "maintainer"
+"email:alice@example.com" = "owner"
+"*" = "viewer"
+
+[repo."/Users/me/src/app"]   # per-repo overrides, keyed by repo root
+phone = "contributor"
+```
+
+A principal's role in a repo is, most specific first: the repo's entry for
+it, its global entry, the repo's `*`, the global `*`, else `owner`. The last
+default keeps setups without the file working as before (the token scope
+alone decides); set `*` to change it. Effective role = min(role, the scope's
+cap: `read` = viewer, `write` = maintainer, `admin` = owner). ponsd re-reads
+the file on every request (changes apply at once) and refuses everything
+with a 500 if it can't be parsed. Requests without a repo (`repos`,
+`agents` without `repo`, events, whoami) use global roles.
+
+The local OS user (`local`) is always `owner` and can't be given an entry:
+the Unix socket is 0600, so anything that can reach it already runs as the
+user who owns the repos, the keychain and `~/.pons`, and could edit the
+permissions file itself. Permissions bound remote callers; they don't
+pretend to stop the host's own user. Managing permissions (`pons remote
+user ...`, `pons remote can`) is host-only, like tokens, and secrets
+management isn't exposed over remote at all.
+
+**Actors.** Over remote, human actions are recorded as the principal, not
+what the client sends: an approval's actor is always `human:<principal>`
+(`human:phone`, or `human:alice@example.com`; human actor names may contain
+`@` since humans have no model), and a lane's `actor`, an issue's or
+comment's `author` and a note's `actor` become `human:<principal>` unless the
+client names an `agent:` actor.
 
 Remote callers can only address repos registered on the host (`pons repos
-list`), not any path. Other provenance (a lane's `actor`, issue authors) is
-whatever the client sends, as on the socket; the phone client sends
-`human:remote` unless told otherwise.
+list`), not any path.
 
 **Failed authentication** is limited per client (the `Cf-Connecting-IP`
 header when present, since behind the tunnel every peer is localhost, else
@@ -537,7 +587,17 @@ service token for devices that can't do a browser sign-in (sent as
 `CF-Access-Client-Id`/`CF-Access-Client-Secret` alongside the bearer token).
 `pons daemon serve-remote --cf-team-domain <team>.cloudflareaccess.com
 --cf-aud <aud>` makes ponsd also require a `Cf-Access-Jwt-Assertion` and
-check its audience, issuer and expiry.
+verify it (`apps/daemon/src/access.rs`): the header must say RS256 with a
+`kid`; audience, issuer (`https://<team>`), expiry and not-before (60 s
+leeway) are checked; then the signature against the team's JWKS
+(`https://<team>/cdn-cgi/access/certs`, fetched with ureq over rustls and
+verified with ring). Keys are cached for an hour and refetched early when a
+token names an unknown `kid` (Access rotates keys), at most every 10 s so
+forged kids can't make ponsd hammer Cloudflare. It fails closed: no keys, an
+unknown kid, another algorithm or a bad signature is a 401 (and counts as a
+failed authentication); if a refresh fails, keys fetched in the last 24
+hours are still used. `cf_access.certs_url` in `remote.toml` overrides the
+JWKS URL for tests and only accepts `https://` or `http://` on loopback.
 
 **Threat model.** Access stops strangers at Cloudflare's edge; the device
 token is still required at ponsd, so a leaked Access session alone isn't
@@ -547,10 +607,9 @@ traffic (accepted for now). A write token can run agents and land code, so
 give phones `write` only if needed and revoke lost devices.
 
 **TODO.**
-- Verify the Access JWT's RS256 signature against the team's JWKS
-  (`https://<team>/cdn-cgi/access/certs`, fetched and cached at runtime;
-  tests with a local key and a mock JWKS server). Until then the claims
-  check is defence in depth, and the real protection is the localhost bind.
+- Hiding repos from principals: the lowest role is `viewer`, so every
+  authenticated caller can read every registered repo (and `/v1/events`
+  carries events for all of them). Remove the token to cut someone off.
 - End-to-end encryption on top of the tunnel, so Cloudflare can't read
   traffic (second priority; a good first project for Pons's own agents).
 - Streaming agent output (SSE per agent) instead of polling `agent_log`.
@@ -693,8 +752,9 @@ for the app to call on a human click: it needs `confirm_human: true`, and the
 server's `$PONS_ACTOR` wins over the `actor` argument, so a harness that
 identifies its agent (as the spec asks, and as `pons agent start` does) can't
 approve as a person. This guards against accidents and well-behaved agents,
-not a hostile process running as the same user; real identity comes with M5
-part 2's authenticated transport and per-user permissions. For the same
+not a hostile process running as the same user. Remote callers have real
+identity: over ponsd's HTTP transport an approval needs the `owner` role
+(see "Remote access") and is recorded as the authenticated principal. For the same
 reason, an agent can still change its own lane's scope through
 `pons lane scope`; scopes are a guardrail, protected paths are the human gate.
 
@@ -1246,9 +1306,11 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
 - Part 2, remote and team: an authenticated remote transport for the daemon
   (done: HTTP in ponsd with device tokens and scopes, Cloudflare Tunnel plus
   Access in `infra/cloudflare`, `remoteClient` in `packages/pons-client`; see
-  "Remote access". Left: Access JWT signature verification, end-to-end
-  encryption; Tailscale as an alternative), the cloud tier (`apps/cloud`, same API, local daemons
-  act as caches), Terraform, and per-user permissions.
+  "Remote access"; Access JWTs are signature-verified against the team's
+  JWKS. Left: end-to-end encryption; Tailscale as an alternative), per-user
+  permissions (done: roles per token, Access email and repo, capped by token
+  scope; see "Remote access"), the cloud tier (`apps/cloud`, same API, local
+  daemons act as caches), and Terraform.
 
 **M6: shared assets and cross-project changes.** A library of MCP servers,
 skills, rules, tools, agent definitions and secret references, inherited by
@@ -1376,7 +1438,9 @@ browser.
 | 2026-12-01 | `pons ask` gathers context deterministically (keywords, `git grep`, `why`, recent landings) and hands it to a read-only headless agent; `--context-only` returns the context without a model call. |
 | 2026-12-01 | Agent runs take schema v5 (`agent_runs`, idempotent, also run on every open like v4) after lane scopes (v3) and notes/queue (v4); agents Pons starts in a scoped lane run Claude Code with `--permission-mode default` and scope `--settings` instead of `acceptEdits`, and every agent prompt carries both the handoff-note and scope sentences. |
 | 2026-12-01 | Issues live in `.pons/pons.db` (schema v6, idempotent like v4/v5) and sync with GitHub Issues through `gh` in the caller's process, like `pons publish`. Sync is a per-field three-way merge against the last-synced `base`, with last-writer-wins (local field edit time vs GitHub `updatedAt`, ties to GitHub) when both sides changed a field; nothing is deleted, comments are matched by URL. Local issues are `L<id>` until synced, then `#<number>`. Landing a linked lane comments on the issue and closes it unless it waits on a PR (`close_issues_on_land`, default true); the PR body gets `Closes #N`. |
-| 2026-12-02 | Remote transport is HTTP/1.1 served by ponsd (hyper, off by default, localhost behind Cloudflare Tunnel): `POST /v1/rpc` carries the socket's envelopes, `/v1/op/*` runs client-side helpers in the daemon, `/v1/events` is SSE. Auth is device tokens (SHA-256 hashes in `~/.pons/remote-tokens.toml`, 0600, re-read per request) with read/write/admin scopes; approvals need admin and record `human:<token name>`; only registered repos are reachable; failed auth is rate limited per client; token management is host-only. Cloudflare Access assertions are optional and claim-checked; signature verification is a TODO. |
+| 2026-12-02 | Remote transport is HTTP/1.1 served by ponsd (hyper, off by default, localhost behind Cloudflare Tunnel): `POST /v1/rpc` carries the socket's envelopes, `/v1/op/*` runs client-side helpers in the daemon, `/v1/events` is SSE. Auth is device tokens (SHA-256 hashes in `~/.pons/remote-tokens.toml`, 0600, re-read per request) with read/write/admin scopes; approvals need admin and record `human:<token name>`; only registered repos are reachable; failed auth is rate limited per client; token management is host-only. Cloudflare Access assertions are optional and claim-checked; signature verification is a TODO (done since; see the JWT row below). |
 | 2026-12-01 | Secrets broker: values only in the OS keychain (`security` on macOS, `secret-tool` on Linux, by shelling out: no new dependencies), metadata (scope, grants, version) in `~/.pons/secrets.toml`; grants by agent, model, lane or all agents; people get everything in scope, agents only grants, and only people grant; no command prints a value (`pons secret run` is the way to use one); MCP refuses inline values without `allow_inline`; injected values are redacted to `[secret:NAME]` in logs, check output and answers, and an exact value in added lines blocks landing. Protects against leaks and over-broad access, not against a granted agent exfiltrating at run time. `PONS_SECRET_BACKEND=file:<dir>` is a test-only insecure backend. |
 | 2026-12-01 | Shared assets library: a plain directory at `~/.pons/library` (mcp TOML, skill dirs, agent and rule markdown, profiles); secrets only as `pons-secret:NAME` references; per-repo inheritance in untracked `.pons/assets.toml` with `override` entries; apply merges into `.mcp.json`, a marked block at the end of `.codex/config.toml`, `.claude/skills`, `.agents/skills`, `.claude/agents`, and a marked block in AGENTS.md (CLAUDE.md gets it or `@AGENTS.md`); `.pons/assets-applied.json` tracks what Pons owns; references materialize as `${NAME}` for Claude Code and `env_vars`/`env_http_headers`/`bearer_token_env_var` for Codex, never as values, rather than wrapping servers in `pons secret run`. |
 | 2026-12-02 | The app's human-only actions (approve protected paths, grant a secret) are separate Tauri commands that take `confirm_human` and always act as the app's user (`human:$USER`), sent only from a click after an in-app confirmation. Secret values go from a password field to the keychain once (`secret_set`/`secret_rotate` in the app's process) and are never returned or shown. Long helpers (test, land --test, queue run, publish, issue sync) run as async Tauri commands calling the pons-api functions, so the UI keeps working while they run. |
+| 2026-12-02 | Cloudflare Access JWTs are verified (RS256 only, against the team's JWKS, cached 1 h, refetched on an unknown kid at most every 10 s, stale keys usable for 24 h when a refresh fails, fail closed otherwise). Crates: `ring` for the signature and `ureq` (rustls on ring, webpki roots) to fetch the keys, rather than `jsonwebtoken` (which needs a crypto backend anyway) or `rsa` (pure-Rust RSA with an open timing advisory); the JWT itself is parsed by hand. |
+| 2026-12-02 | Per-user permissions for remote callers: roles `viewer` < `contributor` < `maintainer` < `owner` in `~/.pons/permissions.toml` (0600, re-read per request) for principals = token names, `email:<addr>` from verified Access JWTs (preferred over the token name when present) and `*`, with per-repo overrides; effective role = min(role, token scope cap). No entry and no `*` means `owner`, so existing setups keep working with scopes alone. Contributors may only start Claude Code in a scoped lane. Lane-clone settings moved from `write` to `admin` scope (they are settings). The local user is always owner (same-user trust boundary); management is host-only. Remote human actions are recorded as `human:<principal>`, and human actor names may contain `@`. |

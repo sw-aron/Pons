@@ -9,6 +9,7 @@
 //! - Optionally serves the same protocol over authenticated HTTP for remote
 //!   clients (`--http`, or `listen` in `~/.pons/remote.toml`); see `remote`.
 
+mod access;
 mod events;
 mod remote;
 mod repo_actor;

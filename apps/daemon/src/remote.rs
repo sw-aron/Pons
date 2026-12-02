@@ -11,10 +11,14 @@
 //!   `land_tested`, `agent_start`, `agent_stop`); reply `{"result"}` or
 //!   `{"error"}`.
 //! - `GET /v1/events`: Server-Sent Events, one `data:` line per event.
-//! - `GET /v1/whoami`: the calling token's name and scope.
+//! - `GET /v1/whoami`: the calling token, principal, role and scope.
 //!
-//! Every route but health needs `Authorization: Bearer <device token>` with
-//! enough scope, and a Cloudflare Access assertion when that's configured.
+//! Every route but health needs `Authorization: Bearer <device token>`, and a
+//! Cloudflare Access assertion with a valid signature when that's configured.
+//! Each request and op is then checked against `~/.pons/permissions.toml`
+//! (`pons_core::permissions`): the principal (the Access email when there is
+//! one, else the token's name) needs the action's role, capped by the token's
+//! scope.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -32,11 +36,13 @@ use hyper::service::service_fn;
 use hyper::{Method, StatusCode};
 use hyper_util::rt::TokioIo;
 use pons_api::{Envelope, Reply, Request};
-use pons_core::remote::{CfAccess, Scope, TokenRecord};
+use pons_core::permissions::{Action, Decision, Principal};
+use pons_core::remote::{CfAccess, TokenRecord};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+use crate::access::Verifier;
 use crate::{Daemon, events, log};
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -51,7 +57,7 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
 pub struct Remote {
     daemon: Daemon,
-    cf_access: Option<CfAccess>,
+    access: Option<Verifier>,
     failures: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
@@ -71,14 +77,19 @@ pub async fn start(
             "remote: WARNING: listening on non-loopback {addr}; anyone who can reach it can try tokens. Prefer 127.0.0.1 behind Cloudflare Tunnel."
         ));
     }
-    if cf_access.is_some() {
-        log(
-            "remote: Cloudflare Access assertions required (claims are checked; signature verification is a TODO, see SPEC)",
-        );
+    let access = cf_access
+        .map(Verifier::new)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(v) = &access {
+        log(&format!(
+            "remote: Cloudflare Access assertions required (signing keys from {})",
+            v.certs_url()
+        ));
     }
     let remote = Arc::new(Remote {
         daemon,
-        cf_access,
+        access,
         failures: Mutex::new(HashMap::new()),
     });
     tokio::spawn(async move {
@@ -131,6 +142,28 @@ enum Denied {
     TooMany,
 }
 
+/// An authenticated remote caller.
+struct Caller {
+    token: TokenRecord,
+    /// The Access email when Cloudflare Access gave one, else the token.
+    principal: Principal,
+}
+
+impl Caller {
+    /// The actor recorded for this caller's human actions.
+    fn human(&self) -> String {
+        format!("human:{}", self.principal.actor_name())
+    }
+
+    /// Keep `agent:` claims (a dashboard relaying an agent's work); anything
+    /// else is this caller, whatever the client says.
+    fn human_unless_agent(&self, actor: &mut String) {
+        if !actor.starts_with("agent:") {
+            *actor = self.human();
+        }
+    }
+}
+
 impl Remote {
     async fn route(&self, peer: SocketAddr, req: HttpRequest) -> HttpResponse {
         let method = req.method().clone();
@@ -140,8 +173,8 @@ impl Remote {
             info["ok"] = true.into();
             return json_response(StatusCode::OK, &info);
         }
-        let token = match self.authenticate(peer.ip(), req.headers()) {
-            Ok(token) => token,
+        let caller = match self.authenticate(peer.ip(), req.headers()).await {
+            Ok(caller) => caller,
             Err(Denied::TooMany) => {
                 return error(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -151,19 +184,32 @@ impl Remote {
             Err(Denied::Unauthorized(why)) => return error(StatusCode::UNAUTHORIZED, &why),
         };
         match (method, path.as_str()) {
-            (Method::GET, "/v1/whoami") => json_response(
-                StatusCode::OK,
-                &json!({ "id": token.id, "name": token.name, "scope": token.scope }),
-            ),
-            (Method::GET, "/v1/events") => events_stream(),
+            (Method::GET, "/v1/whoami") => match authorize(&caller, None, Action::Read) {
+                Ok(d) => json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "id": caller.token.id,
+                        "name": caller.token.name,
+                        "scope": caller.token.scope,
+                        "principal": caller.principal,
+                        "role": d.role,
+                        "effective": d.effective,
+                    }),
+                ),
+                Err(response) => response,
+            },
+            (Method::GET, "/v1/events") => match authorize(&caller, None, Action::Read) {
+                Ok(_) => events_stream(),
+                Err(response) => response,
+            },
             (Method::POST, "/v1/rpc") => match read_json::<Envelope>(req).await {
-                Ok(envelope) => self.rpc(&token, envelope).await,
+                Ok(envelope) => self.rpc(&caller, envelope).await,
                 Err(response) => response,
             },
             (Method::POST, p) if p.starts_with("/v1/op/") => {
                 let name = p.trim_start_matches("/v1/op/").to_owned();
                 match read_json::<Value>(req).await {
-                    Ok(args) => self.op(&token, &name, args).await,
+                    Ok(args) => self.op(&caller, &name, args).await,
                     Err(response) => response,
                 }
             }
@@ -173,7 +219,7 @@ impl Remote {
 
     /// Check the Cloudflare Access assertion (when configured) and the
     /// bearer token, counting failures per client.
-    fn authenticate(&self, ip: IpAddr, headers: &HeaderMap) -> Result<TokenRecord, Denied> {
+    async fn authenticate(&self, ip: IpAddr, headers: &HeaderMap) -> Result<Caller, Denied> {
         // Behind Cloudflare every request comes from cloudflared on
         // localhost, so key on the client address Cloudflare reports.
         let client = headers
@@ -192,7 +238,7 @@ impl Remote {
                 return Err(Denied::TooMany);
             }
         }
-        let result = self.check_credentials(headers);
+        let result = self.check_credentials(headers).await;
         if result.is_err() {
             let mut failures = self.failures.lock().expect("rate limiter poisoned");
             let entry = failures
@@ -204,15 +250,20 @@ impl Remote {
         result
     }
 
-    fn check_credentials(&self, headers: &HeaderMap) -> Result<TokenRecord, Denied> {
-        if let Some(cf) = &self.cf_access {
+    async fn check_credentials(&self, headers: &HeaderMap) -> Result<Caller, Denied> {
+        let mut email = None;
+        if let Some(access) = &self.access {
             let assertion = headers
                 .get("cf-access-jwt-assertion")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| {
                     Denied::Unauthorized("missing Cloudflare Access assertion".into())
                 })?;
-            check_cf_access_claims(assertion, cf, unix_now()).map_err(Denied::Unauthorized)?;
+            let identity = access
+                .verify(assertion, unix_now())
+                .await
+                .map_err(Denied::Unauthorized)?;
+            email = identity.email;
         }
         let presented = headers
             .get(AUTHORIZATION)
@@ -226,34 +277,43 @@ impl Remote {
             log(&format!("remote: reading tokens: {e}"));
             Denied::Unauthorized("token store unreadable".into())
         })?;
-        pons_core::remote::find_token(&tokens, presented)
+        let token = pons_core::remote::find_token(&tokens, presented)
             .cloned()
-            .ok_or_else(|| Denied::Unauthorized("invalid or revoked token".into()))
+            .ok_or_else(|| Denied::Unauthorized("invalid or revoked token".into()))?;
+        let principal = match email {
+            Some(email) => Principal::Email(email),
+            None => Principal::Token(token.name.clone()),
+        };
+        Ok(Caller { token, principal })
     }
 
-    async fn rpc(&self, token: &TokenRecord, mut envelope: Envelope) -> HttpResponse {
+    async fn rpc(&self, caller: &Caller, mut envelope: Envelope) -> HttpResponse {
         if matches!(envelope.request, Request::Init { .. }) {
             return error(StatusCode::FORBIDDEN, "init runs only on the host");
         }
-        let needed = envelope.request.required_scope();
-        if !token.scope.allows(needed) {
-            return error(
-                StatusCode::FORBIDDEN,
-                &format!(
-                    "this needs a {needed} token; {:?} is {}",
-                    token.name, token.scope
-                ),
-            );
-        }
-        if envelope.request != Request::Ping
-            && let Err(response) = registered(&envelope.repo)
-        {
+        let root = if envelope.request == Request::Ping {
+            None
+        } else {
+            match registered(&envelope.repo) {
+                Ok(root) => Some(root),
+                Err(response) => return response,
+            }
+        };
+        if let Err(response) = authorize(caller, root.as_deref(), envelope.request.action()) {
             return response;
         }
-        // Over remote, the approving human is the token's device name, not
-        // whatever the client claims.
-        if let Request::Approve { actor, .. } = &mut envelope.request {
-            *actor = format!("human:{}", token.name);
+        // Over remote, the human is the authenticated principal (the Access
+        // email, else the token's device name), not whatever the client claims.
+        match &mut envelope.request {
+            Request::Approve { actor, .. } => *actor = caller.human(),
+            Request::LaneNew { actor, .. } => caller.human_unless_agent(actor),
+            Request::Note {
+                actor: Some(actor), ..
+            } => caller.human_unless_agent(actor),
+            Request::IssueNew { author, .. } | Request::IssueComment { author, .. } => {
+                caller.human_unless_agent(author)
+            }
+            _ => {}
         }
         let id = envelope.id;
         let reply = match crate::handle(&self.daemon, envelope).await {
@@ -274,18 +334,35 @@ impl Remote {
         )
     }
 
-    async fn op(&self, token: &TokenRecord, name: &str, args: Value) -> HttpResponse {
-        let Some(needed) = op_scope(name) else {
+    async fn op(&self, caller: &Caller, name: &str, args: Value) -> HttpResponse {
+        let Some(action) = op_action(name) else {
             return error(StatusCode::NOT_FOUND, &format!("no op named {name:?}"));
         };
-        if !token.scope.allows(needed) {
-            return error(
-                StatusCode::FORBIDDEN,
-                &format!(
-                    "{name} needs a {needed} token; {:?} is {}",
-                    token.name, token.scope
-                ),
-            );
+        let root = match args.get("repo").and_then(Value::as_str) {
+            Some(repo) => match registered(Path::new(repo)) {
+                Ok(root) => Some(root),
+                Err(response) => return response,
+            },
+            None => None,
+        };
+        let decision = match authorize(caller, root.as_deref(), action) {
+            Ok(d) => d,
+            Err(response) => return response,
+        };
+        if name == "agent_start" {
+            let agent = args
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or("claude");
+            let scope: Vec<String> = args
+                .get("scope")
+                .and_then(|s| serde_json::from_value(s.clone()).ok())
+                .unwrap_or_default();
+            if let Err(why) =
+                pons_core::permissions::agent_start_allowed(decision.effective, agent, &scope)
+            {
+                return error(StatusCode::FORBIDDEN, &why);
+            }
         }
         let result = match run_op(name, args).await {
             Ok(Ok(value)) => json!({ "result": value }),
@@ -343,11 +420,36 @@ fn registered(path: &Path) -> Result<PathBuf, HttpResponse> {
     }
 }
 
-fn op_scope(name: &str) -> Option<Scope> {
+fn op_action(name: &str) -> Option<Action> {
     match name {
-        "repos" | "agents" | "agent_log" => Some(Scope::Read),
-        "test" | "land_tested" | "agent_start" | "agent_stop" => Some(Scope::Write),
+        "repos" | "agents" | "agent_log" => Some(Action::Read),
+        "agent_start" | "agent_stop" => Some(Action::AgentStart),
+        "test" | "land_tested" => Some(Action::Land),
         _ => None,
+    }
+}
+
+/// Check the caller's permission for `action` in `root` (None: not about
+/// one repo) against `~/.pons/permissions.toml`, re-read every time so edits
+/// apply at once. An unreadable file refuses everything (fail closed).
+#[allow(clippy::result_large_err)]
+fn authorize(
+    caller: &Caller,
+    root: Option<&Path>,
+    action: Action,
+) -> Result<Decision, HttpResponse> {
+    let perms = pons_core::permissions::read_permissions().map_err(|e| {
+        log(&format!("remote: reading permissions: {e}"));
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "permissions file unreadable; refusing everything until it's fixed",
+        )
+    })?;
+    let decision = perms.decide(&caller.principal, Some(caller.token.scope), root, action);
+    if decision.allowed {
+        Ok(decision)
+    } else {
+        Err(error(StatusCode::FORBIDDEN, &decision.refusal()))
     }
 }
 
@@ -380,6 +482,11 @@ struct AgentStartArgs {
     agent: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    /// Path globs the agent's lane may change (empty: anything).
+    #[serde(default)]
+    scope: Vec<String>,
+    #[serde(default)]
+    exclusive: bool,
 }
 
 fn args<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, HttpResponse> {
@@ -441,7 +548,16 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
             let root = registered(&a.repo)?;
             let agent = a.agent.unwrap_or_else(|| "claude".to_owned());
             to_json(
-                pons_api::agent_start(&root, &a.lane, &a.task, &agent, a.model.as_deref()).await,
+                pons_api::agent_start_scoped(
+                    &root,
+                    &a.lane,
+                    &a.task,
+                    &agent,
+                    a.model.as_deref(),
+                    &a.scope,
+                    a.exclusive,
+                )
+                .await,
             )
         }
         _ => {
@@ -481,122 +597,15 @@ fn events_stream() -> HttpResponse {
         .expect("valid response")
 }
 
-/// Check a Cloudflare Access assertion's claims: audience, issuer (the team
-/// domain) and expiry.
-///
-/// TODO(remote): verify the RS256 signature against the team's JWKS
-/// (`https://<team_domain>/cdn-cgi/access/certs`). Until then this is
-/// defence in depth only: the real protection is that ponsd listens on
-/// localhost and cloudflared (behind Access) is the only way in.
-fn check_cf_access_claims(assertion: &str, cf: &CfAccess, now: u64) -> Result<(), String> {
-    let bad = |why: &str| format!("Cloudflare Access assertion rejected: {why}");
-    let mut parts = assertion.split('.');
-    let (Some(_header), Some(payload), Some(_signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(bad("not a JWT"));
-    };
-    let payload = base64url_decode(payload).ok_or_else(|| bad("payload isn't base64url"))?;
-    let claims: Value = serde_json::from_slice(&payload).map_err(|_| bad("payload isn't JSON"))?;
-    let aud_ok = match &claims["aud"] {
-        Value::String(a) => a == &cf.aud,
-        Value::Array(list) => list.iter().any(|a| a.as_str() == Some(&cf.aud)),
-        _ => false,
-    };
-    if !aud_ok {
-        return Err(bad("wrong audience"));
-    }
-    let issuer = format!(
-        "https://{}",
-        cf.team_domain
-            .trim_start_matches("https://")
-            .trim_end_matches('/')
-    );
-    if claims["iss"].as_str() != Some(issuer.as_str()) {
-        return Err(bad("wrong issuer"));
-    }
-    match claims["exp"].as_u64() {
-        Some(exp) if exp > now => Ok(()),
-        _ => Err(bad("expired")),
-    }
-}
-
-fn base64url_decode(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0;
-    for c in input.trim_end_matches('=').bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => return None,
-        } as u32;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn b64(data: &[u8]) -> String {
-        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::new();
-        for chunk in data.chunks(3) {
-            let n =
-                chunk.iter().fold(0u32, |acc, b| (acc << 8) | *b as u32) << (8 * (3 - chunk.len()));
-            for i in 0..=chunk.len() {
-                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            }
-        }
-        out
-    }
-
     #[test]
-    fn base64url_round_trips() {
-        for s in ["", "a", "ab", "abc", "{\"aud\":[\"x\"]}"] {
-            assert_eq!(base64url_decode(&b64(s.as_bytes())).unwrap(), s.as_bytes());
-        }
-        assert!(base64url_decode("a*b").is_none());
-    }
-
-    #[test]
-    fn cf_access_claims() {
-        let cf = CfAccess {
-            team_domain: "team.cloudflareaccess.com".into(),
-            aud: "aud1".into(),
-        };
-        let jwt = |claims: Value| format!("e30.{}.sig", b64(claims.to_string().as_bytes()));
-        let good =
-            json!({ "aud": ["aud1"], "iss": "https://team.cloudflareaccess.com", "exp": 200 });
-        assert!(check_cf_access_claims(&jwt(good.clone()), &cf, 100).is_ok());
-        assert!(
-            check_cf_access_claims(&jwt(good), &cf, 300)
-                .unwrap_err()
-                .contains("expired")
-        );
-        let wrong_aud =
-            json!({ "aud": "other", "iss": "https://team.cloudflareaccess.com", "exp": 200 });
-        assert!(check_cf_access_claims(&jwt(wrong_aud), &cf, 100).is_err());
-        let wrong_iss = json!({ "aud": "aud1", "iss": "https://evil.example", "exp": 200 });
-        assert!(check_cf_access_claims(&jwt(wrong_iss), &cf, 100).is_err());
-        assert!(check_cf_access_claims("nope", &cf, 100).is_err());
-    }
-
-    #[test]
-    fn op_scopes() {
-        assert_eq!(op_scope("agents"), Some(Scope::Read));
-        assert_eq!(op_scope("agent_start"), Some(Scope::Write));
-        assert_eq!(op_scope("rm_rf"), None);
+    fn op_actions() {
+        assert_eq!(op_action("agents"), Some(Action::Read));
+        assert_eq!(op_action("agent_start"), Some(Action::AgentStart));
+        assert_eq!(op_action("land_tested"), Some(Action::Land));
+        assert_eq!(op_action("rm_rf"), None);
     }
 }
