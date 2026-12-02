@@ -1,0 +1,13 @@
+{
+  "expo": {
+    "name": "Pons",
+    "slug": "pons",
+    "scheme": "pons",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "ios": { "supportsTablet": false, "bundleIdentifier": "dev.pons.mobile" },
+    "android": { "package": "dev.pons.mobile" },
+    "plugins": ["expo-router"]
+  }
+}

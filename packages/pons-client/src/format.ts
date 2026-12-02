@@ -1,0 +1,86 @@
+// Display helpers shared by the apps (same behavior as apps/desktop/src/api.ts).
+
+import type { Actor } from "./types";
+
+export function errorText(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message;
+  return JSON.stringify(err);
+}
+
+export function actorLabel(actor: Actor | string | null | undefined): string {
+  if (!actor) return "unknown";
+  if (typeof actor === "string") return actor.replace(/^(human|agent):/, "");
+  return actor.model ? `${actor.name} · ${actor.model}` : actor.name;
+}
+
+export function isAgent(actor: Actor | string | null | undefined): boolean {
+  if (!actor) return false;
+  return typeof actor === "string" ? actor.startsWith("agent:") : actor.kind === "agent";
+}
+
+export const short = (id: string | null | undefined, n = 8) => (id ?? "").slice(0, n);
+
+export function timeAgo(unixSeconds: number): string {
+  const s = Math.max(0, Date.now() / 1000 - unixSeconds);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
+export function slug(text: string): string {
+  return (
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .split("-")
+      .slice(0, 4)
+      .join("-") || "task"
+  ).slice(0, 40);
+}
+
+export type DiffLineKind = "add" | "del" | "hunk" | "ctx";
+export interface DiffLine {
+  kind: DiffLineKind;
+  text: string;
+}
+export interface DiffFile {
+  path: string;
+  added: number;
+  deleted: number;
+  lines: DiffLine[];
+}
+
+/** Split a unified diff (`git diff` style) into files with +/- counts. */
+export function parseDiff(diff: string): DiffFile[] {
+  const files: DiffFile[] = [];
+  let cur: DiffFile | null = null;
+  let inHeader = false;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      const m = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
+      cur = { path: m ? m[2] : line.slice(11), added: 0, deleted: 0, lines: [] };
+      files.push(cur);
+      inHeader = true;
+      continue;
+    }
+    if (!cur) continue;
+    if (inHeader) {
+      if (line.startsWith("@@")) inHeader = false;
+      else continue; // index / mode / ---/+++ lines
+    }
+    if (line.startsWith("@@")) cur.lines.push({ kind: "hunk", text: line });
+    else if (line.startsWith("+")) {
+      cur.added++;
+      cur.lines.push({ kind: "add", text: line });
+    } else if (line.startsWith("-")) {
+      cur.deleted++;
+      cur.lines.push({ kind: "del", text: line });
+    }
+    else if (line !== "" || cur.lines.length > 0) cur.lines.push({ kind: "ctx", text: line });
+  }
+  for (const f of files) while (f.lines.length && f.lines[f.lines.length - 1].text === "") f.lines.pop();
+  return files;
+}
