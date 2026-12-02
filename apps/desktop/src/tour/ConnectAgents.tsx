@@ -167,7 +167,7 @@ export function ConnectAgents(props: { inTour: boolean; onClose: () => void; onB
         </p>
         {status.data && !status.data.pons && (
           <div className="banner small-text" style={{ marginBottom: 12 }}>
-            The <code>pons</code> command isn't on your PATH yet. Install the CLI first (see the README: <code>cargo build --release</code>, then add <code>target/release</code> to your PATH).
+            The <code>pons</code> command isn't on your PATH yet. Install it first: Settings → Command line tools.
           </div>
         )}
         <div className="tabs" role="tablist" style={{ marginBottom: 12 }}>

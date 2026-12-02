@@ -449,6 +449,42 @@ export interface DaemonStatus {
 export interface TourState {
   firstRunDone: boolean;
   lastSeenVersion: string | null;
+  /** App version at which the "Install command line tools" offer was last shown on launch. */
+  cliOfferedVersion?: string | null;
+}
+/** Who a `pons` on disk belongs to (pons_api::cli_tools::Owner). */
+export type CliOwner = "this_app" | "other_app" | "foreign";
+export type CliAdvice = "no_bundle" | "install" | "update" | "relink" | "foreign_older" | "foreign" | "up_to_date";
+export interface CliToolsStatus {
+  app_version: string;
+  cli: {
+    bundled: { dir: string; pons: string; ponsd: string; version: string | null; in_app_bundle: boolean; outside_applications?: boolean } | null;
+    /** The first `pons` on PATH. */
+    installed: { path: string; target: string; version: string | null; owner: CliOwner } | null;
+    /** Where Install would put the link. */
+    link: { dir: string; path: string; on_path: boolean; existing: CliOwner | null; path_hint: string | null } | null;
+    advice: CliAdvice;
+  };
+  daemon: {
+    installed: boolean;
+    service_file: string | null;
+    /** The ponsd the service runs. */
+    binary: string | null;
+    binary_owner: CliOwner | null;
+    running: boolean;
+    version: string | null;
+    /** Running an older version than the bundled ponsd. */
+    outdated: boolean;
+    needs_restart: boolean;
+  };
+}
+export interface CliLinkOutcome {
+  path: string;
+  target: string;
+  on_path: boolean;
+  shadowed_by: string | null;
+  path_hint: string | null;
+  message: string;
 }
 export interface McpAgentStatus {
   cli: boolean;
@@ -626,6 +662,14 @@ export const api = {
   mcpStatus: () => call<McpStatus>("mcp_status"),
   /** Runs `claude|codex mcp add …`. Only call from a click; show the output. */
   mcpRegister: (agent: "claude" | "codex") => call<McpRegisterOutcome>("mcp_register", { agent }),
+
+  // The command line tools bundled in Pons.app (app setup; the service
+  // actions match `pons daemon install --ponsd` / `pons daemon restart`).
+  cliToolsStatus: () => call<CliToolsStatus>("cli_tools_status"),
+  /** Link `pons` onto PATH into the app. `replace` only after a confirmDialog. */
+  cliToolsInstall: (replace = false) => call<CliLinkOutcome>("cli_tools_install", { replace }),
+  daemonServiceInstall: () => call<{ message: string }>("daemon_service_install"),
+  daemonServiceRestart: () => call<{ message: string }>("daemon_service_restart"),
 };
 
 export function errorText(err: unknown): string {

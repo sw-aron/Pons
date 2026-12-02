@@ -1,0 +1,650 @@
+//! The command line tools bundled inside Pons.app (`Contents/MacOS/pons` and
+//! `ponsd`): which `pons` a person has, whether it's ours, whether it's older,
+//! and linking it onto PATH. The app's "Command line tools" card and its
+//! first-run step use this; see "Bundled command line tools" in docs/SPEC.md.
+//!
+//! The link is a symlink into the app bundle, so an app auto-update updates
+//! the CLI too. A `pons` that isn't a link into a Pons.app (say
+//! `~/.cargo/bin/pons`) is the person's own: shown, never replaced.
+
+use std::cmp::Ordering;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Serialize;
+
+/// Colon-separated directories to link `pons` into, in order of preference
+/// (default `/usr/local/bin`, then `~/.local/bin`). For tests.
+pub const LINK_DIRS_ENV: &str = "PONS_CLI_LINK_DIRS";
+
+/// Who a `pons` on disk belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    /// It is (or links to) the binary bundled in this app.
+    ThisApp,
+    /// It links into another copy of Pons.app.
+    OtherApp,
+    /// Anything else: the person's own build, Homebrew, cargo install.
+    Foreign,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Bundled {
+    pub dir: PathBuf,
+    pub pons: PathBuf,
+    pub ponsd: PathBuf,
+    pub version: Option<String>,
+    /// Inside a `.app` (false in `tauri dev`, where it's `target/debug`).
+    pub in_app_bundle: bool,
+    /// A `.app` running from somewhere other than an Applications folder
+    /// (Downloads, a mounted disk image): a link into it breaks once it moves.
+    pub outside_applications: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Installed {
+    /// The first `pons` on PATH.
+    pub path: PathBuf,
+    /// Where it really is, with symlinks resolved.
+    pub target: PathBuf,
+    pub version: Option<String>,
+    pub owner: Owner,
+}
+
+/// Where "Install" would put the link.
+#[derive(Clone, Debug, Serialize)]
+pub struct LinkPlan {
+    pub dir: PathBuf,
+    pub path: PathBuf,
+    pub on_path: bool,
+    /// What's at `path` now, if anything.
+    pub existing: Option<Owner>,
+    /// Shown when `dir` isn't on PATH.
+    pub path_hint: Option<String>,
+}
+
+/// What the app should offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Advice {
+    /// This build has no bundled binaries (`tauri dev` without sidecars).
+    NoBundle,
+    /// No `pons` on PATH.
+    Install,
+    /// `pons` links into another copy of Pons.app that is older.
+    Update,
+    /// `pons` links into another copy of Pons.app (not older): offer to point it here.
+    Relink,
+    /// The person's own `pons`, older than the bundled one: show it, offer.
+    ForeignOlder,
+    /// The person's own `pons`, not older: nothing to do.
+    Foreign,
+    UpToDate,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CliStatus {
+    pub bundled: Option<Bundled>,
+    pub installed: Option<Installed>,
+    pub link: Option<LinkPlan>,
+    pub advice: Advice,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LinkOutcome {
+    pub path: PathBuf,
+    pub target: PathBuf,
+    pub on_path: bool,
+    /// Another `pons` earlier on PATH that wins over the new link.
+    pub shadowed_by: Option<PathBuf>,
+    pub path_hint: Option<String>,
+    pub message: String,
+}
+
+/// `major.minor.patch` from `pons 0.2.1`, `v0.2.1` or `0.2.1-beta`.
+pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let word = text.split_whitespace().last()?;
+    let word = word.strip_prefix('v').unwrap_or(word);
+    let core = word.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    let major = parts.next()??;
+    let minor = parts.next().unwrap_or(Some(0))?;
+    let patch = parts.next().unwrap_or(Some(0))?;
+    Some((major, minor, patch))
+}
+
+/// Compare two version strings; None when either doesn't parse.
+pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+    Some(parse_version(a)?.cmp(&parse_version(b)?))
+}
+
+/// Whether `installed` is older than `bundled` (false when unknown).
+pub fn is_older(installed: Option<&str>, bundled: Option<&str>) -> bool {
+    matches!(
+        (installed, bundled),
+        (Some(i), Some(b)) if compare_versions(i, b) == Some(Ordering::Less)
+    )
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            m.is_file() && m.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            m.is_file()
+        }
+    })
+}
+
+/// The first executable `name` in `path_env` (a PATH value).
+pub fn which(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path_env?)
+        .map(|dir| dir.join(name))
+        .find(|file| is_executable(file))
+}
+
+/// Whether `dir` is one of the entries of `path_env`.
+pub fn dir_on_path(dir: &Path, path_env: Option<&OsStr>) -> bool {
+    let Some(path_env) = path_env else {
+        return false;
+    };
+    let want = canonical(dir);
+    std::env::split_paths(path_env).any(|d| d == dir || canonical(&d) == want)
+}
+
+/// Who `path` belongs to, given the bundled binaries' directory.
+pub fn owner_of(path: &Path, bundled_dir: Option<&Path>) -> Owner {
+    let real = canonical(path);
+    if let Some(dir) = bundled_dir
+        && real.parent() == Some(canonical(dir).as_path())
+    {
+        return Owner::ThisApp;
+    }
+    let s = real.to_string_lossy();
+    if s.contains(".app/Contents/MacOS/") || s.contains(".app/Contents/Resources/") {
+        Owner::OtherApp
+    } else {
+        Owner::Foreign
+    }
+}
+
+/// `<binary> --version`, e.g. `0.2.1` (None if it doesn't run).
+pub fn binary_version(binary: &Path) -> Option<String> {
+    let out = Command::new(binary).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (a, b, c) = parse_version(text.trim())?;
+    Some(format!("{a}.{b}.{c}"))
+}
+
+/// The bundled binaries in `dir`, if both are there.
+pub fn bundled_in(dir: &Path) -> Option<Bundled> {
+    let pons = dir.join("pons");
+    let ponsd = dir.join("ponsd");
+    if !is_executable(&pons) || !is_executable(&ponsd) {
+        return None;
+    }
+    let in_app_bundle = dir.to_string_lossy().contains(".app/Contents/");
+    Some(Bundled {
+        dir: dir.to_path_buf(),
+        version: binary_version(&pons),
+        in_app_bundle,
+        outside_applications: in_app_bundle && !in_applications(dir),
+        pons,
+        ponsd,
+    })
+}
+
+/// Whether `dir` is inside `/Applications` or `~/Applications`.
+pub fn in_applications(dir: &Path) -> bool {
+    dir.components().any(|c| c.as_os_str() == "Applications") && !dir.starts_with("/Volumes")
+}
+
+/// Where to link `pons`: `$PONS_CLI_LINK_DIRS`, else `/usr/local/bin` and
+/// `~/.local/bin`.
+pub fn link_dirs() -> Vec<PathBuf> {
+    if let Some(dirs) = std::env::var_os(LINK_DIRS_ENV) {
+        return std::env::split_paths(&dirs).collect();
+    }
+    let mut dirs = vec![PathBuf::from("/usr/local/bin")];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/bin"));
+    }
+    dirs
+}
+
+/// Whether we can create files in `dir` (or create `dir` itself) without
+/// asking for a password. Probes by creating a file, which is what counts.
+pub fn writable(dir: &Path) -> bool {
+    let mut probe_dir = dir;
+    while !probe_dir.exists() {
+        match probe_dir.parent() {
+            Some(parent) => probe_dir = parent,
+            None => return false,
+        }
+    }
+    let probe = probe_dir.join(format!(".pons-write-probe-{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn path_hint(dir: &Path) -> String {
+    format!(
+        "{} isn't on your PATH. Add it in ~/.zshrc: export PATH=\"{}:$PATH\"",
+        dir.display(),
+        dir.display()
+    )
+}
+
+/// Pick the link directory: the first writable one on PATH, else the first
+/// writable one (with a hint to add it to PATH).
+pub fn plan_link(
+    dirs: &[PathBuf],
+    path_env: Option<&OsStr>,
+    bundled_dir: Option<&Path>,
+) -> Option<LinkPlan> {
+    let usable: Vec<&PathBuf> = dirs.iter().filter(|d| writable(d)).collect();
+    let dir = usable
+        .iter()
+        .find(|d| dir_on_path(d, path_env))
+        .or_else(|| usable.first())?;
+    let path = dir.join("pons");
+    let on_path = dir_on_path(dir, path_env);
+    Some(LinkPlan {
+        existing: std::fs::symlink_metadata(&path)
+            .is_ok()
+            .then(|| owner_of(&path, bundled_dir)),
+        path_hint: (!on_path).then(|| path_hint(dir)),
+        dir: dir.to_path_buf(),
+        path,
+        on_path,
+    })
+}
+
+/// What to offer, from what's bundled and what's installed.
+pub fn advise(bundled: Option<&Bundled>, installed: Option<&Installed>) -> Advice {
+    let Some(bundled) = bundled else {
+        return Advice::NoBundle;
+    };
+    let Some(installed) = installed else {
+        return Advice::Install;
+    };
+    let older = is_older(installed.version.as_deref(), bundled.version.as_deref());
+    match installed.owner {
+        Owner::ThisApp => Advice::UpToDate,
+        Owner::OtherApp if older => Advice::Update,
+        Owner::OtherApp => Advice::Relink,
+        Owner::Foreign if older => Advice::ForeignOlder,
+        Owner::Foreign => Advice::Foreign,
+    }
+}
+
+/// The full picture for the app, with `bundled_dir` the directory holding
+/// the app's own executable.
+pub fn status(bundled_dir: Option<&Path>, path_env: Option<&OsStr>) -> CliStatus {
+    let bundled = bundled_dir.and_then(bundled_in);
+    let bundled_dir = bundled.as_ref().map(|b| b.dir.as_path());
+    let installed = which("pons", path_env).map(|path| Installed {
+        target: canonical(&path),
+        version: binary_version(&path),
+        owner: owner_of(&path, bundled_dir),
+        path,
+    });
+    let link = bundled
+        .as_ref()
+        .and_then(|_| plan_link(&link_dirs(), path_env, bundled_dir));
+    CliStatus {
+        advice: advise(bundled.as_ref(), installed.as_ref()),
+        bundled,
+        installed,
+        link,
+    }
+}
+
+/// Link `link` to the bundled `pons`. Replaces an existing link into a Pons
+/// app; a foreign symlink only with `replace` (the person confirmed); never
+/// a regular file.
+pub fn install_link(
+    bundled_pons: &Path,
+    link: &Path,
+    replace: bool,
+    path_env: Option<&OsStr>,
+) -> Result<LinkOutcome, String> {
+    if !is_executable(bundled_pons) {
+        return Err(format!("no bundled pons at {}", bundled_pons.display()));
+    }
+    let bundled_dir = bundled_pons.parent();
+    if let Ok(meta) = std::fs::symlink_metadata(link) {
+        let owner = owner_of(link, bundled_dir);
+        if !meta.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a file, not a link (your own pons?); Pons won't replace it. Move or delete it yourself, then install again.",
+                link.display()
+            ));
+        }
+        if owner == Owner::Foreign && !replace {
+            return Err(format!(
+                "{} links to {}, which isn't a Pons app; confirm to replace the link",
+                link.display(),
+                canonical(link).display()
+            ));
+        }
+    }
+    let dir = link
+        .parent()
+        .ok_or_else(|| format!("bad link path {}", link.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    // Make the new link beside the old one, then rename over it (atomic).
+    let tmp = dir.join(format!(".pons-link-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    symlink(bundled_pons, &tmp).map_err(|e| format!("linking {}: {e}", link.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, link) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("linking {}: {e}", link.display()));
+    }
+    let on_path = dir_on_path(dir, path_env);
+    let first = which("pons", path_env);
+    let shadowed_by = first.filter(|p| canonical(p) != canonical(link) && p != link);
+    let mut message = format!("Linked {} → {}", link.display(), bundled_pons.display());
+    if let Some(other) = &shadowed_by {
+        message.push_str(&format!(
+            "\n{} comes first on your PATH, so `pons` still runs that one.",
+            other.display()
+        ));
+    }
+    let path_hint = (!on_path).then(|| path_hint(dir));
+    if let Some(hint) = &path_hint {
+        message.push('\n');
+        message.push_str(hint);
+    }
+    Ok(LinkOutcome {
+        path: link.to_path_buf(),
+        target: bundled_pons.to_path_buf(),
+        on_path,
+        shadowed_by,
+        path_hint,
+        message,
+    })
+}
+
+#[cfg(unix)]
+fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(not(unix))]
+fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "linking the CLI is only supported on macOS and Linux",
+    ))
+}
+
+/// Whether the service runs this app's ponsd and an older version than the
+/// bundled one is running (after an app update): then restart it.
+pub fn daemon_needs_restart(
+    service_binary: Option<&Path>,
+    running_version: Option<&str>,
+    bundled: &Bundled,
+) -> bool {
+    let Some(binary) = service_binary else {
+        return false;
+    };
+    owner_of(binary, Some(&bundled.dir)) == Owner::ThisApp
+        && is_older(running_version, bundled.version.as_deref())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn applications_folder_detection() {
+        assert!(in_applications(Path::new(
+            "/Applications/Pons.app/Contents/MacOS"
+        )));
+        assert!(in_applications(Path::new(
+            "/Users/me/Applications/Pons.app/Contents/MacOS"
+        )));
+        assert!(!in_applications(Path::new(
+            "/Users/me/Downloads/Pons.app/Contents/MacOS"
+        )));
+        assert!(!in_applications(Path::new(
+            "/Volumes/Pons/Applications/Pons.app/Contents/MacOS"
+        )));
+    }
+
+    fn fake_binary(path: &Path, version: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy();
+        std::fs::write(path, format!("#!/bin/sh\necho \"{name} {version}\"\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn fake_app(root: &Path, name: &str, version: &str) -> PathBuf {
+        let dir = root.join(format!("{name}.app/Contents/MacOS"));
+        fake_binary(&dir.join("pons"), version);
+        fake_binary(&dir.join("ponsd"), version);
+        dir
+    }
+
+    fn path_env(dirs: &[&Path]) -> std::ffi::OsString {
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(parse_version("pons 0.2.1"), Some((0, 2, 1)));
+        assert_eq!(parse_version("v1.10.0-beta.1"), Some((1, 10, 0)));
+        assert_eq!(parse_version("ponsd 2"), Some((2, 0, 0)));
+        assert_eq!(parse_version("pons dev"), None);
+        assert_eq!(compare_versions("0.2.0", "0.10.0"), Some(Ordering::Less));
+        assert!(is_older(Some("0.2.0"), Some("0.2.1")));
+        assert!(!is_older(Some("0.2.1"), Some("0.2.1")));
+        assert!(!is_older(None, Some("0.2.1")));
+        assert!(!is_older(Some("junk"), Some("0.2.1")));
+    }
+
+    #[test]
+    fn who_owns_a_pons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ours = fake_app(tmp.path(), "Pons", "0.2.1");
+        let other = fake_app(&tmp.path().join("old"), "Pons", "0.2.0");
+        let cargo = tmp.path().join("cargo/bin/pons");
+        fake_binary(&cargo, "0.3.0");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(ours.join("pons"), bin.join("ours")).unwrap();
+        std::os::unix::fs::symlink(other.join("pons"), bin.join("other")).unwrap();
+        std::os::unix::fs::symlink(&cargo, bin.join("cargo")).unwrap();
+
+        assert_eq!(owner_of(&ours.join("pons"), Some(&ours)), Owner::ThisApp);
+        assert_eq!(owner_of(&bin.join("ours"), Some(&ours)), Owner::ThisApp);
+        assert_eq!(owner_of(&bin.join("other"), Some(&ours)), Owner::OtherApp);
+        assert_eq!(owner_of(&bin.join("cargo"), Some(&ours)), Owner::Foreign);
+        assert_eq!(owner_of(&cargo, None), Owner::Foreign);
+    }
+
+    #[test]
+    fn what_to_offer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ours = fake_app(tmp.path(), "Pons", "0.2.1");
+        let bundled = bundled_in(&ours).unwrap();
+        assert_eq!(bundled.version.as_deref(), Some("0.2.1"));
+        assert!(bundled.in_app_bundle);
+        let inst = |owner, version: &str| Installed {
+            path: PathBuf::from("/x/pons"),
+            target: PathBuf::from("/x/pons"),
+            version: Some(version.into()),
+            owner,
+        };
+        assert_eq!(advise(None, None), Advice::NoBundle);
+        assert_eq!(advise(Some(&bundled), None), Advice::Install);
+        assert_eq!(
+            advise(Some(&bundled), Some(&inst(Owner::ThisApp, "0.2.1"))),
+            Advice::UpToDate
+        );
+        assert_eq!(
+            advise(Some(&bundled), Some(&inst(Owner::OtherApp, "0.2.0"))),
+            Advice::Update
+        );
+        assert_eq!(
+            advise(Some(&bundled), Some(&inst(Owner::OtherApp, "0.2.1"))),
+            Advice::Relink
+        );
+        assert_eq!(
+            advise(Some(&bundled), Some(&inst(Owner::Foreign, "0.1.0"))),
+            Advice::ForeignOlder
+        );
+        assert_eq!(
+            advise(Some(&bundled), Some(&inst(Owner::Foreign, "0.9.0"))),
+            Advice::Foreign
+        );
+    }
+
+    #[test]
+    fn status_finds_the_pons_on_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ours = fake_app(tmp.path(), "Pons", "0.2.1");
+        let cargo = tmp.path().join("cargo/bin");
+        fake_binary(&cargo.join("pons"), "0.1.0");
+        let env = path_env(&[&cargo]);
+        let s = status(Some(&ours), Some(&env));
+        let installed = s.installed.unwrap();
+        assert_eq!(installed.owner, Owner::Foreign);
+        assert_eq!(installed.version.as_deref(), Some("0.1.0"));
+        assert_eq!(s.advice, Advice::ForeignOlder);
+
+        let s = status(Some(&tmp.path().join("nothing")), Some(&env));
+        assert_eq!(s.advice, Advice::NoBundle);
+        assert!(s.link.is_none());
+    }
+
+    #[test]
+    fn plan_prefers_a_writable_dir_on_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let first = tmp.path().join("first");
+        let local = tmp.path().join("home/.local/bin"); // doesn't exist yet
+        let dirs = vec![locked.clone(), first.clone(), local.clone()];
+
+        // Only ~/.local/bin is on PATH: it wins over the earlier writable one.
+        let env = path_env(&[&local]);
+        let plan = plan_link(&dirs, Some(&env), None).unwrap();
+        assert_eq!(plan.dir, local);
+        assert!(plan.on_path);
+        assert!(plan.path_hint.is_none());
+        assert!(plan.existing.is_none());
+
+        // None on PATH: the first writable one, with a hint.
+        let env = path_env(&[Path::new("/nowhere")]);
+        let plan = plan_link(&dirs, Some(&env), None).unwrap();
+        assert_eq!(plan.dir, first);
+        assert!(!plan.on_path);
+        assert!(plan.path_hint.unwrap().contains("export PATH="));
+
+        // The read-only directory is never picked, even when on PATH.
+        let only_locked = vec![locked.clone()];
+        let env = path_env(&[&locked]);
+        if !writable(&locked) {
+            // (root can write anywhere; skip there)
+            assert!(plan_link(&only_locked, Some(&env), None).is_none());
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn install_links_into_the_bundle_and_respects_foreign_pons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ours = fake_app(tmp.path(), "Pons", "0.2.1");
+        let old = fake_app(&tmp.path().join("old"), "Pons", "0.2.0");
+        let bin = tmp.path().join("home/.local/bin");
+        let env = path_env(&[&bin]);
+        let link = bin.join("pons");
+
+        // Fresh: creates the directory and the link.
+        let out = install_link(&ours.join("pons"), &link, false, Some(&env)).unwrap();
+        assert!(out.on_path);
+        assert!(out.shadowed_by.is_none());
+        assert_eq!(std::fs::read_link(&link).unwrap(), ours.join("pons"));
+        assert_eq!(binary_version(&link).as_deref(), Some("0.2.1"));
+
+        // A link into another Pons.app is replaced without asking.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(old.join("pons"), &link).unwrap();
+        install_link(&ours.join("pons"), &link, false, Some(&env)).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), ours.join("pons"));
+
+        // A link to the person's own build needs `replace`.
+        let own = tmp.path().join("cargo/bin/pons");
+        fake_binary(&own, "0.3.0");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        let err = install_link(&ours.join("pons"), &link, false, Some(&env)).unwrap_err();
+        assert!(err.contains("confirm"), "{err}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), own);
+        install_link(&ours.join("pons"), &link, true, Some(&env)).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), ours.join("pons"));
+
+        // A regular file is never replaced, even with `replace`.
+        std::fs::remove_file(&link).unwrap();
+        fake_binary(&link, "0.0.1");
+        let err = install_link(&ours.join("pons"), &link, true, Some(&env)).unwrap_err();
+        assert!(err.contains("won't replace"), "{err}");
+        assert_eq!(binary_version(&link).as_deref(), Some("0.0.1"));
+    }
+
+    #[test]
+    fn install_reports_a_shadowing_pons_and_missing_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ours = fake_app(tmp.path(), "Pons", "0.2.1");
+        let cargo = tmp.path().join("cargo/bin");
+        fake_binary(&cargo.join("pons"), "0.1.0");
+        let bin = tmp.path().join("bin");
+        let env = path_env(&[&cargo, &bin]);
+        let out = install_link(&ours.join("pons"), &bin.join("pons"), false, Some(&env)).unwrap();
+        assert_eq!(out.shadowed_by, Some(cargo.join("pons")));
+        assert!(out.message.contains("comes first"));
+
+        let env = path_env(&[&cargo]);
+        let out = install_link(&ours.join("pons"), &bin.join("pons"), false, Some(&env)).unwrap();
+        assert!(!out.on_path);
+        assert!(out.path_hint.is_some());
+    }
+
+    #[test]
+    fn restart_only_our_outdated_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ours = fake_app(tmp.path(), "Pons", "0.2.1");
+        let bundled = bundled_in(&ours).unwrap();
+        let ponsd = ours.join("ponsd");
+        assert!(daemon_needs_restart(Some(&ponsd), Some("0.2.0"), &bundled));
+        assert!(!daemon_needs_restart(Some(&ponsd), Some("0.2.1"), &bundled));
+        assert!(!daemon_needs_restart(Some(&ponsd), None, &bundled));
+        assert!(!daemon_needs_restart(
+            Some(Path::new("/usr/local/bin/ponsd")),
+            Some("0.1.0"),
+            &bundled
+        ));
+        assert!(!daemon_needs_restart(None, Some("0.1.0"), &bundled));
+    }
+}

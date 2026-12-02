@@ -465,6 +465,11 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       mockMcp[agent].registered = true;
       return { command, ok: true, code: 0, output: `(preview) would run: ${command}\nAdded stdio MCP server pons with command: pons mcp` };
     }
+    case "cli_tools_status":
+    case "cli_tools_install":
+    case "daemon_service_install":
+    case "daemon_service_restart":
+      return mockCliTools(command);
     case "notify_list":
       return notifySettings;
     case "notify_set": {
@@ -724,4 +729,58 @@ if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
   if (new URLSearchParams(window.location.search).has("simulate-update")) {
     setTimeout(() => simulateUpdate(), 1500);
   }
+}
+
+// ---------- command line tools (Settings card, first-run step) ----------
+// ?cli=missing (default) | foreign | installed | old-daemon picks the starting state.
+
+const APP_BIN = "/Applications/Pons.app/Contents/MacOS";
+const cliStart = new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("cli") ?? "missing";
+const cliMock = {
+  linked: cliStart === "installed" || cliStart === "old-daemon",
+  foreign: cliStart === "foreign",
+  daemon: cliStart === "missing" ? "none" : cliStart === "old-daemon" ? "old" : "ok",
+};
+
+async function mockCliTools(command: string): Promise<unknown> {
+  await sleep(250);
+  const v = pkg.version;
+  const link = "/usr/local/bin/pons";
+  if (command === "cli_tools_install") {
+    cliMock.linked = true;
+    return {
+      path: link, target: `${APP_BIN}/pons`, on_path: true,
+      shadowed_by: cliMock.foreign ? "/Users/you/.cargo/bin/pons" : null, path_hint: null,
+      message: `Linked ${link} → ${APP_BIN}/pons` + (cliMock.foreign ? "\n/Users/you/.cargo/bin/pons comes first on your PATH, so `pons` still runs that one." : ""),
+    };
+  }
+  if (command === "daemon_service_install" || command === "daemon_service_restart") {
+    cliMock.daemon = "ok";
+    return { message: command === "daemon_service_install" ? `Installed ponsd as a background service\n  binary:  ${APP_BIN}/ponsd` : `Restarted ponsd (${APP_BIN}/ponsd)` };
+  }
+  const installed = cliMock.foreign
+    ? { path: "/Users/you/.cargo/bin/pons", target: "/Users/you/.cargo/bin/pons", version: "0.1.0", owner: "foreign" }
+    : cliMock.linked
+      ? { path: link, target: `${APP_BIN}/pons`, version: v, owner: "this_app" }
+      : null;
+  const advice = !installed ? "install" : installed.owner === "foreign" ? "foreign_older" : "up_to_date";
+  return {
+    app_version: v,
+    cli: {
+      bundled: { dir: APP_BIN, pons: `${APP_BIN}/pons`, ponsd: `${APP_BIN}/ponsd`, version: v, in_app_bundle: true },
+      installed,
+      link: { dir: "/usr/local/bin", path: link, on_path: true, existing: cliMock.linked ? "this_app" : null, path_hint: null },
+      advice,
+    },
+    daemon: {
+      installed: cliMock.daemon !== "none",
+      service_file: cliMock.daemon !== "none" ? "~/Library/LaunchAgents/dev.pons.ponsd.plist" : null,
+      binary: cliMock.daemon !== "none" ? `${APP_BIN}/ponsd` : null,
+      binary_owner: cliMock.daemon !== "none" ? "this_app" : null,
+      running: cliMock.daemon !== "none",
+      version: cliMock.daemon === "old" ? "0.1.0" : cliMock.daemon === "ok" ? v : null,
+      outdated: cliMock.daemon === "old",
+      needs_restart: cliMock.daemon === "old",
+    },
+  };
 }

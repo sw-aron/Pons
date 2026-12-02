@@ -1,5 +1,6 @@
 // Which tour is showing, and when. On launch: a fresh install gets the
-// first-run tour (then "Connect your agents"); an update gets every
+// first-run tour (then "Install the command line tools" if needed, then
+// "Connect your agents"); an update gets every
 // what's-new entry it missed, newest first, stacked into one tour grouped by
 // version. Finishing or skipping either marks the current version seen.
 // Help (in the sidebar) replays any of them via `openTour`.
@@ -7,6 +8,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type RepoEntry } from "../api";
 import type { Route } from "../App";
+import { cliNeedsAttention, CliToolsStep } from "../cliTools";
 import { ConnectAgents } from "./ConnectAgents";
 import { FIRST_RUN_STEPS } from "./firstRun";
 import { Spotlight, TourText } from "./Spotlight";
@@ -15,7 +17,8 @@ import { formatDate, missedEntries, WHATS_NEW, whatsNewSteps, type WhatsNewEntry
 
 type Active =
   | { kind: "first-run"; startAt?: number }
-  | { kind: "connect"; inTour: boolean }
+  | { kind: "cli"; inTour: boolean }
+  | { kind: "connect"; inTour: boolean; afterCli?: boolean }
   | { kind: "whats-new"; entries: WhatsNewEntry[]; markSeen: boolean }
   | { kind: "whats-new-list" };
 
@@ -62,9 +65,44 @@ export function TourHost(props: { repos: RepoEntry[] | null; reposFailed: boolea
       }
       const missed = state.lastSeenVersion ? missedEntries(state.lastSeenVersion, v) : [];
       if (missed.length) start({ kind: "whats-new", entries: missed, markSeen: true });
-      else if (state.lastSeenVersion !== v) void api.tourStateSet({ firstRunDone: true, lastSeenVersion: v });
+      else
+        void (async () => {
+          if (state.lastSeenVersion !== v) await api.tourStateSet({ ...state, firstRunDone: true, lastSeenVersion: v });
+          await offerCliTools(v);
+        })().catch(() => undefined);
     }).catch(() => undefined);
   }, [repos, props.reposFailed]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Once per app version: offer the bundled command line tools when `pons`
+  // is missing or older, or the service isn't set up.
+  async function offerCliTools(v: string) {
+    try {
+      const { state } = await api.tourState();
+      if (!state || state.cliOfferedVersion === v) return;
+      if (!cliNeedsAttention(await api.cliToolsStatus())) return;
+      await api.tourStateSet({ ...state, cliOfferedVersion: v });
+      setActive((cur) => cur ?? { kind: "cli", inTour: false });
+    } catch {
+      /* not offered this time */
+    }
+  }
+
+  async function afterFirstRun() {
+    restoreRoute();
+    const status = await api.cliToolsStatus().catch(() => null);
+    if (!cliNeedsAttention(status)) {
+      setActive({ kind: "connect", inTour: true });
+      return;
+    }
+    setActive({ kind: "cli", inTour: true });
+    // Shown now, so the launch offer doesn't repeat it for this version.
+    try {
+      const { version: v, state } = await api.tourState();
+      await api.tourStateSet({ firstRunDone: false, lastSeenVersion: null, ...state, cliOfferedVersion: v });
+    } catch {
+      /* offered again next launch */
+    }
+  }
 
   function start(a: Active) {
     if (a.kind === "first-run" || a.kind === "whats-new") before.current = before.current ?? routeRef.current;
@@ -75,7 +113,8 @@ export function TourHost(props: { repos: RepoEntry[] | null; reposFailed: boolea
     try {
       const v = version.current ?? (await api.tourState()).version;
       version.current = v;
-      await api.tourStateSet({ firstRunDone: true, lastSeenVersion: v });
+      const prev = (await api.tourState()).state;
+      await api.tourStateSet({ ...prev, firstRunDone: true, lastSeenVersion: v });
     } catch {
       /* not remembered: the tour shows again next launch */
     }
@@ -132,8 +171,18 @@ export function TourHost(props: { repos: RepoEntry[] | null; reposFailed: boolea
         prepare={prepare}
         missingNote={missingNote}
         finishLabel="Next: connect agents"
-        onFinish={() => { restoreRoute(); setActive({ kind: "connect", inTour: true }); }}
+        onFinish={() => void afterFirstRun()}
         onSkip={() => end(true)}
+      />
+    );
+  }
+
+  if (active.kind === "cli") {
+    return (
+      <CliToolsStep
+        inTour={active.inTour}
+        onBack={active.inTour ? () => start({ kind: "first-run", startAt: FIRST_RUN_STEPS.length - 1 }) : undefined}
+        onNext={() => (active.inTour ? setActive({ kind: "connect", inTour: true, afterCli: true }) : setActive(null))}
       />
     );
   }
@@ -142,7 +191,11 @@ export function TourHost(props: { repos: RepoEntry[] | null; reposFailed: boolea
     return (
       <ConnectAgents
         inTour={active.inTour}
-        onBack={active.inTour ? () => start({ kind: "first-run", startAt: FIRST_RUN_STEPS.length - 1 }) : undefined}
+        onBack={
+          !active.inTour ? undefined
+            : active.afterCli ? () => setActive({ kind: "cli", inTour: true })
+            : () => start({ kind: "first-run", startAt: FIRST_RUN_STEPS.length - 1 })
+        }
         onClose={() => end(active.inTour)}
       />
     );

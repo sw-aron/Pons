@@ -12,6 +12,7 @@
 
 mod agents;
 mod ask;
+pub mod cli_tools;
 mod cost;
 mod fix;
 mod issues;
@@ -20,6 +21,7 @@ mod preview;
 mod publish;
 mod queue;
 mod secrets;
+pub mod service;
 mod sets;
 
 use std::path::{Path, PathBuf};
