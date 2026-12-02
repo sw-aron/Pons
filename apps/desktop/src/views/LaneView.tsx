@@ -1,12 +1,13 @@
 // One lane: what it's for, who's working on it, its diff and checks, and the
 // buttons to sync, test and land it. If Pons started an agent here, its live
-// output is shown too.
+// output is shown too, and its chat (#67): message it to steer it.
 
-import { useState, type ReactNode } from "react";
-import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentLog, type AgentRun, type LandOutcome, type TestOutcome } from "../api";
+import { useMemo, useState, type ReactNode } from "react";
+import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentChatStatus, type AgentLog, type AgentRun, type LandOutcome, type TestOutcome } from "../api";
 import type { Go } from "../App";
 import { CheckList, confirmDialog, DiffView, DisabledReason, Empty, ErrorBox, IssueChips, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
 import { Checkpoints, findingKey, NoteCard, RulesPanel, ScopeChip, SecretFindings } from "./LanePanels";
+import { ChatPanel, COST_NOTE, type ChatSource } from "./ChatPanel";
 import { PreviewPanel } from "./PreviewPanel";
 
 export function LaneView(props: {
@@ -213,6 +214,7 @@ export function LaneView(props: {
           <NoteCard repo={repo} lane={lane} note={r.note} onChanged={() => void after()} />
 
           {agent && <AgentPanel repo={repo} run={agent} onChanged={onAgentsChanged} />}
+          {agent && <AgentChat repo={repo} lane={lane} go={go} onChanged={onAgentsChanged} />}
           <PreviewPanel repo={repo} lane={lane} />
 
           {empty && (
@@ -365,6 +367,54 @@ function AgentPanel({ repo, run, onChanged }: { repo: string; run: AgentRun; onC
       )}
       {open && <AgentOutput log={log.data} error={log.error} />}
       <ErrorBox error={action.error} />
+    </div>
+  );
+}
+
+/** The lane agent as a chat (#67): its first run and follow-up turns, and a
+ * composer that messages it (resuming its session in this lane). */
+function AgentChat({ repo, lane, go, onChanged }: { repo: string; lane: string; go: Go; onChanged: () => void }) {
+  const source = useMemo<ChatSource<AgentChatStatus>>(() => ({
+    log: (opts) => api.agentChatLog(repo, lane, opts),
+    send: async (text) => {
+      const sent = await api.agentSend(repo, lane, text);
+      onChanged();
+      return sent;
+    },
+    stop: async () => { await api.agentStop(repo, lane); onChanged(); },
+    canClearQueue: false,
+  }), [repo, lane, onChanged]);
+  return (
+    <div className="card lane-chat" style={{ marginTop: 16 }}>
+      <ChatPanel
+        repo={repo}
+        go={go}
+        source={source}
+        reloadKey={`${repo}\n${lane}`}
+        draftKey={`${repo}#agent:${lane}`}
+        noun="the agent"
+        historyHint={`\`pons agent chat-log ${lane}\` has the rest.`}
+        header={({ status }) => (
+          <div className="chat-header">
+            <div className="chat-column row">
+              <span className="grow faint small-text ellipsis" title={status?.session_id ? `Session ${status.session_id}` : undefined}>
+                Agent chat{status?.turns ? ` · ${status.turns} turn${status.turns === 1 ? "" : "s"}` : ""}
+                {status && status.cost_usd > 0 && <span title={COST_NOTE}> · ${status.cost_usd.toFixed(2)} est.</span>}
+                {status?.archived && " · archived"}
+              </span>
+            </div>
+          </div>
+        )}
+        empty={<div className="chat-empty"><p className="muted">The agent's messages and tool calls show up here.</p></div>}
+        readOnly={(status) =>
+          status.archived
+            ? `This agent chat is archived: the lane ${status.archived_reason === "removed" ? "was removed" : "landed"}. It's read-only.`
+            : !status.can_send
+              ? status.agent === "claude"
+                ? "This agent has no Claude Code session to resume."
+                : `Follow-up messages need a Claude Code agent; this one is ${status.agent}.`
+              : null}
+      />
     </div>
   );
 }

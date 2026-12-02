@@ -119,6 +119,32 @@ pub struct ChatSendArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentSendArgs {
+    /// The agent's lane (or its run id).
+    pub lane: String,
+    /// The message: steer the agent or answer its question.
+    pub message: String,
+    /// Who is sending: kind:name. Defaults to $PONS_ACTOR, else the local user.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentChatLogArgs {
+    /// The agent's lane (or its run id).
+    pub lane: String,
+    /// Only entries after this seq (from a previous pons_agent_chat_log or pons_agent_send).
+    pub since: Option<u64>,
+    /// How many of the last entries to return without `since` (default 200).
+    pub limit: Option<usize>,
+    /// Wait up to this many milliseconds (max 30000) for a new entry after `since`.
+    pub wait_ms: Option<u64>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatLogArgs {
     /// Only entries after this seq (from a previous pons_chat_log or pons_chat_status).
     pub since: Option<u64>,
@@ -1720,6 +1746,55 @@ Use it to delegate work in parallel; check on it with pons_agents / pons_agent_l
     ) -> Result<CallToolResult, McpError> {
         let repo = self.repo(args.repo);
         Self::reply(pons_api::agent_stop(&repo, &args.lane))
+    }
+
+    #[tool(
+        description = "Send a Pons-started lane agent (Claude Code) a follow-up message: steer it or answer its question. \
+It resumes the agent's session in the same lane, at once if it's idle, else queued until its current turn ends (queued messages \
+run together as one turn). Refused once the lane has landed or been removed (the agent chat is then archived), and from lane \
+agents themselves. Returns the message id; follow the answer with pons_agent_chat_log since=id-1."
+    )]
+    async fn pons_agent_send(
+        &self,
+        Parameters(args): Parameters<AgentSendArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let from = match args.actor.or_else(|| std::env::var("PONS_ACTOR").ok()) {
+            Some(actor) => match actor.parse::<Actor>() {
+                Ok(a) => Some(a.to_string()),
+                Err(e) => return Err(McpError::invalid_params(e.0, None)),
+            },
+            None => None,
+        };
+        Self::reply(
+            pons_api::agent_send(
+                &repo,
+                &args.lane,
+                &pons_api::AgentSendOptions {
+                    text: args.message,
+                    from,
+                    // A lane agent's tools run with $PONS_LANE set.
+                    from_lane: std::env::var("PONS_LANE").ok(),
+                },
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "A Pons-started lane agent's chat transcript (its first run and every follow-up turn): entries \
+(user, turn_start, assistant, tool_call, tool_result, turn_end with estimated API-equivalent cost, notice) and status (running, \
+queued, session_id, archived, can_send). Use since (a seq) with wait_ms to wait for new entries."
+    )]
+    async fn pons_agent_chat_log(
+        &self,
+        Parameters(args): Parameters<AgentChatLogArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let wait = args
+            .wait_ms
+            .map(|ms| std::time::Duration::from_millis(ms.min(pons_api::AGENT_CHAT_MAX_WAIT_MS)));
+        Self::reply(pons_api::agent_chat_log(&repo, &args.lane, args.since, args.limit, wait).await)
     }
 
     /// The repo's main chat runs this server with $PONS_CHAT set; it must not

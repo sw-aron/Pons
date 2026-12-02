@@ -577,6 +577,9 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-log { display: flex; flex-direction: column; gap: 10px; padding-top: 8px; padding-bottom: 24px; }
 .chat-bottom { flex: none; padding: 8px 0 16px; }
 .chat-bottom .error { margin-bottom: 8px; }
+/* A lane agent's chat (#67) sits in a card on the lane page. */
+.lane-chat { height: 520px; padding: 0; overflow: hidden; }
+.lane-chat .chat-column { padding: 0 16px; }
 .chat-glyph { width: 7px; text-align: center; font-weight: 600; }
 
 .chat-empty { padding: 48px 0 24px; text-align: center; }

@@ -33,6 +33,8 @@ next message (from the person, or later an event from Pons).
   lanes with `pons_agent_start` (one per independent piece, with a clear task
   and a scope when you can), say what you started, and end the turn. Check on
   them later with `pons_agents` / `pons_agent_log`, then review and land.
+  To steer an agent or answer its question, message it with `pons_agent_send`
+  (it resumes the agent in its lane; read its answer with `pons_agent_chat_log`).
 - Unclear requests: ask one short question instead of guessing.
 - Track work in issues: `pons_issue_list` to find it, `pons_issue_new` for
   follow-ups you discover, `pons_lane_new issue=<key>` to link a lane.

@@ -8,7 +8,8 @@
 //!   (`{"id", "repo", "method", "params"}`), reply is its `Reply`.
 //! - `POST /v1/op/<name>`: helpers that run in the daemon's process instead
 //!   of being one request (`repos`, `agents`, `agent_log`, `test`,
-//!   `land_tested`, `agent_start`, `agent_stop`, the change-set ops
+//!   `land_tested`, `agent_start`, `agent_stop`, the agent-chat ops
+//!   `agent_send` and `agent_chat_log` (#67), the change-set ops
 //!   `sets`, `set_status`, `set_land`, and the lane-preview ops `previews`,
 //!   `preview_status`, `preview_logs`, `preview_start`, `preview_stop`);
 //!   reply `{"result"}` or `{"error"}`.
@@ -387,6 +388,23 @@ impl Remote {
                 }
             }
         }
+        // Messaging a lane agent restarts it in its lane: the same check as
+        // starting that agent (its kind and the lane's scope).
+        if name == "agent_send" {
+            let lane = args.get("lane").and_then(Value::as_str).unwrap_or_default();
+            let run = root
+                .as_deref()
+                .and_then(|root| pons_api::agent_list(Some(root)).ok())
+                .and_then(|runs| runs.into_iter().find(|r| r.lane == lane || r.id == lane));
+            let (agent, scope) = run
+                .map(|r| (r.agent, r.scope))
+                .unwrap_or_else(|| ("claude".to_owned(), Vec::new()));
+            if let Err(why) =
+                pons_core::permissions::agent_start_allowed(decision.effective, &agent, &scope)
+            {
+                return error(StatusCode::FORBIDDEN, &why);
+            }
+        }
         if name == "agent_start" {
             let agent = args
                 .get("agent")
@@ -402,6 +420,20 @@ impl Remote {
                 return error(StatusCode::FORBIDDEN, &why);
             }
         }
+        let args = if name == "agent_send" {
+            // The sender is the authenticated caller, unless it relays an agent.
+            let mut args = args;
+            let mut from = args
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            caller.human_unless_agent(&mut from);
+            args["from"] = from.into();
+            args
+        } else {
+            args
+        };
         let result = match run_op(name, args).await {
             Ok(Ok(value)) => json!({ "result": value }),
             Ok(Err(e)) => json!({ "error": e }),
@@ -460,9 +492,9 @@ fn registered(path: &Path) -> Result<PathBuf, HttpResponse> {
 
 fn op_action(name: &str) -> Option<Action> {
     match name {
-        "repos" | "agents" | "agent_log" | "sets" | "set_status" | "previews"
-        | "preview_status" | "preview_logs" => Some(Action::Read),
-        "agent_start" | "agent_stop" => Some(Action::AgentStart),
+        "repos" | "agents" | "agent_log" | "agent_chat_log" | "sets" | "set_status"
+        | "previews" | "preview_status" | "preview_logs" => Some(Action::Read),
+        "agent_start" | "agent_stop" | "agent_send" => Some(Action::AgentStart),
         // A preview runs the lane's code (and any command) in a shell, so
         // starting one is a maintainer action like running checks; stopping
         // one only ends a process.
@@ -538,6 +570,27 @@ struct AgentLogArgs {
 }
 
 #[derive(Deserialize)]
+struct AgentSendArgs {
+    repo: PathBuf,
+    lane: String,
+    message: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AgentChatLogArgs {
+    repo: PathBuf,
+    lane: String,
+    #[serde(default)]
+    since: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct AgentStartArgs {
     repo: PathBuf,
     lane: String,
@@ -599,6 +652,24 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
             blocking(move || to_json(pons_api::agent_log(&root, &a.lane, max)))
                 .await
                 .and_then(|r| r)
+        }
+        "agent_send" => {
+            let a: AgentSendArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let options = pons_api::AgentSendOptions {
+                text: a.message,
+                from: a.from.filter(|f| !f.is_empty()),
+                from_lane: None,
+            };
+            to_json(pons_api::agent_send(&root, &a.lane, &options).await)
+        }
+        "agent_chat_log" => {
+            let a: AgentChatLogArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let wait = a
+                .wait_ms
+                .map(|ms| Duration::from_millis(ms.min(pons_api::AGENT_CHAT_MAX_WAIT_MS)));
+            to_json(pons_api::agent_chat_log(&root, &a.lane, a.since, a.limit, wait).await)
         }
         "agent_stop" => {
             let a: RepoLane = args(value)?;
@@ -736,6 +807,8 @@ mod tests {
     fn op_actions() {
         assert_eq!(op_action("agents"), Some(Action::Read));
         assert_eq!(op_action("agent_start"), Some(Action::AgentStart));
+        assert_eq!(op_action("agent_send"), Some(Action::AgentStart));
+        assert_eq!(op_action("agent_chat_log"), Some(Action::Read));
         assert_eq!(op_action("land_tested"), Some(Action::Land));
         assert_eq!(op_action("set_status"), Some(Action::Read));
         assert_eq!(op_action("set_land"), Some(Action::Land));

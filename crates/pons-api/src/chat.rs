@@ -459,7 +459,7 @@ impl Chat {
     }
 }
 
-fn append_entries(dir: &Path, entries: &[ChatEntry]) -> Result<(), String> {
+pub(crate) fn append_entries(dir: &Path, entries: &[ChatEntry]) -> Result<(), String> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -888,7 +888,7 @@ pub fn latest_summary(root: &Path) -> Option<ChatSession> {
         .find(|s| !s.current && s.summary.is_some())
 }
 
-fn read_entries(dir: &Path) -> Vec<ChatEntry> {
+pub(crate) fn read_entries(dir: &Path) -> Vec<ChatEntry> {
     let Ok(text) = std::fs::read_to_string(dir.join("transcript.jsonl")) else {
         return Vec::new();
     };
@@ -1047,7 +1047,7 @@ fn emit_status(root: &Path, emit: &dyn Fn(Value)) {
 }
 
 /// The prompt for a turn answering `messages`.
-fn turn_prompt(messages: &[QueuedMessage]) -> String {
+pub(crate) fn turn_prompt(messages: &[QueuedMessage]) -> String {
     let render = |m: &QueuedMessage| match m.source.as_str() {
         "event" => format!("[Pons event] {}", m.text),
         _ => m.text.clone(),
@@ -1065,7 +1065,7 @@ fn turn_prompt(messages: &[QueuedMessage]) -> String {
     text
 }
 
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     let mut b = [0u8; 16];
     let random = File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut b))

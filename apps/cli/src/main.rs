@@ -791,6 +791,37 @@ enum AgentCommand {
     },
     /// Stop a running agent. Its lane and edits stay.
     Stop { lane: String },
+    /// Send a lane agent a follow-up message (steer it, answer its question).
+    /// It resumes the agent's session in its lane, now or after its current
+    /// turn.
+    Send {
+        /// The agent's lane (or run id).
+        lane: String,
+        message: String,
+        /// Follow the transcript until the turn answering this message ends.
+        #[arg(long)]
+        wait: bool,
+        /// Who is sending, `kind:name` (default: $PONS_ACTOR, else you).
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Show a lane agent's chat: its first run and every follow-up turn.
+    ChatLog {
+        lane: String,
+        /// Only entries after this `seq`.
+        #[arg(long)]
+        since: Option<u64>,
+        /// How many entries to show without --since.
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        /// Keep following new entries (Ctrl-C to stop).
+        #[arg(long, short)]
+        follow: bool,
+    },
+    /// Start queued follow-up turns as the agent finishes (started in the
+    /// background by `pons agent send`).
+    #[command(hide = true)]
+    Worker { lane: String },
 }
 
 #[derive(Subcommand)]
@@ -1718,6 +1749,84 @@ async fn run(cli: Cli) -> Result<()> {
             let run = pons_api::agent_stop(&cwd, &lane).map_err(|e| anyhow!(e))?;
             out.print(&run, || format!("Stopped the agent in lane {}", run.lane))
         }
+        Command::Agent(AgentCommand::Send {
+            lane,
+            message,
+            wait,
+            actor,
+        }) => {
+            let from = match actor.or_else(|| std::env::var("PONS_ACTOR").ok()) {
+                Some(a) => Some(a.parse::<Actor>()?.to_string()),
+                None => None,
+            };
+            let sent = pons_api::agent_send(
+                &cwd,
+                &lane,
+                &pons_api::AgentSendOptions {
+                    text: message,
+                    from,
+                    from_lane: std::env::var("PONS_LANE").ok(),
+                },
+            )
+            .await
+            .map_err(|e| anyhow!(e))?;
+            if !wait {
+                return out.print(&sent, || {
+                    let what = if sent.queued {
+                        "Queued; it runs when the agent's current turn ends"
+                    } else {
+                        "Sent; the agent is working on it"
+                    };
+                    format!(
+                        "{what} (message {}).\n  watch: pons agent chat-log {} -f",
+                        sent.id, sent.status.lane
+                    )
+                });
+            }
+            let lane = sent.status.lane.clone();
+            let (entries, failed) =
+                follow_agent_chat(&cwd, &out, &lane, sent.id - 1, Some(sent.id)).await?;
+            if out.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "id": sent.id,
+                        "entries": entries,
+                    }))?
+                );
+            }
+            match failed {
+                Some(error) => bail!("the turn failed: {error}"),
+                None => Ok(()),
+            }
+        }
+        Command::Agent(AgentCommand::ChatLog {
+            lane,
+            since,
+            limit,
+            follow,
+        }) => {
+            let log = pons_api::agent_chat_log(&cwd, &lane, since, Some(limit), None)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            if !follow {
+                return out.print(&log, || {
+                    let mut text = render_chat(&log.entries);
+                    if log.status.archived {
+                        text.push_str("\n(archived: read-only)");
+                    }
+                    text
+                });
+            }
+            print_chat(&out, &log.entries);
+            let last = log.status.last_seq.max(since.unwrap_or(0));
+            follow_agent_chat(&cwd, &out, &log.status.lane, last, None)
+                .await
+                .map(|_| ())
+        }
+        Command::Agent(AgentCommand::Worker { lane }) => pons_api::agent_chat_drain(&cwd, &lane)
+            .await
+            .map_err(|e| anyhow!(e)),
         Command::Chat(command) => chat_command(&cwd, &out, command).await,
         Command::Preview(PreviewCommand::Start {
             lane,
@@ -4097,6 +4206,57 @@ async fn follow_chat(
     }
 }
 
+/// Like [`follow_chat`], for a lane agent's chat.
+async fn follow_agent_chat(
+    cwd: &Path,
+    out: &Output,
+    lane: &str,
+    mut since: u64,
+    until: Option<u64>,
+) -> Result<(Vec<pons_api::ChatEntry>, Option<String>)> {
+    use pons_api::ChatEntryKind;
+    let mut seen = Vec::new();
+    let mut turn = None;
+    loop {
+        let wait = std::time::Duration::from_millis(pons_api::AGENT_CHAT_MAX_WAIT_MS);
+        let log = pons_api::agent_chat_log(cwd, lane, Some(since), None, Some(wait))
+            .await
+            .map_err(|e| anyhow!(e))?;
+        print_chat(out, &log.entries);
+        for entry in log.entries {
+            since = since.max(entry.seq);
+            match &entry.entry {
+                ChatEntryKind::TurnStart { messages, .. }
+                    if until.is_some_and(|id| messages.contains(&id)) =>
+                {
+                    turn = entry.turn;
+                }
+                ChatEntryKind::TurnEnd { stopped, error, .. }
+                    if turn.is_some() && entry.turn == turn =>
+                {
+                    let failed = match (stopped, error) {
+                        (true, _) => Some("stopped".to_owned()),
+                        (false, e) => e.clone(),
+                    };
+                    seen.push(entry);
+                    return Ok((seen, failed));
+                }
+                _ => {}
+            }
+            seen.push(entry);
+        }
+        // The message was dropped (the chat was archived, or the turn
+        // couldn't start): stop waiting for its turn.
+        if let Some(id) = until
+            && turn.is_none()
+            && !log.status.running
+            && !log.status.queue.iter().any(|m| m.id == id)
+        {
+            bail!("the message didn't run (see `pons agent chat-log {lane}`)");
+        }
+    }
+}
+
 fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
@@ -4161,6 +4321,10 @@ mod tests {
             ("agent list", "pons_agents"),
             ("agent log", "pons_agent_log"),
             ("agent stop", "pons_agent_stop"),
+            ("agent send", "pons_agent_send"),
+            ("agent chat-log", "pons_agent_chat_log"),
+            // Internal: the background runner `pons agent send` starts.
+            ("agent worker", ""),
             ("chat send", "pons_chat_send"),
             ("chat log", "pons_chat_log"),
             ("chat status", "pons_chat_status"),

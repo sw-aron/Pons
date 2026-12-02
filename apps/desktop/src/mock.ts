@@ -516,6 +516,31 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
         answer: "Empty input now returns the default config instead of throwing. Added a test for \"\" and whitespace-only input; all 14 tests pass.",
       };
     }
+    case "agent_chat_log":
+    case "agent_send": {
+      // A lane agent's chat (#67): its first run as one finished turn.
+      const run = agents.find((r) => r.lane === args.lane) ?? agents[0];
+      const t0 = run.started_at * 1000;
+      const usage = { input_tokens: 12, output_tokens: 820, cache_read_tokens: 21_000, cache_write_tokens: 900, cost_usd: 0.31, num_turns: 4 };
+      const entries = [
+        { seq: 1, ts: t0, kind: "user", text: run.task, from: "human:you" },
+        { seq: 2, ts: t0, turn: 1, kind: "turn_start", messages: [1], session_id: "8d3c0b7e-0000-4000-8000-000000000001", resumed: false, model: run.model },
+        { seq: 3, ts: t0 + 4000, turn: 1, kind: "assistant", text: "Reading `src/config/parse.ts`." },
+        { seq: 4, ts: t0 + 9000, turn: 1, kind: "tool_call", id: "t1", name: "Edit", input: { file_path: "src/config/parse.ts" } },
+        { seq: 5, ts: t0 + 9500, turn: 1, kind: "tool_result", id: "t1", name: "Edit", is_error: false, text: "ok", truncated: false },
+        { seq: 6, ts: t0 + 180_000, turn: 1, kind: "turn_end", exit_code: 0, stopped: false, error: null, duration_ms: 180_000, usage, model: run.model, result: "Empty input now returns the default config." },
+      ];
+      const status = {
+        repo: REPO, lane: run.lane, agent: run.agent, model: run.model, running: false, turn: null, turn_started_at: null,
+        run_id: run.id ?? null, queued: 0, queue: [], session_id: "8d3c0b7e-0000-4000-8000-000000000001", turns: 1,
+        cost_usd: 0.31, total_tokens: 22_000, last_seq: 6, archived: false, archived_reason: null, archived_at: null,
+        can_send: run.agent === "claude",
+      };
+      if (command === "agent_send") throw "The browser preview can't run agents.";
+      const since = typeof args.since === "number" ? args.since : null;
+      if (since !== null && typeof args.waitMs === "number") await sleep(Math.min(args.waitMs, 30000));
+      return { entries: since === null ? entries : entries.filter((e) => e.seq > since), status };
+    }
     case "whoami":
       return "human:you";
     case "land_tested": {

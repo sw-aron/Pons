@@ -232,6 +232,31 @@ fn agent_stop(repo: String, lane: String) -> Reply {
     json(pons_api::agent_stop(Path::new(&repo), &lane)?)
 }
 
+/// Send a lane agent a follow-up message (#67); `pons agent send`.
+#[tauri::command]
+async fn agent_send(repo: String, lane: String, text: String) -> Reply {
+    let options = pons_api::AgentSendOptions {
+        text,
+        from: None,
+        from_lane: None,
+    };
+    json(pons_api::agent_send(Path::new(&repo), &lane, &options).await?)
+}
+
+/// A lane agent's chat transcript (#67); `pons agent chat-log`.
+#[tauri::command]
+async fn agent_chat_log(
+    repo: String,
+    lane: String,
+    since: Option<u64>,
+    limit: Option<usize>,
+    wait_ms: Option<u64>,
+) -> Reply {
+    let wait = wait_ms
+        .map(|ms| std::time::Duration::from_millis(ms.min(pons_api::AGENT_CHAT_MAX_WAIT_MS)));
+    json(pons_api::agent_chat_log(Path::new(&repo), &lane, since, limit, wait).await?)
+}
+
 // ---------- lane previews ----------
 
 #[tauri::command]
@@ -502,6 +527,8 @@ fn main() {
             agent_start,
             agent_log,
             agent_stop,
+            agent_send,
+            agent_chat_log,
             previews,
             preview_status,
             preview_start,
