@@ -37,10 +37,10 @@ const MAX_NEW_FILE_SIZE: u64 = 1 << 20;
 
 /// A Pons-managed repository, opened from its root or from inside a lane.
 pub struct PonsRepo {
-    root: PathBuf,
-    config: RepoConfig,
-    meta: MetaStore,
-    settings: UserSettings,
+    pub(crate) root: PathBuf,
+    pub(crate) config: RepoConfig,
+    pub(crate) meta: MetaStore,
+    pub(crate) settings: UserSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,7 +353,7 @@ impl PonsRepo {
         self.snapshot_path(&path).await
     }
 
-    async fn snapshot_path(&self, path: &Path) -> Result<SnapshotOutcome> {
+    pub(crate) async fn snapshot_path(&self, path: &Path) -> Result<SnapshotOutcome> {
         let mut ws = self.load_workspace(path)?;
         let repo = ws
             .repo_loader()
@@ -505,6 +505,10 @@ impl PonsRepo {
         }
 
         let trunk = self.trunk_commit(&repo).await?;
+        let project = self.project_config_at(&trunk.id().hex())?;
+        if project.land.require_checks && !project.checks.is_empty() {
+            self.enforce_check_gate(&project, name, &wc_commit, &trunk)?;
+        }
         let mut tx = repo.start_transaction();
         tx.set_attribute("pons.lane".into(), name.into());
         let mut commit = wc_commit.clone();
@@ -542,12 +546,21 @@ impl PonsRepo {
         }
 
         let base = if commit.description().trim().is_empty() {
-            lane.intent.clone()
+            if lane.intent.trim().is_empty() {
+                // Landed without `lane describe`; still give git a subject line.
+                format!("Changes from lane {name}")
+            } else {
+                lane.intent.clone()
+            }
         } else {
             commit.description().to_owned()
         };
         let change_id = commit.change_id().reverse_hex();
-        let description = with_trailers(&base, &change_id, name, &lane.provenance);
+        let mut description = with_trailers(&base, &change_id, name, &lane.provenance);
+        // Record checks that passed on exactly what's landing.
+        for check in self.passing_checks_for(&commit)? {
+            description.push_str(&format!("Pons-Check: {} pass\n", check.name));
+        }
         let landed = tx
             .repo_mut()
             .rewrite_commit(&commit)
@@ -770,7 +783,29 @@ impl PonsRepo {
         GitSubprocessOptions::from_settings(&self.settings).ctx("reading git settings")
     }
 
-    fn require_lane(&self, name: &str) -> Result<Lane> {
+    /// Snapshot a lane, then return the repo and the lane's current commit.
+    pub(crate) async fn lane_commit(
+        &self,
+        name: &str,
+    ) -> Result<(Arc<ReadonlyRepo>, Commit, Lane)> {
+        let lane = self.require_lane(name)?;
+        self.snapshot_path(Path::new(&lane.path)).await?;
+        let repo = self.load_repo().await?;
+        let ws_name = WorkspaceNameBuf::from(name);
+        let wc_id = repo
+            .view()
+            .get_wc_commit_id(&ws_name)
+            .cloned()
+            .ok_or_else(|| Error::NoSuchLane(name.to_owned()))?;
+        let commit = repo
+            .store()
+            .get_commit_async(&wc_id)
+            .await
+            .ctx("reading lane change")?;
+        Ok((repo, commit, lane))
+    }
+
+    pub(crate) fn require_lane(&self, name: &str) -> Result<Lane> {
         self.meta
             .get_lane(name)?
             .ok_or_else(|| Error::NoSuchLane(name.to_owned()))
@@ -789,7 +824,7 @@ impl PonsRepo {
             .ctx("loading workspace")
     }
 
-    async fn load_repo(&self) -> Result<Arc<ReadonlyRepo>> {
+    pub(crate) async fn load_repo(&self) -> Result<Arc<ReadonlyRepo>> {
         let ws = self.load_workspace(&self.root)?;
         ws.repo_loader()
             .load_at_head(None)
@@ -797,7 +832,7 @@ impl PonsRepo {
             .ctx("loading repo")
     }
 
-    async fn trunk_commit(&self, repo: &Arc<ReadonlyRepo>) -> Result<Commit> {
+    pub(crate) async fn trunk_commit(&self, repo: &Arc<ReadonlyRepo>) -> Result<Commit> {
         let target = repo
             .view()
             .get_local_bookmark(RefName::new(&self.config.trunk));
@@ -819,7 +854,7 @@ impl PonsRepo {
             .ctx("reading trunk")
     }
 
-    async fn view_lane(&self, repo: &Arc<ReadonlyRepo>, lane: Lane) -> Result<LaneView> {
+    pub(crate) async fn view_lane(&self, repo: &Arc<ReadonlyRepo>, lane: Lane) -> Result<LaneView> {
         let ws_name = WorkspaceNameBuf::from(lane.name.as_str());
         let wc_id = repo
             .view()
@@ -985,7 +1020,7 @@ fn new_repo_id(root: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

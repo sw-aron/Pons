@@ -26,6 +26,7 @@ fn pons(dir: &Path, socket: &Path, args: &[&str]) -> String {
         .args(args)
         .current_dir(dir)
         .env("PONS_DAEMON", "off")
+        .env("PONS_HOME", std::env::temp_dir().join("pons-test-home"))
         .env("PONS_SOCKET", socket)
         .output()
         .expect("run pons");
@@ -97,6 +98,7 @@ fn agent_workflow_over_mcp() {
         .arg("mcp")
         .current_dir(&root)
         .env("PONS_DAEMON", "off")
+        .env("PONS_HOME", std::env::temp_dir().join("pons-test-home"))
         .env("PONS_SOCKET", &socket)
         .env("PONS_THREAD", "t3://thread/mcp-test")
         .stdin(Stdio::piped())
@@ -131,15 +133,27 @@ fn agent_workflow_over_mcp() {
     assert_eq!(
         names,
         [
+            "pons_assets",
+            "pons_daemon_install",
+            "pons_daemon_status",
+            "pons_daemon_uninstall",
+            "pons_files",
+            "pons_init",
             "pons_land",
             "pons_lane_describe",
             "pons_lane_new",
             "pons_lane_rm",
             "pons_lanes",
             "pons_log",
+            "pons_repo_add",
+            "pons_repo_remove",
+            "pons_repos",
+            "pons_review",
             "pons_snapshot",
             "pons_status",
-            "pons_sync"
+            "pons_sync",
+            "pons_test",
+            "pons_why"
         ]
     );
 
@@ -155,6 +169,19 @@ fn agent_workflow_over_mcp() {
     let (is_error, text) = mcp.call_tool("pons_status", json!({ "lane": "mcp-lane" }));
     assert!(!is_error, "{text}");
     assert!(text.contains("from-mcp.txt"), "{text}");
+
+    let (is_error, text) = mcp.call_tool("pons_review", json!({ "lane": "mcp-lane" }));
+    assert!(!is_error, "{text}");
+    let review: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(review["ready"], true, "{text}");
+    assert!(
+        review["diff"].as_str().unwrap().contains("+hello"),
+        "{text}"
+    );
+
+    let (is_error, text) = mcp.call_tool("pons_test", json!({ "lane": "mcp-lane" }));
+    assert!(is_error, "no checks configured yet: {text}");
+    assert!(text.contains("no checks configured"), "{text}");
 
     let (is_error, text) = mcp.call_tool("pons_land", json!({ "lane": "mcp-lane" }));
     assert!(!is_error, "{text}");
@@ -182,6 +209,14 @@ fn agent_workflow_over_mcp() {
     assert!(!is_error, "{text}");
     assert!(text.contains("add a file over MCP"), "{text}");
 
+    let (is_error, text) = mcp.call_tool("pons_why", json!({ "path": "from-mcp.txt", "line": 1 }));
+    assert!(!is_error, "{text}");
+    let why: Value = serde_json::from_str(&text).unwrap();
+    let hunk = &why["hunks"][0];
+    assert_eq!(hunk["intent"], "add a file over MCP", "{text}");
+    assert_eq!(hunk["actor"], "agent:claude@claude-opus-5-5", "{text}");
+    assert_eq!(hunk["thread"], "t3://thread/mcp-test", "{text}");
+
     drop(mcp);
     let _ = child.kill();
     let _ = child.wait();
@@ -194,4 +229,85 @@ fn cli_reports_daemon_status_without_daemon() {
     let out = pons(tmp.path(), &socket, &["--json", "daemon", "status"]);
     let status: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(status["running"], false);
+}
+
+/// The CLI end to end: T3 Code thread links, `pons why`, and `pons land --test`.
+#[test]
+fn cli_checks_and_why() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let socket = tmp.path().join("no-daemon.sock");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(root.join("pons.toml"), "[land]\nrequire_checks = true\n\n[[check]]\nname = \"no-todo\"\nrun = \"! grep -rq TODO --include=*.txt .\"\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "--quiet", "-m", "initial"]);
+    pons(&root, &socket, &["init", "--lanes-dir", "../lanes"]);
+
+    let run = |dir: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pons"))
+            .args(args)
+            .current_dir(dir)
+            .env("PONS_DAEMON", "off")
+            .env("PONS_HOME", std::env::temp_dir().join("pons-test-home"))
+            .env("PONS_SOCKET", &socket)
+            .env_remove("PONS_THREAD")
+            .env("T3CODE_THREAD_ID", "thread-123")
+            .output()
+            .unwrap()
+    };
+    let out = run(&root, &["--json", "lane", "new", "feat", "-i", "add notes"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lane: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(lane["provenance"]["thread"], "t3code:thread/thread-123");
+    let lane_dir = Path::new(lane["path"].as_str().unwrap()).to_owned();
+
+    std::fs::write(lane_dir.join("notes.txt"), "one\nTODO two\n").unwrap();
+    let out = run(&lane_dir, &["land"]);
+    assert!(!out.status.success(), "gate must refuse an untested lane");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("checks required"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(&lane_dir, &["land", "--test"]);
+    assert!(
+        !out.status.success(),
+        "failing check must block land --test"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("FAIL"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    std::fs::write(lane_dir.join("notes.txt"), "one\ntwo\n").unwrap();
+    let out = run(&lane_dir, &["land", "--test"]);
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let message = git(&root, &["log", "-1", "--format=%B", "main"]);
+    assert!(message.contains("Pons-Check: no-todo pass"), "{message}");
+    assert!(
+        message.contains("Pons-Thread: t3code:thread/thread-123"),
+        "{message}"
+    );
+
+    let out = run(&lane_dir, &["--json", "why", "notes.txt:2", "--trunk"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let why: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(why["hunks"][0]["intent"], "add notes");
+    assert_eq!(why["hunks"][0]["checks"][0], "no-todo");
 }

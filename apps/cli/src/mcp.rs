@@ -77,6 +77,54 @@ pub struct DescribeArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct LandArgs {
+    /// Lane name.
+    pub lane: String,
+    /// Sync onto trunk and run the checks in pons.toml first; land only if they all pass.
+    pub test: Option<bool>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WhyArgs {
+    /// File path relative to the repo root (also the lane root), e.g. src/main.rs.
+    pub path: String,
+    /// One line to explain (1-based). Omit for the whole file.
+    pub line: Option<usize>,
+    /// Look at this lane's current change, including unlanded edits. Omit for trunk.
+    pub lane: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct InitArgs {
+    /// Directory to start managing with Pons (runs `git init` if needed).
+    /// Defaults to the directory the server started in.
+    pub path: Option<String>,
+    /// Where lane working copies go (default: ~/.pons/lanes/<repo id>).
+    pub lanes_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NoArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RepoAddArgs {
+    /// Any path inside the Pons repo (or one of its lanes).
+    pub path: String,
+    /// Display name (default: the directory name).
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RepoRemoveArgs {
+    /// The repo's path, as listed by pons_repos.
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct LogArgs {
     /// How many landings to return (default 20).
     pub limit: Option<usize>,
@@ -96,6 +144,15 @@ impl PonsMcp {
     fn repo(&self, repo: Option<String>) -> PathBuf {
         repo.map(PathBuf::from)
             .unwrap_or_else(|| self.default_repo.clone())
+    }
+
+    fn reply<T: serde::Serialize>(result: Result<T, String>) -> Result<CallToolResult, McpError> {
+        match result {
+            Ok(value) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                serde_json::to_string_pretty(&value).unwrap_or_else(|e| e.to_string()),
+            )])),
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        }
     }
 
     async fn run(
@@ -137,7 +194,7 @@ Returns the lane's path; do all edits there."
         if let Err(e) = actor.parse::<Actor>() {
             return Err(McpError::invalid_params(e.0, None));
         }
-        let thread = args.thread.or_else(|| std::env::var("PONS_THREAD").ok());
+        let thread = args.thread.or_else(pons_core::thread_from_env);
         self.run(
             args.repo,
             Request::LaneNew {
@@ -186,13 +243,164 @@ Conflicts are written into the files to resolve."
 
     #[tool(
         description = "Land a lane: rebase its change onto trunk, record provenance, and move trunk. \
-If it conflicts, trunk is untouched and the conflicts are written into the lane to fix before landing again."
+If it conflicts, trunk is untouched and the conflicts are written into the lane to fix before landing again. \
+With test=true, sync and run the checks first and land only if they all pass (the result has land=null otherwise). \
+If the repo requires checks, landing without passing checks is refused."
     )]
     async fn pons_land(
         &self,
+        Parameters(args): Parameters<LandArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.test == Some(true) {
+            let repo = self.repo(args.repo);
+            return Self::reply(pons_api::land_tested(&repo, &args.lane).await);
+        }
+        self.run(args.repo, Request::Land { lane: args.lane }).await
+    }
+
+    #[tool(
+        description = "Explain who wrote lines of a file and why: for each run of lines, the change, its intent, \
+the actor (human or agent and model), the conversation thread, and checks that passed when it landed. \
+Use before changing code you didn't write."
+    )]
+    async fn pons_why(
+        &self,
+        Parameters(args): Parameters<WhyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::Why {
+                path: args.path,
+                line: args.line,
+                lane: args.lane,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Review a lane's change intent-first: intent, actor, thread, per-file line counts, the diff, \
+check results for exactly this version, and whether it's ready to land (with blockers if not)."
+    )]
+    async fn pons_review(
+        &self,
         Parameters(args): Parameters<LaneArg>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(args.repo, Request::Land { lane: args.lane }).await
+        self.run(args.repo, Request::Review { lane: args.lane })
+            .await
+    }
+
+    #[tool(
+        description = "Run the checks configured in trunk's pons.toml (commands and testing agents) against a lane's \
+current change, each in a throwaway checkout. Can take minutes. Returns each check's status, summary and output tail; \
+passed=true when all pass. Results are stored so a later land can see them."
+    )]
+    async fn pons_test(
+        &self,
+        Parameters(args): Parameters<LaneArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::test(&repo, &args.lane).await)
+    }
+
+    #[tool(
+        description = "Start managing a directory with Pons (runs git init if needed). Returns the root, trunk and lanes directory."
+    )]
+    async fn pons_init(
+        &self,
+        Parameters(args): Parameters<InitArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let path = match args.path {
+            Some(p) => self.default_repo.join(p),
+            None => self.default_repo.clone(),
+        };
+        self.run(
+            Some(path.to_string_lossy().into_owned()),
+            Request::Init {
+                lanes_dir: args.lanes_dir,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List every tracked file in a lane's current change (including unlanded edits), or trunk if lane is omitted."
+    )]
+    async fn pons_files(
+        &self,
+        Parameters(args): Parameters<OptionalLaneArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::Files { lane: args.lane })
+            .await
+    }
+
+    #[tool(
+        description = "List the repos this machine's Pons knows about, with their paths. Pass a path as the repo argument of other tools to work across projects."
+    )]
+    async fn pons_repos(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::repos())
+    }
+
+    #[tool(
+        description = "Register an existing Pons repo so it shows up in pons_repos, the Pons app and the asset inventory."
+    )]
+    async fn pons_repo_add(
+        &self,
+        Parameters(args): Parameters<RepoAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let path = self.default_repo.join(&args.path);
+        Self::reply(pons_api::repo_add(&path, args.name.as_deref()))
+    }
+
+    #[tool(description = "Forget a registered repo. Its files are untouched.")]
+    async fn pons_repo_remove(
+        &self,
+        Parameters(args): Parameters<RepoRemoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let path = self.default_repo.join(&args.path);
+        Self::reply(pons_api::repo_remove(&path))
+    }
+
+    #[tool(
+        description = "Inventory of shared agent assets across the user's config and every registered repo: MCP servers, \
+skills, agent definitions, instruction files (AGENTS.md, CLAUDE.md) and .env variable names. Never includes secret values."
+    )]
+    async fn pons_assets(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::assets())
+    }
+
+    #[tool(
+        description = "Show whether ponsd (the background daemon) is running and which repos it serves."
+    )]
+    async fn pons_daemon_status(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(Ok(crate::service::status().await))
+    }
+
+    #[tool(
+        description = "Install and start ponsd as a background service (launchd on macOS, systemd on Linux)."
+    )]
+    async fn pons_daemon_install(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(crate::service::install().map_err(|e| format!("{e:#}")))
+    }
+
+    #[tool(description = "Stop ponsd and remove its background service.")]
+    async fn pons_daemon_uninstall(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(crate::service::uninstall().map_err(|e| format!("{e:#}")))
     }
 
     #[tool(
@@ -242,11 +450,24 @@ If it conflicts, trunk is untouched and the conflicts are written into the lane 
 
 #[tool_handler(router = self.tool_router, instructions = "Pons is source control for agents. Work in a lane, not the main checkout: \
 create one with pons_lane_new (give a clear intent), edit files in the lane directory it returns, \
-check progress with pons_status, then pons_land to put the change on trunk. Edits are captured \
+check progress with pons_status, review it with pons_review, run checks with pons_test, then pons_land \
+(test=true to sync, test and land in one step) to put the change on trunk. Before changing code you didn't write, \
+ask pons_why who wrote it and why. Edits are captured \
 automatically; there is no add or commit step. If landing reports a conflict, fix the files marked \
 with <<<<<<< ======= >>>>>>> in the lane and land again. Pass your identity as actor \
 (agent:<name>@<model>) and your conversation link as thread so changes record who made them.")]
 impl ServerHandler for PonsMcp {}
+
+/// Names of all MCP tools, for the CLI/MCP parity test.
+#[cfg(test)]
+pub fn tool_names() -> Vec<String> {
+    PonsMcp::new(PathBuf::from("."))
+        .tool_router
+        .list_all()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect()
+}
 
 pub async fn serve(cwd: PathBuf) -> Result<()> {
     let service = PonsMcp::new(cwd).serve(rmcp::transport::stdio()).await?;

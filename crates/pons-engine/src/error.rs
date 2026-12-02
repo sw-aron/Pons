@@ -28,6 +28,8 @@ pub enum Error {
         "lane {lane:?} conflicts with trunk after rebasing; resolve the conflicts in {path} and land again"
     )]
     LandConflict { lane: String, path: PathBuf },
+    #[error("checks required before landing: {0}")]
+    ChecksRequired(String),
     #[error("invalid input: {0}")]
     Invalid(String),
     #[error(transparent)]

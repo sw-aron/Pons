@@ -16,6 +16,10 @@ Callers outside `pons-engine` must not use jj-lib directly. Go through
 
 ## Rules
 
+- **Everything a user can do in Pons must also be an MCP tool** (baseline rule).
+  When you add a CLI command, add its tool in `apps/cli/src/mcp.rs` and its row
+  in the parity test in `apps/cli/src/main.rs` in the same change. More rules
+  like this will be added over time.
 - `jj-lib` is pinned to an exact version. Its API changes every release, so
   upgrade deliberately, in its own change, with the tests passing.
 - Metadata migrations in `crates/pons-core/src/meta.rs` are append-only. Never

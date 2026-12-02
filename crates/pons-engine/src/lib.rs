@@ -8,11 +8,15 @@
 //!
 //! [jj-lib]: https://docs.rs/jj-lib
 
+mod checks;
 mod error;
+mod inspect;
 mod repo;
 mod settings;
 
+pub use checks::{CheckPlan, TestOutcome, discard_plan, run_checks};
 pub use error::{Error, Result};
+pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};
 pub use repo::{
     FileChange, LandOutcome, LaneView, PonsRepo, SnapshotOutcome, SyncOutcome, find_root,
 };

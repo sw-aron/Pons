@@ -173,6 +173,79 @@ pub struct Landing {
     pub landed_at: i64,
 }
 
+/// Outcome of one check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Pass,
+    Fail,
+    /// The check couldn't run or give a verdict (timeout, missing tool, no verdict line).
+    Error,
+}
+
+impl CheckStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckStatus::Pass => "pass",
+            CheckStatus::Fail => "fail",
+            CheckStatus::Error => "error",
+        }
+    }
+}
+
+impl FromStr for CheckStatus {
+    type Err = ParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pass" => Ok(CheckStatus::Pass),
+            "fail" => Ok(CheckStatus::Fail),
+            "error" => Ok(CheckStatus::Error),
+            other => Err(ParseError(format!("unknown check status {other:?}"))),
+        }
+    }
+}
+
+/// The result of running one check against one exact change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub lane: String,
+    pub change_id: String,
+    /// The commit that was tested.
+    pub commit_id: String,
+    /// Tree and parent of the tested commit. A landing is covered by a check
+    /// only if both still match, so editing the lane or moving trunk
+    /// invalidates old results.
+    pub tree_id: String,
+    pub parent_id: String,
+    pub name: String,
+    /// "command" or "agent".
+    pub kind: String,
+    pub status: CheckStatus,
+    /// One-line summary (an agent's verdict summary, or the exit status).
+    pub summary: String,
+    /// The end of the check's output.
+    pub output: String,
+    /// Who ran it, e.g. `command` or `agent:claude`.
+    pub tester: String,
+    pub duration_ms: u64,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+/// The conversation link from the environment: `$PONS_THREAD`, else the
+/// T3 Code thread this process runs in (`$T3CODE_THREAD_ID`).
+pub fn thread_from_env() -> Option<String> {
+    if let Ok(thread) = std::env::var("PONS_THREAD")
+        && !thread.trim().is_empty()
+    {
+        return Some(thread);
+    }
+    match std::env::var("T3CODE_THREAD_ID") {
+        Ok(id) if !id.trim().is_empty() => Some(format!("t3code:thread/{id}")),
+        _ => None,
+    }
+}
+
 /// Lane names become directory names and jj workspace names, so keep them
 /// boring: ASCII letters, digits, `-`, `_` and `.`, not starting with `.`.
 pub fn validate_lane_name(name: &str) -> Result<(), ParseError> {

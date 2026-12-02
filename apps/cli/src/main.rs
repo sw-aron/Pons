@@ -11,9 +11,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
+use pons_api::TestedLanding;
 use pons_api::{Request, dispatch};
-use pons_core::{Actor, Landing};
-use pons_engine::{LandOutcome, LaneView, PonsRepo, SnapshotOutcome, SyncOutcome};
+use pons_core::{Actor, CheckStatus, Landing};
+use pons_engine::{
+    LandOutcome, LaneView, Review, SnapshotOutcome, SyncOutcome, TestOutcome, WhyOutcome,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -57,12 +60,70 @@ enum Command {
         main: bool,
     },
     /// Put a lane's change on trunk (default: the lane you're in).
-    Land { lane: Option<String> },
+    Land {
+        lane: Option<String>,
+        /// Sync onto trunk and run the checks first; land only if they all pass.
+        #[arg(long)]
+        test: bool,
+    },
+    /// Show which change wrote each line of a file: who (human or agent, which
+    /// model), why (the intent) and from which conversation.
+    ///
+    /// Inside a lane, paths are relative to the lane and its unlanded edits
+    /// count; elsewhere, paths are relative to the repo and trunk is used.
+    Why {
+        /// A file, optionally with a line: src/main.rs or src/main.rs:42.
+        target: String,
+        /// Look at this lane's current change.
+        #[arg(long, conflicts_with = "trunk")]
+        lane: Option<String>,
+        /// Look at trunk even when inside a lane.
+        #[arg(long)]
+        trunk: bool,
+    },
+    /// Review a lane's change, intent first, and see whether it's ready to land.
+    Review {
+        lane: Option<String>,
+        /// Leave out the diff.
+        #[arg(long)]
+        stat: bool,
+    },
+    /// Run the checks in trunk's pons.toml against a lane's current change.
+    ///
+    /// Each check runs in a throwaway checkout. A check is a shell command
+    /// (passes on exit 0) or a testing agent (claude, codex or your own
+    /// command) that must end with `PONS-VERDICT: pass` or `fail`:
+    ///
+    ///   [land]
+    ///   require_checks = true
+    ///
+    ///   [[check]]
+    ///   name = "tests"
+    ///   run = "cargo test"
+    ///
+    ///   [[check]]
+    ///   name = "tester"
+    ///   agent = "claude"
+    #[command(verbatim_doc_comment)]
+    Test { lane: Option<String> },
     /// Show recent landings with their provenance.
     Log {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
     },
+    /// List every tracked file in a lane's current change, or trunk.
+    Files {
+        lane: Option<String>,
+        /// List trunk even when inside a lane.
+        #[arg(long, conflicts_with = "lane")]
+        trunk: bool,
+    },
+    /// Repos this machine's Pons knows about (`pons init` adds them).
+    #[command(subcommand)]
+    Repos(ReposCommand),
+    /// MCP servers, skills, agents, instructions and env keys across your
+    /// config and every registered repo. Never shows secret values.
+    Assets,
     /// Serve Pons to agents over MCP on stdin/stdout.
     Mcp,
     /// Manage ponsd, the background daemon.
@@ -82,8 +143,9 @@ enum LaneCommand {
         /// Defaults to $PONS_ACTOR, else human:$USER.
         #[arg(long, env = "PONS_ACTOR")]
         actor: Option<String>,
-        /// Link or id of the conversation driving this lane, e.g. a T3 Code thread.
-        #[arg(long, env = "PONS_THREAD")]
+        /// Link or id of the conversation driving this lane. Defaults to
+        /// $PONS_THREAD, else the T3 Code thread this runs in.
+        #[arg(long)]
         thread: Option<String>,
     },
     /// List lanes.
@@ -98,6 +160,20 @@ enum LaneCommand {
     },
     /// Remove a lane and delete its working copy.
     Rm { name: String },
+}
+
+#[derive(Subcommand)]
+enum ReposCommand {
+    /// List registered repos.
+    List,
+    /// Register an existing Pons repo (default: the one you're in).
+    Add {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Forget a repo. Its files are untouched.
+    Rm { path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -136,26 +212,16 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init { path, lanes_dir } => {
             let path = path.map(|p| cwd.join(p)).unwrap_or(cwd);
-            let mut repo = PonsRepo::init(&path).await?;
-            if let Some(dir) = lanes_dir {
-                repo.set_lanes_dir(&path.join(dir))?;
-            }
-            out.print(
-                &serde_json::json!({
-                    "root": repo.root(),
-                    "trunk": repo.config().trunk,
-                    "authority": repo.config().authority,
-                    "lanes_dir": repo.lanes_dir(),
-                }),
-                || {
-                    format!(
-                        "Initialized Pons in {}\n  trunk: {}\n  lanes: {}",
-                        repo.root().display(),
-                        repo.config().trunk,
-                        repo.lanes_dir().display()
-                    )
-                },
-            )
+            let lanes_dir = lanes_dir.map(|d| d.to_string_lossy().into_owned());
+            let info: serde_json::Value = call(&path, Request::Init { lanes_dir }).await?;
+            out.print(&info, || {
+                format!(
+                    "Initialized Pons in {}\n  trunk: {}\n  lanes: {}",
+                    info["root"].as_str().unwrap_or(""),
+                    info["trunk"].as_str().unwrap_or(""),
+                    info["lanes_dir"].as_str().unwrap_or("")
+                )
+            })
         }
         Command::Lane(LaneCommand::New {
             name,
@@ -175,7 +241,7 @@ async fn run(cli: Cli) -> Result<()> {
                     name,
                     intent,
                     actor,
-                    thread,
+                    thread: thread.or_else(pons_core::thread_from_env),
                 },
             )
             .await?;
@@ -245,23 +311,107 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             })
         }
-        Command::Land { lane } => {
+        Command::Land { lane, test: false } => {
             let lane = resolve_lane(&cwd, lane)?;
             let landed: LandOutcome = call(&cwd, Request::Land { lane }).await?;
-            out.print(&landed, || {
-                format!(
-                    "Landed lane {} on {} at {}\n  change {}\n  lane continues with change {}",
-                    landed.lane,
-                    landed.trunk,
-                    short(&landed.commit_id),
-                    short(&landed.change_id),
-                    short(&landed.next_change_id)
-                )
-            })
+            out.print(&landed, || render_landed(&landed))
+        }
+        Command::Land { lane, test: true } => {
+            let lane = resolve_lane(&cwd, lane)?;
+            let outcome: TestedLanding = pons_api::land_tested(&cwd, &lane)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&outcome, || {
+                let mut text = render_test(&outcome.test);
+                match &outcome.land {
+                    Some(landed) => text.push_str(&format!("\n\n{}", render_landed(landed))),
+                    None => text.push_str("\n\nNot landed: fix the failing checks and try again."),
+                }
+                text
+            })?;
+            if outcome.land.is_none() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Why {
+            target,
+            lane,
+            trunk,
+        } => {
+            let (file, line) = split_line(&target);
+            let here = locate(&cwd)?;
+            let lane = if trunk {
+                None
+            } else {
+                lane.or(here.lane.clone())
+            };
+            let path = repo_relative(&here, &cwd, file)?;
+            let why: WhyOutcome = call(&cwd, Request::Why { path, line, lane }).await?;
+            out.print(&why, || render_why(&why, line.is_some()))
+        }
+        Command::Review { lane, stat } => {
+            let lane = resolve_lane(&cwd, lane)?;
+            let review: Review = call(&cwd, Request::Review { lane }).await?;
+            out.print(&review, || render_review(&review, !stat))
+        }
+        Command::Test { lane } => {
+            let lane = resolve_lane(&cwd, lane)?;
+            let outcome = pons_api::test(&cwd, &lane).await.map_err(|e| anyhow!(e))?;
+            out.print(&outcome, || render_test(&outcome))?;
+            if !outcome.passed {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Command::Log { limit } => {
             let landings: Vec<Landing> = call(&cwd, Request::Log { limit }).await?;
             out.print(&landings, || render_log(&landings))
+        }
+        Command::Files { lane, trunk } => {
+            let lane = if trunk {
+                None
+            } else {
+                lane.or_else(|| current_lane(&cwd))
+            };
+            let list: pons_engine::FileList = call(&cwd, Request::Files { lane }).await?;
+            out.print(&list, || list.files.join("\n"))
+        }
+        Command::Repos(ReposCommand::List) => {
+            let repos = pons_api::repos().map_err(|e| anyhow!(e))?;
+            out.print(&repos, || {
+                if repos.is_empty() {
+                    return "No repos registered. `pons init` or `pons repos add` registers one."
+                        .to_owned();
+                }
+                repos
+                    .iter()
+                    .map(|r| format!("{:<20} {}", r.name, r.path))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        Command::Repos(ReposCommand::Add { path, name }) => {
+            let path = path.map(|p| cwd.join(p)).unwrap_or(cwd);
+            let entry = pons_api::repo_add(&path, name.as_deref()).map_err(|e| anyhow!(e))?;
+            out.print(&entry, || {
+                format!("Registered {} ({})", entry.name, entry.path)
+            })
+        }
+        Command::Repos(ReposCommand::Rm { path }) => {
+            let path = cwd.join(path);
+            let removed = pons_api::repo_remove(&path).map_err(|e| anyhow!(e))?;
+            out.print(&serde_json::json!({ "removed": removed }), || {
+                if removed {
+                    "Forgot repo".to_owned()
+                } else {
+                    "That repo wasn't registered".to_owned()
+                }
+            })
+        }
+        Command::Assets => {
+            let assets = pons_api::assets().map_err(|e| anyhow!(e))?;
+            out.print(&assets, || render_assets(&assets))
         }
         Command::Mcp => mcp::serve(cwd).await,
         Command::Daemon(DaemonCommand::Install) => {
@@ -331,6 +481,264 @@ fn resolve_lane(cwd: &Path, name: Option<String>) -> Result<String> {
         Some(name) => Ok(name),
         None => bail!("not inside a lane; pass a lane name (see `pons lanes`)"),
     }
+}
+
+/// Where a command was run from: inside a lane (with that lane's directory)
+/// or somewhere in the main checkout.
+struct Here {
+    lane: Option<String>,
+    /// The directory repo-relative paths start from.
+    base: PathBuf,
+}
+
+fn locate(cwd: &Path) -> Result<Here> {
+    let cwd = std::fs::canonicalize(cwd).context("resolving current directory")?;
+    for dir in cwd.ancestors() {
+        let jj = dir.join(".jj");
+        if jj.join(pons_core::LANE_ROOT_POINTER).is_file() {
+            return Ok(Here {
+                lane: dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+                base: dir.to_owned(),
+            });
+        }
+    }
+    Ok(Here {
+        lane: None,
+        base: pons_engine::find_root(&cwd)?,
+    })
+}
+
+/// `src/a.rs:42` -> (`src/a.rs`, Some(42)).
+fn split_line(target: &str) -> (&str, Option<usize>) {
+    match target.rsplit_once(':') {
+        Some((file, line)) if !file.is_empty() && line.parse::<usize>().is_ok() => {
+            (file, line.parse().ok())
+        }
+        _ => (target, None),
+    }
+}
+
+/// Turn a path typed relative to `cwd` into one relative to the lane or repo root.
+fn repo_relative(here: &Here, cwd: &Path, file: &str) -> Result<String> {
+    let cwd = std::fs::canonicalize(cwd).context("resolving current directory")?;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for part in cwd.join(file).components() {
+        match part {
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => parts.push(other.as_os_str().to_owned()),
+        }
+    }
+    let full: PathBuf = parts.iter().collect();
+    let rel = full
+        .strip_prefix(&here.base)
+        .map_err(|_| anyhow!("{} is outside {}", full.display(), here.base.display()))?;
+    Ok(rel.to_string_lossy().into_owned())
+}
+
+fn render_landed(landed: &LandOutcome) -> String {
+    format!(
+        "Landed lane {} on {} at {}\n  change {}\n  lane continues with change {}",
+        landed.lane,
+        landed.trunk,
+        short(&landed.commit_id),
+        short(&landed.change_id),
+        short(&landed.next_change_id)
+    )
+}
+
+fn render_why(why: &WhyOutcome, one_line: bool) -> String {
+    if why.hunks.is_empty() {
+        return format!("{} is empty in {}", why.path, why.revision);
+    }
+    let mut out = Vec::new();
+    for h in &why.hunks {
+        let range = if h.start_line == h.end_line {
+            format!("line {}", h.start_line)
+        } else {
+            format!("lines {}-{}", h.start_line, h.end_line)
+        };
+        let who = h
+            .actor
+            .clone()
+            .unwrap_or_else(|| format!("{} (git author)", h.author));
+        let mut block = format!(
+            "{}:{range}  {}\n  why:    {}\n  who:    {who}\n",
+            why.path,
+            h.source,
+            first_line(&h.intent)
+        );
+        if let Some(thread) = &h.thread {
+            block.push_str(&format!("  thread: {thread}\n"));
+        }
+        let mut change = format!("commit {}", short(&h.commit_id));
+        if let Some(id) = &h.change_id {
+            change = format!("change {} ({change})", short(id));
+        }
+        if let Some(lane) = &h.lane {
+            change.push_str(&format!(", lane {lane}"));
+        }
+        block.push_str(&format!("  change: {change}\n"));
+        if !h.checks.is_empty() {
+            block.push_str(&format!("  checks: {} passed\n", h.checks.join(", ")));
+        }
+        if one_line {
+            block.push_str(&format!(
+                "  | {}",
+                h.lines.first().map(String::as_str).unwrap_or("")
+            ));
+        } else {
+            block.pop();
+        }
+        out.push(block);
+    }
+    out.join("\n\n")
+}
+
+fn render_review(r: &Review, with_diff: bool) -> String {
+    let v = &r.view;
+    let mut out = format!(
+        "Review of lane {}\n\n  intent: {}\n  who:    {}\n",
+        v.lane.name,
+        if v.lane.intent.is_empty() {
+            "(none yet)"
+        } else {
+            v.lane.intent.trim()
+        },
+        v.lane.provenance.actor
+    );
+    if let Some(thread) = &v.lane.provenance.thread {
+        out.push_str(&format!("  thread: {thread}\n"));
+    }
+    out.push_str(&format!(
+        "  change: {} on {}{}\n\n",
+        short(&v.lane.change_id),
+        short(&r.base_commit_id),
+        if v.on_trunk_tip {
+            " (trunk tip)"
+        } else {
+            " (behind trunk)"
+        }
+    ));
+    if r.stats.is_empty() {
+        out.push_str("  no file changes\n");
+    }
+    for s in &r.stats {
+        let counts = match (s.added, s.deleted) {
+            (Some(a), Some(d)) => format!("+{a} -{d}"),
+            _ => "binary".to_owned(),
+        };
+        out.push_str(&format!("  {counts:>12}  {}\n", s.path));
+    }
+    if !r.configured_checks.is_empty() {
+        out.push_str(&format!(
+            "\n  checks{}:\n",
+            if r.require_checks {
+                " (required to land)"
+            } else {
+                ""
+            }
+        ));
+        for name in &r.configured_checks {
+            match r.checks.iter().find(|c| &c.name == name) {
+                Some(c) => out.push_str(&format!(
+                    "    {:<5} {name}: {}\n",
+                    c.status.as_str(),
+                    first_line(&c.summary)
+                )),
+                None => out.push_str(&format!("    ----  {name}: not run on this version\n")),
+            }
+        }
+    }
+    out.push('\n');
+    if r.ready {
+        out.push_str("  READY to land\n");
+    } else {
+        out.push_str("  NOT READY:\n");
+        for b in &r.blockers {
+            out.push_str(&format!("    - {b}\n"));
+        }
+    }
+    if with_diff && !r.diff.is_empty() {
+        out.push('\n');
+        out.push_str(&r.diff);
+        if r.diff_truncated {
+            out.push_str("\n[diff cut short]\n");
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn render_test(t: &TestOutcome) -> String {
+    let mut out = format!(
+        "Checks for lane {} at {}{}:\n",
+        t.lane,
+        short(&t.commit_id),
+        if t.config_source == "lane" {
+            " (using the lane's pons.toml)"
+        } else {
+            ""
+        }
+    );
+    for r in &t.results {
+        let mark = match r.status {
+            CheckStatus::Pass => "PASS ",
+            CheckStatus::Fail => "FAIL ",
+            CheckStatus::Error => "ERROR",
+        };
+        out.push_str(&format!(
+            "  {mark} {:<16} {:>6.1}s  {}\n",
+            r.name,
+            r.duration_ms as f64 / 1000.0,
+            first_line(&r.summary)
+        ));
+        if r.status != CheckStatus::Pass {
+            let tail: Vec<&str> = r.output.lines().rev().take(15).collect();
+            for line in tail.into_iter().rev() {
+                out.push_str(&format!("        | {line}\n"));
+            }
+        }
+    }
+    out.push_str(if t.passed {
+        "All checks passed."
+    } else {
+        "Some checks did not pass."
+    });
+    out
+}
+
+fn render_assets(assets: &[pons_core::assets::Asset]) -> String {
+    if assets.is_empty() {
+        return "No MCP servers, skills or agent instructions found.".to_owned();
+    }
+    let mut out = String::new();
+    let mut scope = "";
+    for a in assets {
+        if a.scope != scope {
+            scope = &a.scope;
+            out.push_str(&format!(
+                "\n{}\n",
+                if scope == "user" {
+                    "Your config"
+                } else {
+                    scope
+                }
+            ));
+        }
+        let kind = serde_json::to_value(a.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  {kind:<13} {:<24} {:<7} {}\n",
+            a.name,
+            a.tool,
+            first_line(&a.detail)
+        ));
+    }
+    out.trim().to_owned()
 }
 
 fn render_lane_list(lanes: &[LaneView]) -> String {
@@ -432,4 +840,78 @@ fn short(id: &str) -> &str {
 
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// Baseline rule: everything a user can do is also an MCP tool. Every
+    /// CLI command must map to a tool here, or the build's tests fail.
+    #[test]
+    fn every_command_has_an_mcp_tool() {
+        let mapping: &[(&str, &str)] = &[
+            ("init", "pons_init"),
+            ("lane new", "pons_lane_new"),
+            ("lane list", "pons_lanes"),
+            ("lane show", "pons_status"),
+            ("lane describe", "pons_lane_describe"),
+            ("lane rm", "pons_lane_rm"),
+            ("lanes", "pons_lanes"),
+            ("status", "pons_status"),
+            ("snapshot", "pons_snapshot"),
+            ("sync", "pons_sync"),
+            ("land", "pons_land"),
+            ("why", "pons_why"),
+            ("review", "pons_review"),
+            ("test", "pons_test"),
+            ("log", "pons_log"),
+            ("files", "pons_files"),
+            ("repos list", "pons_repos"),
+            ("repos add", "pons_repo_add"),
+            ("repos rm", "pons_repo_remove"),
+            ("assets", "pons_assets"),
+            ("daemon install", "pons_daemon_install"),
+            ("daemon uninstall", "pons_daemon_uninstall"),
+            ("daemon status", "pons_daemon_status"),
+            // `pons mcp` is the MCP server itself.
+            ("mcp", ""),
+        ];
+        fn leaves(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
+            for sub in cmd.get_subcommands().filter(|s| s.get_name() != "help") {
+                let name = format!("{prefix}{}", sub.get_name());
+                if sub.has_subcommands() {
+                    leaves(sub, &format!("{name} "), out);
+                } else {
+                    out.push(name);
+                }
+            }
+        }
+        let mut commands = Vec::new();
+        leaves(&Cli::command(), "", &mut commands);
+        let tools = mcp::tool_names();
+        for command in &commands {
+            let tool = mapping
+                .iter()
+                .find(|(c, _)| c == command)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "`pons {command}` has no MCP tool: add one in mcp.rs and to this mapping"
+                    )
+                })
+                .1;
+            assert!(
+                tool.is_empty() || tools.iter().any(|t| t == tool),
+                "MCP tool {tool} for `pons {command}` doesn't exist"
+            );
+        }
+    }
+
+    #[test]
+    fn line_targets() {
+        assert_eq!(split_line("src/a.rs:42"), ("src/a.rs", Some(42)));
+        assert_eq!(split_line("src/a.rs"), ("src/a.rs", None));
+        assert_eq!(split_line("weird:name"), ("weird:name", None));
+    }
 }

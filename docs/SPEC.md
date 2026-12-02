@@ -127,6 +127,7 @@ releases. Upgrades are deliberate.
 
 - `lanes(name PK, path, change_id, intent, actor_kind, actor_name, actor_model, thread, status, created_at)`
 - `landings(id PK, change_id, lane, commit_id, intent, actor_kind, actor_name, actor_model, thread, landed_at)`
+- `checks(id PK, lane, change_id, commit_id, tree_id, parent_id, name, kind, status, summary, output, tester, duration_ms, created_at)` (v2)
 
 Migrations are append-only and tracked with SQLite `user_version`.
 
@@ -141,8 +142,12 @@ Fix token refresh race
 Pons-Change: ozqvtlvrwsoozzkqmxnlutxsvlrpwqyo
 Pons-Lane: auth-fix
 Pons-Actor: agent:claude@claude-opus-5-5
-Pons-Thread: t3://thread/abc
+Pons-Thread: t3code:thread/abc
+Pons-Check: tests pass
 ```
+
+`pons why` reads these back, so attribution survives even if `.pons` is lost
+or the change was landed on another machine.
 
 jj also writes a `change-id` header into git commits, which keeps change ids
 across a round trip through git.
@@ -183,23 +188,33 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 
 | Operation | CLI | MCP tool |
 |---|---|---|
-| Initialize a repo | `pons init [path] [--lanes-dir]` | (CLI only) |
+| Initialize a repo | `pons init [path] [--lanes-dir]` | `pons_init` |
 | Create a lane | `pons lane new <name> -i <intent> [--actor] [--thread]` | `pons_lane_new` |
 | List lanes | `pons lanes` | `pons_lanes` |
 | Lane status | `pons status [lane]` | `pons_status` |
 | Snapshot now | `pons snapshot [lane]` | `pons_snapshot` |
 | Set intent | `pons lane describe <name> -i <intent>` | `pons_lane_describe` |
-| Land | `pons land [lane]` | `pons_land` |
+| Land | `pons land [lane] [--test]` | `pons_land` (`test: true`) |
 | Remove a lane | `pons lane rm <name>` | `pons_lane_rm` |
 | Recent landings | `pons log [-n]` | `pons_log` |
 | Move onto the trunk tip | `pons sync [lane] [--main]` | `pons_sync` |
-| Why does this line exist | `pons why <file>:<line>` (M3) | `pons_why` |
-| Serve MCP on stdio | `pons mcp` | n/a |
-| Manage the daemon | `pons daemon install\|uninstall\|status` | n/a |
+| Why does this line exist | `pons why <file>[:<line>] [--lane\|--trunk]` | `pons_why` |
+| Review a change | `pons review [lane] [--stat]` | `pons_review` |
+| Run checks | `pons test [lane]` | `pons_test` |
+| List files | `pons files [lane] [--trunk]` | `pons_files` |
+| Known repos | `pons repos list\|add\|rm` | `pons_repos`, `pons_repo_add`, `pons_repo_remove` |
+| Shared-assets inventory | `pons assets` | `pons_assets` |
+| Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
+| Manage the daemon | `pons daemon install\|uninstall\|status` | `pons_daemon_install`, `pons_daemon_uninstall`, `pons_daemon_status` |
 
-Every command takes `--json`. The actor defaults to `$PONS_ACTOR`, and the
-thread to `$PONS_THREAD`, so an agent harness can set them once per session.
-Commands run inside a lane default to that lane.
+**Baseline rule: everything a user can do is also an MCP tool.** A unit test
+in `apps/cli` walks every CLI command and fails if one has no MCP tool.
+
+Every command takes `--json`. The actor defaults to `$PONS_ACTOR`. The thread
+defaults to `$PONS_THREAD`, else the T3 Code thread the command runs in
+(`$T3CODE_THREAD_ID`, recorded as `t3code:thread/<id>`), so agents in T3 Code
+link their changes to their conversation without doing anything. Commands run
+inside a lane default to that lane.
 
 ### Daemon protocol
 
@@ -280,6 +295,49 @@ The test runner is pluggable: a command (`cargo test`), a headless agent
 (Claude Code or Codex in non-interactive mode), or both. Testing agents use the
 same MCP tools as every other agent.
 
+### Checks (built in M3)
+
+Checks are configured in `pons.toml` at the repo root, tracked in git:
+
+```toml
+[land]
+require_checks = true      # pons land refuses until every check passes
+
+[[check]]
+name = "tests"
+run = "cargo test"         # passes on exit 0
+
+[[check]]
+name = "tester"
+agent = "claude"           # or "codex", or agent_command = ["bot", "{prompt}"]
+prompt = "Focus on the parser's edge cases."
+timeout_secs = 900         # default 600 for commands, 1200 for agents
+```
+
+- **Trunk's `pons.toml` is the one that counts**, so a lane can't loosen the
+  checks it's judged by. A lane that adds the first `pons.toml` can test with
+  its own, but landing still goes by trunk's.
+- **Each run uses a throwaway git worktree** of the exact change, outside the
+  repo, deleted afterwards. Checks see `PONS_CHECK`, `PONS_LANE`,
+  `PONS_CHANGE` and `PONS_INTENT`.
+- **Testing agents** get a prompt with the intent and the diff (inline up to
+  50 KB) and must end with `PONS-VERDICT: pass - ...` or `fail - ...`. No
+  verdict, a timeout or a missing tool counts as `error`, never a pass.
+  Presets run `claude -p ... --permission-mode bypassPermissions` and
+  `codex exec --full-auto ...`, since the checkout is disposable.
+- **Results are keyed on (tree, parent).** Editing the lane or moving trunk
+  makes old results stale. With `require_checks`, the lane must be on the trunk
+  tip and every check must have passed on exactly that version.
+  `pons land --test` does sync, test and land in one step.
+- **Checks run in the calling process**, not inside `ponsd`. The daemon only
+  prepares the checkout and records results, so a 20-minute agent check never
+  blocks other agents. It also means checks use the caller's PATH and agent
+  logins.
+- Passing checks are written into the landed commit as `Pons-Check` trailers.
+
+Still to come: checks after landing (auto-revert or a fix lane), simulated
+client interactions, real devices, and running checks in parallel.
+
 ## Agent orchestration (beyond Pons)
 
 The long-term goal is a personal agent app, an equivalent of T3 Code, with
@@ -327,14 +385,27 @@ four agents landing concurrently through the daemon. Left for later: an MCP
 endpoint over localhost HTTP (stdio covers local agents), and an
 ignore-aware or `fsmonitor`-backed watcher for very large repos.
 
-**M3: understanding history and testing agents.** `pons why <file>:<line>`
-(blame through to lane, actor and thread), history import that reads trailers
-back, intent-first review (`pons review <lane>`), and testing agents: headless
-first, then simulated client interactions, as a gate before landing and as
-checks after landing (on failure, auto-revert or open a fix lane).
+**M3: understanding history and testing agents (done).**
+- `pons why <file>[:<line>]` traces lines to their change, intent, actor,
+  thread and passing checks. Unlanded lane edits count, and plain git commits
+  fall back to their author. It reads trailers when `.pons` has no record.
+- `pons review <lane>` shows a change intent-first: line counts, diff, check
+  results, and whether it's ready to land, with reasons if not.
+- Checks and headless testing agents run from `pons.toml`, with an optional
+  land gate and `pons land --test`.
+- Thread links come from T3 Code automatically.
+- Every CLI command is now an MCP tool (21 tools), enforced by a test.
+- Groundwork for the app: a repo registry (`~/.pons/repos.toml`, filled by
+  `pons init`) and a read-only inventory of MCP servers, skills, agents,
+  instructions and `.env` key names across your config and every repo.
+- `why` and `review` use the git CLI (`git blame`, `git diff`) for now; cached
+  indexes come with M4's scale work.
+- Moved to later milestones: checks after landing (auto-revert or a fix lane),
+  and simulated client interactions (M4 or M5).
 
 **M4: git bridge and scale.** Fetch and push for remotes, both authority modes
-and the flip command, copy-on-write lanes (APFS `clonefile`, Linux reflinks),
+and the flip command, adopting plain `git commit`s made in the main checkout
+(its HEAD is detached, so today they don't move trunk), copy-on-write lanes (APFS `clonefile`, Linux reflinks),
 shared build caches across lanes, and the Linux-kernel benchmark in CI.
 
 **M5: remote and team.** An authenticated remote transport for the daemon
@@ -349,7 +420,8 @@ landed together.
 
 **M7 and beyond: the Pons app.** The editor, git client and agent app in one,
 with flowform-style orchestration, replacing VS Code, GitHub Desktop and T3
-Code for daily work.
+Code for daily work. Built with Tauri (`apps/desktop`): a Rust backend that
+links `pons-api` and talks to `ponsd`, and a React + TypeScript frontend.
 
 ## Decisions log
 
@@ -369,3 +441,7 @@ Code for daily work.
 | 2026-12-01 | Long term: Pons is the source-control layer of a personal T3-Code-like app with flowform-style orchestration. |
 | 2026-12-01 | Vision: Pons becomes the single local dev environment (editor, git client, agent app), with cross-project changes and shared assets (MCPs, skills, rules, tools, keys). |
 | 2026-12-01 | Cloudflare Tunnel plus Access is the planned path off T3 Connect; Cloudflare seeing traffic is acceptable early, end-to-end encryption follows. |
+| 2026-12-01 | Baseline rule: everything a user can do in Pons is also an MCP tool, enforced by a test. |
+| 2026-12-01 | Checks are configured in a tracked `pons.toml`; trunk's copy gates landing; results are keyed on (tree, parent). |
+| 2026-12-01 | Checks run in the caller's process, not the daemon, so long checks never block the repo. |
+| 2026-12-01 | The Pons app (M7) is built with Tauri: a Rust backend linking the Pons crates, and a React + TypeScript frontend. |

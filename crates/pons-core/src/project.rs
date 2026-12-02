@@ -1,0 +1,213 @@
+//! Project configuration: `pons.toml` at the repo root, tracked in git.
+//!
+//! Unlike `.pons/config.toml` (local to one machine), this file is part of
+//! the repo, so everyone working on it (people and agents) shares the same
+//! checks. When gating landings, Pons reads it from trunk, not from the lane
+//! being landed, so a lane can't loosen the checks it's judged by.
+//!
+//! ```toml
+//! [land]
+//! require_checks = true
+//!
+//! [[check]]
+//! name = "tests"
+//! run = "cargo test"
+//!
+//! [[check]]
+//! name = "tester"
+//! agent = "claude"        # or "codex", or agent_command = ["my-agent", "{prompt}"]
+//! prompt = "Focus on edge cases in the parser."
+//! timeout_secs = 900
+//! ```
+
+use serde::{Deserialize, Serialize};
+
+pub const PROJECT_FILE: &str = "pons.toml";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    #[serde(default)]
+    pub land: LandPolicy,
+    #[serde(default, rename = "check")]
+    pub checks: Vec<CheckSpec>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandPolicy {
+    /// Refuse to land a change unless every check passed on exactly that
+    /// change, based on the current trunk tip.
+    #[serde(default)]
+    pub require_checks: bool,
+}
+
+/// One check: either a shell command or a testing agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckSpec {
+    pub name: String,
+    /// Shell command, run with `sh -c` in a throwaway checkout of the change.
+    /// Passes when it exits 0.
+    #[serde(default)]
+    pub run: Option<String>,
+    /// Testing agent preset: "claude" or "codex".
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// Custom agent command; `{prompt}` is replaced by the testing prompt.
+    #[serde(default)]
+    pub agent_command: Option<Vec<String>>,
+    /// Extra instructions for a testing agent.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Seconds before the check is stopped and counted as an error.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ProjectConfigError(pub String);
+
+impl CheckSpec {
+    pub fn kind(&self) -> &'static str {
+        if self.run.is_some() {
+            "command"
+        } else {
+            "agent"
+        }
+    }
+
+    /// Default timeout: 10 minutes for commands, 20 for agents.
+    pub fn timeout(&self) -> std::time::Duration {
+        let default = if self.run.is_some() { 600 } else { 1200 };
+        std::time::Duration::from_secs(self.timeout_secs.unwrap_or(default))
+    }
+
+    /// The agent command line with `{prompt}` still in it.
+    pub fn agent_argv(&self) -> Option<Vec<String>> {
+        if let Some(argv) = &self.agent_command {
+            return Some(argv.clone());
+        }
+        let argv: &[&str] = match self.agent.as_deref()? {
+            // Testing agents run in a throwaway checkout, so they're allowed
+            // to edit files and run commands without asking.
+            "claude" => &[
+                "claude",
+                "-p",
+                "{prompt}",
+                "--permission-mode",
+                "bypassPermissions",
+            ],
+            "codex" => &["codex", "exec", "--full-auto", "{prompt}"],
+            _ => return None,
+        };
+        Some(argv.iter().map(|s| (*s).to_owned()).collect())
+    }
+}
+
+impl ProjectConfig {
+    pub fn parse(text: &str) -> Result<Self, ProjectConfigError> {
+        let config: ProjectConfig = toml::from_str(text)
+            .map_err(|e| ProjectConfigError(format!("invalid {PROJECT_FILE}: {e}")))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), ProjectConfigError> {
+        let mut seen = std::collections::HashSet::new();
+        for check in &self.checks {
+            if check.name.trim().is_empty() {
+                return Err(ProjectConfigError(format!(
+                    "{PROJECT_FILE}: a check has an empty name"
+                )));
+            }
+            if !seen.insert(check.name.as_str()) {
+                return Err(ProjectConfigError(format!(
+                    "{PROJECT_FILE}: two checks are named {:?}",
+                    check.name
+                )));
+            }
+            let kinds = [
+                check.run.is_some(),
+                check.agent.is_some() || check.agent_command.is_some(),
+            ];
+            match kinds {
+                [true, false] => {}
+                [false, true] => {
+                    if check.agent_argv().is_none() {
+                        return Err(ProjectConfigError(format!(
+                            "{PROJECT_FILE}: check {:?} has unknown agent {:?} (use \"claude\", \"codex\" or agent_command)",
+                            check.name,
+                            check.agent.as_deref().unwrap_or("")
+                        )));
+                    }
+                    if let Some(argv) = &check.agent_command
+                        && !argv.iter().any(|a| a.contains("{prompt}"))
+                    {
+                        return Err(ProjectConfigError(format!(
+                            "{PROJECT_FILE}: check {:?}: agent_command must contain {{prompt}}",
+                            check.name
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(ProjectConfigError(format!(
+                        "{PROJECT_FILE}: check {:?} needs exactly one of `run` or `agent`/`agent_command`",
+                        check.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commands_and_agents() {
+        let config = ProjectConfig::parse(
+            r#"
+            [land]
+            require_checks = true
+
+            [[check]]
+            name = "tests"
+            run = "cargo test"
+
+            [[check]]
+            name = "tester"
+            agent = "claude"
+            prompt = "edge cases"
+            "#,
+        )
+        .unwrap();
+        assert!(config.land.require_checks);
+        assert_eq!(config.checks.len(), 2);
+        assert_eq!(config.checks[0].kind(), "command");
+        assert_eq!(config.checks[1].kind(), "agent");
+        assert_eq!(config.checks[1].agent_argv().unwrap()[0], "claude");
+    }
+
+    #[test]
+    fn empty_file_is_valid() {
+        assert_eq!(ProjectConfig::parse("").unwrap(), ProjectConfig::default());
+    }
+
+    #[test]
+    fn rejects_bad_checks() {
+        for bad in [
+            "[[check]]\nname = \"x\"",
+            "[[check]]\nname = \"x\"\nrun = \"a\"\nagent = \"claude\"",
+            "[[check]]\nname = \"x\"\nagent = \"gemini-cli-9000\"",
+            "[[check]]\nname = \"x\"\nagent_command = [\"bot\"]",
+            "[[check]]\nname = \"x\"\nrun = \"a\"\n[[check]]\nname = \"x\"\nrun = \"b\"",
+            "[[check]]\nname = \"x\"\nrun = \"a\"\ntypo = 1",
+        ] {
+            assert!(ProjectConfig::parse(bad).is_err(), "should reject: {bad}");
+        }
+    }
+}

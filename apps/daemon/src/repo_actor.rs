@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::log;
 
 enum Msg {
-    Call(Request, oneshot::Sender<Result<Value, String>>),
+    Call(Box<Request>, oneshot::Sender<Result<Value, String>>),
     FilesChanged(Vec<PathBuf>),
 }
 
@@ -52,7 +52,7 @@ impl RepoHandle {
     pub async fn call(&self, request: Request) -> Result<Value, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(Msg::Call(request, reply_tx))
+            .send(Msg::Call(Box::new(request), reply_tx))
             .map_err(|_| "repo thread has stopped".to_owned())?;
         reply_rx
             .await
@@ -115,7 +115,7 @@ fn run(
             match msg {
                 Msg::Call(request, reply) => {
                     let is_write = request.is_write();
-                    let result = execute(&repo, request).await;
+                    let result = execute(&repo, *request).await;
                     let _ = reply.send(result);
                     if is_write {
                         reconcile_watches(&repo, &mut watcher, &mut watched);

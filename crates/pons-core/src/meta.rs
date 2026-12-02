@@ -8,7 +8,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::{Actor, ActorKind, Landing, Lane, LaneStatus, Provenance};
+use crate::{Actor, ActorKind, CheckResult, Landing, Lane, LaneStatus, Provenance};
 
 /// Each entry upgrades the schema by one version. Never edit an entry that has
 /// shipped; append a new one.
@@ -40,6 +40,25 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX landings_change ON landings(change_id);
     CREATE INDEX landings_commit ON landings(commit_id);",
+    // v2: check results (testing agents and commands)
+    "CREATE TABLE checks (
+        id          INTEGER PRIMARY KEY,
+        lane        TEXT NOT NULL,
+        change_id   TEXT NOT NULL,
+        commit_id   TEXT NOT NULL,
+        tree_id     TEXT NOT NULL,
+        parent_id   TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        status      TEXT NOT NULL,
+        summary     TEXT NOT NULL,
+        output      TEXT NOT NULL,
+        tester      TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX checks_tree ON checks(tree_id, parent_id);
+    CREATE INDEX checks_change ON checks(change_id);",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -216,6 +235,79 @@ impl MetaStore {
     }
 }
 
+impl MetaStore {
+    pub fn insert_check(&self, check: &CheckResult) -> Result<(), MetaError> {
+        self.conn.execute(
+            "INSERT INTO checks (lane, change_id, commit_id, tree_id, parent_id, name, kind, status,
+                                 summary, output, tester, duration_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                check.lane,
+                check.change_id,
+                check.commit_id,
+                check.tree_id,
+                check.parent_id,
+                check.name,
+                check.kind,
+                check.status.as_str(),
+                check.summary,
+                check.output,
+                check.tester,
+                check.duration_ms as i64,
+                check.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The latest result of each check for exactly this tree on this parent.
+    pub fn checks_for(
+        &self,
+        tree_id: &str,
+        parent_id: &str,
+    ) -> Result<Vec<CheckResult>, MetaError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT lane, change_id, commit_id, tree_id, parent_id, name, kind, status, summary,
+                    output, tester, duration_ms, created_at
+             FROM checks c
+             WHERE tree_id = ?1 AND parent_id = ?2
+               AND id = (SELECT MAX(id) FROM checks d
+                         WHERE d.tree_id = c.tree_id AND d.parent_id = c.parent_id AND d.name = c.name)
+             ORDER BY name",
+        )?;
+        let rows = stmt.query_map(params![tree_id, parent_id], check_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+}
+
+fn check_from_row(row: &Row<'_>) -> rusqlite::Result<Result<CheckResult, MetaError>> {
+    let status: String = row.get(7)?;
+    let duration: i64 = row.get(11)?;
+    let check = CheckResult {
+        lane: row.get(0)?,
+        change_id: row.get(1)?,
+        commit_id: row.get(2)?,
+        tree_id: row.get(3)?,
+        parent_id: row.get(4)?,
+        name: row.get(5)?,
+        kind: row.get(6)?,
+        status: crate::CheckStatus::Pass,
+        summary: row.get(8)?,
+        output: row.get(9)?,
+        tester: row.get(10)?,
+        duration_ms: duration.max(0) as u64,
+        created_at: row.get(12)?,
+    };
+    Ok(status
+        .parse()
+        .map(|status| CheckResult { status, ..check })
+        .map_err(|e: crate::ParseError| MetaError::Corrupt(e.0)))
+}
+
 fn provenance_from(
     kind: String,
     name: String,
@@ -320,6 +412,57 @@ mod tests {
             Some(landing.clone())
         );
         assert_eq!(store.recent_landings(10).unwrap(), vec![landing]);
+    }
+
+    #[test]
+    fn latest_check_per_name_for_a_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MetaStore::open(&dir.path().join("pons.db")).unwrap();
+        let base = CheckResult {
+            lane: "a".into(),
+            change_id: "c".into(),
+            commit_id: "k1".into(),
+            tree_id: "t1".into(),
+            parent_id: "p1".into(),
+            name: "tests".into(),
+            kind: "command".into(),
+            status: crate::CheckStatus::Fail,
+            summary: "exit 1".into(),
+            output: String::new(),
+            tester: "command".into(),
+            duration_ms: 5,
+            created_at: 1,
+        };
+        store.insert_check(&base).unwrap();
+        store
+            .insert_check(&CheckResult {
+                status: crate::CheckStatus::Pass,
+                created_at: 2,
+                ..base.clone()
+            })
+            .unwrap();
+        store
+            .insert_check(&CheckResult {
+                name: "lint".into(),
+                ..base.clone()
+            })
+            .unwrap();
+        store
+            .insert_check(&CheckResult {
+                tree_id: "t2".into(),
+                ..base.clone()
+            })
+            .unwrap();
+        let checks = store.checks_for("t1", "p1").unwrap();
+        let summary: Vec<_> = checks.iter().map(|c| (c.name.as_str(), c.status)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("lint", crate::CheckStatus::Fail),
+                ("tests", crate::CheckStatus::Pass)
+            ]
+        );
+        assert!(store.checks_for("t1", "other").unwrap().is_empty());
     }
 
     #[test]

@@ -12,8 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
-use pons_core::{Actor, Provenance};
-use pons_engine::PonsRepo;
+use pons_core::{Actor, CheckResult, Provenance};
+use pons_engine::{CheckPlan, PonsRepo, TestOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -51,6 +51,30 @@ pub enum Request {
     Land { lane: String },
     /// Recent landings with provenance.
     Log { limit: usize },
+    /// Start managing the directory in the envelope's `repo` with Pons.
+    /// Always runs in-process (there's no repo for the daemon to own yet).
+    Init { lanes_dir: Option<String> },
+    /// Which change wrote each line of a file, and who and why.
+    /// `lane: None` means trunk.
+    Why {
+        path: String,
+        line: Option<usize>,
+        lane: Option<String>,
+    },
+    /// A lane's change, intent first, and whether it's ready to land.
+    Review { lane: String },
+    /// Every tracked file in a lane's current change, or trunk (`lane: None`).
+    Files { lane: Option<String> },
+    /// Step 1 of testing: snapshot the lane and make a throwaway checkout.
+    /// Clients normally use [`test`] instead.
+    CheckPrepare { lane: String },
+    /// Step 3 of testing: store results and delete the checkout.
+    CheckRecord {
+        plan: CheckPlan,
+        results: Vec<CheckResult>,
+    },
+    /// Delete a prepared checkout without recording anything.
+    CheckDiscard { plan: CheckPlan },
 }
 
 impl Request {
@@ -58,7 +82,13 @@ impl Request {
     pub fn is_write(&self) -> bool {
         !matches!(
             self,
-            Request::Ping | Request::Lanes | Request::Status { .. } | Request::Log { .. }
+            Request::Ping
+                | Request::Lanes
+                | Request::Status { .. }
+                | Request::Log { .. }
+                | Request::Why { .. }
+                | Request::Review { .. }
+                | Request::Files { .. }
         )
     }
 }
@@ -116,7 +146,142 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::Sync { lane } => json(repo.sync(lane.as_deref()).await.map_err(err)?),
         Request::Land { lane } => json(repo.land(&lane).await.map_err(err)?),
         Request::Log { limit } => json(repo.recent_landings(limit).map_err(err)?),
+        Request::Init { .. } => Err(format!("{} is already a Pons repo", repo.root().display())),
+        Request::Why { path, line, lane } => {
+            json(repo.why(&path, line, lane.as_deref()).await.map_err(err)?)
+        }
+        Request::Review { lane } => json(repo.review(&lane).await.map_err(err)?),
+        Request::Files { lane } => json(repo.files(lane.as_deref()).await.map_err(err)?),
+        Request::CheckPrepare { lane } => json(repo.check_plan(&lane).await.map_err(err)?),
+        Request::CheckRecord { plan, results } => {
+            json(repo.record_checks(&plan, &results).map_err(err)?)
+        }
+        Request::CheckDiscard { plan } => {
+            pons_engine::discard_plan(&plan);
+            json(serde_json::json!({ "discarded": plan.workdir }))
+        }
     }
+}
+
+/// Initialize a repo (in-process; see [`Request::Init`]).
+async fn init(path: &Path, lanes_dir: Option<String>) -> Result<Value, String> {
+    let mut repo = PonsRepo::init(path).await.map_err(|e| e.to_string())?;
+    if let Some(dir) = lanes_dir {
+        repo.set_lanes_dir(&path.join(dir))
+            .map_err(|e| e.to_string())?;
+    }
+    // Best effort: a read-only home shouldn't make init fail.
+    let _ = pons_core::registry::add(repo.root(), None);
+    Ok(serde_json::json!({
+        "root": repo.root(),
+        "trunk": repo.config().trunk,
+        "authority": repo.config().authority,
+        "lanes_dir": repo.lanes_dir(),
+    }))
+}
+
+/// Repos this machine's Pons knows about (`pons init` adds them).
+pub fn repos() -> Result<Vec<pons_core::registry::RepoEntry>, String> {
+    pons_core::registry::list().map_err(|e| e.to_string())
+}
+
+/// Register an existing Pons repo, found from any path inside it or a lane.
+pub fn repo_add(path: &Path, name: Option<&str>) -> Result<pons_core::registry::RepoEntry, String> {
+    let root = pons_engine::find_root(path).map_err(|e| e.to_string())?;
+    pons_core::registry::add(&root, name).map_err(|e| e.to_string())
+}
+
+/// Forget a repo (its files are untouched). Accepts the registered path even
+/// if the directory no longer exists.
+pub fn repo_remove(path: &Path) -> Result<bool, String> {
+    let root = pons_engine::find_root(path).unwrap_or_else(|_| path.to_owned());
+    pons_core::registry::remove(&root).map_err(|e| e.to_string())
+}
+
+/// MCP servers, skills, agents, instructions and env keys across the user's
+/// config and every registered repo (no secret values).
+pub fn assets() -> Result<Vec<pons_core::assets::Asset>, String> {
+    let roots: Vec<PathBuf> = repos()?
+        .into_iter()
+        .map(|r| PathBuf::from(r.path))
+        .collect();
+    Ok(pons_core::assets::inventory(&roots))
+}
+
+/// Run every check in trunk's `pons.toml` against a lane's current change.
+///
+/// Preparing and recording go through [`dispatch`] (quick, and they need the
+/// repo); the checks themselves run here, in the caller's process, with the
+/// caller's environment (PATH, agent logins). That keeps long checks from
+/// holding up the daemon.
+pub async fn test(repo: &Path, lane: &str) -> Result<TestOutcome, String> {
+    let plan: CheckPlan = decode(
+        dispatch(
+            repo,
+            Request::CheckPrepare {
+                lane: lane.to_owned(),
+            },
+        )
+        .await?,
+    )?;
+    let run_plan = plan.clone();
+    let results =
+        match tokio::task::spawn_blocking(move || pons_engine::run_checks(&run_plan)).await {
+            Ok(results) => results,
+            Err(e) => {
+                let _ = dispatch(repo, Request::CheckDiscard { plan }).await;
+                return Err(format!("running checks failed: {e}"));
+            }
+        };
+    decode(dispatch(repo, Request::CheckRecord { plan, results }).await?)
+}
+
+/// What `land --test` did.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestedLanding {
+    pub sync: pons_engine::SyncOutcome,
+    pub test: TestOutcome,
+    /// Present when the checks passed and the change landed.
+    pub land: Option<pons_engine::LandOutcome>,
+}
+
+/// Sync a lane onto trunk, run its checks, and land it if they all pass.
+/// Fails without landing if syncing leaves conflicts. When a check fails,
+/// returns `Ok` with `land: None` so the caller can show the results.
+pub async fn land_tested(repo: &Path, lane: &str) -> Result<TestedLanding, String> {
+    let sync: pons_engine::SyncOutcome = decode(
+        dispatch(
+            repo,
+            Request::Sync {
+                lane: Some(lane.to_owned()),
+            },
+        )
+        .await?,
+    )?;
+    if sync.has_conflict {
+        return Err(format!(
+            "lane {lane:?} conflicts with trunk after syncing; resolve the conflicts in the lane, then land again"
+        ));
+    }
+    let test = test(repo, lane).await?;
+    let land = if test.passed {
+        Some(decode(
+            dispatch(
+                repo,
+                Request::Land {
+                    lane: lane.to_owned(),
+                },
+            )
+            .await?,
+        )?)
+    } else {
+        None
+    };
+    Ok(TestedLanding { sync, test, land })
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|e| format!("decoding reply: {e}"))
 }
 
 pub fn ping_info() -> Value {
@@ -221,7 +386,7 @@ impl Client {
 /// async servers like the MCP handler call this freely.
 pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
     let mode = DaemonMode::from_env();
-    if mode != DaemonMode::Off {
+    if mode != DaemonMode::Off && !matches!(request, Request::Init { .. }) {
         match Client::connect(&socket_path()).await {
             Ok(mut client) => return client.call(repo, request).await,
             Err(e) if mode == DaemonMode::Require => {
@@ -244,8 +409,10 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
             .build()
             .map_err(|e| e.to_string())?;
         runtime.block_on(async move {
-            if request == Request::Ping {
-                return Ok(ping_info());
+            match request {
+                Request::Ping => return Ok(ping_info()),
+                Request::Init { lanes_dir } => return init(&repo, lanes_dir).await,
+                _ => {}
             }
             let repo = PonsRepo::open(&repo).map_err(|e| e.to_string())?;
             execute(&repo, request).await
