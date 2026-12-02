@@ -527,6 +527,65 @@ export interface UpdateStatus {
   last_error: string | null;
 }
 
+// ---------- main chat (M8) ----------
+// Shapes from pons_api::chat. Fields are added over time (sessions, context
+// size), and new entry kinds may appear, so everything past the basics is
+// optional and unknown kinds are shown as notices.
+export interface ChatQueued {
+  id: number;
+  text: string;
+  from: string;
+  source?: string;
+  at: number;
+}
+export interface ChatStatus {
+  repo: string;
+  running: boolean;
+  turn: number | null;
+  /** Unix milliseconds. */
+  turn_started_at: number | null;
+  queued: number;
+  queue: ChatQueued[];
+  session_id: string | null;
+  model: string | null;
+  turns: number;
+  cost_usd: number;
+  total_tokens: number;
+  last_seq: number;
+  context_tokens?: number | null;
+  context_limit?: number | null;
+}
+interface ChatEntryBase {
+  seq: number;
+  /** Unix milliseconds. */
+  ts: number;
+  turn?: number;
+  line?: number;
+}
+export type ChatEntry = ChatEntryBase & (
+  | { kind: "user"; text: string; from: string }
+  | { kind: "event"; text: string; source: string }
+  | { kind: "turn_start"; messages: number[]; session_id: string; resumed: boolean; model?: string | null }
+  | { kind: "assistant"; text: string }
+  | { kind: "tool_call"; id: string; name: string; input: unknown }
+  | { kind: "tool_result"; id: string; name?: string | null; is_error: boolean; text: string; truncated: boolean }
+  | { kind: "stderr"; text: string }
+  | {
+    kind: "turn_end"; exit_code: number | null; stopped: boolean; error?: string | null; duration_ms: number;
+    usage: RunUsage; model?: string | null; result?: string | null;
+  }
+  | { kind: "notice"; text: string }
+);
+export interface ChatLog {
+  entries: ChatEntry[];
+  status: ChatStatus;
+}
+export interface ChatSent {
+  id: number;
+  queued: boolean;
+  status: ChatStatus;
+}
+
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 async function call<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -655,6 +714,20 @@ export const api = {
     }),
   agentLog: (repo: string, lane: string) => call<AgentLog>("agent_log", { repo, lane }),
   agentStop: (repo: string, lane: string) => call<AgentRun>("agent_stop", { repo, lane }),
+
+  // The repo's main chat. Each is also an MCP tool (pons_chat_*).
+  chatLog: (repo: string, opts: { since?: number; limit?: number; waitMs?: number } = {}) =>
+    request<ChatLog>(repo, "chat_log", {
+      ...(opts.since !== undefined ? { since: opts.since } : {}),
+      ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+      ...(opts.waitMs !== undefined ? { wait_ms: opts.waitMs } : {}),
+    }),
+  chatStatus: (repo: string) => request<ChatStatus>(repo, "chat_status"),
+  chatSend: (repo: string, text: string) => request<ChatSent>(repo, "chat_send", { text }),
+  chatStop: (repo: string, clearQueue = false) =>
+    request<ChatStatus>(repo, "chat_stop", clearQueue ? { clear_queue: true } : {}),
+  /** Starts a new session; only after a confirmDialog. */
+  chatReset: (repo: string) => request<ChatStatus>(repo, "chat_reset"),
 
   // App-only UI state and agent setup (not repository actions, so no MCP tools).
   tourState: () => call<{ version: string; state: TourState | null }>("tour_state_get"),

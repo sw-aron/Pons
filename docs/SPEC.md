@@ -1181,6 +1181,23 @@ stopped); `pons chat log -f` follows forever. For the app (#66): load with
 `/v1/events` `chat` events remotely); send with `chat_send`, Stop with
 `chat_stop`; a message is queued until a `turn_start` lists its id.
 
+**App view (#66).** Each repo has a Chat tab (first tab, and a Chat row under
+the repo in the sidebar, pulsing while a turn runs). It loads the last 200
+entries, then long-polls `chat_log {since, wait_ms: 25000}`. Assistant text
+is rendered Markdown (built as elements, never raw HTML). Tool calls are one
+line each, expandable to the raw input and result: pons tools read as actions
+("Created lane hello-txt", "Landed hello-txt") with links to the lane, the
+History/Landing/Issues/Agents tabs and PR URLs found in the result; other
+tools (Read, Write, ...) are muted. Pons events are a tinted card; notices
+are centered lines; `turn_end` shows how it ended, its duration and the cost
+marked "est." (API prices; subscriptions aren't billed per turn). Messages in
+`status.queue` show as queued below the running turn, and a message sent
+mid-turn is placed before the `turn_start` that answers it. Composer: Enter
+sends, Shift+Enter is a new line; Stop (`chat_stop`), "Stop and drop queue"
+(`clear_queue`, after a confirmDialog) and New session (`chat_reset`, after
+a confirmDialog). A reset notice ("started a new session") clears what came
+before it. Unknown entry kinds render as notices.
+
 **Remote permissions.** `chat_log`/`chat_status` are `read`. `chat_send`,
 `chat_stop` and `chat_reset` are `agent-start`, and `chat_send`/`chat_reset`
 additionally need what an unscoped agent needs (maintainer), since the chat
