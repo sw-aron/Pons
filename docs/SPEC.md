@@ -412,6 +412,8 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | List files | `pons files [lane] [--trunk]` | `pons_files` |
 | Start an agent in a new lane | `pons agent start <lane> -t <task> [--issue <n>] [--agent claude\|codex] [--model] [--scope <glob>…] [--exclusive]` | `pons_agent_start` (`issue`) |
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
+| Preview a lane (dev server on its own port) | `pons preview start <lane> [--cmd <command>] [--timeout <s>]` | `pons_preview_start` (`command`, `timeout_secs`) |
+| Previews and their output | `pons preview list [--all]\|status <lane>\|stop <lane>\|logs <lane> [--kb]` | `pons_previews` (`all`), `pons_preview_status`, `pons_preview_stop`, `pons_preview_logs` (`kb`) |
 | Known repos | `pons repos list\|add\|rm` | `pons_repos`, `pons_repo_add`, `pons_repo_remove` |
 | Store a secret (keychain) | `pons secret set <NAME> [--repo <path>\|--global] [--from-env VAR] [-d]` (value on stdin) | `pons_secret_set` (`from_env`; `value` only with `allow_inline`) |
 | List secrets (never values) | `pons secret list` | `pons_secret_list` |
@@ -512,7 +514,7 @@ Bind to localhost; the intended deployment is Cloudflare Tunnel to
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `test`, `land_tested`, `set_land` (land). The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write). The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"), and a keep-alive comment every 15 s |
 
 HTTP status codes are for the transport (401 unauthenticated, 403 not
@@ -545,8 +547,8 @@ is an action (`Request::action`), and each action needs a role:
 | Role | May |
 |---|---|
 | `viewer` | `read`: anything with `is_write() == false` (lanes, status, review, log, why, files, cost, issues, reading settings), the read ops, `/v1/events`, `/v1/whoami` |
-| `contributor` | also `write` (create, describe, remove, sync, snapshot and scope lanes; undo; notes; issue new/edit/comment) and `agent-start` (start/stop agents), but only Claude Code in a scoped lane (`agent_start` op with `scope`), whose permission rules confine its edits and give it no shell |
-| `maintainer` | also `land` (land, `test`/`land_tested`, check steps, the landing queue), `publish` (fetch, push, adopt, PR publishing, issue-sync apply) and any agent |
+| `contributor` | also `write` (create, describe, remove, sync, snapshot and scope lanes; undo; notes; issue new/edit/comment; stopping lane previews) and `agent-start` (start/stop agents), but only Claude Code in a scoped lane (`agent_start` op with `scope`), whose permission rules confine its edits and give it no shell |
+| `maintainer` | also `land` (land, `test`/`land_tested`, check steps, the landing queue, starting lane previews), `publish` (fetch, push, adopt, PR publishing, issue-sync apply) and any agent |
 | `owner` | also `approve` (protected paths), `settings` (authority, lane clones, init), `secrets` and `tokens` |
 
 Principals: a device token by name (`phone`; `token:<name>` also works), a
@@ -1255,6 +1257,77 @@ Pons supplies what that needs:
 - provenance recording which model did each unit, and in which thread
 - testing agents as independent reviewers
 
+## Lane previews (M7)
+
+`pons preview start <lane>` runs the lane's dev server in the lane
+directory on its own port, waits until it answers and prints the URL
+(`http://localhost:<port>/`), so a change can be tried before it lands.
+
+**Command.** `--cmd`, else `[preview] run` in the **lane's** `pons.toml`,
+else detected from the lane's `package.json`: its `dev` script, run with the
+package manager its lockfile names (`npm`, `pnpm`, `yarn`, `bun`); Vite
+ignores `$PORT`, so a `dev` script that mentions `vite` gets
+`--port $PORT --strictPort`. Nothing configured or detected is an error that
+says how to configure it. `pons preview status <lane>` (and the app) shows
+what would run and where it came from (`plan`: `command`, `source`,
+`port_env`, `ready_path`) before anything starts.
+
+```toml
+[preview]
+run = "npm run dev -- --port $PORT"   # sh -c, in the lane directory
+port_env = "PORT"                     # default
+ready_path = "/"                      # wait for HTTP 2xx/3xx (default: port open)
+timeout_secs = 60                     # default
+env = { NODE_ENV = "development" }
+```
+
+The lane's copy counts, not trunk's (unlike checks): a preview runs the
+lane's code anyway, and a lane may be the one changing how previews run.
+
+**Ports.** A hash of repo and lane picks where to start looking in
+4300-4999; the first port that isn't held by another preview, doesn't answer
+on `127.0.0.1` or `::1` and can be bound is used. A restarted preview keeps
+its previous port when it's free, so a lane's URL is stable in practice. The
+port is in `$PORT` (or `port_env`) and `$PONS_PREVIEW_PORT`; `PONS_LANE` and
+`PONS_PREVIEW=1` are set too.
+
+**Readiness.** Every 200 ms until the timeout: the port accepts a connection
+on IPv4 or IPv6 loopback (dev servers bound to `localhost` may listen on only
+one), or with `ready_path`, a `GET` there answers 2xx/3xx. A server that
+exits first fails the start with its exit code and the end of its output; one
+that isn't ready in time is stopped and the error says to check that the
+command uses the port variable.
+
+**Processes and state.** Like agent runs: an `sh` wrapper in its own process
+group (not a child of the CLI, app or daemon, so it outlives whoever started
+it) runs the command and writes `<key>.exit` when it ends. State is
+`~/.pons/previews/<key>.json` (repo, lane, command, source, port, url, pid,
+log, started_at, ready, secrets), output goes to `<key>.log` (0600). `list`
+and `status` work out `running` from the exit file and the pid, so a server
+that died (or was killed) shows as not running, with its exit code when the
+wrapper recorded one. One preview per lane; starting a second one while it
+runs is refused. `stop` sends TERM to the process group, then KILL after 3 s.
+**Removing a lane stops its preview** and deletes its files (landing doesn't
+close lanes, so `pons lane rm`, also through `pons set rm`, is the hook).
+
+**Secrets.** A preview isn't an agent: it gets the names trunk's `pons.toml`
+lists in `[secrets] needs` (as command checks do) plus secrets granted to
+`lane:<name>`. Their values are redacted from `pons preview logs`, and
+rotating or removing a secret scrubs preview logs like agent logs.
+
+**Remote.** `/v1/op/previews|preview_status|preview_logs` are reads,
+`preview_start` needs `land` (maintainer: it runs the lane's code, or any
+`command`, in a shell, like checks), `preview_stop` needs `write`.
+Previews listen on the host's loopback, so the URL is for the host: remote
+clients can start, stop and tail them, but reaching the page from another
+device needs a tunnel (TODO, along with preview ops in
+`packages/pons-client` and the phone app).
+
+**App.** The lane view has a Preview card: start (with the planned command
+shown, or another command), stop, open in the browser (`open_url`,
+http/https only), state and the last 16 KB of logs. The repo view shows the
+previews running in it as links.
+
 ## Copy-on-write lanes (M4)
 
 A new lane is a clone of the main checkout, not a fresh checkout:
@@ -1456,9 +1529,9 @@ An early version exists already (started alongside M3):
 
 Its look is two colors (gray and blue) and mimics T3 Code until a custom
 design pass. Editing files, chat with agents, and sharing assets between
-projects come later, along with lane previews (run a lane's dev server on
-its own port to try a change before landing). Desktop notifications and
-auto-update are built; see their sections below.
+projects come later. Lane previews (run a lane's dev server on its own port
+to try a change before landing), desktop notifications and auto-update are
+built; see their sections.
 
 First run and updates (requested 2026-12-01):
 - a first-run tour that shows what each part of the app does, then a
@@ -1690,3 +1763,4 @@ browser.
 | 2026-12-01 | Auto-update uses `tauri-plugin-updater` from the Rust side (check at launch and every 60 s, background download, toast with Restart/Later, `AppHandle::restart` instead of `tauri-plugin-process`, which only adds the same restart for JavaScript). The updater is off in debug builds and while the public key is the placeholder; no private key is ever committed. Releases: `release.yml` on `v*` tags, universal macOS via `tauri-action`, signed updater artifacts and `latest.json` on a non-draft GitHub release. |
 | 2026-12-02 | Merge commits made with plain git are adopted (#13). Trunk's history is its first-parent line: a merge is one landing, the branch it merged is not recorded as landings, and rebasing (onto a newer trunk, or onto the remote) moves only trunk's line, replacing the oldest moved commit's first parent and keeping a merge's other parents unless the new base contains them. jj rebases the merges themselves, so a user's conflict resolution is carried along. Adoption reads the main checkout's branch both before and after importing HEAD, so switching back from a feature branch mid-adoption can't adopt that branch onto trunk. |
 | 2026-12-01 | `pons add-remote` (`pons_add_remote`, `Request::AddRemote`) adds a git remote so the app can offer "add a remote" when a repo has none; named `add-remote` rather than `remote add` because `pons remote` is remote access (tokens, users). It never fetches or changes authority, and needs the settings permission. |
+| 2026-12-01 | Lane previews (#24): dev servers run like agent runs (an `sh` wrapper in its own process group, state and logs in `~/.pons/previews/`, liveness from the exit file and pid), not owned by ponsd, so they work without the daemon and survive whoever started them. The command is `--cmd`, else `[preview] run` in the lane's own `pons.toml`, else package.json's `dev` script; ports are per-lane stable (hash-picked start in 4300-4999, previous port reused), readiness is a loopback connect or an HTTP 2xx/3xx on `ready_path`; one preview per lane; removing a lane stops it. Secrets: trunk's `[secrets] needs` plus `lane:` grants, redacted from logs. Remotely, starting one is a `land` action (maintainer: it runs lane code in a shell), stopping one `write`, listing and logs `read`. |

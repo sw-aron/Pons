@@ -8,8 +8,10 @@
 //!   (`{"id", "repo", "method", "params"}`), reply is its `Reply`.
 //! - `POST /v1/op/<name>`: helpers that run in the daemon's process instead
 //!   of being one request (`repos`, `agents`, `agent_log`, `test`,
-//!   `land_tested`, `agent_start`, `agent_stop`, and the change-set ops
-//!   `sets`, `set_status`, `set_land`); reply `{"result"}` or `{"error"}`.
+//!   `land_tested`, `agent_start`, `agent_stop`, the change-set ops
+//!   `sets`, `set_status`, `set_land`, and the lane-preview ops `previews`,
+//!   `preview_status`, `preview_logs`, `preview_start`, `preview_stop`);
+//!   reply `{"result"}` or `{"error"}`.
 //! - `GET /v1/events`: Server-Sent Events, one `data:` line per event.
 //! - `GET /v1/whoami`: the calling token, principal, role and scope.
 //!
@@ -437,9 +439,14 @@ fn registered(path: &Path) -> Result<PathBuf, HttpResponse> {
 
 fn op_action(name: &str) -> Option<Action> {
     match name {
-        "repos" | "agents" | "agent_log" | "sets" | "set_status" => Some(Action::Read),
+        "repos" | "agents" | "agent_log" | "sets" | "set_status" | "previews"
+        | "preview_status" | "preview_logs" => Some(Action::Read),
         "agent_start" | "agent_stop" => Some(Action::AgentStart),
-        "test" | "land_tested" | "set_land" => Some(Action::Land),
+        // A preview runs the lane's code (and any command) in a shell, so
+        // starting one is a maintainer action like running checks; stopping
+        // one only ends a process.
+        "test" | "land_tested" | "set_land" | "preview_start" => Some(Action::Land),
+        "preview_stop" => Some(Action::Write),
         _ => None,
     }
 }
@@ -525,6 +532,16 @@ struct AgentStartArgs {
     exclusive: bool,
 }
 
+#[derive(Deserialize)]
+struct PreviewStartArgs {
+    repo: PathBuf,
+    lane: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
 fn args<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, HttpResponse> {
     serde_json::from_value(value)
         .map_err(|e| error(StatusCode::BAD_REQUEST, &format!("bad arguments: {e}")))
@@ -566,6 +583,43 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
             let a: RepoLane = args(value)?;
             let root = registered(&a.repo)?;
             blocking(move || to_json(pons_api::agent_stop(&root, &a.lane)))
+                .await
+                .and_then(|r| r)
+        }
+        "previews" => {
+            let a: AgentsArgs = args(value)?;
+            let root = a.repo.as_deref().map(registered).transpose()?;
+            blocking(move || to_json(pons_api::preview_list(root.as_deref())))
+                .await
+                .and_then(|r| r)
+        }
+        "preview_status" => {
+            let a: RepoLane = args(value)?;
+            let root = registered(&a.repo)?;
+            to_json(pons_api::preview_status(&root, &a.lane).await)
+        }
+        "preview_logs" => {
+            let a: AgentLogArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let max = a.kb.unwrap_or(64) * 1024;
+            blocking(move || to_json(pons_api::preview_logs(&root, &a.lane, max)))
+                .await
+                .and_then(|r| r)
+        }
+        "preview_start" => {
+            let a: PreviewStartArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let options = pons_api::PreviewOptions {
+                lane: a.lane,
+                command: a.command,
+                timeout_secs: a.timeout_secs,
+            };
+            to_json(pons_api::preview_start(&root, &options).await)
+        }
+        "preview_stop" => {
+            let a: RepoLane = args(value)?;
+            let root = registered(&a.repo)?;
+            blocking(move || to_json(pons_api::preview_stop(&root, &a.lane)))
                 .await
                 .and_then(|r| r)
         }
@@ -664,6 +718,10 @@ mod tests {
         assert_eq!(op_action("land_tested"), Some(Action::Land));
         assert_eq!(op_action("set_status"), Some(Action::Read));
         assert_eq!(op_action("set_land"), Some(Action::Land));
+        assert_eq!(op_action("previews"), Some(Action::Read));
+        assert_eq!(op_action("preview_logs"), Some(Action::Read));
+        assert_eq!(op_action("preview_start"), Some(Action::Land));
+        assert_eq!(op_action("preview_stop"), Some(Action::Write));
         assert_eq!(op_action("rm_rf"), None);
     }
 }

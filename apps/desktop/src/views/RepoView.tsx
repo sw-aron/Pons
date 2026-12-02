@@ -9,6 +9,7 @@ import { TopBar } from "./LaneView";
 import { LandingTab } from "./LandingTab";
 import { IssuesTab } from "./IssuesTab";
 import { CostTab } from "./CostTab";
+import { RunningPreviews } from "./PreviewPanel";
 
 export type RepoTab = "code" | "history" | "landing" | "issues" | "agents" | "cost";
 
@@ -56,6 +57,7 @@ export function RepoView(props: {
         <button className="btn ghost small" onClick={() => void forget()}>Forget</button>
       </TopBar>
       <ErrorBox error={action.error} />
+      <RunningPreviews repo={repo} go={go} />
       <div className="content" style={{ overflow: tab === "code" ? "hidden" : "auto" }}>
         {tab === "code" && <CodeTab repo={repo} />}
         {tab === "history" && <HistoryTab repo={repo} />}

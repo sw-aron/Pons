@@ -322,6 +322,12 @@ enum Command {
     /// Start coding agents in their own lanes and watch them work.
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// Lane previews: run a lane's dev server on its own port to try a
+    /// change before landing it. The command is `[preview] run` in the
+    /// lane's pons.toml (the port is in $PORT), else package.json's `dev`
+    /// script, or --cmd.
+    #[command(subcommand)]
+    Preview(PreviewCommand),
     /// Secrets broker: values live in the OS keychain, agents get references,
     /// and Pons injects values only into processes it starts. No command
     /// prints a value; use `pons secret run -- <cmd>`.
@@ -768,6 +774,37 @@ enum AgentCommand {
     },
     /// Stop a running agent. Its lane and edits stay.
     Stop { lane: String },
+}
+
+#[derive(Subcommand)]
+enum PreviewCommand {
+    /// Start a lane's dev server in the background on a free port (stable
+    /// per lane) and wait until it answers. Prints the URL.
+    Start {
+        lane: String,
+        /// Shell command to run instead of the configured one; use $PORT.
+        #[arg(long = "cmd", value_name = "COMMAND")]
+        command: Option<String>,
+        /// Seconds to wait for the server to be ready (default 60).
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// List previews in this repo (or everywhere with --all).
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// A lane's preview, and the command a preview there would run.
+    Status { lane: String },
+    /// Stop a lane's preview (its whole process group).
+    Stop { lane: String },
+    /// Show the end of a preview's output.
+    Logs {
+        lane: String,
+        /// How much of the end of the output to show, in KB.
+        #[arg(long, default_value_t = 64)]
+        kb: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1580,6 +1617,82 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Agent(AgentCommand::Stop { lane }) => {
             let run = pons_api::agent_stop(&cwd, &lane).map_err(|e| anyhow!(e))?;
             out.print(&run, || format!("Stopped the agent in lane {}", run.lane))
+        }
+        Command::Preview(PreviewCommand::Start {
+            lane,
+            command,
+            timeout,
+        }) => {
+            let options = pons_api::PreviewOptions {
+                lane,
+                command,
+                timeout_secs: timeout,
+            };
+            let p = pons_api::preview_start(&cwd, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&p, || {
+                format!(
+                    "Preview of lane {} at {}\n  running: {} (pid {})\n  logs:    pons preview logs {}\n  stop:    pons preview stop {}",
+                    p.lane, p.url, p.command, p.pid, p.lane, p.lane
+                )
+            })
+        }
+        Command::Preview(PreviewCommand::List { all }) => {
+            let list = pons_api::preview_list(if all { None } else { Some(&cwd) })
+                .map_err(|e| anyhow!(e))?;
+            out.print(&list, || {
+                if list.is_empty() {
+                    return "No previews. Try `pons preview start <lane>`.".to_owned();
+                }
+                list.iter()
+                    .map(|p| {
+                        format!(
+                            "{:<16} {:<10} {:<26} {}",
+                            p.lane,
+                            preview_state(p),
+                            p.url,
+                            p.command
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        Command::Preview(PreviewCommand::Status { lane }) => {
+            let status = pons_api::preview_status(&cwd, &lane)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&status, || {
+                let mut text = match &status.preview {
+                    Some(p) => format!(
+                        "Lane {}: {} at {} (pid {})\n  command: {}",
+                        p.lane,
+                        preview_state(p),
+                        p.url,
+                        p.pid,
+                        p.command
+                    ),
+                    None => format!("Lane {}: no preview", status.lane),
+                };
+                match (&status.plan, &status.plan_error) {
+                    (Some(plan), _) => text.push_str(&format!(
+                        "\n  would run: {} (from {}, port in ${})",
+                        plan.command, plan.source, plan.port_env
+                    )),
+                    (None, Some(e)) => text.push_str(&format!("\n  {e}")),
+                    (None, None) => {}
+                }
+                text
+            })
+        }
+        Command::Preview(PreviewCommand::Stop { lane }) => {
+            let p = pons_api::preview_stop(&cwd, &lane).map_err(|e| anyhow!(e))?;
+            out.print(&p, || format!("Stopped the preview of lane {}", p.lane))
+        }
+        Command::Preview(PreviewCommand::Logs { lane, kb }) => {
+            let log = pons_api::preview_logs(&cwd, &lane, kb * 1024).map_err(|e| anyhow!(e))?;
+            out.print(&log, || log.output.clone())
         }
         Command::Adopt => {
             let outcome: pons_engine::AdoptOutcome = call(&cwd, Request::Adopt).await?;
@@ -3514,6 +3627,15 @@ fn render_notify(kinds: &[pons_core::notify::KindSetting]) -> String {
         .join("\n")
 }
 
+fn preview_state(p: &pons_api::Preview) -> String {
+    match (p.running, p.exit_code) {
+        (true, _) if p.ready => "running".to_owned(),
+        (true, _) => "starting".to_owned(),
+        (false, Some(c)) => format!("exit {c}"),
+        (false, None) => "stopped".to_owned(),
+    }
+}
+
 fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
@@ -3577,6 +3699,11 @@ mod tests {
             ("agent list", "pons_agents"),
             ("agent log", "pons_agent_log"),
             ("agent stop", "pons_agent_stop"),
+            ("preview start", "pons_preview_start"),
+            ("preview list", "pons_previews"),
+            ("preview status", "pons_preview_status"),
+            ("preview stop", "pons_preview_stop"),
+            ("preview logs", "pons_preview_logs"),
             ("checkpoints", "pons_checkpoints"),
             ("undo", "pons_undo"),
             ("scan", "pons_scan"),

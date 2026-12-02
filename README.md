@@ -44,6 +44,16 @@ pons cost --since 7             # tokens, USD and time per lane and per model
 pons ask "why does the token refresh retry three times?"
 ```
 
+Try a lane's change in the browser before landing it:
+
+```sh
+pons preview start parser       # its dev server on its own port; prints the URL
+pons preview logs parser        # output so far; `pons preview stop parser` ends it
+```
+
+The command is `[preview] run` in `pons.toml` (the port is in `$PORT`), else
+the `dev` script in `package.json`, or `--cmd`.
+
 Landing scans the lines a change adds for likely secrets (`pons scan` runs it
 on demand) and refuses until they're removed or waived with
 `--allow-secret <file:line>`.

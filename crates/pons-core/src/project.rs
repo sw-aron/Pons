@@ -27,6 +27,12 @@
 //! [fix]                   # optional: defaults for `pons test --fix`
 //! agent = "claude"
 //! max_attempts = 1
+//! [preview]               # optional: `pons preview start` (lane dev servers)
+//! run = "npm run dev -- --port $PORT"
+//! port_env = "PORT"       # default
+//! ready_path = "/"        # wait for HTTP 2xx/3xx here (default: port open)
+//! timeout_secs = 60
+//! env = { NODE_ENV = "development" }
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +54,34 @@ pub struct ProjectConfig {
     /// Auto-fix lanes: the agent `pons test --fix` starts on failing checks.
     #[serde(default)]
     pub fix: FixPolicy,
+    /// Lane previews: the dev server `pons preview start` runs in a lane.
+    #[serde(default)]
+    pub preview: PreviewPolicy,
+}
+
+/// `[preview]`: how to run a lane's dev server (`pons preview start`). Read
+/// from the lane's own `pons.toml`, since the preview runs the lane's code
+/// anyway and a lane may be trying a new preview setup.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewPolicy {
+    /// Shell command (`sh -c`), run in the lane directory with the port in
+    /// `$PORT` (or `port_env`). Unset: detected from package.json.
+    #[serde(default)]
+    pub run: Option<String>,
+    /// The environment variable that carries the port (default `PORT`).
+    #[serde(default)]
+    pub port_env: Option<String>,
+    /// HTTP path that must answer 2xx/3xx before the preview counts as
+    /// ready. Unset: ready once the port accepts connections.
+    #[serde(default)]
+    pub ready_path: Option<String>,
+    /// Seconds to wait for readiness (default 60).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Extra environment variables.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// `[protect]`: paths (globs, see [`crate::scope`]) that a change can only

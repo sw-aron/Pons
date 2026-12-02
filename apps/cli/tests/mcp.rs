@@ -182,6 +182,11 @@ fn agent_workflow_over_mcp() {
             "pons_notify_list",
             "pons_notify_set",
             "pons_notify_test",
+            "pons_preview_logs",
+            "pons_preview_start",
+            "pons_preview_status",
+            "pons_preview_stop",
+            "pons_previews",
             "pons_publish",
             "pons_push",
             "pons_queue_add",
@@ -519,4 +524,88 @@ fn agents_run_in_their_own_lane() {
             .iter()
             .any(|f| f == "made-by-agent.txt")
     );
+}
+
+#[test]
+fn lane_previews_over_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let socket = tmp.path().join("no-daemon.sock");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "--quiet", "-m", "initial"]);
+    pons(&root, &socket, &["init", "--lanes-dir", "../lanes"]);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pons"))
+        .arg("mcp")
+        .current_dir(&root)
+        .env("PONS_DAEMON", "off")
+        .env("PONS_HOME", &home)
+        .env("PONS_SOCKET", &socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start pons mcp");
+    let mut mcp = Mcp {
+        stdin: child.stdin.take().unwrap(),
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        next_id: 1,
+    };
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "pons-test", "version": "0" }
+        }),
+    );
+    mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    let (err, text) = mcp.call_tool(
+        "pons_lane_new",
+        json!({ "name": "web", "intent": "try the page" }),
+    );
+    assert!(!err, "{text}");
+
+    let (err, text) = mcp.call_tool("pons_preview_status", json!({ "lane": "web" }));
+    assert!(!err, "{text}");
+    let status: Value = serde_json::from_str(&text).unwrap();
+    assert!(status["preview"].is_null() && status["plan"].is_null());
+
+    let (err, text) = mcp.call_tool(
+        "pons_preview_start",
+        json!({ "lane": "web", "command": "exec python3 -u -m http.server $PORT --bind 127.0.0.1" }),
+    );
+    assert!(!err, "{text}");
+    let started: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(started["ready"], true);
+    assert_eq!(started["source"], "cmd");
+    let port = started["port"].as_u64().unwrap() as u16;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+
+    let (err, text) = mcp.call_tool("pons_previews", json!({}));
+    assert!(!err, "{text}");
+    let list: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(list[0]["lane"], "web");
+    assert_eq!(list[0]["running"], true);
+
+    let (err, text) = mcp.call_tool("pons_preview_logs", json!({ "lane": "web", "kb": 4 }));
+    assert!(!err, "{text}");
+    assert!(serde_json::from_str::<Value>(&text).unwrap()["output"].is_string());
+
+    let (err, text) = mcp.call_tool("pons_preview_stop", json!({ "lane": "web" }));
+    assert!(!err, "{text}");
+    let stopped: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(stopped["running"], false);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+
+    let (err, _) = mcp.call_tool("pons_preview_stop", json!({ "lane": "nope" }));
+    assert!(err);
+
+    drop(mcp);
+    let _ = child.kill();
+    let _ = child.wait();
 }
