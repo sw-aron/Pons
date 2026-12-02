@@ -470,6 +470,54 @@ Methods match the `Request` enum in `crates/pons-api`, and `PROTOCOL_VERSION`
 is bumped for breaking changes. The same envelopes go over HTTP to
 `POST /v1/rpc` for remote clients (see "Remote access").
 
+### Watched snapshots
+
+A full snapshot stats every file in the workspace (0.4 s on the Linux kernel).
+`ponsd` watches every workspace anyway, so snapshots it runs only look at the
+paths its watcher saw change since the last snapshot, the way git's
+`core.fsmonitor` and jj's watchman support work (issue #12). This applies to
+every snapshot of a watched workspace in the daemon: auto-snapshots and
+requests (`pons snapshot`, and the snapshot other requests such as `lanes`
+and `land` take first). The CLI running in-process (`PONS_DAEMON=off`, or no daemon)
+always does full snapshots.
+
+- **Recording.** The watcher (notify: FSEvents on macOS, inotify on Linux)
+  reports to `apps/daemon/src/watch.rs` with no debounce. Each changed path
+  goes into its workspace's pending set (the most specific workspace, in case a
+  lane lives inside the repo). Reads, `.jj`, `.git` and `.pons` are ignored.
+  The repo thread does its own debounce for auto-snapshots: a workspace is
+  snapshotted once its events have been quiet for `--debounce-ms` (300 ms),
+  or at most ten debounce periods after its first unsnapshotted event, so a
+  busy build can't hold the snapshot back forever.
+- **Syncing.** Before each snapshot the daemon writes a cookie file into the
+  workspace's `.jj` and waits for the watcher to report it (as watchman does).
+  Events arrive in order, so once the cookie arrives every change made before
+  the snapshot started has been recorded: an edit followed at once by
+  `pons snapshot` is never missed. Then it takes the pending set (anything
+  changing after that goes into the next one).
+- **Handing over.** The engine passes the paths to jj-lib's working copy as
+  fsmonitor changed files (`FsmonitorSettings::Test`, through
+  `pons_engine::FsMonitor`). jj-lib then visits only those paths and their
+  parent directories. Each path is passed as `<path>/.gitignore`, which makes
+  jj-lib rescan the path and everything under it: a renamed, moved or deleted
+  directory, or one created with files in it, is covered even though only the
+  directory produced an event.
+- **Full scans instead**, when the list can't be trusted: the first snapshot
+  of a workspace since the daemon started watching it; a watcher error; a
+  rescan notice (inotify queue overflow, FSEvents dropping events); any
+  `.gitignore` change, or `.git/info/exclude` (all workspaces); more than 20,000
+  pending paths; a cookie that doesn't arrive within 2 s; a failed snapshot;
+  and a working copy whose tree isn't the one the daemon's last snapshot left
+  (a checkout, sync, land or undo rewrote it). As a safety net against events
+  the OS loses without saying so, every workspace also gets a full scan every
+  15 minutes, in the background.
+- **Reporting.** Snapshot results through the daemon carry `watched_paths`
+  (how many paths were checked; absent after a full scan). The daemon logs
+  each auto-snapshot as `snapshotted <lane> (N watched path(s), ms)` or
+  `(full scan: <reason>, ms)`. `PONS_TIMING=1` on `ponsd` prints each
+  snapshot's phases (`load`, `lock`, `watcher sync`, `scan`, `save` or
+  `record`).
+
 ### Registering the MCP server
 
 ```sh
@@ -1390,7 +1438,7 @@ about 97k files, `PONS_DAEMON=off`, `scripts/bench.sh`):
 | `pons init` (includes filling the stat cache) | 2.1 s | | pass |
 | Create a lane | 1.4 s | 14.4 s | pass (2 s) |
 | First `git status` in a new lane | 0.3 s | | |
-| Snapshot, nothing changed (no watcher) | 0.18 s | | pass |
+| Snapshot, nothing changed (no watcher) | 0.18 s | | |
 | Land a one-file change | 0.28 s | | pass |
 | Real disk per lane (`df` delta) | 49 MB | 1.9 GB | pass |
 
@@ -1401,6 +1449,26 @@ issue #11 it was 2.8 s right after `pons init` (1.7 s of it the first
 snapshot hashing every file) and 1.5 s with a warm stat cache, and the first
 `git status` in the lane took 14 s. rust-lang/cargo (3k files): 0.18 s (was
 0.22 s).
+
+Snapshots through `ponsd`, which only look at the paths its watcher saw
+change (see "Watched snapshots"), measured on 2026-12-01 on the same Mac with a
+synthetic kernel-sized repo (95k files in 5k directories; the kernel clone was
+too slow to download that day), each the whole `pons snapshot` command
+including process start, `scripts/bench.sh`:
+
+| Snapshot through `ponsd` | Before (#12) | Watched paths | Target |
+|---|---|---|---|
+| Nothing changed | 114 ms | 24 ms | pass (200 ms) |
+| One file edited | 159 ms | 64 ms | |
+| First request after the daemon opens the repo | 2.05 s | 150 ms | |
+
+The same repo's full scan without the daemon is 156 ms (the kernel's is about
+0.4 s, so the "before" column grows with it; the watched column doesn't). Of
+the 24 ms, about 10 ms is the cookie round trip through FSEvents and the rest
+is process start, the socket and jj's repo load. The old first request was
+slow because the debouncer walked the whole tree to build its file-id cache
+(macOS).
+`.github/workflows/bench.yml` measures the same rows on Linux every week.
 
 What's left is mostly APFS. `clonefile` costs about 8 µs per file; splitting
 it over threads made it slower (1.5 s at two levels deep), and running it
@@ -1424,8 +1492,9 @@ them in-process when it isn't running. `pons daemon install` sets up launchd or
 systemd. Also from testing M1: lanes are git worktrees, conflict markers are
 git style, and `pons sync` was added. Tests run the real binaries, including
 four agents landing concurrently through the daemon. Left for later: an MCP
-endpoint over localhost HTTP (stdio covers local agents), and an
-ignore-aware or `fsmonitor`-backed watcher for very large repos.
+endpoint over localhost HTTP (stdio covers local agents). The watcher now
+feeds snapshots the changed paths, fsmonitor style (#12, "Watched
+snapshots").
 
 **M3: understanding history and testing agents (done).**
 - `pons why <file>[:<line>]` traces lines to their change, intent, actor,
@@ -1764,3 +1833,4 @@ browser.
 | 2026-12-02 | Merge commits made with plain git are adopted (#13). Trunk's history is its first-parent line: a merge is one landing, the branch it merged is not recorded as landings, and rebasing (onto a newer trunk, or onto the remote) moves only trunk's line, replacing the oldest moved commit's first parent and keeping a merge's other parents unless the new base contains them. jj rebases the merges themselves, so a user's conflict resolution is carried along. Adoption reads the main checkout's branch both before and after importing HEAD, so switching back from a feature branch mid-adoption can't adopt that branch onto trunk. |
 | 2026-12-01 | `pons add-remote` (`pons_add_remote`, `Request::AddRemote`) adds a git remote so the app can offer "add a remote" when a repo has none; named `add-remote` rather than `remote add` because `pons remote` is remote access (tokens, users). It never fetches or changes authority, and needs the settings permission. |
 | 2026-12-01 | Lane previews (#24): dev servers run like agent runs (an `sh` wrapper in its own process group, state and logs in `~/.pons/previews/`, liveness from the exit file and pid), not owned by ponsd, so they work without the daemon and survive whoever started them. The command is `--cmd`, else `[preview] run` in the lane's own `pons.toml`, else package.json's `dev` script; ports are per-lane stable (hash-picked start in 4300-4999, previous port reused), readiness is a loopback connect or an HTTP 2xx/3xx on `ready_path`; one preview per lane; removing a lane stops it. Secrets: trunk's `[secrets] needs` plus `lane:` grants, redacted from logs. Remotely, starting one is a `land` action (maintainer: it runs lane code in a shell), stopping one `write`, listing and logs `read`. |
+| 2026-12-01 | Watched snapshots (#12): `ponsd` records every changed path per workspace from a raw notify watcher (its own debounce for auto-snapshots: quiet for `--debounce-ms`, at most ten periods) and hands them to jj-lib as fsmonitor changed files (`FsmonitorSettings::Test` via `replace_fsmonitor_settings`, behind `pons_engine::FsMonitor`), each as `<path>/.gitignore` so jj rescans the path's whole subtree (directory moves and deletions). Every snapshot of a watched workspace syncs with the watcher first by writing a cookie into `.jj` and waiting for its event, so changes made before a request are never missed. Full scans: first snapshot since watching, watcher errors, rescan notices, `.gitignore` or `.git/info/exclude` changes, more than 20k paths, a lost cookie, a failed snapshot, a working-copy tree the daemon's last snapshot didn't leave, and every 15 minutes in the background. The in-process CLI keeps full scans. |

@@ -7,21 +7,24 @@
 //! single-threaded runtime and talks to the rest of the daemon over channels.
 
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use notify_debouncer_full::notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache, new_debouncer};
+use notify_debouncer_full::notify::{self, RecommendedWatcher, RecursiveMode, Watcher as _};
 use pons_api::{Request, execute};
 use pons_engine::PonsRepo;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::log;
+use crate::watch::{FULL_SCAN_EVERY, Tracker};
 
 enum Msg {
     Call(Box<Request>, oneshot::Sender<Result<Value, String>>),
-    FilesChanged(Vec<PathBuf>),
+    /// The watcher recorded changes; an auto-snapshot may be due.
+    Wake,
 }
 
 #[derive(Clone)]
@@ -60,8 +63,6 @@ impl RepoHandle {
     }
 }
 
-type Watcher = Debouncer<RecommendedWatcher, RecommendedCache>;
-
 /// Watched workspace directories, mapped to their lane (None = main checkout).
 type Watched = HashMap<PathBuf, Option<String>>;
 
@@ -82,22 +83,26 @@ fn run(
             return;
         }
     };
-    let repo = match PonsRepo::open(&root) {
+    let mut repo = match PonsRepo::open(&root) {
         Ok(repo) => repo,
         Err(e) => {
             let _ = ready.send(Err(e.to_string()));
             return;
         }
     };
-    let mut watcher = match new_debouncer(debounce, None, move |result: DebounceEventResult| {
-        if let Ok(events) = result {
-            let paths: Vec<PathBuf> = events
-                .into_iter()
-                .flat_map(|e| e.event.paths.clone())
-                .collect();
-            if !paths.is_empty() {
-                let _ = tx.send(Msg::FilesChanged(paths));
-            }
+    // The watcher records every changed path as it arrives (no debounce),
+    // so snapshots can look at just those; see `watch`.
+    let tracker = Arc::new(Tracker::new(root.clone()));
+    repo.set_fsmonitor(tracker.clone());
+    let handler_tracker = tracker.clone();
+    // At most one Wake in flight, however busy the disk is.
+    let wake_sent = Arc::new(AtomicBool::new(false));
+    let handler_wake_sent = wake_sent.clone();
+    let mut watcher = match notify::recommended_watcher(move |event| {
+        if handler_tracker.record(event, Instant::now())
+            && !handler_wake_sent.swap(true, Ordering::AcqRel)
+        {
+            let _ = tx.send(Msg::Wake);
         }
     }) {
         Ok(watcher) => watcher,
@@ -107,11 +112,37 @@ fn run(
         }
     };
     let mut watched = Watched::new();
-    reconcile_watches(&repo, &mut watcher, &mut watched);
+    reconcile_watches(&repo, &mut watcher, &mut watched, &tracker);
     let _ = ready.send(Ok(()));
 
     runtime.block_on(async {
-        while let Some(msg) = rx.recv().await {
+        let mut full_scans = tokio::time::interval_at(
+            tokio::time::Instant::now() + FULL_SCAN_EVERY,
+            FULL_SCAN_EVERY,
+        );
+        full_scans.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let due = tracker.next_due(debounce);
+            let sleep = async {
+                match due {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let msg = tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                _ = sleep => {
+                    auto_snapshot(&repo, &root, &tracker, debounce).await;
+                    continue;
+                }
+                _ = full_scans.tick() => {
+                    tracker.schedule_full_scans(Instant::now());
+                    continue;
+                }
+            };
             match msg {
                 Msg::Call(request, reply) => {
                     let is_write = request.is_write();
@@ -131,70 +162,91 @@ fn run(
                     // a lane as soon as it hears back, and inotify (Linux)
                     // doesn't report events from before a watch exists.
                     if is_write {
-                        reconcile_watches(&repo, &mut watcher, &mut watched);
+                        reconcile_watches(&repo, &mut watcher, &mut watched, &tracker);
                     }
                     let _ = reply.send(result);
                 }
-                Msg::FilesChanged(paths) => {
-                    // Plain git moved HEAD or a branch (a commit, pull or
-                    // checkout in the main checkout): bring it onto trunk.
-                    // Also before snapshotting the main checkout, which would
-                    // otherwise adopt the same commits without saying so.
-                    let affected = affected_workspaces(&paths, &watched);
-                    if paths.iter().any(|p| moves_git_refs(p, &root))
-                        || affected.iter().any(Option::is_none)
-                    {
-                        match repo.adopt().await {
-                            Ok(a) if !a.adopted.is_empty() => log(&format!(
-                                "{}: adopted {} git commit(s) onto trunk",
-                                root.display(),
-                                a.adopted.len()
-                            )),
-                            Ok(a) => {
-                                if let Some(pending) = a.pending {
-                                    log(&format!(
-                                        "{}: not adopting git commits: {pending}",
-                                        root.display()
-                                    ));
-                                }
-                            }
-                            Err(e) => log(&format!(
-                                "{}: adopting git commits failed: {e}",
-                                root.display()
-                            )),
-                        }
-                    }
-                    for lane in affected {
-                        match repo.snapshot(lane.as_deref()).await {
-                            Ok(outcome) if outcome.changed => {
-                                log(&format!(
-                                    "{}: snapshotted {}",
-                                    root.display(),
-                                    lane.as_deref().unwrap_or("main checkout")
-                                ));
-                                crate::events::emit(serde_json::json!({
-                                    "type": "snapshot",
-                                    "repo": root,
-                                    "lane": lane,
-                                }));
-                            }
-                            Ok(_) => {}
-                            Err(e) => log(&format!(
-                                "{}: snapshot of {} failed: {e}",
-                                root.display(),
-                                lane.as_deref().unwrap_or("main checkout")
-                            )),
-                        }
-                    }
-                }
+                // The loop recomputes when the next auto-snapshot is due.
+                Msg::Wake => wake_sent.store(false, Ordering::Release),
             }
         }
     });
 }
 
+/// Snapshot the workspaces whose changes have settled.
+async fn auto_snapshot(
+    repo: &PonsRepo,
+    root: &std::path::Path,
+    tracker: &Tracker,
+    debounce: Duration,
+) {
+    let ready = tracker.take_ready(debounce, Instant::now());
+    // Plain git moved HEAD or a branch (a commit, pull or checkout in the
+    // main checkout): bring it onto trunk. Also before snapshotting the main
+    // checkout, which would otherwise adopt the same commits without saying
+    // so.
+    if ready.refs_moved || ready.lanes.iter().any(Option::is_none) {
+        match repo.adopt().await {
+            Ok(a) if !a.adopted.is_empty() => log(&format!(
+                "{}: adopted {} git commit(s) onto trunk",
+                root.display(),
+                a.adopted.len()
+            )),
+            Ok(a) => {
+                if let Some(pending) = a.pending {
+                    log(&format!(
+                        "{}: not adopting git commits: {pending}",
+                        root.display()
+                    ));
+                }
+            }
+            Err(e) => log(&format!(
+                "{}: adopting git commits failed: {e}",
+                root.display()
+            )),
+        }
+    }
+    for lane in ready.lanes {
+        let name = lane.as_deref().unwrap_or("main checkout");
+        let full_reason = tracker
+            .workspace_dir(lane.as_deref())
+            .and_then(|dir| tracker.full_reason(&dir));
+        let started = Instant::now();
+        match repo.snapshot(lane.as_deref()).await {
+            Ok(outcome) if outcome.changed => {
+                let how = match (outcome.watched_paths, full_reason) {
+                    (Some(n), _) => format!("{n} watched path(s)"),
+                    (None, Some(reason)) => format!("full scan: {reason}"),
+                    (None, None) => "full scan".to_owned(),
+                };
+                log(&format!(
+                    "{}: snapshotted {name} ({how}, {} ms)",
+                    root.display(),
+                    started.elapsed().as_millis()
+                ));
+                crate::events::emit(serde_json::json!({
+                    "type": "snapshot",
+                    "repo": root,
+                    "lane": lane,
+                }));
+            }
+            Ok(_) => {}
+            Err(e) => log(&format!(
+                "{}: snapshot of {name} failed: {e}",
+                root.display()
+            )),
+        }
+    }
+}
+
 /// Watch the main checkout and every lane that exists, and stop watching
 /// lanes that are gone.
-fn reconcile_watches(repo: &PonsRepo, watcher: &mut Watcher, watched: &mut Watched) {
+fn reconcile_watches(
+    repo: &PonsRepo,
+    watcher: &mut RecommendedWatcher,
+    watched: &mut Watched,
+    tracker: &Tracker,
+) {
     let mut desired = Watched::new();
     desired.insert(repo.root().to_owned(), None);
     match repo.lane_records() {
@@ -208,6 +260,8 @@ fn reconcile_watches(repo: &PonsRepo, watcher: &mut Watcher, watched: &mut Watch
         }
         Err(e) => log(&format!("listing lanes: {e}")),
     }
+    // Track before watching, so no event from a new watch goes unrecorded.
+    tracker.set_workspaces(&desired);
     let gone: Vec<PathBuf> = watched
         .keys()
         .filter(|p| !desired.contains_key(*p))
@@ -228,86 +282,5 @@ fn reconcile_watches(repo: &PonsRepo, watcher: &mut Watcher, watched: &mut Watch
             Err(e) => log(&format!("watching {}: {e}", path.display())),
         }
     }
-}
-
-/// Which workspaces the changed paths belong to. Changes inside `.jj` and
-/// `.git` are Pons's and git's own bookkeeping and are ignored.
-fn affected_workspaces(paths: &[PathBuf], watched: &Watched) -> Vec<Option<String>> {
-    let mut out: Vec<Option<String>> = Vec::new();
-    for path in paths {
-        if is_bookkeeping(path) {
-            continue;
-        }
-        // The most specific workspace wins, in case a lane lives inside the repo.
-        let owner = watched
-            .iter()
-            .filter(|(dir, _)| path.starts_with(dir))
-            .max_by_key(|(dir, _)| dir.components().count())
-            .map(|(_, lane)| lane.clone());
-        if let Some(lane) = owner
-            && !out.contains(&lane)
-        {
-            out.push(lane);
-        }
-    }
-    out
-}
-
-/// Whether a change under the repo's `.git` moved HEAD or a ref.
-fn moves_git_refs(path: &Path, root: &Path) -> bool {
-    match path.strip_prefix(root.join(".git")) {
-        Ok(rel) => {
-            rel == Path::new("HEAD") || rel == Path::new("packed-refs") || rel.starts_with("refs")
-        }
-        Err(_) => false,
-    }
-}
-
-fn is_bookkeeping(path: &Path) -> bool {
-    path.components().any(|c| match c {
-        Component::Normal(name) => name == ".jj" || name == ".git" || name == ".pons",
-        _ => false,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spots_git_ref_moves() {
-        let root = Path::new("/repo");
-        assert!(moves_git_refs(Path::new("/repo/.git/HEAD"), root));
-        assert!(moves_git_refs(
-            Path::new("/repo/.git/refs/heads/main"),
-            root
-        ));
-        assert!(!moves_git_refs(
-            Path::new("/repo/.git/objects/ab/cdef"),
-            root
-        ));
-        assert!(!moves_git_refs(Path::new("/repo/src/HEAD"), root));
-    }
-
-    #[test]
-    fn maps_changes_to_workspaces() {
-        let mut watched = Watched::new();
-        watched.insert("/repo".into(), None);
-        watched.insert("/lanes/a".into(), Some("a".into()));
-        watched.insert("/repo/inner-lane".into(), Some("inner".into()));
-        let paths: Vec<PathBuf> = [
-            "/lanes/a/src/main.rs",
-            "/lanes/a/.jj/working_copy/tree_state",
-            "/repo/.git/index",
-            "/repo/README.md",
-            "/repo/inner-lane/x.txt",
-            "/elsewhere/file",
-            "/lanes/a/other.rs",
-        ]
-        .iter()
-        .map(PathBuf::from)
-        .collect();
-        let affected = affected_workspaces(&paths, &watched);
-        assert_eq!(affected, vec![Some("a".into()), None, Some("inner".into())]);
-    }
+    tracker.set_workspaces(watched);
 }

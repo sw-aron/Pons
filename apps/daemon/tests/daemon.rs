@@ -32,13 +32,18 @@ struct Daemon {
 
 impl Daemon {
     async fn start(socket: &Path) -> Self {
+        Self::start_with(socket, 100, &[]).await
+    }
+
+    async fn start_with(socket: &Path, debounce_ms: u64, envs: &[(&str, &str)]) -> Self {
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"))
             // Never read the user's ~/.pons (registry, remote.toml).
             .env("PONS_HOME", socket.parent().unwrap().join("pons-home"))
+            .envs(envs.iter().copied())
             .arg("--socket")
             .arg(socket)
             .arg("--debounce-ms")
-            .arg("100")
+            .arg(debounce_ms.to_string())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -259,13 +264,27 @@ async fn daemon_adopts_plain_git_commits() {
 
     std::fs::write(root.join("README.md"), "# demo\n\nedited with plain git\n").unwrap();
     git(&root, &["commit", "--quiet", "-am", "plain git edit"]);
-    daemon.wait_for_log("adopted 1 git commit").await;
+    wait_for_adoption(&mut client, &root, "plain git edit").await;
     assert_eq!(
         git(&root, &["rev-parse", "main"]),
         git(&root, &["rev-parse", "HEAD"])
     );
     let log = client.call(&root, Request::Log { limit: 5 }).await.unwrap();
     assert_eq!(log[0]["intent"], "plain git edit");
+}
+
+/// Wait until the daemon has put the main checkout's HEAD onto trunk. (Not
+/// by its log: the main checkout's snapshot adopts too, without logging, and
+/// may get there first when git moves HEAD mid-way.)
+async fn wait_for_adoption(client: &mut Client, root: &Path, intent: &str) {
+    for _ in 0..150 {
+        let log = client.call(root, Request::Log { limit: 1 }).await.unwrap();
+        if log[0]["intent"] == intent {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("ponsd never adopted {intent:?} onto trunk");
 }
 
 /// A `git merge` in the main checkout reaches trunk as one landing with both parents.
@@ -298,7 +317,7 @@ async fn daemon_adopts_plain_git_merges() {
             "feature",
         ],
     );
-    daemon.wait_for_log("adopted 1 git commit").await;
+    wait_for_adoption(&mut client, &root, "Merge feature").await;
     assert_eq!(
         git(&root, &["rev-list", "--parents", "-n1", "main"]),
         format!("{} {trunk} {feature}", git(&root, &["rev-parse", "HEAD"]))
@@ -385,4 +404,180 @@ async fn snapshot_lane(client: &mut Client, root: &Path, lane: &str) -> serde_js
         )
         .await
         .unwrap()
+}
+
+/// A full scan, without the daemon's watcher, of lane `lane`: it must find
+/// nothing the watched snapshot before it missed.
+async fn assert_nothing_missed(root: &Path, lane: &str, step: &str) {
+    let repo = PonsRepo::open(root).unwrap();
+    let full = repo.snapshot(Some(lane)).await.unwrap();
+    assert!(
+        !full.changed,
+        "{step}: the watched snapshot missed a change"
+    );
+}
+
+/// Snapshots of watched workspaces only look at the paths the watcher saw
+/// change, and still catch everything (issue #12).
+#[tokio::test]
+async fn watched_snapshots_only_look_at_changed_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fixture(tmp.path()).await;
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::fs::write(root.join("dir/one.txt"), "1\n").unwrap();
+    std::fs::write(root.join("dir/two.txt"), "2\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "--quiet", "-m", "more files"]);
+    let socket = tmp.path().join("ponsd.sock");
+    // No auto-snapshots during this test (they'd race the requests below for
+    // each change); `auto_snapshots_use_watched_paths` covers those.
+    let daemon = Daemon::start_with(&socket, 600_000, &[("PONS_WATCH_TEST_HOOKS", "1")]).await;
+    let mut client = daemon.client().await;
+    let lane = client
+        .call(
+            &root,
+            Request::LaneNew {
+                name: "w".into(),
+                intent: "watched".into(),
+                actor: "human:test".into(),
+                thread: None,
+                scope: Vec::new(),
+                exclusive: false,
+                issue: None,
+            },
+        )
+        .await
+        .unwrap();
+    let lane = PathBuf::from(lane["path"].as_str().unwrap());
+
+    // The first snapshot since watching scans everything.
+    let snap = snapshot_lane(&mut client, &root, "w").await;
+    assert!(snap.get("watched_paths").is_none(), "{snap}");
+
+    // Nothing changed: an empty list, nothing scanned.
+    let snap = snapshot_lane(&mut client, &root, "w").await;
+    assert_eq!(snap["changed"], false, "{snap}");
+    assert_eq!(snap["watched_paths"], 0, "{snap}");
+
+    // Each step changes files and snapshots right away (no waiting for the
+    // watcher: the snapshot syncs with it), then checks a full scan agrees.
+    type Step = (&'static str, Box<dyn Fn(&Path)>);
+    let steps: Vec<Step> = vec![
+        (
+            "edit",
+            Box::new(|l| std::fs::write(l.join("a.txt"), "edited\n").unwrap()),
+        ),
+        (
+            "new file in a new directory",
+            Box::new(|l| {
+                std::fs::create_dir_all(l.join("new/deeper")).unwrap();
+                std::fs::write(l.join("new/deeper/n.txt"), "n\n").unwrap();
+            }),
+        ),
+        (
+            "delete",
+            Box::new(|l| std::fs::remove_file(l.join("README.md")).unwrap()),
+        ),
+        (
+            "rename",
+            Box::new(|l| std::fs::rename(l.join("a.txt"), l.join("b.txt")).unwrap()),
+        ),
+        (
+            "directory move",
+            Box::new(|l| std::fs::rename(l.join("dir"), l.join("moved")).unwrap()),
+        ),
+        (
+            "symlink",
+            Box::new(|l| std::os::unix::fs::symlink("b.txt", l.join("link")).unwrap()),
+        ),
+        (
+            "symlink retarget",
+            Box::new(|l| {
+                std::fs::remove_file(l.join("link")).unwrap();
+                std::os::unix::fs::symlink("moved/one.txt", l.join("link")).unwrap();
+            }),
+        ),
+        (
+            "directory removed",
+            Box::new(|l| std::fs::remove_dir_all(l.join("new")).unwrap()),
+        ),
+    ];
+    for (step, change) in &steps {
+        change(&lane);
+        let snap = snapshot_lane(&mut client, &root, "w").await;
+        assert_eq!(snap["changed"], true, "{step}: {snap}");
+        assert!(
+            snap["watched_paths"].as_u64().unwrap() >= 1,
+            "{step}: {snap}"
+        );
+        assert_nothing_missed(&root, "w", step).await;
+    }
+
+    // Ignored files stay ignored, and a .gitignore change scans everything,
+    // so files it stops ignoring are picked up.
+    std::fs::write(lane.join(".gitignore"), "*.log\n").unwrap();
+    let snap = snapshot_lane(&mut client, &root, "w").await;
+    assert!(snap.get("watched_paths").is_none(), "{snap}");
+    std::fs::write(lane.join("build.log"), "noise\n").unwrap();
+    let snap = snapshot_lane(&mut client, &root, "w").await;
+    assert_eq!(snap["changed"], false, "ignored file: {snap}");
+    assert_eq!(snap["watched_paths"], 1, "{snap}");
+    std::fs::write(lane.join(".gitignore"), "").unwrap();
+    let snap = snapshot_lane(&mut client, &root, "w").await;
+    assert_eq!(snap["changed"], true, "unignored file: {snap}");
+    assert!(snap.get("watched_paths").is_none(), "{snap}");
+    assert_nothing_missed(&root, "w", "unignore").await;
+
+    // Changes the watcher never reports aren't seen by a watched snapshot...
+    std::fs::write(lane.join(".jj/pons-test-pause"), "").unwrap();
+    std::fs::write(lane.join("unseen.txt"), "the OS dropped this event\n").unwrap();
+    std::fs::write(lane.join(".jj/pons-test-resume"), "").unwrap();
+    let snap = snapshot_lane(&mut client, &root, "w").await;
+    assert_eq!(snap["changed"], false, "{snap}");
+    // ...which is why a rescan notice (queue overflow, dropped events) makes
+    // the next snapshot a full scan, and that one finds them.
+    std::fs::write(lane.join(".jj/pons-test-rescan"), "").unwrap();
+    let snap = snapshot_lane(&mut client, &root, "w").await;
+    assert_eq!(snap["changed"], true, "{snap}");
+    assert!(snap.get("watched_paths").is_none(), "{snap}");
+    assert_nothing_missed(&root, "w", "rescan").await;
+}
+
+#[tokio::test]
+async fn auto_snapshots_use_watched_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fixture(tmp.path()).await;
+    let socket = tmp.path().join("ponsd.sock");
+    let mut daemon = Daemon::start(&socket).await;
+    let mut client = daemon.client().await;
+    let lane = client
+        .call(
+            &root,
+            Request::LaneNew {
+                name: "w".into(),
+                intent: "watched".into(),
+                actor: "human:test".into(),
+                thread: None,
+                scope: Vec::new(),
+                exclusive: false,
+                issue: None,
+            },
+        )
+        .await
+        .unwrap();
+    let lane = PathBuf::from(lane["path"].as_str().unwrap());
+    // The first one since watching scans everything...
+    std::fs::write(lane.join("one.txt"), "1\n").unwrap();
+    let line = daemon.wait_for_log("snapshotted w").await;
+    assert!(line.contains("full scan"), "{line}");
+    // ...later ones look at what changed.
+    std::fs::write(lane.join("two.txt"), "2\n").unwrap();
+    let line = daemon.wait_for_log("snapshotted w").await;
+    assert!(line.contains("1 watched path"), "{line}");
+    let status = client
+        .call(&root, Request::Status { lane: "w".into() })
+        .await
+        .unwrap();
+    assert_eq!(status["files"].as_array().unwrap().len(), 2, "{status}");
 }
