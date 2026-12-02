@@ -138,7 +138,7 @@ pub fn serve_remote(
         config.cf_access = cf_access;
     }
     remote::write_config(&config).map_err(|e| e.to_string())?;
-    let restarted = crate::service::is_installed() && crate::service::install().is_ok();
+    let restarted = crate::service::is_installed() && crate::service::restart().is_ok();
     let state = match &config.listen {
         Some(l) => format!("ponsd will serve remote clients on http://{l}"),
         None => "remote access is off".to_owned(),

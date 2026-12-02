@@ -1013,9 +1013,16 @@ enum ReposCommand {
 #[derive(Subcommand)]
 enum DaemonCommand {
     /// Install and start ponsd as a background service (launchd or systemd).
-    Install,
+    Install {
+        /// The ponsd binary the service runs (default: the one next to this
+        /// pons, else on PATH). The Pons app passes the one in its bundle.
+        #[arg(long, value_name = "PATH")]
+        ponsd: Option<PathBuf>,
+    },
     /// Stop ponsd and remove the background service.
     Uninstall,
+    /// Restart the background service, e.g. after its binary was updated.
+    Restart,
     /// Show whether ponsd is running and which repos it serves.
     Status,
     /// Serve remote clients over authenticated HTTP (saved in ~/.pons/remote.toml;
@@ -1946,17 +1953,24 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Issue(cmd) => run_issue(&cwd, &out, cmd).await,
         Command::Secret(cmd) => run_secret(&cwd, &out, cmd),
         Command::Mcp => mcp::serve(cwd).await,
-        Command::Daemon(DaemonCommand::Install) => {
-            let message = service::install()?;
+        Command::Daemon(DaemonCommand::Install { ponsd }) => {
+            let message = service::install(ponsd.as_deref()).map_err(anyhow::Error::msg)?;
             out.print(
                 &serde_json::json!({ "installed": true, "message": message }),
                 || message,
             )
         }
         Command::Daemon(DaemonCommand::Uninstall) => {
-            let message = service::uninstall()?;
+            let message = service::uninstall().map_err(anyhow::Error::msg)?;
             out.print(
                 &serde_json::json!({ "installed": false, "message": message }),
+                || message,
+            )
+        }
+        Command::Daemon(DaemonCommand::Restart) => {
+            let message = service::restart().map_err(anyhow::Error::msg)?;
+            out.print(
+                &serde_json::json!({ "restarted": true, "message": message }),
                 || message,
             )
         }
@@ -3767,6 +3781,7 @@ mod tests {
             ("secret run", "pons_secret_run"),
             ("daemon install", "pons_daemon_install"),
             ("daemon uninstall", "pons_daemon_uninstall"),
+            ("daemon restart", "pons_daemon_restart"),
             ("daemon status", "pons_daemon_status"),
             ("daemon serve-remote", "pons_daemon_serve_remote"),
             ("remote token create", "pons_remote_token_create"),

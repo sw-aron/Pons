@@ -101,6 +101,12 @@ pub struct ApproveArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct DaemonInstallArgs {
+    /// The ponsd binary the service runs (default: the one next to pons, else on PATH).
+    pub ponsd: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ServeRemoteArgs {
     /// Address to listen on, e.g. 127.0.0.1:7878 (default when turning on). Keep it on localhost.
     pub listen: Option<String>,
@@ -1885,13 +1891,26 @@ on APFS/btrfs/XFS, including ignored build output so builds start warm; other fi
     }
 
     #[tool(
-        description = "Install and start ponsd as a background service (launchd on macOS, systemd on Linux)."
+        description = "Install and start ponsd as a background service (launchd on macOS, systemd on Linux). \
+`ponsd` picks the binary (default: next to pons, else on PATH)."
     )]
     async fn pons_daemon_install(
         &self,
+        Parameters(args): Parameters<DaemonInstallArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(crate::service::install(
+            args.ponsd.as_deref().map(std::path::Path::new),
+        ))
+    }
+
+    #[tool(
+        description = "Restart ponsd's background service with the binary it points at (e.g. after an app update replaced it)."
+    )]
+    async fn pons_daemon_restart(
+        &self,
         Parameters(_): Parameters<NoArgs>,
     ) -> Result<CallToolResult, McpError> {
-        Self::reply(crate::service::install().map_err(|e| format!("{e:#}")))
+        Self::reply(crate::service::restart())
     }
 
     #[tool(
@@ -2072,7 +2091,7 @@ The Pons app and ponsd's /v1/events follow these settings."
         &self,
         Parameters(_): Parameters<NoArgs>,
     ) -> Result<CallToolResult, McpError> {
-        Self::reply(crate::service::uninstall().map_err(|e| format!("{e:#}")))
+        Self::reply(crate::service::uninstall())
     }
 
     #[tool(

@@ -10,7 +10,8 @@
 #      TAURI_SIGNING_PRIVATE_KEY_PASSWORD.
 #   3. Replace the placeholder `plugins.updater.pubkey` in
 #      apps/desktop/src-tauri/tauri.conf.json with the .key.pub contents.
-# Then bump the version in tauri.conf.json, merge, and push tag v<version>.
+# Then bump the version (Cargo.toml [workspace.package], tauri.conf.json and
+# apps/desktop/package.json: they must match), merge, and push tag v<version>.
 
 name: Release
 
@@ -47,6 +48,14 @@ jobs:
           fi
           version=$(node -p "require('./$conf').version")
           echo "VERSION=$version" >> "$GITHUB_ENV"
+          # One version: the Cargo workspace (pons --version, ponsd), the app
+          # and package.json must agree (also a test: one_version_everywhere).
+          cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          npm_version=$(node -p "require('./apps/desktop/package.json').version")
+          if [ "$cargo_version" != "$version" ] || [ "$npm_version" != "$version" ]; then
+            echo "::error::versions differ: Cargo.toml $cargo_version, $conf $version, package.json $npm_version"
+            exit 1
+          fi
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::tag $GITHUB_REF_NAME doesn't match version $version in $conf"
             exit 1
@@ -65,6 +74,12 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
+      # pons and ponsd ship inside Pons.app as Tauri sidecars
+      # (bundle.externalBin in tauri.sidecars.conf.json): built for both
+      # arches and lipo'd into src-tauri/binaries/<name>-universal-apple-darwin.
+      - name: Build the bundled command line tools (pons, ponsd; universal)
+        run: apps/desktop/scripts/build-sidecars.sh --universal
+
       - name: Install app dependencies
         working-directory: apps/desktop
         run: npm ci
@@ -77,7 +92,7 @@ jobs:
         with:
           projectPath: apps/desktop
           tauriScript: npx tauri
-          args: --target universal-apple-darwin --config src-tauri/tauri.release.conf.json
+          args: --target universal-apple-darwin --config src-tauri/tauri.sidecars.conf.json --config src-tauri/tauri.release.conf.json
           tagName: v__VERSION__
           releaseName: Pons v__VERSION__
           releaseBody: See the commits since the previous release. The app updates itself; restart when it offers.

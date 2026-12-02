@@ -8,7 +8,18 @@ working.
 > Status: milestone 2 (daemon and MCP) is done. See [docs/SPEC.md](docs/SPEC.md)
 > for the plan, including testing agents (M3) and remote access (M5).
 
+## Install
+
+Download `Pons.app` from the [latest release](https://github.com/sw-aron/Pons/releases/latest),
+move it to Applications and open it. Click **Install command line tools**
+(after the tour, or any time in Settings): it links `pons` into your PATH
+(`/usr/local/bin`, or `~/.local/bin` when that isn't writable, no password)
+and runs `ponsd` in the background. Both live inside the app, so they update
+when the app updates itself.
+
 ## Quick start
+
+From source instead of the app:
 
 ```sh
 cargo build --release
@@ -213,6 +224,11 @@ The script uses a private `PONS_HOME`, runs without the daemon, and needs
 cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
+
+The app (`apps/desktop`): `npm ci`, then `npm run app:dev` or `npm run
+app:build` to include the bundled `pons` and `ponsd` (built for your machine
+by `scripts/build-sidecars.sh`); plain `npx tauri dev` works too and uses the
+`pons` on your PATH.
 
 Tests create real git repositories in temp directories and run the real
 `pons` and `ponsd` binaries on private sockets. They need `git` on your `PATH`.

@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli_tools;
 mod notifications;
 mod updates;
 
@@ -474,6 +475,7 @@ fn main() {
         .setup(|app| {
             updates::start(app.handle());
             notifications::start(app.handle());
+            cli_tools::start();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -518,6 +520,10 @@ fn main() {
             updates::update_status,
             updates::update_check,
             updates::update_restart,
+            cli_tools::cli_tools_status,
+            cli_tools::cli_tools_install,
+            cli_tools::daemon_service_install,
+            cli_tools::daemon_service_restart,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Pons app");
@@ -538,5 +544,28 @@ mod tests {
             "codex mcp add pons -- pons mcp"
         );
         assert!(mcp_register_command("sh -c rm").is_none());
+    }
+
+    /// One version everywhere: the Cargo workspace (so `pons --version`,
+    /// `ponsd --version` and ponsd's ping), the app (tauri.conf.json) and
+    /// the frontend's package.json. The release workflow checks it too.
+    #[test]
+    fn one_version_everywhere() {
+        let cargo = env!("CARGO_PKG_VERSION");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| -> Value {
+            let path = dir.join(rel);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        for rel in ["tauri.conf.json", "../package.json"] {
+            assert_eq!(
+                read(rel)["version"].as_str(),
+                Some(cargo),
+                "{rel} must have the Cargo workspace version {cargo} (Cargo.toml [workspace.package])"
+            );
+        }
+        assert_eq!(pons_api::ping_info()["version"].as_str(), Some(cargo));
     }
 }

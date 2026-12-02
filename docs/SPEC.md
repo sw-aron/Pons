@@ -444,7 +444,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Combined review of a set | `pons set status <set>` | `pons_set_status` |
 | Land a set (all or nothing) | `pons set land <set> [--no-publish]` | `pons_set_land` (`publish`) |
 | Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
-| Manage the daemon | `pons daemon install\|uninstall\|status` | `pons_daemon_install`, `pons_daemon_uninstall`, `pons_daemon_status` |
+| Manage the daemon | `pons daemon install [--ponsd <path>]\|uninstall\|restart\|status` | `pons_daemon_install` (`ponsd`), `pons_daemon_uninstall`, `pons_daemon_restart`, `pons_daemon_status` |
 | Serve remote clients over HTTP | `pons daemon serve-remote [--listen <addr>] [--off] [--cf-team-domain --cf-aud] [--no-cf-access]` | `pons_daemon_serve_remote` |
 | Remote device tokens | `pons remote token create --name <device> [--scope read\|write\|admin]`, `pons remote token list`, `pons remote token revoke <id>` | `pons_remote_token_create`, `pons_remote_token_list`, `pons_remote_token_revoke` |
 | Remote access status | `pons remote status` | `pons_remote_status` |
@@ -1748,11 +1748,93 @@ here for a key rotation.
    and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 3. Replace the placeholder `plugins.updater.pubkey` in
    `apps/desktop/src-tauri/tauri.conf.json` with the `.key.pub` contents.
-4. To release: bump `version` in `tauri.conf.json`, merge, push tag
-   `v<version>`.
+4. To release: bump the version in `Cargo.toml` (`[workspace.package]`),
+   `tauri.conf.json` and `apps/desktop/package.json` (they must match),
+   merge, push tag `v<version>`.
 
 Apple code signing and notarization are separate (Gatekeeper warns on first
 open without them) and not set up yet.
+
+## Bundled command line tools (#62)
+
+Pons.app ships the `pons` CLI and the `ponsd` daemon, so "download the
+release, open it, click Install command line tools" is the whole install.
+
+**Bundling.** Both binaries are Tauri sidecars (`bundle.externalBin`:
+`binaries/pons`, `binaries/ponsd`). Tauri wants one file per target triple
+in `apps/desktop/src-tauri/binaries/` (`pons-aarch64-apple-darwin`, ...)
+and copies it into `Contents/MacOS/pons` with the triple dropped, next to
+the app's executable (`pons-desktop`, so no clash on a case-insensitive
+disk), and signs it with the app. `--target universal-apple-darwin` builds
+each arch separately (tauri-build looks for the per-arch files) and then
+bundles `<name>-universal-apple-darwin`, so the release needs all three:
+`apps/desktop/scripts/build-sidecars.sh --universal` builds both crates for
+both arches and `lipo`s them. Sidecars rather than `bundle.macOS.files`:
+they're the supported path, land in `Contents/MacOS` (so `pons` finds
+`ponsd` beside itself), and are code-signed individually, which
+notarization will need.
+
+`externalBin` lives in an overlay, `src-tauri/tauri.sidecars.conf.json`,
+not in `tauri.conf.json`: tauri-build runs on every `cargo build` of the
+desktop crate, fails when the sidecar files are missing, and copies them
+into the shared `target/<profile>/`, where a stale one would overwrite the
+freshly built `pons`. So `cargo build/clippy/test --workspace` and CI never
+need them, and a plain `npx tauri dev|build` still works (the app then
+says the tools aren't bundled and uses whatever `pons` is on PATH). With the
+tools: `npm run app:dev` / `npm run app:build` (host arch, via
+`build-sidecars.sh [--debug]`, then `tauri dev|build --config
+src-tauri/tauri.sidecars.conf.json`). `release.yml` runs the universal
+build before `tauri-action` and passes both overlays (sidecars, release).
+`src-tauri/binaries/` is ignored by git.
+
+**Install flow.** The app finds the bundled pair beside its own executable
+(`PONS_BUNDLED_BIN_DIR` overrides, for testing). Decisions are in
+`pons_api::cli_tools` (unit-tested with fake bundles in temp dirs):
+- *Who owns the `pons` on PATH*: a link into this app (`this_app`), into
+  another copy of Pons.app (`other_app`), or anything else (`foreign`:
+  `~/.cargo/bin/pons`, Homebrew, a copy).
+- *Advice*: `install` (none on PATH), `update` / `relink` (links into
+  another, older / not older, Pons.app), `foreign_older` (your own, older
+  than the bundled one: shown with an offer), `foreign` (your own, not
+  older: shown, nothing offered), `up_to_date`, `no_bundle`.
+- *Install* makes a symlink, `/usr/local/bin/pons` if that's writable
+  without a password, else `~/.local/bin/pons` (created if needed);
+  among writable ones, a directory on PATH wins (`PONS_CLI_LINK_DIRS`
+  overrides the list). If the chosen directory isn't on PATH, it says what
+  to add to `~/.zshrc`. The link points into the bundle, so an app update
+  (which replaces Pons.app in place) updates the CLI. A link into a Pons
+  app is replaced; a link to anything else only after a confirmation; a
+  regular file never (move it yourself). The new link is made beside the
+  old and renamed over it. If another `pons` comes first on PATH, the
+  result says so. No sudo, ever.
+- *Service*: Install service runs `pons_api::service::install` with the
+  bundled ponsd (the same code as `pons daemon install --ponsd <path>`), so
+  the plist's `ProgramArguments` points into the bundle. A service running
+  someone else's ponsd is switched only after a confirmation. `pons` itself
+  resolves its own path through symlinks, so `pons daemon install` run via
+  `/usr/local/bin/pons` also picks the bundled ponsd.
+- *After an update*: at launch, if the service runs this app's ponsd and
+  the running daemon reports an older version than the bundled binary, the
+  app restarts the service (`pons daemon restart`: unload/load the plist)
+  so the new binary takes over.
+
+**UI.** Settings has a "Command line tools" card: bundled version and path,
+the `pons` on PATH (path → target, version, whose), the service (binary,
+running version) with Install / Reinstall / Update link, Install service /
+Reinstall / Use the app's ponsd, and Restart service. After the first-run
+tour, if something needs doing, an "Install the command line tools" step
+comes before "Connect your agents"; returning users get the same panel on
+launch once per app version (`cliOfferedVersion` in `tours.json`). The
+browser preview mocks it (`?cli=missing|foreign|installed|old-daemon`).
+Linking the CLI is app setup (like registering MCP), so it has no MCP tool;
+the service actions do (`pons_daemon_install` with `ponsd`,
+`pons_daemon_restart`).
+
+**One version.** The Cargo workspace version (`[workspace.package]`, which
+`pons --version`, `ponsd --version` and ponsd's ping report), the app's
+`tauri.conf.json` and `apps/desktop/package.json` are the same number. The
+`one_version_everywhere` test in the desktop crate and a step in
+`release.yml` fail if they drift; bump all three together.
 
 ## Phone app (draft)
 
@@ -1788,6 +1870,7 @@ browser.
 | Date | Decision |
 |---|---|
 | 2026-12-01 | Rust; Cargo workspace monorepo (`crates/`, `apps/`, `infra/`). |
+| 2026-12-02 | The app bundles `pons` and `ponsd` (#62) as Tauri sidecars in `Contents/MacOS`, from an overlay config (`tauri.sidecars.conf.json`) so plain cargo builds never need them; universal binaries are `lipo`'d in `release.yml`. "Install command line tools" symlinks `/usr/local/bin/pons` (or `~/.local/bin/pons`, never sudo) into the bundle so updates carry the CLI; a person's own `pons` is shown and never replaced without asking (regular files never). The service runs the bundled ponsd (`pons daemon install --ponsd`), restarted by the app after an update. One version for the workspace, the CLI, ponsd and the app, enforced by a test and the release workflow. |
 | 2026-12-01 | Build on jj-lib with its git backend; pin the exact version. |
 | 2026-12-01 | Metadata in SQLite; provenance duplicated into git trailers. |
 | 2026-12-01 | Lanes live outside the repo (`~/.pons/lanes/<repo id>/`) so tools scanning the repo don't see them. |

@@ -1,4 +1,5 @@
-// Settings: which notifications to show, and auto-update status.
+// Settings: which notifications to show, auto-update status, and the
+// bundled command line tools (cliTools.tsx).
 // Notification switches are Pons's global settings (~/.pons/notify.toml), the
 // same ones `pons notify` and the MCP tools change.
 
@@ -6,6 +7,7 @@ import { useState } from "react";
 import { api, inTauri, type NotifyKind, type NotifyKindSetting } from "../api";
 import { ErrorBox, Spinner, useAction, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
+import { CliToolsCard } from "../cliTools";
 import "../notify.css";
 
 const LABEL: Record<NotifyKind, string> = {
@@ -25,6 +27,7 @@ export function SettingsView() {
         <div className="page">
           <NotificationSettings />
           <UpdateSettings />
+          <CliToolsCard />
         </div>
       </div>
     </>

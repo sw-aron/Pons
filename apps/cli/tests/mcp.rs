@@ -149,6 +149,7 @@ fn agent_workflow_over_mcp() {
             "pons_checkpoints",
             "pons_cost",
             "pons_daemon_install",
+            "pons_daemon_restart",
             "pons_daemon_serve_remote",
             "pons_daemon_status",
             "pons_daemon_uninstall",
