@@ -88,6 +88,18 @@ enum Command {
         #[arg(long)]
         stat: bool,
     },
+    /// Approve a lane's current change as a human, so it can land changes to
+    /// protected paths (`[protect] paths` in trunk's pons.toml).
+    ///
+    /// The approval covers exactly this version: any further edit, or
+    /// syncing onto a newer trunk, needs a new approval. Agents can't
+    /// approve: it's refused when the actor (or $PONS_ACTOR) is an agent.
+    Approve {
+        lane: Option<String>,
+        /// Who approves, as human:name. Defaults to $PONS_ACTOR, else human:$USER.
+        #[arg(long)]
+        actor: Option<String>,
+    },
     /// Run the checks in trunk's pons.toml against a lane's current change.
     ///
     /// Each check runs in a throwaway checkout. A check is a shell command
@@ -183,6 +195,33 @@ enum LaneCommand {
         /// $PONS_THREAD, else the T3 Code thread this runs in.
         #[arg(long)]
         thread: Option<String>,
+        /// Limit the lane to paths matching this glob (repeatable), e.g.
+        /// `src/auth/**` or `docs/*.md`. Files outside become read-only in
+        /// the lane, and changes to them can't land.
+        #[arg(long, value_name = "GLOB")]
+        scope: Vec<String>,
+        /// Make the scope a lock: no other lane's exclusive scope may overlap it.
+        #[arg(long, requires = "scope")]
+        exclusive: bool,
+    },
+    /// Show or change the paths a lane may change.
+    ///
+    /// With no options, shows the scope. Globs: `*` within a folder, `**`
+    /// across folders; a folder means everything in it.
+    Scope {
+        name: String,
+        /// Replace the scope with these globs.
+        #[arg(long, value_name = "GLOB", num_args = 1.., conflicts_with = "clear")]
+        set: Option<Vec<String>>,
+        /// Remove the scope (the lane may change anything; releases its lock).
+        #[arg(long)]
+        clear: bool,
+        /// Make the scope a lock between lanes.
+        #[arg(long, conflicts_with_all = ["shared", "clear"])]
+        exclusive: bool,
+        /// Make the scope shared (not a lock).
+        #[arg(long, conflicts_with = "clear")]
+        shared: bool,
     },
     /// List lanes.
     List,
@@ -225,6 +264,12 @@ enum AgentCommand {
         agent: String,
         #[arg(long)]
         model: Option<String>,
+        /// Limit the agent's lane to paths matching this glob (repeatable).
+        #[arg(long, value_name = "GLOB")]
+        scope: Vec<String>,
+        /// Make the scope a lock between lanes.
+        #[arg(long, requires = "scope")]
+        exclusive: bool,
     },
     /// List agents started in this repo (or everywhere with --all).
     List {
@@ -308,6 +353,8 @@ async fn run(cli: Cli) -> Result<()> {
             intent,
             actor,
             thread,
+            scope,
+            exclusive,
         }) => {
             let actor = match actor {
                 Some(a) => a.parse::<Actor>()?.to_string(),
@@ -322,14 +369,71 @@ async fn run(cli: Cli) -> Result<()> {
                     intent,
                     actor,
                     thread: thread.or_else(pons_core::thread_from_env),
+                    scope,
+                    exclusive,
                 },
             )
             .await?;
             out.print(&view, || {
-                format!(
+                let mut text = format!(
                     "Created lane {} at {}\n  cd {}",
                     view.lane.name, view.lane.path, view.lane.path
-                )
+                );
+                if let Some(scope) = &view.scope {
+                    text.push_str(&format!("\n  scope: {}", render_scope(scope)));
+                }
+                text
+            })
+        }
+        Command::Lane(LaneCommand::Scope {
+            name,
+            set,
+            clear,
+            exclusive,
+            shared,
+        }) => {
+            let exclusive = match (exclusive, shared) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            let view: LaneView = call(
+                &cwd,
+                Request::LaneScope {
+                    lane: name,
+                    set,
+                    clear,
+                    exclusive,
+                },
+            )
+            .await?;
+            out.print(&view, || match &view.scope {
+                Some(scope) => format!("Lane {} scope: {}", view.lane.name, render_scope(scope)),
+                None => format!(
+                    "Lane {} has no scope (it may change anything)",
+                    view.lane.name
+                ),
+            })
+        }
+        Command::Approve { lane, actor } => {
+            let lane = resolve_lane(&cwd, lane)?;
+            let actor = approver(actor)?;
+            let approval: pons_core::scope::Approval =
+                call(&cwd, Request::Approve { lane, actor }).await?;
+            out.print(&approval, || {
+                let mut text = format!(
+                    "Approved lane {} at {} as {}",
+                    approval.lane,
+                    short(&approval.commit_id),
+                    approval.actor
+                );
+                if approval.files.is_empty() {
+                    text.push_str("\n  (it touches no protected paths right now)");
+                } else {
+                    text.push_str(&format!("\n  protected: {}", approval.files.join(", ")));
+                }
+                text.push_str("\n  any further edit needs a new approval");
+                text
             })
         }
         Command::Lane(LaneCommand::List) | Command::Lanes => {
@@ -498,10 +602,20 @@ async fn run(cli: Cli) -> Result<()> {
             task,
             agent,
             model,
+            scope,
+            exclusive,
         }) => {
-            let run = pons_api::agent_start(&cwd, &lane, &task, &agent, model.as_deref())
-                .await
-                .map_err(|e| anyhow!(e))?;
+            let run = pons_api::agent_start_scoped(
+                &cwd,
+                &lane,
+                &task,
+                &agent,
+                model.as_deref(),
+                &scope,
+                exclusive,
+            )
+            .await
+            .map_err(|e| anyhow!(e))?;
             out.print(&run, || {
                 format!(
                     "Started {} in lane {} (pid {})\n  watch: pons agent log {}\n  then:  pons review {}",
@@ -692,6 +806,33 @@ fn current_lane(cwd: &Path) -> Option<String> {
     None
 }
 
+/// Who `pons approve` approves as. An agent's environment ($PONS_ACTOR set
+/// to an agent) can't approve, even with an explicit `--actor`.
+fn approver(explicit: Option<String>) -> Result<String> {
+    let env = std::env::var("PONS_ACTOR")
+        .ok()
+        .filter(|a| !a.trim().is_empty());
+    if let Some(env) = &env {
+        let actor: Actor = env.parse()?;
+        if actor.kind == pons_core::ActorKind::Agent {
+            bail!("PONS_ACTOR is {actor}: agents can't approve; a person runs `pons approve`");
+        }
+    }
+    let actor = match explicit.or(env) {
+        Some(a) => a.parse::<Actor>()?,
+        None => Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())),
+    };
+    Ok(actor.to_string())
+}
+
+fn render_scope(scope: &pons_core::scope::LaneScope) -> String {
+    format!(
+        "{}{}",
+        scope.globs.join(", "),
+        if scope.exclusive { " (exclusive)" } else { "" }
+    )
+}
+
 fn resolve_lane(cwd: &Path, name: Option<String>) -> Result<String> {
     if let Some(name) = name {
         return Ok(name);
@@ -861,6 +1002,12 @@ fn render_review(r: &Review, with_diff: bool) -> String {
     );
     if let Some(thread) = &v.lane.provenance.thread {
         out.push_str(&format!("  thread: {thread}\n"));
+    }
+    if let Some(scope) = &v.scope {
+        out.push_str(&format!("  scope:  {}\n", render_scope(scope)));
+    }
+    if let Some(a) = &r.rules.approval {
+        out.push_str(&format!("  approved by {}\n", a.actor));
     }
     out.push_str(&format!(
         "  change: {} on {}{}\n\n",
@@ -1044,6 +1191,9 @@ fn render_lane(v: &LaneView) -> String {
         short(&v.lane.change_id),
         v.lane.path
     ));
+    if let Some(scope) = &v.scope {
+        out.push_str(&format!("  scope:  {}\n", render_scope(scope)));
+    }
     if v.has_conflict {
         out.push_str("  CONFLICT: resolve the files marked below, then `pons land`\n");
     }
@@ -1108,6 +1258,8 @@ mod tests {
             ("lane show", "pons_status"),
             ("lane describe", "pons_lane_describe"),
             ("lane rm", "pons_lane_rm"),
+            ("lane scope", "pons_lane_scope"),
+            ("approve", "pons_approve"),
             ("lanes", "pons_lanes"),
             ("status", "pons_status"),
             ("snapshot", "pons_snapshot"),

@@ -35,6 +35,14 @@ pons log                     # who landed what, and why
 Every command accepts `--json`. Set `PONS_ACTOR` and `PONS_THREAD` once per
 agent session instead of passing flags.
 
+Limit what a lane may change, and keep sensitive paths behind a human:
+
+```sh
+pons lane new auth-fix -i "..." --scope 'src/auth/**' --exclusive   # a lock on src/auth
+pons lane scope auth-fix --set 'src/auth/**' 'docs/*.md'            # change it later
+pons approve auth-fix        # a person signs off on changes to [protect] paths in pons.toml
+```
+
 ## Agents (MCP)
 
 ```sh

@@ -104,6 +104,8 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
                 intent: "add notes".into(),
                 actor: "agent:claude@claude-opus-5-5".into(),
                 thread: Some("t3://thread/daemon".into()),
+                scope: Vec::new(),
+                exclusive: false,
             },
         )
         .await
@@ -196,6 +198,8 @@ async fn concurrent_clients_are_serialized_per_repo() {
                         intent: format!("add file {i}"),
                         actor: format!("agent:bot{i}"),
                         thread: None,
+                        scope: Vec::new(),
+                        exclusive: false,
                     },
                 )
                 .await

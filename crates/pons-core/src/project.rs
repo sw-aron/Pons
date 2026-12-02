@@ -18,6 +18,9 @@
 //! agent = "claude"        # or "codex", or agent_command = ["my-agent", "{prompt}"]
 //! prompt = "Focus on edge cases in the parser."
 //! timeout_secs = 900
+//!
+//! [protect]
+//! paths = ["pons.toml", ".github/**"]   # landing needs `pons approve` by a human
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +34,34 @@ pub struct ProjectConfig {
     pub land: LandPolicy,
     #[serde(default, rename = "check")]
     pub checks: Vec<CheckSpec>,
+    /// Paths whose changes need a human's approval before landing.
+    #[serde(default)]
+    pub protect: ProtectPolicy,
+}
+
+/// `[protect]`: paths (globs, see [`crate::scope`]) that a change can only
+/// land through after a human runs `pons approve`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectPolicy {
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+impl ProtectPolicy {
+    /// Which of `files` match a protected glob.
+    pub fn protected<'a>(&self, files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let globs: Vec<String> = self
+            .paths
+            .iter()
+            .filter_map(|g| crate::scope::normalize_glob(g).ok())
+            .collect();
+        files
+            .into_iter()
+            .filter(|f| globs.iter().any(|g| crate::scope::glob_matches(g, f)))
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +146,10 @@ impl ProjectConfig {
     }
 
     fn validate(&self) -> Result<(), ProjectConfigError> {
+        for path in &self.protect.paths {
+            crate::scope::normalize_glob(path)
+                .map_err(|e| ProjectConfigError(format!("{PROJECT_FILE}: [protect] {e}")))?;
+        }
         let mut seen = std::collections::HashSet::new();
         for check in &self.checks {
             if check.name.trim().is_empty() {
@@ -190,6 +225,24 @@ mod tests {
         assert_eq!(config.checks[0].kind(), "command");
         assert_eq!(config.checks[1].kind(), "agent");
         assert_eq!(config.checks[1].agent_argv().unwrap()[0], "claude");
+    }
+
+    #[test]
+    fn protected_paths() {
+        let config = ProjectConfig::parse(
+            "[protect]\npaths = [\"pons.toml\", \".github/**\", \"migrations/\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.protect.protected([
+                "pons.toml",
+                "src/a.rs",
+                ".github/ci.yml",
+                "migrations/1.sql"
+            ]),
+            vec!["pons.toml", ".github/ci.yml", "migrations/1.sql"]
+        );
+        assert!(ProjectConfig::parse("[protect]\npaths = [\"../x\"]").is_err());
     }
 
     #[test]

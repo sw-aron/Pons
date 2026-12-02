@@ -14,7 +14,9 @@ mod agents;
 
 use std::path::{Path, PathBuf};
 
-pub use agents::{AgentLog, AgentRun, agent_list, agent_log, agent_start, agent_stop};
+pub use agents::{
+    AgentLog, AgentRun, agent_list, agent_log, agent_start, agent_start_scoped, agent_stop,
+};
 
 use pons_core::{Actor, CheckResult, Provenance};
 use pons_engine::{CheckPlan, PonsRepo, TestOutcome};
@@ -42,6 +44,30 @@ pub enum Request {
         /// `kind:name[@model]`, e.g. `agent:claude@claude-opus-5-5`.
         actor: String,
         thread: Option<String>,
+        /// Path globs the lane may change; empty means anything.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scope: Vec<String>,
+        /// Make the scope a lock no other lane's exclusive scope may overlap.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exclusive: bool,
+    },
+    /// Show or change a lane's scope: `set` replaces its globs, `clear`
+    /// removes it, `exclusive` switches between a lock and a shared scope.
+    LaneScope {
+        lane: String,
+        #[serde(default)]
+        set: Option<Vec<String>>,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default)]
+        exclusive: Option<bool>,
+    },
+    /// Record a human's approval of a lane's current change, needed to land
+    /// changes to protected paths. Refused for agent actors.
+    Approve {
+        lane: String,
+        /// `kind:name`; must be a human.
+        actor: String,
     },
     /// Set the intent of a lane's current change.
     LaneDescribe { lane: String, intent: String },
@@ -123,6 +149,12 @@ impl Request {
                 | Request::Why { .. }
                 | Request::Review { .. }
                 | Request::Files { .. }
+                | Request::LaneScope {
+                    set: None,
+                    clear: false,
+                    exclusive: None,
+                    ..
+                }
         )
     }
 }
@@ -161,13 +193,37 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             intent,
             actor,
             thread,
+            scope,
+            exclusive,
         } => {
             let actor: Actor = actor.parse().map_err(|e: pons_core::ParseError| e.0)?;
+            let scope = if scope.is_empty() {
+                None
+            } else {
+                Some(
+                    pons_core::scope::LaneScope::new(&scope, exclusive)
+                        .map_err(|e: pons_core::ParseError| e.0)?,
+                )
+            };
             json(
-                repo.lane_new(&name, &intent, Provenance { actor, thread })
+                repo.lane_new_scoped(&name, &intent, Provenance { actor, thread }, scope)
                     .await
                     .map_err(err)?,
             )
+        }
+        Request::LaneScope {
+            lane,
+            set,
+            clear,
+            exclusive,
+        } => json(
+            repo.lane_set_scope(&lane, set, clear, exclusive)
+                .await
+                .map_err(err)?,
+        ),
+        Request::Approve { lane, actor } => {
+            let actor: Actor = actor.parse().map_err(|e: pons_core::ParseError| e.0)?;
+            json(repo.approve(&lane, actor).await.map_err(err)?)
         }
         Request::LaneDescribe { lane, intent } => {
             json(repo.lane_describe(&lane, &intent).await.map_err(err)?)
@@ -491,6 +547,8 @@ mod tests {
                 intent: "do it".into(),
                 actor: "agent:claude".into(),
                 thread: None,
+                scope: Vec::new(),
+                exclusive: false,
             },
         };
         let text = serde_json::to_string(&envelope).unwrap();

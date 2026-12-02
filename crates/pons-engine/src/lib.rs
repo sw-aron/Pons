@@ -15,6 +15,7 @@ pub use cow::enabled as cow_enabled;
 mod error;
 mod inspect;
 mod repo;
+mod scope;
 mod settings;
 
 pub use bridge::{AdoptOutcome, FetchOutcome, PushOutcome, RemoteStatus};
@@ -24,3 +25,4 @@ pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};
 pub use repo::{
     FileChange, LandOutcome, LaneView, PonsRepo, SnapshotOutcome, SyncOutcome, find_root,
 };
+pub use scope::LaneRules;

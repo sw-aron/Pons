@@ -71,6 +71,9 @@ pub struct LaneView {
     pub has_conflict: bool,
     /// Whether the lane's change is based on the current trunk tip.
     pub on_trunk_tip: bool,
+    /// The paths the lane may change; None means anything.
+    #[serde(default)]
+    pub scope: Option<pons_core::scope::LaneScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -628,6 +631,8 @@ impl PonsRepo {
 
         let trunk = self.trunk_commit(&repo).await?;
         let project = self.project_config_at(&trunk.id().hex())?;
+        self.enforce_lane_rules(name, &repo, &wc_commit, &project)
+            .await?;
         if project.land.require_checks && !project.checks.is_empty() {
             self.enforce_check_gate(&project, name, &wc_commit, &trunk)?;
         }
@@ -735,6 +740,8 @@ impl PonsRepo {
             .check_out(repo.op_id().clone(), None, &next)
             .await
             .ctx("updating lane files")?;
+        // Files jj rewrote are writable again; keep out-of-scope ones read-only.
+        self.reapply_scope_permissions(name).await;
 
         self.meta.insert_landing(&Landing {
             change_id: change_id.clone(),
@@ -826,6 +833,8 @@ impl PonsRepo {
                 .map_err(io_err(format!("deleting {}", path.display())))?;
         }
         self.meta.delete_lane(name)?;
+        // Releases the lane's lock, if its scope was exclusive.
+        self.meta.delete_lane_scope(name)?;
         Ok(())
     }
 
@@ -896,6 +905,9 @@ impl PonsRepo {
         ws.check_out(repo.op_id().clone(), None, &rebased)
             .await
             .ctx("updating files")?;
+        if let Some(name) = lane {
+            self.reapply_scope_permissions(name).await;
+        }
         Ok(SyncOutcome {
             target: label,
             moved: true,
@@ -1056,6 +1068,7 @@ impl PonsRepo {
                 kind: kind.to_owned(),
             });
         }
+        let scope = self.meta.get_lane_scope(&lane.name)?;
         let on_trunk_tip = match self.trunk_commit(repo).await {
             Ok(trunk) => commit.parent_ids() == [trunk.id().clone()],
             Err(_) => false,
@@ -1069,6 +1082,7 @@ impl PonsRepo {
             files,
             has_conflict: tree.has_conflict(),
             on_trunk_tip,
+            scope,
         })
     }
 }
