@@ -5,10 +5,12 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentChatStatus, type AgentLog, type AgentRun, type LandOutcome, type TestOutcome } from "../api";
 import type { Go } from "../App";
-import { CheckList, confirmDialog, DiffView, DisabledReason, Empty, ErrorBox, IssueChips, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { CheckList, DiffView, DisabledReason, Empty, ErrorBox, IssueChips, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
 import { Checkpoints, findingKey, NoteCard, RulesPanel, ScopeChip, SecretFindings } from "./LanePanels";
 import { ChatPanel, COST_NOTE, type ChatSource } from "./ChatPanel";
 import { PreviewPanel } from "./PreviewPanel";
+import { openContextMenu } from "../contextMenu";
+import { confirmRemoveLane, laneMenu } from "../menus";
 
 export function LaneView(props: {
   repo: string;
@@ -108,7 +110,7 @@ export function LaneView(props: {
       setNotice("Added to the landing queue. Run it from the repo's Landing tab.");
     });
   const doRemove = async () => {
-    if (!(await confirmDialog(`Remove lane "${lane}"? Its working copy is deleted and unlanded work is dropped.`, "Remove"))) return;
+    if (!(await confirmRemoveLane(lane))) return;
     void action.run("remove", async () => {
       await api.laneRemove(repo, lane);
       go({ kind: "repo", repo, tab: "code" });
@@ -142,14 +144,11 @@ export function LaneView(props: {
   const empty = r.files.length === 0;
   const canLand = !empty && !r.has_conflict;
   const queued = (queue.data ?? []).find((q) => q.lane === lane);
-  const reveal = (
-    <button className="link-btn" onClick={() => api.reveal(r.path)} title={r.path}>Reveal</button>
-  );
   // Why the land buttons are greyed out, in words (not while busy: that's temporary).
   const landBlocked: ReactNode = empty ? (
-    <>Nothing to land yet: edit files in this lane ({reveal}) or have an agent work in it.</>
+    <>Nothing to land yet: edit files in this lane (right-click it to show it in Finder) or have an agent work in it.</>
   ) : r.has_conflict ? (
-    <>Can't land with conflicts: resolve them in the lane's files ({reveal}), then land.</>
+    <>Can't land with conflicts: resolve them in the lane's files (right-click the lane to show them in Finder), then land.</>
   ) : null;
   const queueBlocked = !landBlocked && queued?.status === "queued" ? "Already in the landing queue: run it from the repo's Landing tab." : null;
   const panelBlocker = (b: string) =>
@@ -160,8 +159,8 @@ export function LaneView(props: {
 
   return (
     <>
-      <TopBar title={lane} crumb={repoName} tip={r.path}>
-        <button className="btn ghost small" onClick={() => api.reveal(r.path)} title={r.path}>Reveal</button>
+      <TopBar title={lane} crumb={repoName} tip={r.path}
+        onContextMenu={(e) => openContextMenu(e, laneMenu({ path: r.path, remove: () => void doRemove() }))}>
         <button className="btn ghost small" onClick={() => void doRemove()} disabled={!!busy}>Remove</button>
       </TopBar>
       <div className="content">
@@ -221,8 +220,8 @@ export function LaneView(props: {
             <div className="next-steps">
               <b>This lane has no changes yet.</b>
               <div className="muted small-text" style={{ marginTop: 4 }}>
-                {agent?.running ? "The agent is working; its edits show up here. Or edit" : "It's an isolated copy of the repo. Next: edit"} files in it ({reveal}, path{" "}
-                <span className="mono selectable">{r.path}</span>), or point an agent at it with the Pons MCP tools.
+                {agent?.running ? "The agent is working; its edits show up here. Or edit" : "It's an isolated copy of the repo. Next: edit"} files in it (at{" "}
+                <span className="mono selectable">{r.path}</span>; right-click the lane to show it in Finder), or point an agent at it with the Pons MCP tools.
                 Pons picks up the edits on its own; then test and land here.
               </div>
             </div>
@@ -445,11 +444,18 @@ function AgentOutput({ log, error }: { log: AgentLog | null; error: string | nul
 // The top bar doubles as the window's drag handle (the macOS title bar is
 // drawn over the app). Tauri only drags from the element itself, so the
 // text in it carries the attribute too.
-export function TopBar({ title, crumb, tip, children }: { title: string; crumb?: string; tip?: string; children?: React.ReactNode }) {
+export function TopBar({ title, crumb, tip, children, onContextMenu }: {
+  title: string;
+  crumb?: string;
+  tip?: string;
+  children?: React.ReactNode;
+  /** Right-click on the crumb or title: the repo's or lane's menu. */
+  onContextMenu?: (e: React.MouseEvent) => void;
+}) {
   return (
     <div className="topbar" data-tauri-drag-region>
-      {crumb && <span className="crumb" data-tauri-drag-region>{crumb} /</span>}
-      <span className="title" title={tip} data-tauri-drag-region>{title}</span>
+      {crumb && <span className="crumb" data-tauri-drag-region onContextMenu={onContextMenu}>{crumb} /</span>}
+      <span className="title" title={tip} data-tauri-drag-region onContextMenu={onContextMenu}>{title}</span>
       <span className="spacer" data-tauri-drag-region />
       {children}
     </div>

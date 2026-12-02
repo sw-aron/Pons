@@ -495,6 +495,10 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       await sleep(300);
       window.location.reload();
       return null;
+    case "reveal":
+      return null; // Finder isn't reachable from the browser preview.
+    case "repo_remove":
+      return true; // The sample list is fixed; the repo comes back on the next poll.
     case "repos":
       return [
         { path: REPO, name: "demo", added_at: now },
@@ -613,6 +617,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "pons":
       if (String(req.method).startsWith("chat_")) return mockChat(String(req.method), p);
       switch (req.method) {
+        case "lane_remove":
+          return null; // The sample lanes are fixed; the lane comes back on the next poll.
         case "lanes":
           return lanes;
         case "review":

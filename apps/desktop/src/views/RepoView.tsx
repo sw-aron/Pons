@@ -11,6 +11,8 @@ import { IssuesTab } from "./IssuesTab";
 import { CostTab } from "./CostTab";
 import { RunningPreviews } from "./PreviewPanel";
 import { ChatTab } from "./ChatTab";
+import { openContextMenu } from "../contextMenu";
+import { confirmForgetRepo, repoMenu, useCollapsed } from "../menus";
 
 export type RepoTab = "chat" | "code" | "history" | "landing" | "issues" | "agents" | "cost";
 
@@ -30,13 +32,15 @@ export function RepoView(props: {
   tab: RepoTab;
   go: Go;
   agents: AgentRun[];
+  repos: string[];
   onRemoved: () => void;
 }) {
   const { repo, name, tab, go, agents, onRemoved } = props;
+  const collapsed = useCollapsed();
   const action = useAction();
   const setTab = (t: RepoTab) => go({ kind: "repo", repo, tab: t });
   const forget = async () => {
-    if (!(await confirmDialog(`Remove ${name} from Pons's list? Its files and lanes are untouched.`, "Forget"))) return;
+    if (!(await confirmForgetRepo(name))) return;
     void action.run("forget", async () => {
       await api.repoRemove(repo);
       onRemoved();
@@ -44,7 +48,13 @@ export function RepoView(props: {
   };
   return (
     <>
-      <TopBar title={name} tip={repo}>
+      <TopBar title={name} tip={repo} onContextMenu={(e) => openContextMenu(e, repoMenu({
+        repo,
+        repos: props.repos,
+        state: collapsed,
+        newLane: () => go({ kind: "new", repo }),
+        forget: () => void forget(),
+      }))}>
         <div className="tabs">
           {(Object.keys(TAB_LABEL) as RepoTab[]).map((t) => (
             <button key={t} data-tour={`tab-${t}`} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
@@ -55,8 +65,6 @@ export function RepoView(props: {
         <span style={{ width: 8 }} />
         <RemoteControls repo={repo} />
         <button className="btn small" data-tour="new-lane" onClick={() => go({ kind: "new", repo })}>New lane</button>
-        <button className="btn ghost small" onClick={() => api.reveal(repo)} title={repo}>Reveal</button>
-        <button className="btn ghost small" onClick={() => void forget()}>Forget</button>
       </TopBar>
       <ErrorBox error={action.error} />
       <RunningPreviews repo={repo} go={go} />
