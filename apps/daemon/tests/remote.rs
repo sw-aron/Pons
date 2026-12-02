@@ -123,6 +123,7 @@ async fn remote_transport_authenticates_and_enforces_scopes() {
         .arg("--http")
         .arg("127.0.0.1:0")
         .env("PONS_HOME", &home)
+        .env("PONS_NOTIFY_INTERVAL_MS", "100")
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -172,6 +173,8 @@ async fn remote_transport_authenticates_and_enforces_scopes() {
     let mut events = BufReader::new(events).lines();
     let first = events.next_line().await.unwrap().unwrap();
     assert!(first.contains("200"), "{first}");
+    // Let the notification watcher record the repo before anything changes.
+    tokio::time::sleep(Duration::from_millis(600)).await;
 
     // A read token can list lanes but not change anything.
     let (status, lanes) = rpc(addr, Some(&read.token), &root, "lanes", Value::Null).await;
@@ -279,6 +282,18 @@ async fn remote_transport_authenticates_and_enforces_scopes() {
     .await
     .expect("land event");
     assert!(saw_land.contains("\"type\":\"request\""), "{saw_land}");
+    // ...and the notification watcher reported it.
+    let landed_note = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = events.next_line().await.unwrap() {
+            if line.contains("\"type\":\"notification\"") && line.contains("\"kind\":\"landed\"") {
+                return line;
+            }
+        }
+        panic!("event stream closed");
+    })
+    .await
+    .expect("landed notification");
+    assert!(landed_note.contains("\"lane\":\"remote\""), "{landed_note}");
 
     // Ops: repos and agents need read; agent_start needs write.
     let (status, repos) = http(

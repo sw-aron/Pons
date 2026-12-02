@@ -8,12 +8,16 @@ import { AssetsView } from "./views/AssetsView";
 import { AddRepo } from "./views/AddRepo";
 import { TourHost } from "./tour/Tours";
 import { HelpMenu } from "./tour/HelpMenu";
+import { SettingsView } from "./views/SettingsView";
+import { UpdateToast } from "./updates";
+import { useNotificationClicks } from "./notifications";
 
 export type Route =
   | { kind: "lane"; repo: string; lane: string }
   | { kind: "new"; repo: string; issue?: string }
   | { kind: "repo"; repo: string; tab: RepoTab }
   | { kind: "assets" }
+  | { kind: "settings" }
   | { kind: "add" };
 
 function loadRoute(): Route | null {
@@ -50,6 +54,7 @@ export function App() {
   }, [repos.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const go = (r: Route) => setRoute(r);
+  useNotificationClicks(go);
   const runningLanes = new Set(
     (agents.data ?? []).filter((a) => a.running).map((a) => `${a.repo}\n${a.lane}`),
   );
@@ -58,6 +63,7 @@ export function App() {
     <div className="app">
       <ConfirmHost />
       <TourHost repos={repos.data} reposFailed={!!repos.error} route={route} go={go} />
+      <UpdateToast />
       <aside className="sidebar">
         <div className="side-top">
           <Logo />
@@ -93,6 +99,13 @@ export function App() {
             <span className="grow">Shared assets</span>
           </button>
           <HelpMenu />
+          <button
+            className={`side-item ${route?.kind === "settings" ? "active" : ""}`}
+            onClick={() => go({ kind: "settings" })}
+          >
+            <span className="faint">⚙</span>
+            <span className="grow">Settings</span>
+          </button>
           <div
             className="side-item"
             title={daemon.data?.running ? `ponsd ${daemon.data.info?.version ?? ""} at ${daemon.data.socket}` : "Without ponsd, Pons runs each request in-process. Start it with `pons daemon install`."}
@@ -120,6 +133,7 @@ export function App() {
             onRemoved={() => { void repos.reload(); setRoute(null); }} />
         )}
         {route?.kind === "assets" && <AssetsView />}
+        {route?.kind === "settings" && <SettingsView />}
         {route?.kind === "add" && (
           <AddRepo onAdded={async (repo) => { await repos.reload(); go({ kind: "repo", repo, tab: "code" }); }} />
         )}

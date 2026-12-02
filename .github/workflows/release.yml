@@ -1,0 +1,88 @@
+# Builds the Pons app for macOS (universal: Apple silicon and Intel), signs
+# the updater artifacts and publishes a GitHub release with `latest.json`,
+# which running apps poll at
+# https://github.com/sw-aron/Pons/releases/latest/download/latest.json.
+#
+# Owner setup (once; see "Auto-update" in docs/SPEC.md):
+#   1. `npx tauri signer generate -w ~/.tauri/pons.key` (keep the private key
+#      and its password safe; losing it means users can't update).
+#   2. Repo secrets TAURI_SIGNING_PRIVATE_KEY (the key file's contents) and
+#      TAURI_SIGNING_PRIVATE_KEY_PASSWORD.
+#   3. Replace the placeholder `plugins.updater.pubkey` in
+#      apps/desktop/src-tauri/tauri.conf.json with the .key.pub contents.
+# Then bump the version in tauri.conf.json, merge, and push tag v<version>.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the signing setup and version
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          conf=apps/desktop/src-tauri/tauri.conf.json
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set. See the comment at the top of release.yml."
+            exit 1
+          fi
+          if grep -q PONS_UPDATER_PUBKEY_PLACEHOLDER "$conf"; then
+            echo "::error::plugins.updater.pubkey in $conf is still the placeholder; installed apps couldn't verify this release."
+            exit 1
+          fi
+          version=$(node -p "require('./$conf').version")
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME doesn't match version $version in $conf"
+            exit 1
+          fi
+
+      - name: Install Rust toolchain (from rust-toolchain.toml) and both macOS targets
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install app dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: apps/desktop
+          tauriScript: npx tauri
+          args: --target universal-apple-darwin --config src-tauri/tauri.release.conf.json
+          tagName: v__VERSION__
+          releaseName: Pons v__VERSION__
+          releaseBody: See the commits since the previous release. The app updates itself; restart when it offers.
+          # Not a draft or prerelease: /releases/latest/download/latest.json
+          # only resolves to a published release.
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true

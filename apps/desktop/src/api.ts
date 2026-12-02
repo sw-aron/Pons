@@ -4,6 +4,7 @@
 // be worked on without the app shell.
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { mock } from "./mock";
 
 export interface Actor {
@@ -457,6 +458,31 @@ export interface McpRegisterOutcome {
   code: number | null;
   output: string;
 }
+export type NotifyKind = "agent_finished" | "checks_failed" | "lane_ready" | "approval_needed" | "landed" | "queue_failed";
+export interface NotifyKindSetting {
+  kind: NotifyKind;
+  enabled: boolean;
+  description: string;
+}
+/** Where a clicked notification goes. */
+export interface NotifyTarget {
+  repo: string;
+  lane: string | null;
+}
+export interface UpdateInfo {
+  version: string;
+  current_version: string;
+  notes: string | null;
+}
+export interface UpdateStatus {
+  enabled: boolean;
+  /** Why updates are off, when they are. */
+  reason: string | null;
+  current_version: string;
+  /** Downloaded and waiting for a restart. */
+  ready: UpdateInfo | null;
+  last_error: string | null;
+}
 
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -470,7 +496,35 @@ function request<T>(repo: string, method: string, params?: Record<string, unknow
   return call<T>("pons", { repo, request: params === undefined ? { method } : { method, params } });
 }
 
+/** Listen to an event from the backend (`pons://...`). In the browser
+ * preview the mock sends them as window events. Returns the unsubscribe. */
+export function onEvent<T>(name: string, handler: (payload: T) => void): () => void {
+  if (!inTauri) {
+    const listener = (e: Event) => handler((e as CustomEvent<T>).detail);
+    window.addEventListener(name, listener);
+    return () => window.removeEventListener(name, listener);
+  }
+  let stop: (() => void) | null = null;
+  let cancelled = false;
+  void listen<T>(name, (e) => handler(e.payload)).then((unlisten) => {
+    if (cancelled) unlisten();
+    else stop = unlisten;
+  });
+  return () => {
+    cancelled = true;
+    stop?.();
+  };
+}
+
 export const api = {
+  notifyList: () => call<NotifyKindSetting[]>("notify_list"),
+  notifySet: (kind: NotifyKind, enabled: boolean) => call<NotifyKindSetting[]>("notify_set", { kind, enabled }),
+  notifyTest: (kind?: NotifyKind) => call<void>("notify_test", { kind: kind ?? null }),
+  updateStatus: () => call<UpdateStatus>("update_status"),
+  updateCheck: () => call<UpdateInfo | null>("update_check"),
+  /** Installs the downloaded update and relaunches the app. */
+  updateRestart: () => call<void>("update_restart"),
+
   repos: () => call<RepoEntry[]>("repos"),
   repoAdd: (path: string) => call<RepoEntry>("repo_add", { path }),
   repoInit: (path: string) => call<unknown>("repo_init", { path }),

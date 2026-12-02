@@ -436,6 +436,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Remote access status | `pons remote status` | `pons_remote_status` |
 | Remote permissions | `pons remote user list`, `pons remote user set <principal> --role viewer\|contributor\|maintainer\|owner [--repo <path>]`, `pons remote user rm <principal> [--repo <path>]` | `pons_remote_user_list`, `pons_remote_user_set`, `pons_remote_user_remove` |
 | May a principal do an action | `pons remote can <principal> <action> [--repo <path>] [--scope read\|write\|admin]` | `pons_remote_can` |
+| Notification settings | `pons notify list`, `pons notify set <kind> on\|off`, `pons notify test [kind] [--dry-run]` | `pons_notify_list`, `pons_notify_set`, `pons_notify_test` (`dry_run`) |
 
 **Baseline rule: everything a user can do is also an MCP tool.** A unit test
 in `apps/cli` walks every CLI command and fails if one has no MCP tool.
@@ -501,7 +502,7 @@ Bind to localhost; the intended deployment is Cloudflare Tunnel to
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
 | `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `test`, `land_tested`, `set_land` (land). The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
-| `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot), and a keep-alive comment every 15 s |
+| `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"), and a keep-alive comment every 15 s |
 
 HTTP status codes are for the transport (401 unauthenticated, 403 not
 permitted or repo not registered, 429 rate limited, 400 bad JSON, 500 when
@@ -1443,9 +1444,9 @@ An early version exists already (started alongside M3):
 
 Its look is two colors (gray and blue) and mimics T3 Code until a custom
 design pass. Editing files, chat with agents, and sharing assets between
-projects come later, along with desktop notifications (an agent finished, a
-check failed, a lane is ready) and lane previews (run a lane's dev server on
-its own port to try a change before landing).
+projects come later, along with lane previews (run a lane's dev server on
+its own port to try a change before landing). Desktop notifications and
+auto-update are built; see their sections below.
 
 First run and updates (requested 2026-12-01):
 - a first-run tour that shows what each part of the app does, then a
@@ -1505,6 +1506,96 @@ Tours as built (#20, #22; auto-update is still to come):
 
 Open UI fixes are listed in
 `apps/desktop/FIXES.md`.
+
+## Desktop notifications (M7)
+
+Pons tells a person when something needs them, without them watching the
+app:
+
+| Kind | When |
+|---|---|
+| `agent_finished` | an agent run ends (title says finished or failed; body has the exit code, cost and duration) |
+| `checks_failed` | a check fails or errors on a lane's current version |
+| `lane_ready` | a lane has changes, `land` would go through, every configured check passed on this version, and no agent is running in it |
+| `approval_needed` | a lane's change touches protected paths without an approval of this version |
+| `landed` | a lane's change landed on trunk |
+| `queue_failed` | the landing queue couldn't land a lane (with the reason) |
+
+**Derived by polling, not pushed.** Agents, checks and queue runs live in
+other processes, so there is no single place that sees these events happen.
+`pons_api::NotifyWatcher` snapshots each registered repo (lanes; a review of
+each lane with changes; the queue; the last 10 landings; agent runs) and
+`pons_core::notify::derive` compares it with the previous snapshot. Only
+transitions count, so a lasting state is reported once; a lane's first
+snapshot only records it (no backlog when the app starts or a lane is
+created); check failures are per version, so a re-test after an edit can
+report again. `derive` is pure and unit-tested; the watcher is tested
+against a real repo.
+
+**Settings.** One switch per kind in `~/.pons/notify.toml`
+(`[kinds] lane_ready = false`); every kind is on unless switched off, and
+unknown names are kept. `pons notify list|set|test` and the MCP tools
+`pons_notify_list|set|test` change them; the app's Settings view has the
+same switches. `pons notify test` shows a sample through `osascript` (macOS)
+or `notify-send` (`--dry-run` only builds it).
+
+**Where they show.**
+- The app runs a watcher every 8 s while open and shows each notification
+  through `tauri-plugin-notification` (title gets the project name). A click
+  brings the window forward and opens the lane (`pons://open-lane`). Changes
+  within 30 s of the person acting on that lane (or, for queue runs, the
+  repo) in the app, at the start or the end of the command,
+  aren't announced: they just did it. Turning a kind on asks the OS for
+  permission where it needs asking (macOS asks on the first notification).
+- `ponsd` runs a watcher every 10 s (`PONS_NOTIFY_INTERVAL_MS`) only while
+  someone listens to `GET /v1/events`, and emits each as
+  `{"type": "notification", ...}`, for the phone app and other remote
+  clients. With nobody listening it forgets its snapshots.
+
+## Auto-update (M7)
+
+The app updates itself with Tauri's updater plugin (`tauri-plugin-updater`)
+and signed artifacts:
+
+- **Check.** At launch and every 60 s while running, against
+  `https://github.com/sw-aron/Pons/releases/latest/download/latest.json`
+  (a static file on the newest release, so no API rate limit).
+- **Download.** A newer version is downloaded and its minisign signature
+  verified in the background, never interrupting.
+- **Toast.** "Pons X is ready" with **Restart** and **Later**. Restart
+  installs and relaunches (`AppHandle::restart`) in about a second. Later
+  leaves a small "Update ready" pill; the same version isn't toasted again
+  until the next launch. Settings shows the version, whether updates are
+  on, the last error and a "Check now" button.
+- **Reopens where you were.** The current project, lane and repo tab (the
+  route) are saved on every navigation and restored at startup, so a restart
+  lands on the same view.
+- **Off** in debug builds (`tauri dev`), with `PONS_UPDATER=off`, and while
+  `plugins.updater.pubkey` in `tauri.conf.json` is the placeholder (logs
+  "auto-update off: …" and does nothing). The browser preview simulates the
+  toast with `?simulate-update` or `window.ponsSimulateUpdate("0.2.0")`.
+
+**Releases.** `.github/workflows/release.yml` runs on `v*` tags (and by
+hand): it checks that the signing secret is set, the public key isn't the
+placeholder and the tag matches `tauri.conf.json`'s version, then
+`tauri-action` builds a universal macOS app (`--target
+universal-apple-darwin`, with `tauri.release.conf.json` turning on
+`createUpdaterArtifacts`), signs the `.app.tar.gz`, and publishes a
+non-draft release with `latest.json`. Local `tauri build`s don't need the
+key.
+
+**Owner steps (once).**
+1. `npx tauri signer generate -w ~/.tauri/pons.key` and keep the private key
+   and password safe (losing it strands every installed app on its version).
+2. Add repo secrets `TAURI_SIGNING_PRIVATE_KEY` (the key file's contents)
+   and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+3. Replace the placeholder `plugins.updater.pubkey` in
+   `apps/desktop/src-tauri/tauri.conf.json` with the `.key.pub` contents.
+4. To release: bump `version` in `tauri.conf.json`, merge, push tag
+   `v<version>`.
+
+Apple code signing and notarization are separate (Gatekeeper warns on first
+open without them) and not set up yet.
 
 ## Phone app (draft)
 
@@ -1583,3 +1674,5 @@ browser.
 | 2026-12-02 | Cloudflare Access JWTs are verified (RS256 only, against the team's JWKS, cached 1 h, refetched on an unknown kid at most every 10 s, stale keys usable for 24 h when a refresh fails, fail closed otherwise). Crates: `ring` for the signature and `ureq` (rustls on ring, webpki roots) to fetch the keys, rather than `jsonwebtoken` (which needs a crypto backend anyway) or `rsa` (pure-Rust RSA with an open timing advisory); the JWT itself is parsed by hand. |
 | 2026-12-02 | Per-user permissions for remote callers: roles `viewer` < `contributor` < `maintainer` < `owner` in `~/.pons/permissions.toml` (0600, re-read per request) for principals = token names, `email:<addr>` from verified Access JWTs (preferred over the token name when present) and `*`, with per-repo overrides; effective role = min(role, token scope cap). No entry and no `*` means `owner`, so existing setups keep working with scopes alone. Contributors may only start Claude Code in a scoped lane. Lane-clone settings moved from `write` to `admin` scope (they are settings). The local user is always owner (same-user trust boundary); management is host-only. Remote human actions are recorded as `human:<principal>`, and human actor names may contain `@`. |
 | 2026-12-02 | Tours (#20, #22): spotlight tours anchored on `data-tour` attributes, opening the place each step needs and returning afterwards; seen state in the app config dir (`tours.json`), not the repo or `~/.pons`; what's-new content per version in `src/whatsnew/`, stacked newest first and never shown on a fresh install; "Add for me" runs only `claude mcp add --scope user pons -- pons mcp` or `codex mcp add pons -- pons mcp`, on a click, with output shown; app-only UI, so no MCP tools. The app version goes to 0.2.0 so the seeded entries (0.1.0, 0.2.0) split what shipped before and with the M5/M6 app work. |
+| 2026-12-01 | Notifications are derived by polling repo snapshots (`pons_core::notify::derive`, transitions only, a lane's first snapshot only records) rather than pushed, since agents, checks and queue runs run in other processes. Six kinds (agent finished, checks failed, lane ready, approval needed, landed, queue failed), each switchable in `~/.pons/notify.toml` (all on by default) via `pons notify` and MCP. The app shows them through `tauri-plugin-notification` (click opens the lane; nothing for what the person did in the app in the last 30 s); `ponsd` emits them on `/v1/events` only while someone listens. |
+| 2026-12-01 | Auto-update uses `tauri-plugin-updater` from the Rust side (check at launch and every 60 s, background download, toast with Restart/Later, `AppHandle::restart` instead of `tauri-plugin-process`, which only adds the same restart for JavaScript). The updater is off in debug builds and while the public key is the placeholder; no private key is ever committed. Releases: `release.yml` on `v*` tags, universal macOS via `tauri-action`, signed updater artifacts and `latest.json` on a non-draft GitHub release. |

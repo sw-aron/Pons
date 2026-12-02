@@ -10,6 +10,7 @@ pub mod config;
 pub mod issues;
 pub mod library;
 pub mod meta;
+pub mod notify;
 pub mod permissions;
 pub mod project;
 pub mod registry;
