@@ -419,6 +419,34 @@ impl PonsRepo {
         })
     }
 
+    /// Add a git remote (`git remote add <name> <url>`, name defaults to
+    /// `origin`). Doesn't fetch or change authority; returns the new status.
+    pub async fn add_remote(&self, name: Option<String>, url: &str) -> Result<RemoteStatus> {
+        let name = name.unwrap_or_else(|| "origin".to_owned());
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(Error::Invalid("the remote's URL is empty".into()));
+        }
+        if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_whitespace) {
+            return Err(Error::Invalid(format!(
+                "{name:?} isn't a valid remote name"
+            )));
+        }
+        if url.starts_with('-') {
+            return Err(Error::Invalid(format!("{url:?} isn't a valid remote URL")));
+        }
+        if git_output(&self.root, &["remote", "get-url", &name]).is_ok() {
+            return Err(Error::Invalid(format!(
+                "this repo already has a git remote named {name:?}"
+            )));
+        }
+        git_output(&self.root, &["remote", "add", &name, url])?;
+        if name != "origin" {
+            self.update_config(|c| c.remote = Some(name))?;
+        }
+        self.remote_status().await
+    }
+
     /// Where trunk stands against the remote, as of the last fetch.
     pub async fn remote_status(&self) -> Result<RemoteStatus> {
         let repo = self.load_repo().await?;

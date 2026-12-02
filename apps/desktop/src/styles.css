@@ -1,6 +1,8 @@
 /* Two colors only: a neutral gray and one blue accent, in shades.
    States (pass, fail, conflict) are told apart by symbols and weight, not hue.
-   Layout and density follow T3 Code; a custom look comes later. */
+   Layout and density follow T3 Code; a custom look comes later.
+   Lines are faint and few: areas are told apart by spacing and background
+   shade first (the sidebar is a shade, not a line). */
 
 :root {
   color-scheme: light dark;
@@ -13,8 +15,8 @@
   --bg-raised: #f4f4f5;
   --bg-hover: #f0f0f1;
   --bg-active: #e9e9eb;
-  --border: #e4e4e7;
-  --border-strong: #d4d4d8;
+  --border: #efeff1;
+  --border-strong: #e4e4e7;
   --text: #18181b;
   --text-2: #52525b;
   --text-3: #a1a1aa;
@@ -35,8 +37,8 @@
     --bg-raised: #18181b;
     --bg-hover: #1c1c1f;
     --bg-active: #232327;
-    --border: #232327;
-    --border-strong: #2e2e33;
+    --border: #18181b;
+    --border-strong: #232327;
     --text: #ececee;
     --text-2: #a1a1aa;
     --text-3: #63636b;
@@ -77,7 +79,6 @@ a { color: var(--acc-text); text-decoration: none; }
   display: flex;
   flex-direction: column;
   background: var(--bg-side);
-  border-right: 1px solid var(--border);
 }
 .side-top {
   display: flex;
@@ -118,7 +119,6 @@ a { color: var(--acc-text); text-decoration: none; }
 .lane-row { padding-left: 26px; }
 .side-sub { padding-left: 26px; font-size: 12px; }
 .side-bottom {
-  border-top: 1px solid var(--border);
   padding: 8px;
   display: flex;
   flex-direction: column;
@@ -135,7 +135,7 @@ a { color: var(--acc-text); text-decoration: none; }
   padding: 0 16px;
   border-bottom: 1px solid var(--border);
 }
-.topbar .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar .title { min-width: 60px; flex-shrink: 0; max-width: 260px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .topbar .crumb { color: var(--text-3); white-space: nowrap; }
 .topbar .spacer { flex: 1; }
 .content { flex: 1; min-height: 0; overflow-y: auto; }
@@ -152,13 +152,13 @@ a { color: var(--acc-text); text-decoration: none; }
   padding: 0 10px;
   border: 1px solid var(--border-strong);
   border-radius: 7px;
-  background: var(--bg);
+  background: var(--bg-raised);
   color: var(--text);
   font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
 }
-.btn:hover:not(:disabled) { background: var(--bg-hover); }
+.btn:hover:not(:disabled) { background: var(--bg-active); }
 .btn:disabled { opacity: 0.45; }
 .btn.primary { background: var(--acc); border-color: var(--acc); color: var(--on-acc); }
 .btn.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--acc); }
@@ -206,7 +206,7 @@ a { color: var(--acc-text); text-decoration: none; }
   padding: 0 7px;
   border-radius: 999px;
   background: var(--bg-raised);
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   color: var(--text-2);
   font-size: 11.5px;
   white-space: nowrap;
@@ -227,6 +227,8 @@ a { color: var(--acc-text); text-decoration: none; }
   gap: 8px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--border);
+  background: var(--bg-side);
+  border-radius: 10px 10px 0 0;
   font-weight: 600;
   font-size: 12.5px;
 }
@@ -240,10 +242,10 @@ a { color: var(--acc-text); text-decoration: none; }
   align-items: flex-start;
   padding: 10px 12px;
   border-radius: 9px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   background: var(--bg-raised);
 }
-.banner.acc { border-color: var(--acc-border); background: var(--acc-softer); color: var(--acc-text); }
+.banner.acc { background: var(--acc-soft); color: var(--acc-text); }
 .banner ul { margin: 4px 0 0; padding-left: 16px; color: var(--text-2); }
 
 .error {
@@ -327,8 +329,7 @@ a { color: var(--acc-text); text-decoration: none; }
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  background: var(--bg-raised);
-  border-bottom: 1px solid var(--border);
+  background: var(--bg-side);
   font-family: var(--mono);
   font-size: 12px;
 }
@@ -344,7 +345,7 @@ a { color: var(--acc-text); text-decoration: none; }
 
 /* ---------- code view ---------- */
 
-.tree { width: 270px; flex: none; border-right: 1px solid var(--border); overflow-y: auto; padding: 8px 6px; background: var(--bg-side); }
+.tree { width: 270px; flex: none; overflow-y: auto; padding: 8px 6px; background: var(--bg-side); }
 .tree-row {
   display: flex;
   align-items: center;
@@ -396,7 +397,6 @@ a { color: var(--acc-text); text-decoration: none; }
   max-height: 420px;
   overflow: auto;
   background: var(--bg-side);
-  border-top: 1px solid var(--border);
   white-space: pre-wrap;
   word-break: break-word;
   line-height: 1.55;
@@ -428,8 +428,8 @@ table.plain tr:last-child td { border-bottom: 0; }
 .modal p { margin: 0; line-height: 1.5; }
 
 /* M5 lane panels */
-.note-card { border-color: var(--acc-border); }
-.note-card .card-head { background: var(--acc-softer); border-radius: 10px 10px 0 0; }
+.note-card { border-color: var(--acc-soft); }
+.note-card .card-head { background: var(--acc-softer); border-bottom-color: transparent; }
 .note-text { white-space: pre-wrap; user-select: text; line-height: 1.5; }
 .acc-text { color: var(--acc-text); }
 .scope-editor { flex-basis: 100%; margin-top: 4px; }
@@ -442,7 +442,7 @@ table.plain tr:last-child td { border-bottom: 0; }
 
 /* Cost */
 .stat-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-.stat { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; min-width: 0; }
+.stat { background: var(--bg-side); border-radius: 10px; padding: 10px 14px; min-width: 0; }
 .stat-value { font-size: 22px; font-weight: 600; margin: 2px 0; font-variant-numeric: tabular-nums; }
 .bar { height: 4px; border-radius: 2px; background: var(--bg-raised); margin: 5px 0 4px; overflow: hidden; }
 .bar > div { height: 100%; background: var(--acc); border-radius: 2px; }
@@ -523,3 +523,42 @@ table.plain tr:last-child td { border-bottom: 0; }
   color: var(--text);
 }
 .menu-item:hover, .menu-item:focus-visible { background: var(--bg-hover); outline: none; }
+
+/* Window: on macOS the title bar is drawn over the app (titleBarStyle
+   "Overlay"), so the sidebar's top row leaves room for the traffic lights
+   and lines up with the top bar. Both drag the window. */
+.overlay-titlebar .side-top { height: 46px; padding: 0 14px 0 82px; }
+.overlay-titlebar .sidebar { position: relative; }
+[data-tauri-drag-region] { -webkit-user-select: none; }
+.faux-lights { position: absolute; left: 16px; top: 17px; display: flex; gap: 8px; }
+.faux-lights i { width: 12px; height: 12px; border-radius: 50%; background: var(--bg-active); }
+
+/* Disabled actions say why. */
+.disabled-reason { margin-top: 8px; color: var(--text-2); }
+.link-btn { border: 0; padding: 0; background: none; color: var(--acc-text); font: inherit; cursor: pointer; }
+.link-btn:hover { text-decoration: underline; }
+.next-steps { margin-top: 16px; padding: 12px 14px; border-radius: 10px; background: var(--acc-softer); }
+.next-steps .mono { font-size: 11.5px; }
+
+/* Agent output: the answer on its own; tool warnings folded away. */
+.agent-answer { padding: 12px 14px; white-space: pre-wrap; line-height: 1.55; }
+.agent-answer + .log { border-top: 1px solid var(--border); }
+details.stderr > summary { padding: 6px 14px; cursor: pointer; list-style: none; }
+details.stderr > summary::-webkit-details-marker { display: none; }
+details.stderr > summary::before { content: "▸ "; }
+details.stderr[open] > summary::before { content: "▾ "; }
+
+/* Small anchored popover (add a git remote). */
+.popover-anchor { position: relative; display: inline-flex; align-items: center; gap: 6px; }
+.popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 30;
+  width: 380px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}

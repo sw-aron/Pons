@@ -649,3 +649,42 @@ async fn an_unpushed_merge_is_rebased_onto_the_remote_when_landing() {
         git(&f.root, &["cat-file", "-e", &format!("main:{file}")]);
     }
 }
+
+#[tokio::test]
+async fn adding_a_remote_makes_fetch_and_push_work() {
+    let (f, repo) = fixture(false).await;
+    assert!(repo.remote_status().await.unwrap().remote.is_none());
+    assert!(repo.push().await.is_err(), "no remote to push to yet");
+
+    let origin = f.tmp.path().join("new-origin.git");
+    git(
+        f.tmp.path(),
+        &[
+            "init",
+            "--quiet",
+            "--bare",
+            "-b",
+            "main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    let status = repo
+        .add_remote(None, origin.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(status.remote.as_deref(), Some("origin"));
+    assert!(status.remote_commit_id.is_none(), "nothing pushed yet");
+
+    // A second remote with the same name is refused; bad names too.
+    assert!(
+        repo.add_remote(None, origin.to_str().unwrap())
+            .await
+            .is_err()
+    );
+    assert!(repo.add_remote(Some("-x".into()), "url").await.is_err());
+    assert!(repo.add_remote(Some("up".into()), "  ").await.is_err());
+
+    let pushed = repo.push().await.unwrap();
+    assert!(pushed.pushed);
+    assert_eq!(git(&origin, &["rev-parse", "main"]), pushed.commit_id);
+}

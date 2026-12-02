@@ -94,7 +94,8 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
                   <span>Scope <span className="faint">(optional; paths the lane may change, comma separated)</span></span>
                   <input className="input mono" value={scope} onChange={(e) => setScope(e.target.value)} placeholder="anything, e.g. src/auth/**, docs/*.md" />
                 </label>
-                <label className="row small-text" style={{ gap: 6, height: 30 }} title="Lock these paths: no other lane's exclusive scope may overlap">
+                <label className="row small-text" style={{ gap: 6, height: 30 }}
+                  title={splitList(scope).length ? "Lock these paths: no other lane's exclusive scope may overlap" : "Set a scope first: only scoped paths can be locked"}>
                   <input type="checkbox" checked={exclusive} disabled={!splitList(scope).length} onChange={(e) => setExclusive(e.target.checked)} />
                   Exclusive
                 </label>

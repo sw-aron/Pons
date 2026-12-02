@@ -84,7 +84,7 @@ function AgentTab({ agent, status, onAdded }: { agent: "claude" | "codex"; statu
       <Copyable text={COMMAND[agent]} />
       <div className="row" style={{ marginTop: 10 }}>
         <button className="btn primary small" disabled={!!action.busy || (!!s && !s.cli)} onClick={add}
-          title={`Runs: ${COMMAND[agent]}`}>
+          title={s && !s.cli ? `Install ${name} first: \`${agent}\` isn't on your PATH` : `Runs: ${COMMAND[agent]}`}>
           {action.busy === "add" && <Spinner />} {s?.registered ? "Add again" : "Add for me"}
         </button>
         <span className="faint small-text">Runs the command above and shows its output.</span>

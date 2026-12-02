@@ -389,6 +389,16 @@ pub struct LaneCloneArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddRemoteArgs {
+    /// The remote's URL, e.g. git@github.com:me/repo.git.
+    pub url: String,
+    /// The remote's name (default: origin).
+    pub name: Option<String>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AuthorityArgs {
     /// "git" (the remote is the source of truth) or "local" (Pons is). Omit to just show the status.
     pub set: Option<String>,
@@ -1638,6 +1648,24 @@ Use it to delegate work in parallel; check on it with pons_agents / pons_agent_l
         Parameters(args): Parameters<RepoArg>,
     ) -> Result<CallToolResult, McpError> {
         self.run(args.repo, Request::Push).await
+    }
+
+    #[tool(
+        description = "Add a git remote (`git remote add`, name defaults to origin) so pons_fetch and pons_push have somewhere \
+to go. Doesn't fetch or change authority; returns the remote status."
+    )]
+    async fn pons_add_remote(
+        &self,
+        Parameters(args): Parameters<AddRemoteArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::AddRemote {
+                name: args.name,
+                url: args.url,
+            },
+        )
+        .await
     }
 
     #[tool(

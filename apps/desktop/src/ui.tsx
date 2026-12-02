@@ -1,7 +1,7 @@
 // Small shared pieces: polling, async actions, status marks, the diff viewer.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, errorText, type CheckResult, type CheckStatus, type IssueRef, type PublishState } from "./api";
+import { api, errorText, timeAgo, type CheckResult, type CheckStatus, type IssueRef, type PublishState, type RepoEntry } from "./api";
 
 /** Load data, and reload it every `intervalMs` while mounted (0 = never). */
 export function usePoll<T>(load: () => Promise<T>, deps: unknown[], intervalMs = 0) {
@@ -94,32 +94,102 @@ export function Logo({ size = 18 }: { size?: number }) {
   );
 }
 
-export function CheckList({ checks, configured }: { checks: CheckResult[]; configured: string[] }) {
+/**
+ * Configured checks and their latest results on this version. `empty`: the
+ * lane has no changes, so results (from an earlier run on the same empty
+ * version) are stale and hidden.
+ */
+export function CheckList({ checks, configured, empty }: { checks: CheckResult[]; configured: string[]; empty?: boolean }) {
   const [open, setOpen] = useState<string | null>(null);
-  const names = configured.length ? configured : checks.map((c) => c.name);
+  const shown = empty ? [] : checks;
+  const names = configured.length ? configured : shown.map((c) => c.name);
+  const hidden = empty ? checks.length : 0;
   return (
-    <div className="list">
-      {names.map((name) => {
-        const result = checks.find((c) => c.name === name);
-        return (
-          <div key={name}>
-            <div
-              className={`list-row ${result?.output ? "clickable" : ""}`}
-              onClick={() => result?.output && setOpen(open === name ? null : name)}
-            >
-              <StatusMark status={result?.status ?? "none"} />
-              <span style={{ fontWeight: 500 }}>{name}</span>
-              <span className="faint small-text">{result ? result.tester : "not run on this version"}</span>
-              <span className="grow ellipsis muted small-text">{result?.summary}</span>
-              {result && <span className="faint small-text">{(result.duration_ms / 1000).toFixed(1)}s</span>}
+    <>
+      <div className="list">
+        {names.map((name) => {
+          const result = shown.find((c) => c.name === name);
+          return (
+            <div key={name}>
+              <div
+                className={`list-row ${result?.output ? "clickable" : ""}`}
+                onClick={() => result?.output && setOpen(open === name ? null : name)}
+              >
+                <StatusMark status={result?.status ?? "none"} />
+                <span style={{ fontWeight: 500 }}>{name}</span>
+                <span className="faint small-text">
+                  {result ? result.tester : empty ? "runs once the lane has changes" : "not run on this version"}
+                </span>
+                <span className="grow ellipsis muted small-text">{result?.summary}</span>
+                {result && (
+                  <span className="faint small-text" title={new Date(result.created_at * 1000).toLocaleString()}>
+                    ran {timeAgo(result.created_at)} · {(result.duration_ms / 1000).toFixed(1)}s
+                  </span>
+                )}
+              </div>
+              {open === name && result?.output && <pre className="log">{result.output}</pre>}
             </div>
-            {open === name && result?.output && <pre className="log">{result.output}</pre>}
-          </div>
-        );
-      })}
-    </div>
+          );
+        })}
+      </div>
+      {hidden > 0 && (
+        <div className="faint small-text" style={{ marginTop: 6 }}>
+          Hiding {hidden === 1 ? "a result" : `${hidden} results`} from an earlier run: the lane has no changes now.
+        </div>
+      )}
+    </>
   );
 }
+
+/** Why a button next to it is disabled, said in words. */
+export function DisabledReason({ children }: { children: ReactNode }) {
+  return <div className="disabled-reason small-text">{children}</div>;
+}
+
+/**
+ * Sidebar labels for repos: the folder name, plus enough of the parent path
+ * to tell apart repos with the same name ("repo · pons-m4").
+ */
+export function repoLabels(repos: RepoEntry[]): Map<string, string> {
+  const labels = new Map<string, string>();
+  const byName = new Map<string, RepoEntry[]>();
+  for (const r of repos) byName.set(r.name, [...(byName.get(r.name) ?? []), r]);
+  for (const [name, group] of byName) {
+    if (group.length === 1) {
+      labels.set(group[0].path, name);
+      continue;
+    }
+    const parents = group.map((r) => r.path.replace(/\/+$/, "").split("/").slice(0, -1));
+    let depth = 1;
+    const max = Math.max(...parents.map((p) => p.length));
+    const suffix = (p: string[]) => p.slice(-depth).join("/") || "/";
+    while (depth < max && new Set(parents.map(suffix)).size < group.length) depth++;
+    group.forEach((r, i) => labels.set(r.path, `${name} · ${suffix(parents[i])}`));
+  }
+  return labels;
+}
+
+// Something changed trunk or the remote (a landing, a push): the remote chip
+// reloads now instead of on its next poll.
+const REMOTE_CHANGED = "pons:remote-changed";
+export function remoteChanged(repo: string) {
+  window.dispatchEvent(new CustomEvent(REMOTE_CHANGED, { detail: repo }));
+}
+export function useRemoteChanged(repo: string, reload: () => void) {
+  const ref = useRef(reload);
+  ref.current = reload;
+  useEffect(() => {
+    const on = (e: Event) => {
+      if ((e as CustomEvent<string>).detail === repo) ref.current();
+    };
+    window.addEventListener(REMOTE_CHANGED, on);
+    return () => window.removeEventListener(REMOTE_CHANGED, on);
+  }, [repo]);
+}
+
+/** macOS app window: the title bar is drawn over the app (traffic lights in the sidebar). */
+export const overlayTitleBar =
+  typeof navigator !== "undefined" && /Mac/.test(navigator.platform || navigator.userAgent);
 
 interface DiffLine {
   kind: "add" | "del" | "ctx" | "hunk";

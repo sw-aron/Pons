@@ -420,6 +420,13 @@ export interface AgentRun {
 export interface AgentLog extends AgentRun {
   output: string;
   truncated: boolean;
+  /** `output` without stderr lines (tool warnings). */
+  activity?: string;
+  activity_truncated?: boolean;
+  /** Lines that weren't agent events: the tool's warnings on stderr. */
+  stderr?: string;
+  /** The agent's final answer. */
+  answer?: string | null;
 }
 export type AssetKind = "mcp_server" | "skill" | "agent" | "instructions" | "env_keys";
 export interface Asset {
@@ -599,6 +606,7 @@ export const api = {
   setAuthority: (repo: string, set: "git" | "local") => request<RemoteStatus>(repo, "authority", { set, remote: null }),
   fetch: (repo: string) => request<FetchOutcome>(repo, "fetch"),
   push: (repo: string) => request<{ remote: string; pushed: boolean; commit_id: string }>(repo, "push"),
+  addRemote: (repo: string, url: string, name: string | null = null) => request<RemoteStatus>(repo, "add_remote", { name, url }),
   test: (repo: string, lane: string) => call<TestOutcome>("test", { repo, lane }),
   landTested: (repo: string, lane: string, allowSecrets: string[] = []) =>
     call<TestedLanding>("land_tested", { repo, lane, allow_secrets: allowSecrets }),

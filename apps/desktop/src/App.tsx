@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, inTauri, isAgent, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
-import { ConfirmHost, Logo, usePoll } from "./ui";
+import { ConfirmHost, Logo, overlayTitleBar, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
 import { RepoView, type RepoTab } from "./views/RepoView";
@@ -55,19 +55,21 @@ export function App() {
 
   const go = (r: Route) => setRoute(r);
   useNotificationClicks(go);
+  const labels = repoLabels(repos.data ?? []);
   const runningLanes = new Set(
     (agents.data ?? []).filter((a) => a.running).map((a) => `${a.repo}\n${a.lane}`),
   );
 
   return (
-    <div className="app">
+    <div className={`app ${overlayTitleBar ? "overlay-titlebar" : ""}`}>
       <ConfirmHost />
       <TourHost repos={repos.data} reposFailed={!!repos.error} route={route} go={go} />
       <UpdateToast />
       <aside className="sidebar">
-        <div className="side-top">
+        <div className="side-top" data-tauri-drag-region>
+          {overlayTitleBar && !inTauri && <span className="faux-lights" aria-hidden><i /><i /><i /></span>}
           <Logo />
-          <span>Pons</span>
+          <span data-tauri-drag-region>Pons</span>
           {!inTauri && <span className="chip" title="Running in a browser with a sample repo">preview</span>}
         </div>
         <div className="side-scroll" data-tour="projects">
@@ -80,6 +82,7 @@ export function App() {
               first={i === 0}
               key={repo.path}
               repo={repo}
+              label={labels.get(repo.path) ?? repo.name}
               route={route}
               go={go}
               collapsed={!!collapsed[repo.path]}
@@ -128,7 +131,7 @@ export function App() {
         )}
         {route?.kind === "repo" && (
           <RepoView key={route.repo} repo={route.repo} tab={route.tab} go={go}
-            name={repos.data?.find((r) => r.path === route.repo)?.name ?? route.repo}
+            name={labels.get(route.repo) ?? route.repo}
             agents={(agents.data ?? []).filter((a) => a.repo === route.repo)}
             onRemoved={() => { void repos.reload(); setRoute(null); }} />
         )}
@@ -144,6 +147,7 @@ export function App() {
 
 function RepoGroup(props: {
   repo: RepoEntry;
+  label: string;
   route: Route | null;
   go: (r: Route) => void;
   collapsed: boolean;
@@ -151,7 +155,7 @@ function RepoGroup(props: {
   running: Set<string>;
   first?: boolean;
 }) {
-  const { repo, route, go, collapsed, toggle, running, first } = props;
+  const { repo, label, route, go, collapsed, toggle, running, first } = props;
   const lanes = usePoll(() => api.lanes(repo.path), [repo.path], 4000);
   const here = route && "repo" in route && route.repo === repo.path;
   const open = (lanes.data ?? []).filter((l: Lane) => l.status !== "abandoned");
@@ -165,7 +169,9 @@ function RepoGroup(props: {
         <span className="faint" onClick={(e) => { e.stopPropagation(); toggle(); }} style={{ width: 10 }}>
           {collapsed ? "▸" : "▾"}
         </span>
-        <span className="grow">{repo.name}</span>
+        <span className="grow">
+          {label === repo.name ? label : <>{repo.name}<span className="faint" style={{ fontWeight: 400 }}>{label.slice(repo.name.length)}</span></>}
+        </span>
         <span
           className="icon-btn"
           title="New lane"

@@ -9,38 +9,30 @@ Check an item off when it ships.
 
 ## Open
 
-- [ ] **Keep tool noise out of agent output.** Claude Code's warnings about
-  `~/.claude/settings.json` permission rules showed up at the top of the
-  agent's output. Show the agent's answer on its own and put warnings (stderr)
-  in a collapsed section.
-- [ ] **Window controls inside the app.** Draw the close, minimize and
-  fullscreen buttons inside the app's own space (macOS overlay title bar,
-  `titleBarStyle: "Overlay"`, with the sidebar starting under the traffic
-  lights) instead of a separate system title bar.
-- [ ] **Subtler borders, like T3 Code.** Lower the contrast of every border
-  (the sidebar edge, top bar, cards, buttons and the diff), and use fewer of
-  them. Prefer spacing and background shade over lines.
-- [ ] **Say why a button is disabled.** "Test & land" was greyed out with no
-  explanation (the lane had no changes since it last landed). Disabled actions
-  need a reason next to them, e.g. "Nothing to land yet: edit files in this
-  lane (Reveal)". The empty-lane state should also lead with what to do next.
-- [ ] **Hide stale check results on an empty lane.** A check result from an
-  earlier run on the same empty version still showed (the agent's "nothing to
-  test" fail), which reads like a current failure. Show results only when the
-  lane has changes, or label them with when they ran.
-- [ ] **Tell projects with the same name apart.** Two repos both named "repo"
-  (/tmp/m3/repo and /tmp/pons-m4/repo) looked identical in the sidebar. Show
-  the parent folder (e.g. "repo · pons-m4") when names clash, and the full
-  path on hover.
-- [ ] **Make "no remote" useful.** The chip hides the authority switch and the
-  Fetch/Push buttons, so they seemed missing. Say what's going on ("No git
-  remote: Fetch and Push need one") and offer a way to add a remote.
-- [ ] **Offer Push right after a local-mode landing.** Landing under local
-  authority just says "Landed on main at …", and Push lives on the project
-  page. Say "not pushed to origin yet" and put a Push button in the message.
-  Also refresh the remote chip right after any land, instead of waiting for
-  its 15-second poll.
+(nothing; new items go in as GitHub issues)
 
 ## Done
 
-(nothing yet)
+Shipped in branch `28-ux-polish` (#28 to #35):
+
+- [x] **Keep tool noise out of agent output** (#35). The agent's answer is
+  shown on its own; stderr warnings sit in a collapsed section
+  (`agent_log` now also returns `answer`, `activity` and `stderr`).
+- [x] **Window controls inside the app** (#28). macOS overlay title bar with
+  the traffic lights in the sidebar; the sidebar's top row and the top bar
+  drag the window. Other platforms keep normal decorations.
+- [x] **Subtler borders, like T3 Code** (#29). Fainter border tokens (light
+  and dark), no sidebar/tree/footer lines, borderless chips and banners,
+  shade instead of lines on card and diff headers.
+- [x] **Say why a button is disabled** (#30). A reason under the lane's
+  actions ("Nothing to land yet: edit files in this lane (Reveal) …"),
+  tooltips on the other disabled buttons, and an empty-lane "what next" box.
+- [x] **Hide stale check results on an empty lane** (#31). Hidden (with a
+  note) when the lane has no changes; results now say when they ran.
+- [x] **Tell projects with the same name apart** (#32). "repo · pons-m4" when
+  names clash, full path on hover.
+- [x] **Make "no remote" useful** (#33). "No git remote" chip and an
+  "Add remote…" form (new `pons add-remote` / `pons_add_remote`).
+- [x] **Offer Push right after a local-mode landing** (#34). "Not pushed to
+  origin yet" with a Push button in the landing message; the remote chip
+  refreshes right after any land, push or publish.
