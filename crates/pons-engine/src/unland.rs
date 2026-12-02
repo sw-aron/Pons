@@ -49,6 +49,22 @@ impl PonsRepo {
     /// remote already, or the lane has moved off it (synced elsewhere).
     pub async fn unland(&self, lane: &str, change_id: &str) -> Result<UnlandOutcome> {
         let record = self.require_lane(lane)?;
+        // An empty change id means the lane's most recent landing.
+        let latest;
+        let change_id = if change_id.trim().is_empty() {
+            latest = self
+                .meta
+                .recent_landings(200)?
+                .into_iter()
+                .find(|l| l.lane == lane)
+                .ok_or_else(|| {
+                    Error::Invalid(format!("lane {lane:?} has no landing to roll back"))
+                })?
+                .change_id;
+            latest.as_str()
+        } else {
+            change_id
+        };
         let landing = self.meta.landing_for_change(change_id)?.ok_or_else(|| {
             Error::Invalid(format!("change {change_id} has no landing to roll back"))
         })?;

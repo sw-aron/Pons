@@ -226,7 +226,8 @@ fn agent_workflow_over_mcp() {
             "pons_sync",
             "pons_test",
             "pons_undo",
-            "pons_why"
+            "pons_unland",
+            "pons_why",
         ]
     );
 

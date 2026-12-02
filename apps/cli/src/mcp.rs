@@ -420,6 +420,16 @@ pub struct LaneCloneArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct UnlandArgs {
+    /// The lane the change was landed from.
+    pub lane: String,
+    /// The landed change id (default: the lane's most recent landing).
+    pub change_id: Option<String>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AddRemoteArgs {
     /// The remote's URL, e.g. git@github.com:me/repo.git.
     pub url: String,
@@ -1745,6 +1755,24 @@ dev script, or `command` (the port is in $PORT). Fails with the server's output 
         Parameters(args): Parameters<RepoArg>,
     ) -> Result<CallToolResult, McpError> {
         self.run(args.repo, Request::Push).await
+    }
+
+    #[tool(
+        description = "Take a landing back off trunk and put its change back in its lane (default: the lane's most recent \
+landing). Refused once the landing is on the remote or trunk has moved past it; Pons never force-pushes."
+    )]
+    async fn pons_unland(
+        &self,
+        Parameters(args): Parameters<UnlandArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::Unland {
+                lane: args.lane,
+                change_id: args.change_id.unwrap_or_default(),
+            },
+        )
+        .await
     }
 
     #[tool(

@@ -31,7 +31,7 @@ use pons_core::sets::{self, ChangeSet, SetMember, SetStatus};
 use pons_engine::{LandOutcome, LaneView, RemoteStatus, UnlandOutcome};
 use serde::{Deserialize, Serialize};
 
-use crate::{PublishOptions, Request, ReviewRuns, decode, dispatch, publish, test};
+use crate::{Request, ReviewRuns, decode, dispatch, publish, test};
 
 /// How a member's landings reach its remote, from its authority settings.
 fn landing_mode(status: &RemoteStatus) -> &'static str {
@@ -810,32 +810,24 @@ async fn prepare(member: &SetMember) -> SetMemberLanding {
 /// PR mode: open each landing's pull request and cross-link them. Failures
 /// are reported per member; the landings stand either way.
 async fn publish_members(set_id: &str, results: &mut [SetMemberLanding]) {
-    let options = PublishOptions {
-        wait: false,
-        ..PublishOptions::default()
-    };
     for r in results.iter_mut() {
         if r.mode.as_deref() != Some("pr") {
             continue;
         }
         let Some(land) = &r.land else { continue };
         let repo = PathBuf::from(&r.repo);
-        match publish(&repo, &options).await {
-            Ok(published) => {
-                let url = published
-                    .actions
-                    .iter()
-                    .find(|a| a.change_id == land.change_id)
-                    .and_then(|a| a.pr_url.clone());
-                match url {
-                    Some(url) => r.pr_url = Some(url),
-                    None => {
-                        r.publish_error = Some(published.failed.unwrap_or_else(|| {
-                            "earlier landings are published first; run `pons publish` in this repo"
-                                .into()
-                        }))
-                    }
-                }
+        // Only open this landing's pull request: a full `publish` would also
+        // merge earlier landings nobody asked to publish, and merge this
+        // one before it's cross-linked whenever CI is already green.
+        match publish::open_pr(&repo, &land.change_id).await {
+            Ok(Some(action)) => match action.pr_url {
+                Some(url) => r.pr_url = Some(url),
+                None => r.publish_error = action.detail.or(Some(action.action)),
+            },
+            Ok(None) => {
+                r.publish_error = Some(
+                    "earlier landings are published first; run `pons publish` in this repo".into(),
+                )
             }
             Err(e) => r.publish_error = Some(e),
         }

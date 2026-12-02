@@ -147,6 +147,41 @@ pub async fn publish(repo: &Path, options: &PublishOptions) -> Result<PublishOut
     }
 }
 
+/// Only `publish`'s first step, for one landing: open its pull request if
+/// it's next in line (the oldest unpublished landing) and has none yet
+/// (or report the one it has).
+/// Merges nothing, neither this landing (its PR may still get edited, e.g.
+/// cross-linked by `pons set land`) nor earlier ones the caller didn't ask
+/// to publish. `Ok(None)` when an earlier landing is ahead of it.
+pub(crate) async fn open_pr(repo: &Path, change_id: &str) -> Result<Option<PublishAction>, String> {
+    let status: PublishStatus =
+        decode(dispatch(repo, Request::PublishStatus { fetch: true }).await?)?;
+    if let Some(e) = &status.fetch_error {
+        return Err(format!("couldn't fetch before publishing: {e}"));
+    }
+    let Some(landing) = status.landings.first() else {
+        return Err(format!("{change_id} isn't waiting to be published"));
+    };
+    if landing.change_id != change_id {
+        if status.landings.iter().any(|l| l.change_id == change_id) {
+            return Ok(None);
+        }
+        return Err(format!("{change_id} isn't waiting to be published"));
+    }
+    if let Some(pr) = &landing.pr {
+        return Ok(Some(PublishAction {
+            change_id: change_id.to_owned(),
+            action: "opened_pr".into(),
+            pr_url: Some(pr.url.clone()),
+            detail: None,
+        }));
+    }
+    match step(repo, &status, landing).await? {
+        Step::Progress(action) | Step::Pending(action) | Step::Merged(action) => Ok(Some(action)),
+        Step::Failed(action) => Err(action.detail.unwrap_or_else(|| action.action.clone())),
+    }
+}
+
 enum Step {
     /// Did something; go round again.
     Progress(PublishAction),

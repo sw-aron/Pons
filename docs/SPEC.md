@@ -431,6 +431,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Adopt plain git commits (automatic) | `pons adopt` | `pons_adopt` |
 | Fetch / push the git remote | `pons fetch`, `pons push` | `pons_fetch`, `pons_push` |
 | Add a git remote | `pons add-remote <url> [--name origin]` | `pons_add_remote` |
+| Take a landing back off trunk | `pons unland <lane> [--change <id>]` (default: the lane's newest landing; refused once it is on the remote or trunk moved past it) | `pons_unland` |
 | Who owns trunk | `pons authority [git\|local] [--remote]` | `pons_authority` |
 | Checkpoints of a lane's change | `pons checkpoints [lane]` | `pons_checkpoints` |
 | Rewind a lane | `pons undo [lane] [--to <commit>]` | `pons_undo` |
@@ -990,7 +991,8 @@ more characters), or name.
 4. When all landed, the set is marked `landed` with each member's change and
    commit. Linked issues are synced as after `pons land`. PR-mode members are
    then published without waiting on CI (`pons publish`'s first step: push
-   the branch, open the pull request), the URLs are stored in the set, and
+   the branch, open the pull request; nothing is merged, not even an earlier
+   landing or this one when CI is already green), the URLs are stored in the set, and
    every pull request's body is rewritten (`gh pr edit --body`) so that each
    lists the others: "Part of change set <name> (<id>): <intent>. It lands
    together with: - <repo> (lane <lane>): <PR URL>". The paragraph goes
