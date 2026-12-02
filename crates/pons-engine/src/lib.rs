@@ -28,7 +28,7 @@ mod timing;
 mod undo;
 
 pub use bridge::{AdoptOutcome, AdoptedMerge, FetchOutcome, PushOutcome, RemoteStatus};
-pub use checks::{CheckPlan, TestOutcome, discard_plan, run_checks};
+pub use checks::{CheckPlan, TestOutcome, broker_prompt, discard_plan, run_checks};
 pub use error::{Error, Result};
 pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};
 pub use issues::{IssueEdit, IssueSyncStart};

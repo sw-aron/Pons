@@ -5,6 +5,7 @@
 //! git: who made a change, why, in which lane, and what happened to it.
 
 pub mod assets;
+pub mod broker;
 pub mod config;
 pub mod issues;
 pub mod meta;

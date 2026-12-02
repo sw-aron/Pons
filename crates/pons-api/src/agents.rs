@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use pons_core::broker::{self, Injection, SecretRef};
 use pons_core::runs::{AgentRunRecord, RunUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,6 +69,13 @@ pub struct AgentRun {
     /// The lane's scope when the agent started; empty means unrestricted.
     #[serde(default)]
     pub scope: Vec<String>,
+    /// Secrets injected as environment variables (names and versions, never
+    /// values). A run whose version is older than the secret's is stale.
+    #[serde(default)]
+    pub secrets: Vec<SecretRef>,
+    /// Whether injected values have been scrubbed from the finished raw log.
+    #[serde(default)]
+    pub scrubbed: bool,
 }
 
 fn task_kind() -> String {
@@ -252,8 +260,10 @@ pub async fn agent_start_with(
         Some(i) => issue_prompt(i, task),
         None => task.to_owned(),
     };
+    let needs = crate::fix::trunk_project(repo).await.secrets.needs;
     spawn(
         &view,
+        &needs,
         SpawnSpec {
             prompt: lane_prompt(&body, &view.lane.path, &lane_scope(&view)),
             task: intent,
@@ -309,10 +319,51 @@ pub(crate) async fn spawn_in_lane(
         )
         .await?,
     )?;
-    spawn(&view, spec)
+    let needs = crate::fix::trunk_project(repo).await.secrets.needs;
+    spawn(&view, &needs, spec)
 }
 
-fn spawn(view: &pons_engine::LaneView, spec: SpawnSpec) -> Result<AgentRun, String> {
+/// The secrets an agent started by Pons gets: those granted to its actor
+/// (`agent:<name>[@model]`, `all-agents`) or its lane, in this repo's scope.
+pub(crate) fn agent_injection(root: &Path, actor: &str, lane: &str) -> Result<Injection, String> {
+    let secrets = broker::select(
+        Some(root),
+        &broker::Who {
+            actor,
+            lane: Some(lane),
+        },
+    )?;
+    Injection::load(&secrets)
+}
+
+/// What the agent's prompt says about secrets: the names it has, and the
+/// names the project needs that it doesn't.
+fn secrets_prompt(injection: &Injection, needs: &[String]) -> String {
+    let mut text = String::new();
+    let names = injection.names();
+    if !names.is_empty() {
+        text.push_str(&pons_engine::broker_prompt(&names));
+    }
+    let lacking: Vec<&str> = needs
+        .iter()
+        .filter(|n| !names.contains(n))
+        .map(String::as_str)
+        .collect();
+    if !lacking.is_empty() {
+        text.push_str(&format!(
+            "\n\nThis project's pons.toml says it needs these secrets, which you don't have: {}. \
+             Don't hard-code substitutes; if you need one, say so in your summary (a person can grant it with `pons secret grant`).",
+            lacking.join(", ")
+        ));
+    }
+    text
+}
+
+fn spawn(
+    view: &pons_engine::LaneView,
+    needs: &[String],
+    spec: SpawnSpec,
+) -> Result<AgentRun, String> {
     let lane = view.lane.name.as_str();
     let root = pons_engine::find_root(Path::new(&view.lane.path)).map_err(|e| e.to_string())?;
     let repo_str = root.to_string_lossy().into_owned();
@@ -325,9 +376,12 @@ fn spawn(view: &pons_engine::LaneView, spec: SpawnSpec) -> Result<AgentRun, Stri
     let exit_file = dir.join(format!("{key}.exit"));
     let _ = std::fs::remove_file(&exit_file);
     let log_file = std::fs::File::create(&log).map_err(|e| format!("creating log: {e}"))?;
+    broker::restrict(&log);
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
 
     let model = spec.model.as_deref();
+    let actor = actor_for(&spec.agent, model);
+    let injection = agent_injection(&root, &actor, lane)?;
     let mut argv: Vec<String> = match spec.agent.as_str() {
         "claude" => [
             "claude",
@@ -364,9 +418,12 @@ fn spawn(view: &pons_engine::LaneView, spec: SpawnSpec) -> Result<AgentRun, Stri
     if spec.agent == "claude" {
         argv.push("-p".to_owned());
     }
-    argv.push(spec.prompt);
+    argv.push(format!(
+        "{}{}",
+        spec.prompt,
+        secrets_prompt(&injection, needs)
+    ));
 
-    let actor = actor_for(&spec.agent, model);
     // `sh` waits for the agent and writes its exit code, so status survives
     // this process exiting. Arguments pass through "$@" unquoted-safe.
     let mut command = Command::new("sh");
@@ -380,6 +437,7 @@ fn spawn(view: &pons_engine::LaneView, spec: SpawnSpec) -> Result<AgentRun, Stri
         .env("PONS_ACTOR", &actor)
         .env("PONS_THREAD", format!("pons:agent/{lane}"))
         .env("PONS_AGENT_KIND", &spec.kind)
+        .env("PONS_LANE", lane)
         .stdin(Stdio::null())
         .stdout(log_file)
         .stderr(log_err);
@@ -388,6 +446,7 @@ fn spawn(view: &pons_engine::LaneView, spec: SpawnSpec) -> Result<AgentRun, Stri
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
     }
+    injection.apply(&mut command);
     let child = command
         .spawn()
         .map_err(|e| format!("could not start {}: {e}", spec.agent))?;
@@ -413,6 +472,8 @@ fn spawn(view: &pons_engine::LaneView, spec: SpawnSpec) -> Result<AgentRun, Stri
         usage: None,
         recorded: false,
         scope,
+        secrets: injection.refs(),
+        scrubbed: false,
     };
     write_state(&dir.join(format!("{key}.json")), &run)?;
     Ok(run)
@@ -569,7 +630,18 @@ fn find(repo: &Path, lane: &str) -> Result<AgentRun, String> {
 /// text: the agent's messages, one line per tool call, and the result. The
 /// raw JSON events stay in the file at `log`.
 pub fn agent_log(repo: &Path, lane: &str, max_bytes: usize) -> Result<AgentLog, String> {
-    let run = find(repo, lane)?;
+    let mut run = find(repo, lane)?;
+    // Injected values are replaced with `[secret:NAME]`, in what we show
+    // and, once the run is over, in the raw file too.
+    let injected = run_injection(&run)?;
+    if !run.running && !run.scrubbed && !run.secrets.is_empty() {
+        scrub_file(Path::new(&run.log), &injected);
+        run.scrubbed = true;
+        let state = agents_dir().join(format!("{}.json", key(&run.repo, &run.lane)));
+        if read_state(&state).is_some_and(|r| r.id == run.id) {
+            let _ = write_state(&state, &run);
+        }
+    }
     let bytes = std::fs::read(&run.log).unwrap_or_default();
     // Render a generous window of the raw log (JSON events are verbose),
     // then keep the end of the rendered text.
@@ -582,7 +654,7 @@ pub fn agent_log(repo: &Path, lane: &str, max_bytes: usize) -> Result<AgentLog, 
     } else {
         &raw
     };
-    let rendered = render_log(raw);
+    let rendered = injected.redact(&render_log(raw));
     let cut = rendered.len().saturating_sub(max_bytes);
     let cut = (cut..=rendered.len())
         .find(|&i| rendered.is_char_boundary(i))
@@ -618,6 +690,60 @@ pub fn agent_stop(repo: &Path, lane: &str) -> Result<AgentRun, String> {
     Ok(with_live_state(run))
 }
 
+/// The current values of the secrets a run was given, for redaction. Values
+/// of removed secrets are gone (they were scrubbed from logs on removal).
+fn run_injection(run: &AgentRun) -> Result<Injection, String> {
+    if run.secrets.is_empty() {
+        return Ok(Injection::default());
+    }
+    let names: Vec<String> = run.secrets.iter().map(|s| s.name.clone()).collect();
+    let metas: Vec<_> = broker::list()?
+        .into_iter()
+        .filter(|s| names.contains(&s.name))
+        .collect();
+    Injection::load(&metas).map_err(|e| format!("can't read secrets to redact the log: {e}"))
+}
+
+/// Replace injected values in a file, in place (best effort).
+fn scrub_file(path: &Path, injection: &Injection) {
+    if injection.is_empty() {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let scrubbed = injection.redact(&text);
+    if scrubbed != text {
+        let _ = std::fs::write(path, scrubbed);
+    }
+}
+
+/// Replace `injection`'s values in every agent log, current and archived.
+/// Called before a value disappears from the keychain (rotate, rm), since
+/// afterwards nothing could redact it.
+pub(crate) fn scrub_all_logs(injection: &Injection) {
+    for dir in [agents_dir(), history_dir()] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.extension().is_some_and(|x| x == "log") {
+                scrub_file(&path, injection);
+            }
+        }
+    }
+}
+
+/// Runs still going, everywhere (for stale-secret reporting).
+pub(crate) fn running_runs() -> Vec<AgentRun> {
+    states_in(&agents_dir())
+        .into_iter()
+        .map(|(_, r)| with_live_state(r))
+        .filter(|r| r.running)
+        .collect()
+}
+
 /// Store this repo's finished, not yet recorded runs in its metadata.
 /// Called before answering requests that show cost (log, review, why, cost,
 /// land). Best effort: unreadable files are skipped.
@@ -630,9 +756,17 @@ pub(crate) fn sync_runs(repo: &pons_engine::PonsRepo) {
         if run.repo != root || run.recorded {
             continue;
         }
-        let run = with_live_state(run);
+        let mut run = with_live_state(run);
         if run.running {
             continue;
+        }
+        if !run.scrubbed
+            && !run.secrets.is_empty()
+            && let Ok(injected) = run_injection(&run)
+        {
+            scrub_file(Path::new(&run.log), &injected);
+            run.scrubbed = true;
+            let _ = write_state(&path, &run);
         }
         let Some(change_id) = run.change_id.clone() else {
             continue; // started before runs were attributed to changes

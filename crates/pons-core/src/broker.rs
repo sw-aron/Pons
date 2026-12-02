@@ -1,0 +1,831 @@
+//! The secrets broker: agents get references to secrets, and Pons injects
+//! the real values only into the processes it starts.
+//!
+//! Values live in the OS keychain (the macOS login keychain through the
+//! `security` tool, or the Secret Service through `secret-tool` on Linux),
+//! never in a Pons file. Pons keeps only metadata in `~/.pons/secrets.toml`:
+//! each secret's name, description, scope (global or a list of repos),
+//! created and rotated times, a version that rotation bumps, and its grants.
+//!
+//! A grant names who gets a secret injected when Pons starts a process for
+//! them: `agent:claude` (any model), `agent:claude@<model>`, `agent:codex`,
+//! `lane:<name>`, or `all-agents`. A person running `pons secret run` gets
+//! every secret in scope; an agent gets only what it was granted.
+//!
+//! There is deliberately no function here that hands a value to a caller
+//! other than through an [`Injection`], which redacts as well as injects.
+//!
+//! `PONS_SECRET_BACKEND=file:<dir>` stores values as plain files in `<dir>`.
+//! It is **insecure and only for tests** (CI has no keychain).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+/// The keychain service every Pons secret is stored under.
+pub const SERVICE: &str = "pons";
+
+/// Values shorter than this are never redacted or scanned for: replacing
+/// every "1234" in a log would make it unreadable and mean nothing.
+pub const MIN_REDACT_LEN: usize = 8;
+
+/// One secret's metadata (never its value).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretMeta {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Available in every repo.
+    #[serde(default)]
+    pub global: bool,
+    /// Repo roots it is available in (when not global).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds of the last `rotate` (or `set` over an existing value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_at: Option<i64>,
+    /// Starts at 1; every rotation adds one. Runs record the version they got.
+    #[serde(default = "one")]
+    pub version: u32,
+    /// Selectors: `agent:<name>[@model]`, `lane:<name>`, `all-agents`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+impl SecretMeta {
+    /// "global" or the repo paths, comma separated.
+    pub fn scope_label(&self) -> String {
+        if self.global {
+            "global".to_owned()
+        } else {
+            self.repos.join(", ")
+        }
+    }
+
+    /// Whether the secret is available in `repo` (None: outside any repo).
+    pub fn in_scope(&self, repo: Option<&Path>) -> bool {
+        if self.global {
+            return true;
+        }
+        let Some(repo) = repo else {
+            return false;
+        };
+        let repo = canonical(repo);
+        self.repos.iter().any(|r| Path::new(r) == repo)
+    }
+
+    /// Whether a grant covers `who`. People are not matched here (see
+    /// [`select`]); `lane:` grants match agents and people alike.
+    pub fn granted_to(&self, who: &Who) -> bool {
+        self.grants.iter().any(|g| selector_matches(g, who))
+    }
+}
+
+/// Who a process is started for.
+#[derive(Clone, Copy, Debug)]
+pub struct Who<'a> {
+    /// The actor, e.g. `agent:claude@claude-opus-5-5` or `human:aron`.
+    pub actor: &'a str,
+    /// The lane the process works in, if any.
+    pub lane: Option<&'a str>,
+}
+
+impl Who<'_> {
+    pub fn is_agent(&self) -> bool {
+        !self.actor.starts_with("human:")
+    }
+}
+
+fn selector_matches(selector: &str, who: &Who) -> bool {
+    if selector == "all-agents" {
+        return who.is_agent();
+    }
+    if let Some(lane) = selector.strip_prefix("lane:") {
+        return who.lane == Some(lane);
+    }
+    if let Some(agent) = selector.strip_prefix("agent:") {
+        let Some(actor) = who.actor.strip_prefix("agent:") else {
+            return false;
+        };
+        if agent.contains('@') {
+            return actor == agent;
+        }
+        return actor.split('@').next() == Some(agent);
+    }
+    false
+}
+
+/// Check a grant selector's form.
+pub fn check_selector(selector: &str) -> Result<(), String> {
+    let ok = selector == "all-agents"
+        || selector
+            .strip_prefix("agent:")
+            .or_else(|| selector.strip_prefix("lane:"))
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains(char::is_whitespace));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid grant {selector:?}: use agent:<name> (e.g. agent:claude, agent:codex, agent:claude@<model>), lane:<name> or all-agents"
+        ))
+    }
+}
+
+/// Secret names are environment variable names.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid secret name {name:?}: use an environment variable name (letters, digits and '_', not starting with a digit)"
+        ))
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SecretsFile {
+    #[serde(default, rename = "secret")]
+    secrets: Vec<SecretMeta>,
+}
+
+/// `~/.pons/secrets.toml` (or under `$PONS_HOME`).
+pub fn metadata_path() -> PathBuf {
+    crate::registry::pons_home().join("secrets.toml")
+}
+
+fn read_file() -> Result<SecretsFile, String> {
+    let path = metadata_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SecretsFile::default()),
+        Err(e) => Err(format!("reading {}: {e}", path.display())),
+    }
+}
+
+fn write_file(file: &SecretsFile) -> Result<(), String> {
+    let path = metadata_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    let text = toml::to_string_pretty(file).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("toml.{}", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Every secret's metadata, sorted by name.
+pub fn list() -> Result<Vec<SecretMeta>, String> {
+    let mut secrets = read_file()?.secrets;
+    secrets.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(secrets)
+}
+
+/// One secret's metadata.
+pub fn get_meta(name: &str) -> Result<SecretMeta, String> {
+    list()?
+        .into_iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| format!("no secret named {name:?} (see `pons secret list`)"))
+}
+
+/// Where `set` puts a secret.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SetScope {
+    /// New secrets: global. Existing ones keep their scope.
+    #[default]
+    Keep,
+    Global,
+    /// Add this repo root to the secret's repos.
+    Repo(PathBuf),
+}
+
+/// Store a value and its metadata. Setting an existing secret replaces its
+/// value (a rotation: the version goes up) and widens its scope if asked.
+pub fn set(
+    name: &str,
+    value: &str,
+    scope: &SetScope,
+    description: Option<&str>,
+) -> Result<SecretMeta, String> {
+    check_name(name)?;
+    if value.is_empty() {
+        return Err(format!("refusing to store an empty value for {name}"));
+    }
+    let backend = Backend::from_env()?;
+    let mut file = read_file()?;
+    backend.store(name, value)?;
+    let now = now();
+    let index = match file.secrets.iter().position(|s| s.name == name) {
+        Some(i) => {
+            let s = &mut file.secrets[i];
+            s.version += 1;
+            s.rotated_at = Some(now);
+            i
+        }
+        None => {
+            file.secrets.push(SecretMeta {
+                name: name.to_owned(),
+                description: None,
+                global: matches!(scope, SetScope::Keep),
+                repos: Vec::new(),
+                created_at: now,
+                rotated_at: None,
+                version: 1,
+                grants: Vec::new(),
+            });
+            file.secrets.len() - 1
+        }
+    };
+    let s = &mut file.secrets[index];
+    match scope {
+        SetScope::Keep => {}
+        SetScope::Global => {
+            s.global = true;
+            s.repos.clear();
+        }
+        SetScope::Repo(root) => {
+            let root = canonical(root).to_string_lossy().into_owned();
+            if !s.global && !s.repos.contains(&root) {
+                s.repos.push(root);
+            }
+        }
+    }
+    if let Some(d) = description {
+        s.description = Some(d.to_owned()).filter(|d| !d.trim().is_empty());
+    }
+    let meta = s.clone();
+    write_file(&file)?;
+    Ok(meta)
+}
+
+/// Replace an existing secret's value; runs started before keep the old one
+/// and show as stale.
+pub fn rotate(name: &str, value: &str) -> Result<SecretMeta, String> {
+    get_meta(name)?;
+    set(name, value, &SetScope::Keep, None)
+}
+
+/// Delete a secret's value and metadata. False if it didn't exist.
+pub fn remove(name: &str) -> Result<bool, String> {
+    let mut file = read_file()?;
+    let before = file.secrets.len();
+    file.secrets.retain(|s| s.name != name);
+    if file.secrets.len() == before {
+        return Ok(false);
+    }
+    Backend::from_env()?.delete(name)?;
+    write_file(&file)?;
+    Ok(true)
+}
+
+/// Add a grant. Granting twice is a no-op.
+pub fn grant(name: &str, selector: &str) -> Result<SecretMeta, String> {
+    check_selector(selector)?;
+    update(name, |s| {
+        if !s.grants.iter().any(|g| g == selector) {
+            s.grants.push(selector.to_owned());
+        }
+    })
+}
+
+/// Remove a grant. New runs stop getting the secret at once.
+pub fn revoke(name: &str, selector: &str) -> Result<SecretMeta, String> {
+    let meta = get_meta(name)?;
+    if !meta.grants.iter().any(|g| g == selector) {
+        return Err(format!(
+            "{name} has no grant {selector:?} (grants: {})",
+            if meta.grants.is_empty() {
+                "none".to_owned()
+            } else {
+                meta.grants.join(", ")
+            }
+        ));
+    }
+    update(name, |s| s.grants.retain(|g| g != selector))
+}
+
+fn update(name: &str, change: impl FnOnce(&mut SecretMeta)) -> Result<SecretMeta, String> {
+    let mut file = read_file()?;
+    let s = file
+        .secrets
+        .iter_mut()
+        .find(|s| s.name == name)
+        .ok_or_else(|| format!("no secret named {name:?} (see `pons secret list`)"))?;
+    change(s);
+    let meta = s.clone();
+    write_file(&file)?;
+    Ok(meta)
+}
+
+/// The secrets a process started for `who` in `repo` gets: everything in
+/// scope for a person, what was granted for an agent.
+pub fn select(repo: Option<&Path>, who: &Who) -> Result<Vec<SecretMeta>, String> {
+    Ok(list()?
+        .into_iter()
+        .filter(|s| s.in_scope(repo) && (!who.is_agent() || s.granted_to(who)))
+        .collect())
+}
+
+/// The secrets in scope for `repo` with one of `names`.
+pub fn select_named(repo: Option<&Path>, names: &[String]) -> Result<Vec<SecretMeta>, String> {
+    Ok(list()?
+        .into_iter()
+        .filter(|s| s.in_scope(repo) && names.contains(&s.name))
+        .collect())
+}
+
+/// Every secret in scope for `repo`.
+pub fn select_in_scope(repo: Option<&Path>) -> Result<Vec<SecretMeta>, String> {
+    Ok(list()?.into_iter().filter(|s| s.in_scope(repo)).collect())
+}
+
+/// A secret Pons injected, with its value.
+#[derive(Clone)]
+pub struct Injected {
+    pub name: String,
+    pub version: u32,
+    value: String,
+}
+
+/// Name and version of an injected secret, kept with a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRef {
+    pub name: String,
+    pub version: u32,
+}
+
+/// Secret values ready to go into a process's environment, and to be
+/// redacted from whatever that process prints.
+#[derive(Clone, Default)]
+pub struct Injection {
+    vars: Vec<Injected>,
+    /// Selected secrets whose value is missing from the keychain.
+    pub missing: Vec<String>,
+}
+
+impl std::fmt::Debug for Injection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print values.
+        f.debug_struct("Injection")
+            .field("names", &self.names())
+            .field("missing", &self.missing)
+            .finish()
+    }
+}
+
+impl Injection {
+    /// Read the values of `secrets` from the keychain. Nothing is read when
+    /// `secrets` is empty, so having no secrets needs no keychain.
+    pub fn load(secrets: &[SecretMeta]) -> Result<Self, String> {
+        let mut out = Injection::default();
+        if secrets.is_empty() {
+            return Ok(out);
+        }
+        let backend = Backend::from_env()?;
+        for s in secrets {
+            match backend.fetch(&s.name)? {
+                Some(value) => out.vars.push(Injected {
+                    name: s.name.clone(),
+                    version: s.version,
+                    value,
+                }),
+                None => out.missing.push(s.name.clone()),
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vars.is_empty()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.vars.iter().map(|v| v.name.clone()).collect()
+    }
+
+    pub fn refs(&self) -> Vec<SecretRef> {
+        self.vars
+            .iter()
+            .map(|v| SecretRef {
+                name: v.name.clone(),
+                version: v.version,
+            })
+            .collect()
+    }
+
+    /// Set every value as an environment variable of `command`.
+    pub fn apply(&self, command: &mut Command) {
+        for v in &self.vars {
+            command.env(&v.name, &v.value);
+        }
+    }
+
+    /// Merge another injection (its values win for the same name).
+    pub fn extend(&mut self, other: Injection) {
+        for v in other.vars {
+            self.vars.retain(|x| x.name != v.name);
+            self.vars.push(v);
+        }
+        for m in other.missing {
+            if !self.missing.contains(&m) {
+                self.missing.push(m);
+            }
+        }
+    }
+
+    /// Replace every injected value in `text` with `[secret:NAME]`.
+    pub fn redact(&self, text: &str) -> String {
+        redact_with(
+            text,
+            self.vars
+                .iter()
+                .map(|v| (v.name.as_str(), v.value.as_str())),
+        )
+    }
+
+    /// Whether `text` contains a value; returns the secret's name.
+    pub fn find_in(&self, text: &str) -> Option<&str> {
+        self.vars
+            .iter()
+            .filter(|v| v.value.len() >= MIN_REDACT_LEN)
+            .find(|v| text.contains(&v.value))
+            .map(|v| v.name.as_str())
+    }
+}
+
+/// Replace each value (at least [`MIN_REDACT_LEN`] bytes) with `[secret:NAME]`,
+/// longest first so a value containing another is replaced whole.
+pub fn redact_with<'a>(text: &str, values: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let mut pairs: Vec<(&str, &str)> = values.filter(|(_, v)| v.len() >= MIN_REDACT_LEN).collect();
+    if pairs.is_empty() {
+        return text.to_owned();
+    }
+    pairs.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    let mut out = text.to_owned();
+    for (name, value) in pairs {
+        if out.contains(value) {
+            out = out.replace(value, &format!("[secret:{name}]"));
+        }
+    }
+    out
+}
+
+/// Where values are kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// macOS login keychain through `security`.
+    MacKeychain,
+    /// Secret Service (GNOME Keyring, KWallet) through `secret-tool`.
+    SecretTool,
+    /// Plain files in a directory. Insecure; for tests only.
+    File(PathBuf),
+}
+
+impl Backend {
+    /// `$PONS_SECRET_BACKEND` (`keychain` or `file:<dir>`), else the OS keychain.
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("PONS_SECRET_BACKEND") {
+            Ok(v) if v.starts_with("file:") => Ok(Backend::File(PathBuf::from(&v[5..]))),
+            Ok(v) if v.is_empty() || v == "keychain" => Self::os(),
+            Ok(other) => Err(format!(
+                "PONS_SECRET_BACKEND={other:?} is not a backend (use \"keychain\", or \"file:<dir>\" in tests)"
+            )),
+            Err(_) => Self::os(),
+        }
+    }
+
+    fn os() -> Result<Self, String> {
+        if cfg!(target_os = "macos") {
+            Ok(Backend::MacKeychain)
+        } else if cfg!(target_os = "linux") {
+            Ok(Backend::SecretTool)
+        } else {
+            Err("no keychain backend for this OS: Pons stores secrets in the macOS keychain or the Linux Secret Service".into())
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Backend::MacKeychain => "macOS keychain".into(),
+            Backend::SecretTool => "Secret Service (secret-tool)".into(),
+            Backend::File(dir) => format!("files in {} (insecure, tests only)", dir.display()),
+        }
+    }
+
+    fn store(&self, name: &str, value: &str) -> Result<(), String> {
+        match self {
+            Backend::MacKeychain => {
+                // The value goes in on stdin, hex encoded, so it is never in
+                // any process's arguments.
+                let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+                let line = format!(
+                    "add-generic-password -U -s {SERVICE} -a {name} -l pons:{name} -X {hex}\n"
+                );
+                let out = run_with_stdin("security", &["-i"], &line)?;
+                if !out.status.success() || !out.stderr.is_empty() {
+                    return Err(format!(
+                        "storing {name} in the keychain failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                Ok(())
+            }
+            Backend::SecretTool => {
+                let label = format!("--label=pons:{name}");
+                let out = run_with_stdin(
+                    "secret-tool",
+                    &["store", &label, "service", SERVICE, "account", name],
+                    value,
+                )?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "storing {name} with secret-tool failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                Ok(())
+            }
+            Backend::File(dir) => {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+                let path = dir.join(name);
+                std::fs::write(&path, value)
+                    .map_err(|e| format!("writing {}: {e}", path.display()))?;
+                restrict(&path);
+                Ok(())
+            }
+        }
+    }
+
+    fn fetch(&self, name: &str) -> Result<Option<String>, String> {
+        match self {
+            Backend::MacKeychain => {
+                let out = run_with_stdin(
+                    "security",
+                    &["find-generic-password", "-s", SERVICE, "-a", name, "-g"],
+                    "",
+                )?;
+                if out.status.code() == Some(44) {
+                    return Ok(None);
+                }
+                if !out.status.success() {
+                    return Err(format!(
+                        "reading {name} from the keychain failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                parse_security_password(&String::from_utf8_lossy(&out.stderr))
+                    .map(Some)
+                    .ok_or_else(|| format!("could not read {name} from the keychain's reply"))
+            }
+            Backend::SecretTool => {
+                let out = run_with_stdin(
+                    "secret-tool",
+                    &["lookup", "service", SERVICE, "account", name],
+                    "",
+                )?;
+                if !out.status.success() {
+                    // secret-tool exits 1 with no output for a missing item.
+                    if out.stderr.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(format!(
+                        "reading {name} with secret-tool failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+            }
+            Backend::File(dir) => match std::fs::read_to_string(dir.join(name)) {
+                Ok(v) => Ok(Some(v)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("reading {name}: {e}")),
+            },
+        }
+    }
+
+    fn delete(&self, name: &str) -> Result<(), String> {
+        match self {
+            Backend::MacKeychain => {
+                let out = run_with_stdin(
+                    "security",
+                    &["delete-generic-password", "-s", SERVICE, "-a", name],
+                    "",
+                )?;
+                if out.status.success() || out.status.code() == Some(44) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "deleting {name} from the keychain failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ))
+                }
+            }
+            Backend::SecretTool => {
+                run_with_stdin(
+                    "secret-tool",
+                    &["clear", "service", SERVICE, "account", name],
+                    "",
+                )?;
+                Ok(())
+            }
+            Backend::File(dir) => match std::fs::remove_file(dir.join(name)) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("deleting {name}: {e}")),
+            },
+        }
+    }
+}
+
+/// `password: "text"` or `password: 0x<HEX>  "escaped"` from `security -g`.
+fn parse_security_password(stderr: &str) -> Option<String> {
+    let line = stderr.lines().find(|l| l.starts_with("password:"))?;
+    let rest = line["password:".len()..].trim_start();
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    if let Some(hex) = rest.strip_prefix("0x") {
+        let hex: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        let bytes: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect();
+        return String::from_utf8(bytes?).ok();
+    }
+    rest.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
+}
+
+fn run_with_stdin(
+    program: &str,
+    args: &[&str],
+    input: &str,
+) -> Result<std::process::Output, String> {
+    use std::io::Write as _;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| match program {
+            "secret-tool" => format!(
+                "secret-tool is not available ({e}): install libsecret-tools and run a Secret Service (GNOME Keyring or KWallet) to use Pons secrets"
+            ),
+            _ => format!("could not run {program}: {e}"),
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("writing to {program}: {e}"))?;
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("waiting for {program}: {e}"))
+}
+
+/// Make a file readable by its owner only (best effort).
+pub fn restrict(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// One `KEY=VALUE` line of a `.env` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvLine {
+    /// 0-based line index.
+    pub index: usize,
+    pub key: String,
+    pub value: String,
+}
+
+/// The `KEY=VALUE` assignments of a `.env` file (`export ` prefixes and
+/// matching quotes removed; comments and blank lines skipped).
+pub fn parse_env_file(text: &str) -> Vec<EnvLine> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let line = line.trim();
+            if line.starts_with('#') {
+                return None;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            check_name(key).ok()?;
+            let mut value = value.trim();
+            for q in ['"', '\''] {
+                if value.len() >= 2 && value.starts_with(q) && value.ends_with(q) {
+                    value = &value[1..value.len() - 1];
+                }
+            }
+            Some(EnvLine {
+                index,
+                key: key.to_owned(),
+                value: value.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// What `import-env --replace` writes in place of a value.
+pub fn env_reference(name: &str) -> String {
+    format!("pons-secret:{name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selectors_match_agents_and_lanes() {
+        let claude = Who {
+            actor: "agent:claude@claude-opus-5-5",
+            lane: Some("pay"),
+        };
+        let human = Who {
+            actor: "human:aron",
+            lane: None,
+        };
+        assert!(selector_matches("agent:claude", &claude));
+        assert!(selector_matches("agent:claude@claude-opus-5-5", &claude));
+        assert!(!selector_matches("agent:claude@other", &claude));
+        assert!(!selector_matches("agent:codex", &claude));
+        assert!(selector_matches("lane:pay", &claude));
+        assert!(!selector_matches("lane:other", &claude));
+        assert!(selector_matches("all-agents", &claude));
+        assert!(!selector_matches("all-agents", &human));
+        assert!(!selector_matches("agent:claude", &human));
+        assert!(check_selector("agent:claude").is_ok());
+        assert!(check_selector("lane:x").is_ok());
+        assert!(check_selector("claude").is_err());
+        assert!(check_selector("agent:").is_err());
+        assert!(check_name("STRIPE_KEY").is_ok());
+        assert!(check_name("1X").is_err());
+        assert!(check_name("A-B").is_err());
+    }
+
+    #[test]
+    fn redacts_longest_value_first() {
+        let text = "key=sk_live_abcdef123456 and sk_live_abcdef123456_extra and 1234";
+        let out = redact_with(
+            text,
+            [
+                ("SHORT", "1234"),
+                ("KEY", "sk_live_abcdef123456"),
+                ("LONG", "sk_live_abcdef123456_extra"),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(out, "key=[secret:KEY] and [secret:LONG] and 1234");
+    }
+
+    #[test]
+    fn parses_security_output() {
+        assert_eq!(
+            parse_security_password("password: \"plain\"q\"\n").as_deref(),
+            Some("plain\"q")
+        );
+        assert_eq!(
+            parse_security_password("password: 0x6C696E65310A6C69  \"line1\\012li\"\n").as_deref(),
+            Some("line1\nli")
+        );
+    }
+
+    #[test]
+    fn parses_env_files() {
+        let lines = parse_env_file("# c\nexport A=1\nB=\"two words\"\n\nnot a line\nC='x'\n");
+        let keys: Vec<(&str, &str)> = lines
+            .iter()
+            .map(|l| (l.key.as_str(), l.value.as_str()))
+            .collect();
+        assert_eq!(keys, [("A", "1"), ("B", "two words"), ("C", "x")]);
+        assert_eq!(lines[1].index, 2);
+    }
+}

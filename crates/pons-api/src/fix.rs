@@ -125,7 +125,7 @@ pub async fn fix_lane(
 }
 
 /// Trunk's `pons.toml` (empty if missing or invalid).
-async fn trunk_project(repo: &Path) -> ProjectConfig {
+pub(crate) async fn trunk_project(repo: &Path) -> ProjectConfig {
     let Ok(value) = dispatch(repo, Request::Files { lane: None }).await else {
         return ProjectConfig::default();
     };

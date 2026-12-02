@@ -229,6 +229,84 @@ pub struct RepoAddArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretSetArgs {
+    /// Secret name, as an environment variable name (e.g. STRIPE_KEY).
+    pub name: String,
+    /// Read the value from this environment variable of the Pons MCP server. Preferred: the value
+    /// never appears in the conversation.
+    pub from_env: Option<String>,
+    /// The value itself. Refused unless allow_inline=true, because tool arguments are kept in
+    /// transcripts. Prefer from_env, or ask the person to run `pons secret set NAME` themselves.
+    pub value: Option<String>,
+    /// Accept `value` even though the transcript will contain it.
+    #[serde(default)]
+    pub allow_inline: bool,
+    /// Make it available everywhere (default for a new secret: only the repo).
+    #[serde(default)]
+    pub global: bool,
+    pub description: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretRotateArgs {
+    pub name: String,
+    /// Read the new value from this environment variable of the Pons MCP server.
+    pub from_env: Option<String>,
+    /// The new value. Refused unless allow_inline=true (transcripts keep tool arguments).
+    pub value: Option<String>,
+    #[serde(default)]
+    pub allow_inline: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretNameArg {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretGrantArgs {
+    pub name: String,
+    /// agent:claude, agent:codex, agent:<name>@<model>, lane:<name> or all-agents.
+    pub selector: String,
+    /// Grants are a person's decision: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretRevokeArgs {
+    pub name: String,
+    /// The grant to remove, as listed by pons_secret_list.
+    pub selector: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretImportEnvArgs {
+    /// Path to the .env file (relative to the server's directory).
+    pub path: String,
+    /// Replace the file's values with pons-secret:<NAME> references. Without it the file is untouched.
+    #[serde(default)]
+    pub replace: bool,
+    /// Make the secrets available everywhere (default: the repo holding the file).
+    #[serde(default)]
+    pub global: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretRunArgs {
+    /// The command and its arguments, e.g. ["npm", "run", "deploy"].
+    pub command: Vec<String>,
+    /// Match lane:<name> grants for this lane.
+    pub lane: Option<String>,
+    /// Stop the command after this many seconds (default 600).
+    pub timeout_secs: Option<u64>,
+    /// Directory to run in. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AgentStartArgs {
     /// Name for the new lane the agent works in.
     pub lane: String,
@@ -904,6 +982,173 @@ skills, agent definitions, instruction files (AGENTS.md, CLAUDE.md) and .env var
         Parameters(_): Parameters<NoArgs>,
     ) -> Result<CallToolResult, McpError> {
         Self::reply(pons_api::assets())
+    }
+
+    /// A secret value from `from_env`, or `value` only with `allow_inline`.
+    fn secret_value(
+        name: &str,
+        from_env: Option<String>,
+        value: Option<String>,
+        allow_inline: bool,
+    ) -> Result<String, String> {
+        match (from_env, value) {
+            (Some(var), _) => std::env::var(&var).map_err(|_| {
+                format!("environment variable {var} is not set in the Pons MCP server")
+            }),
+            (None, Some(_)) if !allow_inline => Err(format!(
+                "refusing a secret value passed as a tool argument: transcripts keep tool arguments, so {name} would leak. \
+Use from_env (a variable in the Pons MCP server's environment), or ask the person to run `pons secret set {name}` \
+(value on stdin). Pass allow_inline=true only if a leak into this transcript is acceptable."
+            )),
+            (None, Some(v)) => Ok(v),
+            (None, None) => Err("give from_env (preferred) or value with allow_inline=true".into()),
+        }
+    }
+
+    #[tool(
+        description = "Store a secret in the OS keychain for the Pons secrets broker. Pass from_env (an environment variable \
+of the Pons MCP server); a plain value is refused unless allow_inline=true, because transcripts keep tool arguments. \
+Setting an existing secret rotates it. No tool ever returns a value; processes get it through pons_secret_run or agents Pons starts."
+    )]
+    async fn pons_secret_set(
+        &self,
+        Parameters(args): Parameters<SecretSetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let value =
+            match Self::secret_value(&args.name, args.from_env, args.value, args.allow_inline) {
+                Ok(v) => v,
+                Err(e) => return Self::reply::<()>(Err(e)),
+            };
+        let cwd = self.repo(args.repo);
+        Self::reply(pons_api::secret_set(
+            &cwd,
+            &args.name,
+            &value,
+            &pons_api::ScopeArgs {
+                repo: None,
+                global: args.global,
+            },
+            args.description.as_deref(),
+        ))
+    }
+
+    #[tool(
+        description = "List the secrets broker's secrets: name, description, scope, grants, version, rotation time, \
+whether it's in scope for the repo, and agent runs holding an outdated (pre-rotation) value. Never returns values."
+    )]
+    async fn pons_secret_list(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::secret_list(&self.repo(args.repo)))
+    }
+
+    #[tool(
+        description = "Delete a secret from the keychain and the broker (scrubbing its value from agent logs first)."
+    )]
+    async fn pons_secret_remove(
+        &self,
+        Parameters(args): Parameters<SecretNameArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            pons_api::secret_remove(&args.name)
+                .map(|removed| serde_json::json!({ "removed": removed })),
+        )
+    }
+
+    #[tool(
+        description = "Grant a secret to agent:<name>[@model], lane:<name> or all-agents, so agents Pons starts get it as an \
+environment variable. A person's decision: needs confirm_human=true (set only on a human's click) and is refused when the \
+server's $PONS_ACTOR is an agent."
+    )]
+    async fn pons_secret_grant(
+        &self,
+        Parameters(args): Parameters<SecretGrantArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !args.confirm_human {
+            return Self::reply::<()>(Err(
+                "pons_secret_grant widens an agent's access; it needs confirm_human=true, set only on a human's click".into(),
+            ));
+        }
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        Self::reply(pons_api::secret_grant(
+            &args.name,
+            &args.selector,
+            actor.as_deref(),
+        ))
+    }
+
+    #[tool(description = "Remove a secret's grant. Runs started from now on don't get it.")]
+    async fn pons_secret_revoke(
+        &self,
+        Parameters(args): Parameters<SecretRevokeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::secret_revoke(&args.name, &args.selector))
+    }
+
+    #[tool(
+        description = "Replace a secret's value (from_env preferred; value only with allow_inline=true). Agent runs started \
+before keep the old value and show as stale in pons_secret_list."
+    )]
+    async fn pons_secret_rotate(
+        &self,
+        Parameters(args): Parameters<SecretRotateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let value =
+            match Self::secret_value(&args.name, args.from_env, args.value, args.allow_inline) {
+                Ok(v) => v,
+                Err(e) => return Self::reply::<()>(Err(e)),
+            };
+        Self::reply(pons_api::secret_rotate(&args.name, &value))
+    }
+
+    #[tool(
+        description = "Move a .env file's values into the keychain (names are returned, never values). With replace=true the \
+file's values become pons-secret:<NAME> references; otherwise the file is untouched."
+    )]
+    async fn pons_secret_import_env(
+        &self,
+        Parameters(args): Parameters<SecretImportEnvArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::secret_import_env(
+            &self.default_repo,
+            std::path::Path::new(&args.path),
+            &pons_api::ScopeArgs {
+                repo: None,
+                global: args.global,
+            },
+            args.replace,
+        ))
+    }
+
+    #[tool(
+        description = "Run a command with the secrets granted to this server's actor ($PONS_ACTOR; agent:unknown if unset) \
+as environment variables, and return its exit code and output with every injected value replaced by [secret:NAME]. \
+This is the way to use a secret; no tool returns a value."
+    )]
+    async fn pons_secret_run(
+        &self,
+        Parameters(args): Parameters<SecretRunArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let cwd = self.repo(args.repo);
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| "agent:unknown".to_owned());
+        let options = pons_api::SecretRunOptions {
+            lane: args.lane,
+            actor: Some(actor),
+            capture: true,
+            timeout: args.timeout_secs.map(std::time::Duration::from_secs),
+        };
+        let command = args.command;
+        let result =
+            tokio::task::spawn_blocking(move || pons_api::secret_run(&cwd, &command, &options))
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Self::reply(result)
     }
 
     #[tool(

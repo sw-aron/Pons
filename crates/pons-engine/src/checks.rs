@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
+use pons_core::broker::{self, Injection};
 use pons_core::project::{CheckSpec, PROJECT_FILE, ProjectConfig};
 use pons_core::{CheckResult, CheckStatus};
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,10 @@ pub struct CheckPlan {
     /// `git diff parent commit`, capped for agent prompts.
     pub diff: String,
     pub diff_truncated: bool,
+    /// Secret names from trunk's `[secrets] needs`: command checks get
+    /// them injected (values are read when the checks run, never stored).
+    #[serde(default)]
+    pub secrets_needed: Vec<String>,
 }
 
 /// Result of `pons test`.
@@ -99,6 +104,8 @@ impl PonsRepo {
         }
         let mut config_source = "trunk";
         let mut project = self.project_config_at(&trunk.id().hex())?;
+        // Only trunk decides which secrets checks get; a lane can't ask for more.
+        let secrets_needed = project.secrets.needs.clone();
         if project.checks.is_empty() {
             // Bootstrapping: a lane that adds the first pons.toml can test
             // with it. Landing still goes by trunk's.
@@ -152,6 +159,7 @@ impl PonsRepo {
             checks: project.checks,
             diff,
             diff_truncated,
+            secrets_needed,
         })
     }
 
@@ -242,13 +250,56 @@ pub fn run_checks(plan: &CheckPlan) -> Vec<CheckResult> {
     plan.checks.iter().map(|spec| run_one(plan, spec)).collect()
 }
 
+/// The secrets a check gets: a command check the names in trunk's
+/// `[secrets] needs`, a testing agent what was granted to it (or its lane).
+fn check_injection(plan: &CheckPlan, spec: &CheckSpec) -> std::result::Result<Injection, String> {
+    let repo = Some(plan.root.as_path());
+    let secrets = match &spec.run {
+        Some(_) => broker::select_named(repo, &plan.secrets_needed)?,
+        None => {
+            let actor = agent_tester(spec);
+            broker::select(
+                repo,
+                &broker::Who {
+                    actor: &actor,
+                    lane: Some(&plan.lane),
+                },
+            )?
+        }
+    };
+    Injection::load(&secrets)
+}
+
+/// `agent:<name>` for a testing agent check.
+fn agent_tester(spec: &CheckSpec) -> String {
+    let argv = spec.agent_argv().unwrap_or_default();
+    format!(
+        "agent:{}",
+        spec.agent
+            .clone()
+            .or_else(|| argv.first().cloned())
+            .unwrap_or_else(|| "custom".to_owned())
+    )
+}
+
 fn run_one(plan: &CheckPlan, spec: &CheckSpec) -> CheckResult {
     let started = Instant::now();
-    let (status, summary, output, tester) = match &spec.run {
-        Some(cmd) => {
+    let injection = check_injection(plan, spec);
+    let (status, summary, output, tester) = match (&injection, &spec.run) {
+        (Err(e), _) => (
+            CheckStatus::Error,
+            format!("could not read secrets for this check: {e}"),
+            String::new(),
+            if spec.run.is_some() {
+                "command".to_owned()
+            } else {
+                agent_tester(spec)
+            },
+        ),
+        (Ok(injection), Some(cmd)) => {
             let mut command = Command::new("sh");
             command.arg("-c").arg(cmd);
-            let (status, summary, output) = match run_captured(plan, spec, command) {
+            let (status, summary, output) = match run_captured(plan, spec, command, injection) {
                 Ok(Finished::Exited(Some(0), output)) => {
                     (CheckStatus::Pass, "exit 0".to_owned(), output)
                 }
@@ -269,7 +320,12 @@ fn run_one(plan: &CheckPlan, spec: &CheckSpec) -> CheckResult {
             };
             (status, summary, output, "command".to_owned())
         }
-        None => run_agent(plan, spec),
+        (Ok(injection), None) => run_agent(plan, spec, injection),
+    };
+    // Whatever a check prints is stored; injected values never are.
+    let (summary, output) = match &injection {
+        Ok(i) => (i.redact(&summary), i.redact(&output)),
+        Err(_) => (summary, output),
     };
     CheckResult {
         lane: plan.lane.clone(),
@@ -288,15 +344,13 @@ fn run_one(plan: &CheckPlan, spec: &CheckSpec) -> CheckResult {
     }
 }
 
-fn run_agent(plan: &CheckPlan, spec: &CheckSpec) -> (CheckStatus, String, String, String) {
+fn run_agent(
+    plan: &CheckPlan,
+    spec: &CheckSpec,
+    injection: &Injection,
+) -> (CheckStatus, String, String, String) {
     let argv = spec.agent_argv().unwrap_or_default();
-    let tester = format!(
-        "agent:{}",
-        spec.agent
-            .clone()
-            .or_else(|| argv.first().cloned())
-            .unwrap_or_else(|| "custom".to_owned())
-    );
+    let tester = agent_tester(spec);
     let Some((program, args)) = argv.split_first() else {
         return (
             CheckStatus::Error,
@@ -305,10 +359,13 @@ fn run_agent(plan: &CheckPlan, spec: &CheckSpec) -> (CheckStatus, String, String
             tester,
         );
     };
-    let prompt = agent_prompt(plan, spec);
+    let mut prompt = agent_prompt(plan, spec);
+    if !injection.is_empty() {
+        prompt.push_str(&broker_prompt(&injection.names()));
+    }
     let mut command = Command::new(program);
     command.args(args.iter().map(|a| a.replace("{prompt}", &prompt)));
-    match run_captured(plan, spec, command) {
+    match run_captured(plan, spec, command, injection) {
         Ok(Finished::Exited(code, output)) => match parse_verdict(&output) {
             Some((status, summary)) => (status, summary, output, tester),
             None => (
@@ -371,6 +428,15 @@ fn agent_prompt(plan: &CheckPlan, spec: &CheckSpec) -> String {
     prompt
 }
 
+/// The sentence telling an agent which secrets it has (names only).
+pub fn broker_prompt(names: &[String]) -> String {
+    format!(
+        "\n\nThese secrets are set as environment variables for you: {}. Use them by name (e.g. $NAME); \
+         never print, log, echo or write their values into files, since anything you output is recorded.",
+        names.join(", ")
+    )
+}
+
 /// The last `PONS-VERDICT: pass|fail` line, with its summary.
 pub(crate) fn parse_verdict(output: &str) -> Option<(CheckStatus, String)> {
     output.lines().rev().find_map(|line| {
@@ -412,11 +478,14 @@ fn run_captured(
     plan: &CheckPlan,
     spec: &CheckSpec,
     mut command: Command,
+    injection: &Injection,
 ) -> Result<Finished, String> {
+    injection.apply(&mut command);
     let log_path = plan
         .workdir
         .with_extension(format!("{}.log", sanitize(&spec.name)));
     let log = File::create(&log_path).map_err(|e| format!("creating log file: {e}"))?;
+    broker::restrict(&log_path);
     let log_err = log
         .try_clone()
         .map_err(|e| format!("creating log file: {e}"))?;

@@ -80,6 +80,20 @@ pons agent start parser --issue 42       # the agent gets the issue's body as it
 pons land retry                          # comments "Landed in <commit>" and closes #43
 ```
 
+API keys stay in the OS keychain. Agents get the names, and Pons injects
+the values only into the processes it starts:
+
+```sh
+pons secret set STRIPE_KEY < key.txt               # value on stdin (or --from-env VAR), never argv
+pons secret import-env .env --replace              # move a .env into the keychain, leave references
+pons secret grant STRIPE_KEY --to agent:claude     # or agent:codex, lane:<name>, all-agents
+pons secret run -- npm run deploy                  # the only way to use a value; nothing prints one
+pons secret revoke STRIPE_KEY --from agent:claude  # new runs stop getting it at once
+```
+
+Agent logs and stored check output show `[secret:STRIPE_KEY]` instead of the
+value, and landing refuses a change that contains one.
+
 ## Agents (MCP)
 
 ```sh

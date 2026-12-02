@@ -17,6 +17,7 @@ mod fix;
 mod issues;
 mod publish;
 mod queue;
+mod secrets;
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,11 @@ pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
 pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
 pub use issues::{IssueCreated, IssueSyncOutcome, github_repo, issue_sync, sync_landed_issue};
 pub use queue::{QueueLaneResult, QueueRun, queue_run};
+pub use secrets::{
+    ImportOutcome, ImportSkip, ScopeArgs, SecretInfo, SecretRunOptions, SecretRunOutcome, StaleRun,
+    secret_grant, secret_import_env, secret_list, secret_remove, secret_revoke, secret_rotate,
+    secret_run, secret_set,
+};
 
 pub use publish::{
     PublishAction, PublishOptions, PublishOutcome, pr_text, publish, publish_status,

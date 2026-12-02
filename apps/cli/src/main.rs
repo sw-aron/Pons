@@ -300,6 +300,11 @@ enum Command {
     /// Start coding agents in their own lanes and watch them work.
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// Secrets broker: values live in the OS keychain, agents get references,
+    /// and Pons injects values only into processes it starts. No command
+    /// prints a value; use `pons secret run -- <cmd>`.
+    #[command(subcommand)]
+    Secret(SecretCommand),
     /// Serve Pons to agents over MCP on stdin/stdout.
     Mcp,
     /// Manage ponsd, the background daemon.
@@ -590,6 +595,74 @@ enum AgentCommand {
     },
     /// Stop a running agent. Its lane and edits stay.
     Stop { lane: String },
+}
+
+#[derive(Subcommand)]
+enum SecretCommand {
+    /// Store a secret in the keychain. The value comes from stdin (prompted
+    /// without echo on a terminal) or --from-env, never from an argument.
+    /// Setting an existing secret replaces its value (a rotation).
+    Set {
+        name: String,
+        /// Available in this repo (default for a new secret: the repo you're in).
+        #[arg(long, value_name = "PATH", conflicts_with = "global")]
+        repo: Option<PathBuf>,
+        /// Available in every repo.
+        #[arg(long)]
+        global: bool,
+        /// Read the value from this environment variable.
+        #[arg(long, value_name = "VAR")]
+        from_env: Option<String>,
+        #[arg(long, short)]
+        description: Option<String>,
+    },
+    /// List secrets: names, scope, grants, versions, and runs holding an
+    /// outdated value. Never values.
+    List,
+    /// Delete a secret from the keychain and Pons (scrubbing it from agent logs first).
+    Rm { name: String },
+    /// Let an agent or lane get a secret injected: agent:claude, agent:codex,
+    /// agent:claude@<model>, lane:<name> or all-agents. People only.
+    Grant {
+        name: String,
+        #[arg(long, value_name = "SELECTOR")]
+        to: String,
+    },
+    /// Take a grant away. Runs started from now on don't get the secret.
+    Revoke {
+        name: String,
+        #[arg(long, alias = "to", value_name = "SELECTOR")]
+        from: String,
+    },
+    /// Replace a secret's value (stdin or --from-env). Running agents that
+    /// got the old one show as stale in `pons secret list`.
+    Rotate {
+        name: String,
+        #[arg(long, value_name = "VAR")]
+        from_env: Option<String>,
+    },
+    /// Move a .env file's values into the keychain. With --replace, the
+    /// file's values become `pons-secret:<NAME>` references; without it the
+    /// file is left as it is.
+    ImportEnv {
+        path: PathBuf,
+        #[arg(long, value_name = "PATH", conflicts_with = "global")]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Run a command with your secrets as environment variables: every secret
+    /// in scope for a person, only granted ones when $PONS_ACTOR is an agent.
+    /// With --json, output is captured and injected values are redacted.
+    Run {
+        /// Match `lane:` grants for this lane (default: the lane you're in).
+        #[arg(long)]
+        lane: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1282,6 +1355,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Issue(cmd) => run_issue(&cwd, &out, cmd).await,
+        Command::Secret(cmd) => run_secret(&cwd, &out, cmd),
         Command::Mcp => mcp::serve(cwd).await,
         Command::Daemon(DaemonCommand::Install) => {
             let message = service::install()?;
@@ -1332,6 +1406,210 @@ async fn run(cli: Cli) -> Result<()> {
             out.print(&revoked, || {
                 format!("Revoked token {} ({})", revoked.id, revoked.name)
             })
+        }
+    }
+}
+
+/// A secret's value from an environment variable, or stdin (no echo on a terminal).
+fn read_secret_value(name: &str, from_env: Option<&str>) -> Result<String> {
+    use std::io::{IsTerminal as _, Read as _};
+    if let Some(var) = from_env {
+        return std::env::var(var).map_err(|_| anyhow!("environment variable {var} is not set"));
+    }
+    let mut value = String::new();
+    if std::io::stdin().is_terminal() {
+        eprint!("Value for {name} (not shown): ");
+        let _ = std::process::Command::new("stty")
+            .arg("-echo")
+            .stdin(std::process::Stdio::inherit())
+            .status();
+        let read = std::io::stdin().read_line(&mut value);
+        let _ = std::process::Command::new("stty")
+            .arg("echo")
+            .stdin(std::process::Stdio::inherit())
+            .status();
+        eprintln!();
+        read.context("reading the value")?;
+    } else {
+        std::io::stdin()
+            .read_to_string(&mut value)
+            .context("reading the value from stdin")?;
+    }
+    let value = value.trim_end_matches(['\n', '\r']).to_owned();
+    if value.is_empty() {
+        bail!("no value given for {name} (pipe it on stdin or use --from-env VAR)");
+    }
+    Ok(value)
+}
+
+fn render_secret(s: &pons_core::broker::SecretMeta) -> String {
+    let mut line = format!(
+        "{:<24} v{:<3} {:<10} grants: {}",
+        s.name,
+        s.version,
+        if s.global { "global" } else { "repos" },
+        if s.grants.is_empty() {
+            "none".to_owned()
+        } else {
+            s.grants.join(", ")
+        }
+    );
+    if !s.global {
+        line.push_str(&format!("\n{:<24} in: {}", "", s.repos.join(", ")));
+    }
+    line
+}
+
+fn run_secret(cwd: &Path, out: &Output, cmd: SecretCommand) -> Result<()> {
+    let actor = std::env::var("PONS_ACTOR")
+        .ok()
+        .filter(|a| !a.trim().is_empty());
+    match cmd {
+        SecretCommand::Set {
+            name,
+            repo,
+            global,
+            from_env,
+            description,
+        } => {
+            let value = read_secret_value(&name, from_env.as_deref())?;
+            let meta = pons_api::secret_set(
+                cwd,
+                &name,
+                &value,
+                &pons_api::ScopeArgs { repo, global },
+                description.as_deref(),
+            )
+            .map_err(|e| anyhow!(e))?;
+            out.print(&meta, || {
+                format!(
+                    "Stored {} (v{}, {}) in the keychain\n  grant it: pons secret grant {} --to agent:claude\n  use it:   pons secret run -- <cmd>",
+                    meta.name,
+                    meta.version,
+                    meta.scope_label(),
+                    meta.name
+                )
+            })
+        }
+        SecretCommand::List => {
+            let list = pons_api::secret_list(cwd).map_err(|e| anyhow!(e))?;
+            out.print(&list, || {
+                if list.is_empty() {
+                    return "No secrets. Add one with `pons secret set NAME` (value on stdin) or `pons secret import-env .env`.".to_owned();
+                }
+                list.iter()
+                    .map(|s| {
+                        let mut text = render_secret(&s.meta);
+                        for r in &s.stale_runs {
+                            text.push_str(&format!(
+                                "\n{:<24} stale: {} in lane {} got v{} (restart it for the new value)",
+                                "", r.agent, r.lane, r.version
+                            ));
+                        }
+                        text
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        SecretCommand::Rm { name } => {
+            let removed = pons_api::secret_remove(&name).map_err(|e| anyhow!(e))?;
+            out.print(&serde_json::json!({ "removed": removed }), || {
+                if removed {
+                    format!("Deleted {name}")
+                } else {
+                    format!("No secret named {name}")
+                }
+            })
+        }
+        SecretCommand::Grant { name, to } => {
+            let meta =
+                pons_api::secret_grant(&name, &to, actor.as_deref()).map_err(|e| anyhow!(e))?;
+            out.print(&meta, || {
+                format!("{} grants: {}", meta.name, meta.grants.join(", "))
+            })
+        }
+        SecretCommand::Revoke { name, from } => {
+            let meta = pons_api::secret_revoke(&name, &from).map_err(|e| anyhow!(e))?;
+            out.print(&meta, || {
+                format!(
+                    "Revoked {from} from {}; new runs won't get it (grants: {})",
+                    meta.name,
+                    if meta.grants.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        meta.grants.join(", ")
+                    }
+                )
+            })
+        }
+        SecretCommand::Rotate { name, from_env } => {
+            let value = read_secret_value(&name, from_env.as_deref())?;
+            let meta = pons_api::secret_rotate(&name, &value).map_err(|e| anyhow!(e))?;
+            out.print(&meta, || {
+                format!(
+                    "Rotated {} to v{}; agents still running with the old value show as stale in `pons secret list`",
+                    meta.name, meta.version
+                )
+            })
+        }
+        SecretCommand::ImportEnv {
+            path,
+            repo,
+            global,
+            replace,
+        } => {
+            let outcome = pons_api::secret_import_env(
+                cwd,
+                &path,
+                &pons_api::ScopeArgs { repo, global },
+                replace,
+            )
+            .map_err(|e| anyhow!(e))?;
+            out.print(&outcome, || {
+                let mut text = format!(
+                    "Imported {} secret(s) from {}: {}",
+                    outcome.imported.len(),
+                    outcome.file,
+                    outcome.imported.join(", ")
+                );
+                for s in &outcome.skipped {
+                    text.push_str(&format!("\n  skipped {} ({})", s.name, s.reason));
+                }
+                if outcome.replaced {
+                    text.push_str("\nThe file now holds pons-secret:<NAME> references instead of values.");
+                } else if !outcome.imported.is_empty() {
+                    text.push_str("\nThe file still holds the values. Run again with --replace to swap them for references.");
+                }
+                text
+            })
+        }
+        SecretCommand::Run { lane, command } => {
+            let lane = lane.or_else(|| current_lane(cwd));
+            let outcome = pons_api::secret_run(
+                cwd,
+                &command,
+                &pons_api::SecretRunOptions {
+                    lane,
+                    actor,
+                    capture: out.json,
+                    timeout: None,
+                },
+            )
+            .map_err(|e| anyhow!(e))?;
+            if out.json {
+                out.print(&outcome, String::new)?;
+            }
+            if !out.json && !outcome.missing.is_empty() {
+                eprintln!(
+                    "pons: no keychain value for {} (set it with `pons secret set`)",
+                    outcome.missing.join(", ")
+                );
+            }
+            if outcome.exit_code != Some(0) {
+                std::process::exit(outcome.exit_code.unwrap_or(1));
+            }
+            Ok(())
         }
     }
 }
@@ -2482,6 +2760,14 @@ mod tests {
             ("issue close", "pons_issue_close"),
             ("issue reopen", "pons_issue_reopen"),
             ("issue sync", "pons_issue_sync"),
+            ("secret set", "pons_secret_set"),
+            ("secret list", "pons_secret_list"),
+            ("secret rm", "pons_secret_remove"),
+            ("secret grant", "pons_secret_grant"),
+            ("secret revoke", "pons_secret_revoke"),
+            ("secret rotate", "pons_secret_rotate"),
+            ("secret import-env", "pons_secret_import_env"),
+            ("secret run", "pons_secret_run"),
             ("daemon install", "pons_daemon_install"),
             ("daemon uninstall", "pons_daemon_uninstall"),
             ("daemon status", "pons_daemon_status"),
