@@ -82,6 +82,10 @@ pub struct RepoConfig {
     /// locally and publish through pull requests (`pr`, see `pons publish`).
     #[serde(default, skip_serializing_if = "is_push")]
     pub land_via: LandVia,
+    /// Close a lane's linked issue when the lane lands (push mode; in PR
+    /// mode the pull request's `Closes #N` closes it on merge).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub close_issues_on_land: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -120,6 +124,7 @@ impl RepoConfig {
             lane_clone: true,
             lane_clone_skip: Vec::new(),
             land_via: LandVia::Push,
+            close_issues_on_land: true,
         }
     }
 

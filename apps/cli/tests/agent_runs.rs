@@ -382,3 +382,37 @@ fn ask_finds_the_code_and_the_change_behind_it() {
     );
     assert!(text.contains("cited: "), "{text}");
 }
+
+#[test]
+fn agent_started_from_an_issue_gets_the_issue_in_its_prompt() {
+    let env = Env::new(&[]);
+    let issue = env.json(
+        &[
+            "issue",
+            "new",
+            "-t",
+            "Speed up lane creation",
+            "-b",
+            "Cloning takes 3s on big repos.",
+            "-l",
+            "type: perf",
+        ],
+        &[],
+    );
+    let key = issue["key"].as_str().unwrap();
+    env.json(&["agent", "start", "speed", "--issue", key], &[]);
+    env.wait_for("speed");
+    let prompt = env.prompt(0);
+    assert!(
+        prompt.contains(&format!("Work on issue {key}: Speed up lane creation")),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Cloning takes 3s on big repos."),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Labels: type: perf"), "{prompt}");
+    let lane = env.json(&["lane", "show", "speed"], &[]);
+    assert_eq!(lane["intent"], "Speed up lane creation");
+    assert_eq!(lane["issue"]["key"], key);
+}

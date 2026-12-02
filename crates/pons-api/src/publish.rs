@@ -352,11 +352,10 @@ pub fn pr_text(landing: &UnpublishedLanding) -> (String, String) {
     (title, body)
 }
 
-/// The GitHub issue a landing's lane works on.
-// TODO(issues): lanes can't be linked to issues yet. When they can, return
-// the issue number here and the PR body gets `Closes #N`.
-fn linked_issue(_landing: &UnpublishedLanding) -> Option<u64> {
-    None
+/// The GitHub issue a landing's lane worked on (`pons lane new --issue`),
+/// once it's on GitHub.
+fn linked_issue(landing: &UnpublishedLanding) -> Option<u64> {
+    landing.issue
 }
 
 fn pr_number(url: &str) -> Result<u64, String> {
@@ -379,7 +378,17 @@ fn gh_program() -> String {
 
 /// Run `gh` in the repo (so it finds the GitHub repo from the git remote).
 async fn gh(root: &Path, args: Vec<String>) -> Result<String, String> {
+    gh_for(root, args, "publishing through pull requests").await
+}
+
+/// [`gh`], naming what needs it (`purpose`) if `gh` isn't installed.
+pub(crate) async fn gh_for(
+    root: &Path,
+    args: Vec<String>,
+    purpose: &str,
+) -> Result<String, String> {
     let root = root.to_owned();
+    let purpose = purpose.to_owned();
     let what = format!("gh {}", args.first().cloned().unwrap_or_default());
     tokio::task::spawn_blocking(move || {
         let program = gh_program();
@@ -392,9 +401,10 @@ async fn gh(root: &Path, args: Vec<String>) -> Result<String, String> {
             .output()
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    "publishing through pull requests needs the GitHub CLI: install `gh` \
-                     (https://cli.github.com) and run `gh auth login`"
-                        .to_owned()
+                    format!(
+                        "{purpose} needs the GitHub CLI: install `gh` \
+                         (https://cli.github.com) and run `gh auth login`"
+                    )
                 } else {
                     format!("running {program}: {e}")
                 }
@@ -569,6 +579,7 @@ mod tests {
             message: message.into(),
             state: PublishState::Unpublished,
             pr: None,
+            issue: None,
         }
     }
 
@@ -581,6 +592,17 @@ mod tests {
         assert_eq!(
             body,
             "More detail.\n\nPons-Change: abc\nPons-Lane: l\nPons-Actor: agent:claude"
+        );
+    }
+
+    #[test]
+    fn pr_text_closes_the_linked_issue() {
+        let mut l = landing("Add login\n\nMore detail.\n\nPons-Change: abc\nPons-Lane: l");
+        l.issue = Some(42);
+        let (_, body) = pr_text(&l);
+        assert_eq!(
+            body,
+            "More detail.\n\nCloses #42\n\nPons-Change: abc\nPons-Lane: l"
         );
     }
 

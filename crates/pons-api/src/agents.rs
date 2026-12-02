@@ -180,34 +180,106 @@ pub async fn agent_start_scoped(
     scope: &[String],
     exclusive: bool,
 ) -> Result<AgentRun, String> {
-    if task.trim().is_empty() {
-        return Err("give the agent a task".into());
+    agent_start_with(
+        repo,
+        &AgentStartOptions {
+            lane: lane.to_owned(),
+            task: task.to_owned(),
+            agent: agent.to_owned(),
+            model: model.map(str::to_owned),
+            scope: scope.to_vec(),
+            exclusive,
+            issue: None,
+        },
+    )
+    .await
+}
+
+/// Everything `pons agent start` takes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentStartOptions {
+    pub lane: String,
+    /// What the agent should do. May be empty with `issue`: the issue is the task.
+    pub task: String,
+    pub agent: String,
+    pub model: Option<String>,
+    pub scope: Vec<String>,
+    pub exclusive: bool,
+    /// The issue to work on (`#42`, `42` or `L3`). The lane is linked to it,
+    /// its title is the intent when there's no task, and the agent's prompt
+    /// gets the issue's title and body.
+    pub issue: Option<String>,
+}
+
+/// [`agent_start_scoped`], optionally from an issue.
+pub async fn agent_start_with(
+    repo: &Path,
+    options: &AgentStartOptions,
+) -> Result<AgentRun, String> {
+    let task = options.task.trim();
+    let issue: Option<pons_core::issues::Issue> = match &options.issue {
+        Some(i) => Some(crate::decode(
+            dispatch(repo, Request::IssueShow { issue: i.clone() }).await?,
+        )?),
+        None => None,
+    };
+    if task.is_empty() && issue.is_none() {
+        return Err("give the agent a task (or an issue to work on)".into());
     }
-    check_agent(agent)?;
+    check_agent(&options.agent)?;
+    let lane = options.lane.as_str();
+    let model = options.model.as_deref();
+    let intent = match &issue {
+        Some(i) if task.is_empty() => i.title.clone(),
+        _ => task.to_owned(),
+    };
     let view: pons_engine::LaneView = crate::decode(
         dispatch(
             repo,
             Request::LaneNew {
                 name: lane.to_owned(),
-                intent: task.trim().to_owned(),
-                actor: actor_for(agent, model),
+                intent: intent.clone(),
+                actor: actor_for(&options.agent, model),
                 thread: Some(format!("pons:agent/{lane}")),
-                scope: scope.to_vec(),
-                exclusive,
+                scope: options.scope.clone(),
+                exclusive: options.exclusive,
+                issue: issue.as_ref().map(|i| format!("L{}", i.id)),
             },
         )
         .await?,
     )?;
+    let body = match &issue {
+        Some(i) => issue_prompt(i, task),
+        None => task.to_owned(),
+    };
     spawn(
         &view,
         SpawnSpec {
-            prompt: lane_prompt(task.trim(), &view.lane.path, &lane_scope(&view)),
-            task: task.trim().to_owned(),
-            agent: agent.to_owned(),
+            prompt: lane_prompt(&body, &view.lane.path, &lane_scope(&view)),
+            task: intent,
+            agent: options.agent.clone(),
             model: model.map(str::to_owned),
             kind: "task".to_owned(),
         },
     )
+}
+
+/// The task text for an agent working on an issue.
+fn issue_prompt(issue: &pons_core::issues::Issue, task: &str) -> String {
+    let mut text = format!("Work on issue {}: {}", issue.key, issue.title);
+    if let Some(url) = &issue.url {
+        text.push_str(&format!(" ({url})"));
+    }
+    if !issue.labels.is_empty() {
+        text.push_str(&format!("\nLabels: {}", issue.labels.join(", ")));
+    }
+    if !issue.body.trim().is_empty() {
+        text.push_str(&format!("\n\n{}", issue.body.trim()));
+    }
+    if !task.is_empty() {
+        text.push_str(&format!("\n\nYour task: {task}"));
+    }
+    text
 }
 
 /// What to run in a lane.

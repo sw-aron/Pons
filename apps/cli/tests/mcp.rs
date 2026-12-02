@@ -150,6 +150,14 @@ fn agent_workflow_over_mcp() {
             "pons_fetch",
             "pons_files",
             "pons_init",
+            "pons_issue_close",
+            "pons_issue_comment",
+            "pons_issue_edit",
+            "pons_issue_list",
+            "pons_issue_new",
+            "pons_issue_reopen",
+            "pons_issue_show",
+            "pons_issue_sync",
             "pons_land",
             "pons_lane_clone",
             "pons_lane_describe",
@@ -221,6 +229,45 @@ fn agent_workflow_over_mcp() {
         message.contains("Pons-Thread: t3://thread/mcp-test"),
         "thread from env: {message}"
     );
+
+    // Issues: open one, pick it up in a lane, comment, close.
+    let (is_error, text) = mcp.call_tool(
+        "pons_issue_new",
+        json!({ "title": "Document the MCP tools", "body": "List them in the README.", "labels": ["type: chore"], "actor": "agent:claude@claude-opus-5-5" }),
+    );
+    assert!(!is_error, "{text}");
+    let issue: Value = serde_json::from_str(&text).unwrap();
+    let key = issue["key"].as_str().unwrap().to_owned();
+    assert_eq!(issue["author"], "agent:claude@claude-opus-5-5", "{text}");
+    let (is_error, text) = mcp.call_tool("pons_issue_list", json!({ "label": "type: chore" }));
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Document the MCP tools"), "{text}");
+    let (is_error, text) = mcp.call_tool(
+        "pons_lane_new",
+        json!({ "name": "docs", "issue": key, "actor": "agent:claude@claude-opus-5-5" }),
+    );
+    assert!(!is_error, "{text}");
+    let lane: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(lane["intent"], "Document the MCP tools", "{text}");
+    assert_eq!(lane["issue"]["key"], key.as_str(), "{text}");
+    let (is_error, text) = mcp.call_tool(
+        "pons_issue_comment",
+        json!({ "issue": key, "body": "starting" }),
+    );
+    assert!(!is_error, "{text}");
+    let (is_error, text) = mcp.call_tool(
+        "pons_issue_close",
+        json!({ "issue": key, "comment": "done elsewhere" }),
+    );
+    assert!(!is_error, "{text}");
+    let (is_error, text) = mcp.call_tool("pons_issue_show", json!({ "issue": key }));
+    assert!(!is_error, "{text}");
+    let issue: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(issue["state"], "closed", "{text}");
+    assert_eq!(issue["comments"].as_array().unwrap().len(), 2, "{text}");
+    let (is_error, text) = mcp.call_tool("pons_issue_reopen", json!({ "issue": key }));
+    assert!(!is_error, "{text}");
+    assert!(text.contains("\"open\""), "{text}");
 
     // Mistakes come back as tool errors the model can read, not protocol failures.
     let (is_error, text) = mcp.call_tool("pons_land", json!({ "lane": "missing" }));

@@ -106,6 +106,7 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
                 thread: Some("t3://thread/daemon".into()),
                 scope: Vec::new(),
                 exclusive: false,
+                issue: None,
             },
         )
         .await
@@ -202,6 +203,7 @@ async fn concurrent_clients_are_serialized_per_repo() {
                         thread: None,
                         scope: Vec::new(),
                         exclusive: false,
+                        issue: None,
                     },
                 )
                 .await
@@ -279,6 +281,7 @@ async fn undo_and_notes_through_the_daemon() {
                 thread: None,
                 scope: Vec::new(),
                 exclusive: false,
+                issue: None,
             },
         )
         .await
