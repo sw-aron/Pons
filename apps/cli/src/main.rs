@@ -124,6 +124,9 @@ enum Command {
     /// MCP servers, skills, agents, instructions and env keys across your
     /// config and every registered repo. Never shows secret values.
     Assets,
+    /// Start coding agents in their own lanes and watch them work.
+    #[command(subcommand)]
+    Agent(AgentCommand),
     /// Serve Pons to agents over MCP on stdin/stdout.
     Mcp,
     /// Manage ponsd, the background daemon.
@@ -160,6 +163,38 @@ enum LaneCommand {
     },
     /// Remove a lane and delete its working copy.
     Rm { name: String },
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// Create a lane for a task and start an agent on it in the background.
+    /// Review and land its work like any lane when it's done.
+    Start {
+        /// Name for the new lane.
+        lane: String,
+        /// What the agent should do. Also becomes the lane's intent.
+        #[arg(short, long)]
+        task: String,
+        /// "claude" or "codex".
+        #[arg(long, default_value = "claude")]
+        agent: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// List agents started in this repo (or everywhere with --all).
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show an agent's output so far.
+    Log {
+        lane: String,
+        /// How much of the end of the output to show, in KB.
+        #[arg(long, default_value_t = 64)]
+        kb: usize,
+    },
+    /// Stop a running agent. Its lane and edits stay.
+    Stop { lane: String },
 }
 
 #[derive(Subcommand)]
@@ -412,6 +447,58 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Assets => {
             let assets = pons_api::assets().map_err(|e| anyhow!(e))?;
             out.print(&assets, || render_assets(&assets))
+        }
+        Command::Agent(AgentCommand::Start {
+            lane,
+            task,
+            agent,
+            model,
+        }) => {
+            let run = pons_api::agent_start(&cwd, &lane, &task, &agent, model.as_deref())
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&run, || {
+                format!(
+                    "Started {} in lane {} (pid {})\n  watch: pons agent log {}\n  then:  pons review {}",
+                    run.agent, run.lane, run.pid, run.lane, run.lane
+                )
+            })
+        }
+        Command::Agent(AgentCommand::List { all }) => {
+            let runs = pons_api::agent_list(if all { None } else { Some(&cwd) })
+                .map_err(|e| anyhow!(e))?;
+            out.print(&runs, || {
+                if runs.is_empty() {
+                    return "No agents started yet. Try `pons agent start <lane> -t \"...\"`."
+                        .to_owned();
+                }
+                runs.iter()
+                    .map(|r| {
+                        let state = match (r.running, r.exit_code) {
+                            (true, _) => "running".to_owned(),
+                            (false, Some(0)) => "done".to_owned(),
+                            (false, Some(c)) => format!("exit {c}"),
+                            (false, None) => "stopped".to_owned(),
+                        };
+                        format!(
+                            "{:<16} {:<8} {:<8} {}",
+                            r.lane,
+                            r.agent,
+                            state,
+                            first_line(&r.task)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        Command::Agent(AgentCommand::Log { lane, kb }) => {
+            let log = pons_api::agent_log(&cwd, &lane, kb * 1024).map_err(|e| anyhow!(e))?;
+            out.print(&log, || log.output.clone())
+        }
+        Command::Agent(AgentCommand::Stop { lane }) => {
+            let run = pons_api::agent_stop(&cwd, &lane).map_err(|e| anyhow!(e))?;
+            out.print(&run, || format!("Stopped the agent in lane {}", run.lane))
         }
         Command::Mcp => mcp::serve(cwd).await,
         Command::Daemon(DaemonCommand::Install) => {
@@ -872,6 +959,10 @@ mod tests {
             ("repos add", "pons_repo_add"),
             ("repos rm", "pons_repo_remove"),
             ("assets", "pons_assets"),
+            ("agent start", "pons_agent_start"),
+            ("agent list", "pons_agents"),
+            ("agent log", "pons_agent_log"),
+            ("agent stop", "pons_agent_stop"),
             ("daemon install", "pons_daemon_install"),
             ("daemon uninstall", "pons_daemon_uninstall"),
             ("daemon status", "pons_daemon_status"),

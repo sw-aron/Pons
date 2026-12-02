@@ -6,6 +6,7 @@ members = [
     "crates/pons-api",
     "apps/cli",
     "apps/daemon",
+    "apps/desktop/src-tauri",
 ]
 
 [workspace.package]

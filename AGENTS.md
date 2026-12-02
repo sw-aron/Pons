@@ -8,7 +8,8 @@ spec in the same change when you change behavior or make a design decision.
 
 - `crates/` holds shared libraries: `pons-core` (types, config, SQLite
   metadata) and `pons-engine` (all VCS operations, built on jj-lib).
-- `apps/` holds things that ship: `cli` (`pons`), `daemon` (`ponsd`), `cloud`.
+- `apps/` holds things that ship: `cli` (`pons`), `daemon` (`ponsd`),
+  `desktop` (the Tauri app; its backend may only call `pons-api`), `cloud`.
 - `infra/` holds infrastructure code.
 
 Callers outside `pons-engine` must not use jj-lib directly. Go through

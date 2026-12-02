@@ -1,0 +1,282 @@
+// A repo: browse code (with who-wrote-this on every line), history of
+// landings, and the agents Pons has started here.
+
+import { useMemo, useState } from "react";
+import { api, actorLabel, isAgent, short, timeAgo, type AgentRun, type WhyHunk } from "../api";
+import type { Go } from "../App";
+import { Empty, ErrorBox, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { TopBar } from "./LaneView";
+
+export type RepoTab = "code" | "history" | "agents";
+
+export function RepoView(props: {
+  repo: string;
+  name: string;
+  tab: RepoTab;
+  go: Go;
+  agents: AgentRun[];
+  onRemoved: () => void;
+}) {
+  const { repo, name, tab, go, agents, onRemoved } = props;
+  const action = useAction();
+  const setTab = (t: RepoTab) => go({ kind: "repo", repo, tab: t });
+  const forget = () => {
+    if (!window.confirm(`Remove ${name} from Pons's list? Its files and lanes are untouched.`)) return;
+    void action.run("forget", async () => {
+      await api.repoRemove(repo);
+      onRemoved();
+    });
+  };
+  return (
+    <>
+      <TopBar title={name}>
+        <div className="tabs">
+          {(["code", "history", "agents"] as RepoTab[]).map((t) => (
+            <button key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
+              {t === "code" ? "Code" : t === "history" ? "History" : `Agents${agents.some((a) => a.running) ? " ●" : ""}`}
+            </button>
+          ))}
+        </div>
+        <span style={{ width: 8 }} />
+        <button className="btn small" onClick={() => go({ kind: "new", repo })}>New lane</button>
+        <button className="btn ghost small" onClick={() => api.reveal(repo)} title={repo}>Reveal</button>
+        <button className="btn ghost small" onClick={forget}>Forget</button>
+      </TopBar>
+      <ErrorBox error={action.error} />
+      <div className="content" style={{ overflow: tab === "code" ? "hidden" : "auto" }}>
+        {tab === "code" && <CodeTab repo={repo} />}
+        {tab === "history" && <HistoryTab repo={repo} />}
+        {tab === "agents" && <AgentsTab repo={repo} agents={agents} go={go} />}
+      </div>
+    </>
+  );
+}
+
+// ---------- code ----------
+
+interface TreeNode {
+  name: string;
+  path: string;
+  children: Map<string, TreeNode>;
+  file: boolean;
+}
+
+function buildTree(files: string[]): TreeNode {
+  const root: TreeNode = { name: "", path: "", children: new Map(), file: false };
+  for (const f of files) {
+    let node = root;
+    const parts = f.split("/");
+    parts.forEach((part, i) => {
+      const path = parts.slice(0, i + 1).join("/");
+      if (!node.children.has(part)) node.children.set(part, { name: part, path, children: new Map(), file: i === parts.length - 1 });
+      node = node.children.get(part)!;
+    });
+  }
+  return root;
+}
+
+function sorted(node: TreeNode): TreeNode[] {
+  return [...node.children.values()].sort((a, b) => (a.file === b.file ? a.name.localeCompare(b.name) : a.file ? 1 : -1));
+}
+
+function CodeTab({ repo }: { repo: string }) {
+  const lanes = usePoll(() => api.lanes(repo), [repo]);
+  const [rev, setRev] = useState<string>("");
+  const lane = rev || null;
+  const files = usePoll(() => api.files(repo, lane), [repo, rev]);
+  const [filter, setFilter] = useState("");
+  const [file, setFile] = useState<string | null>(null);
+  const [open, setOpen] = useState<Record<string, boolean>>({});
+
+  const shown = useMemo(() => {
+    const all = files.data?.files ?? [];
+    const q = filter.trim().toLowerCase();
+    return q ? all.filter((f) => f.toLowerCase().includes(q)) : all;
+  }, [files.data, filter]);
+  const tree = useMemo(() => buildTree(shown), [shown]);
+
+  const renderNode = (node: TreeNode, depth: number): React.ReactNode =>
+    sorted(node).map((child) => {
+      const expanded = filter.trim() !== "" || open[child.path] || depth === 0 && node.children.size === 1;
+      return (
+        <div key={child.path}>
+          <button
+            className={`tree-row ${file === child.path ? "active" : ""}`}
+            style={{ paddingLeft: 6 + depth * 12 }}
+            onClick={() => (child.file ? setFile(child.path) : setOpen({ ...open, [child.path]: !expanded }))}
+            title={child.path}
+          >
+            <span className="caret">{child.file ? "" : expanded ? "▾" : "▸"}</span>
+            <span className={child.file ? "" : "muted"}>{child.name}</span>
+          </button>
+          {!child.file && expanded && renderNode(child, depth + 1)}
+        </div>
+      );
+    });
+
+  return (
+    <div className="split">
+      <div className="tree">
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "2px 2px 8px" }}>
+          <select className="select" value={rev} onChange={(e) => { setRev(e.target.value); }} title="Which version to browse">
+            <option value="">trunk</option>
+            {(lanes.data ?? []).map((l) => <option key={l.name} value={l.name}>lane: {l.name}</option>)}
+          </select>
+          <input className="input" placeholder="Filter files" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        </div>
+        {files.loading && !files.data && <div className="faint" style={{ padding: 8 }}><Spinner /></div>}
+        <ErrorBox error={files.error} />
+        {renderNode(tree, 0)}
+      </div>
+      <div className="code-pane">
+        {file ? <FileWhy key={`${rev}/${file}`} repo={repo} path={file} lane={lane} /> : (
+          <Empty title="Pick a file">
+            <p>Every line shows which change wrote it, who (person or agent and model), and why.</p>
+          </Empty>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function FileWhy({ repo, path, lane }: { repo: string; path: string; lane: string | null }) {
+  const why = usePoll(() => api.why(repo, path, lane), [repo, path, lane]);
+  const [selected, setSelected] = useState<WhyHunk | null>(null);
+  if (why.error) return <div style={{ padding: 16 }}><ErrorBox error={why.error} /></div>;
+  if (!why.data) return <Empty title=""><Spinner /></Empty>;
+  return (
+    <>
+      {selected && (
+        <div className="card why-card">
+          <div className="card-body">
+            <div className="row">
+              <b className="grow">{selected.intent || "(no intent)"}</b>
+              <button className="icon-btn" onClick={() => setSelected(null)}>✕</button>
+            </div>
+            <div className="meta-row" style={{ marginTop: 6 }}>
+              <span className={`chip ${isAgent(selected.actor) ? "acc" : ""}`}>
+                {selected.actor ? actorLabel(selected.actor) : `${selected.author} (git author)`}
+              </span>
+              <span className="chip">{selected.source === "unlanded" ? "not landed yet" : selected.source === "landed" ? "landed with Pons" : "plain git commit"}</span>
+              {selected.lane && <span className="chip">lane {selected.lane}</span>}
+              {selected.thread && <span className="chip mono">{selected.thread}</span>}
+              <span className="chip mono">{short(selected.change_id ?? selected.commit_id, 10)}</span>
+              {selected.checks.map((c) => <span key={c} className="chip acc">✓ {c}</span>)}
+              <span className="faint small-text">{timeAgo(selected.author_time)}</span>
+            </div>
+          </div>
+        </div>
+      )}
+      <table className="blame">
+        <tbody>
+          {why.data.hunks.flatMap((h) =>
+            h.lines.map((text, i) => {
+              const line = h.start_line + i;
+              const isSel = selected === h;
+              return (
+                <tr key={line} className={`${i === 0 ? "first" : ""} ${isSel ? "selected" : ""}`}>
+                  <td className={`who ${isAgent(h.actor) ? "agent" : ""}`} onClick={() => setSelected(isSel ? null : h)}
+                    title={`${h.intent}\n${h.actor ?? h.author}`}>
+                    {i === 0 ? `${h.actor ? actorLabel(h.actor) : h.author} · ${h.intent}` : ""}
+                  </td>
+                  <td className="ln">{line}</td>
+                  <td className="code-cell">{text || " "}</td>
+                </tr>
+              );
+            }),
+          )}
+        </tbody>
+      </table>
+      {why.data.hunks.length === 0 && <Empty title="Empty file" />}
+    </>
+  );
+}
+
+// ---------- history ----------
+
+function HistoryTab({ repo }: { repo: string }) {
+  const log = usePoll(() => api.log(repo, 200), [repo], 10000);
+  if (log.error) return <div className="page"><ErrorBox error={log.error} /></div>;
+  if (!log.data) return <Empty title=""><Spinner /></Empty>;
+  if (!log.data.length) return <Empty title="Nothing landed yet"><p>Landed changes show up here with who made them and why.</p></Empty>;
+  return (
+    <div className="page">
+      <div className="list">
+        {log.data.map((l) => (
+          <div className="list-row" key={l.commit_id} style={{ alignItems: "flex-start" }}>
+            <span className={`dot ${isAgent(l.provenance.actor) ? "acc" : ""}`} style={{ marginTop: 6 }} />
+            <div className="grow">
+              <div style={{ fontWeight: 500 }}>{l.intent || "(no intent)"}</div>
+              <div className="row wrap small-text faint" style={{ marginTop: 3, gap: 10 }}>
+                <span>{actorLabel(l.provenance.actor)}</span>
+                <span>lane {l.lane}</span>
+                {l.provenance.thread && <span className="mono">{l.provenance.thread}</span>}
+              </div>
+            </div>
+            <span className="mono faint small-text">{short(l.commit_id, 10)}</span>
+            <span className="faint small-text" style={{ width: 64, textAlign: "right" }}>{timeAgo(l.landed_at)}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ---------- agents ----------
+
+function AgentsTab({ repo, agents, go }: { repo: string; agents: AgentRun[]; go: Go }) {
+  const lanes = usePoll(() => api.lanes(repo), [repo], 5000);
+  const viaMcp = (lanes.data ?? []).filter(
+    (l) => isAgent(l.provenance.actor) && !agents.some((a) => a.lane === l.name),
+  );
+  return (
+    <div className="page">
+      <div className="row" style={{ marginBottom: 12 }}>
+        <h3 className="section-title grow" style={{ margin: 0 }}>Started from Pons</h3>
+        <button className="btn primary small" onClick={() => go({ kind: "new", repo })}>Start an agent</button>
+      </div>
+      {agents.length === 0 ? (
+        <div className="faint">No agents started here yet.</div>
+      ) : (
+        <div className="list">
+          {agents.map((a) => (
+            <div className="list-row clickable" key={a.lane} onClick={() => go({ kind: "lane", repo, lane: a.lane })}>
+              {a.running ? <span className="dot pulse" /> : <StatusMark status={a.exit_code === 0 ? "pass" : "fail"} />}
+              <div className="grow">
+                <div className="ellipsis" style={{ fontWeight: 500 }}>{a.task}</div>
+                <div className="faint small-text">
+                  {a.agent}{a.model ? ` · ${a.model}` : ""} · lane {a.lane} ·{" "}
+                  {a.running ? "working" : a.exit_code === 0 ? "finished, ready for review" : a.exit_code === null ? "stopped" : `exited with ${a.exit_code}`}
+                </div>
+              </div>
+              <span className="faint small-text">{timeAgo(a.started_at)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <h3 className="section-title section">Agents working through MCP</h3>
+      {viaMcp.length === 0 ? (
+        <div className="faint">
+          None right now. Agents in Claude Code, Codex or T3 Code that use the <span className="mono">pons</span> MCP server show up here.
+        </div>
+      ) : (
+        <div className="list">
+          {viaMcp.map((l) => (
+            <div className="list-row clickable" key={l.name} onClick={() => go({ kind: "lane", repo, lane: l.name })}>
+              <span className="dot acc" />
+              <div className="grow">
+                <div className="ellipsis" style={{ fontWeight: 500 }}>{l.intent || l.name}</div>
+                <div className="faint small-text">
+                  {actorLabel(l.provenance.actor)} · lane {l.name} · {l.files.length} files
+                  {l.provenance.thread ? ` · ${l.provenance.thread}` : ""}
+                </div>
+              </div>
+              <span className="faint small-text">{timeAgo(l.created_at)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

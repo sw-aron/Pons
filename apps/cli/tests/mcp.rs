@@ -133,6 +133,10 @@ fn agent_workflow_over_mcp() {
     assert_eq!(
         names,
         [
+            "pons_agent_log",
+            "pons_agent_start",
+            "pons_agent_stop",
+            "pons_agents",
             "pons_assets",
             "pons_daemon_install",
             "pons_daemon_status",
@@ -310,4 +314,90 @@ fn cli_checks_and_why() {
     let why: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(why["hunks"][0]["intent"], "add notes");
     assert_eq!(why["hunks"][0]["checks"][0], "no-todo");
+}
+
+/// `pons agent start` runs the agent in its own lane, in the background.
+#[test]
+fn agents_run_in_their_own_lane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let socket = tmp.path().join("no-daemon.sock");
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // A stand-in for Claude Code: writes a file in its working directory.
+    std::fs::write(
+        bin.join("claude"),
+        "#!/bin/sh\nfor last; do :; done\necho \"task: $last\" | head -1\necho made > made-by-agent.txt\necho \"actor=$PONS_ACTOR\"\n",
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(bin.join("claude"))
+        .status()
+        .unwrap();
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "--quiet", "-m", "initial"]);
+
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_pons"))
+            .args(args)
+            .current_dir(&root)
+            .env("PONS_DAEMON", "off")
+            .env("PONS_SOCKET", &socket)
+            .env("PONS_HOME", &home)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pons {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    run(&["--json", "init", "--lanes-dir", "../lanes"]);
+    let repos = run(&["--json", "repos", "list"]);
+    assert_eq!(
+        repos.as_array().unwrap().len(),
+        1,
+        "init registers the repo"
+    );
+
+    let started = run(&["--json", "agent", "start", "helper", "-t", "write a file"]);
+    assert_eq!(started["running"], true);
+    let mut done = Value::Null;
+    for _ in 0..100 {
+        let runs = run(&["--json", "agent", "list"]);
+        if runs[0]["running"] == false {
+            done = runs[0].clone();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(done["exit_code"], 0, "{done}");
+    let log = run(&["--json", "agent", "log", "helper"]);
+    assert!(
+        log["output"]
+            .as_str()
+            .unwrap()
+            .contains("actor=agent:claude"),
+        "{log}"
+    );
+
+    let review = run(&["--json", "review", "helper"]);
+    assert_eq!(review["intent"], "write a file");
+    assert_eq!(review["files"][0]["path"], "made-by-agent.txt", "{review}");
+    let files = run(&["--json", "files", "helper"]);
+    assert!(
+        files["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "made-by-agent.txt")
+    );
 }

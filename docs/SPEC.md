@@ -97,6 +97,7 @@ crates/pons-engine   repos, lanes, snapshots, landing (jj-lib + git backend)
 crates/pons-api      the request type shared by CLI, daemon and MCP; the client
 apps/cli             `pons` binary, including `pons mcp`
 apps/daemon          `ponsd` binary
+apps/desktop         the Pons app (Tauri: Rust backend + React/TypeScript)
 apps/cloud           cloud tier, same API as ponsd (milestone 5)
 infra/terraform      infrastructure for the cloud tier (milestone 5)
 docs/                this spec and design notes
@@ -202,6 +203,8 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Review a change | `pons review [lane] [--stat]` | `pons_review` |
 | Run checks | `pons test [lane]` | `pons_test` |
 | List files | `pons files [lane] [--trunk]` | `pons_files` |
+| Start an agent in a new lane | `pons agent start <lane> -t <task> [--agent claude\|codex] [--model]` | `pons_agent_start` |
+| Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
 | Known repos | `pons repos list\|add\|rm` | `pons_repos`, `pons_repo_add`, `pons_repo_remove` |
 | Shared-assets inventory | `pons assets` | `pons_assets` |
 | Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
@@ -422,6 +425,19 @@ landed together.
 with flowform-style orchestration, replacing VS Code, GitHub Desktop and T3
 Code for daily work. Built with Tauri (`apps/desktop`): a Rust backend that
 links `pons-api` and talks to `ponsd`, and a React + TypeScript frontend.
+
+An early version exists already (started alongside M3):
+- a sidebar of projects with their lanes (like T3 Code's threads)
+- a lane view with intent, diff, checks, and sync, test and land
+- a code browser with who-wrote-this on every line
+- history
+- starting Claude or Codex in its own lane (`pons agent start`) and following
+  its output
+- a shared-assets inventory
+
+Its look is two colors (gray and blue) and mimics T3 Code until a custom
+design pass. Editing files, chat with agents, and sharing assets between
+projects come later.
 
 ## Decisions log
 

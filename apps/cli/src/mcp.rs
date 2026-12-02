@@ -119,6 +119,25 @@ pub struct RepoAddArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentStartArgs {
+    /// Name for the new lane the agent works in.
+    pub lane: String,
+    /// What the agent should do; also the lane's intent.
+    pub task: String,
+    /// "claude" (default) or "codex".
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentListArgs {
+    /// Limit to this repo (any path inside it). Omit for all repos.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct RepoRemoveArgs {
     /// The repo's path, as listed by pons_repos.
     pub path: String,
@@ -373,6 +392,51 @@ skills, agent definitions, instruction files (AGENTS.md, CLAUDE.md) and .env var
         Parameters(_): Parameters<NoArgs>,
     ) -> Result<CallToolResult, McpError> {
         Self::reply(pons_api::assets())
+    }
+
+    #[tool(
+        description = "Start a coding agent (Claude Code or Codex, non-interactive) in a new lane on a task, in the background. \
+Use it to delegate work in parallel; check on it with pons_agents / pons_agent_log, then pons_review and pons_land."
+    )]
+    async fn pons_agent_start(
+        &self,
+        Parameters(args): Parameters<AgentStartArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let agent = args.agent.unwrap_or_else(|| "claude".to_owned());
+        Self::reply(
+            pons_api::agent_start(&repo, &args.lane, &args.task, &agent, args.model.as_deref())
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "List coding agents started by Pons, with their lane, task and whether they're still running."
+    )]
+    async fn pons_agents(
+        &self,
+        Parameters(args): Parameters<AgentListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = args.repo.map(|r| self.default_repo.join(r));
+        Self::reply(pons_api::agent_list(repo.as_deref()))
+    }
+
+    #[tool(description = "Show the end of a Pons-started agent's output (up to 64 KB).")]
+    async fn pons_agent_log(
+        &self,
+        Parameters(args): Parameters<LaneArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::agent_log(&repo, &args.lane, 64 * 1024))
+    }
+
+    #[tool(description = "Stop a running Pons-started agent. Its lane and edits stay.")]
+    async fn pons_agent_stop(
+        &self,
+        Parameters(args): Parameters<LaneArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::agent_stop(&repo, &args.lane))
     }
 
     #[tool(

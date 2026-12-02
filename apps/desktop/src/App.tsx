@@ -1,0 +1,188 @@
+import { useEffect, useState } from "react";
+import { api, inTauri, isAgent, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
+import { Logo, usePoll } from "./ui";
+import { LaneView } from "./views/LaneView";
+import { NewLane } from "./views/NewLane";
+import { RepoView, type RepoTab } from "./views/RepoView";
+import { AssetsView } from "./views/AssetsView";
+import { AddRepo } from "./views/AddRepo";
+
+export type Route =
+  | { kind: "lane"; repo: string; lane: string }
+  | { kind: "new"; repo: string }
+  | { kind: "repo"; repo: string; tab: RepoTab }
+  | { kind: "assets" }
+  | { kind: "add" };
+
+function loadRoute(): Route | null {
+  try {
+    const saved = localStorage.getItem("pons.route");
+    return saved ? (JSON.parse(saved) as Route) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function App() {
+  const repos = usePoll(() => api.repos(), [], 15000);
+  const agents = usePoll(() => api.agents(null), [], 4000);
+  const daemon = usePoll(() => api.daemon(), [], 10000);
+  const [route, setRoute] = useState<Route | null>(loadRoute);
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    try {
+      if (route) localStorage.setItem("pons.route", JSON.stringify(route));
+    } catch {
+      /* storage can be unavailable; the route just isn't remembered */
+    }
+  }, [route]);
+
+  // Start somewhere useful once repos load.
+  useEffect(() => {
+    if (!repos.data) return;
+    const known = (path: string) => repos.data!.some((r) => r.path === path);
+    if (!route || ("repo" in route && !known(route.repo))) {
+      setRoute(repos.data.length ? { kind: "repo", repo: repos.data[0].path, tab: "code" } : { kind: "add" });
+    }
+  }, [repos.data]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const go = (r: Route) => setRoute(r);
+  const runningLanes = new Set(
+    (agents.data ?? []).filter((a) => a.running).map((a) => `${a.repo}\n${a.lane}`),
+  );
+
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <div className="side-top">
+          <Logo />
+          <span>Pons</span>
+          {!inTauri && <span className="chip" title="Running in a browser with a sample repo">preview</span>}
+        </div>
+        <div className="side-scroll">
+          <div className="side-label">
+            <span>Projects</span>
+            <button className="icon-btn" title="Add a repo" onClick={() => go({ kind: "add" })}>＋</button>
+          </div>
+          {(repos.data ?? []).map((repo) => (
+            <RepoGroup
+              key={repo.path}
+              repo={repo}
+              route={route}
+              go={go}
+              collapsed={!!collapsed[repo.path]}
+              toggle={() => setCollapsed({ ...collapsed, [repo.path]: !collapsed[repo.path] })}
+              running={runningLanes}
+            />
+          ))}
+          {repos.error && <div className="side-sub faint">{repos.error}</div>}
+        </div>
+        <div className="side-bottom">
+          <button
+            className={`side-item ${route?.kind === "assets" ? "active" : ""}`}
+            onClick={() => go({ kind: "assets" })}
+          >
+            <span className="faint">◇</span>
+            <span className="grow">Shared assets</span>
+          </button>
+          <div
+            className="side-item"
+            title={daemon.data?.running ? `ponsd ${daemon.data.info?.version ?? ""} at ${daemon.data.socket}` : "Without ponsd, Pons runs each request in-process. Start it with `pons daemon install`."}
+          >
+            <span className={`dot ${daemon.data?.running ? "acc" : ""}`} />
+            <span className="grow faint small-text">
+              {daemon.data?.running ? "Daemon running" : "Daemon off (running in-process)"}
+            </span>
+          </div>
+        </div>
+      </aside>
+      <main className="main">
+        {route?.kind === "lane" && (
+          <LaneView key={`${route.repo}/${route.lane}`} repo={route.repo} lane={route.lane} go={go}
+            agent={(agents.data ?? []).find((a) => a.repo === route.repo && a.lane === route.lane) ?? null}
+            onAgentsChanged={agents.reload} />
+        )}
+        {route?.kind === "new" && (
+          <NewLane key={route.repo} repo={route.repo} go={go} onAgentsChanged={agents.reload} />
+        )}
+        {route?.kind === "repo" && (
+          <RepoView key={route.repo} repo={route.repo} tab={route.tab} go={go}
+            name={repos.data?.find((r) => r.path === route.repo)?.name ?? route.repo}
+            agents={(agents.data ?? []).filter((a) => a.repo === route.repo)}
+            onRemoved={() => { void repos.reload(); setRoute(null); }} />
+        )}
+        {route?.kind === "assets" && <AssetsView />}
+        {route?.kind === "add" && (
+          <AddRepo onAdded={async (repo) => { await repos.reload(); go({ kind: "repo", repo, tab: "code" }); }} />
+        )}
+      </main>
+    </div>
+  );
+}
+
+function RepoGroup(props: {
+  repo: RepoEntry;
+  route: Route | null;
+  go: (r: Route) => void;
+  collapsed: boolean;
+  toggle: () => void;
+  running: Set<string>;
+}) {
+  const { repo, route, go, collapsed, toggle, running } = props;
+  const lanes = usePoll(() => api.lanes(repo.path), [repo.path], 4000);
+  const here = route && "repo" in route && route.repo === repo.path;
+  const open = (lanes.data ?? []).filter((l: Lane) => l.status !== "abandoned");
+  return (
+    <div style={{ marginBottom: 6 }}>
+      <button
+        className={`side-item repo-row ${here && route?.kind === "repo" ? "active" : ""}`}
+        onClick={() => go({ kind: "repo", repo: repo.path, tab: route?.kind === "repo" ? route.tab : "code" })}
+        title={repo.path}
+      >
+        <span className="faint" onClick={(e) => { e.stopPropagation(); toggle(); }} style={{ width: 10 }}>
+          {collapsed ? "▸" : "▾"}
+        </span>
+        <span className="grow">{repo.name}</span>
+        <span
+          className="icon-btn"
+          title="New lane"
+          onClick={(e) => { e.stopPropagation(); go({ kind: "new", repo: repo.path }); }}
+        >
+          ＋
+        </span>
+      </button>
+      {!collapsed && (
+        <>
+          {lanes.error && <div className="side-sub faint ellipsis" title={lanes.error}>Can't open: {lanes.error}</div>}
+          {open.map((lane) => {
+            const active = route?.kind === "lane" && route.repo === repo.path && route.lane === lane.name;
+            const busy = running.has(`${repo.path}\n${lane.name}`);
+            return (
+              <button
+                key={lane.name}
+                className={`side-item lane-row ${active ? "active" : ""}`}
+                onClick={() => go({ kind: "lane", repo: repo.path, lane: lane.name })}
+                title={lane.intent || lane.name}
+              >
+                {busy ? <span className="dot pulse" /> : <span className={`dot ${isAgent(lane.provenance.actor) ? "acc" : ""}`} style={{ opacity: busy ? 1 : 0.5 }} />}
+                <span className="grow">{lane.intent || lane.name}</span>
+                <span className="meta">
+                  {lane.has_conflict ? "conflict" : lane.files.length ? `${lane.files.length}` : ""}
+                </span>
+              </button>
+            );
+          })}
+          {lanes.data && open.length === 0 && (
+            <button className="side-item lane-row faint" onClick={() => go({ kind: "new", repo: repo.path })}>
+              <span className="grow">No lanes yet. Start one</span>
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+export type Go = (r: Route) => void;
+export type { AgentRun };

@@ -10,7 +10,11 @@
 //! Wire format: newline-delimited JSON. Each line from the client is an
 //! [`Envelope`]; each line back is a [`Reply`] with the same `id`.
 
+mod agents;
+
 use std::path::{Path, PathBuf};
+
+pub use agents::{AgentLog, AgentRun, agent_list, agent_log, agent_start, agent_stop};
 
 use pons_core::{Actor, CheckResult, Provenance};
 use pons_engine::{CheckPlan, PonsRepo, TestOutcome};

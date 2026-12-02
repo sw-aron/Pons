@@ -1,0 +1,24 @@
+[package]
+name = "pons-desktop"
+description = "The Pons app: source control, code, agents and shared assets in one window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pons-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+pons-api.workspace = true
+pons-core.workspace = true
+pons-engine.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.13", features = [] }
+tokio = { workspace = true, features = ["net"] }
