@@ -24,6 +24,13 @@ Check an item off when it ships.
   earlier run on the same empty version still showed (the agent's "nothing to
   test" fail), which reads like a current failure. Show results only when the
   lane has changes, or label them with when they ran.
+- [ ] **Tell projects with the same name apart.** Two repos both named "repo"
+  (/tmp/m3/repo and /tmp/pons-m4/repo) looked identical in the sidebar. Show
+  the parent folder (e.g. "repo · pons-m4") when names clash, and the full
+  path on hover.
+- [ ] **Make "no remote" useful.** The chip hides the authority switch and the
+  Fetch/Push buttons, so they seemed missing. Say what's going on ("No git
+  remote: Fetch and Push need one") and offer a way to add a remote.
 
 ## Done
 
