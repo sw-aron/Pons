@@ -90,6 +90,9 @@ const MIGRATIONS: &[&str] = &[
     // v5: agent runs (cost per lane), keyed on the change they worked on
     // (idempotent; see V5_TABLES).
     V5_TABLES,
+    // v6: issues, synced with GitHub Issues, and their links to lanes and
+    // landings (idempotent; see V6_TABLES).
+    V6_TABLES,
 ];
 
 /// Schema v4. Also run on every open (it only creates what's missing), so a
@@ -134,6 +137,45 @@ const V5_TABLES: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
     CREATE INDEX IF NOT EXISTS agent_runs_change ON agent_runs(change_id);
     CREATE INDEX IF NOT EXISTS agent_runs_started ON agent_runs(started_at);";
 
+/// Schema v6. Like [`V4_TABLES`], also run on every open.
+const V6_TABLES: &str = "CREATE TABLE IF NOT EXISTS issues (
+        id          INTEGER PRIMARY KEY,
+        number      INTEGER UNIQUE,
+        url         TEXT,
+        title       TEXT NOT NULL,
+        body        TEXT NOT NULL,
+        state       TEXT NOT NULL,
+        labels      TEXT NOT NULL,
+        milestone   TEXT,
+        assignee    TEXT,
+        author      TEXT NOT NULL,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL,
+        field_times TEXT NOT NULL,
+        base        TEXT
+    );
+    CREATE TABLE IF NOT EXISTS issue_comments (
+        id          INTEGER PRIMARY KEY,
+        issue_id    INTEGER NOT NULL,
+        url         TEXT UNIQUE,
+        author      TEXT NOT NULL,
+        body        TEXT NOT NULL,
+        created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS issue_comments_issue ON issue_comments(issue_id);
+    CREATE TABLE IF NOT EXISTS lane_issues (
+        lane        TEXT PRIMARY KEY,
+        issue_id    INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS landing_issues (
+        change_id   TEXT PRIMARY KEY,
+        issue_id    INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS issue_sync (
+        key         TEXT PRIMARY KEY,
+        value       TEXT NOT NULL
+    );";
+
 #[derive(Debug, thiserror::Error)]
 pub enum MetaError {
     #[error("metadata database: {0}")]
@@ -147,7 +189,7 @@ pub enum MetaError {
 }
 
 pub struct MetaStore {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl MetaStore {
@@ -184,6 +226,9 @@ impl MetaStore {
         }
         if MIGRATIONS.len() >= 5 {
             self.conn.execute_batch(V5_TABLES)?;
+        }
+        if MIGRATIONS.len() >= 6 {
+            self.conn.execute_batch(V6_TABLES)?;
         }
         Ok(())
     }

@@ -55,8 +55,12 @@ pub struct OptionalLaneArg {
 pub struct LaneNewArgs {
     /// Short lane name: letters, digits, '-', '_' or '.'.
     pub name: String,
-    /// What this change is for, in one line. Becomes the commit message.
-    pub intent: String,
+    /// What this change is for, in one line. Becomes the commit message. May be omitted with
+    /// `issue`: the issue's title is the intent.
+    pub intent: Option<String>,
+    /// The issue this lane works on ("42", "#42" or "L3", from pons_issue_list). Landing the lane
+    /// comments on the issue (and closes it in push mode).
+    pub issue: Option<String>,
     /// Who is working: agent:<name>@<model>, e.g. agent:claude@claude-opus-5-5.
     /// Defaults to $PONS_ACTOR, else agent:unknown.
     pub actor: Option<String>,
@@ -200,8 +204,11 @@ pub struct RepoAddArgs {
 pub struct AgentStartArgs {
     /// Name for the new lane the agent works in.
     pub lane: String,
-    /// What the agent should do; also the lane's intent.
-    pub task: String,
+    /// What the agent should do; also the lane's intent. May be omitted with `issue`.
+    pub task: Option<String>,
+    /// Work on this issue ("42", "#42" or "L3"): the agent's prompt gets its title and body,
+    /// and the lane is linked to it.
+    pub issue: Option<String>,
     /// "claude" (default) or "codex".
     pub agent: Option<String>,
     pub model: Option<String>,
@@ -294,6 +301,82 @@ pub struct QueueAddArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct IssueNewArgs {
+    pub title: String,
+    /// Markdown body: what and why.
+    pub body: Option<String>,
+    /// Labels, e.g. ["P1: high", "area: engine"].
+    pub labels: Option<Vec<String>>,
+    pub milestone: Option<String>,
+    /// GitHub login to assign.
+    pub assignee: Option<String>,
+    /// Who opens it: agent:<name>@<model>. Defaults to $PONS_ACTOR, else agent:unknown.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct IssueListArgs {
+    /// "open" (default), "closed" or "all".
+    pub state: Option<String>,
+    /// Only issues with this label.
+    pub label: Option<String>,
+    /// Only issues in this milestone.
+    pub milestone: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct IssueArg {
+    /// "42" or "#42" (GitHub number) or "L3" (local issue not on GitHub yet).
+    pub issue: String,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct IssueEditArgs {
+    /// "42", "#42" or "L3".
+    pub issue: String,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub add_labels: Option<Vec<String>>,
+    pub remove_labels: Option<Vec<String>>,
+    /// Set the milestone ("" removes it).
+    pub milestone: Option<String>,
+    /// Set the assignee ("" removes it).
+    pub assignee: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct IssueCommentArgs {
+    /// "42", "#42" or "L3".
+    pub issue: String,
+    /// The comment (markdown).
+    pub body: String,
+    /// Who is commenting: agent:<name>@<model>. Defaults to $PONS_ACTOR, else agent:unknown.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct IssueCloseArgs {
+    /// "42", "#42" or "L3".
+    pub issue: String,
+    /// Optional closing comment, e.g. why or what fixed it.
+    pub comment: Option<String>,
+    /// Who is closing: agent:<name>@<model>. Defaults to $PONS_ACTOR, else agent:unknown.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct LogArgs {
     /// How many landings to return (default 20).
     pub limit: Option<usize>,
@@ -368,11 +451,12 @@ Returns the lane's path; do all edits there."
             args.repo,
             Request::LaneNew {
                 name: args.name,
-                intent: args.intent,
+                intent: args.intent.unwrap_or_default(),
                 actor,
                 thread,
                 scope: args.scope.unwrap_or_default(),
                 exclusive: args.exclusive.unwrap_or(false),
+                issue: args.issue,
             },
         )
         .await
@@ -489,18 +573,31 @@ If the repo requires checks, landing without passing checks is refused."
                 model: args.model,
             };
             let fix = (args.fix == Some(true)).then_some(&options);
-            return Self::reply(
-                pons_api::land_tested_with(&repo, &args.lane, &allow_secrets, fix).await,
-            );
+            let result = pons_api::land_tested_with(&repo, &args.lane, &allow_secrets, fix).await;
+            if let Ok(Some(landed)) = result.as_ref().map(|r| r.land.as_ref()) {
+                let _ = pons_api::sync_landed_issue(&repo, landed).await;
+            }
+            return Self::reply(result);
         }
-        self.run(
-            args.repo,
+        let repo = self.repo(args.repo);
+        let result = dispatch(
+            &repo,
             Request::Land {
                 lane: args.lane,
                 allow_secrets,
             },
         )
-        .await
+        .await;
+        // A linked issue gets its landing comment (and close) on GitHub now
+        // if possible; otherwise the next pons_issue_sync sends it.
+        if let Ok(landed) = result
+            .as_ref()
+            .map(|v| serde_json::from_value::<pons_engine::LandOutcome>(v.clone()))
+            && let Ok(landed) = landed
+        {
+            let _ = pons_api::sync_landed_issue(&repo, &landed).await;
+        }
+        Self::reply(result)
     }
 
     #[tool(
@@ -792,14 +889,17 @@ Use it to delegate work in parallel; check on it with pons_agents / pons_agent_l
         let repo = self.repo(args.repo);
         let agent = args.agent.unwrap_or_else(|| "claude".to_owned());
         Self::reply(
-            pons_api::agent_start_scoped(
+            pons_api::agent_start_with(
                 &repo,
-                &args.lane,
-                &args.task,
-                &agent,
-                args.model.as_deref(),
-                &args.scope.unwrap_or_default(),
-                args.exclusive.unwrap_or(false),
+                &pons_api::AgentStartOptions {
+                    lane: args.lane,
+                    task: args.task.unwrap_or_default(),
+                    agent,
+                    model: args.model,
+                    scope: args.scope.unwrap_or_default(),
+                    exclusive: args.exclusive.unwrap_or(false),
+                    issue: args.issue,
+                },
             )
             .await,
         )
@@ -1000,6 +1100,171 @@ on APFS/btrfs/XFS, including ignored build output so builds start warm; other fi
     }
 
     #[tool(
+        description = "Open an issue in the repo's Pons issues (the why before the work). It's local (key L<n>) until \
+pons_issue_sync creates it on GitHub (key #<number>)."
+    )]
+    async fn pons_issue_new(
+        &self,
+        Parameters(args): Parameters<IssueNewArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let author = agent_actor(args.actor)?;
+        self.run(
+            args.repo,
+            Request::IssueNew {
+                title: args.title,
+                body: args.body.unwrap_or_default(),
+                labels: args.labels.unwrap_or_default(),
+                milestone: args.milestone,
+                assignee: args.assignee,
+                author,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List issues (open by default) with labels, milestone and comments, to pick work up. \
+Run pons_issue_sync first for GitHub's latest. Start work on one with pons_lane_new issue=<key> (or pons_agent_start issue=<key>)."
+    )]
+    async fn pons_issue_list(
+        &self,
+        Parameters(args): Parameters<IssueListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let state = match args.state.as_deref() {
+            None | Some("open") => Some(pons_core::issues::IssueState::Open),
+            Some("closed") => Some(pons_core::issues::IssueState::Closed),
+            Some("all") => None,
+            Some(other) => {
+                return Err(McpError::invalid_params(
+                    format!("state must be \"open\", \"closed\" or \"all\", not {other:?}"),
+                    None,
+                ));
+            }
+        };
+        self.run(
+            args.repo,
+            Request::IssueList {
+                state,
+                label: args.label,
+                milestone: args.milestone,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Show one issue: title, body, state, labels, milestone, assignee and comments."
+    )]
+    async fn pons_issue_show(
+        &self,
+        Parameters(args): Parameters<IssueArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::IssueShow { issue: args.issue })
+            .await
+    }
+
+    #[tool(
+        description = "Change an issue's title, body, labels, milestone or assignee (locally; pons_issue_sync sends it to GitHub)."
+    )]
+    async fn pons_issue_edit(
+        &self,
+        Parameters(args): Parameters<IssueEditArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::IssueEdit {
+                issue: args.issue,
+                edit: pons_engine::IssueEdit {
+                    title: args.title,
+                    body: args.body,
+                    add_labels: args.add_labels.unwrap_or_default(),
+                    remove_labels: args.remove_labels.unwrap_or_default(),
+                    milestone: args.milestone,
+                    assignee: args.assignee,
+                    state: None,
+                },
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Comment on an issue, e.g. progress or a question (locally; pons_issue_sync sends it to GitHub)."
+    )]
+    async fn pons_issue_comment(
+        &self,
+        Parameters(args): Parameters<IssueCommentArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let author = agent_actor(args.actor)?;
+        self.run(
+            args.repo,
+            Request::IssueComment {
+                issue: args.issue,
+                body: args.body,
+                author,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Close an issue, with an optional closing comment. Landing a lane linked to the issue already closes it in push mode."
+    )]
+    async fn pons_issue_close(
+        &self,
+        Parameters(args): Parameters<IssueCloseArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        if let Some(body) = args.comment {
+            let author = agent_actor(args.actor)?;
+            if let Err(e) = dispatch(
+                &repo,
+                Request::IssueComment {
+                    issue: args.issue.clone(),
+                    body,
+                    author,
+                },
+            )
+            .await
+            {
+                return Self::reply::<()>(Err(e));
+            }
+        }
+        Self::reply(
+            dispatch(
+                &repo,
+                issue_state(args.issue, pons_core::issues::IssueState::Closed),
+            )
+            .await,
+        )
+    }
+
+    #[tool(description = "Reopen a closed issue.")]
+    async fn pons_issue_reopen(
+        &self,
+        Parameters(args): Parameters<IssueArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            issue_state(args.issue, pons_core::issues::IssueState::Open),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Sync issues both ways with GitHub Issues (through the gh CLI): pull all issues with labels, milestone and comments; \
+create local-only issues on GitHub; push local edits, comments and closes. A field changed on both sides goes to the later writer; \
+nothing is deleted."
+    )]
+    async fn pons_issue_sync(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::issue_sync(&repo).await)
+    }
+
+    #[tool(
         description = "Recent landings on trunk with who made them (actor, model), why (intent), the conversation thread, \
 and what the agent runs on each cost (runs: tokens, USD, time)."
     )]
@@ -1025,8 +1290,32 @@ with pons_note (what's done, what's next, gotchas). pons_undo backs a lane out o
 ask pons_why who wrote it and why (or pons_ask with a question). Edits are captured \
 automatically; there is no add or commit step. If landing reports a conflict, fix the files marked \
 with <<<<<<< ======= >>>>>>> in the lane and land again. Pass your identity as actor \
-(agent:<name>@<model>) and your conversation link as thread so changes record who made them.")]
+(agent:<name>@<model>) and your conversation link as thread so changes record who made them. \
+Issues (synced with GitHub by pons_issue_sync) say what to work on: pick one from pons_issue_list and start with \
+pons_lane_new issue=<key> (its title becomes the intent); landing comments on and closes it.")]
 impl ServerHandler for PonsMcp {}
+
+/// The actor for issue writes: the argument, else $PONS_ACTOR, else agent:unknown.
+fn agent_actor(actor: Option<String>) -> Result<String, McpError> {
+    let actor = actor
+        .or_else(|| std::env::var("PONS_ACTOR").ok())
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or_else(|| "agent:unknown".to_owned());
+    actor
+        .parse::<Actor>()
+        .map(|a| a.to_string())
+        .map_err(|e| McpError::invalid_params(e.0, None))
+}
+
+fn issue_state(issue: String, state: pons_core::issues::IssueState) -> Request {
+    Request::IssueEdit {
+        issue,
+        edit: pons_engine::IssueEdit {
+            state: Some(state),
+            ..Default::default()
+        },
+    }
+}
 
 /// Names of all MCP tools, for the CLI/MCP parity test.
 #[cfg(test)]

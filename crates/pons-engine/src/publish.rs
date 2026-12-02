@@ -97,6 +97,10 @@ pub struct UnpublishedLanding {
     pub state: PublishState,
     #[serde(default)]
     pub pr: Option<PrRecord>,
+    /// The GitHub issue the landing's lane worked on; the pull request
+    /// body gets `Closes #N`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +255,7 @@ impl PonsRepo {
             };
             let pr = file.prs.get(&change_id).cloned();
             let state = pr.as_ref().map_or(PublishState::Unpublished, |p| p.state);
+            let issue = self.landing_issue_number(&change_id)?;
             landings.push(UnpublishedLanding {
                 change_id,
                 lane,
@@ -259,6 +264,7 @@ impl PonsRepo {
                 message: message.trim_end().to_owned(),
                 state,
                 pr,
+                issue,
             });
         }
         let config = self.config();

@@ -69,6 +69,17 @@ pons publish --wait           # one PR per landing, squash-merged when CI passes
 pons publish --status         # what's waiting: no PR yet, waiting on CI, failed
 ```
 
+Issues live in the repo, work offline, and sync both ways with GitHub Issues:
+
+```sh
+pons issue sync                          # pull GitHub's issues, push local ones (needs `gh`)
+pons issue new -t "Retry token refresh" -l "P1: high"   # L4 until synced, then #43
+pons issue list --label "area: engine"
+pons lane new retry --issue 43           # the issue's title is the intent
+pons agent start parser --issue 42       # the agent gets the issue's body as its task
+pons land retry                          # comments "Landed in <commit>" and closes #43
+```
+
 ## Agents (MCP)
 
 ```sh

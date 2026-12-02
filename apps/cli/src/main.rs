@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use pons_api::TestedLanding;
 use pons_api::{Request, dispatch};
+use pons_core::issues::{Issue, IssueRef, IssueState};
 use pons_core::{Actor, CheckStatus, HandoffNote, QueueEntry, QueueStatus};
 use pons_engine::{
     CheckpointList, LandOutcome, LaneView, ScanOutcome, SnapshotOutcome, SyncOutcome, TestOutcome,
@@ -114,6 +115,11 @@ enum Command {
     /// The landing queue: lanes land one at a time (sync, test, land, next).
     #[command(subcommand)]
     Queue(QueueCommand),
+    /// Issues: the why before the work. Stored in the repo, work offline,
+    /// and sync both ways with GitHub Issues (`pons issue sync`). Local
+    /// issues show as `L3` until synced, then as `#42`.
+    #[command(subcommand)]
+    Issue(IssueCommand),
     /// Show which change wrote each line of a file: who (human or agent, which
     /// model), why (the intent) and from which conversation.
     ///
@@ -306,8 +312,13 @@ enum LaneCommand {
     New {
         name: String,
         /// What this change is for. Becomes the commit message.
-        #[arg(short, long)]
-        intent: String,
+        #[arg(short, long, required_unless_present = "issue")]
+        intent: Option<String>,
+        /// The issue this lane works on (`42`, `#42` or `L3`). Without
+        /// --intent, its title is the intent. Landing the lane comments on
+        /// the issue (and closes it, in push mode).
+        #[arg(long, value_name = "ISSUE")]
+        issue: Option<String>,
         /// Who is working here, as kind:name[@model], e.g. agent:claude@claude-opus-5-5.
         /// Defaults to $PONS_ACTOR, else human:$USER.
         #[arg(long, env = "PONS_ACTOR")]
@@ -359,6 +370,103 @@ enum LaneCommand {
 }
 
 #[derive(Subcommand)]
+enum IssueCommand {
+    /// Open an issue (local until `pons issue sync`).
+    New {
+        #[arg(short, long)]
+        title: String,
+        #[arg(short, long, default_value = "")]
+        body: String,
+        /// A label, e.g. "P1: high" (repeatable).
+        #[arg(short, long = "label", value_name = "LABEL")]
+        labels: Vec<String>,
+        #[arg(short, long)]
+        milestone: Option<String>,
+        /// GitHub login to assign.
+        #[arg(short, long)]
+        assignee: Option<String>,
+        /// Who opens it, as kind:name[@model]. Defaults to $PONS_ACTOR, else human:$USER.
+        #[arg(long, env = "PONS_ACTOR")]
+        actor: Option<String>,
+    },
+    /// List issues, open ones by default.
+    List {
+        #[arg(long, value_enum, default_value = "open")]
+        state: IssueStateArg,
+        #[arg(short, long)]
+        label: Option<String>,
+        #[arg(short, long)]
+        milestone: Option<String>,
+    },
+    /// Show an issue with its comments.
+    Show {
+        /// `42`, `#42` or `L3`.
+        issue: String,
+    },
+    /// Change an issue's title, body, labels, milestone or assignee.
+    Edit {
+        issue: String,
+        #[arg(short, long)]
+        title: Option<String>,
+        #[arg(short, long)]
+        body: Option<String>,
+        #[arg(long = "add-label", value_name = "LABEL")]
+        add_labels: Vec<String>,
+        #[arg(long = "remove-label", value_name = "LABEL")]
+        remove_labels: Vec<String>,
+        /// Set the milestone ("" removes it).
+        #[arg(short, long)]
+        milestone: Option<String>,
+        /// Set the assignee ("" removes it).
+        #[arg(short, long)]
+        assignee: Option<String>,
+    },
+    /// Comment on an issue.
+    Comment {
+        issue: String,
+        #[arg(short, long)]
+        body: String,
+        /// Who is commenting, as kind:name[@model]. Defaults to $PONS_ACTOR, else human:$USER.
+        #[arg(long, env = "PONS_ACTOR")]
+        actor: Option<String>,
+    },
+    /// Close an issue.
+    Close {
+        issue: String,
+        /// Also leave this comment.
+        #[arg(short, long)]
+        comment: Option<String>,
+        #[arg(long, env = "PONS_ACTOR")]
+        actor: Option<String>,
+    },
+    /// Reopen a closed issue.
+    Reopen { issue: String },
+    /// Sync both ways with GitHub Issues through `gh`: pull every issue
+    /// (open and closed, labels, milestone, comments), create local-only
+    /// issues on GitHub, and push local edits, comments and state changes.
+    /// A field changed on both sides goes to the later writer; nothing is
+    /// deleted.
+    Sync,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum IssueStateArg {
+    Open,
+    Closed,
+    All,
+}
+
+impl IssueStateArg {
+    fn filter(self) -> Option<IssueState> {
+        match self {
+            IssueStateArg::Open => Some(IssueState::Open),
+            IssueStateArg::Closed => Some(IssueState::Closed),
+            IssueStateArg::All => None,
+        }
+    }
+}
+
+#[derive(Subcommand)]
 enum QueueCommand {
     /// Add lanes to the end of the queue (re-adding a failed lane retries it).
     Add {
@@ -402,8 +510,12 @@ enum AgentCommand {
         /// Name for the new lane.
         lane: String,
         /// What the agent should do. Also becomes the lane's intent.
-        #[arg(short, long)]
-        task: String,
+        #[arg(short, long, required_unless_present = "issue")]
+        task: Option<String>,
+        /// Work on this issue (`42`, `#42` or `L3`): the agent gets its title
+        /// and body, and without --task its title is the lane's intent.
+        #[arg(long, value_name = "ISSUE")]
+        issue: Option<String>,
         /// "claude" or "codex".
         #[arg(long, default_value = "claude")]
         agent: String,
@@ -496,26 +608,23 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Lane(LaneCommand::New {
             name,
             intent,
+            issue,
             actor,
             thread,
             scope,
             exclusive,
         }) => {
-            let actor = match actor {
-                Some(a) => a.parse::<Actor>()?.to_string(),
-                None => {
-                    Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
-                }
-            };
+            let actor = actor_or_user(actor)?;
             let view: LaneView = call(
                 &cwd,
                 Request::LaneNew {
                     name,
-                    intent,
+                    intent: intent.unwrap_or_default(),
                     actor,
                     thread: thread.or_else(pons_core::thread_from_env),
                     scope,
                     exclusive,
+                    issue,
                 },
             )
             .await?;
@@ -524,6 +633,9 @@ async fn run(cli: Cli) -> Result<()> {
                     "Created lane {} at {}\n  cd {}",
                     view.lane.name, view.lane.path, view.lane.path
                 );
+                if let Some(issue) = &view.issue {
+                    text.push_str(&format!("\n  issue: {}", render_issue_ref(issue)));
+                }
                 if let Some(scope) = &view.scope {
                     text.push_str(&format!("\n  scope: {}", render_scope(scope)));
                 }
@@ -655,7 +767,9 @@ async fn run(cli: Cli) -> Result<()> {
                 },
             )
             .await?;
-            out.print(&landed, || render_landed(&landed))
+            out.print(&landed, || render_landed(&landed))?;
+            report_landed_issue(&cwd, &landed).await;
+            Ok(())
         }
         Command::Land {
             lane,
@@ -680,6 +794,9 @@ async fn run(cli: Cli) -> Result<()> {
                 text.push_str(&render_fix(&outcome.fix));
                 text
             })?;
+            if let Some(landed) = &outcome.land {
+                report_landed_issue(&cwd, landed).await;
+            }
             if outcome.land.is_none() {
                 std::process::exit(1);
             }
@@ -817,19 +934,23 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Agent(AgentCommand::Start {
             lane,
             task,
+            issue,
             agent,
             model,
             scope,
             exclusive,
         }) => {
-            let run = pons_api::agent_start_scoped(
+            let run = pons_api::agent_start_with(
                 &cwd,
-                &lane,
-                &task,
-                &agent,
-                model.as_deref(),
-                &scope,
-                exclusive,
+                &pons_api::AgentStartOptions {
+                    lane,
+                    task: task.unwrap_or_default(),
+                    agent,
+                    model,
+                    scope,
+                    exclusive,
+                    issue,
+                },
             )
             .await
             .map_err(|e| anyhow!(e))?;
@@ -1093,6 +1214,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Issue(cmd) => run_issue(&cwd, &out, cmd).await,
         Command::Mcp => mcp::serve(cwd).await,
         Command::Daemon(DaemonCommand::Install) => {
             let message = service::install()?;
@@ -1113,6 +1235,245 @@ async fn run(cli: Cli) -> Result<()> {
             out.print(&status, || service::render_status(&status))
         }
     }
+}
+
+async fn run_issue(cwd: &Path, out: &Output, cmd: IssueCommand) -> Result<()> {
+    let issue: Issue = match cmd {
+        IssueCommand::New {
+            title,
+            body,
+            labels,
+            milestone,
+            assignee,
+            actor,
+        } => {
+            call(
+                cwd,
+                Request::IssueNew {
+                    title,
+                    body,
+                    labels,
+                    milestone,
+                    assignee,
+                    author: actor_or_user(actor)?,
+                },
+            )
+            .await?
+        }
+        IssueCommand::List {
+            state,
+            label,
+            milestone,
+        } => {
+            let issues: Vec<Issue> = call(
+                cwd,
+                Request::IssueList {
+                    state: state.filter(),
+                    label,
+                    milestone,
+                },
+            )
+            .await?;
+            return out.print(&issues, || render_issue_list(&issues));
+        }
+        IssueCommand::Show { issue } => call(cwd, Request::IssueShow { issue }).await?,
+        IssueCommand::Edit {
+            issue,
+            title,
+            body,
+            add_labels,
+            remove_labels,
+            milestone,
+            assignee,
+        } => {
+            call(
+                cwd,
+                Request::IssueEdit {
+                    issue,
+                    edit: pons_engine::IssueEdit {
+                        title,
+                        body,
+                        add_labels,
+                        remove_labels,
+                        milestone,
+                        assignee,
+                        state: None,
+                    },
+                },
+            )
+            .await?
+        }
+        IssueCommand::Comment { issue, body, actor } => {
+            call(
+                cwd,
+                Request::IssueComment {
+                    issue,
+                    body,
+                    author: actor_or_user(actor)?,
+                },
+            )
+            .await?
+        }
+        IssueCommand::Close {
+            issue,
+            comment,
+            actor,
+        } => {
+            if let Some(body) = comment {
+                let _: Issue = call(
+                    cwd,
+                    Request::IssueComment {
+                        issue: issue.clone(),
+                        body,
+                        author: actor_or_user(actor)?,
+                    },
+                )
+                .await?;
+            }
+            set_issue_state(cwd, issue, IssueState::Closed).await?
+        }
+        IssueCommand::Reopen { issue } => set_issue_state(cwd, issue, IssueState::Open).await?,
+        IssueCommand::Sync => {
+            let outcome = pons_api::issue_sync(cwd).await.map_err(|e| anyhow!(e))?;
+            out.print(&outcome, || render_issue_sync(&outcome))?;
+            if !outcome.errors.is_empty() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    };
+    out.print(&issue, || render_issue(&issue))
+}
+
+async fn set_issue_state(cwd: &Path, issue: String, state: IssueState) -> Result<Issue> {
+    call(
+        cwd,
+        Request::IssueEdit {
+            issue,
+            edit: pons_engine::IssueEdit {
+                state: Some(state),
+                ..Default::default()
+            },
+        },
+    )
+    .await
+}
+
+/// After landing a lane linked to an issue, send the landing comment (and
+/// close) to GitHub now if possible. Never fails the landing.
+async fn report_landed_issue(cwd: &Path, landed: &LandOutcome) {
+    let Some(result) = pons_api::sync_landed_issue(cwd, landed).await else {
+        return;
+    };
+    let key = landed.issue.as_ref().map_or("", |i| i.key.as_str());
+    match result {
+        Ok(s) if s.errors.is_empty() => eprintln!("Issue {key}: updated on GitHub"),
+        Ok(s) => eprintln!(
+            "Issue {key}: not fully synced ({}); run `pons issue sync` later",
+            s.errors.join("; ")
+        ),
+        Err(e) => eprintln!("Issue {key}: updated locally; run `pons issue sync` to send it ({e})"),
+    }
+}
+
+/// `--actor` (or $PONS_ACTOR), else human:$USER.
+fn actor_or_user(actor: Option<String>) -> Result<String> {
+    Ok(match actor {
+        Some(a) => a.parse::<Actor>()?.to_string(),
+        None => Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string(),
+    })
+}
+
+fn render_issue_ref(i: &IssueRef) -> String {
+    let mut text = format!("{} {}", i.key, i.title);
+    if !i.labels.is_empty() {
+        text.push_str(&format!("  [{}]", i.labels.join(", ")));
+    }
+    text
+}
+
+fn render_issue_list(issues: &[Issue]) -> String {
+    if issues.is_empty() {
+        return "No issues. Open one with `pons issue new -t \"...\"`, or pull GitHub's with `pons issue sync`.".to_owned();
+    }
+    issues
+        .iter()
+        .map(|i| {
+            let mut line = format!("{:<6} {:<6} {}", i.key, i.state.as_str(), i.title);
+            if !i.labels.is_empty() {
+                line.push_str(&format!("  [{}]", i.labels.join(", ")));
+            }
+            if let Some(m) = &i.milestone {
+                line.push_str(&format!("  ({m})"));
+            }
+            if i.pending_sync {
+                line.push_str("  *");
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_issue(i: &Issue) -> String {
+    let mut out = format!("{} {} ({})\n", i.key, i.title, i.state.as_str());
+    if let Some(url) = &i.url {
+        out.push_str(&format!("  url:       {url}\n"));
+    }
+    out.push_str(&format!(
+        "  author:    {} ({})\n",
+        i.author,
+        ago(i.created_at)
+    ));
+    if !i.labels.is_empty() {
+        out.push_str(&format!("  labels:    {}\n", i.labels.join(", ")));
+    }
+    if let Some(m) = &i.milestone {
+        out.push_str(&format!("  milestone: {m}\n"));
+    }
+    if let Some(a) = &i.assignee {
+        out.push_str(&format!("  assignee:  {a}\n"));
+    }
+    if i.pending_sync {
+        out.push_str("  (local changes not on GitHub yet: `pons issue sync`)\n");
+    }
+    if !i.body.is_empty() {
+        out.push('\n');
+        for line in i.body.lines() {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    for c in &i.comments {
+        out.push_str(&format!(
+            "\n  -- {} ({}){}\n",
+            c.author,
+            ago(c.created_at),
+            if c.url.is_none() { " *" } else { "" }
+        ));
+        for line in c.body.lines() {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn render_issue_sync(s: &pons_api::IssueSyncOutcome) -> String {
+    let mut out = format!(
+        "Synced issues with {}: {} new and {} updated from GitHub, {} created and {} updated on GitHub, {} comments sent",
+        s.github_repo,
+        s.pulled_new,
+        s.pulled_updated,
+        s.created.len(),
+        s.pushed_updated,
+        s.pushed_comments
+    );
+    for c in &s.created {
+        out.push_str(&format!("\n  L{} is now #{} {}", c.id, c.number, c.url));
+    }
+    for e in &s.errors {
+        out.push_str(&format!("\n  failed: {e}"));
+    }
+    out
 }
 
 /// Send a request (to ponsd, or in-process) and decode the reply.
@@ -1262,6 +1623,17 @@ fn render_landed(landed: &LandOutcome) -> String {
     }
     if landed.publish_pending {
         text.push_str("\n  not published yet: `pons publish` opens its pull request");
+    }
+    if let Some(issue) = &landed.issue {
+        text.push_str(&format!(
+            "\n  issue {}: commented{}",
+            issue.key,
+            if issue.state == IssueState::Closed {
+                " and closed"
+            } else {
+                ""
+            }
+        ));
     }
     text
 }
@@ -1441,6 +1813,12 @@ fn render_review(with_runs: &pons_api::ReviewRuns, with_diff: bool) -> String {
     }
     if let Some(scope) = &v.scope {
         out.push_str(&format!("  scope:  {}\n", render_scope(scope)));
+    }
+    if let Some(issue) = &v.issue {
+        out.push_str(&format!("  issue:  {}\n", render_issue_ref(issue)));
+        if let Some(url) = &issue.url {
+            out.push_str(&format!("          {url}\n"));
+        }
     }
     if let Some(a) = &r.rules.approval {
         out.push_str(&format!("  approved by {}\n", a.actor));
@@ -1642,6 +2020,9 @@ fn render_lane(v: &LaneView) -> String {
     ));
     if let Some(scope) = &v.scope {
         out.push_str(&format!("  scope:  {}\n", render_scope(scope)));
+    }
+    if let Some(issue) = &v.issue {
+        out.push_str(&format!("  issue:  {}\n", render_issue_ref(issue)));
     }
     if let Some(note) = &v.note {
         out.push_str(&format!(
@@ -1994,6 +2375,14 @@ mod tests {
             ("queue list", "pons_queue_list"),
             ("queue rm", "pons_queue_remove"),
             ("queue run", "pons_queue_run"),
+            ("issue new", "pons_issue_new"),
+            ("issue list", "pons_issue_list"),
+            ("issue show", "pons_issue_show"),
+            ("issue edit", "pons_issue_edit"),
+            ("issue comment", "pons_issue_comment"),
+            ("issue close", "pons_issue_close"),
+            ("issue reopen", "pons_issue_reopen"),
+            ("issue sync", "pons_issue_sync"),
             ("daemon install", "pons_daemon_install"),
             ("daemon uninstall", "pons_daemon_uninstall"),
             ("daemon status", "pons_daemon_status"),

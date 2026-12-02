@@ -14,18 +14,20 @@ mod agents;
 mod ask;
 mod cost;
 mod fix;
+mod issues;
 mod publish;
 mod queue;
 
 use std::path::{Path, PathBuf};
 
 pub use agents::{
-    AgentLog, AgentRun, agent_list, agent_log, agent_start, agent_start_scoped, agent_stop,
-    render_log,
+    AgentLog, AgentRun, AgentStartOptions, agent_list, agent_log, agent_start, agent_start_scoped,
+    agent_start_with, agent_stop, render_log,
 };
 pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
 pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
 pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
+pub use issues::{IssueCreated, IssueSyncOutcome, github_repo, issue_sync, sync_landed_issue};
 pub use queue::{QueueLaneResult, QueueRun, queue_run};
 
 pub use publish::{
@@ -64,6 +66,10 @@ pub enum Request {
         /// Make the scope a lock no other lane's exclusive scope may overlap.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exclusive: bool,
+        /// The issue the lane works on (`#42`, `42` or `L3`). With an empty
+        /// intent, the issue's title becomes the intent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<String>,
     },
     /// Show or change a lane's scope: `set` replaces its globs, `clear`
     /// removes it, `exclusive` switches between a lock and a shared scope.
@@ -194,6 +200,56 @@ pub enum Request {
         /// Only runs started in the last this many days.
         since_days: Option<u32>,
     },
+    /// Open a local issue (on GitHub after `pons issue sync`).
+    IssueNew {
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        milestone: Option<String>,
+        #[serde(default)]
+        assignee: Option<String>,
+        /// Who opens it, `kind:name[@model]`.
+        author: String,
+    },
+    /// Issues, open first, filtered by state, label and milestone.
+    IssueList {
+        #[serde(default)]
+        state: Option<pons_core::issues::IssueState>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        milestone: Option<String>,
+    },
+    /// One issue with its comments: `#42`, `42` or `L3`.
+    IssueShow { issue: String },
+    /// Change an issue locally (title, body, labels, milestone, assignee,
+    /// state); `pons issue sync` sends it to GitHub.
+    IssueEdit {
+        issue: String,
+        edit: pons_engine::IssueEdit,
+    },
+    /// Comment on an issue locally.
+    IssueComment {
+        issue: String,
+        body: String,
+        /// `kind:name[@model]`.
+        author: String,
+    },
+    /// Step 1 of issue sync: local issues and the remote. Clients use
+    /// [`issue_sync`].
+    IssueSyncStart,
+    /// Where the last issue sync with this GitHub repo stopped pulling.
+    IssueSyncCursor { github_repo: String },
+    /// Last step of issue sync: store the merged issues and the cursor.
+    IssueSyncApply {
+        github_repo: String,
+        #[serde(default)]
+        cursor: Option<String>,
+        issues: Vec<pons_core::issues::SyncedIssue>,
+    },
 }
 
 /// Result of [`Request::LaneClone`].
@@ -235,6 +291,10 @@ impl Request {
                     ..
                 }
                 | Request::Cost { .. }
+                | Request::IssueList { .. }
+                | Request::IssueShow { .. }
+                | Request::IssueSyncStart
+                | Request::IssueSyncCursor { .. }
         )
     }
 }
@@ -275,8 +335,14 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             thread,
             scope,
             exclusive,
+            issue,
         } => {
             let actor: Actor = actor.parse().map_err(|e: pons_core::ParseError| e.0)?;
+            let issue = issue.map(|i| repo.issue(&i)).transpose().map_err(err)?;
+            let intent = match &issue {
+                Some(i) if intent.trim().is_empty() => i.title.clone(),
+                _ => intent,
+            };
             let scope = if scope.is_empty() {
                 None
             } else {
@@ -285,11 +351,61 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                         .map_err(|e: pons_core::ParseError| e.0)?,
                 )
             };
-            json(
-                repo.lane_new_scoped(&name, &intent, Provenance { actor, thread }, scope)
-                    .await
-                    .map_err(err)?,
-            )
+            let view = repo
+                .lane_new_scoped(&name, &intent, Provenance { actor, thread }, scope)
+                .await
+                .map_err(err)?;
+            match issue {
+                Some(issue) => {
+                    repo.link_lane_issue(&name, &format!("L{}", issue.id))
+                        .map_err(err)?;
+                    json(repo.lane(&name).await.map_err(err)?)
+                }
+                None => json(view),
+            }
+        }
+        Request::IssueNew {
+            title,
+            body,
+            labels,
+            milestone,
+            assignee,
+            author,
+        } => json(
+            repo.issue_new(&title, &body, labels, milestone, assignee, &author)
+                .map_err(err)?,
+        ),
+        Request::IssueList {
+            state,
+            label,
+            milestone,
+        } => json(
+            repo.issue_list(&pons_core::issues::IssueFilter {
+                state,
+                label,
+                milestone,
+            })
+            .map_err(err)?,
+        ),
+        Request::IssueShow { issue } => json(repo.issue(&issue).map_err(err)?),
+        Request::IssueEdit { issue, edit } => json(repo.issue_edit(&issue, &edit).map_err(err)?),
+        Request::IssueComment {
+            issue,
+            body,
+            author,
+        } => json(repo.issue_comment(&issue, &body, &author).map_err(err)?),
+        Request::IssueSyncStart => json(repo.issue_sync_start().map_err(err)?),
+        Request::IssueSyncCursor { github_repo } => {
+            json(repo.issue_sync_cursor(&github_repo).map_err(err)?)
+        }
+        Request::IssueSyncApply {
+            github_repo,
+            cursor,
+            issues,
+        } => {
+            repo.issue_sync_apply(&github_repo, cursor.as_deref(), &issues)
+                .map_err(err)?;
+            json(serde_json::json!({ "stored": issues.len() }))
         }
         Request::LaneScope {
             lane,
@@ -746,6 +862,7 @@ mod tests {
                 thread: None,
                 scope: Vec::new(),
                 exclusive: false,
+                issue: None,
             },
         };
         let text = serde_json::to_string(&envelope).unwrap();

@@ -77,6 +77,9 @@ pub struct LaneView {
     /// The lane's handoff note (what's done, what's next), if any.
     #[serde(default)]
     pub note: Option<pons_core::HandoffNote>,
+    /// The issue the lane works on (`pons lane new --issue`), with its labels.
+    #[serde(default)]
+    pub issue: Option<pons_core::issues::IssueRef>,
 }
 
 /// Options for [`PonsRepo::land_with`].
@@ -116,6 +119,10 @@ pub struct LandOutcome {
     /// PR mode: landed locally, waiting for `pons publish`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub publish_pending: bool,
+    /// The issue the lane worked on: commented on, and closed unless the
+    /// landing waits on a pull request (`pons issue sync` sends both).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<pons_core::issues::IssueRef>,
 }
 
 impl PonsRepo {
@@ -587,6 +594,7 @@ impl PonsRepo {
             // push error is reported.
             let _ = self.fetch().await;
         }
+        let actor = self.require_lane(name)?.provenance.actor.to_string();
         let mut outcome = self.land_local(name, options).await?;
         // PR mode: the landing stays local until `pons publish`.
         if remote && !self.pushes_on_land() {
@@ -616,6 +624,8 @@ impl PonsRepo {
                 }
             }
         }
+        // The change is on trunk either way; issue bookkeeping can't undo that.
+        outcome.issue = self.issue_after_land(&outcome, &actor).unwrap_or(None);
         Ok(outcome)
     }
 
@@ -786,6 +796,7 @@ impl PonsRepo {
             pushed_to: None,
             push_error: None,
             publish_pending: false,
+            issue: None,
         })
     }
 
@@ -861,6 +872,7 @@ impl PonsRepo {
         self.meta.delete_lane_scope(name)?;
         self.meta.clear_note(name)?;
         self.meta.queue_remove(name)?;
+        self.meta.unlink_lane_issue(name)?;
         Ok(())
     }
 
@@ -1100,6 +1112,7 @@ impl PonsRepo {
             Err(_) => false,
         };
         let note = self.meta.get_note(&lane.name)?;
+        let issue = self.lane_issue(&lane.name)?;
         Ok(LaneView {
             lane: Lane {
                 change_id: commit.change_id().reverse_hex(),
@@ -1111,6 +1124,7 @@ impl PonsRepo {
             on_trunk_tip,
             scope,
             note,
+            issue,
         })
     }
 }

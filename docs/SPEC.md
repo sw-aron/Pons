@@ -68,6 +68,7 @@ Two ideas beyond a single repo:
 | **Land** | Rebase a lane's change onto the trunk tip, stamp provenance, move trunk, export to git. The lane continues with a new empty change. |
 | **Provenance** | Actor, model, thread, intent. Stored in `.pons/pons.db` and as git commit trailers. |
 | **Authority** | Per-repo setting: `git` (a remote is the source of truth) or `local` (Pons is). |
+| **Issue** | The *why before the work*: what should be done and why, synced with GitHub Issues. A lane can be linked to one; its intent (the *why of the change*) then defaults to the issue's title, and landing comments on and closes it. See [Issues](#issues). |
 
 ## Architecture
 
@@ -133,6 +134,10 @@ releases. Upgrades are deliberate.
 - `notes(lane PK, text, actor, change_id, updated_at)` and
   `queue(lane PK, position, status, reason, added_at, updated_at)` (v4)
 - `agent_runs(id PK, lane, change_id, agent, model, kind, task, started_at, ended_at, duration_ms, exit_code, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, num_turns)` (v5)
+- `issues(id PK, number UNIQUE, url, title, body, state, labels, milestone, assignee, author, created_at, updated_at, field_times, base)`,
+  `issue_comments(id PK, issue_id, url UNIQUE, author, body, created_at)`,
+  `lane_issues(lane PK, issue_id)`, `landing_issues(change_id PK, issue_id)` and
+  `issue_sync(key PK, value)` (v6, idempotent like v4 and v5)
 
 Migrations are append-only and tracked with SQLite `user_version`. v4 uses
 `CREATE TABLE IF NOT EXISTS` and is also re-run on every open, so it holds up
@@ -235,9 +240,10 @@ first** (one PR per landing keeps every diff exactly one landing):
    id>` (force-pushing that branch is fine; trunk is never pushed), then `gh pr
    create --base <trunk> --head <branch>`. Title: the first line of L's
    message. Body: the rest of it, which ends with L's trailers (`Pons-Change`,
-   `Pons-Lane`, `Pons-Actor`, `Pons-Thread`, `Pons-Check`). A `Closes #N`
-   line goes before the trailers once lanes can be linked to issues (hook:
-   `linked_issue` in `pons-api`).
+   `Pons-Lane`, `Pons-Actor`, `Pons-Thread`, `Pons-Check`). When the lane
+   was linked to a GitHub issue (`pons lane new --issue 42`), a `Closes #42`
+   line goes before the trailers, so merging the PR closes the issue
+   (`pons publish --status --json` shows it as `issue`).
 3. L was rebased since its branch was pushed (the remote moved on): push the
    branch again, which updates the PR and re-runs CI.
 4. Otherwise ask `gh pr view --json state,mergeStateStatus,statusCheckRollup`:
@@ -295,6 +301,76 @@ resolved. Not yet handled: fixing a failed landing by landing a follow-up
 (the follow-up queues behind the failed PR); for now fix it on the PR branch
 or with a new landing after removing the failed one by hand.
 
+## Issues
+
+An issue is the *why before the work*; a lane's intent is the *why of the
+change*. Pons keeps issues in the repo (`.pons/pons.db`, schema v6) so they
+work offline and agents can pick them up, and syncs them both ways with
+GitHub Issues.
+
+**Model.** An issue has a local id, an optional GitHub number and URL, title,
+body, state (`open`/`closed`), labels (map 1:1 to GitHub labels, so
+`P1: high` or `area: engine` are just labels), milestone, assignee, author,
+created/updated times, and comments (author, body, time; a comment's GitHub
+URL once it's there). Issues are referred to as `#42` once on GitHub and
+`L3` before (a bare `42` means GitHub #42, else local L42). `--json` output
+has `id`, `number`, `url`, `key`, the fields, `comments` and `pending_sync`
+(local changes GitHub doesn't have yet).
+
+**Commands.** `pons issue new -t <title> [-b body] [-l label]... [-m
+milestone] [-a assignee]`, `pons issue list [--state open|closed|all]
+[--label] [--milestone]` (open by default), `pons issue show <n>`, `pons
+issue edit <n> [-t] [-b] [--add-label]... [--remove-label]... [-m] [-a]`,
+`pons issue comment <n> -b ...`, `pons issue close <n> [-c comment]`, `pons
+issue reopen <n>`, `pons issue sync`. All are local and instant except sync.
+
+**Sync** (`pons issue sync`) runs `gh` in the caller's process, like `pons
+publish` (same `$PONS_GH` override, same clear error when `gh` is missing or
+logged out). The GitHub repo comes from the git remote's URL (`owner/repo`;
+`host/owner/repo` for GitHub Enterprise).
+
+1. Pull every issue updated since the sync cursor (all of them the first
+   time), open and closed, with labels, milestone, assignee and comments
+   (`gh issue list --state all --json ... [--search updated:>=<cursor>]`).
+2. Merge each with its local copy, per field, three-way against `base` (the
+   fields as last agreed with GitHub): changed only locally is pushed,
+   changed only on GitHub is taken, changed on both goes to the **last
+   writer** (the field's local edit time, kept in `field_times`, against
+   GitHub's `updatedAt`; a tie goes to GitHub). Issues GitHub didn't return
+   are unchanged there, so only local edits matter.
+3. Push: local-only issues are created (`gh issue create`, which gives them
+   their number), edited fields go out with `gh issue edit`, state with `gh
+   issue close|reopen`, and comments without a GitHub URL with `gh issue
+   comment` (the printed URL is stored, so they're never sent twice).
+   Comments pulled from GitHub are matched by URL.
+4. Store the results and move the cursor to the newest `updatedAt` seen. If
+   any issue failed (a label that doesn't exist on GitHub, say), the others
+   are still stored, the cursor stays put and the failure is reported; the
+   next sync retries it.
+
+Nothing is ever deleted on either side.
+
+**Intent link.** `pons lane new <name> --issue 42` (MCP `pons_lane_new`
+`issue`) links the lane to the issue; without `-i` the issue's title is the
+intent. `pons agent start <lane> --issue 42 [-t task]` does the same and
+puts the issue's key, title, URL, labels and body in the agent's prompt.
+`lane show`, `lanes`, `status` and `review` include `issue` (`id`, `key`,
+`number`, `title`, `url`, `state`, `labels`), so the issue's labels show on
+the lane. When the lane lands, Pons adds a comment "Landed in <commit> by
+<actor>" to the issue and, unless the landing waits on a pull request (PR
+mode, where the PR body's `Closes #42` closes it on merge), closes it
+(`close_issues_on_land = true` in `.pons/config.toml` is the default; set it
+to `false` to only comment). `LandOutcome` has the `issue`. The link moves
+from the lane to the landing, so the lane's next change starts unlinked.
+Landing records this locally; `pons land` (and `pons_land`) then try an
+issue sync right away and, offline, leave it for the next `pons issue sync`.
+
+**Agents.** `pons_issue_list` and `pons_issue_show` to pick work up,
+`pons_issue_new`, `pons_issue_edit`, `pons_issue_comment`,
+`pons_issue_close` (with an optional closing comment), `pons_issue_reopen`
+and `pons_issue_sync`. Issue writes from MCP default to `$PONS_ACTOR`, else
+`agent:unknown`, as the author.
+
 ## API
 
 One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
@@ -302,7 +378,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Operation | CLI | MCP tool |
 |---|---|---|
 | Initialize a repo | `pons init [path] [--lanes-dir]` | `pons_init` |
-| Create a lane | `pons lane new <name> -i <intent> [--actor] [--thread]` | `pons_lane_new` |
+| Create a lane | `pons lane new <name> -i <intent> [--issue <n>] [--actor] [--thread]` | `pons_lane_new` (`issue`) |
 | List lanes | `pons lanes` | `pons_lanes` |
 | Lane status | `pons status [lane]` | `pons_status` |
 | Snapshot now | `pons snapshot [lane]` | `pons_snapshot` |
@@ -319,7 +395,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | What agent runs cost | `pons cost [--lane] [--since <days>]` | `pons_cost` |
 | Ask about the code | `pons ask "<question>" [--lane] [--agent] [--model] [--context-only]` | `pons_ask` |
 | List files | `pons files [lane] [--trunk]` | `pons_files` |
-| Start an agent in a new lane | `pons agent start <lane> -t <task> [--agent claude\|codex] [--model] [--scope <glob>…] [--exclusive]` | `pons_agent_start` |
+| Start an agent in a new lane | `pons agent start <lane> -t <task> [--issue <n>] [--agent claude\|codex] [--model] [--scope <glob>…] [--exclusive]` | `pons_agent_start` (`issue`) |
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
 | Known repos | `pons repos list\|add\|rm` | `pons_repos`, `pons_repo_add`, `pons_repo_remove` |
 | Shared-assets inventory | `pons assets` | `pons_assets` |
@@ -331,6 +407,8 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Scan for secrets | `pons scan [lane]` | `pons_scan` |
 | Handoff note | `pons note <lane> ["text"] [--clear]` | `pons_note` |
 | Landing queue | `pons queue add <lane>...\|list\|rm <lane>\|run` | `pons_queue_add`, `pons_queue_list`, `pons_queue_remove`, `pons_queue_run` |
+| Issues | `pons issue new -t <title> [-b] [-l <label>]... [-m] [-a]`, `pons issue list [--state] [--label] [--milestone]`, `pons issue show\|edit\|comment\|close\|reopen <n>` | `pons_issue_new`, `pons_issue_list`, `pons_issue_show`, `pons_issue_edit`, `pons_issue_comment`, `pons_issue_close`, `pons_issue_reopen` |
+| Sync issues with GitHub | `pons issue sync` | `pons_issue_sync` |
 | Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
 | Manage the daemon | `pons daemon install\|uninstall\|status` | `pons_daemon_install`, `pons_daemon_uninstall`, `pons_daemon_status` |
 
@@ -956,3 +1034,4 @@ against a mock backend, like the desktop app in a browser.
 | 2026-12-01 | Auto-fix runs in the failing lane itself, never lands, and is limited per change by `[fix] max_attempts` (default 1). |
 | 2026-12-01 | `pons ask` gathers context deterministically (keywords, `git grep`, `why`, recent landings) and hands it to a read-only headless agent; `--context-only` returns the context without a model call. |
 | 2026-12-01 | Agent runs take schema v5 (`agent_runs`, idempotent, also run on every open like v4) after lane scopes (v3) and notes/queue (v4); agents Pons starts in a scoped lane run Claude Code with `--permission-mode default` and scope `--settings` instead of `acceptEdits`, and every agent prompt carries both the handoff-note and scope sentences. |
+| 2026-12-01 | Issues live in `.pons/pons.db` (schema v6, idempotent like v4/v5) and sync with GitHub Issues through `gh` in the caller's process, like `pons publish`. Sync is a per-field three-way merge against the last-synced `base`, with last-writer-wins (local field edit time vs GitHub `updatedAt`, ties to GitHub) when both sides changed a field; nothing is deleted, comments are matched by URL. Local issues are `L<id>` until synced, then `#<number>`. Landing a linked lane comments on the issue and closes it unless it waits on a PR (`close_issues_on_land`, default true); the PR body gets `Closes #N`. |

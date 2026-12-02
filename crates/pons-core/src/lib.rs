@@ -6,6 +6,7 @@
 
 pub mod assets;
 pub mod config;
+pub mod issues;
 pub mod meta;
 pub mod project;
 pub mod registry;
