@@ -328,6 +328,21 @@ fn rotation_marks_running_agents_stale() {
         &["agent", "start", "slow", "-t", "work"],
         &[("FAKE_SLEEP", "30")],
     );
+    // Rotate only once the agent has printed the old value: the scrub at
+    // rotation covers what's in the log by then (later output can't be
+    // matched once the old value has left the keychain).
+    let log_path = env.json(&["agent", "log", "slow"], &[])["log"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !std::fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .contains(VALUE)
+    {
+        assert!(std::time::Instant::now() < deadline, "agent never printed");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let mut child = env
         .command(&["--json", "secret", "rotate", "STRIPE_KEY"], &[])
         .stdin(Stdio::piped())
