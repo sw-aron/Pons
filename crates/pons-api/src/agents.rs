@@ -429,7 +429,9 @@ fn spawn(
     let mut command = Command::new("sh");
     command
         .arg("-c")
-        .arg("\"$@\"; echo $? > \"$PONS_AGENT_EXIT\"")
+        // Write to a temp file and rename it, so readers never see an empty
+        // exit file (created but not yet written).
+        .arg("\"$@\"; echo $? > \"$PONS_AGENT_EXIT.tmp\" && mv \"$PONS_AGENT_EXIT.tmp\" \"$PONS_AGENT_EXIT\"")
         .arg("sh")
         .args(&argv)
         .current_dir(&view.lane.path)
@@ -536,7 +538,9 @@ fn read_state(path: &Path) -> Option<AgentRun> {
 fn with_live_state(mut run: AgentRun) -> AgentRun {
     let exit_file = Path::new(&run.log).with_extension("exit");
     match std::fs::read_to_string(&exit_file) {
-        Ok(code) => {
+        // An empty file is a write still in progress (older wrappers wrote it
+        // in place).
+        Ok(code) if !code.trim().is_empty() => {
             run.running = false;
             run.exit_code = code.trim().parse().ok();
             if run.ended_at.is_none()
@@ -556,7 +560,7 @@ fn with_live_state(mut run: AgentRun) -> AgentRun {
                 }
             }
         }
-        Err(_) => {
+        _ => {
             run.running = pid_alive(run.pid);
         }
     }
