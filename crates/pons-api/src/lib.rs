@@ -11,13 +11,20 @@
 //! [`Envelope`]; each line back is a [`Reply`] with the same `id`.
 
 mod agents;
+mod ask;
+mod cost;
+mod fix;
 mod queue;
 
 use std::path::{Path, PathBuf};
 
 pub use agents::{
     AgentLog, AgentRun, agent_list, agent_log, agent_start, agent_start_scoped, agent_stop,
+    render_log,
 };
+pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
+pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
+pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
 pub use queue::{QueueLaneResult, QueueRun, queue_run};
 
 use pons_core::{Actor, CheckResult, Provenance};
@@ -158,6 +165,12 @@ pub enum Request {
     QueueRemove { lane: String },
     /// Mark a queued lane as failed (used by [`queue_run`]).
     QueueFail { lane: String, reason: String },
+    /// What agent runs cost: per lane, per agent and model, in total.
+    Cost {
+        lane: Option<String>,
+        /// Only runs started in the last this many days.
+        since_days: Option<u32>,
+    },
 }
 
 /// Result of [`Request::LaneClone`].
@@ -197,6 +210,7 @@ impl Request {
                     clear: false,
                     ..
                 }
+                | Request::Cost { .. }
         )
     }
 }
@@ -279,11 +293,14 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::Land {
             lane,
             allow_secrets,
-        } => json(
-            repo.land_with(&lane, &pons_engine::LandOptions { allow_secrets })
-                .await
-                .map_err(err)?,
-        ),
+        } => {
+            agents::sync_runs(repo);
+            json(
+                repo.land_with(&lane, &pons_engine::LandOptions { allow_secrets })
+                    .await
+                    .map_err(err)?,
+            )
+        }
         Request::Checkpoints { lane } => json(repo.checkpoints(&lane).await.map_err(err)?),
         Request::Undo { lane, to } => json(repo.undo(&lane, to.as_deref()).await.map_err(err)?),
         Request::Scan { lane } => {
@@ -324,12 +341,40 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::QueueList => json(repo.queue_list().map_err(err)?),
         Request::QueueRemove { lane } => json(repo.queue_remove(&lane).map_err(err)?),
         Request::QueueFail { lane, reason } => json(repo.queue_fail(&lane, &reason).map_err(err)?),
-        Request::Log { limit } => json(repo.recent_landings(limit).map_err(err)?),
+        Request::Log { limit } => {
+            agents::sync_runs(repo);
+            let landings = repo.recent_landings(limit).map_err(err)?;
+            let mut out = Vec::with_capacity(landings.len());
+            for landing in landings {
+                let runs = repo.run_totals(&landing.change_id).map_err(err)?;
+                out.push(LandingRuns { landing, runs });
+            }
+            json(out)
+        }
         Request::Init { .. } => Err(format!("{} is already a Pons repo", repo.root().display())),
         Request::Why { path, line, lane } => {
-            json(repo.why(&path, line, lane.as_deref()).await.map_err(err)?)
+            agents::sync_runs(repo);
+            let why = repo.why(&path, line, lane.as_deref()).await.map_err(err)?;
+            let mut runs = std::collections::BTreeMap::new();
+            for id in why.hunks.iter().filter_map(|h| h.change_id.as_ref()) {
+                if !runs.contains_key(id)
+                    && let Some(totals) = repo.run_totals(id).map_err(err)?
+                {
+                    runs.insert(id.clone(), totals);
+                }
+            }
+            json(WhyRuns { why, runs })
         }
-        Request::Review { lane } => json(repo.review(&lane).await.map_err(err)?),
+        Request::Review { lane } => {
+            agents::sync_runs(repo);
+            let review = repo.review(&lane).await.map_err(err)?;
+            let runs = repo.run_totals(&review.view.lane.change_id).map_err(err)?;
+            json(ReviewRuns { review, runs })
+        }
+        Request::Cost { lane, since_days } => {
+            agents::sync_runs(repo);
+            json(cost::report(repo, lane, since_days).map_err(err)?)
+        }
         Request::Files { lane } => json(repo.files(lane.as_deref()).await.map_err(err)?),
         Request::CheckPrepare { lane } => json(repo.check_plan(&lane).await.map_err(err)?),
         Request::CheckRecord { plan, results } => {
@@ -436,20 +481,26 @@ pub struct TestedLanding {
     pub test: TestOutcome,
     /// Present when the checks passed and the change landed.
     pub land: Option<pons_engine::LandOutcome>,
+    /// With `--fix`: the fixer agent started after failing checks, or why not.
+    #[serde(flatten, default)]
+    pub fix: FixStart,
 }
 
 /// Sync a lane onto trunk, run its checks, and land it if they all pass.
 /// Fails without landing if syncing leaves conflicts. When a check fails,
 /// returns `Ok` with `land: None` so the caller can show the results.
 pub async fn land_tested(repo: &Path, lane: &str) -> Result<TestedLanding, String> {
-    land_tested_with(repo, lane, &[]).await
+    land_tested_with(repo, lane, &[], None).await
 }
 
-/// [`land_tested`] with secret-scan waivers (`path:line` or `path`).
+/// [`land_tested`] with secret-scan waivers (`path:line` or `path`), and
+/// with `fix` set, start a fixer agent in the lane when a check fails (see
+/// [`fix_lane`]). Never lands the fixer's work itself.
 pub async fn land_tested_with(
     repo: &Path,
     lane: &str,
     allow_secrets: &[String],
+    fix: Option<&FixOptions>,
 ) -> Result<TestedLanding, String> {
     let sync: pons_engine::SyncOutcome = decode(
         dispatch(
@@ -480,10 +531,19 @@ pub async fn land_tested_with(
     } else {
         None
     };
-    Ok(TestedLanding { sync, test, land })
+    let fix = match fix {
+        Some(options) if !test.passed => fix_lane(repo, &test, options).await?,
+        _ => FixStart::default(),
+    };
+    Ok(TestedLanding {
+        sync,
+        test,
+        land,
+        fix,
+    })
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| format!("decoding reply: {e}"))
 }
 

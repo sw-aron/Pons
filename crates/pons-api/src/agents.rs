@@ -5,11 +5,22 @@
 //! Runs are tracked as JSON files in `~/.pons/agents/`, with the agent's
 //! output in a log file next to them. Agents are ordinary processes, not
 //! children of the daemon, so they keep running if the CLI or app exits.
+//! When a new run starts in a lane that had one before, the earlier run's
+//! files move to `~/.pons/agents/history/`.
+//!
+//! Claude Code runs with `--output-format stream-json` and Codex with
+//! `--json`, so the log is one JSON event per line. [`agent_log`] renders it
+//! as readable text; the raw log stays on disk. When a run has finished, its
+//! tokens, cost and time are parsed from the log and recorded in the repo's
+//! metadata against the change it worked on (see [`sync_runs`]), which is how
+//! landings, reviews and `pons cost` know what a change cost.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use pons_core::runs::{AgentRunRecord, RunUsage};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{Request, dispatch};
 
@@ -25,6 +36,7 @@ pub struct AgentRun {
     pub model: Option<String>,
     pub task: String,
     pub pid: u32,
+    /// The raw output (JSON events for claude and codex).
     pub log: String,
     /// Unix seconds.
     pub started_at: i64,
@@ -32,13 +44,42 @@ pub struct AgentRun {
     pub running: bool,
     #[serde(default)]
     pub exit_code: Option<i32>,
+    /// Unique id of this run.
+    #[serde(default)]
+    pub id: String,
+    /// "task" (`pons agent start`) or "fix" (auto-fix after failing checks).
+    #[serde(default = "task_kind")]
+    pub kind: String,
+    /// The lane's change when the run started; its cost is recorded against it.
+    #[serde(default)]
+    pub change_id: Option<String>,
+    /// Unix seconds; set once the run has finished.
+    #[serde(default)]
+    pub ended_at: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// Tokens and cost, once the run has finished (claude: tokens and USD;
+    /// codex: tokens only).
+    #[serde(default)]
+    pub usage: Option<RunUsage>,
+    /// Whether the finished run has been stored in the repo's metadata.
+    #[serde(default)]
+    pub recorded: bool,
     /// The lane's scope when the agent started; empty means unrestricted.
     #[serde(default)]
     pub scope: Vec<String>,
 }
 
+fn task_kind() -> String {
+    "task".to_owned()
+}
+
 fn agents_dir() -> PathBuf {
     pons_core::registry::pons_home().join("agents")
+}
+
+fn history_dir() -> PathBuf {
+    agents_dir().join("history")
 }
 
 fn key(repo: &str, lane: &str) -> String {
@@ -55,9 +96,11 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-fn prompt(task: &str, lane_path: &str, scope: &[String]) -> String {
+/// Wrap instructions with what every agent working in a lane needs to know:
+/// where it is, the handoff note, and the lane's scope (empty means anything).
+pub(crate) fn lane_prompt(body: &str, lane_path: &str, scope: &[String]) -> String {
     let mut text = format!(
-        "{task}\n\n\
+        "{body}\n\n\
          You are working in a Pons lane: an isolated checkout at {lane_path}. Make your changes there only. \
          Your edits are recorded automatically; don't commit, push or switch branches. Someone will review \
          and land the change after you finish, so end with a short summary of what you changed and how you \
@@ -74,6 +117,14 @@ fn prompt(task: &str, lane_path: &str, scope: &[String]) -> String {
     text
 }
 
+/// The lane's normalized scope globs, as the engine stored them.
+pub(crate) fn lane_scope(view: &pons_engine::LaneView) -> Vec<String> {
+    view.scope
+        .as_ref()
+        .map(|s| s.globs.clone())
+        .unwrap_or_default()
+}
+
 /// Claude Code settings that allow file edits only inside the scope. With
 /// `--permission-mode default` in print mode, any edit not allowed here is
 /// refused instead of asked about.
@@ -87,6 +138,22 @@ fn claude_scope_settings(scope: &[String]) -> String {
         })
         .collect();
     serde_json::json!({ "permissions": { "allow": allow } }).to_string()
+}
+
+fn actor_for(agent: &str, model: Option<&str>) -> String {
+    match model {
+        Some(m) => format!("agent:{agent}@{m}"),
+        None => format!("agent:{agent}"),
+    }
+}
+
+fn check_agent(agent: &str) -> Result<(), String> {
+    match agent {
+        "claude" | "codex" => Ok(()),
+        other => Err(format!(
+            "unknown agent {other:?} (use \"claude\" or \"codex\")"
+        )),
+    }
 }
 
 /// Create a lane for `task` and start an agent working in it.
@@ -116,68 +183,118 @@ pub async fn agent_start_scoped(
     if task.trim().is_empty() {
         return Err("give the agent a task".into());
     }
-    let base: Vec<&str> = match agent {
-        "claude" => vec!["claude", "--permission-mode", "acceptEdits"],
-        "codex" => vec!["codex", "exec", "--full-auto"],
-        other => {
-            return Err(format!(
-                "unknown agent {other:?} (use \"claude\" or \"codex\")"
-            ));
-        }
-    };
-    let actor = match model {
-        Some(m) => format!("agent:{agent}@{m}"),
-        None => format!("agent:{agent}"),
-    };
-    let view: pons_engine::LaneView = serde_json::from_value(
+    check_agent(agent)?;
+    let view: pons_engine::LaneView = crate::decode(
         dispatch(
             repo,
             Request::LaneNew {
                 name: lane.to_owned(),
                 intent: task.trim().to_owned(),
-                actor: actor.clone(),
+                actor: actor_for(agent, model),
                 thread: Some(format!("pons:agent/{lane}")),
                 scope: scope.to_vec(),
                 exclusive,
             },
         )
         .await?,
+    )?;
+    spawn(
+        &view,
+        SpawnSpec {
+            prompt: lane_prompt(task.trim(), &view.lane.path, &lane_scope(&view)),
+            task: task.trim().to_owned(),
+            agent: agent.to_owned(),
+            model: model.map(str::to_owned),
+            kind: "task".to_owned(),
+        },
     )
-    .map_err(|e| e.to_string())?;
+}
+
+/// What to run in a lane.
+pub(crate) struct SpawnSpec {
+    /// The full prompt given to the agent (see [`lane_prompt`]).
+    pub prompt: String,
+    /// Short description kept with the run.
+    pub task: String,
+    pub agent: String,
+    pub model: Option<String>,
+    pub kind: String,
+}
+
+/// Start an agent in an existing lane, in the background.
+pub(crate) async fn spawn_in_lane(
+    repo: &Path,
+    lane: &str,
+    spec: SpawnSpec,
+) -> Result<AgentRun, String> {
+    check_agent(&spec.agent)?;
+    let view: pons_engine::LaneView = crate::decode(
+        dispatch(
+            repo,
+            Request::Status {
+                lane: lane.to_owned(),
+            },
+        )
+        .await?,
+    )?;
+    spawn(&view, spec)
+}
+
+fn spawn(view: &pons_engine::LaneView, spec: SpawnSpec) -> Result<AgentRun, String> {
+    let lane = view.lane.name.as_str();
     let root = pons_engine::find_root(Path::new(&view.lane.path)).map_err(|e| e.to_string())?;
     let repo_str = root.to_string_lossy().into_owned();
 
     let dir = agents_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let key = key(&repo_str, lane);
+    archive_previous(&dir, &key, lane)?;
     let log = dir.join(format!("{key}.log"));
     let exit_file = dir.join(format!("{key}.exit"));
     let _ = std::fs::remove_file(&exit_file);
     let log_file = std::fs::File::create(&log).map_err(|e| format!("creating log: {e}"))?;
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
 
-    // The lane's normalized globs, as the engine stored them.
-    let scope: Vec<String> = view
-        .scope
-        .as_ref()
-        .map(|s| s.globs.clone())
-        .unwrap_or_default();
-    let mut argv: Vec<String> = base.iter().map(|s| (*s).to_owned()).collect();
-    if agent == "claude" && !scope.is_empty() {
+    let model = spec.model.as_deref();
+    let mut argv: Vec<String> = match spec.agent.as_str() {
+        "claude" => [
+            "claude",
+            "--permission-mode",
+            "acceptEdits",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        _ => ["codex", "exec", "--sandbox", "workspace-write", "--json"]
+            .map(str::to_owned)
+            .to_vec(),
+    };
+    let scope = lane_scope(view);
+    if spec.agent == "claude" && !scope.is_empty() {
         // Edits outside the scope must be refused, not auto-accepted.
         argv[2] = "default".to_owned();
         argv.push("--settings".to_owned());
         argv.push(claude_scope_settings(&scope));
     }
     if let Some(m) = model {
-        argv.push(if agent == "claude" { "--model" } else { "-m" }.to_owned());
+        argv.push(
+            if spec.agent == "claude" {
+                "--model"
+            } else {
+                "-m"
+            }
+            .to_owned(),
+        );
         argv.push(m.to_owned());
     }
-    if agent == "claude" {
+    if spec.agent == "claude" {
         argv.push("-p".to_owned());
     }
-    argv.push(prompt(task.trim(), &view.lane.path, &scope));
+    argv.push(spec.prompt);
 
+    let actor = actor_for(&spec.agent, model);
     // `sh` waits for the agent and writes its exit code, so status survives
     // this process exiting. Arguments pass through "$@" unquoted-safe.
     let mut command = Command::new("sh");
@@ -190,6 +307,7 @@ pub async fn agent_start_scoped(
         .env("PONS_AGENT_EXIT", &exit_file)
         .env("PONS_ACTOR", &actor)
         .env("PONS_THREAD", format!("pons:agent/{lane}"))
+        .env("PONS_AGENT_KIND", &spec.kind)
         .stdin(Stdio::null())
         .stdout(log_file)
         .stderr(log_err);
@@ -200,26 +318,86 @@ pub async fn agent_start_scoped(
     }
     let child = command
         .spawn()
-        .map_err(|e| format!("could not start {agent}: {e}"))?;
+        .map_err(|e| format!("could not start {}: {e}", spec.agent))?;
 
+    let started_at = now();
     let run = AgentRun {
+        id: format!("{key}-{started_at}-{}", child.id()),
         repo: repo_str,
         lane: lane.to_owned(),
-        lane_path: view.lane.path,
-        agent: agent.to_owned(),
-        model: model.map(str::to_owned),
-        task: task.trim().to_owned(),
+        lane_path: view.lane.path.clone(),
+        agent: spec.agent,
+        model: spec.model,
+        task: spec.task,
         pid: child.id(),
         log: log.to_string_lossy().into_owned(),
-        started_at: now(),
+        started_at,
         running: true,
         exit_code: None,
+        kind: spec.kind,
+        change_id: Some(view.lane.change_id.clone()),
+        ended_at: None,
+        duration_ms: None,
+        usage: None,
+        recorded: false,
         scope,
     };
-    let state = dir.join(format!("{key}.json"));
-    std::fs::write(&state, serde_json::to_string_pretty(&run).unwrap())
-        .map_err(|e| format!("writing {}: {e}", state.display()))?;
+    write_state(&dir.join(format!("{key}.json")), &run)?;
     Ok(run)
+}
+
+fn write_state(path: &Path, run: &AgentRun) -> Result<(), String> {
+    std::fs::write(path, serde_json::to_string_pretty(run).unwrap())
+        .map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// Move a lane's earlier run out of the way, refusing if it's still going.
+fn archive_previous(dir: &Path, key: &str, lane: &str) -> Result<(), String> {
+    let state = dir.join(format!("{key}.json"));
+    let Some(old) = read_state(&state) else {
+        return Ok(());
+    };
+    let old = with_live_state(old);
+    if old.running {
+        return Err(format!(
+            "an agent is still running in lane {lane:?}; wait for it or stop it with `pons agent stop {lane}`"
+        ));
+    }
+    let history = history_dir();
+    std::fs::create_dir_all(&history)
+        .map_err(|e| format!("creating {}: {e}", history.display()))?;
+    let stem = format!("{key}.{}", old.started_at);
+    for ext in ["log", "exit"] {
+        let _ = std::fs::rename(
+            dir.join(format!("{key}.{ext}")),
+            history.join(format!("{stem}.{ext}")),
+        );
+    }
+    let archived = AgentRun {
+        log: history
+            .join(format!("{stem}.log"))
+            .to_string_lossy()
+            .into_owned(),
+        ..old
+    };
+    write_state(&history.join(format!("{stem}.json")), &archived)?;
+    let _ = std::fs::remove_file(&state);
+    Ok(())
+}
+
+fn read_state(path: &Path) -> Option<AgentRun> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut run: AgentRun = serde_json::from_str(&text).ok()?;
+    if run.id.is_empty() {
+        // Runs recorded before ids existed.
+        run.id = format!(
+            "{}-{}-{}",
+            key(&run.repo, &run.lane),
+            run.started_at,
+            run.pid
+        );
+    }
+    Some(run)
 }
 
 fn with_live_state(mut run: AgentRun) -> AgentRun {
@@ -228,6 +406,22 @@ fn with_live_state(mut run: AgentRun) -> AgentRun {
         Ok(code) => {
             run.running = false;
             run.exit_code = code.trim().parse().ok();
+            if run.ended_at.is_none()
+                && let Ok(modified) = std::fs::metadata(&exit_file).and_then(|m| m.modified())
+                && let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                let ended_ms = since_epoch.as_millis() as i64;
+                run.ended_at = Some(ended_ms / 1000);
+                run.duration_ms = Some((ended_ms - run.started_at * 1000).max(0) as u64);
+            }
+            if run.usage.is_none() {
+                let text = std::fs::read(&run.log).unwrap_or_default();
+                let parsed = parse_usage(&String::from_utf8_lossy(&text));
+                run.usage = Some(parsed.usage);
+                if run.model.is_none() {
+                    run.model = parsed.model;
+                }
+            }
         }
         Err(_) => {
             run.running = pid_alive(run.pid);
@@ -245,26 +439,47 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Agent runs, newest first; only for one repo if given.
-pub fn agent_list(repo: Option<&Path>) -> Result<Vec<AgentRun>, String> {
-    let root = match repo {
-        Some(p) => Some(
-            pons_engine::find_root(p)
-                .map_err(|e| e.to_string())?
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        None => None,
+fn repo_root_string(repo: &Path) -> Result<String, String> {
+    Ok(pons_engine::find_root(repo)
+        .map_err(|e| e.to_string())?
+        .to_string_lossy()
+        .into_owned())
+}
+
+fn states_in(dir: &Path) -> Vec<(PathBuf, AgentRun)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(agents_dir()) else {
-        return Ok(Vec::new());
-    };
-    let mut runs: Vec<AgentRun> = entries
+    entries
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-        .filter_map(|text| serde_json::from_str::<AgentRun>(&text).ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| read_state(&p).map(|r| (p, r)))
+        .collect()
+}
+
+/// Agent runs, newest first; only for one repo if given. Lists each lane's
+/// latest run (earlier ones are in [`agent_history`]).
+pub fn agent_list(repo: Option<&Path>) -> Result<Vec<AgentRun>, String> {
+    let root = repo.map(repo_root_string).transpose()?;
+    let mut runs: Vec<AgentRun> = states_in(&agents_dir())
+        .into_iter()
+        .map(|(_, r)| r)
         .filter(|r| root.as_ref().is_none_or(|root| &r.repo == root))
+        .map(with_live_state)
+        .collect();
+    runs.sort_by_key(|r| std::cmp::Reverse(r.started_at));
+    Ok(runs)
+}
+
+/// Every run in a lane, current and earlier, newest first.
+pub(crate) fn lane_runs(repo: &Path, lane: &str) -> Result<Vec<AgentRun>, String> {
+    let root = repo_root_string(repo)?;
+    let mut runs: Vec<AgentRun> = states_in(&agents_dir())
+        .into_iter()
+        .chain(states_in(&history_dir()))
+        .map(|(_, r)| r)
+        .filter(|r| r.repo == root && r.lane == lane)
         .map(with_live_state)
         .collect();
     runs.sort_by_key(|r| std::cmp::Reverse(r.started_at));
@@ -278,14 +493,31 @@ fn find(repo: &Path, lane: &str) -> Result<AgentRun, String> {
         .ok_or_else(|| format!("no agent was started in lane {lane:?}"))
 }
 
-/// The end of an agent's output (up to `max_bytes`).
+/// The end of an agent's output (up to `max_bytes`), rendered as readable
+/// text: the agent's messages, one line per tool call, and the result. The
+/// raw JSON events stay in the file at `log`.
 pub fn agent_log(repo: &Path, lane: &str, max_bytes: usize) -> Result<AgentLog, String> {
     let run = find(repo, lane)?;
     let bytes = std::fs::read(&run.log).unwrap_or_default();
-    let start = bytes.len().saturating_sub(max_bytes);
+    // Render a generous window of the raw log (JSON events are verbose),
+    // then keep the end of the rendered text.
+    let window = max_bytes.saturating_mul(16).max(4 << 20);
+    let start = bytes.len().saturating_sub(window);
+    let raw = String::from_utf8_lossy(&bytes[start..]);
+    let raw = if start > 0 {
+        // Drop the partial first line.
+        raw.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
+    } else {
+        &raw
+    };
+    let rendered = render_log(raw);
+    let cut = rendered.len().saturating_sub(max_bytes);
+    let cut = (cut..=rendered.len())
+        .find(|&i| rendered.is_char_boundary(i))
+        .unwrap_or(rendered.len());
     Ok(AgentLog {
-        output: String::from_utf8_lossy(&bytes[start..]).into_owned(),
-        truncated: start > 0,
+        output: rendered[cut..].to_owned(),
+        truncated: start > 0 || cut > 0,
         run,
     })
 }
@@ -314,9 +546,337 @@ pub fn agent_stop(repo: &Path, lane: &str) -> Result<AgentRun, String> {
     Ok(with_live_state(run))
 }
 
+/// Store this repo's finished, not yet recorded runs in its metadata.
+/// Called before answering requests that show cost (log, review, why, cost,
+/// land). Best effort: unreadable files are skipped.
+pub(crate) fn sync_runs(repo: &pons_engine::PonsRepo) {
+    let root = repo.root().to_string_lossy().into_owned();
+    for (path, run) in states_in(&agents_dir())
+        .into_iter()
+        .chain(states_in(&history_dir()))
+    {
+        if run.repo != root || run.recorded {
+            continue;
+        }
+        let run = with_live_state(run);
+        if run.running {
+            continue;
+        }
+        let Some(change_id) = run.change_id.clone() else {
+            continue; // started before runs were attributed to changes
+        };
+        let record = AgentRunRecord {
+            id: run.id.clone(),
+            lane: run.lane.clone(),
+            change_id,
+            agent: run.agent.clone(),
+            model: run.model.clone(),
+            kind: run.kind.clone(),
+            task: run.task.clone(),
+            started_at: run.started_at,
+            ended_at: run.ended_at,
+            duration_ms: run.duration_ms,
+            exit_code: run.exit_code,
+            usage: run.usage.clone().unwrap_or_default(),
+        };
+        if repo.record_run(&record).is_ok() {
+            let _ = write_state(
+                &path,
+                &AgentRun {
+                    recorded: true,
+                    ..run
+                },
+            );
+        }
+    }
+}
+
+/// What an agent's output says about its usage.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct ParsedUsage {
+    pub usage: RunUsage,
+    pub model: Option<String>,
+    /// The final answer: claude's `result`, or codex's last agent message.
+    pub answer: Option<String>,
+    /// Claude reported `is_error` in its result.
+    pub is_error: bool,
+}
+
+fn add(slot: &mut Option<u64>, value: Option<u64>) {
+    if let Some(v) = value {
+        *slot = Some(slot.unwrap_or(0) + v);
+    }
+}
+
+/// Parse claude stream-json / json or codex `--json` output. Lines that
+/// aren't JSON are ignored.
+pub(crate) fn parse_usage(text: &str) -> ParsedUsage {
+    let mut out = ParsedUsage::default();
+    for line in text.lines() {
+        let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let u64_at = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+        match event.get("type").and_then(Value::as_str) {
+            // Claude Code: the session's first event names the model.
+            Some("system") if out.model.is_none() => {
+                out.model = event
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            // Claude Code: the last event has the totals.
+            Some("result") => {
+                let u = &mut out.usage;
+                if let Some(c) = event.get("total_cost_usd").and_then(Value::as_f64) {
+                    u.cost_usd = Some(u.cost_usd.unwrap_or(0.0) + c);
+                }
+                add(&mut u.num_turns, u64_at(&event, "num_turns"));
+                if let Some(usage) = event.get("usage") {
+                    add(&mut u.input_tokens, u64_at(usage, "input_tokens"));
+                    add(&mut u.output_tokens, u64_at(usage, "output_tokens"));
+                    add(
+                        &mut u.cache_read_tokens,
+                        u64_at(usage, "cache_read_input_tokens"),
+                    );
+                    add(
+                        &mut u.cache_write_tokens,
+                        u64_at(usage, "cache_creation_input_tokens"),
+                    );
+                }
+                if let Some(r) = event.get("result").and_then(Value::as_str) {
+                    out.answer = Some(r.to_owned());
+                }
+                out.is_error |= event.get("is_error").and_then(Value::as_bool) == Some(true);
+            }
+            // Codex: each turn reports its usage; cached tokens are part of input.
+            Some("turn.completed") => {
+                if let Some(usage) = event.get("usage") {
+                    let input = u64_at(usage, "input_tokens");
+                    let cached = u64_at(usage, "cached_input_tokens");
+                    let u = &mut out.usage;
+                    add(
+                        &mut u.input_tokens,
+                        input.map(|i| i.saturating_sub(cached.unwrap_or(0))),
+                    );
+                    add(&mut u.cache_read_tokens, cached);
+                    add(&mut u.output_tokens, u64_at(usage, "output_tokens"));
+                    add(&mut u.num_turns, Some(1));
+                }
+            }
+            Some("item.completed") => {
+                let item = &event["item"];
+                if item.get("type").and_then(Value::as_str) == Some("agent_message")
+                    && let Some(text) = item.get("text").and_then(Value::as_str)
+                {
+                    out.answer = Some(text.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn clip(s: &str, max: usize) -> String {
+    let line = s.lines().next().unwrap_or("").trim();
+    if line.chars().count() > max {
+        format!("{}…", line.chars().take(max).collect::<String>())
+    } else if s.trim().lines().count() > 1 {
+        format!("{line} …")
+    } else {
+        line.to_owned()
+    }
+}
+
+/// One line for a tool call, e.g. `→ Edit src/x.rs` or `→ Bash cargo test`.
+fn tool_line(name: &str, input: &Value) -> String {
+    let detail = [
+        "file_path",
+        "path",
+        "notebook_path",
+        "command",
+        "pattern",
+        "url",
+        "query",
+        "description",
+        "prompt",
+    ]
+    .iter()
+    .find_map(|k| input.get(*k).and_then(Value::as_str))
+    .map(|d| clip(d, 100));
+    match detail {
+        Some(d) => format!("→ {name} {d}"),
+        None => format!("→ {name}"),
+    }
+}
+
+/// Render an agent's raw output as readable text. Claude stream-json and
+/// codex JSONL events become messages and one-line tool calls; anything
+/// that isn't JSON is kept as it is.
+pub fn render_log(raw: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
+            out.push(line.to_owned());
+            continue;
+        };
+        if !event.is_object() {
+            out.push(line.to_owned());
+            continue;
+        }
+        let str_at = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+            "system" => {
+                if event.get("subtype").and_then(Value::as_str) == Some("init") {
+                    let model = str_at(&event, "model").unwrap_or_else(|| "?".into());
+                    out.push(format!("[started, model {model}]"));
+                }
+            }
+            "assistant" => {
+                let content = event["message"]["content"].as_array().cloned();
+                for item in content.unwrap_or_default() {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = str_at(&item, "text")
+                                && !t.trim().is_empty()
+                            {
+                                out.push(t.trim_end().to_owned());
+                            }
+                        }
+                        Some("tool_use") => out.push(tool_line(
+                            &str_at(&item, "name").unwrap_or_else(|| "tool".into()),
+                            &item["input"],
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+            "user" => {
+                let content = event["message"]["content"].as_array().cloned();
+                for item in content.unwrap_or_default() {
+                    if item.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        let text = match &item["content"] {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        out.push(format!("  ✗ {}", clip(&text, 160)));
+                    }
+                }
+            }
+            "result" => {
+                let parsed = parse_usage(line);
+                let mut summary = vec![str_at(&event, "subtype").unwrap_or_else(|| "done".into())];
+                if let Some(t) = parsed.usage.num_turns {
+                    summary.push(format!("{t} turns"));
+                }
+                if let Some(c) = parsed.usage.cost_usd {
+                    summary.push(format!("${c:.2}"));
+                }
+                if let Some(t) = parsed.usage.total_tokens() {
+                    summary.push(format!("{} tokens", pons_core::runs::human_count(t)));
+                }
+                if let Some(ms) = event.get("duration_ms").and_then(Value::as_u64) {
+                    summary.push(pons_core::runs::human_duration(ms));
+                }
+                if parsed.is_error
+                    && let Some(r) = parsed.answer
+                {
+                    out.push(format!("error: {}", r.trim()));
+                }
+                out.push(format!("— finished: {}", summary.join(", ")));
+            }
+            // Codex.
+            "item.started" | "item.completed" => {
+                let completed = event["type"] == "item.completed";
+                let item = &event["item"];
+                match item.get("type").and_then(Value::as_str) {
+                    Some("agent_message") if completed => {
+                        if let Some(t) = str_at(item, "text") {
+                            out.push(t.trim_end().to_owned());
+                        }
+                    }
+                    Some("command_execution") if !completed => {
+                        let cmd = str_at(item, "command").unwrap_or_default();
+                        out.push(format!("→ Bash {}", clip(&cmd, 100)));
+                    }
+                    Some("command_execution") => {
+                        if let Some(code) = item.get("exit_code").and_then(Value::as_i64)
+                            && code != 0
+                        {
+                            out.push(format!("  ✗ exit {code}"));
+                        }
+                    }
+                    Some("file_change") if completed => {
+                        let paths: Vec<String> = item["changes"]
+                            .as_array()
+                            .map(|c| c.iter().filter_map(|c| str_at(c, "path")).collect())
+                            .unwrap_or_default();
+                        out.push(format!("→ Edit {}", paths.join(", ")));
+                    }
+                    Some("mcp_tool_call") if !completed => {
+                        let tool = str_at(item, "tool").unwrap_or_else(|| "tool".into());
+                        out.push(format!("→ {tool}"));
+                    }
+                    Some("web_search") if !completed => {
+                        out.push(format!(
+                            "→ WebSearch {}",
+                            str_at(item, "query").unwrap_or_default()
+                        ));
+                    }
+                    Some("error") => {
+                        out.push(format!(
+                            "error: {}",
+                            str_at(item, "message").unwrap_or_default()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            "turn.completed" => {
+                let parsed = parse_usage(line);
+                if let Some(t) = parsed.usage.total_tokens() {
+                    out.push(format!(
+                        "— turn finished: {} tokens",
+                        pons_core::runs::human_count(t)
+                    ));
+                }
+            }
+            "turn.failed" | "error" => {
+                let message = str_at(&event, "message")
+                    .or_else(|| str_at(&event["error"], "message"))
+                    .unwrap_or_else(|| event.to_string());
+                out.push(format!("error: {message}"));
+            }
+            _ => {}
+        }
+    }
+    let mut text = out.join("\n");
+    if raw.ends_with('\n') && !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CLAUDE: &str = r#"{"type":"system","subtype":"init","model":"claude-opus-5-5","session_id":"s"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Looking at the parser."},{"type":"tool_use","name":"Edit","input":{"file_path":"src/x.rs","old_string":"a","new_string":"b"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"no such file"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test\necho hi"}}]}}
+plain text from stderr
+{"type":"result","subtype":"success","is_error":false,"duration_ms":360000,"num_turns":6,"result":"Fixed it.","total_cost_usd":0.42,"usage":{"input_tokens":30000,"output_tokens":8000,"cache_read_input_tokens":100,"cache_creation_input_tokens":20}}
+"#;
+
+    const CODEX: &str = r#"{"type":"thread.started","thread_id":"t"}
+{"type":"item.started","item":{"id":"1","type":"command_execution","command":"ls src"}}
+{"type":"item.completed","item":{"id":"1","type":"command_execution","command":"ls src","exit_code":2}}
+{"type":"item.completed","item":{"id":"2","type":"file_change","changes":[{"path":"src/a.rs","kind":"update"}]}}
+{"type":"item.completed","item":{"id":"3","type":"agent_message","text":"Done."}}
+{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}
+"#;
 
     #[test]
     fn claude_settings_allow_edits_only_in_scope() {
@@ -325,7 +885,47 @@ mod tests {
         let allow = settings["permissions"]["allow"].as_array().unwrap();
         assert!(allow.contains(&serde_json::json!("Edit(src/auth/**)")));
         assert!(allow.contains(&serde_json::json!("Write(src/auth/**)")));
-        assert!(prompt("t", "/l", &["docs/*.md".to_owned()]).contains("scope is: docs/*.md"));
-        assert!(!prompt("t", "/l", &[]).contains("scope"));
+        assert!(lane_prompt("t", "/l", &["docs/*.md".to_owned()]).contains("scope is: docs/*.md"));
+        assert!(!lane_prompt("t", "/l", &[]).contains("scope"));
+        assert!(lane_prompt("t", "/l", &[]).contains("pons_note"));
+    }
+
+    #[test]
+    fn parses_claude_usage() {
+        let p = parse_usage(CLAUDE);
+        assert_eq!(p.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(p.usage.cost_usd, Some(0.42));
+        assert_eq!(p.usage.input_tokens, Some(30000));
+        assert_eq!(p.usage.output_tokens, Some(8000));
+        assert_eq!(p.usage.cache_read_tokens, Some(100));
+        assert_eq!(p.usage.cache_write_tokens, Some(20));
+        assert_eq!(p.usage.num_turns, Some(6));
+        assert_eq!(p.answer.as_deref(), Some("Fixed it."));
+    }
+
+    #[test]
+    fn parses_codex_usage() {
+        let p = parse_usage(CODEX);
+        assert_eq!(p.usage.input_tokens, Some(600));
+        assert_eq!(p.usage.cache_read_tokens, Some(400));
+        assert_eq!(p.usage.output_tokens, Some(50));
+        assert_eq!(p.usage.cost_usd, None);
+        assert_eq!(p.answer.as_deref(), Some("Done."));
+    }
+
+    #[test]
+    fn renders_readable_logs() {
+        let text = render_log(CLAUDE);
+        assert_eq!(
+            text,
+            "[started, model claude-opus-5-5]\nLooking at the parser.\n→ Edit src/x.rs\n  ✗ no such file\n\
+             → Bash cargo test …\nplain text from stderr\n\
+             — finished: success, 6 turns, $0.42, 38k tokens, 6 min\n"
+        );
+        let text = render_log(CODEX);
+        assert_eq!(
+            text,
+            "→ Bash ls src\n  ✗ exit 2\n→ Edit src/a.rs\nDone.\n— turn finished: 1k tokens\n"
+        );
     }
 }

@@ -114,6 +114,52 @@ pub struct LandArgs {
     pub test: Option<bool>,
     /// Secret-scan findings that are false positives, as "file:line" (or a whole file).
     pub allow_secrets: Option<Vec<String>>,
+    /// With test=true: if a check fails, start a fixer agent in the lane with the failures (it never lands).
+    pub fix: Option<bool>,
+    /// Fixer agent, "claude" or "codex" (default: [fix] in pons.toml, else claude).
+    pub agent: Option<String>,
+    /// Fixer model (default: [fix] in pons.toml).
+    pub model: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TestArgs {
+    /// Lane name.
+    pub lane: String,
+    /// If a check fails, start a fixer agent in the lane with the failures (it never lands).
+    pub fix: Option<bool>,
+    /// Fixer agent, "claude" or "codex" (default: [fix] in pons.toml, else claude).
+    pub agent: Option<String>,
+    /// Fixer model (default: [fix] in pons.toml).
+    pub model: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CostArgs {
+    /// Only this lane.
+    pub lane: Option<String>,
+    /// Only runs started in the last this many days.
+    pub since_days: Option<u32>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AskArgs {
+    /// The question about the code, e.g. "why does the token refresh retry three times?".
+    pub question: String,
+    /// Ask about this lane's current change instead of trunk.
+    pub lane: Option<String>,
+    /// "claude" (default) or "codex", for the answering agent.
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    /// Return only the gathered context (files, changes, landings) without running an agent.
+    /// Agents that can reason over the context themselves usually want this.
+    pub context_only: Option<bool>,
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -411,7 +457,8 @@ Conflicts are written into the files to resolve."
     #[tool(
         description = "Land a lane: rebase its change onto trunk, record provenance, and move trunk. \
 If it conflicts, trunk is untouched and the conflicts are written into the lane to fix before landing again. \
-With test=true, sync and run the checks first and land only if they all pass (the result has land=null otherwise). \
+With test=true, sync and run the checks first and land only if they all pass (the result has land=null otherwise); \
+add fix=true to start a fixer agent in the lane when a check fails (the result's `fix` is that agent run). \
 If the repo requires checks, landing without passing checks is refused."
     )]
     async fn pons_land(
@@ -421,8 +468,13 @@ If the repo requires checks, landing without passing checks is refused."
         let allow_secrets = args.allow_secrets.unwrap_or_default();
         if args.test == Some(true) {
             let repo = self.repo(args.repo);
+            let options = pons_api::FixOptions {
+                agent: args.agent,
+                model: args.model,
+            };
+            let fix = (args.fix == Some(true)).then_some(&options);
             return Self::reply(
-                pons_api::land_tested_with(&repo, &args.lane, &allow_secrets).await,
+                pons_api::land_tested_with(&repo, &args.lane, &allow_secrets, fix).await,
             );
         }
         self.run(
@@ -553,7 +605,7 @@ A lane that fails stays queued as failed with the reason, and the run continues.
     #[tool(
         description = "Explain who wrote lines of a file and why: for each run of lines, the change, its intent, \
 the actor (human or agent and model), the conversation thread, and checks that passed when it landed. \
-Use before changing code you didn't write."
+Use before changing code you didn't write. Also returns agent-run cost per change (runs)."
     )]
     async fn pons_why(
         &self,
@@ -585,14 +637,60 @@ check results for exactly this version, and whether it's ready to land (with blo
     #[tool(
         description = "Run the checks configured in trunk's pons.toml (commands and testing agents) against a lane's \
 current change, each in a throwaway checkout. Can take minutes. Returns each check's status, summary and output tail; \
-passed=true when all pass. Results are stored so a later land can see them."
+passed=true when all pass. Results are stored so a later land can see them. With fix=true, a failure starts a fixer \
+agent (Claude Code or Codex) in the same lane with the failing output; it never lands, so review and land after it finishes."
     )]
     async fn pons_test(
         &self,
-        Parameters(args): Parameters<LaneArg>,
+        Parameters(args): Parameters<TestArgs>,
     ) -> Result<CallToolResult, McpError> {
         let repo = self.repo(args.repo);
+        if args.fix == Some(true) {
+            let options = pons_api::FixOptions {
+                agent: args.agent,
+                model: args.model,
+            };
+            return Self::reply(pons_api::test_fix(&repo, &args.lane, &options).await);
+        }
         Self::reply(pons_api::test(&repo, &args.lane).await)
+    }
+
+    #[tool(
+        description = "What the coding agents Pons started cost: tokens, USD (Claude Code reports it; Codex only tokens) and time, \
+per lane and per agent and model, plus every run. Filter by lane and by days."
+    )]
+    async fn pons_cost(
+        &self,
+        Parameters(args): Parameters<CostArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::Cost {
+                lane: args.lane,
+                since_days: args.since_days,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Ask a question about the code, answered from Pons's history. Gathers candidate files (keyword matches with \
+excerpts), the changes behind the matching lines (change id, intent, actor and model, thread, checks) and recent landings, then has \
+a read-only headless agent answer, citing change ids. With context_only=true, returns just the gathered context so you can reason \
+over it yourself (fast, no model call)."
+    )]
+    async fn pons_ask(
+        &self,
+        Parameters(args): Parameters<AskArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let options = pons_api::AskOptions {
+            lane: args.lane,
+            agent: args.agent,
+            model: args.model,
+            context_only: args.context_only == Some(true),
+        };
+        Self::reply(pons_api::ask(&repo, &args.question, &options).await)
     }
 
     #[tool(
@@ -853,7 +951,8 @@ on APFS/btrfs/XFS, including ignored build output so builds start warm; other fi
     }
 
     #[tool(
-        description = "Recent landings on trunk with who made them (actor, model), why (intent) and the conversation thread."
+        description = "Recent landings on trunk with who made them (actor, model), why (intent), the conversation thread, \
+and what the agent runs on each cost (runs: tokens, USD, time)."
     )]
     async fn pons_log(
         &self,
@@ -874,7 +973,7 @@ create one with pons_lane_new (give a clear intent), edit files in the lane dire
 check progress with pons_status, review it with pons_review, run checks with pons_test, then pons_land \
 (test=true to sync, test and land in one step) to put the change on trunk. Before you finish, leave a handoff note \
 with pons_note (what's done, what's next, gotchas). pons_undo backs a lane out of a wrong turn. Before changing code you didn't write, \
-ask pons_why who wrote it and why. Edits are captured \
+ask pons_why who wrote it and why (or pons_ask with a question). Edits are captured \
 automatically; there is no add or commit step. If landing reports a conflict, fix the files marked \
 with <<<<<<< ======= >>>>>>> in the lane and land again. Pass your identity as actor \
 (agent:<name>@<model>) and your conversation link as thread so changes record who made them.")]

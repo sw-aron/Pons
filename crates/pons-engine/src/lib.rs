@@ -17,6 +17,7 @@ mod inspect;
 mod notes;
 mod queue;
 mod repo;
+mod runs;
 mod scope;
 mod secrets;
 mod settings;

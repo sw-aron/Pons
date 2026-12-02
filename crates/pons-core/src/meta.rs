@@ -8,6 +8,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::runs::{AgentRunRecord, RunUsage};
 use crate::scope::{Approval, LaneScope};
 use crate::{
     Actor, ActorKind, CheckResult, HandoffNote, Landing, Lane, LaneStatus, Provenance, QueueEntry,
@@ -86,6 +87,9 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX approvals_tree ON approvals(tree_id, parent_id);",
     // v4: handoff notes and the landing queue (idempotent; see V4_TABLES).
     V4_TABLES,
+    // v5: agent runs (cost per lane), keyed on the change they worked on
+    // (idempotent; see V5_TABLES).
+    V5_TABLES,
 ];
 
 /// Schema v4. Also run on every open (it only creates what's missing), so a
@@ -106,6 +110,29 @@ const V4_TABLES: &str = "CREATE TABLE IF NOT EXISTS notes (
         added_at    INTEGER NOT NULL,
         updated_at  INTEGER NOT NULL
     );";
+
+/// Schema v5. Like [`V4_TABLES`], also run on every open.
+const V5_TABLES: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
+        id                 TEXT PRIMARY KEY,
+        lane               TEXT NOT NULL,
+        change_id          TEXT NOT NULL,
+        agent              TEXT NOT NULL,
+        model              TEXT,
+        kind               TEXT NOT NULL,
+        task               TEXT NOT NULL,
+        started_at         INTEGER NOT NULL,
+        ended_at           INTEGER,
+        duration_ms        INTEGER,
+        exit_code          INTEGER,
+        input_tokens       INTEGER,
+        output_tokens      INTEGER,
+        cache_read_tokens  INTEGER,
+        cache_write_tokens INTEGER,
+        cost_usd           REAL,
+        num_turns          INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS agent_runs_change ON agent_runs(change_id);
+    CREATE INDEX IF NOT EXISTS agent_runs_started ON agent_runs(started_at);";
 
 #[derive(Debug, thiserror::Error)]
 pub enum MetaError {
@@ -154,6 +181,9 @@ impl MetaStore {
         }
         if MIGRATIONS.len() >= 4 {
             self.conn.execute_batch(V4_TABLES)?;
+        }
+        if MIGRATIONS.len() >= 5 {
+            self.conn.execute_batch(V5_TABLES)?;
         }
         Ok(())
     }
@@ -589,6 +619,100 @@ fn scope_from(globs: &str, exclusive: bool) -> Result<LaneScope, MetaError> {
     Ok(LaneScope { globs, exclusive })
 }
 
+const RUN_COLUMNS: &str = "id, lane, change_id, agent, model, kind, task, started_at, ended_at,
+    duration_ms, exit_code, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+    cost_usd, num_turns";
+
+impl MetaStore {
+    /// Store a finished agent run (replacing an earlier record of the same run).
+    pub fn upsert_run(&self, run: &AgentRunRecord) -> Result<(), MetaError> {
+        let u = &run.usage;
+        let int = |v: Option<u64>| v.map(|v| v as i64);
+        self.conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO agent_runs ({RUN_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+            ),
+            params![
+                run.id,
+                run.lane,
+                run.change_id,
+                run.agent,
+                run.model,
+                run.kind,
+                run.task,
+                run.started_at,
+                run.ended_at,
+                int(run.duration_ms),
+                run.exit_code,
+                int(u.input_tokens),
+                int(u.output_tokens),
+                int(u.cache_read_tokens),
+                int(u.cache_write_tokens),
+                u.cost_usd,
+                int(u.num_turns),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Runs that worked on a change, oldest first.
+    pub fn runs_for_change(&self, change_id: &str) -> Result<Vec<AgentRunRecord>, MetaError> {
+        self.query_runs("WHERE change_id = ?1", params![change_id])
+    }
+
+    /// Runs started at or after `since` (Unix seconds), optionally in one lane.
+    pub fn runs_since(
+        &self,
+        since: i64,
+        lane: Option<&str>,
+    ) -> Result<Vec<AgentRunRecord>, MetaError> {
+        match lane {
+            Some(lane) => {
+                self.query_runs("WHERE started_at >= ?1 AND lane = ?2", params![since, lane])
+            }
+            None => self.query_runs("WHERE started_at >= ?1", params![since]),
+        }
+    }
+
+    fn query_runs(
+        &self,
+        filter: &str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<AgentRunRecord>, MetaError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM agent_runs {filter} ORDER BY started_at, id"
+        ))?;
+        let rows = stmt.query_map(args, |row| {
+            let uint = |i: usize| -> rusqlite::Result<Option<u64>> {
+                Ok(row.get::<_, Option<i64>>(i)?.map(|v| v.max(0) as u64))
+            };
+            Ok(AgentRunRecord {
+                id: row.get(0)?,
+                lane: row.get(1)?,
+                change_id: row.get(2)?,
+                agent: row.get(3)?,
+                model: row.get(4)?,
+                kind: row.get(5)?,
+                task: row.get(6)?,
+                started_at: row.get(7)?,
+                ended_at: row.get(8)?,
+                duration_ms: uint(9)?,
+                exit_code: row.get(10)?,
+                usage: RunUsage {
+                    input_tokens: uint(11)?,
+                    output_tokens: uint(12)?,
+                    cache_read_tokens: uint(13)?,
+                    cache_write_tokens: uint(14)?,
+                    cost_usd: row.get(15)?,
+                    num_turns: uint(16)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
 fn check_from_row(row: &Row<'_>) -> rusqlite::Result<Result<CheckResult, MetaError>> {
     let status: String = row.get(7)?;
     let duration: i64 = row.get(11)?;
@@ -802,6 +926,32 @@ mod tests {
         store.insert_approval(&approval).unwrap();
         assert_eq!(store.approval_for("t", "p").unwrap(), Some(approval));
         assert_eq!(store.approval_for("t", "other").unwrap(), None);
+    }
+
+    #[test]
+    fn agent_runs_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MetaStore::open(&dir.path().join("pons.db")).unwrap();
+        let run = AgentRunRecord {
+            id: "r1".into(),
+            lane: "a".into(),
+            change_id: "c1".into(),
+            agent: "claude".into(),
+            kind: "task".into(),
+            started_at: 10,
+            usage: RunUsage {
+                input_tokens: Some(5),
+                cost_usd: Some(0.25),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        store.upsert_run(&run).unwrap();
+        store.upsert_run(&run).unwrap();
+        assert_eq!(store.runs_for_change("c1").unwrap(), vec![run.clone()]);
+        assert_eq!(store.runs_since(11, None).unwrap(), vec![]);
+        assert_eq!(store.runs_since(0, Some("a")).unwrap().len(), 1);
+        assert_eq!(store.runs_since(0, Some("b")).unwrap().len(), 0);
     }
 
     #[test]
