@@ -418,6 +418,23 @@ Targets on an M-series Mac with an SSD:
 | Land a small change | < 1 s |
 | Disk per extra lane | about 0 until files are written (M4) |
 
+Measured on 2026-12-01 (M-series Mac mini, APFS, kernel clone at depth 1,
+about 90k files, `PONS_DAEMON=off`, `scripts/bench.sh`):
+
+| Operation | Copy-on-write | Full checkout | Target |
+|---|---|---|---|
+| `pons init` | 0.25 s | | pass |
+| Create a lane | 2.8 s | 13.6 s | miss (2 s) |
+| Snapshot, nothing changed (no watcher) | 0.42 s | | miss (0.2 s is the daemon-watcher target) |
+| Land a one-file change | 0.27 s | | pass |
+| Real disk per lane (`df` delta) | 37 MB | 1.9 GB | pass |
+
+Copy-on-write makes lanes 5x faster and about 50x smaller. The rest of lane
+creation is two full stat walks (the main checkout's snapshot and the lane's
+verifying snapshot) plus git writing the worktree's index. Next steps: skip
+the main snapshot when the daemon's watcher says nothing changed, and write
+the worktree index from the cloned stat cache.
+
 ## Milestones
 
 **M1: engine and CLI (done).** `init` on new or existing git repos, lanes,
@@ -518,7 +535,17 @@ Its look is two colors (gray and blue) and mimics T3 Code until a custom
 design pass. Editing files, chat with agents, and sharing assets between
 projects come later, along with desktop notifications (an agent finished, a
 check failed, a lane is ready) and lane previews (run a lane's dev server on
-its own port to try a change before landing). Open UI fixes are listed in
+its own port to try a change before landing).
+
+First run and updates (requested 2026-12-01):
+- a first-run tour that shows what each part of the app does, then a
+  skippable step that sets up the MCP server for Claude Code, Codex and
+  others, including headless use (`pons mcp` for agents with no app open)
+- auto-update built into the app (Tauri's updater, signed releases)
+- after an update, a "what's new" tour. Tours stack: someone who skipped two
+  or more versions sees every version they missed, newest first. Skippable,
+  and replayable from the menu. Each release carries its tour content, so
+  the notes are written once with the change. Open UI fixes are listed in
 `apps/desktop/FIXES.md`.
 
 ## Decisions log
@@ -545,3 +572,4 @@ its own port to try a change before landing). Open UI fixes are listed in
 | 2026-12-01 | The Pons app (M7) is built with Tauri: a Rust backend linking the Pons crates, and a React + TypeScript frontend. |
 | 2026-12-01 | Lanes are copy-on-write clones of the main checkout, including ignored build output, with jj's stat cache copied and a verifying snapshot; full checkout where reflinks aren't available. |
 | 2026-12-01 | Twelve agent-workflow features approved for M5 to M7: lane scopes and locks, protected paths, landing queue, undo, secret scanning, cost per lane, auto-fix lanes, handoff notes, semantic `why`, secrets broker, notifications, lane previews. |
+| 2026-12-01 | The app gets a first-run tour with skippable MCP setup (headless included), auto-update, and stacked "what's new" tours for every version a user missed. |
