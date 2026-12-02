@@ -42,7 +42,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "PONS_UPDATER_PUBKEY_PLACEHOLDER: the owner replaces this with the contents of the .key.pub from `npx tauri signer generate` (see Auto-update in docs/SPEC.md). Until then the updater stays off.",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk2NTIxNEJBN0I4NTAxQUYKUldTdkFZVjd1aFJTbHFmU1ZrOEpXWitXUmhjeUdHVVI4WjBOdE0yZXRmRi9wTERNT1R1RW55YmoK",
       "endpoints": ["https://github.com/sw-aron/Pons/releases/latest/download/latest.json"]
     }
   }
