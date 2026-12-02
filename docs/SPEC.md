@@ -1174,7 +1174,8 @@ model?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?}` →
 so clients follow without a stream); `chat_status` → `ChatStatus {repo,
 running, turn, turn_started_at, queued, queue, session_id, model, turns,
 cost_usd, total_tokens, last_seq}`; `chat_stop {clear_queue?}` and
-`chat_reset` → `ChatStatus`. `pons chat send --wait` follows with `chat_log`
+`chat_reset` → `ChatStatus`; `chat_events` (see below).
+`pons chat send --wait` follows with `chat_log`
 until the turn answering its message ends (non-zero exit if it failed or was
 stopped); `pons chat log -f` follows forever. For the app (#66): load with
 `chat_log {limit}`, then follow with `chat_log {since: last seq, wait_ms}` (or
@@ -1203,6 +1204,53 @@ before it. Unknown entry kinds render as notices.
 additionally need what an unscoped agent needs (maintainer), since the chat
 starts any agent and lands. A remote sender is recorded as `human:<principal>`
 whatever `from` claims, unless it claims an `agent:`.
+`chat_events` is `read` with no fields; changing it is `agent-start` plus the
+same maintainer check (events start turns).
+
+### Pons events wake the chat (#65)
+
+`ponsd` feeds the repo's [notifications](#desktop-notifications-m7)
+(`agent_finished`, `checks_failed`, `lane_ready`, `approval_needed`, `landed`,
+`queue_failed`) into its main chat as `event` messages that start a turn, the
+way CI results wake an agent.
+
+- **Which chats.** Only repos whose chat has been used (`chat.json` exists)
+  and whose master switch is on. A never-used chat is never woken, so running
+  Pons doesn't start paid turns on its own. While any chat wants events,
+  `ponsd`'s notification watcher polls even with nobody on `/v1/events`.
+- **Settings**, per repo, in `<chat dir>/events.json`
+  (`{"enabled": true, "off": ["lane_ready"]}`): a master switch and one switch
+  per kind, all on by default, independent of the OS switches in
+  `notify.toml`. Request `chat_events {on?, enable?, disable?}` (kind names,
+  or `all`) → `{enabled, kinds: [{kind, enabled, description}]}`; with no
+  fields it only reads. CLI `pons chat events [--on|--off] [--enable KIND]...
+  [--disable KIND]...`, MCP `pons_chat_events` (the chat itself may read but
+  not change them).
+- **Batching.** A repo's events are collected for 5 s from the first one
+  (`PONS_CHAT_EVENT_BATCH_MS`), then sent as one message from `pons` with
+  `source` = the kinds, comma-separated, and text = `<title>: <body>`, or
+  "N things happened:" and one `- <title>: <body>` line each. It's queued like
+  any message, so it waits behind a running turn and merges with whatever
+  else is queued (prefixed `[Pons event]` in the prompt).
+- **Self-caused events are skipped.** Everything the chat does is a tool call
+  in its transcript (as `agent:main-chat`, thread `pons:chat/<repo>`). An
+  event is the chat's own when a call that can cause that kind, on the same
+  lane (or any lane, for calls without one), was still in progress at or
+  after the start of the poll window that saw it, minus 5 s of slack; it is
+  checked when the poll sees the event and again when the batch is sent.
+  `pons_land` → landed, checks_failed, lane_ready, approval_needed;
+  `pons_set_land`, `pons_queue_run` → landed, checks_failed, lane_ready,
+  queue_failed; `pons_queue_add` → queue_failed; `pons_test` → checks_failed,
+  lane_ready; `pons_sync` → checks_failed, lane_ready, approval_needed;
+  `pons_snapshot`, `pons_undo`, edit tools on a file under `<lanes
+  dir>/<lane>/` → lane_ready, approval_needed; `pons_agent_stop` →
+  agent_finished. An agent the chat *started* finishing is not self-caused:
+  waking the chat for it is the point.
+- **No loops.** Because the chat's own effects are filtered, a turn started by
+  events can't wake the chat with events it caused. As a backstop, after 20
+  event messages in a row with no message from a person
+  (`PONS_CHAT_EVENT_CHAIN`), events are dropped and one `notice` says so,
+  until someone writes to the chat.
 
 ## Secrets broker (M6)
 
@@ -1852,10 +1900,13 @@ or `notify-send` (`--dry-run` only builds it).
   repo) in the app, at the start or the end of the command,
   aren't announced: they just did it. Turning a kind on asks the OS for
   permission where it needs asking (macOS asks on the first notification).
-- `ponsd` runs a watcher every 10 s (`PONS_NOTIFY_INTERVAL_MS`) only while
+- `ponsd` runs a watcher every 10 s (`PONS_NOTIFY_INTERVAL_MS`) while
   someone listens to `GET /v1/events`, and emits each as
   `{"type": "notification", ...}`, for the phone app and other remote
-  clients. With nobody listening it forgets its snapshots.
+  clients. The same watcher wakes main chats (with their own switches, see
+  [Pons events wake the chat](#pons-events-wake-the-chat-65)) and keeps
+  polling while any chat wants events. With nobody interested it forgets its
+  snapshots.
 
 ## Auto-update (M7)
 

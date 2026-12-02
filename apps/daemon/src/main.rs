@@ -10,6 +10,7 @@
 //!   clients (`--http`, or `listen` in `~/.pons/remote.toml`); see `remote`.
 
 mod access;
+mod chat_events;
 mod events;
 mod remote;
 mod repo_actor;
@@ -58,7 +59,7 @@ impl Daemon {
     /// Run the repo's queued chat turns in this process if nobody is (the
     /// chat's runner lock also keeps out other processes). Turn progress
     /// goes out as `chat` events on `/v1/events`.
-    fn ensure_chat_runner(&self, runtime: &tokio::runtime::Handle, root: &Path) {
+    pub(crate) fn ensure_chat_runner(&self, runtime: &tokio::runtime::Handle, root: &Path) {
         if !pons_api::chat::needs_runner(root) {
             return;
         }
@@ -159,7 +160,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
         .and_then(|ms| ms.parse().ok())
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(10));
-    tokio::spawn(events::watch_notifications(notify_every));
+    tokio::spawn(events::watch_notifications(notify_every, daemon.clone()));
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing SIGTERM handler")?;

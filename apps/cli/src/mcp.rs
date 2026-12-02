@@ -131,6 +131,18 @@ pub struct ChatLogArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatEventsArgs {
+    /// The master switch: true lets Pons events wake the chat, false turns them all off.
+    pub on: Option<bool>,
+    /// Kinds to switch on: agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, or all.
+    pub enable: Option<Vec<String>>,
+    /// Kinds to switch off (same names, or all).
+    pub disable: Option<Vec<String>>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatStopArgs {
     /// true also drops queued messages (otherwise they run next).
     pub clear_queue: Option<bool>,
@@ -1799,6 +1811,32 @@ It runs as the next turn, queued behind a running one. Returns the message id; f
             return Ok(refused);
         }
         self.run(args.repo, Request::ChatReset).await
+    }
+
+    #[tool(
+        description = "Which Pons events wake the repo's main chat (each starts a turn, batched): agent finished, checks \
+failed, lane ready, approval needed, landed, queue failed. With no arguments, the settings; `on` is the master switch, \
+`enable`/`disable` switch kinds. Events the chat caused itself never wake it."
+    )]
+    async fn pons_chat_events(
+        &self,
+        Parameters(args): Parameters<ChatEventsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let enable = args.enable.unwrap_or_default();
+        let disable = args.disable.unwrap_or_default();
+        let change = args.on.is_some() || !enable.is_empty() || !disable.is_empty();
+        if change && let Some(refused) = Self::refuse_in_chat("changing pons_chat_events") {
+            return Ok(refused);
+        }
+        self.run(
+            args.repo,
+            Request::ChatEvents {
+                on: args.on,
+                enable,
+                disable,
+            },
+        )
+        .await
     }
 
     #[tool(
