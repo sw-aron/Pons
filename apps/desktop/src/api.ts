@@ -458,7 +458,7 @@ export type CliAdvice = "no_bundle" | "install" | "update" | "relink" | "foreign
 export interface CliToolsStatus {
   app_version: string;
   cli: {
-    bundled: { dir: string; pons: string; ponsd: string; version: string | null; in_app_bundle: boolean } | null;
+    bundled: { dir: string; pons: string; ponsd: string; version: string | null; in_app_bundle: boolean; outside_applications?: boolean } | null;
     /** The first `pons` on PATH. */
     installed: { path: string; target: string; version: string | null; owner: CliOwner } | null;
     /** Where Install would put the link. */

@@ -82,6 +82,12 @@ function CliRows({ t }: { t: ReturnType<typeof useCliTools> }) {
               ? <>pons and ponsd {bundled.version ?? "?"} · <code>{bundled.dir}</code>{!bundled.in_app_bundle && " (development build)"}</>
               : "This build doesn't include them (a development build without sidecars: `npm run app:dev`)."}
           </div>
+          {bundled?.outside_applications && (
+            <div className="small-text acc-text" style={{ marginTop: 4 }}>
+              Pons is running from outside Applications. Move Pons.app to your Applications folder first: the installed
+              pons command points into the app and would break when it moves.
+            </div>
+          )}
         </div>
       </div>
 

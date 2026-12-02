@@ -38,6 +38,9 @@ pub struct Bundled {
     pub version: Option<String>,
     /// Inside a `.app` (false in `tauri dev`, where it's `target/debug`).
     pub in_app_bundle: bool,
+    /// A `.app` running from somewhere other than an Applications folder
+    /// (Downloads, a mounted disk image): a link into it breaks once it moves.
+    pub outside_applications: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -193,13 +196,20 @@ pub fn bundled_in(dir: &Path) -> Option<Bundled> {
     if !is_executable(&pons) || !is_executable(&ponsd) {
         return None;
     }
+    let in_app_bundle = dir.to_string_lossy().contains(".app/Contents/");
     Some(Bundled {
         dir: dir.to_path_buf(),
         version: binary_version(&pons),
-        in_app_bundle: dir.to_string_lossy().contains(".app/Contents/"),
+        in_app_bundle,
+        outside_applications: in_app_bundle && !in_applications(dir),
         pons,
         ponsd,
     })
+}
+
+/// Whether `dir` is inside `/Applications` or `~/Applications`.
+pub fn in_applications(dir: &Path) -> bool {
+    dir.components().any(|c| c.as_os_str() == "Applications") && !dir.starts_with("/Volumes")
 }
 
 /// Where to link `pons`: `$PONS_CLI_LINK_DIRS`, else `/usr/local/bin` and
@@ -404,6 +414,22 @@ pub fn daemon_needs_restart(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn applications_folder_detection() {
+        assert!(in_applications(Path::new(
+            "/Applications/Pons.app/Contents/MacOS"
+        )));
+        assert!(in_applications(Path::new(
+            "/Users/me/Applications/Pons.app/Contents/MacOS"
+        )));
+        assert!(!in_applications(Path::new(
+            "/Users/me/Downloads/Pons.app/Contents/MacOS"
+        )));
+        assert!(!in_applications(Path::new(
+            "/Volumes/Pons/Applications/Pons.app/Contents/MacOS"
+        )));
+    }
 
     fn fake_binary(path: &Path, version: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
