@@ -127,3 +127,70 @@ export interface AgentLog extends AgentRun {
 
 /** Agents the phone can start. */
 export type AgentName = "claude" | "codex";
+
+/** A change set: lanes across repos reviewed and landed together (`pons set`). */
+export interface SetMember {
+  repo: string;
+  repo_name: string;
+  lane: string;
+  change_id?: string;
+  commit_id?: string;
+  pr_url?: string;
+}
+export interface ChangeSet {
+  id: string;
+  name: string;
+  intent: string;
+  status: "open" | "landed";
+  created_at: number;
+  landed_at?: number;
+  members: SetMember[];
+}
+export interface SetMemberStatus {
+  repo: string;
+  repo_name: string;
+  lane: string;
+  /** How its landing reaches the remote. */
+  mode: "local" | "push" | "pr" | null;
+  path: string | null;
+  files: string[];
+  on_trunk_tip: boolean;
+  has_conflict: boolean;
+  configured_checks: string[];
+  checks: string[];
+  protected_files: string[];
+  approved: boolean;
+  out_of_scope: string[];
+  secrets: string[];
+  ready: boolean;
+  blockers: string[];
+  commit_id?: string;
+  pr_url?: string;
+}
+export interface SetStatusView extends ChangeSet {
+  ready: boolean;
+  member_status: SetMemberStatus[];
+}
+export interface SetMemberLanding {
+  repo: string;
+  repo_name: string;
+  lane: string;
+  mode: "local" | "push" | "pr" | null;
+  ready: boolean;
+  blockers?: string[];
+  test?: TestOutcome;
+  land?: LandOutcome;
+  rolled_back?: boolean;
+  rollback_error?: string;
+  pr_url?: string;
+  publish_error?: string;
+}
+export interface SetLandOutcome {
+  id: string;
+  name: string;
+  landed: boolean;
+  failed?: string;
+  /** Some landings couldn't be rolled back and are still on trunk. */
+  partial?: boolean;
+  members: SetMemberLanding[];
+}

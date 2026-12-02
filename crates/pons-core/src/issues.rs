@@ -742,6 +742,14 @@ impl MetaStore {
         Ok(())
     }
 
+    pub fn unlink_landing_issue(&self, change_id: &str) -> Result<(), MetaError> {
+        self.conn.execute(
+            "DELETE FROM landing_issues WHERE change_id = ?1",
+            params![change_id],
+        )?;
+        Ok(())
+    }
+
     pub fn landing_issue(&self, change_id: &str) -> Result<Option<i64>, MetaError> {
         Ok(self
             .conn

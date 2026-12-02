@@ -157,7 +157,11 @@ Pons-Lane: auth-fix
 Pons-Actor: agent:claude@claude-opus-5-5
 Pons-Thread: t3code:thread/abc
 Pons-Check: tests pass
+Pons-Set: set-1a2b3c4d
 ```
+
+`Pons-Set` is only there when the landing was part of a change set (`pons
+set land`, see "Change sets").
 
 `pons why` reads these back, so attribution survives even if `.pons` is lost
 or the change was landed on another machine.
@@ -422,6 +426,9 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Landing queue | `pons queue add <lane>...\|list\|rm <lane>\|run` | `pons_queue_add`, `pons_queue_list`, `pons_queue_remove`, `pons_queue_run` |
 | Issues | `pons issue new -t <title> [-b] [-l <label>]... [-m] [-a]`, `pons issue list [--state] [--label] [--milestone]`, `pons issue show\|edit\|comment\|close\|reopen <n>` | `pons_issue_new`, `pons_issue_list`, `pons_issue_show`, `pons_issue_edit`, `pons_issue_comment`, `pons_issue_close`, `pons_issue_reopen` |
 | Sync issues with GitHub | `pons issue sync` | `pons_issue_sync` |
+| Change sets (lanes across repos) | `pons set new <name> -i <intent> --repo <r>... [--actor] [--thread] [--scope <glob>...] [--exclusive]`, `pons set attach <set> --repo <r> [--lane]`, `pons set detach <set> --repo <r>`, `pons set list`, `pons set rm <set>` | `pons_set_new`, `pons_set_attach`, `pons_set_detach`, `pons_set_list`, `pons_set_remove` |
+| Combined review of a set | `pons set status <set>` | `pons_set_status` |
+| Land a set (all or nothing) | `pons set land <set> [--no-publish]` | `pons_set_land` (`publish`) |
 | Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
 | Manage the daemon | `pons daemon install\|uninstall\|status` | `pons_daemon_install`, `pons_daemon_uninstall`, `pons_daemon_status` |
 | Serve remote clients over HTTP | `pons daemon serve-remote [--listen <addr>] [--off] [--cf-team-domain --cf-aud] [--no-cf-access]` | `pons_daemon_serve_remote` |
@@ -493,7 +500,7 @@ Bind to localhost; the intended deployment is Cloudflare Tunnel to
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `test`, `land_tested` (land). Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `test`, `land_tested`, `set_land` (land). The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot), and a keep-alive comment every 15 s |
 
 HTTP status codes are for the transport (401 unauthenticated, 403 not
@@ -853,6 +860,94 @@ The fixer never lands anything. Review its work and land as usual (`pons
 land --test` again). The commands still exit non-zero, since the checks
 failed; the JSON gains `fix` (the agent run) or `fix_skipped` (why none was
 started, e.g. `max_attempts` reached).
+
+## Change sets (multi-repo changes, M6)
+
+One intent often spans repos (an API change and its client). A **change
+set** groups one lane in each of several registered repos under one id and
+intent, so they are reviewed together and land together.
+
+**Where it lives.** A set spans repos, so it is stored with the other
+per-user state, in `~/.pons/sets.toml` (`$PONS_HOME/sets.toml`), written by
+rename like `repos.toml`: id (`set-<8 hex>`), name, intent, status (`open`
+or `landed`), times, and per member the repo root and registered name, the
+lane, and after landing its change id, trunk commit and pull request URL.
+Nothing new goes into any repo's `.pons/pons.db`; each landing carries the
+set id as a `Pons-Set: <id>` trailer, so `git log` alone shows which commits
+in which repos belong together.
+
+**Commands.** Repos are given by registered name (`pons repos list`) or
+path (a Pons repo that isn't registered yet is registered, as `pons init`
+does). Sets are referred to by id, a unique id prefix (`set-` and at least 4
+more characters), or name.
+
+- `pons set new <name> -i <intent> --repo api --repo web` creates a lane
+  named `<name>` in each repo (same intent, actor, thread, optional scope),
+  all or none: if one can't be created, the ones already made are removed.
+  An open set's name is unique. At least two repos.
+- `pons set attach <set> --repo <r> [--lane <lane>]` adds an existing lane
+  (default: one named like the set). A lane can be in one open set, a set
+  has one lane per repo.
+- `pons set detach <set> --repo <r>` takes a member out; its lane is kept.
+  `pons set rm <set>` forgets the set; lanes and landings are kept.
+- `pons set status <set>` is one review across repos: per member, how it
+  lands (`mode`: `local`, `push` or `pr`), changed files, configured checks
+  and their results on exactly this version, protected files and whether
+  they're approved, out-of-scope files, secret findings, conflicts and
+  whether it's on the trunk tip, and the blockers `pons review` would give;
+  `ready` is true when every member would land now. It doesn't run checks.
+- `pons set land <set>` lands every member or none (below). It runs in the
+  caller's process, like `pons queue run`; each repo only gets its own short
+  requests, so no repo's daemon thread waits on another repo or on checks.
+
+**Landing a set.**
+
+1. *Prepare* every member, landing nothing: sync the lane onto trunk (a
+   conflict blocks), run trunk's checks when the repo has any (the same
+   `CheckPrepare`/`CheckRecord` path as `pons land --test`), then review.
+   Any member that isn't ready (failed check, needs approval, out of scope,
+   secret, no changes, missing lane or repo) means nothing lands, and every
+   member's blockers are reported.
+2. *Land* members one at a time with `Pons-Set`, the ones that can be
+   rolled back first (`local`, and `pr`, where landing is local) and
+   push-mode repos last, so a refused push is the likely last step.
+3. If a landing fails (an error, or a push-mode landing whose push failed
+   and so stayed local), *roll back* this run's landings, newest first,
+   with `Request::Unland`. That is a new jj operation reversing the land
+   operation: trunk goes back to the commit it had, and the landed commit
+   is rewritten back into the lane's change (same change id, message
+   without the trailers, plus anything edited in the lane since) as the
+   lane's working copy again. The landing record is deleted, the lane is
+   open with its intent again, and a linked issue is linked back to the lane
+   (with a "rolled back" comment, reopened if the landing closed it). The op
+   log keeps both operations. Unland refuses when trunk has moved past the
+   landing, the lane moved off it, or the landing is already on the remote:
+   a pushed landing can't be undone without a force push, which Pons never
+   does, so the outcome marks it `partial` with the reason (`rollback_error`)
+   and the landing stays; revert it with a new landing.
+4. When all landed, the set is marked `landed` with each member's change and
+   commit. Linked issues are synced as after `pons land`. PR-mode members are
+   then published without waiting on CI (`pons publish`'s first step: push
+   the branch, open the pull request), the URLs are stored in the set, and
+   every pull request's body is rewritten (`gh pr edit --body`) so that each
+   lists the others: "Part of change set <name> (<id>): <intent>. It lands
+   together with: - <repo> (lane <lane>): <PR URL>". The paragraph goes
+   before the trailers, and `pr_text` adds it whenever a landing has a
+   `Pons-Set` trailer, so later `pons publish` runs (and the squash merge)
+   keep it. If an older unpublished landing is ahead in that repo's queue,
+   the pull request is opened by a later `pons publish`; `publish_error`
+   says so. `--no-publish` (MCP `publish: false`) skips publishing.
+
+`pons set land` exits 1 when the set didn't land. Its JSON has `landed`,
+`failed`, `partial` and per member `ready`, `blockers`, `test`, `land`,
+`rolled_back`, `rollback`, `rollback_error`, `pr_url` and `publish_error`.
+
+**Limits.** Landing a set is all-or-nothing across repos only as far as
+git allows: push-mode repos land last, but if two push-mode repos are in a
+set and the second push fails, the first is already on its remote and is
+reported, not undone. Pull requests in PR mode merge independently on
+GitHub once their CI passes; Pons doesn't hold one back for another yet.
+Landing a member lane on its own with `pons land` is still allowed.
 
 ## Agent runs and cost (M5)
 
@@ -1320,7 +1415,7 @@ library). A secrets broker: agents get references, and
 Pons injects the values at run time, so keys never land in a lane, log or
 transcript, and one agent's access can be revoked alone (done; see "Secrets
 broker"). Multi-repo changes
-that are reviewed and landed together.
+that are reviewed and landed together (done; see "Change sets").
 
 **M7 and beyond: the Pons app.** The editor, git client and agent app in one,
 with flowform-style orchestration, replacing VS Code, GitHub Desktop and T3
@@ -1440,6 +1535,7 @@ browser.
 | 2026-12-01 | Issues live in `.pons/pons.db` (schema v6, idempotent like v4/v5) and sync with GitHub Issues through `gh` in the caller's process, like `pons publish`. Sync is a per-field three-way merge against the last-synced `base`, with last-writer-wins (local field edit time vs GitHub `updatedAt`, ties to GitHub) when both sides changed a field; nothing is deleted, comments are matched by URL. Local issues are `L<id>` until synced, then `#<number>`. Landing a linked lane comments on the issue and closes it unless it waits on a PR (`close_issues_on_land`, default true); the PR body gets `Closes #N`. |
 | 2026-12-02 | Remote transport is HTTP/1.1 served by ponsd (hyper, off by default, localhost behind Cloudflare Tunnel): `POST /v1/rpc` carries the socket's envelopes, `/v1/op/*` runs client-side helpers in the daemon, `/v1/events` is SSE. Auth is device tokens (SHA-256 hashes in `~/.pons/remote-tokens.toml`, 0600, re-read per request) with read/write/admin scopes; approvals need admin and record `human:<token name>`; only registered repos are reachable; failed auth is rate limited per client; token management is host-only. Cloudflare Access assertions are optional and claim-checked; signature verification is a TODO (done since; see the JWT row below). |
 | 2026-12-01 | Secrets broker: values only in the OS keychain (`security` on macOS, `secret-tool` on Linux, by shelling out: no new dependencies), metadata (scope, grants, version) in `~/.pons/secrets.toml`; grants by agent, model, lane or all agents; people get everything in scope, agents only grants, and only people grant; no command prints a value (`pons secret run` is the way to use one); MCP refuses inline values without `allow_inline`; injected values are redacted to `[secret:NAME]` in logs, check output and answers, and an exact value in added lines blocks landing. Protects against leaks and over-broad access, not against a granted agent exfiltrating at run time. `PONS_SECRET_BACKEND=file:<dir>` is a test-only insecure backend. |
+| 2026-12-02 | Change sets (multi-repo changes) live in `~/.pons/sets.toml` next to the repo registry (no repo migration) and are recorded on each landing as a `Pons-Set` trailer. `pons set land` runs in the caller's process: prepare every member (sync, checks via the `land --test` path, review) and land only if all are ready; land reversible repos (local, PR mode) before push-mode ones; on a failure, roll back this run's landings with a new `Unland` jj operation (trunk back, landed commit rewritten back into the lane's change); pushed landings are never force-pushed back and are reported as partial. PR-mode members are published without waiting and their PR bodies cross-linked with `gh pr edit`. |
 | 2026-12-01 | Shared assets library: a plain directory at `~/.pons/library` (mcp TOML, skill dirs, agent and rule markdown, profiles); secrets only as `pons-secret:NAME` references; per-repo inheritance in untracked `.pons/assets.toml` with `override` entries; apply merges into `.mcp.json`, a marked block at the end of `.codex/config.toml`, `.claude/skills`, `.agents/skills`, `.claude/agents`, and a marked block in AGENTS.md (CLAUDE.md gets it or `@AGENTS.md`); `.pons/assets-applied.json` tracks what Pons owns; references materialize as `${NAME}` for Claude Code and `env_vars`/`env_http_headers`/`bearer_token_env_var` for Codex, never as values, rather than wrapping servers in `pons secret run`. |
 | 2026-12-02 | The app's human-only actions (approve protected paths, grant a secret) are separate Tauri commands that take `confirm_human` and always act as the app's user (`human:$USER`), sent only from a click after an in-app confirmation. Secret values go from a password field to the keychain once (`secret_set`/`secret_rotate` in the app's process) and are never returned or shown. Long helpers (test, land --test, queue run, publish, issue sync) run as async Tauri commands calling the pons-api functions, so the UI keeps working while they run. |
 | 2026-12-02 | Cloudflare Access JWTs are verified (RS256 only, against the team's JWKS, cached 1 h, refetched on an unknown kid at most every 10 s, stale keys usable for 24 h when a refresh fails, fail closed otherwise). Crates: `ring` for the signature and `ureq` (rustls on ring, webpki roots) to fetch the keys, rather than `jsonwebtoken` (which needs a crypto backend anyway) or `rsa` (pure-Rust RSA with an open timing advisory); the JWT itself is parsed by hand. |

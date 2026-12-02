@@ -16,6 +16,7 @@ pub mod registry;
 pub mod remote;
 pub mod runs;
 pub mod scope;
+pub mod sets;
 mod types;
 mod workflow;
 

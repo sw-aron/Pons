@@ -116,6 +116,10 @@ enum Command {
     /// The landing queue: lanes land one at a time (sync, test, land, next).
     #[command(subcommand)]
     Queue(QueueCommand),
+    /// Change sets: one change made in lanes across several repos, reviewed
+    /// and landed together (all or nothing). Sets live in ~/.pons/sets.toml.
+    #[command(subcommand)]
+    Set(SetCommand),
     /// Issues: the why before the work. Stored in the repo, work offline,
     /// and sync both ways with GitHub Issues (`pons issue sync`). Local
     /// issues show as `L3` until synced, then as `#42`.
@@ -607,6 +611,71 @@ enum QueueCommand {
     Run,
 }
 
+#[derive(Subcommand)]
+enum SetCommand {
+    /// Create a lane with the set's name in each repo, sharing one set id
+    /// and intent. All lanes are made, or none.
+    New {
+        /// Set name, also the lane name in every repo.
+        name: String,
+        /// What the change is for, across all repos.
+        #[arg(short, long)]
+        intent: String,
+        /// A registered repo name (`pons repos list`) or a path. Repeat for
+        /// each repo (at least two).
+        #[arg(long = "repo", required = true, value_name = "REPO")]
+        repos: Vec<String>,
+        /// Who is working, as kind:name[@model]. Defaults to $PONS_ACTOR, else human:$USER.
+        #[arg(long, env = "PONS_ACTOR")]
+        actor: Option<String>,
+        /// Link or id of the conversation driving this change.
+        #[arg(long)]
+        thread: Option<String>,
+        /// Limit every lane to paths matching this glob (repeatable).
+        #[arg(long, value_name = "GLOB")]
+        scope: Vec<String>,
+        /// Make the scope a lock in each repo.
+        #[arg(long, requires = "scope")]
+        exclusive: bool,
+    },
+    /// Add an existing lane in another repo to a set.
+    Attach {
+        /// Set id or name.
+        set: String,
+        /// Registered repo name or path.
+        #[arg(long)]
+        repo: String,
+        /// The lane (default: the set's name).
+        #[arg(long)]
+        lane: Option<String>,
+    },
+    /// Take a repo's lane out of a set. The lane itself is kept.
+    Detach {
+        set: String,
+        /// Registered repo name or path.
+        #[arg(long)]
+        repo: String,
+    },
+    /// List change sets, newest first.
+    List,
+    /// One combined review across the set's repos: changes, checks,
+    /// approvals, scope, secrets and conflicts per repo, and whether the set
+    /// is ready to land.
+    Status { set: String },
+    /// Land every lane of the set, or none: sync and run each repo's checks
+    /// first, land only if all are ready, and roll back the repos already
+    /// landed if a later one fails. PR-mode repos get cross-linked pull
+    /// requests. Runs here, not in the daemon.
+    Land {
+        set: String,
+        /// PR mode: don't open the pull requests now (`pons publish` later).
+        #[arg(long)]
+        no_publish: bool,
+    },
+    /// Forget a set. Its lanes and landings are kept.
+    Rm { set: String },
+}
+
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum OnOff {
     On,
@@ -1085,6 +1154,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Request::Land {
                     lane,
                     allow_secrets: allow_secret,
+                    set: None,
                 },
             )
             .await?;
@@ -1686,6 +1756,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Set(cmd) => run_set(&cwd, &out, cmd).await,
         Command::Issue(cmd) => run_issue(&cwd, &out, cmd).await,
         Command::Secret(cmd) => run_secret(&cwd, &out, cmd),
         Command::Mcp => mcp::serve(cwd).await,
@@ -1975,6 +2046,213 @@ fn run_secret(cwd: &Path, out: &Output, cmd: SecretCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+async fn run_set(cwd: &Path, out: &Output, cmd: SetCommand) -> Result<()> {
+    match cmd {
+        SetCommand::New {
+            name,
+            intent,
+            repos,
+            actor,
+            thread,
+            scope,
+            exclusive,
+        } => {
+            let options = pons_api::SetNewOptions {
+                name,
+                intent,
+                repos,
+                actor: actor_or_user(actor)?,
+                thread: thread.or_else(pons_core::thread_from_env),
+                scope,
+                exclusive,
+            };
+            let created = pons_api::set_new(cwd, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&created, || render_set_created(&created, "Created"))
+        }
+        SetCommand::Attach { set, repo, lane } => {
+            let created = pons_api::set_attach(cwd, &set, &repo, lane.as_deref())
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&created, || render_set_created(&created, "Attached to"))
+        }
+        SetCommand::Detach { set, repo } => {
+            let set = pons_api::set_detach(cwd, &set, &repo).map_err(|e| anyhow!(e))?;
+            out.print(&set, || {
+                format!(
+                    "Detached {repo} from change set {} ({}); its lane is kept",
+                    set.name, set.id
+                )
+            })
+        }
+        SetCommand::List => {
+            let sets = pons_api::set_list().map_err(|e| anyhow!(e))?;
+            out.print(&sets, || render_set_list(&sets))
+        }
+        SetCommand::Status { set } => {
+            let view = pons_api::set_status(&set).await.map_err(|e| anyhow!(e))?;
+            out.print(&view, || render_set_status(&view))
+        }
+        SetCommand::Land { set, no_publish } => {
+            let options = pons_api::SetLandOptions {
+                publish: !no_publish,
+            };
+            let outcome = pons_api::set_land(&set, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&outcome, || render_set_land(&outcome))?;
+            if !outcome.landed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        SetCommand::Rm { set } => {
+            let removed = pons_api::set_remove(&set).map_err(|e| anyhow!(e))?;
+            out.print(&removed, || {
+                format!(
+                    "Forgot change set {}; its lanes are kept",
+                    removed["removed"].as_str().unwrap_or("")
+                )
+            })
+        }
+    }
+}
+
+fn render_set_created(created: &pons_api::SetCreated, verb: &str) -> String {
+    let mut text = format!(
+        "{verb} change set {} ({}): {}",
+        created.set.name, created.set.id, created.set.intent
+    );
+    for lane in &created.lanes {
+        text.push_str(&format!(
+            "\n  {:<16} lane {:<16} {}",
+            lane.repo_name, lane.lane, lane.path
+        ));
+    }
+    text
+}
+
+fn render_set_list(sets: &[pons_core::sets::ChangeSet]) -> String {
+    if sets.is_empty() {
+        return "No change sets. `pons set new <name> -i <intent> --repo a --repo b` makes one."
+            .to_owned();
+    }
+    sets.iter()
+        .map(|s| {
+            let status = match s.status {
+                pons_core::sets::SetStatus::Open => "open",
+                pons_core::sets::SetStatus::Landed => "landed",
+            };
+            let repos: Vec<&str> = s.members.iter().map(|m| m.repo_name.as_str()).collect();
+            format!(
+                "{}  {:<16} {:<7} [{}]  {}",
+                s.id,
+                s.name,
+                status,
+                repos.join(", "),
+                s.intent
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_set_status(view: &pons_api::SetStatusView) -> String {
+    let mut text = format!(
+        "Change set {} ({}): {}\n",
+        view.set.name, view.set.id, view.set.intent
+    );
+    for m in &view.member_status {
+        let mark = if m.ready { "ready" } else { "not ready" };
+        text.push_str(&format!(
+            "\n{} (lane {}, {}): {mark}\n",
+            m.repo_name,
+            m.lane,
+            m.mode.as_deref().unwrap_or("?")
+        ));
+        if m.files.is_empty() {
+            text.push_str("  no changes\n");
+        } else {
+            text.push_str(&format!(
+                "  {} file(s): {}\n",
+                m.files.len(),
+                m.files.join(", ")
+            ));
+        }
+        if !m.configured_checks.is_empty() {
+            let checks = if m.checks.is_empty() {
+                "not run".to_owned()
+            } else {
+                m.checks.join(", ")
+            };
+            text.push_str(&format!("  checks: {checks}\n"));
+        }
+        if !m.protected_files.is_empty() {
+            text.push_str(&format!(
+                "  protected: {} ({})\n",
+                m.protected_files.join(", "),
+                if m.approved {
+                    "approved"
+                } else {
+                    "needs approval"
+                }
+            ));
+        }
+        for b in &m.blockers {
+            text.push_str(&format!("  - {b}\n"));
+        }
+        if let Some(pr) = &m.pr_url {
+            text.push_str(&format!("  pull request: {pr}\n"));
+        }
+    }
+    text.push_str(if view.ready {
+        "\nReady to land: `pons set land` lands every repo or none."
+    } else {
+        "\nNot ready. `pons set land` checks again (and runs the checks) before landing anything."
+    });
+    text
+}
+
+fn render_set_land(outcome: &pons_api::SetLandOutcome) -> String {
+    let mut text = if outcome.landed {
+        format!(
+            "Landed change set {} ({}) in every repo:",
+            outcome.name, outcome.id
+        )
+    } else {
+        format!(
+            "Change set {} ({}) did not land: {}",
+            outcome.name,
+            outcome.id,
+            outcome.failed.as_deref().unwrap_or("")
+        )
+    };
+    for m in &outcome.members {
+        let state = match (&m.land, m.rolled_back, &m.rollback_error) {
+            (Some(_), true, _) => "rolled back".to_owned(),
+            (Some(l), false, Some(e)) => format!("STILL LANDED as {} ({e})", short(&l.commit_id)),
+            (Some(l), false, None) => format!("landed as {}", short(&l.commit_id)),
+            (None, _, _) if m.ready => "ready, not landed".to_owned(),
+            (None, _, _) => "not ready".to_owned(),
+        };
+        text.push_str(&format!(
+            "\n  {:<16} lane {:<16} {state}",
+            m.repo_name, m.lane
+        ));
+        for b in &m.blockers {
+            text.push_str(&format!("\n    - {b}"));
+        }
+        if let Some(pr) = &m.pr_url {
+            text.push_str(&format!("\n    pull request: {pr}"));
+        }
+        if let Some(e) = &m.publish_error {
+            text.push_str(&format!("\n    publish: {e}"));
+        }
+    }
+    text
 }
 
 async fn run_issue(cwd: &Path, out: &Output, cmd: IssueCommand) -> Result<()> {
@@ -3222,6 +3500,13 @@ mod tests {
             ("queue list", "pons_queue_list"),
             ("queue rm", "pons_queue_remove"),
             ("queue run", "pons_queue_run"),
+            ("set new", "pons_set_new"),
+            ("set attach", "pons_set_attach"),
+            ("set detach", "pons_set_detach"),
+            ("set list", "pons_set_list"),
+            ("set status", "pons_set_status"),
+            ("set land", "pons_set_land"),
+            ("set rm", "pons_set_remove"),
             ("issue new", "pons_issue_new"),
             ("issue list", "pons_issue_list"),
             ("issue show", "pons_issue_show"),

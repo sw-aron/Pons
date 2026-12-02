@@ -344,6 +344,30 @@ impl MetaStore {
         row.transpose()
     }
 
+    /// The most recent landing of a change, if Pons landed it.
+    pub fn landing_for_change(&self, change_id: &str) -> Result<Option<Landing>, MetaError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT change_id, lane, commit_id, intent, actor_kind, actor_name, actor_model,
+                        thread, landed_at
+                 FROM landings WHERE change_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![change_id],
+                landing_from_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Forget a landing that was rolled back (its commit is no longer on trunk).
+    pub fn delete_landing(&self, change_id: &str, commit_id: &str) -> Result<(), MetaError> {
+        self.conn.execute(
+            "DELETE FROM landings WHERE change_id = ?1 AND commit_id = ?2",
+            params![change_id, commit_id],
+        )?;
+        Ok(())
+    }
+
     pub fn recent_landings(&self, limit: usize) -> Result<Vec<Landing>, MetaError> {
         let mut stmt = self.conn.prepare(
             "SELECT change_id, lane, commit_id, intent, actor_kind, actor_name, actor_model,

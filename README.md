@@ -69,6 +69,16 @@ pons publish --wait           # one PR per landing, squash-merged when CI passes
 pons publish --status         # what's waiting: no PR yet, waiting on CI, failed
 ```
 
+One change across several repos (an API and its client)? Make it a change
+set: a lane in each repo, one review, and one landing that lands every repo
+or none:
+
+```sh
+pons set new rotate -i "Rotate tokens" --repo api --repo web   # a lane named rotate in each
+pons set status rotate       # changes, checks, approvals, secrets, conflicts per repo
+pons set land rotate         # check all, land all; roll back the rest if one fails
+```
+
 Issues live in the repo, work offline, and sync both ways with GitHub Issues:
 
 ```sh

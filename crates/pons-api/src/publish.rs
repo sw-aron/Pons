@@ -338,18 +338,54 @@ pub fn pr_text(landing: &UnpublishedLanding) -> (String, String) {
         title
     };
     let mut body = rest;
+    // Change sets (`pons set land`): link the other repos' pull requests.
+    if let Some(section) = crate::sets::pr_set_section(message, &landing.change_id) {
+        body = before_trailers(&body, &section);
+    }
     if let Some(issue) = linked_issue(landing) {
-        // Before the trailers, which must stay the last paragraph.
-        let footer = format!("Closes #{issue}");
-        body = match body.rsplit_once("\n\n") {
-            Some((text, trailers)) if trailers.starts_with("Pons-") => {
-                format!("{text}\n\n{footer}\n\n{trailers}")
-            }
-            _ if body.starts_with("Pons-") => format!("{footer}\n\n{body}"),
-            _ => format!("{body}\n\n{footer}"),
-        };
+        body = before_trailers(&body, &format!("Closes #{issue}"));
     }
     (title, body)
+}
+
+/// Add a paragraph before the trailers, which must stay the last paragraph.
+fn before_trailers(body: &str, footer: &str) -> String {
+    match body.rsplit_once("\n\n") {
+        Some((text, trailers)) if trailers.starts_with("Pons-") => {
+            format!("{text}\n\n{footer}\n\n{trailers}")
+        }
+        _ if body.starts_with("Pons-") => format!("{footer}\n\n{body}"),
+        _ if body.is_empty() => footer.to_owned(),
+        _ => format!("{body}\n\n{footer}"),
+    }
+}
+
+/// Rewrite a landing's pull request body from [`pr_text`] (e.g. once the
+/// other pull requests of its change set exist).
+pub(crate) async fn relink_pr(repo: &Path, change_id: &str) -> Result<(), String> {
+    let status = publish_status(repo).await?;
+    let landing = status
+        .landings
+        .iter()
+        .find(|l| l.change_id == change_id)
+        .ok_or_else(|| format!("{change_id} isn't waiting to be published"))?;
+    let pr = landing
+        .pr
+        .as_ref()
+        .ok_or_else(|| format!("{change_id} has no pull request yet"))?;
+    let (_, body) = pr_text(landing);
+    gh(
+        &status.root,
+        vec![
+            "pr".into(),
+            "edit".into(),
+            pr.number.to_string(),
+            "--body".into(),
+            body,
+        ],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// The GitHub issue a landing's lane worked on (`pons lane new --issue`),
