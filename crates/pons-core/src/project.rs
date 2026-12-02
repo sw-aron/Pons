@@ -23,6 +23,9 @@
 //! paths = ["pons.toml", ".github/**"]   # landing needs `pons approve` by a human
 //! [secrets]
 //! allow = ["tests/fixtures/**"]   # never flag secrets added under these paths
+//! [fix]                   # optional: defaults for `pons test --fix`
+//! agent = "claude"
+//! max_attempts = 1
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +44,9 @@ pub struct ProjectConfig {
     pub protect: ProtectPolicy,
     #[serde(default)]
     pub secrets: SecretsPolicy,
+    /// Auto-fix lanes: the agent `pons test --fix` starts on failing checks.
+    #[serde(default)]
+    pub fix: FixPolicy,
 }
 
 /// `[protect]`: paths (globs, see [`crate::scope`]) that a change can only
@@ -76,6 +82,20 @@ pub struct SecretsPolicy {
     /// e.g. test fixtures with fake keys.
     #[serde(default)]
     pub allow: Vec<String>,
+}
+
+/// `[fix]`: defaults for auto-fix runs (`pons test --fix`, `pons land --test --fix`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixPolicy {
+    /// "claude" (default) or "codex".
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// How many auto-fix runs one change may get (default 1).
+    #[serde(default)]
+    pub max_attempts: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +164,7 @@ impl CheckSpec {
                 "--permission-mode",
                 "bypassPermissions",
             ],
-            "codex" => &["codex", "exec", "--full-auto", "{prompt}"],
+            "codex" => &["codex", "exec", "--sandbox", "workspace-write", "{prompt}"],
             _ => return None,
         };
         Some(argv.iter().map(|s| (*s).to_owned()).collect())
@@ -239,6 +259,10 @@ mod tests {
         assert_eq!(config.checks[0].kind(), "command");
         assert_eq!(config.checks[1].kind(), "agent");
         assert_eq!(config.checks[1].agent_argv().unwrap()[0], "claude");
+        assert_eq!(config.fix, FixPolicy::default());
+        let fix = ProjectConfig::parse("[fix]\nagent = \"codex\"\nmax_attempts = 2\n").unwrap();
+        assert_eq!(fix.fix.agent.as_deref(), Some("codex"));
+        assert_eq!(fix.fix.max_attempts, Some(2));
     }
 
     #[test]

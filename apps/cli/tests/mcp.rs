@@ -139,9 +139,11 @@ fn agent_workflow_over_mcp() {
             "pons_agent_stop",
             "pons_agents",
             "pons_approve",
+            "pons_ask",
             "pons_assets",
             "pons_authority",
             "pons_checkpoints",
+            "pons_cost",
             "pons_daemon_install",
             "pons_daemon_status",
             "pons_daemon_uninstall",
@@ -235,6 +237,22 @@ fn agent_workflow_over_mcp() {
     assert_eq!(hunk["intent"], "add a file over MCP", "{text}");
     assert_eq!(hunk["actor"], "agent:claude@claude-opus-5-5", "{text}");
     assert_eq!(hunk["thread"], "t3://thread/mcp-test", "{text}");
+
+    let (is_error, text) = mcp.call_tool(
+        "pons_ask",
+        json!({ "question": "where is from-mcp written?", "context_only": true }),
+    );
+    assert!(!is_error, "{text}");
+    let asked: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        asked["context"]["files"][0]["path"], "from-mcp.txt",
+        "{text}"
+    );
+
+    let (is_error, text) = mcp.call_tool("pons_cost", json!({}));
+    assert!(!is_error, "{text}");
+    let cost: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(cost["total"]["runs"], 0, "{text}");
 
     drop(mcp);
     let _ = child.kill();

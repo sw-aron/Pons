@@ -9,6 +9,7 @@ pub mod config;
 pub mod meta;
 pub mod project;
 pub mod registry;
+pub mod runs;
 pub mod scope;
 mod types;
 mod workflow;

@@ -132,6 +132,7 @@ releases. Upgrades are deliberate.
 - `lane_scopes(lane PK, globs, exclusive, updated_at)` and `approvals(id PK, lane, change_id, commit_id, tree_id, parent_id, actor_kind, actor_name, files, created_at)` (v3)
 - `notes(lane PK, text, actor, change_id, updated_at)` and
   `queue(lane PK, position, status, reason, added_at, updated_at)` (v4)
+- `agent_runs(id PK, lane, change_id, agent, model, kind, task, started_at, ended_at, duration_ms, exit_code, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, num_turns)` (v5)
 
 Migrations are append-only and tracked with SQLite `user_version`. v4 uses
 `CREATE TABLE IF NOT EXISTS` and is also re-run on every open, so it holds up
@@ -224,13 +225,15 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Set intent | `pons lane describe <name> -i <intent>` | `pons_lane_describe` |
 | Lane scope | `pons lane new … --scope <glob> [--exclusive]`, `pons lane scope <name> [--set <glob>…] [--clear] [--exclusive\|--shared]` | `pons_lane_new` (`scope`, `exclusive`), `pons_lane_scope` |
 | Approve protected changes (humans only) | `pons approve [lane] [--actor human:<name>]` | `pons_approve` (`confirm_human: true`) |
-| Land | `pons land [lane] [--test] [--allow-secret <file:line>]...` | `pons_land` (`test: true`, `allow_secrets`) |
+| Land | `pons land [lane] [--test [--fix [--agent] [--model]]] [--allow-secret <file:line>]...` | `pons_land` (`test`, `fix`, `agent`, `model`, `allow_secrets`) |
 | Remove a lane | `pons lane rm <name>` | `pons_lane_rm` |
 | Recent landings | `pons log [-n]` | `pons_log` |
 | Move onto the trunk tip | `pons sync [lane] [--main]` | `pons_sync` |
 | Why does this line exist | `pons why <file>[:<line>] [--lane\|--trunk]` | `pons_why` |
 | Review a change | `pons review [lane] [--stat]` | `pons_review` |
-| Run checks | `pons test [lane]` | `pons_test` |
+| Run checks | `pons test [lane] [--fix [--agent] [--model]]` | `pons_test` (`fix`, `agent`, `model`) |
+| What agent runs cost | `pons cost [--lane] [--since <days>]` | `pons_cost` |
+| Ask about the code | `pons ask "<question>" [--lane] [--agent] [--model] [--context-only]` | `pons_ask` |
 | List files | `pons files [lane] [--trunk]` | `pons_files` |
 | Start an agent in a new lane | `pons agent start <lane> -t <task> [--agent claude\|codex] [--model] [--scope <glob>…] [--exclusive]` | `pons_agent_start` |
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
@@ -364,7 +367,7 @@ timeout_secs = 900         # default 600 for commands, 1200 for agents
   50 KB) and must end with `PONS-VERDICT: pass - ...` or `fail - ...`. No
   verdict, a timeout or a missing tool counts as `error`, never a pass.
   Presets run `claude -p ... --permission-mode bypassPermissions` and
-  `codex exec --full-auto ...`, since the checkout is disposable.
+  `codex exec --sandbox workspace-write ...`, since the checkout is disposable.
 - **Results are keyed on (tree, parent).** Editing the lane or moving trunk
   makes old results stale. With `require_checks`, the lane must be on the trunk
   tip and every check must have passed on exactly that version.
@@ -521,6 +524,96 @@ other agents. Two runners would race for trunk, so a run holds
 `.pons/queue.lock` (with its pid); a second `queue run` is refused while the
 holder is alive, and a lock left by a dead process is taken over.
 
+### Auto-fix lanes (M5)
+
+`pons test <lane> --fix` and `pons land <lane> --test --fix` start a fixer
+agent in the same lane when a check fails or errors. Its prompt has the
+lane's intent, each failing check's name, summary, command and the end of
+its output (6 KB per check, 24 KB in all), and asks it to fix the code, not
+the checks (no editing `pons.toml`, no weakening tests), and to finish with a
+short handoff note. The run is recorded with `kind: "fix"`.
+
+```toml
+[fix]                 # optional, read from trunk's pons.toml
+agent = "claude"      # or "codex"; --agent overrides
+model = "..."         # only used with that agent; --model overrides
+max_attempts = 1      # auto-fix runs per change (default 1)
+```
+
+The fixer never lands anything. Review its work and land as usual (`pons
+land --test` again). The commands still exit non-zero, since the checks
+failed; the JSON gains `fix` (the agent run) or `fix_skipped` (why none was
+started, e.g. `max_attempts` reached).
+
+## Agent runs and cost (M5)
+
+`pons agent start` creates a lane and starts the agent in it; auto-fix starts
+one in an existing lane. Both go through one spawn path. Claude Code runs as
+`claude --permission-mode acceptEdits --output-format stream-json --verbose -p`
+(`--permission-mode default` plus `--settings` rules when the lane has a scope),
+Codex as `codex exec --sandbox workspace-write --json`, so the raw log is one
+JSON event per line. `pons agent log` (and the app) shows it rendered: the
+agent's messages, one line per tool call (`→ Edit src/x.rs`, `→ Bash cargo
+test`), errors, and the result (`— finished: success, 6 turns, $0.42, 38k
+tokens, 6 min`). Lines that aren't JSON pass through. The raw file is kept.
+
+When a run ends, its start and end time, duration, exit code and usage are
+parsed from the log: for Claude Code the final `result` event's
+`total_cost_usd`, `usage` (input, output, cache read and cache write tokens)
+and `num_turns`; for Codex the `turn.completed` usage (tokens only, so cost is
+`null`). The run is recorded in `agent_runs` against the **change** the lane
+had when the run started, not the lane name. A landing's runs are then just the
+runs on its change id: nothing happens at land time, change ids survive
+rebases, and a reused lane name never mixes two changes up.
+
+Recording is lazy: `log`, `review`, `why`, `cost` and `land` first copy any
+finished, unrecorded runs of that repo from `~/.pons/agents/` into the
+metadata. When a new run starts in a lane that had one, the earlier run's
+files move to `~/.pons/agents/history/` (a run that is still going blocks the
+new one).
+
+Where it shows (new JSON fields; nothing renamed):
+- `pons log`: each landing gains `runs` (totals or `null`).
+- `pons review`: `runs` for the lane's current change.
+- `pons why`: `runs`, a map from change id to totals.
+- `pons agent list|log`: each run gains `id`, `kind`, `change_id`,
+  `ended_at`, `duration_ms`, `usage` and `recorded`.
+- `pons cost [--lane X] [--since <days>]`: totals, `by_lane`, `by_agent`
+  (`agent@model`) and every run.
+
+Totals are `runs`, `fix_runs`, the token counts, `total_tokens`, `cost_usd`
+(`null` if no run reported one), `runs_without_cost`, `duration_ms` and
+`agents`. The text output reads "cost $0.42, 38k tokens, 6 min (1 run:
+claude@claude-opus-5-5)", with a `+` after the cost when some runs reported
+tokens only.
+
+## Semantic why (M5)
+
+`pons ask "<question>" [--lane L] [--agent claude|codex] [--model M]`
+answers a question about the code from Pons's history, in the caller's
+process:
+
+1. Keywords: identifier-like words from the question (snake_case and digits
+   first, stopwords dropped, at most 8).
+2. Candidate files: `git grep` over the lane's (or trunk's) commit for each
+   keyword, plus path and file-name matches; the top 5, each with its best
+   lines and a numbered excerpt (4 KB at most).
+3. For the best two lines of each file, `why`: change id, intent, actor,
+   thread, checks. Merged per change with where it shows up.
+4. The 10 most recent landings with their intents (and cost).
+5. A headless, read-only agent gets the question and that context as JSON:
+   `claude -p --output-format json --permission-mode plan --disallowedTools
+   Edit,Write,MultiEdit,NotebookEdit`, or `codex exec --sandbox read-only
+   --json`. It runs in the lane or main checkout so it can read files, with a
+   10-minute limit.
+
+The result has `answer`, `cited_change_ids` (context changes whose id the
+answer mentions), `cited_lanes`, `usage` (what the answer cost) and the
+`context`. `--context-only` skips the agent and returns just the context. Tests
+use it, and agents calling over MCP may prefer it since they can reason over
+the context themselves. Asks aren't lane work, so their cost isn't recorded in
+`agent_runs`.
+
 ## Agent orchestration (beyond Pons)
 
 The long-term goal is a personal agent app, an equivalent of T3 Code, with
@@ -656,12 +749,13 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
   - checkpoints and undo: rewind a lane to an earlier snapshot (done)
   - secret scanning at land (done)
   - cost per lane: tokens, cost and time of each agent run, kept with the
-    provenance
+    provenance (done; see "Agent runs and cost")
   - auto-fix lanes: on failed checks, start a fixer agent with the output
+    (done; see "Auto-fix lanes")
   - handoff notes: an agent leaves what's done and what's next; `review`
     shows it first (done)
   - semantic `why`: ask a question about code, answered from changes,
-    intents, conversations and checks
+    intents, conversations and checks (done: `pons ask`; see "Semantic why")
 - Part 2, remote and team: an authenticated remote transport for the daemon
   (Cloudflare Tunnel plus Access first, end-to-end encryption after; Tailscale
   as an alternative), the cloud tier (`apps/cloud`, same API, local daemons
@@ -771,3 +865,8 @@ against a mock backend, like the desktop app in a browser.
 | 2026-12-01 | Secret scanning runs on added lines only, with hand-written matchers (no regex dependency); findings show `file:line`, kind and a redacted prefix, never the value; waivers per landing (`--allow-secret`) or as path globs in trunk's `pons.toml`. |
 | 2026-12-01 | Handoff notes and the landing queue live in `.pons/pons.db` (schema v4, idempotent `IF NOT EXISTS`, v3 reserved for lane scopes); one note per lane, kept across landings, deleted with the lane. |
 | 2026-12-01 | `pons queue run` runs in the caller's process like checks, with `.pons/queue.lock` (pid, stale locks taken over) so only one runner lands at a time; failed lanes stay queued with the reason and the run continues. |
+| 2026-12-01 | Agent runs are recorded against the change they worked on (not the lane), so a landing's cost is a join on its change id and `land` needs no bookkeeping. |
+| 2026-12-01 | Pons starts Claude Code with `--output-format stream-json` and Codex with `--json`; logs are rendered for people, the raw events are kept, and usage is parsed from them. Codex reports no cost, so its cost is `null`. |
+| 2026-12-01 | Auto-fix runs in the failing lane itself, never lands, and is limited per change by `[fix] max_attempts` (default 1). |
+| 2026-12-01 | `pons ask` gathers context deterministically (keywords, `git grep`, `why`, recent landings) and hands it to a read-only headless agent; `--context-only` returns the context without a model call. |
+| 2026-12-01 | Agent runs take schema v5 (`agent_runs`, idempotent, also run on every open like v4) after lane scopes (v3) and notes/queue (v4); agents Pons starts in a scoped lane run Claude Code with `--permission-mode default` and scope `--settings` instead of `acceptEdits`, and every agent prompt carries both the handoff-note and scope sentences. |

@@ -13,10 +13,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use pons_api::TestedLanding;
 use pons_api::{Request, dispatch};
-use pons_core::{Actor, CheckStatus, HandoffNote, Landing, QueueEntry, QueueStatus};
+use pons_core::{Actor, CheckStatus, HandoffNote, QueueEntry, QueueStatus};
 use pons_engine::{
-    CheckpointList, LandOutcome, LaneView, Review, ScanOutcome, SnapshotOutcome, SyncOutcome,
-    TestOutcome, UndoOutcome, WhyOutcome,
+    CheckpointList, LandOutcome, LaneView, ScanOutcome, SnapshotOutcome, SyncOutcome, TestOutcome,
+    UndoOutcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -70,6 +70,16 @@ enum Command {
         /// file:line (or a whole file). Repeatable.
         #[arg(long = "allow-secret", value_name = "FILE:LINE")]
         allow_secret: Vec<String>,
+        /// With --test: if a check fails, start a fixer agent in the lane with
+        /// the failures. It never lands; land again after reviewing its work.
+        #[arg(long, requires = "test")]
+        fix: bool,
+        /// Fixer agent: "claude" or "codex" (default: [fix] in pons.toml, else claude).
+        #[arg(long, requires = "fix")]
+        agent: Option<String>,
+        /// Fixer model (default: [fix] in pons.toml).
+        #[arg(long, requires = "fix")]
+        model: Option<String>,
     },
     /// List earlier states (checkpoints) of a lane's current change, newest
     /// first: every snapshot is one.
@@ -154,8 +164,51 @@ enum Command {
     ///   [[check]]
     ///   name = "tester"
     ///   agent = "claude"
+    ///
+    /// With --fix, a failing run starts a fixer agent in the same lane with
+    /// the failures in its prompt ([fix] in pons.toml sets agent, model and
+    /// max_attempts). It never lands; review its work and land as usual.
     #[command(verbatim_doc_comment)]
-    Test { lane: Option<String> },
+    Test {
+        lane: Option<String>,
+        /// If a check fails, start a fixer agent in the lane.
+        #[arg(long)]
+        fix: bool,
+        /// Fixer agent: "claude" or "codex".
+        #[arg(long, requires = "fix")]
+        agent: Option<String>,
+        /// Fixer model.
+        #[arg(long, requires = "fix")]
+        model: Option<String>,
+    },
+    /// What the agents Pons started cost: tokens, USD and time, per lane and
+    /// per agent and model.
+    Cost {
+        /// Only this lane.
+        #[arg(long)]
+        lane: Option<String>,
+        /// Only runs started in the last N days.
+        #[arg(long, value_name = "DAYS")]
+        since: Option<u32>,
+    },
+    /// Ask a question about the code, answered from Pons's history: which
+    /// changes wrote the relevant code, their intents, actors, threads and
+    /// checks. Runs a read-only headless agent on the gathered context.
+    Ask {
+        question: String,
+        /// Ask about this lane's current change (default: the lane you're
+        /// in, else trunk).
+        #[arg(long)]
+        lane: Option<String>,
+        /// "claude" (default) or "codex".
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Only gather and print the context (files, changes, landings); no agent.
+        #[arg(long)]
+        context_only: bool,
+    },
     /// Show recent landings with their provenance.
     Log {
         #[arg(short = 'n', long, default_value_t = 20)]
@@ -555,6 +608,7 @@ async fn run(cli: Cli) -> Result<()> {
             lane,
             test: false,
             allow_secret,
+            ..
         } => {
             let lane = resolve_lane(&cwd, lane)?;
             let landed: LandOutcome = call(
@@ -571,17 +625,23 @@ async fn run(cli: Cli) -> Result<()> {
             lane,
             test: true,
             allow_secret,
+            fix,
+            agent,
+            model,
         } => {
             let lane = resolve_lane(&cwd, lane)?;
-            let outcome: TestedLanding = pons_api::land_tested_with(&cwd, &lane, &allow_secret)
-                .await
-                .map_err(|e| anyhow!(e))?;
+            let options = pons_api::FixOptions { agent, model };
+            let outcome: TestedLanding =
+                pons_api::land_tested_with(&cwd, &lane, &allow_secret, fix.then_some(&options))
+                    .await
+                    .map_err(|e| anyhow!(e))?;
             out.print(&outcome, || {
                 let mut text = render_test(&outcome.test);
                 match &outcome.land {
                     Some(landed) => text.push_str(&format!("\n\n{}", render_landed(landed))),
                     None => text.push_str("\n\nNot landed: fix the failing checks and try again."),
                 }
+                text.push_str(&render_fix(&outcome.fix));
                 text
             })?;
             if outcome.land.is_none() {
@@ -602,15 +662,17 @@ async fn run(cli: Cli) -> Result<()> {
                 lane.or(here.lane.clone())
             };
             let path = repo_relative(&here, &cwd, file)?;
-            let why: WhyOutcome = call(&cwd, Request::Why { path, line, lane }).await?;
+            let why: pons_api::WhyRuns = call(&cwd, Request::Why { path, line, lane }).await?;
             out.print(&why, || render_why(&why, line.is_some()))
         }
         Command::Review { lane, stat } => {
             let lane = resolve_lane(&cwd, lane)?;
-            let review: Review = call(&cwd, Request::Review { lane }).await?;
+            let review: pons_api::ReviewRuns = call(&cwd, Request::Review { lane }).await?;
             out.print(&review, || render_review(&review, !stat))
         }
-        Command::Test { lane } => {
+        Command::Test {
+            lane, fix: false, ..
+        } => {
             let lane = resolve_lane(&cwd, lane)?;
             let outcome = pons_api::test(&cwd, &lane).await.map_err(|e| anyhow!(e))?;
             out.print(&outcome, || render_test(&outcome))?;
@@ -619,8 +681,56 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Test {
+            lane,
+            fix: true,
+            agent,
+            model,
+        } => {
+            let lane = resolve_lane(&cwd, lane)?;
+            let options = pons_api::FixOptions { agent, model };
+            let outcome = pons_api::test_fix(&cwd, &lane, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&outcome, || {
+                format!("{}{}", render_test(&outcome.test), render_fix(&outcome.fix))
+            })?;
+            if !outcome.test.passed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Cost { lane, since } => {
+            let report: pons_api::CostReport = call(
+                &cwd,
+                Request::Cost {
+                    lane,
+                    since_days: since,
+                },
+            )
+            .await?;
+            out.print(&report, || render_cost(&report))
+        }
+        Command::Ask {
+            question,
+            lane,
+            agent,
+            model,
+            context_only,
+        } => {
+            let options = pons_api::AskOptions {
+                lane: lane.or_else(|| current_lane(&cwd)),
+                agent,
+                model,
+                context_only,
+            };
+            let outcome = pons_api::ask(&cwd, &question, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&outcome, || render_ask(&outcome))
+        }
         Command::Log { limit } => {
-            let landings: Vec<Landing> = call(&cwd, Request::Log { limit }).await?;
+            let landings: Vec<pons_api::LandingRuns> = call(&cwd, Request::Log { limit }).await?;
             out.print(&landings, || render_log(&landings))
         }
         Command::Files { lane, trunk } => {
@@ -710,11 +820,19 @@ async fn run(cli: Cli) -> Result<()> {
                             (false, Some(c)) => format!("exit {c}"),
                             (false, None) => "stopped".to_owned(),
                         };
+                        let cost = r
+                            .usage
+                            .as_ref()
+                            .and_then(|u| u.cost_usd)
+                            .map(|c| format!("${c:.2}"))
+                            .unwrap_or_default();
                         format!(
-                            "{:<16} {:<8} {:<8} {}",
+                            "{:<16} {:<8} {:<8} {:>7} {}{}",
                             r.lane,
                             r.agent,
                             state,
+                            cost,
+                            if r.kind == "fix" { "[fix] " } else { "" },
                             first_line(&r.task)
                         )
                     })
@@ -1092,7 +1210,8 @@ fn render_remote(s: &pons_engine::RemoteStatus) -> String {
     )
 }
 
-fn render_why(why: &WhyOutcome, one_line: bool) -> String {
+fn render_why(with_runs: &pons_api::WhyRuns, one_line: bool) -> String {
+    let why = &with_runs.why;
     if why.hunks.is_empty() {
         return format!("{} is empty in {}", why.path, why.revision);
     }
@@ -1127,6 +1246,9 @@ fn render_why(why: &WhyOutcome, one_line: bool) -> String {
         if !h.checks.is_empty() {
             block.push_str(&format!("  checks: {} passed\n", h.checks.join(", ")));
         }
+        if let Some(runs) = h.change_id.as_ref().and_then(|id| with_runs.runs.get(id)) {
+            block.push_str(&format!("  agents: {}\n", runs.summary()));
+        }
         if one_line {
             block.push_str(&format!(
                 "  | {}",
@@ -1140,7 +1262,8 @@ fn render_why(why: &WhyOutcome, one_line: bool) -> String {
     out.join("\n\n")
 }
 
-fn render_review(r: &Review, with_diff: bool) -> String {
+fn render_review(with_runs: &pons_api::ReviewRuns, with_diff: bool) -> String {
+    let r = &with_runs.review;
     let v = &r.view;
     let mut out = format!(
         "Review of lane {}\n\n  intent: {}\n  who:    {}\n",
@@ -1170,6 +1293,9 @@ fn render_review(r: &Review, with_diff: bool) -> String {
         for line in note.text.lines() {
             out.push_str(&format!("    {line}\n"));
         }
+    }
+    if let Some(runs) = &with_runs.runs {
+        out.push_str(&format!("  agents: {}\n", runs.summary()));
     }
     out.push_str(&format!(
         "  change: {} on {}{}\n\n",
@@ -1381,13 +1507,14 @@ fn render_lane(v: &LaneView) -> String {
     out
 }
 
-fn render_log(landings: &[Landing]) -> String {
+fn render_log(landings: &[pons_api::LandingRuns]) -> String {
     if landings.is_empty() {
         return "No landings yet.".to_owned();
     }
     landings
         .iter()
-        .map(|l| {
+        .map(|with_runs| {
+            let l = &with_runs.landing;
             let mut line = format!(
                 "{}  {}  [{}] {}",
                 short(&l.commit_id),
@@ -1397,6 +1524,9 @@ fn render_log(landings: &[Landing]) -> String {
             );
             if let Some(thread) = &l.provenance.thread {
                 line.push_str(&format!("\n              thread: {thread}"));
+            }
+            if let Some(runs) = &with_runs.runs {
+                line.push_str(&format!("\n              agents: {}", runs.summary()));
             }
             line
         })
@@ -1536,6 +1666,101 @@ fn ago(time: i64) -> String {
     }
 }
 
+fn render_fix(fix: &pons_api::FixStart) -> String {
+    match (&fix.fix, &fix.fix_skipped) {
+        (Some(run), _) => format!(
+            "\n\nStarted a fixer ({}) in lane {} (pid {})\n  watch:  pons agent log {}\n  then:   pons review {} and land when it's right",
+            run.agent, run.lane, run.pid, run.lane, run.lane
+        ),
+        (None, Some(why)) => format!("\n\nNo fixer started: {why}"),
+        (None, None) => String::new(),
+    }
+}
+
+fn render_cost(report: &pons_api::CostReport) -> String {
+    if report.runs.is_empty() {
+        return "No finished agent runs recorded yet.".to_owned();
+    }
+    let row = |g: &pons_api::CostGroup| {
+        let cost = match g.totals.cost_usd {
+            Some(c) => format!("${c:.2}"),
+            None => "-".to_owned(),
+        };
+        format!(
+            "  {:<28} {:>9} {:>8} tokens {:>8} {:>3} run(s)",
+            g.key,
+            cost,
+            pons_core::runs::human_count(g.totals.total_tokens),
+            pons_core::runs::human_duration(g.totals.duration_ms),
+            g.totals.runs
+        )
+    };
+    let mut out = String::from("By lane:\n");
+    for g in &report.by_lane {
+        out.push_str(&row(g));
+        out.push('\n');
+    }
+    out.push_str("\nBy agent and model:\n");
+    for g in &report.by_agent {
+        out.push_str(&row(g));
+        out.push('\n');
+    }
+    out.push_str(&format!("\nTotal: {}", report.total.summary()));
+    if report.total.runs_without_cost > 0 {
+        out.push_str("\n(+ means some runs reported tokens but no cost, e.g. Codex)");
+    }
+    out
+}
+
+fn render_ask(a: &pons_api::AskOutcome) -> String {
+    let c = &a.context;
+    let mut out = String::new();
+    if let Some(answer) = &a.answer {
+        out.push_str(answer.trim());
+        out.push_str("\n\n");
+        if !a.cited_change_ids.is_empty() {
+            out.push_str(&format!(
+                "cited: {}\n",
+                a.cited_change_ids
+                    .iter()
+                    .map(|id| short(id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if let Some(cost) = a.usage.as_ref().and_then(|u| u.cost_usd) {
+            out.push_str(&format!("cost: ${cost:.2}\n"));
+        }
+        return out.trim_end().to_owned();
+    }
+    out.push_str(&format!(
+        "Context for {:?} in {} (keywords: {})\n",
+        c.question,
+        c.revision,
+        c.keywords.join(", ")
+    ));
+    for f in &c.files {
+        out.push_str(&format!("\n  {} (score {})\n", f.path, f.score));
+        for m in f.matches.iter().take(3) {
+            out.push_str(&format!("    {:>5}: {}\n", m.line, m.text));
+        }
+    }
+    if !c.changes.is_empty() {
+        out.push_str("\nChanges:\n");
+        for ch in &c.changes {
+            let id = ch.change_id.as_deref().unwrap_or(&ch.commit_id);
+            out.push_str(&format!(
+                "  {}  {}  {}\n      at {}\n",
+                short(id),
+                ch.actor.as_deref().unwrap_or("?"),
+                first_line(&ch.intent),
+                ch.locations.join(", ")
+            ));
+        }
+    }
+    out.trim_end().to_owned()
+}
+
 fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
@@ -1572,6 +1797,8 @@ mod tests {
             ("test", "pons_test"),
             ("log", "pons_log"),
             ("files", "pons_files"),
+            ("cost", "pons_cost"),
+            ("ask", "pons_ask"),
             ("repos list", "pons_repos"),
             ("repos add", "pons_repo_add"),
             ("repos rm", "pons_repo_remove"),
