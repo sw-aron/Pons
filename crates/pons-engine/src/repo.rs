@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -225,12 +226,18 @@ impl PonsRepo {
         let config = RepoConfig::new(new_repo_id(&root), trunk);
         config.save(&pons_dir.join("config.toml"))?;
         let meta = MetaStore::open(&pons_dir.join("pons.db"))?;
-        Ok(Self {
+        let repo = Self {
             root,
             config: config.into(),
             meta,
             settings,
-        })
+        };
+        // `reset` above records the files without stat data, so the first
+        // snapshot hashes every file (1.6 s on the Linux kernel). Pay that
+        // once here rather than in the first `lane new`. Best effort: a
+        // failure only means the next snapshot is slow.
+        let _ = repo.snapshot_path(&repo.root).await;
+        Ok(repo)
     }
 
     /// Open the repo containing `start`, which may be the repo root, a
@@ -321,8 +328,10 @@ impl PonsRepo {
                 "a lane needs an intent (what the change is for)".into(),
             ));
         }
+        let mut t = crate::timing::Phases::new("lane new");
         // Start from trunk including any plain git commits made meanwhile.
         self.adopt().await?;
+        t.mark("adopt");
         if self.meta.get_lane(name)?.is_some() {
             return Err(Error::LaneExists(name.to_owned()));
         }
@@ -331,10 +340,12 @@ impl PonsRepo {
             return Err(Error::Invalid(format!("{} already exists", path.display())));
         }
         // Copy-on-write lanes clone the main checkout's files and its stat
-        // cache, so the cache must match the disk first.
-        let clone = self.config.borrow().lane_clone
-            && crate::cow::enabled()
-            && self.snapshot_path(&self.root).await.is_ok();
+        // cache. The main checkout isn't snapshotted first: wherever its
+        // cache is stale, the verifying snapshot below sees the stat
+        // mismatch and hashes that file, which is the same work a snapshot
+        // here would do, minus one full stat walk. `pons init` fills the
+        // cache and later snapshots (the daemon's included) keep it fresh.
+        let clone = self.config.borrow().lane_clone && crate::cow::enabled();
         std::fs::create_dir_all(&path).map_err(io_err(format!("creating {}", path.display())))?;
 
         let main_ws = self.load_workspace(&self.root)?;
@@ -348,6 +359,7 @@ impl PonsRepo {
         // that expect a git repo work inside it.
         git::create_worktree(repo.store(), self.git_subprocess_options()?, &path)
             .ctx("creating git worktree for lane")?;
+        t.mark("git worktree");
         let ws_name = WorkspaceNameBuf::from(name);
         let (mut lane_ws, repo) = Workspace::init_workspace_with_existing_repo(
             &path,
@@ -359,6 +371,7 @@ impl PonsRepo {
         )
         .await
         .ctx("creating lane workspace")?;
+        t.mark("workspace init");
 
         let mut tx = repo.start_transaction();
         tx.set_attribute("pons.lane".into(), name.into());
@@ -379,14 +392,21 @@ impl PonsRepo {
             .rebase_descendants()
             .await
             .ctx("rebasing descendants")?;
+        t.mark("lane change");
         git::reset_head(tx.repo_mut(), &ws_name, &path, (None, &wc))
             .await
             .ctx("setting lane git HEAD")?;
+        t.mark("git index");
         let repo = tx
             .commit(format!("pons: new lane {name}"))
             .await
             .ctx("committing lane")?;
-        if clone && self.clone_main_checkout(&path) {
+        t.mark("commit op");
+        // Paths where the files on disk may not match trunk even though jj's
+        // stat cache vouches for them (see `lane_index`). None: unknown, so
+        // the git index gets no stat data at all.
+        let mut differs = Some(HashSet::new());
+        if clone && self.clone_main_checkout(&path, &mut t) {
             // The lane now holds the main checkout's files and believes it
             // has the main checkout's tree. Checking out trunk rewrites only
             // what differs (the main checkout's own edits).
@@ -399,8 +419,10 @@ impl PonsRepo {
                 .check_out(&wc)
                 .await
                 .ctx("writing lane files")?;
-            // Anything that changed in the main checkout between its snapshot
-            // and the clone shows up here; put trunk's version back.
+            t.mark("check out");
+            // Anything that changed in the main checkout since its last
+            // snapshot (or during the clone) shows up here; put trunk's
+            // version back.
             let base_ignores = self.base_ignores()?;
             let options = SnapshotOptions {
                 base_ignores,
@@ -414,7 +436,11 @@ impl PonsRepo {
                 .snapshot(&options)
                 .await
                 .ctx("checking cloned lane")?;
+            t.mark("verify snapshot");
             if tree.tree_ids() != wc.tree().tree_ids() {
+                differs = crate::lane_index::changed_paths(&tree, &wc.tree())
+                    .await
+                    .ok();
                 locked
                     .locked_wc()
                     .check_out(&wc)
@@ -425,12 +451,18 @@ impl PonsRepo {
                 .finish(repo.op_id().clone())
                 .await
                 .ctx("saving lane working copy")?;
+            t.mark("save wc");
         } else {
             lane_ws
                 .check_out(repo.op_id().clone(), None, &wc)
                 .await
                 .ctx("writing lane files")?;
+            t.mark("full check out");
         }
+        if let Some(differs) = differs {
+            self.fill_lane_git_index(&path, &wc, differs).await;
+        }
+        t.mark("git index stats");
         ignore_jj_dir(&path)?;
         let pointer = path.join(".jj").join(LANE_ROOT_POINTER);
         std::fs::write(&pointer, self.root.to_string_lossy().as_bytes())
@@ -446,7 +478,9 @@ impl PonsRepo {
             created_at: now(),
         };
         self.meta.insert_lane(&lane)?;
-        self.view_lane(&repo, lane).await
+        let view = self.view_lane(&repo, lane).await;
+        t.mark("finish");
+        view
     }
 
     /// Record whatever is on disk in a lane (or the main checkout when `lane`
@@ -1010,7 +1044,7 @@ impl PonsRepo {
     /// checkout (ignored files too, so builds start warm) plus its jj stat
     /// cache. Returns false, leaving the lane empty again, when the
     /// filesystem can't clone; the caller then does a normal checkout.
-    fn clone_main_checkout(&self, lane: &Path) -> bool {
+    fn clone_main_checkout(&self, lane: &Path, t: &mut crate::timing::Phases) -> bool {
         let config = self.config();
         let mut skip: Vec<&str> = vec![".git", ".jj", ".pons"];
         skip.extend(config.lane_clone_skip.iter().map(String::as_str));
@@ -1018,8 +1052,12 @@ impl PonsRepo {
         // Never clone a folder that contains the lanes themselves.
         let keep_out = |p: &Path| lanes_dir.starts_with(canonical(p));
         let state = |root: &Path| root.join(".jj").join("working_copy").join("tree_state");
-        let result = crate::cow::clone_dir_contents(&self.root, lane, &skip, &keep_out)
-            .and_then(|_| std::fs::copy(state(&self.root), state(lane)).map(|_| ()));
+        let result =
+            crate::cow::clone_dir_contents(&self.root, lane, &skip, &keep_out).and_then(|_| {
+                t.mark("clonefile");
+                std::fs::copy(state(&self.root), state(lane)).map(|_| ())
+            });
+        t.mark("tree_state copy");
         match result {
             Ok(()) => true,
             Err(_) => {

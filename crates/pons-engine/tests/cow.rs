@@ -80,6 +80,18 @@ async fn assert_lane_is_trunk(repo: &PonsRepo, lane: &str, path: &Path) {
         "main's untracked file stays out"
     );
     assert!(!path.join(".pons").exists(), "Pons metadata isn't cloned");
+    // The lane's git index already has stat data for files that match
+    // trunk (checked before any `git status`, which would fill it), so git
+    // doesn't hash every file. (Files the lane had to fix up may go
+    // without; git checks those few by content.)
+    let debug = git(path, &["ls-files", "--debug", "--", "src/deep/lib.txt"]);
+    assert!(
+        !debug.is_empty() && !debug.contains("mtime: 0:0"),
+        "no stat data in the lane's git index:\n{debug}"
+    );
+    // ...and git agrees the lane is exactly trunk.
+    assert_eq!(git(path, &["status", "--porcelain"]), "");
+    assert_eq!(git(path, &["diff", "HEAD", "--stat"]), "");
     let view = repo.lane(lane).await.unwrap();
     assert!(
         view.files.is_empty(),

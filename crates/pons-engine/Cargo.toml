@@ -10,6 +10,7 @@ rust-version.workspace = true
 pons-core.workspace = true
 
 futures.workspace = true
+gix.workspace = true
 jj-lib.workspace = true
 libc.workspace = true
 serde.workspace = true

@@ -796,18 +796,36 @@ Pons supplies what that needs:
 
 A new lane is a clone of the main checkout, not a fresh checkout:
 
-1. Snapshot the main checkout, so jj's stat cache (`.jj/working_copy/tree_state`,
-   which records each file's size and mtime) matches the disk.
-2. Clone every top-level entry except `.git`, `.jj`, `.pons`, folders listed in
+1. Clone every top-level entry except `.git`, `.jj`, `.pons`, folders listed in
    `lane_clone_skip`, and any folder containing the lanes directory. macOS uses
    one `clonefile(2)` per entry (APFS clones whole directory trees); Linux uses
    the `FICLONE` ioctl per file (btrfs, XFS, bcachefs). Timestamps are kept.
-3. Copy the stat cache, so the lane believes it has the main checkout's tree.
-4. Check out trunk: jj rewrites only what differs, which is the main
+2. Copy the main checkout's jj stat cache (`.jj/working_copy/tree_state`, which
+   records each file's size and mtime), so the lane believes it has the main
+   checkout's tree as of its last snapshot.
+3. Check out trunk: jj rewrites only what differs, which is the main
    checkout's own unlanded edits.
-5. Snapshot the lane. Anything that changed in the main checkout between steps
-   1 and 2 shows up as a difference, and trunk's version is checked out again.
-   This step is what makes the clone safe, so it is never skipped.
+4. Snapshot the lane. Any file whose size or mtime doesn't match the cache
+   (edited in the main checkout since its last snapshot, or during the clone)
+   is hashed, shows up as a difference, and trunk's version is checked out
+   again. This step is what makes the clone safe, so it is never skipped.
+5. Give the lane's git index stat data (see below).
+
+The main checkout is not snapshotted first. Where its stat cache is stale,
+step 4 hashes those files, which is the same work a snapshot would do, minus
+one full stat walk. `pons init` fills the cache once (jj otherwise records an
+existing checkout without stat data, so the first snapshot hashes every file),
+and every later snapshot, the daemon's included, keeps it fresh.
+
+jj writes a worktree's git index from trunk's tree with no stat data, so the
+first `git status` in a new lane used to hash every file (14 s on the kernel).
+Step 5 copies each file's stat data into the index when jj's stat cache vouches
+for it: the cache has the path, the file still has the cached size and mtime,
+the kind matches, and the path isn't one where step 4 found a difference.
+Anything else is left for git to check by content, so this can only skip work,
+never hide a change. It runs after a full checkout too.
+
+`PONS_TIMING=1` prints each phase of `lane new` in milliseconds to stderr.
 
 Ignored files (`node_modules`, `target/`, other build output) are cloned too, so
 a new lane starts with a warm build at no disk cost. That is the "shared build
@@ -829,21 +847,31 @@ Targets on an M-series Mac with an SSD:
 | Disk per extra lane | about 0 until files are written (M4) |
 
 Measured on 2026-12-01 (M-series Mac mini, APFS, kernel clone at depth 1,
-about 90k files, `PONS_DAEMON=off`, `scripts/bench.sh`):
+about 97k files, `PONS_DAEMON=off`, `scripts/bench.sh`):
 
 | Operation | Copy-on-write | Full checkout | Target |
 |---|---|---|---|
-| `pons init` | 0.25 s | | pass |
-| Create a lane | 2.8 s | 13.6 s | miss (2 s) |
-| Snapshot, nothing changed (no watcher) | 0.42 s | | miss (0.2 s is the daemon-watcher target) |
-| Land a one-file change | 0.27 s | | pass |
-| Real disk per lane (`df` delta) | 37 MB | 1.9 GB | pass |
+| `pons init` (includes filling the stat cache) | 2.1 s | | pass |
+| Create a lane | 1.4 s | 14.4 s | pass (2 s) |
+| First `git status` in a new lane | 0.3 s | | |
+| Snapshot, nothing changed (no watcher) | 0.18 s | | pass |
+| Land a one-file change | 0.28 s | | pass |
+| Real disk per lane (`df` delta) | 49 MB | 1.9 GB | pass |
 
-Copy-on-write makes lanes 5x faster and about 50x smaller. The rest of lane
-creation is two full stat walks (the main checkout's snapshot and the lane's
-verifying snapshot) plus git writing the worktree's index. Next steps: skip
-the main snapshot when the daemon's watcher says nothing changed, and write
-the worktree index from the cloned stat cache.
+Where the 1.4 s goes (`PONS_TIMING=1`): `clonefile` 0.8 s, the verifying
+snapshot 0.37 s, git index stat data 0.07 s, and about 0.15 s of jj and git
+bookkeeping (adopt, worktree, workspace, the lane's change, git index). Before
+issue #11 it was 2.8 s right after `pons init` (1.7 s of it the first
+snapshot hashing every file) and 1.5 s with a warm stat cache, and the first
+`git status` in the lane took 14 s. rust-lang/cargo (3k files): 0.18 s (was
+0.22 s).
+
+What's left is mostly APFS. `clonefile` costs about 8 µs per file; splitting
+it over threads made it slower (1.5 s at two levels deep), and running it
+alongside the rest of lane setup didn't help because other metadata writes on
+the volume wait for it. The verifying snapshot is slower than a warm one (0.14
+s) because the cloned inodes are cold; a parallel stat pass to warm them first
+cost more than it saved.
 
 ## Milestones
 
@@ -1019,6 +1047,7 @@ against a mock backend, like the desktop app in a browser.
 | 2026-12-01 | Checks run in the caller's process, not the daemon, so long checks never block the repo. |
 | 2026-12-01 | The Pons app (M7) is built with Tauri: a Rust backend linking the Pons crates, and a React + TypeScript frontend. |
 | 2026-12-01 | Lanes are copy-on-write clones of the main checkout, including ignored build output, with jj's stat cache copied and a verifying snapshot; full checkout where reflinks aren't available. |
+| 2026-12-01 | `lane new` trusts the main checkout's last stat cache instead of snapshotting it (the verifying snapshot covers staleness); `pons init` fills the cache; new lanes get git index stat data where jj's cache vouches for the file. |
 | 2026-12-01 | Twelve agent-workflow features approved for M5 to M7: lane scopes and locks, protected paths, landing queue, undo, secret scanning, cost per lane, auto-fix lanes, handoff notes, semantic `why`, secrets broker, notifications, lane previews. |
 | 2026-12-01 | The app gets a first-run tour with skippable MCP setup (headless included), auto-update, and stacked "what's new" tours for every version a user missed. |
 | 2026-12-01 | The desktop app checks for updates every minute while running and offers a one-click restart via a toast. |
