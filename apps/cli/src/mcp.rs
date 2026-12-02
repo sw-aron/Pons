@@ -62,7 +62,37 @@ pub struct LaneNewArgs {
     pub actor: Option<String>,
     /// Link or id of the conversation driving this work. Defaults to $PONS_THREAD.
     pub thread: Option<String>,
+    /// Path globs the lane may change, e.g. ["src/auth/**", "docs/*.md"]. Omit for no limit.
+    pub scope: Option<Vec<String>>,
+    /// Make the scope a lock: no other lane's exclusive scope may overlap it.
+    pub exclusive: Option<bool>,
     /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LaneScopeArgs {
+    /// Lane name.
+    pub lane: String,
+    /// Replace the scope with these path globs.
+    pub set: Option<Vec<String>>,
+    /// true removes the scope (and releases its lock).
+    pub clear: Option<bool>,
+    /// true makes the scope a lock between lanes, false makes it shared. Omit to keep.
+    pub exclusive: Option<bool>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ApproveArgs {
+    /// Lane name.
+    pub lane: String,
+    /// Must be true. Set only when a person clicked "approve" (e.g. in the Pons app); agents must never set it.
+    pub confirm_human: bool,
+    /// The approving person as human:<name>. Ignored when the server's $PONS_ACTOR is set.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
 
@@ -127,6 +157,10 @@ pub struct AgentStartArgs {
     /// "claude" (default) or "codex".
     pub agent: Option<String>,
     pub model: Option<String>,
+    /// Path globs the agent's lane may change. Omit for no limit.
+    pub scope: Option<Vec<String>>,
+    /// Make the scope a lock between lanes.
+    pub exclusive: Option<bool>,
     /// Path inside the repo. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -241,6 +275,66 @@ Returns the lane's path; do all edits there."
                 intent: args.intent,
                 actor,
                 thread,
+                scope: args.scope.unwrap_or_default(),
+                exclusive: args.exclusive.unwrap_or(false),
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Show or change the paths a lane may change (its scope). set replaces the globs, clear removes the scope, \
+exclusive=true makes it a lock no other lane's exclusive scope may overlap. Files outside the scope are read-only in the lane \
+and changes to them can't land."
+    )]
+    async fn pons_lane_scope(
+        &self,
+        Parameters(args): Parameters<LaneScopeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::LaneScope {
+                lane: args.lane,
+                set: args.set,
+                clear: args.clear.unwrap_or(false),
+                exclusive: args.exclusive,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Record a PERSON's approval of a lane's current change, needed to land changes to protected paths. \
+Only for apps acting on a human's click (confirm_human=true). Agents must not call this; it is refused when the \
+server's actor ($PONS_ACTOR) or the given actor is an agent."
+    )]
+    async fn pons_approve(
+        &self,
+        Parameters(args): Parameters<ApproveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !args.confirm_human {
+            return Self::reply::<()>(Err(
+                "pons_approve records a person's approval; it needs confirm_human=true, set only on a human's click"
+                    .into(),
+            ));
+        }
+        // The server's own identity wins over the argument, so an agent
+        // harness (which sets PONS_ACTOR) can't approve as someone else.
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty())
+            .or(args.actor)
+            .unwrap_or_else(|| {
+                Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
+            });
+        if let Err(e) = actor.parse::<Actor>() {
+            return Err(McpError::invalid_params(e.0, None));
+        }
+        self.run(
+            args.repo,
+            Request::Approve {
+                lane: args.lane,
+                actor,
             },
         )
         .await
@@ -425,8 +519,16 @@ Use it to delegate work in parallel; check on it with pons_agents / pons_agent_l
         let repo = self.repo(args.repo);
         let agent = args.agent.unwrap_or_else(|| "claude".to_owned());
         Self::reply(
-            pons_api::agent_start(&repo, &args.lane, &args.task, &agent, args.model.as_deref())
-                .await,
+            pons_api::agent_start_scoped(
+                &repo,
+                &args.lane,
+                &args.task,
+                &agent,
+                args.model.as_deref(),
+                &args.scope.unwrap_or_default(),
+                args.exclusive.unwrap_or(false),
+            )
+            .await,
         )
     }
 

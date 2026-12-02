@@ -129,6 +129,7 @@ releases. Upgrades are deliberate.
 - `lanes(name PK, path, change_id, intent, actor_kind, actor_name, actor_model, thread, status, created_at)`
 - `landings(id PK, change_id, lane, commit_id, intent, actor_kind, actor_name, actor_model, thread, landed_at)`
 - `checks(id PK, lane, change_id, commit_id, tree_id, parent_id, name, kind, status, summary, output, tester, duration_ms, created_at)` (v2)
+- `lane_scopes(lane PK, globs, exclusive, updated_at)` and `approvals(id PK, lane, change_id, commit_id, tree_id, parent_id, actor_kind, actor_name, files, created_at)` (v3)
 
 Migrations are append-only and tracked with SQLite `user_version`.
 
@@ -217,6 +218,8 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Lane status | `pons status [lane]` | `pons_status` |
 | Snapshot now | `pons snapshot [lane]` | `pons_snapshot` |
 | Set intent | `pons lane describe <name> -i <intent>` | `pons_lane_describe` |
+| Lane scope | `pons lane new … --scope <glob> [--exclusive]`, `pons lane scope <name> [--set <glob>…] [--clear] [--exclusive\|--shared]` | `pons_lane_new` (`scope`, `exclusive`), `pons_lane_scope` |
+| Approve protected changes (humans only) | `pons approve [lane] [--actor human:<name>]` | `pons_approve` (`confirm_human: true`) |
 | Land | `pons land [lane] [--test]` | `pons_land` (`test: true`) |
 | Remove a lane | `pons lane rm <name>` | `pons_lane_rm` |
 | Recent landings | `pons log [-n]` | `pons_log` |
@@ -225,7 +228,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Review a change | `pons review [lane] [--stat]` | `pons_review` |
 | Run checks | `pons test [lane]` | `pons_test` |
 | List files | `pons files [lane] [--trunk]` | `pons_files` |
-| Start an agent in a new lane | `pons agent start <lane> -t <task> [--agent claude\|codex] [--model]` | `pons_agent_start` |
+| Start an agent in a new lane | `pons agent start <lane> -t <task> [--agent claude\|codex] [--model] [--scope <glob>…] [--exclusive]` | `pons_agent_start` |
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
 | Known repos | `pons repos list\|add\|rm` | `pons_repos`, `pons_repo_add`, `pons_repo_remove` |
 | Shared-assets inventory | `pons assets` | `pons_assets` |
@@ -366,6 +369,74 @@ timeout_secs = 900         # default 600 for commands, 1200 for agents
 Still to come: checks after landing (auto-revert or a fix lane), simulated
 client interactions, real devices, and running checks in parallel.
 
+## Lane scopes and protected paths (M5)
+
+**Scopes.** A lane can be limited to a list of path globs (`pons lane new
+--scope 'src/auth/**' --scope 'docs/*.md'`, or later `pons lane scope`). No
+scope means the lane may change anything. Globs are repo-relative: `*` and `?`
+match within one folder, `**` across folders, and a glob also covers
+everything below a folder it matches (`src/auth` = `src/auth/**`). Character
+classes aren't supported. The scope shows up as `scope` in `pons lane show`,
+`pons lanes` and `pons review`.
+
+Scopes are enforced in three layers:
+
+1. **Engine.** Snapshots record everything, so out-of-scope work is never
+   lost. `review` lists out-of-scope files (`out_of_scope`) as a blocker, and
+   `land` refuses with `OutOfScope`, naming the files and the scope.
+2. **Working copy.** Tracked files outside the scope are made read-only in
+   the lane (every write bit cleared); in-scope files get their owner write
+   bit back, as does everything when the scope is cleared or widened.
+   Directories stay writable, so files can be created in scope, and ignored
+   build output is never touched. jj replaces files rather than writing into
+   them, so sync and land still update read-only files; Pons makes them
+   read-only again afterwards.
+3. **Agents Pons starts.** Claude Code runs with `--permission-mode default`
+   plus `--settings` allowing `Edit`/`Write`/`MultiEdit`/`NotebookEdit` only on
+   the scope's globs, so other edits are refused in print mode. Codex has no
+   path-level write rules, so it only gets the scope in its prompt (both
+   agents do); layers 1 and 2 still apply.
+
+**Exclusive scopes are locks.** `--exclusive` makes a scope a lock: creating
+or setting an exclusive scope that overlaps another lane's exclusive scope
+fails with an error naming that lane (nothing is created). Shared scopes may
+overlap anything. A lock is released when its lane is removed or its scope is
+cleared or made shared; landing keeps it, since the lane continues. The
+overlap test is conservative: two globs overlap when the literal folders
+before the first wildcard of one are a prefix of the other's. It never misses
+a real overlap but can report one that isn't there (`src/*.rs` and
+`src/auth/**`).
+
+**Protected paths.** Trunk's `pons.toml` can list paths that only land with a
+person's approval:
+
+```toml
+[protect]
+paths = ["pons.toml", ".github/**", "migrations/**"]
+```
+
+Like checks, trunk's copy is the one that counts, so a lane can't unprotect
+itself (editing `pons.toml` is itself a protected change when it's listed).
+`review` reports `protected_files` and, until approved, the blocker "needs
+human approval: <files>"; `land` refuses with `ApprovalRequired`. `pons approve
+<lane>` records an approval keyed on the change's (tree, parent), exactly like
+check results, so any further edit, or syncing onto a newer trunk, needs a new
+approval. Landing a lane that is behind trunk still uses the approval of the
+version the person saw.
+
+**Who may approve.** Only a human actor. `pons approve` resolves the actor like
+`lane new` (`--actor`, else `$PONS_ACTOR`, else `human:$USER`), but refuses
+whenever `$PONS_ACTOR` is an agent, even with an explicit `--actor`, so an
+agent's shell can't approve. The MCP tool `pons_approve` exists for parity and
+for the app to call on a human click: it needs `confirm_human: true`, and the
+server's `$PONS_ACTOR` wins over the `actor` argument, so a harness that
+identifies its agent (as the spec asks, and as `pons agent start` does) can't
+approve as a person. This guards against accidents and well-behaved agents,
+not a hostile process running as the same user; real identity comes with M5
+part 2's authenticated transport and per-user permissions. For the same
+reason, an agent can still change its own lane's scope through
+`pons lane scope`; scopes are a guardrail, protected paths are the human gate.
+
 ## Agent orchestration (beyond Pons)
 
 The long-term goal is a personal agent app, an equivalent of T3 Code, with
@@ -490,11 +561,12 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
 
 **M5: agent controls, then remote and team.**
 - Part 1, agent controls (all approved 2026-12-01):
-  - lane scopes: which paths a lane may change, enforced at snapshot and land,
-    made read-only in the lane, and passed to the agents Pons starts (Claude
-    Code permission rules, Codex sandbox)
-  - exclusive scopes act as locks between lanes
-  - protected paths that always need a human to approve
+  - lane scopes: which paths a lane may change, enforced at review and land
+    (snapshots keep everything), made read-only in the lane, and passed to
+    the agents Pons starts (Claude Code permission rules; Codex gets the
+    scope in its prompt) (done; see "Lane scopes and protected paths")
+  - exclusive scopes act as locks between lanes (done)
+  - protected paths that always need a human to approve (done)
   - a landing queue: lanes land one at a time (sync, test, land, next)
   - checkpoints and undo: rewind a lane to an earlier snapshot
   - secret scanning at land
@@ -609,3 +681,4 @@ against a mock backend, like the desktop app in a browser.
 | 2026-12-01 | The app gets a first-run tour with skippable MCP setup (headless included), auto-update, and stacked "what's new" tours for every version a user missed. |
 | 2026-12-01 | The desktop app checks for updates every minute while running and offers a one-click restart via a toast. |
 | 2026-12-01 | Phone app: React Native with Expo, a remote control over M5's transport; types shared with the desktop through `packages/pons-client`. |
+| 2026-12-01 | Lane scopes are enforced at review and land, not snapshot (work is never lost), plus read-only files in the lane and Claude Code permission rules; exclusive scopes are locks with a conservative literal-prefix overlap test; protected paths in trunk's `pons.toml` need a human approval keyed on (tree, parent); agents (by `$PONS_ACTOR`) can't approve, and `pons_approve` needs `confirm_human`. |

@@ -34,6 +34,31 @@ pub enum Error {
         "{remote} has commits Pons doesn't have yet, so the push was refused; run `pons fetch` to bring them in"
     )]
     PushRejected { remote: String },
+    #[error(
+        "lane {lane:?} changes files outside its scope ({}): {}; undo those edits or widen the scope with `pons lane scope {lane} --set <glob>...`",
+        .scope.join(", "),
+        .files.join(", ")
+    )]
+    OutOfScope {
+        lane: String,
+        files: Vec<String>,
+        scope: Vec<String>,
+    },
+    #[error(
+        "exclusive scope {ours:?} overlaps lane {other:?}'s exclusive scope {theirs:?}; pick paths that don't overlap, use a shared scope, or wait until {other:?} is removed or clears its scope"
+    )]
+    ScopeLocked {
+        other: String,
+        ours: String,
+        theirs: String,
+    },
+    #[error(
+        "lane {lane:?} changes protected paths ({}); a human must approve this version first with `pons approve {lane}`",
+        .files.join(", ")
+    )]
+    ApprovalRequired { lane: String, files: Vec<String> },
+    #[error("only a human can approve: {0}")]
+    HumanRequired(String),
     #[error("invalid input: {0}")]
     Invalid(String),
     #[error(transparent)]

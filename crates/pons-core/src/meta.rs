@@ -8,6 +8,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::scope::{Approval, LaneScope};
 use crate::{Actor, ActorKind, CheckResult, Landing, Lane, LaneStatus, Provenance};
 
 /// Each entry upgrades the schema by one version. Never edit an entry that has
@@ -59,6 +60,27 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX checks_tree ON checks(tree_id, parent_id);
     CREATE INDEX checks_change ON checks(change_id);",
+    // v3: lane scopes (paths a lane may change; exclusive ones are locks) and
+    // human approvals of changes to protected paths
+    "CREATE TABLE lane_scopes (
+        lane        TEXT PRIMARY KEY,
+        globs       TEXT NOT NULL,
+        exclusive   INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL
+    );
+    CREATE TABLE approvals (
+        id          INTEGER PRIMARY KEY,
+        lane        TEXT NOT NULL,
+        change_id   TEXT NOT NULL,
+        commit_id   TEXT NOT NULL,
+        tree_id     TEXT NOT NULL,
+        parent_id   TEXT NOT NULL,
+        actor_kind  TEXT NOT NULL,
+        actor_name  TEXT NOT NULL,
+        files       TEXT NOT NULL,
+        created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX approvals_tree ON approvals(tree_id, parent_id);",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -293,6 +315,144 @@ impl MetaStore {
     }
 }
 
+impl MetaStore {
+    /// Set (replace) a lane's scope.
+    pub fn set_lane_scope(&self, lane: &str, scope: &LaneScope, now: i64) -> Result<(), MetaError> {
+        let globs =
+            serde_json::to_string(&scope.globs).map_err(|e| MetaError::Corrupt(e.to_string()))?;
+        self.conn.execute(
+            "INSERT INTO lane_scopes (lane, globs, exclusive, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(lane) DO UPDATE SET globs = ?2, exclusive = ?3, updated_at = ?4",
+            params![lane, globs, scope.exclusive, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_lane_scope(&self, lane: &str) -> Result<Option<LaneScope>, MetaError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT globs, exclusive FROM lane_scopes WHERE lane = ?1",
+                params![lane],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        row.map(|(globs, exclusive)| scope_from(&globs, exclusive))
+            .transpose()
+    }
+
+    /// Every lane's scope, by lane name.
+    pub fn list_lane_scopes(&self) -> Result<Vec<(String, LaneScope)>, MetaError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT lane, globs, exclusive FROM lane_scopes ORDER BY lane")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (lane, globs, exclusive) = row?;
+            out.push((lane, scope_from(&globs, exclusive)?));
+        }
+        Ok(out)
+    }
+
+    /// Remove a lane's scope (releasing its lock, if exclusive).
+    pub fn delete_lane_scope(&self, lane: &str) -> Result<(), MetaError> {
+        self.conn
+            .execute("DELETE FROM lane_scopes WHERE lane = ?1", params![lane])?;
+        Ok(())
+    }
+
+    pub fn insert_approval(&self, approval: &Approval) -> Result<(), MetaError> {
+        let files = serde_json::to_string(&approval.files)
+            .map_err(|e| MetaError::Corrupt(e.to_string()))?;
+        self.conn.execute(
+            "INSERT INTO approvals (lane, change_id, commit_id, tree_id, parent_id, actor_kind,
+                                    actor_name, files, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                approval.lane,
+                approval.change_id,
+                approval.commit_id,
+                approval.tree_id,
+                approval.parent_id,
+                approval.actor.kind.as_str(),
+                approval.actor.name,
+                files,
+                approval.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The latest approval of exactly this tree on this parent.
+    pub fn approval_for(
+        &self,
+        tree_id: &str,
+        parent_id: &str,
+    ) -> Result<Option<Approval>, MetaError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT lane, change_id, commit_id, tree_id, parent_id, actor_kind, actor_name,
+                        files, created_at
+                 FROM approvals WHERE tree_id = ?1 AND parent_id = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![tree_id, parent_id],
+                |row| {
+                    Ok((
+                        (
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                        ),
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some(((lane, change_id, commit_id, tree_id, parent_id), kind, name, files, at)) = row
+        else {
+            return Ok(None);
+        };
+        let kind: ActorKind = kind
+            .parse()
+            .map_err(|e| MetaError::Corrupt(format!("{e}")))?;
+        let files: Vec<String> =
+            serde_json::from_str(&files).map_err(|e| MetaError::Corrupt(e.to_string()))?;
+        Ok(Some(Approval {
+            lane,
+            change_id,
+            commit_id,
+            tree_id,
+            parent_id,
+            actor: Actor {
+                kind,
+                name,
+                model: None,
+            },
+            files,
+            created_at: at,
+        }))
+    }
+}
+
+fn scope_from(globs: &str, exclusive: bool) -> Result<LaneScope, MetaError> {
+    let globs: Vec<String> =
+        serde_json::from_str(globs).map_err(|e| MetaError::Corrupt(e.to_string()))?;
+    Ok(LaneScope { globs, exclusive })
+}
+
 fn check_from_row(row: &Row<'_>) -> rusqlite::Result<Result<CheckResult, MetaError>> {
     let status: String = row.get(7)?;
     let duration: i64 = row.get(11)?;
@@ -472,6 +632,40 @@ mod tests {
             ]
         );
         assert!(store.checks_for("t1", "other").unwrap().is_empty());
+    }
+
+    #[test]
+    fn scopes_and_approvals_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MetaStore::open(&dir.path().join("pons.db")).unwrap();
+        let scope = LaneScope::new(&["src/auth/**".to_owned()], true).unwrap();
+        store.set_lane_scope("a", &scope, 1).unwrap();
+        assert_eq!(store.get_lane_scope("a").unwrap(), Some(scope.clone()));
+        let shared = LaneScope {
+            exclusive: false,
+            ..scope.clone()
+        };
+        store.set_lane_scope("a", &shared, 2).unwrap();
+        assert_eq!(
+            store.list_lane_scopes().unwrap(),
+            vec![("a".to_owned(), shared)]
+        );
+        store.delete_lane_scope("a").unwrap();
+        assert_eq!(store.get_lane_scope("a").unwrap(), None);
+
+        let approval = Approval {
+            lane: "a".into(),
+            change_id: "c".into(),
+            commit_id: "k".into(),
+            tree_id: "t".into(),
+            parent_id: "p".into(),
+            actor: Actor::human("aron"),
+            files: vec!["pons.toml".into()],
+            created_at: 3,
+        };
+        store.insert_approval(&approval).unwrap();
+        assert_eq!(store.approval_for("t", "p").unwrap(), Some(approval));
+        assert_eq!(store.approval_for("t", "other").unwrap(), None);
     }
 
     #[test]

@@ -90,6 +90,9 @@ pub struct Review {
     pub ready: bool,
     /// Why it wouldn't, in plain words.
     pub blockers: Vec<String>,
+    /// Out-of-scope files, protected files and approval.
+    #[serde(flatten)]
+    pub rules: crate::scope::LaneRules,
 }
 
 impl PonsRepo {
@@ -318,7 +321,11 @@ impl PonsRepo {
                 }
             }
         }
+        let changed: Vec<String> = view.files.iter().map(|f| f.path.clone()).collect();
+        let rules = self.lane_rules(lane_name, &changed, &project, &commit)?;
+        blockers.extend(rules.blockers(lane_name, view.scope.as_ref()));
         Ok(Review {
+            rules,
             ready: blockers.is_empty(),
             blockers,
             base_commit_id: base,
