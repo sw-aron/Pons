@@ -455,6 +455,23 @@ pub(crate) fn spawn_with(
         (_, Some(_)) => return Err("only Claude Code agents can take follow-up messages".into()),
         _ => None,
     };
+    let approvals = spec.agent == "claude" && crate::chat::approvals::agent_approvals_enabled();
+    if approvals {
+        // Permission prompts go to Pons (#68): the policy allows lane work,
+        // a person answers the rest in the chat. The `pons` server gets the
+        // agent's identity and lane.
+        argv.extend(crate::chat::approvals::prompt_tool_args());
+        argv.push("--mcp-config".to_owned());
+        argv.push(
+            crate::chat::approvals::pons_mcp_config(&[
+                ("PONS_ACTOR", actor.clone()),
+                ("PONS_THREAD", format!("pons:agent/{lane}")),
+                ("PONS_LANE", lane.to_owned()),
+                ("PONS_AGENT_REPO", repo_str.clone()),
+            ])
+            .to_string(),
+        );
+    }
     if spec.agent == "claude" {
         argv.push("-p".to_owned());
     }
@@ -493,6 +510,9 @@ pub(crate) fn spawn_with(
         command.process_group(0);
     }
     injection.apply(&mut command);
+    if approvals {
+        crate::chat::approvals::claude_env(&mut command);
+    }
     guard_api_billing(&mut command);
     let child = command
         .spawn()
@@ -806,6 +826,7 @@ pub fn agent_stop(repo: &Path, lane: &str) -> Result<AgentRun, String> {
         if !exit_file.exists() {
             let _ = std::fs::write(&exit_file, "143\n");
         }
+        crate::chat::approvals::cancel_lane(Path::new(&run.repo), lane, "the agent was stopped");
     }
     Ok(with_live_state(run))
 }

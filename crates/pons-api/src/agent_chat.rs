@@ -761,6 +761,7 @@ pub async fn agent_send(
             from: from.clone(),
             source: "user".into(),
             at: now_ms(),
+            sent: None,
         });
         Ok(id)
     })?;

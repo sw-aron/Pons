@@ -96,14 +96,32 @@ impl Daemon {
     async fn chat(&self, root: PathBuf, request: Request) -> Result<serde_json::Value, String> {
         let daemon = self.clone();
         let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
+        // Approval requests and answers go out on `/v1/events` too, so the
+        // app can show a card (or a notification) without waiting for its
+        // transcript poll.
+        let approval_event = match &request {
+            Request::ChatApprovalRequest { .. } => Some("approval_request"),
+            Request::ChatAnswer { .. } => Some("approval_answer"),
+            _ => None,
+        };
+        let repo = root.clone();
+        let result = tokio::task::spawn_blocking(move || {
             pons_api::execute_chat(&root, request, &|root| {
                 daemon.ensure_chat_runner(&runtime, root);
                 Ok(())
             })
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if let (Some(event), Ok(approval)) = (approval_event, &result) {
+            events::emit(serde_json::json!({
+                "type": "chat",
+                "event": event,
+                "repo": repo.to_string_lossy(),
+                "approval": approval,
+            }));
+        }
+        result
     }
 }
 

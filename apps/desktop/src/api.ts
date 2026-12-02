@@ -539,7 +539,31 @@ export interface ChatQueued {
   from: string;
   source?: string;
   at: number;
+  /** Written to the live process and not yet taken in (its batch id). */
+  sent?: string | null;
 }
+/** A permission request waiting for (or given) a person's answer. */
+export interface ChatApproval {
+  id: number;
+  /** "tool", "protected_paths" or "secrets". */
+  category: string;
+  tool: string;
+  input: unknown;
+  summary: string;
+  /** "chat" or "agent". */
+  requester: string;
+  lane?: string | null;
+  actor?: string | null;
+  turn?: number | null;
+  created_at: number;
+  expires_at: number;
+  status: ApprovalStatus;
+  always?: boolean;
+  answered_by?: string | null;
+  answered_at?: number | null;
+  message?: string | null;
+}
+export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
 export interface ChatStatus {
   repo: string;
   running: boolean;
@@ -556,6 +580,10 @@ export interface ChatStatus {
   last_seq: number;
   context_tokens?: number | null;
   context_limit?: number | null;
+  /** A live Claude Code process is up: it takes messages mid-turn. */
+  live?: boolean;
+  /** Approvals waiting for a person. */
+  approvals?: ChatApproval[];
 }
 interface ChatEntryBase {
   seq: number;
@@ -577,6 +605,12 @@ export type ChatEntry = ChatEntryBase & (
     usage: RunUsage; model?: string | null; result?: string | null;
   }
   | { kind: "notice"; text: string }
+  | { kind: "turn_input"; messages: number[] }
+  | {
+    kind: "approval_request"; id: number; category: string; tool: string; input: unknown; summary: string;
+    requester: string; lane?: string | null;
+  }
+  | { kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null }
 );
 export interface ChatLog {
   entries: ChatEntry[];
@@ -761,6 +795,11 @@ export const api = {
     request<ChatStatus>(repo, "chat_stop", clearQueue ? { clear_queue: true } : {}),
   /** Starts a new session; only after a confirmDialog. */
   chatReset: (repo: string) => request<ChatStatus>(repo, "chat_reset"),
+  chatApprovals: (repo: string, all = false) =>
+    request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
+  /** A person's answer to an approval (only on their click). */
+  chatAnswer: (repo: string, id: number, allow: boolean, always = false) =>
+    request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}) }),
 
   // App-only UI state and agent setup (not repository actions, so no MCP tools).
   tourState: () => call<{ version: string; state: TourState | null }>("tour_state_get"),

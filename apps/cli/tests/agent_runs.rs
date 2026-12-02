@@ -165,6 +165,16 @@ fn agent_cost_is_recorded_and_attached_to_the_landing() {
         args.contains("stream-json") && args.contains("--verbose"),
         "{args}"
     );
+    // Permission prompts go to Pons, whose server knows the agent's lane.
+    let lines: Vec<&str> = args.lines().collect();
+    let after = |flag: &str| lines.iter().position(|l| *l == flag).map(|i| lines[i + 1]);
+    assert_eq!(
+        after("--permission-prompt-tool"),
+        Some("mcp__pons__pons_permission_prompt")
+    );
+    let mcp: Value = serde_json::from_str(after("--mcp-config").unwrap()).unwrap();
+    assert_eq!(mcp["mcpServers"]["pons"]["env"]["PONS_LANE"], "helper");
+    assert_eq!(mcp["mcpServers"]["pons"]["args"][0], "mcp");
 
     // The log is rendered, not raw JSON; the raw file is kept.
     let log = env.json(&["agent", "log", "helper"], &[]);

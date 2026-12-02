@@ -4,7 +4,7 @@
 // composer that sends (queued while a turn runs) and stops.
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { duration, errorText, type ChatEntry, type ChatStatus } from "../api";
+import { api, duration, errorText, type ApprovalStatus, type ChatEntry, type ChatStatus } from "../api";
 import type { Go } from "../App";
 import { Markdown } from "../markdown";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner } from "../ui";
@@ -176,10 +176,19 @@ function Transcript(props: {
   const spoke = useMemo(() => new Set(entries.flatMap((e) => (e.kind === "assistant" && e.turn !== undefined ? [e.turn] : []))), [entries]);
   const answeredBy = useMemo(() => {
     const map = new Map<number, number>();
-    for (const e of entries) if (e.kind === "turn_start") for (const m of e.messages ?? []) map.set(m, e.seq);
+    for (const e of entries) {
+      if (e.kind === "turn_start" || e.kind === "turn_input") for (const m of e.messages ?? []) map.set(m, e.seq);
+    }
     return map;
   }, [entries]);
-  const queued = useMemo(() => new Set((status?.queue ?? []).map((q) => q.id)), [status]);
+  // How each approval was answered (an answer entry follows every request).
+  const answers = useMemo(() => {
+    const map = new Map<number, AnswerEntry>();
+    for (const e of entries) if (e.kind === "approval_answer") map.set(e.id, e);
+    return map;
+  }, [entries]);
+  // Messages already written to the live process show in place, not as queued.
+  const queued = useMemo(() => new Set((status?.queue ?? []).filter((q) => !q.sent).map((q) => q.id)), [status]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -211,7 +220,13 @@ function Transcript(props: {
         continue;
       }
     }
-    if (e.kind === "turn_start") rows.push(...(deferred.get(e.seq) ?? []));
+    if (e.kind === "turn_start" || e.kind === "turn_input") rows.push(...(deferred.get(e.seq) ?? []));
+    if (e.kind === "turn_input") continue;
+    if (e.kind === "approval_answer" && entries.some((x) => x.kind === "approval_request" && x.id === e.id)) continue;
+    if (e.kind === "approval_request") {
+      rows.push(<ApprovalCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} />);
+      continue;
+    }
     if (e.kind === "stderr") {
       const lines = [e.text];
       while (entries[i + 1]?.kind === "stderr") lines.push((entries[++i] as { text: string }).text);
@@ -250,9 +265,70 @@ function Working({ status }: { status: ChatStatus }) {
     return () => clearInterval(id);
   }, []);
   const since = status.turn_started_at ? duration(Math.max(0, now - status.turn_started_at)) : null;
+  const asking = (status.approvals ?? []).filter((a) => a.status === "pending").length;
   return (
     <div className="chat-working faint small-text row">
-      <span className="dot pulse" /> Working{since ? ` · ${since}` : ""}
+      <span className="dot pulse" /> {asking ? `Waiting for your approval` : "Working"}{since ? ` · ${since}` : ""}
+    </div>
+  );
+}
+
+type RequestEntry = Extract<ChatEntry, { kind: "approval_request" }>;
+type AnswerEntry = Extract<ChatEntry, { kind: "approval_answer" }>;
+
+const OUTCOME: Record<ApprovalStatus, string> = {
+  pending: "Waiting",
+  allowed: "Allowed",
+  denied: "Denied",
+  expired: "Expired (denied)",
+  cancelled: "Cancelled",
+};
+
+// A permission request from the chat or one of its agents. The buttons are
+// the person's answer; the chat itself can't answer its own requests.
+function ApprovalCard({ repo, entry: e, answer }: { repo: string; entry: RequestEntry; answer?: AnswerEntry }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [mine, setMine] = useState<AnswerEntry | null>(null);
+  const done = answer ?? mine;
+  const who = e.requester === "agent" ? `Agent${e.lane ? ` in ${e.lane}` : ""}` : "The chat";
+  const reply = async (allow: boolean, always = false) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const a = await api.chatAnswer(repo, e.id, allow, always);
+      setMine({ kind: "approval_answer", id: e.id, status: a.status, always: a.always, by: a.answered_by, message: a.message, seq: e.seq, ts: Date.now() } as AnswerEntry);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className={`chat-approval ${done ? "answered" : ""}`}>
+      <div className="chat-event-head small-text">
+        <span>{done ? OUTCOME[done.status] ?? done.status : "Approval needed"}</span>
+        <span className="faint">#{e.id} · {e.category === "tool" ? e.tool : e.category.replace(/_/g, " ")}</span>
+      </div>
+      <div className="selectable">{who} wants to {e.summary}</div>
+      {done ? (
+        <div className="faint small-text">
+          {done.always ? "Always allowed for this " + (e.requester === "agent" ? "lane" : "chat") : null}
+          {done.always && done.by ? " · " : null}
+          {done.by ? `by ${done.by.replace(/^human:/, "")}` : null}
+          {done.message ? ` · ${done.message}` : null}
+        </div>
+      ) : (
+        <div className="chat-approval-actions">
+          <button className="btn small" disabled={busy} onClick={() => void reply(true)}>{busy ? <Spinner /> : null} Allow</button>
+          {e.category === "tool" && (
+            <button className="btn ghost small" disabled={busy} title={`Don't ask again about ${e.tool} this session`}
+              onClick={() => void reply(true, true)}>Always allow</button>
+          )}
+          <button className="btn ghost small" disabled={busy} onClick={() => void reply(false)}>Deny</button>
+        </div>
+      )}
+      {error && <ErrorBox error={error} />}
     </div>
   );
 }
@@ -424,7 +500,9 @@ function Composer(props: {
         ref={area}
         className="chat-input"
         rows={1}
-        placeholder={running ? `Message ${noun} (queued until this turn ends)` : `Message ${noun}`}
+        placeholder={running
+          ? status?.live ? `Message ${noun} (it sees this at its next step)` : `Message ${noun} (queued until this turn ends)`
+          : `Message ${noun}`}
         value={text}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
@@ -443,9 +521,9 @@ function Composer(props: {
         {running && canClearQueue && status && status.queued > 0 && (
           <button className="btn ghost small" onClick={() => onStop(true)}>Stop and drop queue</button>
         )}
-        {running && <button className="btn small" onClick={() => onStop(false)}>Stop</button>}
+        {running && <button className="btn small" title="Interrupt the running turn" onClick={() => onStop(false)}>Stop</button>}
         <button className="btn primary small" disabled={!text.trim() || sending} onClick={() => void submit()}>
-          {sending ? <Spinner /> : null} {running ? "Queue" : "Send"}
+          {sending ? <Spinner /> : null} {running && !status?.live ? "Queue" : "Send"}
         </button>
       </div>
     </div>

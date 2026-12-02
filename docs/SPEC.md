@@ -1085,18 +1085,23 @@ acts as the person's orchestrator and works only through Pons (#64; events
 waking it are #65, the app's chat view #66, lane agents as chats #67,
 interactive approvals #68).
 
-**Turns are short processes.** Nothing stays running between messages. A turn
-runs, with cwd = the repo root (the main checkout):
+**Turns run in a live process** (#68; see [Live turns and
+approvals](#live-turns-and-approvals-68)). With live mode off
+(`PONS_CHAT_LIVE=0`, or after Claude Code rejected the stream-json input
+flags) every turn is its own short process. Either way `claude` runs with
+cwd = the repo root (the main checkout):
 
 ```
-claude -p --output-format stream-json --verbose --permission-mode dontAsk \
+claude -p --output-format stream-json --verbose --permission-mode default \
+  --permission-prompt-tool mcp__pons__pons_permission_prompt \
   --settings <permissions json> --append-system-prompt <orchestrator prompt> \
   [--model <m>] (--session-id <uuid> | --resume <uuid>) \
-  --strict-mcp-config --mcp-config <json: pons = `<this pons> mcp`>
+  --strict-mcp-config --mcp-config <json: pons = `<this pons> mcp`> \
+  [--input-format stream-json --replay-user-messages]   # live
 ```
 
-with the message on stdin (a file, so long messages stay out of argv and no
-variadic flag can swallow it). The first turn picks a UUID and starts the
+In per-turn mode the message goes on stdin (a file, so long messages stay out
+of argv and no variadic flag can swallow it). The first turn picks a UUID and starts the
 session with `--session-id`; once Claude Code's `system`/`init` event has
 reported the session, later turns `--resume` it (a first turn that dies before
 that starts a fresh id next time). The MCP server is this machine's `pons`
@@ -1117,19 +1122,23 @@ lane path, review, `pons_land test=true`, leave a `pons_note`; delegate bigger
 or parallel work to `pons_agent_start` and report; ask when unclear; use
 issues; never approve protected paths or waive secrets.
 
-**Safety defaults** (until #68 adds interactive approvals). `--settings`
-sets `defaultMode: dontAsk`, so in print mode anything not allowed is refused
-rather than asked about:
-- allow: `mcp__pons` (every pons tool), `Read`, `Glob`, `Grep`, `LS`,
-  `TodoWrite`, and `Edit`/`Write`/`MultiEdit`/`NotebookEdit` on
-  `//<lanes dir>/**`, which is also an `additionalDirectories` entry (lanes
-  live outside the main checkout by default);
-- deny (wins over allow rules in the user's own settings): `Bash`,
-  `WebFetch`, `WebSearch`, `Task`, `Agent`, the edit tools on `//<repo>/**`
-  (unless the lanes dir is inside the repo, where that would cover the lanes
-  too), and the pons tools the chat must not call on itself:
+**Safety defaults.** `--settings` (`defaultMode: default`) mirrors the
+approval policy (#68), so whatever isn't allowed or denied there goes to the
+permission prompt tool and a person answers it:
+- allow: the pons read tools (`approvals::PONS_READ_TOOLS`), the lane tools
+  (`PONS_LANE_TOOLS`, except `pons_sync`/`pons_snapshot`, which without a lane
+  act on the main checkout), `Read`, `Glob`, `Grep`, `LS`, `TodoWrite`, and
+  `Edit`/`Write`/`MultiEdit`/`NotebookEdit` on `//<lanes dir>/**`, which is
+  also an `additionalDirectories` entry (lanes live outside the main checkout
+  by default);
+- deny (wins over allow rules in the user's own settings): the edit tools on
+  `//<repo>/**` (unless the lanes dir is inside the repo, where that would
+  cover the lanes too), and the pons tools the chat must not call on itself:
   `pons_chat_send`, `pons_chat_stop`, `pons_chat_reset`, `pons_chat_end`,
-  `pons_chat_delete`, `pons_approve`;
+  `pons_chat_delete`, `pons_approve`, `pons_chat_answer`,
+  `pons_permission_prompt`;
+- everything else (`Bash`, `WebFetch`, `pons_land`, `pons_publish`, issue
+  writes, ...) asks;
 - `--strict-mcp-config`: only the pons server, never the user's other MCP
   servers (or a second `pons` with a different actor).
 `pons mcp` started with `$PONS_CHAT` also refuses `pons_chat_send|stop|reset`
@@ -1151,7 +1160,10 @@ agent runs use, from the repo root):
 | `lock`, `runner.lock` | `flock`s: state updates; the one runner |
 
 Entry kinds (`kind`): `user {text, from}`, `event {text, source}` (#65),
-`turn_start {messages, session_id, resumed, model}`, `assistant {text}`,
+`turn_start {messages, session_id, resumed, model}`, `turn_input {messages}`
+(live: messages a running turn took in), `approval_request {id, category,
+tool, input, summary, requester, lane}`, `approval_answer {id, status,
+always, by, message}` (#68), `assistant {text}`,
 `tool_call {id, name, input}` (inputs over 4 KB become `{"_truncated": ...}`),
 `tool_result {id, name, is_error, text, truncated}` (first 2000 bytes),
 `stderr {text}` (non-JSON output lines), `turn_end {exit_code, stopped, error,
@@ -1168,7 +1180,9 @@ message to the transcript and the queue; when the running turn ends,
 **everything queued runs as one follow-up turn** (merged: "N messages arrived
 while you were busy; answer them together: 1. … 2. …", events prefixed
 `[Pons event]`), so a burst costs one turn and the model sees it whole.
-`stop` sends SIGTERM to the turn's process group and writes exit 143; the turn
+(In live mode a message sent mid-turn goes to the running turn instead; see
+#68 below.) `stop` interrupts a live turn (below); a per-turn run gets
+SIGTERM on its process group and exit 143; the turn
 ends with `stopped: true` and queued messages then run, unless
 `--clear-queue` drops them (a `notice` says so). `reset` (refused while a turn
 runs) archives the transcript and raw logs and forgets the session; queued
@@ -1358,6 +1372,106 @@ questions.
   same panel as the Chat tab (the shared `ChatPanel` component): transcript,
   queued messages, Stop (stops the run), "est." costs. An archived chat, or
   one that can't take follow-ups, shows a note instead of the composer.
+
+### Live turns and approvals (#68)
+
+**One live process per chat.** The runner keeps one `claude -p
+--input-format stream-json --replay-user-messages` process per chat and
+writes each batch of messages to its stdin as a `user` line (with a `uuid`).
+Stdin is a FIFO, `live/<n>.in`, that the `sh` wrapper holds open (`exec
+3<>`), so the process survives its runner or `ponsd` restarting and the next
+runner reattaches to it (state in `chat.json` `live`: n, pid, session, model,
+the lines read, the cost seen, the batches written and not yet taken in).
+Output goes to `turns/p<n>.log` and the exit code to `live/<n>.exit`, as with
+per-turn runs.
+- **Turn boundaries.** Claude Code echoes a user line (`isReplay`) when it
+  takes it in. A replay with no turn running starts a Pons turn
+  (`turn_start`); a replay during a turn joins it (`turn_input`): the model
+  sees a message sent mid-turn at its next step. The `result` event ends the
+  turn. `total_cost_usd` is cumulative per process, so a turn's cost is the
+  difference from the last one (still an API-price estimate: "est.").
+- **Queue.** A message stays in `queue` with `sent: <uuid>` until it is taken
+  in. A settle (`end`) message is sent alone, after the rest. Changing the
+  model, `reset` and `end` close the process (the next message `--resume`s).
+- **Idle exit.** After `PONS_CHAT_IDLE_SECS` (default 300) with no turn, the
+  runner closes stdin and the process exits; the next message starts a new
+  one with `--resume <session>`. The runner (the `ponsd` task or the detached
+  worker) exits with it.
+- **Stop.** `chat_stop` writes a stream-json `control_request` `interrupt`;
+  the turn ends with `stopped: true` and the process stays up. If the turn
+  hasn't ended after 5 s the process group is killed. `--clear-queue` also
+  drops messages already written but not taken in (closing the process).
+- **Recovery and fallback.** A batch not taken in within 3 minutes closes the
+  process and is resent. A process that exits without taking anything in
+  fails the turn, unless its stderr says the stream-json flags are unknown,
+  which sets `live_unsupported` and falls back to per-turn runs. A live
+  process left by a crashed runner is adopted by the next one.
+
+**Approvals.** Chat turns and lane agent runs (claude) get
+`--permission-prompt-tool mcp__pons__pons_permission_prompt` and the pons MCP
+server (agents with `PONS_LANE` and `PONS_AGENT_REPO` in its env;
+`PONS_AGENT_APPROVALS=0` turns this off for agents). When Claude Code would
+ask, it calls that tool, which `pons mcp` serves only inside a run
+(`PONS_CHAT`, or `PONS_LANE`+`PONS_AGENT_REPO`):
+1. **Policy** (`approvals::decide`): allow the pons read tools, the lane tools
+   (`pons_sync`/`pons_snapshot` only with a lane), Claude Code's read tools,
+   and edits inside the lanes dir (chat) or the agent's lane, within its scope
+   if it has one; deny edits to the main checkout, `pons_approve`,
+   `pons_chat_answer`, `pons_permission_prompt` and (for the chat) the chat
+   self-tools; a tool on the chat's (or lane's) "always allow" list is
+   allowed; the main chat (not agents) may also `pons_land`, `pons_agent_send`
+   and `pons_agent_chat_log` without asking (checks, protected paths and secret
+   scanning still gate a landing); everything else asks.
+2. **Ask.** A request (`chat_approval_request`) is stored in `chat.json`
+   `approvals` under the chat lock (`id`, `category`, `tool`, `input`,
+   `summary`, `requester` chat|agent, `lane`, `actor`, `turn`, `created_at`,
+   `expires_at`, `waiter_pid`), an `approval_request` entry is written and
+   `ponsd` emits a `chat` event `{event: "approval_request", approval}`.
+   The tool then waits (polling every 250 ms) for an answer.
+3. **Answer.** `chat_answer {id, allow, always?, message?}` by a person sets
+   `allowed`/`denied`, writes `approval_answer`, emits `approval_answer`, and
+   the tool returns `{"behavior":"allow","updatedInput":...}` or
+   `{"behavior":"deny","message":...}`. `always` adds the tool to the chat's
+   `always_allow` (cleared when the session ends) or, for an agent, that
+   lane's `lane_always`. Requests expire as denied after
+   `PONS_APPROVAL_TIMEOUT_SECS` (default 1800; Claude Code's
+   `MCP_TOOL_TIMEOUT` is set above it) or when the waiting process is gone;
+   they're cancelled when the turn ends or is stopped, the session is reset,
+   or the agent is stopped.
+- **Pons's own approvals** surface the same way. `pons_land` from a run, when
+  it fails for protected paths, asks (`category: protected_paths`) and on
+  allow records an approval by the person who answered, then lands again;
+  when it fails on secrets, asks (`category: secrets`) and on allow lands
+  with those waivers. Publishing and pushing (PR-mode landing) ask through the
+  generic prompt, since the policy doesn't allow them.
+- **The chat can't approve itself.** Only `human:` actors can answer;
+  `pons_chat_answer` is denied in the chat's settings, in the policy, and
+  refused by `pons mcp` inside any run; `pons_approve` stays denied.
+
+**API.** `chat_approvals {all?}` → `[Approval]` (pending, or all kept);
+`chat_answer {id, allow, always?, message?, by?}` → `Approval`;
+`chat_approval_request {category, tool, input, summary, requester, lane?,
+actor?, waiter_pid}` → `Approval` (for `pons mcp`; local only). `ChatStatus`
+adds `live` and `approvals` (pending). CLI: `pons chat approvals [--all]`,
+`pons chat answer <id> allow|deny [--always] [-m <message>]`. MCP:
+`pons_chat_approvals`, `pons_chat_answer` (not inside runs),
+`pons_permission_prompt` (only inside runs). Remote: `chat_approvals` is
+`read`; `chat_answer` is `land` (maintainer), and answering a
+`protected_paths` request also needs `approve` (owner); the answerer is
+recorded as `human:<principal>` whatever `by` says;
+`chat_approval_request` is refused remotely.
+
+**App.** An `approval_request` renders as a card ("The chat wants to …",
+or "Agent in <lane> …") with Allow (filled), Always allow (tool requests
+only) and Deny (text buttons) calling `chat_answer`; answered cards show the
+outcome and who answered. The working line says "Waiting for your approval"
+while one is pending. With a live process the composer says the chat sees a
+message at its next step, and Stop interrupts the turn.
+
+**Caveats.** Claude Code decides some things before asking: read-only shell
+commands (`echo`, `ls`, ...) are auto-allowed by Claude Code itself, and the
+person's own Claude Code allow rules still apply. An agent run with
+approvals blocks until someone answers (or the timeout denies).
 
 ### Pons events wake the chat (#65)
 

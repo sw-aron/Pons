@@ -894,6 +894,29 @@ enum ChatCommand {
     Delete { id: u64 },
     /// Print the briefing a fresh session would start with now.
     Briefing,
+    /// Approvals waiting for you: permission requests from the chat's turns
+    /// and lane agents (a command, a web fetch, landing), and Pons's own
+    /// (protected paths, secrets).
+    Approvals {
+        /// Also show recently answered, expired and cancelled ones.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Answer an approval: the waiting run continues at once.
+    Answer {
+        /// The approval's id (`pons chat approvals`).
+        id: u64,
+        /// allow or deny.
+        #[arg(value_parser = ["allow", "deny"])]
+        answer: String,
+        /// With allow: also allow this tool from now on (for the chat's
+        /// session, or the agent's lane).
+        #[arg(long)]
+        always: bool,
+        /// A note for the run (e.g. why it was denied).
+        #[arg(long, short)]
+        message: Option<String>,
+    },
     /// Run queued turns until the queue is empty (started in the background
     /// by `pons chat send` when ponsd isn't running).
     #[command(hide = true)]
@@ -3897,7 +3920,12 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             .await?;
             if !wait {
                 return out.print(&sent, || {
-                    if sent.queued {
+                    if sent.queued && sent.status.live && sent.status.running {
+                        format!(
+                            "Sent (message {}); the running turn sees it at its next step.\n  watch: pons chat log -f",
+                            sent.id
+                        )
+                    } else if sent.queued {
                         format!(
                             "Queued (message {}); it runs after the current turn.\n  watch: pons chat log -f",
                             sent.id
@@ -4117,6 +4145,79 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             let briefing: pons_api::ChatBriefing = call(cwd, Request::ChatBriefing).await?;
             out.print(&briefing, || briefing.text.trim_end().to_owned())
         }
+        ChatCommand::Approvals { all } => {
+            let approvals: Vec<pons_api::Approval> =
+                call(cwd, Request::ChatApprovals { all }).await?;
+            out.print(&approvals, || {
+                if approvals.is_empty() {
+                    return "No approvals waiting.".to_owned();
+                }
+                approvals
+                    .iter()
+                    .map(|a| {
+                        let who = match (a.requester.as_str(), &a.lane) {
+                            ("agent", Some(lane)) => format!("agent in {lane}"),
+                            _ => "main chat".to_owned(),
+                        };
+                        let state = match a.status {
+                            pons_api::ApprovalStatus::Pending => {
+                                format!("waiting: pons chat answer {} allow|deny", a.id)
+                            }
+                            other => format!(
+                                "{}{}",
+                                serde_json::to_value(other)
+                                    .ok()
+                                    .and_then(|v| v.as_str().map(str::to_owned))
+                                    .unwrap_or_default(),
+                                a.answered_by
+                                    .as_deref()
+                                    .map(|b| format!(" by {b}"))
+                                    .unwrap_or_default()
+                            ),
+                        };
+                        format!("{}  {who}: {}\n    {state}", a.id, a.summary)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        ChatCommand::Answer {
+            id,
+            answer,
+            always,
+            message,
+        } => {
+            let allow = answer == "allow";
+            let by = std::env::var("PONS_ACTOR")
+                .ok()
+                .filter(|a| !a.trim().is_empty());
+            let approval: pons_api::Approval = call(
+                cwd,
+                Request::ChatAnswer {
+                    answer: pons_api::ApprovalAnswer {
+                        id,
+                        allow,
+                        always,
+                        message,
+                        by,
+                    },
+                },
+            )
+            .await?;
+            out.print(&approval, || {
+                format!(
+                    "{} approval {}: {}{}",
+                    if allow { "Allowed" } else { "Denied" },
+                    approval.id,
+                    approval.summary,
+                    if approval.always {
+                        format!(" (and {} from now on)", approval.tool)
+                    } else {
+                        String::new()
+                    }
+                )
+            })
+        }
         ChatCommand::Worker => {
             let root = pons_engine::find_root(cwd)?;
             tokio::task::spawn_blocking(move || pons_api::chat::drain(&root, &|_| {}))
@@ -4185,6 +4286,7 @@ async fn follow_chat(
             since = since.max(entry.seq);
             match &entry.entry {
                 ChatEntryKind::TurnStart { messages, .. }
+                | ChatEntryKind::TurnInput { messages }
                     if until.is_some_and(|id| messages.contains(&id)) =>
                 {
                     turn = entry.turn;
@@ -4336,6 +4438,8 @@ mod tests {
             ("chat show", "pons_chat_show"),
             ("chat delete", "pons_chat_delete"),
             ("chat briefing", "pons_chat_briefing"),
+            ("chat approvals", "pons_chat_approvals"),
+            ("chat answer", "pons_chat_answer"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
             ("preview start", "pons_preview_start"),

@@ -1,11 +1,20 @@
 //! The main chat (M8): one Claude Code conversation per repo that works as
 //! the person's orchestrator, only through Pons.
 //!
-//! - **Turns are short processes.** Each turn runs `claude -p` with
-//!   `--output-format stream-json`, the repo's `pons mcp` attached and the
-//!   orchestrator prompt ([`chat_prompt.md`](chat_prompt.md)) appended, then
-//!   exits. The first turn starts a session with `--session-id <uuid>`; later
-//!   turns `--resume` it. Nothing stays running between turns.
+//! - **Live turns** ([`live`], #68): the chat runs one `claude -p
+//!   --input-format stream-json --output-format stream-json` process with
+//!   the repo's `pons mcp` attached and the orchestrator prompt
+//!   ([`chat_prompt.md`](chat_prompt.md)) appended. Messages are written to
+//!   its stdin as they arrive (one sent mid-turn is seen at the turn's next
+//!   step); it exits after an idle timeout and the next message resumes the
+//!   session with `--resume`. The first process starts a session with
+//!   `--session-id <uuid>`. With `PONS_CHAT_LIVE=0`, or a `claude` that
+//!   can't stream input, each turn is its own `claude -p` process instead
+//!   (the per-turn mode below).
+//! - **Approvals** ([`approvals`], #68): turns run with
+//!   `--permission-prompt-tool mcp__pons__pons_permission_prompt`; what the
+//!   default policy doesn't allow waits for a person's answer, shown in the
+//!   transcript as `approval_request` / `approval_answer` entries.
 //! - **Storage** lives in `~/.pons/chat/<repo key>/` (like agent runs):
 //!   `chat.json` (session, queue, the running turn, totals), `transcript.jsonl`
 //!   (append-only [`ChatEntry`] lines with a monotonic `seq`), `turns/<n>.log`
@@ -17,8 +26,9 @@
 //!   runs it when it's up (and streams entries on `/v1/events`), otherwise a
 //!   detached `pons chat worker` process does. Claude writes to a file, not a
 //!   pipe, so a turn survives its runner dying; the next runner picks it up.
-//! - **Stop** kills the running turn's process group; queued messages then run
-//!   (unless the queue is cleared too).
+//! - **Stop** interrupts a live turn (a stream-json `interrupt`, killing the
+//!   process if that doesn't end it) or kills a per-turn process's group;
+//!   queued messages then run (unless the queue is cleared too).
 //! - **Sessions** (#69): the chat is a series of numbered sessions. `end`
 //!   queues a settle turn (land what's ready, remove empty lanes, leave a
 //!   handoff note on the rest, answer with a session summary); when it
@@ -45,7 +55,9 @@ use serde_json::{Value, json};
 
 use crate::agents::{self, parse_usage, pid_alive};
 
+pub mod approvals;
 pub mod events;
+pub mod live;
 
 /// The orchestrator system prompt, appended to Claude Code's own.
 const PROMPT: &str = include_str!("chat_prompt.md");
@@ -57,13 +69,15 @@ pub const CHAT_AGENT: &str = "main-chat";
 pub const CHAT_LANE: &str = "(main chat)";
 /// MCP tools the chat must not call on itself (messaging, stopping or
 /// resetting itself would loop), plus approvals, which are a person's.
-pub const SELF_TOOLS: [&str; 6] = [
+pub const SELF_TOOLS: [&str; 8] = [
     "pons_chat_send",
     "pons_chat_stop",
     "pons_chat_reset",
     "pons_chat_end",
     "pons_chat_delete",
     "pons_approve",
+    "pons_chat_answer",
+    "pons_permission_prompt",
 ];
 
 /// Past this share of the context window, the chat offers to end the session.
@@ -71,13 +85,13 @@ pub const CONTEXT_NOTICE_PERCENT: u64 = 70;
 /// The context window assumed when Claude Code doesn't report one.
 pub const DEFAULT_CONTEXT_LIMIT: u64 = 200_000;
 /// [`QueuedMessage::source`] of the settle turn `end` queues.
-const END_SOURCE: &str = "end";
+pub(crate) const END_SOURCE: &str = "end";
 
 /// Tool results are kept up to this many bytes in the transcript.
 const RESULT_MAX: usize = 2000;
 /// Tool inputs bigger than this (serialized) are replaced by a preview.
 const INPUT_MAX: usize = 4000;
-const POLL: Duration = Duration::from_millis(150);
+pub(crate) const POLL: Duration = Duration::from_millis(150);
 
 /// A message waiting for its turn.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -92,6 +106,9 @@ pub struct QueuedMessage {
     pub source: String,
     /// Unix milliseconds.
     pub at: i64,
+    /// Written to the live process (the batch's uuid) and not yet taken in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<String>,
 }
 
 fn user_source() -> String {
@@ -121,6 +138,15 @@ pub struct RunningTurn {
     /// First line of the prompt, for the cost record.
     #[serde(default)]
     pub task: String,
+    /// The live process running it (`None`: a per-turn process).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<u64>,
+    /// The live process's log line it started at.
+    #[serde(default)]
+    pub first_line: u64,
+    /// When a stop was asked for, unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_at: Option<i64>,
 }
 
 /// `chat.json`.
@@ -188,6 +214,29 @@ pub struct ChatState {
     /// Whether the "context is getting full" notice went out this session.
     #[serde(default)]
     pub context_noticed: bool,
+    /// The live process, while there is one.
+    #[serde(default)]
+    pub live: Option<live::LiveProcess>,
+    /// Live processes started so far (numbers their files).
+    #[serde(default)]
+    pub procs: u64,
+    /// Why live turns don't work with this `claude` (then turns are per
+    /// process).
+    #[serde(default)]
+    pub live_unsupported: Option<String>,
+    /// Pending approvals and the latest answered ones.
+    #[serde(default)]
+    pub approvals: Vec<approvals::Approval>,
+    /// The last approval id given out.
+    #[serde(default)]
+    pub last_approval: u64,
+    /// Tools a person allowed for the chat for good ("always allow"); kept
+    /// for the session.
+    #[serde(default)]
+    pub always_allow: Vec<String>,
+    /// Tools a person allowed for good for each lane's agents.
+    #[serde(default)]
+    pub lane_always: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl ChatState {
@@ -262,6 +311,34 @@ pub enum ChatEntryKind {
     },
     /// Something Pons did to the chat (a reset, dropped messages).
     Notice { text: String },
+    /// Queued messages the running (live) turn took in mid-way.
+    TurnInput { messages: Vec<u64> },
+    /// A run asks a person for permission (see [`approvals`]).
+    ApprovalRequest {
+        /// The approval's id (`pons chat answer <id>`).
+        id: u64,
+        /// `tool`, `protected_paths` or `secrets`.
+        category: String,
+        tool: String,
+        input: Value,
+        summary: String,
+        /// `chat` or `agent`.
+        requester: String,
+        #[serde(default)]
+        lane: Option<String>,
+    },
+    /// How an approval was settled.
+    ApprovalAnswer {
+        id: u64,
+        status: approvals::ApprovalStatus,
+        #[serde(default)]
+        always: bool,
+        /// The person who answered (none when it expired or was cancelled).
+        #[serde(default)]
+        by: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+    },
 }
 
 /// `pons chat status`.
@@ -301,6 +378,12 @@ pub struct ChatStatus {
     /// The model's context window in tokens.
     #[serde(default)]
     pub context_limit: u64,
+    /// Whether a live Claude Code process is up (it takes messages mid-turn).
+    #[serde(default)]
+    pub live: bool,
+    /// Approvals waiting for a person's answer.
+    #[serde(default)]
+    pub approvals: Vec<approvals::Approval>,
 }
 
 /// A chat session, archived or current (`pons chat sessions`).
@@ -428,7 +511,7 @@ fn write_state(dir: &Path, state: &ChatState) -> Result<(), String> {
 
 /// The chat state while its lock is held; entries pushed are appended to the
 /// transcript when the update finishes.
-struct Chat {
+pub(crate) struct Chat {
     dir: PathBuf,
     state: ChatState,
     new: Vec<ChatEntry>,
@@ -527,6 +610,8 @@ fn status_of(state: &ChatState) -> ChatStatus {
         ending: state.ending.is_some(),
         context_tokens: state.context_tokens,
         context_limit: context_limit(state),
+        live: state.live.is_some(),
+        approvals: approvals::pending(state),
     }
 }
 
@@ -582,6 +667,7 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
             from: from.clone(),
             source: source.to_owned(),
             at: now_ms(),
+            sent: None,
         });
         if let Some(model) = &options.model {
             chat.state.model = Some(model.clone()).filter(|m| !m.is_empty());
@@ -595,11 +681,36 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
     })
 }
 
-/// Stop the running turn (killing its process group). Queued messages run
+/// Stop the running turn: interrupt a live turn (its process is killed if
+/// the turn hasn't ended within [`live::STOP_GRACE`]), or kill a per-turn
+/// process's group. Its pending approvals are cancelled. Queued messages run
 /// next unless `clear_queue` drops them.
 pub fn stop(root: &Path, clear_queue: bool) -> Result<ChatStatus, String> {
     update(root, |chat| {
         let dir = chat.dir.clone();
+        approvals::cancel_in(chat, None, "the turn was stopped");
+        // Messages already written to the live process can't be taken back:
+        // dropping them means closing the process.
+        let drop_sent = clear_queue && chat.state.live.as_ref().is_some_and(|p| !p.sent.is_empty());
+        if let Some(turn) = &mut chat.state.running
+            && !turn.stop_requested
+            && turn.live.is_some()
+        {
+            turn.stop_requested = true;
+            turn.stop_at = Some(now_ms());
+            if let Some(p) = &mut chat.state.live
+                && (drop_sent || live::interrupt(&dir, p).is_err())
+            {
+                live::close(&dir, p, "stopped");
+            }
+        } else if drop_sent && let Some(p) = &mut chat.state.live {
+            live::close(&dir, p, "its queued messages were dropped");
+        }
+        if let Some(p) = &mut chat.state.live
+            && drop_sent
+        {
+            p.sent.clear();
+        }
         if let Some(turn) = &mut chat.state.running
             && !turn.stop_requested
         {
@@ -665,7 +776,7 @@ pub fn reset(root: &Path) -> Result<ChatStatus, String> {
 }
 
 /// The settle turn's prompt.
-fn settle_prompt(lanes: &[String]) -> String {
+pub(crate) fn settle_prompt(lanes: &[String]) -> String {
     let owned = if lanes.is_empty() {
         "none recorded (check `pons_lanes` for lanes you created this session)".to_owned()
     } else {
@@ -725,6 +836,7 @@ pub fn end(root: &Path) -> Result<ChatEnded, String> {
             from: "pons".into(),
             source: END_SOURCE.into(),
             at: now_ms(),
+            sent: None,
         });
         chat.state.ending = Some(id);
         Ok((Some(id), None))
@@ -816,7 +928,10 @@ fn archive_session(
     for name in ["transcript.jsonl", "session.json"] {
         read_only(&archive.join(name));
     }
+    live::discard(&chat.dir, &mut chat.state);
+    approvals::cancel_in(chat, None, "the session ended");
     let state = &mut chat.state;
+    state.always_allow.clear();
     state.session = session.id + 1;
     state.session_started_at = now_ms();
     state.session_id = None;
@@ -983,7 +1098,7 @@ pub fn needs_runner(root: &Path) -> bool {
         return false;
     }
     let state = read_state(&dir, root);
-    if state.queue.is_empty() && state.running.is_none() {
+    if state.queue.is_empty() && state.running.is_none() && state.live.is_none() {
         return false;
     }
     let Ok(lock) = runner_lock(&dir) else {
@@ -1005,28 +1120,36 @@ pub fn drain(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
             Err(std::fs::TryLockError::Error(e)) => return Err(format!("locking runner: {e}")),
         }
-        // A turn left behind by a runner that went away.
-        if let Some(turn) = read_state(&dir, root).running {
+        // A per-turn process left behind by a runner that went away.
+        if let Some(turn) = read_state(&dir, root).running
+            && turn.live.is_none()
+        {
             follow(root, turn, emit)?;
         }
-        loop {
-            let briefing = next_turn_briefing(root);
-            let Some(turn) = start_turn(root, briefing, emit)? else {
-                break;
-            };
-            follow(root, turn, emit)?;
+        let state = read_state(&dir, root);
+        if live::enabled(&state) || state.live.is_some() {
+            live::run(root, emit)?;
+        }
+        if !live::enabled(&read_state(&dir, root)) {
+            loop {
+                let briefing = next_turn_briefing(root);
+                let Some(turn) = start_turn(root, briefing, emit)? else {
+                    break;
+                };
+                follow(root, turn, emit)?;
+            }
         }
         drop(lock);
         // Something queued while the lock was being released goes round again
         // (the sender's own attempt to start a runner saw the lock held).
         let state = read_state(&dir, root);
-        if state.queue.is_empty() && state.running.is_none() {
+        if state.queue.is_empty() && state.running.is_none() && state.live.is_none() {
             return Ok(());
         }
     }
 }
 
-fn emit_entries(root: &Path, entries: &[ChatEntry], emit: &dyn Fn(Value)) {
+pub(crate) fn emit_entries(root: &Path, entries: &[ChatEntry], emit: &dyn Fn(Value)) {
     for entry in entries {
         emit(json!({
             "type": "chat",
@@ -1037,7 +1160,7 @@ fn emit_entries(root: &Path, entries: &[ChatEntry], emit: &dyn Fn(Value)) {
     }
 }
 
-fn emit_status(root: &Path, emit: &dyn Fn(Value)) {
+pub(crate) fn emit_status(root: &Path, emit: &dyn Fn(Value)) {
     emit(json!({
         "type": "chat",
         "event": "status",
@@ -1094,7 +1217,7 @@ pub(crate) fn new_session_id() -> String {
 /// The briefing for the next turn, if it starts a fresh session (and isn't
 /// a settle turn). Built outside the chat's lock: it asks the repo (through
 /// `ponsd` when it's running) for lanes, agents, the queue and issues.
-fn next_turn_briefing(root: &Path) -> Option<String> {
+pub(crate) fn next_turn_briefing(root: &Path) -> Option<String> {
     let state = read_state(&chat_dir(root), root);
     let fresh = state.running.is_none() && !state.session_started;
     let first = state.queue.first()?;
@@ -1179,6 +1302,9 @@ fn start_turn(
             stop_requested: false,
             spawn_error: None,
             task: agents::clip(&prompt, 120),
+            live: None,
+            first_line: 0,
+            stop_at: None,
         };
         match spawn_turn(root, &chat.dir, &turn, &prompt) {
             Ok(pid) => turn.pid = pid,
@@ -1241,7 +1367,7 @@ pub fn pons_bin() -> PathBuf {
 }
 
 /// The repo's lanes directory (created, so Claude Code can be given it).
-fn lanes_dir(root: &Path) -> PathBuf {
+pub(crate) fn lanes_dir(root: &Path) -> PathBuf {
     let config = pons_core::config::RepoConfig::load(&root.join(".pons").join("config.toml")).ok();
     let dir = match config.as_ref().and_then(|c| c.lanes_dir.clone()) {
         Some(dir) => root.join(dir),
@@ -1257,14 +1383,14 @@ fn lanes_dir(root: &Path) -> PathBuf {
     std::fs::canonicalize(&dir).unwrap_or(dir)
 }
 
-fn chat_actor(model: Option<&str>) -> String {
+pub(crate) fn chat_actor(model: Option<&str>) -> String {
     match model {
         Some(m) => format!("agent:{CHAT_AGENT}@{m}"),
         None => format!("agent:{CHAT_AGENT}"),
     }
 }
 
-fn chat_thread(root: &Path) -> String {
+pub(crate) fn chat_thread(root: &Path) -> String {
     let name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1277,31 +1403,41 @@ fn rule_path(dir: &Path) -> String {
     format!("/{}/**", dir.display())
 }
 
-/// Claude Code settings for a turn: the pons MCP tools, reading anywhere and
-/// editing only inside the lanes directory are allowed; with `dontAsk`
-/// everything else (Bash, web, subagents) is refused. Edits to the main
-/// checkout and the chat's self-tools are denied outright, so allow rules in
-/// the user's own settings can't re-enable them.
+/// Claude Code settings for a turn, mirroring the default approval policy
+/// ([`approvals::decide`]): Pons read and lane tools, reading anywhere and
+/// editing inside the lanes directory are allowed; edits to the main
+/// checkout and the chat's self-tools are denied outright (so allow rules in
+/// the user's own settings can't re-enable them); everything else (Bash,
+/// web, other Pons tools) goes to the permission prompt tool, which asks a
+/// person.
 pub(crate) fn claude_settings(root: &Path, lanes: &Path) -> Value {
-    let mut allow: Vec<String> = ["mcp__pons", "Read", "Glob", "Grep", "LS", "TodoWrite"]
+    let mut allow: Vec<String> = ["Read", "Glob", "Grep", "LS", "TodoWrite"]
         .map(str::to_owned)
         .to_vec();
-    let edit_tools = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
-    for tool in edit_tools {
+    for tool in approvals::PONS_READ_TOOLS {
+        allow.push(format!("mcp__pons__{tool}"));
+    }
+    for tool in approvals::PONS_LANE_TOOLS {
+        // Without a lane these act on the main checkout: ask.
+        if !matches!(*tool, "pons_sync" | "pons_snapshot") {
+            allow.push(format!("mcp__pons__{tool}"));
+        }
+    }
+    for tool in approvals::EDIT_TOOLS {
         allow.push(format!("{tool}({})", rule_path(lanes)));
     }
-    let mut deny: Vec<String> = ["Bash", "WebFetch", "WebSearch", "Task", "Agent"]
-        .map(str::to_owned)
-        .to_vec();
-    deny.extend(SELF_TOOLS.iter().map(|t| format!("mcp__pons__{t}")));
+    let mut deny: Vec<String> = SELF_TOOLS
+        .iter()
+        .map(|t| format!("mcp__pons__{t}"))
+        .collect();
     if !lanes.starts_with(root) {
-        for tool in edit_tools {
+        for tool in approvals::EDIT_TOOLS {
             deny.push(format!("{tool}({})", rule_path(root)));
         }
     }
     json!({
         "permissions": {
-            "defaultMode": "dontAsk",
+            "defaultMode": "default",
             "allow": allow,
             "deny": deny,
             "additionalDirectories": [lanes],
@@ -1311,25 +1447,11 @@ pub(crate) fn claude_settings(root: &Path, lanes: &Path) -> Value {
 
 /// The MCP config that runs this machine's `pons mcp` for the repo.
 pub(crate) fn mcp_config(root: &Path, model: Option<&str>) -> Value {
-    let mut env = serde_json::Map::new();
-    env.insert("PONS_ACTOR".into(), chat_actor(model).into());
-    env.insert("PONS_THREAD".into(), chat_thread(root).into());
-    env.insert("PONS_CHAT".into(), root_string(root).into());
-    for key in ["PONS_HOME", "PONS_SOCKET", "PONS_DAEMON"] {
-        if let Ok(value) = std::env::var(key) {
-            env.insert(key.into(), value.into());
-        }
-    }
-    json!({
-        "mcpServers": {
-            "pons": {
-                "type": "stdio",
-                "command": pons_bin(),
-                "args": ["mcp"],
-                "env": env,
-            }
-        }
-    })
+    approvals::pons_mcp_config(&[
+        ("PONS_ACTOR", chat_actor(model)),
+        ("PONS_THREAD", chat_thread(root)),
+        ("PONS_CHAT", root_string(root)),
+    ])
 }
 
 /// The `claude` arguments for a turn (the prompt goes on stdin).
@@ -1351,10 +1473,15 @@ pub(crate) fn claude_args(root: &Path, turn: &RunningTurn) -> Vec<String> {
         "stream-json",
         "--verbose",
         "--permission-mode",
-        "dontAsk",
+        "default",
+        "--permission-prompt-tool",
+        approvals::PROMPT_TOOL,
     ]
     .map(str::to_owned)
     .to_vec();
+    if turn.live.is_some() {
+        args.extend(["--input-format", "stream-json", "--replay-user-messages"].map(str::to_owned));
+    }
     args.push("--settings".into());
     args.push(claude_settings(root, &lanes).to_string());
     args.push("--append-system-prompt".into());
@@ -1410,6 +1537,7 @@ fn spawn_turn(root: &Path, dir: &Path, turn: &RunningTurn, prompt: &str) -> Resu
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
+    approvals::claude_env(&mut command);
     agents::guard_api_billing(&mut command);
     #[cfg(unix)]
     {
@@ -1484,7 +1612,7 @@ fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), St
     finish(root, &turn, &parser, emit)
 }
 
-/// Record a finished turn: its end entry, cost record and the session.
+/// Record a finished per-turn process's turn.
 fn finish(
     root: &Path,
     turn: &RunningTurn,
@@ -1495,10 +1623,36 @@ fn finish(
     let n = turn.turn;
     let raw = std::fs::read(turn_file(&dir, n, "log")).unwrap_or_default();
     let raw = String::from_utf8_lossy(&raw);
-    let parsed = parse_usage(&raw);
     let exit_code: Option<i32> = std::fs::read_to_string(turn_file(&dir, n, "exit"))
         .ok()
         .and_then(|c| c.trim().parse().ok());
+    let (_, entries) = update(root, |chat| {
+        finish_in(chat, turn, parser, &raw, exit_code, None, None)
+    })?;
+    emit_entries(root, &entries, emit);
+    emit_status(root, emit);
+    Ok(())
+}
+
+/// Record a finished turn (under the chat's lock): its end entry, cost
+/// record and the session. `raw` is the turn's stream-json; `error` says
+/// why it failed when the output doesn't; `cost_base` is a live process's
+/// cumulative cost before this turn (its `total_cost_usd` counts every turn
+/// the process ran).
+pub(crate) fn finish_in(
+    chat: &mut Chat,
+    turn: &RunningTurn,
+    parser: &StreamParser,
+    raw: &str,
+    exit_code: Option<i32>,
+    error: Option<String>,
+    cost_base: Option<f64>,
+) -> Result<(), String> {
+    let n = turn.turn;
+    let mut parsed = parse_usage(raw);
+    if let (Some(base), Some(cost)) = (cost_base, parsed.usage.cost_usd) {
+        parsed.usage.cost_usd = Some((cost - base).max(0.0));
+    }
     let ended = now_ms();
     let duration_ms = (ended - turn.started_at).max(0) as u64;
     let model = parser
@@ -1506,7 +1660,8 @@ fn finish(
         .clone()
         .or(parsed.model.clone())
         .or(turn.model.clone());
-    let (_, entries) = update(root, |chat| {
+    let error_hint = error;
+    {
         let stopped = chat
             .state
             .running
@@ -1515,6 +1670,10 @@ fn finish(
         let error = if stopped {
             None
         } else if let Some(e) = &turn.spawn_error {
+            Some(e.clone())
+        } else if parsed.is_error && parsed.answer.is_some() {
+            parsed.answer.clone()
+        } else if let Some(e) = &error_hint {
             Some(e.clone())
         } else if parsed.is_error {
             Some(
@@ -1588,6 +1747,7 @@ fn finish(
         writeln!(file, "{}", serde_json::to_string(&record).unwrap())
             .map_err(|e| format!("writing turns.jsonl: {e}"))?;
         let failed = error.is_some();
+        approvals::cancel_in(chat, None, "the turn ended");
         chat.push(
             Some(n),
             None,
@@ -1651,10 +1811,7 @@ write a handoff summary and start fresh with a briefing: `pons chat end`",
                 );
             }
         }
-        Ok(())
-    })?;
-    emit_entries(root, &entries, emit);
-    emit_status(root, emit);
+    }
     Ok(())
 }
 
@@ -1890,6 +2047,52 @@ pub fn render_entry(entry: &ChatEntry) -> String {
             )
         }
         ChatEntryKind::Notice { text } => format!("— {text}"),
+        ChatEntryKind::TurnInput { messages } => format!(
+            "  (took in message{} {} mid-turn)",
+            if messages.len() == 1 { "" } else { "s" },
+            messages
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        ChatEntryKind::ApprovalRequest {
+            id,
+            summary,
+            requester,
+            lane,
+            ..
+        } => {
+            let who = match (requester.as_str(), lane) {
+                ("agent", Some(lane)) => format!("agent in {lane}"),
+                _ => "the chat".to_owned(),
+            };
+            format!("? approval {id}: {who} wants to {summary} (pons chat answer {id} allow|deny)")
+        }
+        ChatEntryKind::ApprovalAnswer {
+            id,
+            status,
+            always,
+            by,
+            message,
+        } => {
+            let how = match status {
+                approvals::ApprovalStatus::Allowed if *always => "allowed (always)",
+                approvals::ApprovalStatus::Allowed => "allowed",
+                approvals::ApprovalStatus::Denied => "denied",
+                approvals::ApprovalStatus::Expired => "expired",
+                approvals::ApprovalStatus::Cancelled => "cancelled",
+                approvals::ApprovalStatus::Pending => "pending",
+            };
+            let mut line = format!("  approval {id} {how}");
+            if let Some(by) = by {
+                line.push_str(&format!(" by {by}"));
+            }
+            if let Some(m) = message {
+                line.push_str(&format!(": {}", agents::clip(m, 160)));
+            }
+            line
+        }
     }
 }
 
@@ -2217,6 +2420,7 @@ warning: something on stderr
             from: "human:me".into(),
             source: source.into(),
             at: 0,
+            sent: None,
         };
         assert_eq!(turn_prompt(&[m(1, "one", "user")]), "one");
         let merged = turn_prompt(&[m(1, "one", "user"), m(2, "checks failed", "event")]);
@@ -2230,12 +2434,22 @@ warning: something on stderr
         let s = claude_settings(Path::new("/r/app"), Path::new("/home/.pons/lanes/x"));
         let allow = s["permissions"]["allow"].as_array().unwrap();
         let deny = s["permissions"]["deny"].as_array().unwrap();
-        assert!(allow.contains(&json!("mcp__pons")));
+        assert!(allow.contains(&json!("mcp__pons__pons_lanes")));
+        assert!(allow.contains(&json!("mcp__pons__pons_lane_new")));
+        assert!(
+            !allow.contains(&json!("mcp__pons__pons_land")),
+            "landing asks"
+        );
+        assert!(
+            !allow.contains(&json!("mcp__pons__pons_sync")),
+            "sync without a lane is the main checkout"
+        );
         assert!(allow.contains(&json!("Edit(//home/.pons/lanes/x/**)")));
-        assert!(deny.contains(&json!("Bash")));
+        assert!(!deny.contains(&json!("Bash")), "Bash asks a person instead");
         assert!(deny.contains(&json!("Edit(//r/app/**)")));
         assert!(deny.contains(&json!("mcp__pons__pons_chat_send")));
-        assert_eq!(s["permissions"]["defaultMode"], "dontAsk");
+        assert!(deny.contains(&json!("mcp__pons__pons_chat_answer")));
+        assert_eq!(s["permissions"]["defaultMode"], "default");
         // Lanes inside the repo: don't deny edits to the repo (it would
         // cover the lanes too).
         let s = claude_settings(Path::new("/r/app"), Path::new("/r/app/.lanes"));
@@ -2296,6 +2510,9 @@ warning: something on stderr
                 stop_requested: false,
                 spawn_error: None,
                 task: "first".into(),
+                live: None,
+                first_line: 0,
+                stop_at: None,
             });
             Ok(())
         })
@@ -2420,6 +2637,7 @@ warning: something on stderr
             from: "human:me".into(),
             source: source.into(),
             at: 0,
+            sent: None,
         };
         let mut queue = vec![m(1, "user"), m(2, "event"), m(3, END_SOURCE), m(4, "user")];
         let ids = |v: &[QueuedMessage]| v.iter().map(|m| m.id).collect::<Vec<_>>();
@@ -2449,6 +2667,9 @@ warning: something on stderr
                 stop_requested: false,
                 spawn_error: None,
                 task: "t".into(),
+                live: None,
+                first_line: 0,
+                stop_at: None,
             };
             std::fs::write(turn_file(&chat.dir, turn.turn, "log"), stream).unwrap();
             std::fs::write(turn_file(&chat.dir, turn.turn, "exit"), "0\n").unwrap();

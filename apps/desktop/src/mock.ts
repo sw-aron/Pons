@@ -950,6 +950,10 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
       setTimeout(chatRun, 300);
       return chatStatusMock();
     }
+    case "chat_approvals":
+      return [];
+    case "chat_answer":
+      throw `no approval #${String(p.id)} is waiting`;
     case "chat_reset": {
       if (chatMock.running) throw "a turn is running; stop it first (`pons chat stop`)";
       chatMock.session = null;

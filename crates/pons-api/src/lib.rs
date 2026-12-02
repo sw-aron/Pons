@@ -37,6 +37,7 @@ pub use agents::{
     agent_start_with, agent_stop, render_log,
 };
 pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
+pub use chat::approvals::{Approval, ApprovalAnswer, ApprovalRequest, ApprovalStatus};
 pub use chat::{
     ChatBriefing, ChatEnded, ChatEntry, ChatEntryKind, ChatLog, ChatSendOptions, ChatSent,
     ChatSession, ChatSessionView, ChatStatus, render_entry,
@@ -359,6 +360,25 @@ pub enum Request {
     /// Handled by the repo's owner thread (it reads lanes, the queue and
     /// issues), unlike the other chat requests.
     ChatBriefing,
+    /// Approvals waiting for a person (see `chat::approvals`): pending ones,
+    /// with `all` also the recently answered.
+    ChatApprovals {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
+    /// Answer an approval as a person (allow or deny, optionally "always
+    /// allow this tool"). Refused for agent actors.
+    ChatAnswer {
+        #[serde(flatten)]
+        answer: chat::approvals::ApprovalAnswer,
+    },
+    /// Record an approval request from a chat turn or lane agent (sent by
+    /// `pons mcp`'s permission prompt tool, which then waits for the
+    /// answer). Host only: refused over remote.
+    ChatApprovalRequest {
+        #[serde(flatten)]
+        request: chat::approvals::ApprovalRequest,
+    },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -380,6 +400,9 @@ impl Request {
                 | Request::ChatSessions
                 | Request::ChatShow { .. }
                 | Request::ChatDelete { .. }
+                | Request::ChatApprovals { .. }
+                | Request::ChatAnswer { .. }
+                | Request::ChatApprovalRequest { .. }
         )
     }
 }
@@ -450,6 +473,11 @@ pub fn execute_chat(
         Request::ChatSessions => json(&chat::sessions(root)),
         Request::ChatShow { id } => json(&chat::show(root, id)?),
         Request::ChatDelete { id } => json(&chat::delete(root, id)?),
+        Request::ChatApprovals { all } => json(&chat::approvals::list(root, all)),
+        Request::ChatAnswer { answer } => json(&chat::approvals::answer(root, &answer)?),
+        Request::ChatApprovalRequest { request } => {
+            json(&chat::approvals::request(root, &request)?)
+        }
         other => Err(format!("not a chat request: {other:?}")),
     }
 }
@@ -519,6 +547,7 @@ impl Request {
                 | Request::ChatSessions
                 | Request::ChatShow { .. }
                 | Request::ChatBriefing
+                | Request::ChatApprovals { .. }
         )
     }
 }
@@ -561,6 +590,10 @@ impl Request {
             Request::ChatEnd => Action::AgentStart,
             // Deleting a transcript is like removing history: maintainer.
             Request::ChatDelete { .. } => Action::Land,
+            // Answering lets a run do what it asked (run commands, land):
+            // maintainer; protected-path approvals also need `approve`
+            // (checked by ponsd's remote handler).
+            Request::ChatAnswer { .. } => Action::Land,
             _ => Action::Write,
         }
     }
@@ -611,7 +644,10 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatEnd
         | Request::ChatSessions
         | Request::ChatShow { .. }
-        | Request::ChatDelete { .. }) => {
+        | Request::ChatDelete { .. }
+        | Request::ChatApprovals { .. }
+        | Request::ChatAnswer { .. }
+        | Request::ChatApprovalRequest { .. }) => {
             execute_chat(repo.root(), request, &chat::ensure_local_runner)
         }
         Request::ChatBriefing => json(chat::briefing(repo).await?),

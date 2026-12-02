@@ -1,0 +1,281 @@
+//! Chat approvals through `ponsd` (#68): answering over remote needs
+//! maintainer (and owner for a protected-paths approval), the answerer is
+//! the authenticated device, runs can't file requests over remote, and
+//! requests and answers go out as `chat` events on `/v1/events`.
+//!
+//! One test per file on purpose: it points `$PONS_HOME` at a temp dir for
+//! this process and for ponsd.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use pons_api::{ApprovalRequest, Client, Request};
+use pons_core::permissions::{Principal, Role};
+use pons_core::remote::Scope;
+use pons_engine::PonsRepo;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?}");
+}
+
+async fn rpc(addr: &str, token: &str, repo: &Path, method: &str, params: Value) -> (u16, Value) {
+    let mut envelope = json!({ "id": 1, "repo": repo, "method": method });
+    if !params.is_null() {
+        envelope["params"] = params;
+    }
+    let body = envelope.to_string();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /v1/rpc HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+fn request(category: &str, tool: &str, summary: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        category: category.into(),
+        tool: tool.into(),
+        input: json!({ "command": "npm install" }),
+        summary: summary.into(),
+        requester: "chat".into(),
+        // The test process waits for it.
+        waiter_pid: std::process::id(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn approvals_are_answered_over_remote_with_the_right_role() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    // SAFETY: the only test in this binary, and nothing else runs yet.
+    unsafe { std::env::set_var("PONS_HOME", &home) };
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "--quiet", "-m", "initial"]);
+    let mut repo = PonsRepo::init(&root).await.unwrap();
+    repo.set_lanes_dir(&tmp.path().join("lanes")).unwrap();
+    drop(repo);
+    let root = std::fs::canonicalize(&root).unwrap();
+    pons_core::registry::add(&root, None).unwrap();
+    let owner = pons_core::remote::create_token("ipad", Scope::Admin).unwrap();
+    let maintainer = pons_core::remote::create_token("laptop", Scope::Write).unwrap();
+    pons_core::permissions::set_role(&Principal::Token("laptop".into()), Role::Maintainer, None)
+        .unwrap();
+    let contributor = pons_core::remote::create_token("phone", Scope::Write).unwrap();
+    pons_core::permissions::set_role(&Principal::Token("phone".into()), Role::Contributor, None)
+        .unwrap();
+
+    let socket = tmp.path().join("ponsd.sock");
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"));
+    cmd.arg("--socket")
+        .arg(&socket)
+        .arg("--http")
+        .arg("127.0.0.1:0")
+        .env("PONS_HOME", &home)
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut daemon = cmd.spawn().expect("start ponsd");
+    let mut log = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    let addr = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(line) = log.next_line().await.unwrap() {
+            if let Some(a) = line.split("remote: listening on http://").nth(1) {
+                return a.trim().to_owned();
+            }
+        }
+        panic!("ponsd exited early");
+    })
+    .await
+    .expect("ponsd starts");
+    tokio::spawn(async move { while let Ok(Some(_)) = log.next_line().await {} });
+
+    let mut events = TcpStream::connect(&addr).await.unwrap();
+    events
+        .write_all(
+            format!(
+                "GET /v1/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n\r\n",
+                owner.token
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut events = BufReader::new(events).lines();
+
+    // A run on the host files a request through the socket (as `pons mcp`
+    // does); remote callers can't.
+    let mut client = Client::connect(&socket).await.unwrap();
+    let tool = client
+        .call(
+            &root,
+            Request::ChatApprovalRequest {
+                request: request("tool", "Bash", "run `npm install`"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(tool["id"], 1);
+    assert_eq!(tool["status"], "pending");
+    let (status, body) = rpc(
+        &addr,
+        &owner.token,
+        &root,
+        "chat_approval_request",
+        json!({ "category": "tool", "tool": "Bash", "summary": "x", "requester": "chat" }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+
+    // Anyone who can read sees it.
+    let (status, body) = rpc(
+        &addr,
+        &contributor.token,
+        &root,
+        "chat_approvals",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"][0]["summary"], "run `npm install`");
+    let (status, body) = rpc(&addr, &contributor.token, &root, "chat_status", Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["result"]["approvals"][0]["id"], 1);
+
+    // Answering lets the run act: maintainer. The answerer is the device.
+    let (status, body) = rpc(
+        &addr,
+        &contributor.token,
+        &root,
+        "chat_answer",
+        json!({ "id": 1, "allow": true }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = rpc(
+        &addr,
+        &maintainer.token,
+        &root,
+        "chat_answer",
+        json!({ "id": 1, "allow": true, "by": "human:spoofed" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["status"], "allowed");
+    assert_eq!(body["result"]["answered_by"], "human:laptop");
+
+    // Approving a protected-paths landing is an owner's.
+    let protected = client
+        .call(
+            &root,
+            Request::ChatApprovalRequest {
+                request: request(
+                    "protected_paths",
+                    "pons_land",
+                    "land api, which changes protected paths",
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    let id = protected["id"].as_u64().unwrap();
+    let (status, body) = rpc(
+        &addr,
+        &maintainer.token,
+        &root,
+        "chat_answer",
+        json!({ "id": id, "allow": true }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = rpc(
+        &addr,
+        &owner.token,
+        &root,
+        "chat_answer",
+        json!({ "id": id, "allow": false, "message": "not yet" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["status"], "denied");
+    assert_eq!(body["result"]["answered_by"], "human:ipad");
+
+    // Requests and answers went out as events.
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = events.next_line().await.unwrap() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(data).unwrap();
+            if event["type"] != "chat" {
+                continue;
+            }
+            if let Some(kind @ ("approval_request" | "approval_answer")) = event["event"].as_str() {
+                seen.push((kind.to_owned(), event["approval"]["id"].as_u64().unwrap()));
+                if seen.len() == 4 {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("approval events arrive");
+    assert_eq!(
+        seen,
+        [
+            ("approval_request".to_owned(), 1),
+            ("approval_answer".to_owned(), 1),
+            ("approval_request".to_owned(), id),
+            ("approval_answer".to_owned(), id),
+        ]
+    );
+
+    // The transcript has a request and an answer entry for each.
+    let log = client
+        .call(
+            &root,
+            Request::ChatLog {
+                since: None,
+                limit: None,
+                wait_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    let kinds: Vec<&str> = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "approval_request",
+            "approval_answer",
+            "approval_request",
+            "approval_answer"
+        ]
+    );
+    let _ = daemon.kill().await;
+}

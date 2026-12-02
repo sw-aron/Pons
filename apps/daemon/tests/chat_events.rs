@@ -187,6 +187,9 @@ async fn pons_events_wake_the_main_chat() {
         .env("FAKE_OUT", &out)
         .env("PONS_NOTIFY_INTERVAL_MS", "100")
         .env("PONS_CHAT_EVENT_BATCH_MS", "1200")
+        // One process per turn (the fake reads one prompt): keeps that mode
+        // covered end to end.
+        .env("PONS_CHAT_LIVE", "0")
         .env_remove("PONS_CLAUDE")
         .stderr(Stdio::piped())
         .kill_on_drop(true);
