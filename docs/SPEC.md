@@ -1740,8 +1740,9 @@ universal-apple-darwin`, with `tauri.release.conf.json` turning on
 non-draft release with `latest.json`. Local `tauri build`s don't need the
 key.
 
-**Owner steps (once).**
-1. `npx tauri signer generate -w ~/.tauri/pons.key` and keep the private key
+**Owner steps (once).** Done on 2026-12-02 (key id 965214BA7B8501AF); kept
+here for a key rotation.
+1. In `apps/desktop`: `npx tauri signer generate -w ~/.tauri/pons.key` and keep the private key
    and password safe (losing it strands every installed app on its version).
 2. Add repo secrets `TAURI_SIGNING_PRIVATE_KEY` (the key file's contents)
    and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
