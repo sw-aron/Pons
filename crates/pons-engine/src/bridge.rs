@@ -1001,3 +1001,30 @@ fn symbolic_head(root: &Path) -> Option<String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
+
+/// A repo's git remote and its URL, found without opening the repo: the one
+/// `.pons/config.toml` names, else `origin`, else the first remote. Reads git
+/// config only (no network), so listings can call it for every repo. `None`
+/// when the repo has no git remote (or its directory is gone).
+pub fn git_remote(root: &Path) -> Option<(String, String)> {
+    // `--get-regexp` exits 1 when nothing matches: no remotes.
+    let out = git_output(root, &["config", "--get-regexp", r"^remote\..*\.url$"]).ok()?;
+    let remotes: Vec<(String, String)> = out
+        .lines()
+        .filter_map(|line| {
+            let (key, url) = line.split_once(' ')?;
+            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+            Some((name.to_owned(), url.trim().to_owned()))
+        })
+        .collect();
+    let configured =
+        pons_core::config::RepoConfig::load(&root.join(pons_core::PONS_DIR).join("config.toml"))
+            .ok()
+            .and_then(|c| c.remote);
+    let pick = |name: &str| remotes.iter().find(|(n, _)| n == name).cloned();
+    configured
+        .as_deref()
+        .and_then(pick)
+        .or_else(|| pick("origin"))
+        .or_else(|| remotes.first().cloned())
+}

@@ -908,8 +908,43 @@ async fn init(path: &Path, lanes_dir: Option<String>) -> Result<Value, String> {
     }))
 }
 
-/// Repos this machine's Pons knows about (`pons init` adds them).
-pub fn repos() -> Result<Vec<pons_core::registry::RepoEntry>, String> {
+/// A registered repo as listed: the registry entry plus facts read from the
+/// repo at listing time (not stored in the registry).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoListing {
+    #[serde(flatten)]
+    pub entry: pons_core::registry::RepoEntry,
+    /// The git remote trunk syncs with (`origin` unless configured). `None`
+    /// means the repo is local only: nothing leaves this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// That remote's URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+}
+
+impl RepoListing {
+    pub fn of(entry: pons_core::registry::RepoEntry) -> Self {
+        let (remote, remote_url) = pons_engine::git_remote(Path::new(&entry.path)).unzip();
+        Self {
+            entry,
+            remote,
+            remote_url,
+        }
+    }
+}
+
+/// Repos this machine's Pons knows about (`pons init` adds them), each with
+/// its git remote, if any (read from git config, no network).
+pub fn repos() -> Result<Vec<RepoListing>, String> {
+    Ok(registered_repos()?
+        .into_iter()
+        .map(RepoListing::of)
+        .collect())
+}
+
+/// The registry alone, for callers that only need paths.
+pub fn registered_repos() -> Result<Vec<pons_core::registry::RepoEntry>, String> {
     pons_core::registry::list().map_err(|e| e.to_string())
 }
 
@@ -929,7 +964,7 @@ pub fn repo_remove(path: &Path) -> Result<bool, String> {
 /// MCP servers, skills, agents, instructions and env keys across the user's
 /// config and every registered repo (no secret values).
 pub fn assets() -> Result<Vec<pons_core::assets::Asset>, String> {
-    let roots: Vec<PathBuf> = repos()?
+    let roots: Vec<PathBuf> = registered_repos()?
         .into_iter()
         .map(|r| PathBuf::from(r.path))
         .collect();
@@ -1035,7 +1070,7 @@ pub fn assets_apply(
 /// Registered repos whose materialized asset files differ from their
 /// inheritance.
 pub fn assets_drift() -> Result<Vec<library::DriftReport>, String> {
-    let roots: Vec<PathBuf> = repos()?
+    let roots: Vec<PathBuf> = registered_repos()?
         .into_iter()
         .map(|r| PathBuf::from(r.path))
         .collect();

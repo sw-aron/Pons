@@ -224,7 +224,13 @@ function RepoGroup(props: {
           {collapsed ? "▸" : "▾"}
         </span>
         <span className="grow">
-          {label === repo.name ? label : <>{repo.name}<span className="faint" style={{ fontWeight: 400 }}>{label.slice(repo.name.length)}</span></>}
+          {repo.name}
+          <span className="faint" style={{ fontWeight: 400 }}>
+            {label.slice(repo.name.length)}
+            <span title={repo.remote ? `${repo.remote}: ${repo.remote_url ?? ""}` : "No git remote: changes stay on this Mac"}>
+              {" "}{repo.remote ? "remote" : "local"}
+            </span>
+          </span>
         </span>
         <span
           className="icon-btn"

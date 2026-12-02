@@ -156,7 +156,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     // Chats with queued messages or a turn whose runner went away (the
     // daemon restarted mid-turn) carry on.
     let runtime = tokio::runtime::Handle::current();
-    for repo in pons_api::repos().unwrap_or_default() {
+    for repo in pons_api::registered_repos().unwrap_or_default() {
         daemon.ensure_chat_runner(&runtime, Path::new(&repo.path));
     }
 

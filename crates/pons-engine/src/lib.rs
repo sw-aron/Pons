@@ -30,7 +30,7 @@ mod timing;
 mod undo;
 mod unland;
 
-pub use bridge::{AdoptOutcome, AdoptedMerge, FetchOutcome, PushOutcome, RemoteStatus};
+pub use bridge::{AdoptOutcome, AdoptedMerge, FetchOutcome, PushOutcome, RemoteStatus, git_remote};
 pub use checks::{CheckPlan, TestOutcome, broker_prompt, discard_plan, run_checks};
 pub use error::{Error, Result};
 pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};
