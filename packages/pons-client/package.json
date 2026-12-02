@@ -1,0 +1,15 @@
+{
+  "name": "@pons/client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Typed access to a Pons backend: API types, a PonsClient interface, a mock client and (soon) a remote transport.",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "sideEffects": false,
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
+}

@@ -59,6 +59,15 @@ safely.
 | `infra/terraform` | Infrastructure for the cloud tier (milestone 5) |
 | `docs/` | [Spec](docs/SPEC.md) and design notes |
 
+## Phone app
+
+`apps/mobile` is a draft Expo (React Native) remote control for Pons: projects,
+lanes, lane review (checks, diff, land, sync), running agents with live output,
+and starting an agent from a task. It uses `packages/pons-client` and runs on a
+mock backend until M5 part 2 adds the remote transport. Try it with
+`cd apps/mobile && npm install && npx expo start`. See the "Phone app" section of
+[docs/SPEC.md](docs/SPEC.md).
+
 ## Benchmarks
 
 `scripts/bench.sh` times Pons on a big repo (the Linux kernel by default) and
