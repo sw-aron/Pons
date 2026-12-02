@@ -91,6 +91,23 @@ Agents get tools to create lanes, check status, sync and land, and read the
 log. They use `ponsd` when it's running, so many agents can work on one repo
 safely.
 
+## Remote access
+
+`ponsd` can serve the same API over authenticated HTTP for the phone app and
+other machines. It's off by default and meant to sit on localhost behind
+Cloudflare Tunnel (`infra/cloudflare`).
+
+```sh
+pons daemon serve-remote --listen 127.0.0.1:7878   # saved in ~/.pons/remote.toml
+pons remote token create --name phone --scope write # shown once; only a hash is stored
+pons remote status
+curl -H "Authorization: Bearer pons_..." -d '{"id":1,"repo":"/path/to/repo","method":"lanes"}' \
+  http://127.0.0.1:7878/v1/rpc
+```
+
+Scopes are `read`, `write` and `admin` (approvals and authority changes). See
+"Remote access" in [docs/SPEC.md](docs/SPEC.md).
+
 ## Repository layout
 
 | Path | What |
@@ -102,14 +119,16 @@ safely.
 | `apps/daemon` | `ponsd`, the background daemon |
 | `apps/cloud` | Cloud tier (milestone 5) |
 | `infra/terraform` | Infrastructure for the cloud tier (milestone 5) |
+| `infra/cloudflare` | Cloudflare Tunnel + Access in front of `ponsd` (remote access) |
 | `docs/` | [Spec](docs/SPEC.md) and design notes |
 
 ## Phone app
 
 `apps/mobile` is a draft Expo (React Native) remote control for Pons: projects,
 lanes, lane review (checks, diff, land, sync), running agents with live output,
-and starting an agent from a task. It uses `packages/pons-client` and runs on a
-mock backend until M5 part 2 adds the remote transport. Try it with
+and starting an agent from a task. It uses `packages/pons-client`: a mock
+backend by default, or `remoteClient(url, token)` against `ponsd`'s HTTP
+transport. Try it with
 `cd apps/mobile && npm install && npx expo start`. See the "Phone app" section of
 [docs/SPEC.md](docs/SPEC.md).
 

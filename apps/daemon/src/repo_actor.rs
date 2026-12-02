@@ -115,7 +115,18 @@ fn run(
             match msg {
                 Msg::Call(request, reply) => {
                     let is_write = request.is_write();
+                    let method = serde_json::to_value(&*request)
+                        .ok()
+                        .and_then(|v| v["method"].as_str().map(str::to_owned));
                     let result = execute(&repo, *request).await;
+                    if is_write {
+                        crate::events::emit(serde_json::json!({
+                            "type": "request",
+                            "repo": root,
+                            "method": method,
+                            "ok": result.is_ok(),
+                        }));
+                    }
                     // Watch new lanes before replying: a caller may write into
                     // a lane as soon as it hears back, and inotify (Linux)
                     // doesn't report events from before a watch exists.
@@ -155,11 +166,18 @@ fn run(
                     }
                     for lane in affected {
                         match repo.snapshot(lane.as_deref()).await {
-                            Ok(outcome) if outcome.changed => log(&format!(
-                                "{}: snapshotted {}",
-                                root.display(),
-                                lane.as_deref().unwrap_or("main checkout")
-                            )),
+                            Ok(outcome) if outcome.changed => {
+                                log(&format!(
+                                    "{}: snapshotted {}",
+                                    root.display(),
+                                    lane.as_deref().unwrap_or("main checkout")
+                                ));
+                                crate::events::emit(serde_json::json!({
+                                    "type": "snapshot",
+                                    "repo": root,
+                                    "lane": lane,
+                                }));
+                            }
                             Ok(_) => {}
                             Err(e) => log(&format!(
                                 "{}: snapshot of {} failed: {e}",

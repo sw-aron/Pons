@@ -24,6 +24,9 @@ pons-api = { path = "crates/pons-api" }
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive", "env"] }
 futures = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1.13", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 notify-debouncer-full = "0.8"
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io", "schemars"] }
 schemars = "1.2"
@@ -34,6 +37,7 @@ gix = { version = "=0.90.0", default-features = false, features = ["index", "sha
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
 libc = "0.2"
 tempfile = "3.27"
 thiserror = "2.0"

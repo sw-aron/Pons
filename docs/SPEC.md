@@ -411,6 +411,9 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Sync issues with GitHub | `pons issue sync` | `pons_issue_sync` |
 | Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
 | Manage the daemon | `pons daemon install\|uninstall\|status` | `pons_daemon_install`, `pons_daemon_uninstall`, `pons_daemon_status` |
+| Serve remote clients over HTTP | `pons daemon serve-remote [--listen <addr>] [--off] [--cf-team-domain --cf-aud] [--no-cf-access]` | `pons_daemon_serve_remote` |
+| Remote device tokens | `pons remote token create --name <device> [--scope read\|write\|admin]`, `pons remote token list`, `pons remote token revoke <id>` | `pons_remote_token_create`, `pons_remote_token_list`, `pons_remote_token_revoke` |
+| Remote access status | `pons remote status` | `pons_remote_status` |
 
 **Baseline rule: everything a user can do is also an MCP tool.** A unit test
 in `apps/cli` walks every CLI command and fails if one has no MCP tool.
@@ -428,7 +431,8 @@ inside a lane default to that lane.
 `{"id": 1, "repo": "<any path in the repo or a lane>", "method": "land", "params": {"lane": "x"}}`.
 Each reply line is `{"id": 1, "result": ...}` or `{"id": 1, "error": "..."}`.
 Methods match the `Request` enum in `crates/pons-api`, and `PROTOCOL_VERSION`
-is bumped for breaking changes.
+is bumped for breaking changes. The same envelopes go over HTTP to
+`POST /v1/rpc` for remote clients (see "Remote access").
 
 ### Registering the MCP server
 
@@ -456,20 +460,91 @@ other services. Pons uses that as follows:
 4. T3 Code sets the thread link, which Pons records as provenance, so every
    landed change links back to the conversation that wrote it.
 
-Direct remote access without an agent in between (a `pons` CLI on a laptop or a
-dashboard on a phone, talking to the home daemon) is milestone 5. It uses the
-same API over an authenticated transport:
+Direct remote access without an agent in between (the phone app, a `pons`
+client on a laptop, a dashboard) uses the same API over an authenticated HTTP
+transport served by `ponsd` itself (M5 part 2).
 
-- **Cloudflare Tunnel plus Cloudflare Access** is the planned way off T3
-  Connect, so Pons (and later your own agent app) isn't locked into it.
-  `cloudflared` dials out, so there are no open ports. Access handles sign-in
-  for people, and service tokens for agents and CLIs. It needs a domain on
-  Cloudflare. In early versions it's acceptable that Cloudflare terminates TLS
-  and can see traffic.
-- **End-to-end encryption** on top of the tunnel is a second-priority follow-up,
-  and a good first project for Pons's own agents to build.
-- **Tailscale** is a private alternative: end-to-end encrypted with no domain
-  needed, but every device needs the client.
+### Remote access (M5 part 2)
+
+**Transport.** `ponsd` serves HTTP/1.1 when started with `--http <addr>` or
+when `~/.pons/remote.toml` (or `$PONS_HOME/remote.toml`) sets `listen`. Off
+by default. `pons daemon serve-remote [--listen 127.0.0.1:7878] [--off]`
+writes the config and restarts the background service if it's installed.
+Bind to localhost; the intended deployment is Cloudflare Tunnel to
+`http://localhost:7878` (ponsd logs a warning for a non-loopback address).
+
+| Endpoint | Auth | What |
+|---|---|---|
+| `GET /v1/health` | none | `{name, version, protocol, ok}` |
+| `GET /v1/whoami` | read | the calling token's `{id, name, scope}` |
+| `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log` (read); `test`, `land_tested`, `agent_start`, `agent_stop` (write). Reply `{"result"}` or `{"error"}` |
+| `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot), and a keep-alive comment every 15 s |
+
+HTTP status codes are for the transport (401 unauthenticated, 403 scope or
+repo not allowed, 429 rate limited, 400 bad JSON); a request that ran but
+failed is a 200 with `error`. Ops' repo requests go back through ponsd's own
+socket (ponsd sets `$PONS_SOCKET` and `PONS_DAEMON=require` for itself), so
+each repo keeps a single writer. Agent output isn't streamed yet: clients
+poll `agent_log` (and use `/v1/events` to know when to).
+
+**Device tokens.** `pons remote token create --name <device> [--scope
+read|write|admin]` prints `pons_<64 hex>` once. `~/.pons/remote-tokens.toml`
+(0600, written by rename) keeps only its SHA-256, with an id, the name, the
+scope and when it was made. `pons remote token list` and `pons remote token
+revoke <id|name>` manage them; ponsd re-reads the file on every request, so
+revoking takes effect at once. Requests send `Authorization: Bearer <token>`;
+the presented token's hash is compared with every stored hash in constant
+time. Token management is host-only: it is not reachable over HTTP.
+
+**Scopes** (`Request::required_scope`):
+- `read`: requests with `is_write() == false` (lanes, status, review, log,
+  why, files, cost, issues, reading settings) and the read ops.
+- `write`: everything else, including landing, syncing, checks, starting and
+  stopping agents (which runs an agent on the host: treat a write token as
+  shell access), except:
+- `admin`: approving protected paths, and changing authority (`set`,
+  `remote` or `land_via`). Over remote, an approval's actor is always
+  `human:<token name>`, whatever the client sends, so the device is recorded
+  as the approving human. `init` is refused over remote (host only).
+
+Remote callers can only address repos registered on the host (`pons repos
+list`), not any path. Other provenance (a lane's `actor`, issue authors) is
+whatever the client sends, as on the socket; the phone client sends
+`human:remote` unless told otherwise.
+
+**Failed authentication** is limited per client (the `Cf-Connecting-IP`
+header when present, since behind the tunnel every peer is localhost, else
+the peer address): after 10 failures in a minute, every request from that
+client gets 429 until the minute is up.
+
+**Cloudflare.** `infra/cloudflare` (Terraform, applied by the owner) creates
+the tunnel, a proxied DNS record, and an Access application with two
+policies: allowed emails signing in by one-time PIN or GitHub, and an Access
+service token for devices that can't do a browser sign-in (sent as
+`CF-Access-Client-Id`/`CF-Access-Client-Secret` alongside the bearer token).
+`pons daemon serve-remote --cf-team-domain <team>.cloudflareaccess.com
+--cf-aud <aud>` makes ponsd also require a `Cf-Access-Jwt-Assertion` and
+check its audience, issuer and expiry.
+
+**Threat model.** Access stops strangers at Cloudflare's edge; the device
+token is still required at ponsd, so a leaked Access session alone isn't
+enough, and a leaked device token alone isn't either when Access is on.
+Nothing listens on a public interface. Cloudflare terminates TLS and can see
+traffic (accepted for now). A write token can run agents and land code, so
+give phones `write` only if needed and revoke lost devices.
+
+**TODO.**
+- Verify the Access JWT's RS256 signature against the team's JWKS
+  (`https://<team>/cdn-cgi/access/certs`, fetched and cached at runtime;
+  tests with a local key and a mock JWKS server). Until then the claims
+  check is defence in depth, and the real protection is the localhost bind.
+- End-to-end encryption on top of the tunnel, so Cloudflare can't read
+  traffic (second priority; a good first project for Pons's own agents).
+- Streaming agent output (SSE per agent) instead of polling `agent_log`.
+- Tailscale as a private alternative: end-to-end encrypted with no domain
+  needed, but every device needs the client. It works today by pointing
+  `--listen` at the tailnet address, with the warning above.
 
 ## Testing agents
 
@@ -948,8 +1023,10 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
   - semantic `why`: ask a question about code, answered from changes,
     intents, conversations and checks (done: `pons ask`; see "Semantic why")
 - Part 2, remote and team: an authenticated remote transport for the daemon
-  (Cloudflare Tunnel plus Access first, end-to-end encryption after; Tailscale
-  as an alternative), the cloud tier (`apps/cloud`, same API, local daemons
+  (done: HTTP in ponsd with device tokens and scopes, Cloudflare Tunnel plus
+  Access in `infra/cloudflare`, `remoteClient` in `packages/pons-client`; see
+  "Remote access". Left: Access JWT signature verification, end-to-end
+  encryption; Tailscale as an alternative), the cloud tier (`apps/cloud`, same API, local daemons
   act as caches), Terraform, and per-user permissions.
 
 **M6: shared assets and cross-project changes.** A library of MCP servers,
@@ -1021,8 +1098,9 @@ push notifications and background work are easier in Expo. The desktop stays
 on Tauri because it needs the Rust engine in-process; the phone never runs
 the engine.
 
-Depends on M5 part 2 (remote transport and auth). Until then the app runs
-against a mock backend, like the desktop app in a browser.
+It talks to `ponsd` through `remoteClient(url, token)` (M5 part 2's HTTP
+transport, see "Remote access"), or a mock backend, like the desktop app in a
+browser.
 
 ## Decisions log
 
@@ -1064,3 +1142,4 @@ against a mock backend, like the desktop app in a browser.
 | 2026-12-01 | `pons ask` gathers context deterministically (keywords, `git grep`, `why`, recent landings) and hands it to a read-only headless agent; `--context-only` returns the context without a model call. |
 | 2026-12-01 | Agent runs take schema v5 (`agent_runs`, idempotent, also run on every open like v4) after lane scopes (v3) and notes/queue (v4); agents Pons starts in a scoped lane run Claude Code with `--permission-mode default` and scope `--settings` instead of `acceptEdits`, and every agent prompt carries both the handoff-note and scope sentences. |
 | 2026-12-01 | Issues live in `.pons/pons.db` (schema v6, idempotent like v4/v5) and sync with GitHub Issues through `gh` in the caller's process, like `pons publish`. Sync is a per-field three-way merge against the last-synced `base`, with last-writer-wins (local field edit time vs GitHub `updatedAt`, ties to GitHub) when both sides changed a field; nothing is deleted, comments are matched by URL. Local issues are `L<id>` until synced, then `#<number>`. Landing a linked lane comments on the issue and closes it unless it waits on a PR (`close_issues_on_land`, default true); the PR body gets `Closes #N`. |
+| 2026-12-02 | Remote transport is HTTP/1.1 served by ponsd (hyper, off by default, localhost behind Cloudflare Tunnel): `POST /v1/rpc` carries the socket's envelopes, `/v1/op/*` runs client-side helpers in the daemon, `/v1/events` is SSE. Auth is device tokens (SHA-256 hashes in `~/.pons/remote-tokens.toml`, 0600, re-read per request) with read/write/admin scopes; approvals need admin and record `human:<token name>`; only registered repos are reachable; failed auth is rate limited per client; token management is host-only. Cloudflare Access assertions are optional and claim-checked; signature verification is a TODO. |

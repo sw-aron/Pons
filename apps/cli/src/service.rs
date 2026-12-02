@@ -64,6 +64,11 @@ fn log_file() -> PathBuf {
     home().join(".pons").join("ponsd.log")
 }
 
+/// Whether `pons daemon install` has set up the background service.
+pub fn is_installed() -> bool {
+    service_file().exists()
+}
+
 pub fn install() -> Result<String> {
     let ponsd = ponsd_path()?;
     let file = service_file();
