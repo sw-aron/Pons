@@ -31,6 +31,11 @@ Check an item off when it ships.
 - [ ] **Make "no remote" useful.** The chip hides the authority switch and the
   Fetch/Push buttons, so they seemed missing. Say what's going on ("No git
   remote: Fetch and Push need one") and offer a way to add a remote.
+- [ ] **Offer Push right after a local-mode landing.** Landing under local
+  authority just says "Landed on main at …", and Push lives on the project
+  page. Say "not pushed to origin yet" and put a Push button in the message.
+  Also refresh the remote chip right after any land, instead of waiting for
+  its 15-second poll.
 
 ## Done
 
