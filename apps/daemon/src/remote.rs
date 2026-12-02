@@ -301,8 +301,19 @@ impl Remote {
                 Err(response) => return response,
             }
         };
-        if let Err(response) = authorize(caller, root.as_deref(), envelope.request.action()) {
-            return response;
+        let decision = match authorize(caller, root.as_deref(), envelope.request.action()) {
+            Ok(d) => d,
+            Err(response) => return response,
+        };
+        // The main chat starts any agent and lands, so talking to it (or
+        // resetting it) needs what starting an unscoped agent needs.
+        if matches!(
+            envelope.request,
+            Request::ChatSend { .. } | Request::ChatReset
+        ) && let Err(why) =
+            pons_core::permissions::agent_start_allowed(decision.effective, "claude", &[])
+        {
+            return error(StatusCode::FORBIDDEN, &why);
         }
         // Over remote, the human is the authenticated principal (the Access
         // email, else the token's device name), not whatever the client claims.
@@ -314,6 +325,11 @@ impl Remote {
             } => caller.human_unless_agent(actor),
             Request::IssueNew { author, .. } | Request::IssueComment { author, .. } => {
                 caller.human_unless_agent(author)
+            }
+            Request::ChatSend { from, .. } => {
+                let mut actor = from.take().unwrap_or_default();
+                caller.human_unless_agent(&mut actor);
+                *from = Some(actor);
             }
             _ => {}
         }

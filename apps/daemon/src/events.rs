@@ -1,6 +1,6 @@
 //! A process-wide event feed: what the daemon did, for `GET /v1/events`.
 //!
-//! Events are JSON objects with a `type` (`request`, `snapshot`,
+//! Events are JSON objects with a `type` (`request`, `snapshot`, `chat`,
 //! `notification`) and a `ts`
 //! (unix seconds). Nobody listening is the normal case, so sending never
 //! blocks or fails.

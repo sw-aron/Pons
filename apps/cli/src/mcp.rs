@@ -107,6 +107,38 @@ pub struct DaemonInstallArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatSendArgs {
+    /// The message for the repo's main chat.
+    pub message: String,
+    /// Claude model for this and later turns (e.g. "sonnet").
+    pub model: Option<String>,
+    /// Who is sending: kind:name. Defaults to $PONS_ACTOR, else the local user.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatLogArgs {
+    /// Only entries after this seq (from a previous pons_chat_log or pons_chat_status).
+    pub since: Option<u64>,
+    /// How many of the last entries to return without `since` (default 200).
+    pub limit: Option<usize>,
+    /// Wait up to this many milliseconds (max 30000) for a new entry after `since`.
+    pub wait_ms: Option<u64>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatStopArgs {
+    /// true also drops queued messages (otherwise they run next).
+    pub clear_queue: Option<bool>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ServeRemoteArgs {
     /// Address to listen on, e.g. 127.0.0.1:7878 (default when turning on). Keep it on localhost.
     pub listen: Option<String>,
@@ -1667,6 +1699,106 @@ Use it to delegate work in parallel; check on it with pons_agents / pons_agent_l
     ) -> Result<CallToolResult, McpError> {
         let repo = self.repo(args.repo);
         Self::reply(pons_api::agent_stop(&repo, &args.lane))
+    }
+
+    /// The repo's main chat runs this server with $PONS_CHAT set; it must not
+    /// message, stop or reset itself (that would loop).
+    fn refuse_in_chat(tool: &str) -> Option<CallToolResult> {
+        std::env::var_os("PONS_CHAT").map(|_| {
+            CallToolResult::error(vec![ContentBlock::text(format!(
+                "{tool} isn't available to the main chat itself"
+            ))])
+        })
+    }
+
+    #[tool(
+        description = "Send the repo's main chat (a Claude Code orchestrator that works only through Pons) a message. \
+It runs as the next turn, queued behind a running one. Returns the message id; follow the answer with pons_chat_log since=id-1."
+    )]
+    async fn pons_chat_send(
+        &self,
+        Parameters(args): Parameters<ChatSendArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_in_chat("pons_chat_send") {
+            return Ok(refused);
+        }
+        let from = match args.actor.or_else(|| std::env::var("PONS_ACTOR").ok()) {
+            Some(actor) => match actor.parse::<Actor>() {
+                Ok(a) => Some(a.to_string()),
+                Err(e) => return Err(McpError::invalid_params(e.0, None)),
+            },
+            None => None,
+        };
+        self.run(
+            args.repo,
+            Request::ChatSend {
+                text: args.message,
+                from,
+                model: args.model,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "The main chat's transcript: user messages, assistant text, tool calls and results, turn starts and ends \
+(with cost). Entries after `since` (a seq), else the last `limit`; wait_ms waits for new ones."
+    )]
+    async fn pons_chat_log(
+        &self,
+        Parameters(args): Parameters<ChatLogArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::ChatLog {
+                since: args.since,
+                limit: args.limit,
+                wait_ms: args.wait_ms,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Whether the main chat is running a turn, what's queued, its Claude Code session and what it cost so far."
+    )]
+    async fn pons_chat_status(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::ChatStatus).await
+    }
+
+    #[tool(
+        description = "Stop the main chat's running turn (kills its process). Queued messages run next unless clear_queue."
+    )]
+    async fn pons_chat_stop(
+        &self,
+        Parameters(args): Parameters<ChatStopArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_in_chat("pons_chat_stop") {
+            return Ok(refused);
+        }
+        self.run(
+            args.repo,
+            Request::ChatStop {
+                clear_queue: args.clear_queue.unwrap_or(false),
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Start a new Claude Code session for the main chat; the old transcript is archived. Refused while a turn runs."
+    )]
+    async fn pons_chat_reset(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_in_chat("pons_chat_reset") {
+            return Ok(refused);
+        }
+        self.run(args.repo, Request::ChatReset).await
     }
 
     #[tool(
