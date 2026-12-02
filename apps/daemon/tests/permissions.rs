@@ -270,6 +270,60 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
         .await;
     assert_eq!(status, 403, "{body}");
 
+    // Previews run the lane's code in a shell: contributors can't start
+    // one, maintainers can; anyone with read sees them.
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/preview_start",
+            &contrib,
+            Some(&jwt),
+            Some(&json!({ "repo": root, "lane": "c1", "command": "sleep 5" })),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("needs maintainer"),
+        "{body}"
+    );
+    let (status, started) = c
+        .http(
+            "POST",
+            "/v1/op/preview_start",
+            &maint,
+            Some(&jwt),
+            Some(&json!({
+                "repo": root,
+                "lane": "c1",
+                "command": "exec python3 -u -m http.server $PORT --bind 127.0.0.1",
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{started}");
+    assert_eq!(started["result"]["ready"], true, "{started}");
+    let (status, list) = c
+        .http(
+            "POST",
+            "/v1/op/previews",
+            &viewer,
+            Some(&jwt),
+            Some(&json!({ "repo": root })),
+        )
+        .await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["result"][0]["lane"], "c1", "{list}");
+    let (status, stopped) = c
+        .http(
+            "POST",
+            "/v1/op/preview_stop",
+            &contrib,
+            Some(&jwt),
+            Some(&json!({ "repo": root, "lane": "c1" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{stopped}");
+    assert_eq!(stopped["result"]["running"], false, "{stopped}");
+
     // Maintainer: lands, but can't approve.
     let (status, body) = c
         .rpc(

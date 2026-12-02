@@ -7,6 +7,7 @@ import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentLog, type
 import type { Go } from "../App";
 import { CheckList, confirmDialog, DiffView, DisabledReason, Empty, ErrorBox, IssueChips, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
 import { Checkpoints, findingKey, NoteCard, RulesPanel, ScopeChip, SecretFindings } from "./LanePanels";
+import { PreviewPanel } from "./PreviewPanel";
 
 export function LaneView(props: {
   repo: string;
@@ -212,6 +213,7 @@ export function LaneView(props: {
           <NoteCard repo={repo} lane={lane} note={r.note} onChanged={() => void after()} />
 
           {agent && <AgentPanel repo={repo} run={agent} onChanged={onAgentsChanged} />}
+          <PreviewPanel repo={repo} lane={lane} />
 
           {empty && (
             <div className="next-steps">

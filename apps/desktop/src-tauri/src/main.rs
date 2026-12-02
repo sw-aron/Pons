@@ -231,6 +231,40 @@ fn agent_stop(repo: String, lane: String) -> Reply {
     json(pons_api::agent_stop(Path::new(&repo), &lane)?)
 }
 
+// ---------- lane previews ----------
+
+#[tauri::command]
+fn previews(repo: Option<String>) -> Reply {
+    json(pons_api::preview_list(repo.as_deref().map(Path::new))?)
+}
+
+#[tauri::command]
+async fn preview_status(repo: String, lane: String) -> Reply {
+    json(pons_api::preview_status(Path::new(&repo), &lane).await?)
+}
+
+#[tauri::command]
+async fn preview_start(repo: String, lane: String, command: Option<String>) -> Reply {
+    notifications::record_action(&repo, Some(&lane));
+    let options = pons_api::PreviewOptions {
+        lane,
+        command: command.filter(|c| !c.trim().is_empty()),
+        timeout_secs: None,
+    };
+    json(pons_api::preview_start(Path::new(&repo), &options).await?)
+}
+
+#[tauri::command]
+fn preview_stop(repo: String, lane: String) -> Reply {
+    notifications::record_action(&repo, Some(&lane));
+    json(pons_api::preview_stop(Path::new(&repo), &lane)?)
+}
+
+#[tauri::command]
+fn preview_logs(repo: String, lane: String) -> Reply {
+    json(pons_api::preview_logs(Path::new(&repo), &lane, 16 * 1024)?)
+}
+
 /// Whether ponsd is running, and which repos it has open.
 #[tauri::command]
 async fn daemon_status() -> Reply {
@@ -466,6 +500,11 @@ fn main() {
             agent_start,
             agent_log,
             agent_stop,
+            previews,
+            preview_status,
+            preview_start,
+            preview_stop,
+            preview_logs,
             daemon_status,
             reveal,
             whoami,

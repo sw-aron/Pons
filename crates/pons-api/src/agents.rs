@@ -90,7 +90,7 @@ fn history_dir() -> PathBuf {
     agents_dir().join("history")
 }
 
-fn key(repo: &str, lane: &str) -> String {
+pub(crate) fn key(repo: &str, lane: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     repo.hash(&mut h);
@@ -772,7 +772,7 @@ fn scrub_file(path: &Path, injection: &Injection) {
 /// Called before a value disappears from the keychain (rotate, rm), since
 /// afterwards nothing could redact it.
 pub(crate) fn scrub_all_logs(injection: &Injection) {
-    for dir in [agents_dir(), history_dir()] {
+    for dir in [agents_dir(), history_dir(), crate::preview::logs_dir()] {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };

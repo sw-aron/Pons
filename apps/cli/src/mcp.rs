@@ -373,6 +373,37 @@ pub struct AgentStartArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct PreviewStartArgs {
+    /// The lane whose dev server to run.
+    pub lane: String,
+    /// Shell command to run instead of the configured one ([preview] run in the lane's pons.toml,
+    /// else package.json's dev script). The port is in $PORT.
+    pub command: Option<String>,
+    /// Seconds to wait for the server to answer (default 60).
+    pub timeout_secs: Option<u64>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PreviewListArgs {
+    /// List previews in every repo, not just this one.
+    pub all: Option<bool>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PreviewLogsArgs {
+    /// Lane name.
+    pub lane: String,
+    /// How much of the end of the output to return, in KB (default 64).
+    pub kb: Option<usize>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AgentListArgs {
     /// Limit to this repo (any path inside it). Omit for all repos.
     pub repo: Option<String>,
@@ -1620,6 +1651,72 @@ Use it to delegate work in parallel; check on it with pons_agents / pons_agent_l
     ) -> Result<CallToolResult, McpError> {
         let repo = self.repo(args.repo);
         Self::reply(pons_api::agent_stop(&repo, &args.lane))
+    }
+
+    #[tool(
+        description = "Start a lane's dev server (a preview) in the background on a free port, stable per lane, and wait until \
+it answers. Returns the url to try the change before landing. Runs [preview] run from the lane's pons.toml, else package.json's \
+dev script, or `command` (the port is in $PORT). Fails with the server's output if it exits or isn't ready in time."
+    )]
+    async fn pons_preview_start(
+        &self,
+        Parameters(args): Parameters<PreviewStartArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let options = pons_api::PreviewOptions {
+            lane: args.lane,
+            command: args.command,
+            timeout_secs: args.timeout_secs,
+        };
+        Self::reply(pons_api::preview_start(&repo, &options).await)
+    }
+
+    #[tool(
+        description = "List lane previews (dev servers Pons started) with their url, command and whether they're still running."
+    )]
+    async fn pons_previews(
+        &self,
+        Parameters(args): Parameters<PreviewListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.all.unwrap_or(false) {
+            return Self::reply(pons_api::preview_list(None));
+        }
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::preview_list(Some(&repo)))
+    }
+
+    #[tool(
+        description = "A lane's preview (if any) and the command a preview there would run (plan), or why none can (plan_error)."
+    )]
+    async fn pons_preview_status(
+        &self,
+        Parameters(args): Parameters<LaneArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::preview_status(&repo, &args.lane).await)
+    }
+
+    #[tool(
+        description = "Stop a lane's preview (its whole process group). The lane and its edits stay."
+    )]
+    async fn pons_preview_stop(
+        &self,
+        Parameters(args): Parameters<LaneArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::preview_stop(&repo, &args.lane))
+    }
+
+    #[tool(
+        description = "Show the end of a lane preview's output (dev server logs), secrets redacted."
+    )]
+    async fn pons_preview_logs(
+        &self,
+        Parameters(args): Parameters<PreviewLogsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let max = args.kb.unwrap_or(64) * 1024;
+        Self::reply(pons_api::preview_logs(&repo, &args.lane, max))
     }
 
     #[tool(

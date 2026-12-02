@@ -16,6 +16,7 @@ mod cost;
 mod fix;
 mod issues;
 mod notify;
+mod preview;
 mod publish;
 mod queue;
 mod secrets;
@@ -34,6 +35,10 @@ pub use issues::{IssueCreated, IssueSyncOutcome, github_repo, issue_sync, sync_l
 pub use notify::{
     NotifyTest, NotifyWatcher, notify_list, notify_set, notify_test, show_os,
     snapshot as notify_snapshot,
+};
+pub use preview::{
+    Preview, PreviewLog, PreviewOptions, PreviewPlan, PreviewStatus, preview_list, preview_logs,
+    preview_plan, preview_start, preview_status, preview_stop,
 };
 pub use queue::{QueueLaneResult, QueueRun, queue_run};
 pub use secrets::{
@@ -508,6 +513,8 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             json(repo.lane_describe(&lane, &intent).await.map_err(err)?)
         }
         Request::LaneRemove { lane } => {
+            // A preview serving from the lane's directory goes with it.
+            preview::forget_lane(repo.root(), &lane);
             repo.lane_remove(&lane).await.map_err(err)?;
             json(serde_json::json!({ "removed": lane }))
         }
