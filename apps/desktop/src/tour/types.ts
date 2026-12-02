@@ -5,7 +5,7 @@
  * a repo's tab, any lane, or the shared-assets page. Steps without a place
  * point at something that's always visible (the sidebar) or at nothing.
  */
-export type TourPlace = { kind: "repo"; tab?: "code" | "history" | "landing" | "issues" | "agents" | "cost" } | { kind: "lane" } | { kind: "assets" };
+export type TourPlace = { kind: "repo"; tab?: "chat" | "code" | "history" | "landing" | "issues" | "agents" | "cost" } | { kind: "lane" } | { kind: "assets" };
 
 export interface TourStep {
   title: string;

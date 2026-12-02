@@ -157,12 +157,14 @@ function RepoGroup(props: {
 }) {
   const { repo, label, route, go, collapsed, toggle, running, first } = props;
   const lanes = usePoll(() => api.lanes(repo.path), [repo.path], 4000);
+  const chat = usePoll(() => api.chatStatus(repo.path), [repo.path], 5000);
+  const chatHere = route?.kind === "repo" && route.repo === repo.path && route.tab === "chat";
   const here = route && "repo" in route && route.repo === repo.path;
   const open = (lanes.data ?? []).filter((l: Lane) => l.status !== "abandoned");
   return (
     <div style={{ marginBottom: 6 }}>
       <button
-        className={`side-item repo-row ${here && route?.kind === "repo" ? "active" : ""}`}
+        className={`side-item repo-row ${here && route?.kind === "repo" && !chatHere ? "active" : ""}`}
         onClick={() => go({ kind: "repo", repo: repo.path, tab: route?.kind === "repo" ? route.tab : "code" })}
         title={repo.path}
       >
@@ -180,6 +182,18 @@ function RepoGroup(props: {
           ＋
         </span>
       </button>
+      {!collapsed && (
+        <button
+          className={`side-item lane-row ${chatHere ? "active" : ""}`}
+          data-tour={first ? "chat" : undefined}
+          onClick={() => go({ kind: "repo", repo: repo.path, tab: "chat" })}
+          title="The repo's main chat"
+        >
+          {chat.data?.running ? <span className="dot pulse" /> : <span className="faint chat-glyph">›</span>}
+          <span className="grow">Chat</span>
+          <span className="meta">{chat.data?.queued ? `${chat.data.queued} queued` : ""}</span>
+        </button>
+      )}
       {!collapsed && (
         <div data-tour={first ? "lanes" : undefined}>
           {lanes.error && <div className="side-sub faint ellipsis" title={lanes.error}>Can't open: {lanes.error}</div>}

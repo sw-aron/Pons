@@ -10,10 +10,12 @@ import { LandingTab } from "./LandingTab";
 import { IssuesTab } from "./IssuesTab";
 import { CostTab } from "./CostTab";
 import { RunningPreviews } from "./PreviewPanel";
+import { ChatTab } from "./ChatTab";
 
-export type RepoTab = "code" | "history" | "landing" | "issues" | "agents" | "cost";
+export type RepoTab = "chat" | "code" | "history" | "landing" | "issues" | "agents" | "cost";
 
 const TAB_LABEL: Record<RepoTab, string> = {
+  chat: "Chat",
   code: "Code",
   history: "History",
   landing: "Landing",
@@ -58,7 +60,8 @@ export function RepoView(props: {
       </TopBar>
       <ErrorBox error={action.error} />
       <RunningPreviews repo={repo} go={go} />
-      <div className="content" style={{ overflow: tab === "code" ? "hidden" : "auto" }}>
+      <div className="content" style={{ overflow: tab === "code" || tab === "chat" ? "hidden" : "auto" }}>
+        {tab === "chat" && <ChatTab repo={repo} go={go} />}
         {tab === "code" && <CodeTab repo={repo} />}
         {tab === "history" && <HistoryTab repo={repo} />}
         {tab === "agents" && <AgentsTab repo={repo} agents={agents} go={go} />}

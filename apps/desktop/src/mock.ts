@@ -586,6 +586,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return s;
     }
     case "pons":
+      if (String(req.method).startsWith("chat_")) return mockChat(String(req.method), p);
       switch (req.method) {
         case "lanes":
           return lanes;
@@ -783,4 +784,149 @@ async function mockCliTools(command: string): Promise<unknown> {
       needs_restart: cliMock.daemon === "old",
     },
   };
+}
+
+// ---------- main chat ----------
+// A short sample conversation, and a fake turn for every message sent:
+// it "creates a lane", "lands" it and answers, a step every ~0.7 s.
+
+type MockChatEntry = Record<string, unknown> & { seq: number; ts: number; kind: string; turn?: number };
+const chatMock = {
+  entries: [] as MockChatEntry[],
+  queue: [] as { id: number; text: string; from: string; source: string; at: number }[],
+  running: null as null | { turn: number; started_at: number; timer: number | null },
+  turns: 0,
+  cost: 0,
+  session: "4b1f0c2e-6d1a-4f53-9a57-3c1f2d7e8a90" as string | null,
+  waiters: [] as (() => void)[],
+};
+function chatPush(entry: Record<string, unknown>, ts = Date.now()) {
+  const seq = (chatMock.entries.at(-1)?.seq ?? 0) + 1;
+  chatMock.entries.push({ ...entry, seq, ts } as MockChatEntry);
+  const w = chatMock.waiters.splice(0);
+  w.forEach((f) => f());
+  return seq;
+}
+function chatStatusMock() {
+  return {
+    repo: REPO,
+    running: !!chatMock.running,
+    turn: chatMock.running?.turn ?? null,
+    turn_started_at: chatMock.running?.started_at ?? null,
+    queued: chatMock.queue.length,
+    queue: chatMock.queue,
+    session_id: chatMock.session,
+    model: "claude-opus-5-5",
+    turns: chatMock.turns,
+    cost_usd: chatMock.cost,
+    total_tokens: chatMock.turns * 41_000,
+    last_seq: chatMock.entries.at(-1)?.seq ?? 0,
+    context_tokens: chatMock.turns ? 38_000 + chatMock.turns * 3000 : null,
+    context_limit: 200_000,
+  };
+}
+function sampleTurn(turn: number, messages: number[], t0: number, slug: string, live: boolean) {
+  const usage = { input_tokens: 12, output_tokens: 820, cache_read_tokens: 38_000, cache_write_tokens: 2100, cost_usd: 0.07, num_turns: 6 };
+  const call = (id: string, name: string, input: unknown) => ({ kind: "tool_call", turn, id, name, input });
+  const res = (id: string, name: string, text: string, is_error = false) => ({ kind: "tool_result", turn, id, name, is_error, text, truncated: false });
+  return [
+    { kind: "turn_start", turn, messages, session_id: chatMock.session, resumed: turn > 1, model: "claude-opus-5-5" },
+    { kind: "assistant", turn, text: "I'll make that change in its own lane, check it, and land it." },
+    call(`t${turn}a`, "mcp__pons__pons_lane_new", { name: slug, intent: "Add hello.txt with a greeting" }),
+    res(`t${turn}a`, "mcp__pons__pons_lane_new", JSON.stringify({ name: slug, path: `/Users/you/.pons/lanes/demo/${slug}`, intent: "Add hello.txt with a greeting", status: "open" }, null, 2)),
+    call(`t${turn}b`, "Write", { file_path: `/Users/you/.pons/lanes/demo/${slug}/hello.txt`, content: "Hello from Pons\n" }),
+    res(`t${turn}b`, "Write", "File created successfully"),
+    call(`t${turn}c`, "mcp__pons__pons_land", { lane: slug, test: true }),
+    res(`t${turn}c`, "mcp__pons__pons_land", JSON.stringify({ test: { passed: true, results: [] }, land: { lane: slug, commit_id: "9f2c1e7a", trunk: "main" } }, null, 2)),
+    call(`t${turn}d`, "mcp__pons__pons_publish", { wait: false }),
+    res(`t${turn}d`, "mcp__pons__pons_publish", JSON.stringify({ actions: [{ action: "opened_pr", pr_url: "https://github.com/you/demo/pull/42" }] }, null, 2)),
+    { kind: "assistant", turn, text: `Done. **hello.txt** is on trunk:\n\n- lane \`${slug}\`, checks passed\n- opened [PR #42](https://github.com/you/demo/pull/42) for it\n\nAnything else?` },
+    { kind: "turn_end", turn, exit_code: 0, stopped: false, error: null, duration_ms: live ? Date.now() - t0 : 41_000, usage, model: "claude-opus-5-5", result: null },
+  ];
+}
+(function seedChat() {
+  const t0 = Date.now() - 3600_000;
+  const id = chatPush({ kind: "user", text: "Add a hello.txt that says hello", from: "human:you" }, t0);
+  chatMock.turns = 1;
+  chatMock.cost = 0.07;
+  sampleTurn(1, [id], t0, "hello-txt", false).forEach((e, i) => chatPush(e, t0 + 1000 + i * 3000));
+  chatPush({ kind: "event", text: "Checks failed on lane rate-limit: tests (2 failing).", source: "checks_failed" }, t0 + 60_000);
+})();
+function chatRun() {
+  if (chatMock.running || !chatMock.queue.length) return;
+  const msgs = chatMock.queue.splice(0);
+  const turn = ++chatMock.turns;
+  const t0 = Date.now();
+  const steps = sampleTurn(turn, msgs.map((m) => m.id), t0, `hello-${turn}`, true);
+  chatMock.running = { turn, started_at: t0, timer: null };
+  let i = 0;
+  const tick = () => {
+    if (!chatMock.running) return;
+    const step = steps[i++];
+    if (step.kind === "turn_end") (step as Record<string, unknown>).duration_ms = Date.now() - t0;
+    if (step.kind === "turn_end") {
+      chatMock.running = null;
+      chatMock.cost += 0.07;
+    }
+    chatPush(step);
+    if (step.kind === "turn_end") chatRun();
+    else if (chatMock.running) chatMock.running.timer = window.setTimeout(tick, 700);
+  };
+  tick();
+}
+async function mockChat(method: string, p: Record<string, unknown>): Promise<unknown> {
+  switch (method) {
+    case "chat_status":
+      return chatStatusMock();
+    case "chat_log": {
+      const since = typeof p.since === "number" ? p.since : null;
+      const pick = () => {
+        let es = since === null ? chatMock.entries : chatMock.entries.filter((e) => e.seq > since);
+        const limit = typeof p.limit === "number" ? p.limit : since === null ? 200 : Infinity;
+        if (es.length > limit) es = es.slice(es.length - limit);
+        return es;
+      };
+      let es = pick();
+      if (!es.length && since !== null && typeof p.wait_ms === "number") {
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, Math.min(p.wait_ms as number, 30000));
+          chatMock.waiters.push(() => { clearTimeout(t); resolve(); });
+        });
+        es = pick();
+      }
+      return { entries: es, status: chatStatusMock() };
+    }
+    case "chat_send": {
+      const text = String(p.text ?? "").trim();
+      if (!text) throw "nothing to send";
+      const id = chatPush({ kind: "user", text, from: "human:you" });
+      chatMock.queue.push({ id, text, from: "human:you", source: "user", at: Date.now() });
+      const queued = !!chatMock.running;
+      setTimeout(chatRun, 300);
+      return { id, queued, status: chatStatusMock() };
+    }
+    case "chat_stop": {
+      const r = chatMock.running;
+      if (r) {
+        if (r.timer) clearTimeout(r.timer);
+        chatMock.running = null;
+        chatPush({ kind: "turn_end", turn: r.turn, exit_code: 143, stopped: true, error: null, duration_ms: Date.now() - r.started_at, usage: { input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, cost_usd: 0.01, num_turns: null }, model: "claude-opus-5-5", result: null });
+      }
+      if (p.clear_queue && chatMock.queue.length) {
+        chatPush({ kind: "notice", text: `dropped ${chatMock.queue.length} queued message(s)` });
+        chatMock.queue = [];
+      }
+      setTimeout(chatRun, 300);
+      return chatStatusMock();
+    }
+    case "chat_reset": {
+      if (chatMock.running) throw "a turn is running; stop it first (`pons chat stop`)";
+      chatMock.session = null;
+      chatPush({ kind: "notice", text: "started a new session (the old transcript is in ~/.pons/chat/demo/archive)" });
+      chatMock.entries = chatMock.entries.slice(-1);
+      return chatStatusMock();
+    }
+    default:
+      throw `The sample repo doesn't support "${method}" in the browser preview.`;
+  }
 }
