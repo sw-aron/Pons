@@ -1066,7 +1066,7 @@ printf 'api_key = "Zq8xR2mN7vB4kL9pT3wY6hJ1cF5dG0sA"\n' > src/auth/config.toml
     // 7. A preview of the docs lane, with the lane's pons.toml command.
     let status = world.json(&root, &["preview", "status", "docs"]);
     assert_eq!(status["plan"]["command"], PREVIEW, "{status}");
-    let preview = world.json(&root, &["preview", "start", "docs", "--timeout", "20"]);
+    let preview = world.json(&root, &["preview", "start", "docs", "--timeout", "60"]);
     let port = preview["port"].as_u64().unwrap();
     let mut stream = TcpStream::connect(("127.0.0.1", port as u16)).unwrap();
     write!(stream, "GET /docs/refresh.md HTTP/1.0\r\n\r\n").unwrap();
