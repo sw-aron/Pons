@@ -2,12 +2,24 @@
 // landings, and the agents Pons has started here.
 
 import { useMemo, useState } from "react";
-import { api, actorLabel, isAgent, short, timeAgo, type AgentRun, type WhyHunk } from "../api";
+import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentRun, type WhyHunk } from "../api";
 import type { Go } from "../App";
-import { confirmDialog, Empty, ErrorBox, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { confirmDialog, Empty, ErrorBox, PublishChip, Spinner, StatusMark, useAction, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
+import { LandingTab } from "./LandingTab";
+import { IssuesTab } from "./IssuesTab";
+import { CostTab } from "./CostTab";
 
-export type RepoTab = "code" | "history" | "agents";
+export type RepoTab = "code" | "history" | "landing" | "issues" | "agents" | "cost";
+
+const TAB_LABEL: Record<RepoTab, string> = {
+  code: "Code",
+  history: "History",
+  landing: "Landing",
+  issues: "Issues",
+  agents: "Agents",
+  cost: "Cost",
+};
 
 export function RepoView(props: {
   repo: string;
@@ -31,9 +43,9 @@ export function RepoView(props: {
     <>
       <TopBar title={name}>
         <div className="tabs">
-          {(["code", "history", "agents"] as RepoTab[]).map((t) => (
+          {(Object.keys(TAB_LABEL) as RepoTab[]).map((t) => (
             <button key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
-              {t === "code" ? "Code" : t === "history" ? "History" : `Agents${agents.some((a) => a.running) ? " ●" : ""}`}
+              {TAB_LABEL[t]}{t === "agents" && agents.some((a) => a.running) ? " ●" : ""}
             </button>
           ))}
         </div>
@@ -48,6 +60,9 @@ export function RepoView(props: {
         {tab === "code" && <CodeTab repo={repo} />}
         {tab === "history" && <HistoryTab repo={repo} />}
         {tab === "agents" && <AgentsTab repo={repo} agents={agents} go={go} />}
+        {tab === "landing" && <LandingTab repo={repo} go={go} />}
+        {tab === "issues" && <IssuesTab repo={repo} go={go} />}
+        {tab === "cost" && <CostTab repo={repo} go={go} />}
       </div>
     </>
   );
@@ -254,8 +269,14 @@ function HistoryTab({ repo }: { repo: string }) {
                 <span>{actorLabel(l.provenance.actor)}</span>
                 <span>lane {l.lane}</span>
                 {l.provenance.thread && <span className="mono">{l.provenance.thread}</span>}
+                {l.runs?.runs ? <span title={l.runs.agents.join(", ")}>cost {costLine(l.runs)}</span> : null}
               </div>
             </div>
+            {l.publish_state ? (
+              <PublishChip state={l.publish_state} url={l.pr_url} number={l.pr_number} detail={l.publish_detail} />
+            ) : l.published === true ? (
+              <span className="chip">published</span>
+            ) : null}
             <span className="mono faint small-text">{short(l.commit_id, 10)}</span>
             <span className="faint small-text" style={{ width: 64, textAlign: "right" }}>{timeAgo(l.landed_at)}</span>
           </div>

@@ -6,6 +6,7 @@ import { useMemo, useState } from "react";
 import { api, type Asset, type AssetKind } from "../api";
 import { Empty, ErrorBox, Spinner, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
+import { SecretsSection } from "./Secrets";
 
 const KINDS: { kind: AssetKind | "all"; label: string }[] = [
   { kind: "all", label: "All" },
@@ -61,6 +62,7 @@ export function AssetsView() {
             What your agents can use, across your own config and every project Pons knows. Secret values are never read,
             only names. Sharing these between projects is coming next.
           </p>
+          <SecretsSection />
           <div className="row wrap" style={{ margin: "14px 0" }}>
             <div className="tabs">
               {KINDS.map((k) => (

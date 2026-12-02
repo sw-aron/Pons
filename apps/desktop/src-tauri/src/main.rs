@@ -32,9 +32,121 @@ async fn test(repo: String, lane: String) -> Reply {
     json(pons_api::test(Path::new(&repo), &lane).await?)
 }
 
+/// Sync, test and land if green. `allow_secrets` waives secret-scan findings
+/// (`path:line`), chosen by the person in the app.
+#[tauri::command(rename_all = "snake_case")]
+async fn land_tested(repo: String, lane: String, allow_secrets: Option<Vec<String>>) -> Reply {
+    let allow = allow_secrets.unwrap_or_default();
+    json(pons_api::land_tested_with(Path::new(&repo), &lane, &allow, None).await?)
+}
+
+/// Approve a lane's protected changes. Only sent on a person's click (the
+/// app shows a confirmation first), always as the human using the app.
+#[tauri::command(rename_all = "snake_case")]
+async fn approve(repo: String, lane: String, confirm_human: bool) -> Reply {
+    if !confirm_human {
+        return Err(
+            "approving protected changes needs confirm_human, set on a person's click".into(),
+        );
+    }
+    pons_api::dispatch(
+        Path::new(&repo),
+        Request::Approve {
+            lane,
+            actor: whoami(),
+        },
+    )
+    .await
+}
+
+/// Land every queued lane in order (runs here, like `pons queue run`).
 #[tauri::command]
-async fn land_tested(repo: String, lane: String) -> Reply {
-    json(pons_api::land_tested(Path::new(&repo), &lane).await?)
+async fn queue_run(repo: String) -> Reply {
+    json(pons_api::queue_run(Path::new(&repo)).await?)
+}
+
+/// Send unpublished landings through pull requests; `wait` polls CI until
+/// done, failed, or 30 minutes pass.
+#[tauri::command]
+async fn publish(repo: String, wait: bool) -> Reply {
+    let options = pons_api::PublishOptions {
+        wait,
+        ..Default::default()
+    };
+    json(pons_api::publish(Path::new(&repo), &options).await?)
+}
+
+/// Sync issues with GitHub both ways (runs `gh` here).
+#[tauri::command]
+async fn issue_sync(repo: String) -> Reply {
+    json(pons_api::issue_sync(Path::new(&repo)).await?)
+}
+
+/// Run blocking keychain work off the async runtime's threads.
+async fn blocking<T: serde::Serialize + Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Reply {
+    let value = tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())??;
+    json(value)
+}
+
+/// Secrets' metadata (never values). `repo` decides `in_scope`.
+#[tauri::command]
+async fn secret_list(repo: Option<String>) -> Reply {
+    let cwd = PathBuf::from(repo.unwrap_or_else(|| "/".into()));
+    blocking(move || pons_api::secret_list(&cwd)).await
+}
+
+/// Store a value in the keychain. The value is sent once and never returned.
+#[tauri::command]
+async fn secret_set(
+    name: String,
+    value: String,
+    repo: Option<String>,
+    global: bool,
+    description: Option<String>,
+) -> Reply {
+    blocking(move || {
+        let cwd = PathBuf::from(repo.clone().unwrap_or_else(|| "/".into()));
+        let scope = pons_api::ScopeArgs {
+            repo: if global {
+                None
+            } else {
+                repo.map(PathBuf::from)
+            },
+            global,
+        };
+        let description = description.filter(|d| !d.trim().is_empty());
+        pons_api::secret_set(&cwd, &name, &value, &scope, description.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn secret_rotate(name: String, value: String) -> Reply {
+    blocking(move || pons_api::secret_rotate(&name, &value)).await
+}
+
+#[tauri::command]
+async fn secret_remove(name: String) -> Reply {
+    blocking(move || pons_api::secret_remove(&name)).await
+}
+
+/// Grant a secret. A person's decision: only sent on a click after a
+/// confirmation, as the human using the app.
+#[tauri::command(rename_all = "snake_case")]
+async fn secret_grant(name: String, to: String, confirm_human: bool) -> Reply {
+    if !confirm_human {
+        return Err("granting a secret needs confirm_human, set on a person's click".into());
+    }
+    blocking(move || pons_api::secret_grant(&name, &to, Some(&whoami()))).await
+}
+
+#[tauri::command]
+async fn secret_revoke(name: String, from: String) -> Reply {
+    blocking(move || pons_api::secret_revoke(&name, &from)).await
 }
 
 #[tauri::command]
@@ -69,14 +181,27 @@ fn agents(repo: Option<String>) -> Reply {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn agent_start(
     repo: String,
     lane: String,
     task: String,
     agent: String,
     model: Option<String>,
+    scope: Option<Vec<String>>,
+    exclusive: Option<bool>,
+    issue: Option<String>,
 ) -> Reply {
-    json(pons_api::agent_start(Path::new(&repo), &lane, &task, &agent, model.as_deref()).await?)
+    let options = pons_api::AgentStartOptions {
+        lane,
+        task,
+        agent,
+        model,
+        scope: scope.unwrap_or_default(),
+        exclusive: exclusive.unwrap_or(false),
+        issue,
+    };
+    json(pons_api::agent_start_with(Path::new(&repo), &options).await?)
 }
 
 #[tauri::command]
@@ -124,6 +249,23 @@ fn reveal(path: String) -> Result<(), String> {
     status.map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Open a web link (a pull request or issue) in the default browser.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(format!("not a web link: {url}"));
+    }
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
+        .arg(&url)
+        .status()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 fn expand(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
         Some(rest) => std::env::var_os("HOME")
@@ -158,6 +300,17 @@ fn main() {
             pons,
             test,
             land_tested,
+            approve,
+            queue_run,
+            publish,
+            issue_sync,
+            secret_list,
+            secret_set,
+            secret_rotate,
+            secret_remove,
+            secret_grant,
+            secret_revoke,
+            open_url,
             repos,
             repo_add,
             repo_remove,

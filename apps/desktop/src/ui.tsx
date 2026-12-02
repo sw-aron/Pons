@@ -1,7 +1,7 @@
 // Small shared pieces: polling, async actions, status marks, the diff viewer.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { errorText, type CheckResult, type CheckStatus } from "./api";
+import { api, errorText, type CheckResult, type CheckStatus, type IssueRef, type PublishState } from "./api";
 
 /** Load data, and reload it every `intervalMs` while mounted (0 = never). */
 export function usePoll<T>(load: () => Promise<T>, deps: unknown[], intervalMs = 0) {
@@ -261,5 +261,68 @@ export function ConfirmHost() {
         </div>
       </div>
     </div>
+  );
+}
+
+/** A web link (pull request, issue) that opens in the browser, also inside Tauri. */
+export function ExternalLink({ url, children, className }: { url: string; children: ReactNode; className?: string }) {
+  return (
+    <a
+      href={url}
+      className={className}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void api.openUrl(url);
+      }}
+      title={url}
+    >
+      {children}
+    </a>
+  );
+}
+
+/** The issue a lane works on, with its labels. */
+export function IssueChips({ issue }: { issue: IssueRef }) {
+  const label = `${issue.key} ${issue.title}`;
+  return (
+    <>
+      {issue.url ? (
+        <ExternalLink url={issue.url} className={`chip ${issue.state === "open" ? "acc" : ""}`}>
+          <span className="mono">{issue.key}</span> <span className="ellipsis" style={{ maxWidth: 260 }}>{issue.title}</span>
+        </ExternalLink>
+      ) : (
+        <span className={`chip ${issue.state === "open" ? "acc" : ""}`} title={label}>
+          <span className="mono">{issue.key}</span> <span className="ellipsis" style={{ maxWidth: 260 }}>{issue.title}</span>
+        </span>
+      )}
+      {issue.state === "closed" && <span className="chip">closed</span>}
+      {issue.labels.map((l) => <span key={l} className="chip">{l}</span>)}
+    </>
+  );
+}
+
+const PUBLISH_LABEL: Record<PublishState, string> = {
+  unpublished: "not published",
+  checks_pending: "waiting on CI",
+  checks_failed: "CI failed",
+  blocked: "blocked",
+  merged: "merged",
+};
+
+/** Where a landing stands on its way to the remote (PR mode). */
+export function PublishChip({ state, url, number, detail }: { state: PublishState; url?: string | null; number?: number | null; detail?: string | null }) {
+  const strong = state === "checks_failed" || state === "blocked";
+  const text = (
+    <>
+      {state === "checks_pending" && <span className="dot pulse" />}
+      {number ? `#${number} · ` : ""}{PUBLISH_LABEL[state]}
+    </>
+  );
+  const cls = `chip ${strong ? "strong" : state === "merged" ? "acc" : ""}`;
+  return url ? (
+    <ExternalLink url={url} className={cls}>{text}</ExternalLink>
+  ) : (
+    <span className={cls} title={detail ?? undefined}>{text}</span>
   );
 }

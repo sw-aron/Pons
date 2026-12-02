@@ -2,28 +2,35 @@
 // a new thread in T3 Code, but the agent gets its own isolated lane).
 
 import { useState } from "react";
-import { api, slug } from "../api";
+import { api, slug, splitList } from "../api";
 import type { Go } from "../App";
-import { ErrorBox, Spinner, useAction } from "../ui";
+import { ErrorBox, Spinner, useAction, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
 
-export function NewLane({ repo, go, onAgentsChanged }: { repo: string; go: Go; onAgentsChanged: () => void }) {
+export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { repo: string; issue?: string; go: Go; onAgentsChanged: () => void }) {
   const [who, setWho] = useState<"agent" | "me">("agent");
   const [task, setTask] = useState("");
   const [name, setName] = useState("");
   const [agent, setAgent] = useState("claude");
   const [model, setModel] = useState("");
+  const [issue, setIssue] = useState(initialIssue ?? "");
+  const [scope, setScope] = useState("");
+  const [exclusive, setExclusive] = useState(false);
+  const issues = usePoll(() => api.issues(repo, "open"), [repo]);
   const action = useAction();
-  const lane = name.trim() || slug(task);
+  const picked = (issues.data ?? []).find((i) => i.key === issue);
+  const lane = name.trim() || slug(task || picked?.title || "");
 
   const submit = () =>
     action.run("start", async () => {
-      if (!task.trim()) throw who === "agent" ? "Describe the task for the agent." : "Describe what this change is for.";
+      if (!task.trim() && !issue)
+        throw who === "agent" ? "Describe the task for the agent, or pick an issue." : "Describe what this change is for, or pick an issue.";
+      const opts = { scope: splitList(scope), exclusive: exclusive && splitList(scope).length > 0, issue: issue || null };
       if (who === "agent") {
-        await api.agentStart(repo, lane, task.trim(), agent, model.trim() || null);
+        await api.agentStart(repo, lane, task.trim(), agent, model.trim() || null, opts);
         onAgentsChanged();
       } else {
-        await api.laneNew(repo, lane, task.trim());
+        await api.laneNew(repo, lane, task.trim(), opts);
       }
       go({ kind: "lane", repo, lane });
     });
@@ -52,12 +59,50 @@ export function NewLane({ repo, go, onAgentsChanged }: { repo: string; go: Go; o
                 value={task}
                 onChange={(e) => setTask(e.target.value)}
                 onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void submit(); }}
-                placeholder={who === "agent" ? "Describe the task, e.g. “Add a --verbose flag to the CLI and test it”" : "What is this change for?"}
+                placeholder={
+                  picked
+                    ? `Optional: extra instructions. The issue “${picked.title}” is the task.`
+                    : who === "agent" ? "Describe the task, e.g. “Add a --verbose flag to the CLI and test it”" : "What is this change for?"
+                }
               />
+              <div className="row wrap" style={{ gap: 12 }}>
+                <label className="field grow">
+                  <span>Issue <span className="faint">(optional; links the lane, and landing closes it)</span></span>
+                  <select className="select" value={issue} onChange={(e) => setIssue(e.target.value)}>
+                    <option value="">None</option>
+                    {initialIssue && !picked && <option value={initialIssue}>{initialIssue}</option>}
+                    {(issues.data ?? []).map((i) => (
+                      <option key={i.id} value={i.key}>
+                        {i.key} · {i.title}{i.labels.length ? ` [${i.labels.join(", ")}]` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {picked && (picked.body || picked.labels.length > 0) && (
+                <div className="banner small-text">
+                  <div className="grow" style={{ maxHeight: 96, overflow: "auto" }}>
+                    <div className="row wrap" style={{ gap: 4, marginBottom: picked.body ? 4 : 0 }}>
+                      {picked.labels.map((l) => <span key={l} className="chip">{l}</span>)}
+                    </div>
+                    <div className="note-text muted">{picked.body}</div>
+                  </div>
+                </div>
+              )}
+              <div className="row wrap" style={{ gap: 12, alignItems: "flex-end" }}>
+                <label className="field grow">
+                  <span>Scope <span className="faint">(optional; paths the lane may change, comma separated)</span></span>
+                  <input className="input mono" value={scope} onChange={(e) => setScope(e.target.value)} placeholder="anything, e.g. src/auth/**, docs/*.md" />
+                </label>
+                <label className="row small-text" style={{ gap: 6, height: 30 }} title="Lock these paths: no other lane's exclusive scope may overlap">
+                  <input type="checkbox" checked={exclusive} disabled={!splitList(scope).length} onChange={(e) => setExclusive(e.target.checked)} />
+                  Exclusive
+                </label>
+              </div>
               <div className="row wrap" style={{ gap: 12 }}>
                 <label className="field" style={{ width: 200 }}>
                   <span>Lane name</span>
-                  <input className="input mono" value={name} onChange={(e) => setName(e.target.value)} placeholder={slug(task)} />
+                  <input className="input mono" value={name} onChange={(e) => setName(e.target.value)} placeholder={slug(task || picked?.title || "")} />
                 </label>
                 {who === "agent" && (
                   <>

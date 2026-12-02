@@ -1273,6 +1273,16 @@ An early version exists already (started alongside M3):
 - starting Claude or Codex in its own lane (`pons agent start`) and following
   its output
 - a shared-assets inventory
+- the M5/M6 features (#46): on a lane, its scope chip (editable), issue and
+  labels, cost line, handoff note at the top, out-of-scope and protected-path
+  blockers with an Approve button, secret findings with per-finding waivers,
+  checkpoints with undo, and "Add to queue"; on a repo, a Landing tab (queue
+  add/run/remove with results, and PR-mode publish status with Publish and
+  Publish & wait), an Issues tab (filter, new, comment, labels, close/reopen,
+  sync, "Start work on this"), a Cost tab, and publish state and cost on each
+  landing in History; secrets in Shared assets (names, scopes, grants, stale
+  runs; set, rotate, grant, revoke, delete); and an issue picker and scope
+  when starting work
 
 Its look is two colors (gray and blue) and mimics T3 Code until a custom
 design pass. Editing files, chat with agents, and sharing assets between
@@ -1369,3 +1379,4 @@ browser.
 | 2026-12-02 | Remote transport is HTTP/1.1 served by ponsd (hyper, off by default, localhost behind Cloudflare Tunnel): `POST /v1/rpc` carries the socket's envelopes, `/v1/op/*` runs client-side helpers in the daemon, `/v1/events` is SSE. Auth is device tokens (SHA-256 hashes in `~/.pons/remote-tokens.toml`, 0600, re-read per request) with read/write/admin scopes; approvals need admin and record `human:<token name>`; only registered repos are reachable; failed auth is rate limited per client; token management is host-only. Cloudflare Access assertions are optional and claim-checked; signature verification is a TODO. |
 | 2026-12-01 | Secrets broker: values only in the OS keychain (`security` on macOS, `secret-tool` on Linux, by shelling out: no new dependencies), metadata (scope, grants, version) in `~/.pons/secrets.toml`; grants by agent, model, lane or all agents; people get everything in scope, agents only grants, and only people grant; no command prints a value (`pons secret run` is the way to use one); MCP refuses inline values without `allow_inline`; injected values are redacted to `[secret:NAME]` in logs, check output and answers, and an exact value in added lines blocks landing. Protects against leaks and over-broad access, not against a granted agent exfiltrating at run time. `PONS_SECRET_BACKEND=file:<dir>` is a test-only insecure backend. |
 | 2026-12-01 | Shared assets library: a plain directory at `~/.pons/library` (mcp TOML, skill dirs, agent and rule markdown, profiles); secrets only as `pons-secret:NAME` references; per-repo inheritance in untracked `.pons/assets.toml` with `override` entries; apply merges into `.mcp.json`, a marked block at the end of `.codex/config.toml`, `.claude/skills`, `.agents/skills`, `.claude/agents`, and a marked block in AGENTS.md (CLAUDE.md gets it or `@AGENTS.md`); `.pons/assets-applied.json` tracks what Pons owns; references materialize as `${NAME}` for Claude Code and `env_vars`/`env_http_headers`/`bearer_token_env_var` for Codex, never as values, rather than wrapping servers in `pons secret run`. |
+| 2026-12-02 | The app's human-only actions (approve protected paths, grant a secret) are separate Tauri commands that take `confirm_human` and always act as the app's user (`human:$USER`), sent only from a click after an in-app confirmation. Secret values go from a password field to the keychain once (`secret_set`/`secret_rotate` in the app's process) and are never returned or shown. Long helpers (test, land --test, queue run, publish, issue sync) run as async Tauri commands calling the pons-api functions, so the UI keeps working while they run. |
