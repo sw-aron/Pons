@@ -93,6 +93,9 @@ pub struct Review {
     /// Out-of-scope files, protected files and approval.
     #[serde(flatten)]
     pub rules: crate::scope::LaneRules,
+    /// Added lines that look like secrets (not waived by `[secrets] allow`).
+    #[serde(default)]
+    pub secrets: Vec<crate::SecretFinding>,
 }
 
 impl PonsRepo {
@@ -324,8 +327,16 @@ impl PonsRepo {
         let changed: Vec<String> = view.files.iter().map(|f| f.path.clone()).collect();
         let rules = self.lane_rules(lane_name, &changed, &project, &commit)?;
         blockers.extend(rules.blockers(lane_name, view.scope.as_ref()));
+        let (secrets, _) = self.secret_findings(&commit, &project, &[])?;
+        if !secrets.is_empty() {
+            blockers.push(format!(
+                "possible secrets: {} (waive false positives with `pons land {lane_name} --allow-secret <file:line>`)",
+                crate::secrets::describe(&secrets)
+            ));
+        }
         Ok(Review {
             rules,
+            secrets,
             ready: blockers.is_empty(),
             blockers,
             base_commit_id: base,

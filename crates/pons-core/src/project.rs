@@ -21,6 +21,8 @@
 //!
 //! [protect]
 //! paths = ["pons.toml", ".github/**"]   # landing needs `pons approve` by a human
+//! [secrets]
+//! allow = ["tests/fixtures/**"]   # never flag secrets added under these paths
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,8 @@ pub struct ProjectConfig {
     /// Paths whose changes need a human's approval before landing.
     #[serde(default)]
     pub protect: ProtectPolicy,
+    #[serde(default)]
+    pub secrets: SecretsPolicy,
 }
 
 /// `[protect]`: paths (globs, see [`crate::scope`]) that a change can only
@@ -62,6 +66,16 @@ impl ProtectPolicy {
             .map(str::to_owned)
             .collect()
     }
+}
+
+/// `[secrets]`: the secret scan that runs before landing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsPolicy {
+    /// Path globs (`*`, `**`, `?`) whose added lines are never flagged,
+    /// e.g. test fixtures with fake keys.
+    #[serde(default)]
+    pub allow: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

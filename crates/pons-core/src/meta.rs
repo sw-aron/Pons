@@ -9,7 +9,10 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::scope::{Approval, LaneScope};
-use crate::{Actor, ActorKind, CheckResult, Landing, Lane, LaneStatus, Provenance};
+use crate::{
+    Actor, ActorKind, CheckResult, HandoffNote, Landing, Lane, LaneStatus, Provenance, QueueEntry,
+    QueueStatus,
+};
 
 /// Each entry upgrades the schema by one version. Never edit an entry that has
 /// shipped; append a new one.
@@ -81,7 +84,28 @@ const MIGRATIONS: &[&str] = &[
         created_at  INTEGER NOT NULL
     );
     CREATE INDEX approvals_tree ON approvals(tree_id, parent_id);",
+    // v4: handoff notes and the landing queue (idempotent; see V4_TABLES).
+    V4_TABLES,
 ];
+
+/// Schema v4. Also run on every open (it only creates what's missing), so a
+/// database that reached v4 through a differently ordered merge still has
+/// these tables.
+const V4_TABLES: &str = "CREATE TABLE IF NOT EXISTS notes (
+        lane        TEXT PRIMARY KEY,
+        text        TEXT NOT NULL,
+        actor       TEXT NOT NULL,
+        change_id   TEXT NOT NULL,
+        updated_at  INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS queue (
+        lane        TEXT PRIMARY KEY,
+        position    INTEGER NOT NULL,
+        status      TEXT NOT NULL,
+        reason      TEXT,
+        added_at    INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL
+    );";
 
 #[derive(Debug, thiserror::Error)]
 pub enum MetaError {
@@ -127,6 +151,9 @@ impl MetaStore {
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", (index + 1) as i64)?;
             tx.commit()?;
+        }
+        if MIGRATIONS.len() >= 4 {
+            self.conn.execute_batch(V4_TABLES)?;
         }
         Ok(())
     }
@@ -447,6 +474,115 @@ impl MetaStore {
     }
 }
 
+/// Handoff notes (schema v4).
+impl MetaStore {
+    pub fn set_note(&self, note: &HandoffNote) -> Result<(), MetaError> {
+        self.conn.execute(
+            "INSERT INTO notes (lane, text, actor, change_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(lane) DO UPDATE SET text = ?2, actor = ?3, change_id = ?4, updated_at = ?5",
+            params![
+                note.lane,
+                note.text,
+                note.actor,
+                note.change_id,
+                note.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_note(&self, lane: &str) -> Result<Option<HandoffNote>, MetaError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT lane, text, actor, change_id, updated_at FROM notes WHERE lane = ?1",
+                params![lane],
+                |row| {
+                    Ok(HandoffNote {
+                        lane: row.get(0)?,
+                        text: row.get(1)?,
+                        actor: row.get(2)?,
+                        change_id: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Returns whether there was a note.
+    pub fn clear_note(&self, lane: &str) -> Result<bool, MetaError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM notes WHERE lane = ?1", params![lane])?
+            > 0)
+    }
+}
+
+/// The landing queue (schema v4).
+impl MetaStore {
+    /// Add a lane at the end of the queue. A lane already in it keeps its
+    /// place and goes back to `queued` (so re-adding retries a failure).
+    pub fn queue_add(&self, lane: &str, now: i64) -> Result<(), MetaError> {
+        self.conn.execute(
+            "INSERT INTO queue (lane, position, status, reason, added_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue), 'queued', NULL, ?2, ?2)
+             ON CONFLICT(lane) DO UPDATE SET status = 'queued', reason = NULL, updated_at = ?2",
+            params![lane, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn queue_list(&self) -> Result<Vec<QueueEntry>, MetaError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT lane, position, status, reason, added_at, updated_at
+             FROM queue ORDER BY position",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (lane, position, status, reason, added_at, updated_at) = row?;
+            let status = QueueStatus::parse(&status)
+                .ok_or_else(|| MetaError::Corrupt(format!("unknown queue status {status:?}")))?;
+            out.push(QueueEntry {
+                lane,
+                position,
+                status,
+                reason,
+                added_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Returns whether the lane was queued.
+    pub fn queue_remove(&self, lane: &str) -> Result<bool, MetaError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM queue WHERE lane = ?1", params![lane])?
+            > 0)
+    }
+
+    /// Record a failed attempt; returns whether the lane was queued.
+    pub fn queue_fail(&self, lane: &str, reason: &str, now: i64) -> Result<bool, MetaError> {
+        Ok(self.conn.execute(
+            "UPDATE queue SET status = 'failed', reason = ?2, updated_at = ?3 WHERE lane = ?1",
+            params![lane, reason, now],
+        )? > 0)
+    }
+}
+
 fn scope_from(globs: &str, exclusive: bool) -> Result<LaneScope, MetaError> {
     let globs: Vec<String> =
         serde_json::from_str(globs).map_err(|e| MetaError::Corrupt(e.to_string()))?;
@@ -678,5 +814,41 @@ mod tests {
             .unwrap();
         let store = MetaStore::open(&path).unwrap();
         assert_eq!(store.list_lanes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn notes_and_queue_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MetaStore::open(&dir.path().join("pons.db")).unwrap();
+        assert_eq!(store.get_note("a").unwrap(), None);
+        let note = HandoffNote {
+            lane: "a".into(),
+            text: "done: x; next: y".into(),
+            actor: "agent:claude".into(),
+            change_id: "zz".into(),
+            updated_at: 3,
+        };
+        store.set_note(&note).unwrap();
+        store
+            .set_note(&HandoffNote {
+                text: "updated".into(),
+                ..note.clone()
+            })
+            .unwrap();
+        assert_eq!(store.get_note("a").unwrap().unwrap().text, "updated");
+        assert!(store.clear_note("a").unwrap());
+        assert!(!store.clear_note("a").unwrap());
+
+        store.queue_add("b", 1).unwrap();
+        store.queue_add("a", 2).unwrap();
+        assert!(store.queue_fail("b", "checks failed", 3).unwrap());
+        store.queue_add("b", 4).unwrap(); // retry keeps its place
+        let queue = store.queue_list().unwrap();
+        let lanes: Vec<_> = queue.iter().map(|e| e.lane.as_str()).collect();
+        assert_eq!(lanes, ["b", "a"]);
+        assert_eq!(queue[0].status, QueueStatus::Queued);
+        assert_eq!(queue[0].reason, None);
+        assert!(store.queue_remove("b").unwrap());
+        assert_eq!(store.queue_list().unwrap().len(), 1);
     }
 }
