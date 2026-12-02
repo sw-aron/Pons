@@ -635,6 +635,112 @@ pub fn assets() -> Result<Vec<pons_core::assets::Asset>, String> {
     Ok(pons_core::assets::inventory(&roots))
 }
 
+// The shared-assets library (M6): see `pons_core::library`.
+
+use pons_core::library::{self, LibKind, Tools};
+
+/// Everything in the library, optionally of one kind.
+pub fn library_list(kind: Option<&str>) -> Result<Vec<library::LibEntry>, String> {
+    let kind = kind.map(LibKind::parse).transpose()?;
+    Ok(library::list(kind))
+}
+
+/// Import an asset into the library from a file or a repo (see
+/// [`library::add`]).
+pub fn library_add(
+    kind: &str,
+    name: &str,
+    from: &Path,
+    entry: Option<&str>,
+    force: bool,
+) -> Result<library::AddOutcome, String> {
+    library::add(LibKind::parse(kind)?, name, from, entry, force)
+}
+
+pub fn library_show(reference: &str) -> Result<library::LibShow, String> {
+    library::show(reference)
+}
+
+pub fn library_remove(reference: &str) -> Result<library::RemoveOutcome, String> {
+    library::remove(reference)
+}
+
+pub fn library_profile_new(
+    name: &str,
+    include: &[String],
+    description: Option<&str>,
+    force: bool,
+) -> Result<library::ProfileView, String> {
+    library::profile_new(name, include, description, force)
+}
+
+pub fn library_profile_edit(
+    name: &str,
+    add: &[String],
+    remove: &[String],
+    description: Option<&str>,
+) -> Result<library::ProfileView, String> {
+    library::profile_edit(name, add, remove, description)
+}
+
+pub fn library_profile_list() -> Result<Vec<library::ProfileView>, String> {
+    Ok(library::profile_list())
+}
+
+/// Change what a repo inherits from the library (`.pons/assets.toml`).
+pub fn assets_inherit(
+    repo: &Path,
+    add: &[String],
+    remove: &[String],
+    disable: &[String],
+    enable: &[String],
+) -> Result<library::RepoAssets, String> {
+    let root = pons_engine::find_root(repo).map_err(|e| e.to_string())?;
+    library::inherit_edit(&root, add, remove, disable, enable)
+}
+
+/// Options for [`assets_apply`].
+#[derive(Debug, Default, Clone)]
+pub struct AssetsApplyOptions {
+    /// "claude", "codex" or "all"; None: the repo's `tools`, else what the
+    /// last apply used, else all.
+    pub tool: Option<String>,
+    pub dry_run: bool,
+    /// Replace the user's own same-named MCP servers, skills and agents.
+    pub force: bool,
+    /// References to inherit first (added to `.pons/assets.toml`).
+    pub inherit: Vec<String>,
+}
+
+/// Materialize a repo's inherited assets into `.mcp.json`,
+/// `.codex/config.toml`, `.claude/skills`, `.agents/skills`,
+/// `.claude/agents` and AGENTS.md.
+pub fn assets_apply(
+    repo: &Path,
+    opts: &AssetsApplyOptions,
+) -> Result<library::ApplyOutcome, String> {
+    let root = pons_engine::find_root(repo).map_err(|e| e.to_string())?;
+    let tools = opts.tool.as_deref().map(Tools::parse).transpose()?;
+    if opts.dry_run {
+        // Preview with the extra references, without writing the config.
+        return library::apply(&root, tools, true, opts.force, &opts.inherit);
+    }
+    if !opts.inherit.is_empty() {
+        library::inherit_edit(&root, &opts.inherit, &[], &[], &[])?;
+    }
+    library::apply(&root, tools, false, opts.force, &[])
+}
+
+/// Registered repos whose materialized asset files differ from their
+/// inheritance.
+pub fn assets_drift() -> Result<Vec<library::DriftReport>, String> {
+    let roots: Vec<PathBuf> = repos()?
+        .into_iter()
+        .map(|r| PathBuf::from(r.path))
+        .collect();
+    Ok(library::drift(&roots))
+}
+
 /// Run every check in trunk's `pons.toml` against a lane's current change.
 ///
 /// Preparing and recording go through [`dispatch`] (quick, and they need the

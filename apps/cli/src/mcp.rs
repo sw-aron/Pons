@@ -375,6 +375,83 @@ pub struct RepoRemoveArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct LibraryListArgs {
+    /// Only this kind: "mcp", "skill", "agent", "rule" or "profile".
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LibraryAddArgs {
+    /// "mcp", "skill", "agent" or "rule".
+    pub kind: String,
+    /// Name in the library.
+    pub name: String,
+    /// File or directory to import from (relative to the server's directory): a .mcp.json,
+    /// ~/.claude.json or Codex config.toml for mcp; a skill directory; an agent .md file; a
+    /// markdown file for rule; or a repo holding any of these.
+    pub from: String,
+    /// What to take from the source when it differs from name: the MCP server, skill or agent
+    /// name, or a rule's section heading (default: the whole file).
+    pub entry: Option<String>,
+    /// Replace an existing library asset.
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LibraryRefArgs {
+    /// kind:name, e.g. "mcp:github", "skill:deploy", "profile:rust".
+    pub reference: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProfileNewArgs {
+    pub name: String,
+    /// Assets it includes, as kind:name (profiles may include profiles).
+    pub include: Vec<String>,
+    pub description: Option<String>,
+    /// Replace an existing profile.
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProfileEditArgs {
+    pub name: String,
+    /// References to add.
+    pub add: Option<Vec<String>>,
+    /// References to remove.
+    pub remove: Option<Vec<String>>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AssetsInheritArgs {
+    /// References to inherit, e.g. ["profile:rust", "mcp:github"].
+    pub add: Option<Vec<String>>,
+    /// References to stop inheriting.
+    pub remove: Option<Vec<String>>,
+    /// Inherited assets to leave out (also ones that come from a profile).
+    pub disable: Option<Vec<String>>,
+    /// Undo disable.
+    pub enable: Option<Vec<String>>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AssetsApplyArgs {
+    /// "claude", "codex" or "all" (default: the repo's tools, else the last apply's, else all).
+    pub tool: Option<String>,
+    /// Only report what would change, with diffs.
+    pub dry_run: Option<bool>,
+    /// Replace the user's own same-named MCP servers, skills and agents.
+    pub force: Option<bool>,
+    /// References to inherit first (saved in .pons/assets.toml unless dry_run).
+    pub inherit: Option<Vec<String>>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct UndoArgs {
     /// Lane name.
     pub lane: String,
@@ -1149,6 +1226,144 @@ This is the way to use a secret; no tool returns a value."
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Self::reply(result)
+    }
+
+    #[tool(
+        description = "Change what a repo inherits from the shared-assets library (.pons/assets.toml): add or remove \
+references (kind:name, e.g. profile:rust, mcp:github), or disable/enable an inherited asset. Run pons_assets_apply after."
+    )]
+    async fn pons_assets_inherit(
+        &self,
+        Parameters(args): Parameters<AssetsInheritArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::assets_inherit(
+            &repo,
+            &args.add.unwrap_or_default(),
+            &args.remove.unwrap_or_default(),
+            &args.disable.unwrap_or_default(),
+            &args.enable.unwrap_or_default(),
+        ))
+    }
+
+    #[tool(
+        description = "Materialize a repo's inherited library assets: .mcp.json (Claude Code), .codex/config.toml (Codex), \
+.claude/skills, .agents/skills, .claude/agents, and rules between markers in AGENTS.md. Idempotent; never writes secret \
+values (MCP servers get ${NAME} / env_vars). dry_run returns the diff without writing."
+    )]
+    async fn pons_assets_apply(
+        &self,
+        Parameters(args): Parameters<AssetsApplyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::assets_apply(
+            &repo,
+            &pons_api::AssetsApplyOptions {
+                tool: args.tool,
+                dry_run: args.dry_run.unwrap_or(false),
+                force: args.force.unwrap_or(false),
+                inherit: args.inherit.unwrap_or_default(),
+            },
+        ))
+    }
+
+    #[tool(
+        description = "Check every registered repo that inherits library assets: which ones have materialized files that differ \
+from their inheritance (hand edits, or the library changed), and what pons_assets_apply would change."
+    )]
+    async fn pons_assets_drift(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::assets_drift())
+    }
+
+    #[tool(
+        description = "List the shared-assets library (~/.pons/library): MCP servers, skills, agents, rules and profiles, \
+with the kind:name references repos inherit."
+    )]
+    async fn pons_library_list(
+        &self,
+        Parameters(args): Parameters<LibraryListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::library_list(args.kind.as_deref()))
+    }
+
+    #[tool(
+        description = "Import an asset into the library from a file or an existing repo: an MCP server from .mcp.json / \
+~/.claude.json / Codex config.toml (secrets become pons-secret:NAME references), a skill directory, an agent file, or a \
+rule (a markdown file or one section of AGENTS.md)."
+    )]
+    async fn pons_library_add(
+        &self,
+        Parameters(args): Parameters<LibraryAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let from = self.default_repo.join(&args.from);
+        Self::reply(pons_api::library_add(
+            &args.kind,
+            &args.name,
+            &from,
+            args.entry.as_deref(),
+            args.force.unwrap_or(false),
+        ))
+    }
+
+    #[tool(
+        description = "Show a library asset (kind:name) with its content, files, secret references or profile expansion."
+    )]
+    async fn pons_library_show(
+        &self,
+        Parameters(args): Parameters<LibraryRefArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::library_show(&args.reference))
+    }
+
+    #[tool(
+        description = "Remove an asset (kind:name) from the library. Reports profiles that still include it."
+    )]
+    async fn pons_library_remove(
+        &self,
+        Parameters(args): Parameters<LibraryRefArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::library_remove(&args.reference))
+    }
+
+    #[tool(
+        description = "Make a library profile: a named set of assets (kind:name references, profiles included) a repo can inherit."
+    )]
+    async fn pons_library_profile_new(
+        &self,
+        Parameters(args): Parameters<ProfileNewArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::library_profile_new(
+            &args.name,
+            &args.include,
+            args.description.as_deref(),
+            args.force.unwrap_or(false),
+        ))
+    }
+
+    #[tool(
+        description = "Change a library profile: add or remove references, or set its description."
+    )]
+    async fn pons_library_profile_edit(
+        &self,
+        Parameters(args): Parameters<ProfileEditArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::library_profile_edit(
+            &args.name,
+            &args.add.unwrap_or_default(),
+            &args.remove.unwrap_or_default(),
+            args.description.as_deref(),
+        ))
+    }
+
+    #[tool(description = "List library profiles with what each expands to.")]
+    async fn pons_library_profile_list(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::library_profile_list())
     }
 
     #[tool(

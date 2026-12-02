@@ -232,8 +232,17 @@ enum Command {
     #[command(subcommand)]
     Repos(ReposCommand),
     /// MCP servers, skills, agents, instructions and env keys across your
-    /// config and every registered repo. Never shows secret values.
-    Assets,
+    /// config and every registered repo, and whether each is in your library.
+    /// Never shows secret values. Subcommands materialize the library into a
+    /// repo (`apply`) and find repos that drifted from it (`drift`).
+    Assets {
+        #[command(subcommand)]
+        command: Option<AssetsCommand>,
+    },
+    /// Your shared-assets library (~/.pons/library): MCP servers, skills,
+    /// agents, rules and profiles that repos inherit (`pons assets apply`).
+    #[command(subcommand)]
+    Library(LibraryCommand),
     /// Bring plain `git commit`s made in the main checkout onto trunk.
     /// Pons does this automatically; this shows what happened.
     Adopt,
@@ -666,6 +675,117 @@ enum SecretCommand {
 }
 
 #[derive(Subcommand)]
+enum AssetsCommand {
+    /// The inventory (same as plain `pons assets`).
+    List,
+    /// Change what this repo inherits from the library (.pons/assets.toml,
+    /// untracked). Prints the resulting config.
+    Inherit {
+        /// References to inherit, e.g. profile:rust mcp:github skill:deploy.
+        refs: Vec<String>,
+        /// Stop inheriting a reference. Repeatable.
+        #[arg(long, value_name = "REF")]
+        remove: Vec<String>,
+        /// Leave out an inherited asset (even one that comes from a profile). Repeatable.
+        #[arg(long, value_name = "REF")]
+        disable: Vec<String>,
+        /// Undo --disable. Repeatable.
+        #[arg(long, value_name = "REF")]
+        enable: Vec<String>,
+    },
+    /// Write the inherited assets into this repo: .mcp.json (Claude Code),
+    /// .codex/config.toml (Codex), .claude/skills, .agents/skills,
+    /// .claude/agents, and rules between markers in AGENTS.md. Idempotent;
+    /// never writes secret values (references become ${NAME}).
+    Apply {
+        /// Which agent's files: claude, codex or all (default: the repo's
+        /// `tools`, else what the last apply used, else all).
+        #[arg(long)]
+        tool: Option<String>,
+        /// Show what would change, with a diff, without writing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace your own same-named MCP servers, skills and agents.
+        #[arg(long)]
+        force: bool,
+        /// Inherit these references first (one command to set up a repo). Repeatable.
+        #[arg(long, value_name = "REF")]
+        inherit: Vec<String>,
+    },
+    /// Registered repos whose materialized files differ from what their
+    /// inheritance says (edited by hand, or the library changed).
+    Drift,
+}
+
+#[derive(Subcommand)]
+enum LibraryCommand {
+    /// List the library.
+    List {
+        /// Only this kind: mcp, skill, agent, rule or profile.
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Import an asset from a file or an existing repo.
+    ///
+    /// mcp: from a .mcp.json, ~/.claude.json or Codex config.toml (or a repo
+    /// holding one); ${VAR} becomes a secret reference, and secret-looking
+    /// literals are replaced by one. skill: a skill directory or a repo.
+    /// agent: a .md file or a repo (.claude/agents). rule: a markdown file
+    /// or a repo's AGENTS.md, whole or one --entry section.
+    Add {
+        /// mcp, skill, agent or rule.
+        kind: String,
+        /// Name in the library.
+        name: String,
+        /// File or directory to import from.
+        #[arg(long)]
+        from: PathBuf,
+        /// What to take from the source when it differs from the name: the
+        /// MCP server, skill or agent name, or a rule's section heading.
+        #[arg(long)]
+        entry: Option<String>,
+        /// Replace an existing library asset.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show an asset (kind:name), with its content.
+    Show { reference: String },
+    /// Remove an asset (kind:name) from the library.
+    Rm { reference: String },
+    /// Profiles: named sets of assets, e.g. rust or web.
+    #[command(subcommand)]
+    Profile(ProfileCommand),
+}
+
+#[derive(Subcommand)]
+enum ProfileCommand {
+    /// Make a profile.
+    New {
+        name: String,
+        /// Assets (kind:name, including profile:other) it includes.
+        #[arg(long = "include", short = 'i', value_name = "REF")]
+        include: Vec<String>,
+        #[arg(short = 'd', long)]
+        description: Option<String>,
+        /// Replace an existing profile.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Change a profile.
+    Edit {
+        name: String,
+        #[arg(long, value_name = "REF")]
+        add: Vec<String>,
+        #[arg(long, value_name = "REF")]
+        remove: Vec<String>,
+        #[arg(short = 'd', long)]
+        description: Option<String>,
+    },
+    /// List profiles with what they expand to.
+    List,
+}
+
+#[derive(Subcommand)]
 enum ReposCommand {
     /// List registered repos.
     List,
@@ -1067,9 +1187,160 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             })
         }
-        Command::Assets => {
+        Command::Assets {
+            command: None | Some(AssetsCommand::List),
+        } => {
             let assets = pons_api::assets().map_err(|e| anyhow!(e))?;
             out.print(&assets, || render_assets(&assets))
+        }
+        Command::Assets {
+            command:
+                Some(AssetsCommand::Inherit {
+                    refs,
+                    remove,
+                    disable,
+                    enable,
+                }),
+        } => {
+            let cfg = pons_api::assets_inherit(&cwd, &refs, &remove, &disable, &enable)
+                .map_err(|e| anyhow!(e))?;
+            out.print(&cfg, || {
+                let mut text = format!("inherit: {}\n", cfg.inherit.join(", "));
+                for (r, o) in &cfg.overrides {
+                    if o.disabled {
+                        text.push_str(&format!("disabled: {r}\n"));
+                    } else {
+                        text.push_str(&format!("override: {r}\n"));
+                    }
+                }
+                text.push_str("Run `pons assets apply` to write the files.");
+                text
+            })
+        }
+        Command::Assets {
+            command:
+                Some(AssetsCommand::Apply {
+                    tool,
+                    dry_run,
+                    force,
+                    inherit,
+                }),
+        } => {
+            let outcome = pons_api::assets_apply(
+                &cwd,
+                &pons_api::AssetsApplyOptions {
+                    tool,
+                    dry_run,
+                    force,
+                    inherit,
+                },
+            )
+            .map_err(|e| anyhow!(e))?;
+            out.print(&outcome, || render_apply(&outcome))
+        }
+        Command::Assets {
+            command: Some(AssetsCommand::Drift),
+        } => {
+            let reports = pons_api::assets_drift().map_err(|e| anyhow!(e))?;
+            out.print(&reports, || render_drift(&reports))
+        }
+        Command::Library(LibraryCommand::List { kind }) => {
+            let entries = pons_api::library_list(kind.as_deref()).map_err(|e| anyhow!(e))?;
+            out.print(&entries, || {
+                if entries.is_empty() {
+                    return "The library is empty. Import with `pons library add <kind> <name> --from <path>`."
+                        .to_owned();
+                }
+                entries
+                    .iter()
+                    .map(|e| format!("{:<28} {}", e.reference, first_line(&e.description)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        Command::Library(LibraryCommand::Add {
+            kind,
+            name,
+            from,
+            entry,
+            force,
+        }) => {
+            let from = cwd.join(from);
+            let added = pons_api::library_add(&kind, &name, &from, entry.as_deref(), force)
+                .map_err(|e| anyhow!(e))?;
+            out.print(&added, || {
+                let mut text = format!("Added {} ({})", added.entry.reference, added.entry.path);
+                for n in &added.notes {
+                    text.push_str(&format!("\n  {n}"));
+                }
+                if !added.secret_refs.is_empty() {
+                    text.push_str(&format!(
+                        "\nSecrets it references: {} (store each with `pons secret set NAME`)",
+                        added.secret_refs.join(", ")
+                    ));
+                }
+                text
+            })
+        }
+        Command::Library(LibraryCommand::Show { reference }) => {
+            let shown = pons_api::library_show(&reference).map_err(|e| anyhow!(e))?;
+            out.print(&shown, || {
+                let mut text = format!("{}  {}\n", shown.entry.reference, shown.entry.path);
+                if !shown.files.is_empty() {
+                    text.push_str(&format!("files: {}\n", shown.files.join(", ")));
+                }
+                if !shown.secret_refs.is_empty() {
+                    text.push_str(&format!("secrets: {}\n", shown.secret_refs.join(", ")));
+                }
+                if !shown.resolved.is_empty() {
+                    text.push_str(&format!("expands to: {}\n", shown.resolved.join(", ")));
+                }
+                text.push('\n');
+                text.push_str(shown.content.trim_end());
+                text
+            })
+        }
+        Command::Library(LibraryCommand::Rm { reference }) => {
+            let removed = pons_api::library_remove(&reference).map_err(|e| anyhow!(e))?;
+            out.print(&removed, || {
+                let mut text = if removed.removed {
+                    format!("Removed {reference}")
+                } else {
+                    format!("{reference} wasn't in the library")
+                };
+                if !removed.used_by.is_empty() {
+                    text.push_str(&format!(
+                        "\nStill included by {}; edit them with `pons library profile edit --remove`.",
+                        removed.used_by.join(", ")
+                    ));
+                }
+                text
+            })
+        }
+        Command::Library(LibraryCommand::Profile(ProfileCommand::New {
+            name,
+            include,
+            description,
+            force,
+        })) => {
+            let view =
+                pons_api::library_profile_new(&name, &include, description.as_deref(), force)
+                    .map_err(|e| anyhow!(e))?;
+            out.print(&view, || render_profiles(std::slice::from_ref(&view)))
+        }
+        Command::Library(LibraryCommand::Profile(ProfileCommand::Edit {
+            name,
+            add,
+            remove,
+            description,
+        })) => {
+            let view = pons_api::library_profile_edit(&name, &add, &remove, description.as_deref())
+                .map_err(|e| anyhow!(e))?;
+            out.print(&view, || render_profiles(std::slice::from_ref(&view)))
+        }
+        Command::Library(LibraryCommand::Profile(ProfileCommand::List)) => {
+            let views = pons_api::library_profile_list().map_err(|e| anyhow!(e))?;
+            out.print(&views, || render_profiles(&views))
         }
         Command::Agent(AgentCommand::Start {
             lane,
@@ -2332,14 +2603,111 @@ fn render_assets(assets: &[pons_core::assets::Asset]) -> String {
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
+        let library = match a.library.as_deref() {
+            Some("same") => "in lib",
+            Some("differs") => "differs",
+            Some(_) => "-",
+            None => "",
+        };
         out.push_str(&format!(
-            "  {kind:<13} {:<24} {:<7} {}\n",
+            "  {kind:<13} {:<24} {:<7} {library:<8} {}\n",
             a.name,
             a.tool,
             first_line(&a.detail)
         ));
     }
     out.trim().to_owned()
+}
+
+fn render_apply(o: &pons_core::library::ApplyOutcome) -> String {
+    let mut out = String::new();
+    if o.assets.is_empty() {
+        out.push_str("This repo inherits nothing. `pons assets inherit profile:<name>` or `pons assets apply --inherit <ref>`.\n");
+    }
+    if o.changes.is_empty() {
+        out.push_str("Up to date: nothing to change.\n");
+    } else {
+        let verb = if o.dry_run { "Would change" } else { "Changed" };
+        out.push_str(&format!("{verb} {} files:\n", o.changes.len()));
+        for c in &o.changes {
+            out.push_str(&format!("  {:<7} {}\n", c.action, c.path));
+            if o.dry_run {
+                for line in c.diff.lines().take(200) {
+                    out.push_str(&format!("      {line}\n"));
+                }
+            }
+        }
+    }
+    for c in &o.conflicts {
+        out.push_str(&format!("conflict: {c}\n"));
+    }
+    for w in &o.warnings {
+        out.push_str(&format!("warning: {w}\n"));
+    }
+    if !o.secret_refs.is_empty() {
+        out.push_str(&format!(
+            "MCP servers read these secrets from the agent's environment: {}. \
+             Agents Pons starts get granted secrets injected; otherwise run the agent under `pons secret run`.\n",
+            o.secret_refs.join(", ")
+        ));
+    }
+    if !o.missing_secrets.is_empty() {
+        out.push_str(&format!(
+            "Not stored yet: {} (`pons secret set NAME`).\n",
+            o.missing_secrets.join(", ")
+        ));
+    }
+    out.trim_end().to_owned()
+}
+
+fn render_drift(reports: &[pons_core::library::DriftReport]) -> String {
+    if reports.is_empty() {
+        return "No registered repo inherits assets.".to_owned();
+    }
+    let mut out = String::new();
+    for r in reports {
+        if !r.drifted {
+            out.push_str(&format!("ok       {}\n", r.repo));
+            continue;
+        }
+        out.push_str(&format!("drifted  {}\n", r.repo));
+        if let Some(e) = &r.error {
+            out.push_str(&format!("  error: {e}\n"));
+        }
+        for c in &r.changes {
+            out.push_str(&format!("  {:<7} {}\n", c.action, c.path));
+        }
+        for c in &r.conflicts {
+            out.push_str(&format!("  conflict: {c}\n"));
+        }
+    }
+    if reports.iter().any(|r| r.drifted) {
+        out.push_str("Run `pons assets apply` in a repo to bring it back in line.");
+    }
+    out.trim_end().to_owned()
+}
+
+fn render_profiles(views: &[pons_core::library::ProfileView]) -> String {
+    if views.is_empty() {
+        return "No profiles. Make one with `pons library profile new <name> -i mcp:<name> ...`."
+            .to_owned();
+    }
+    views
+        .iter()
+        .map(|v| {
+            let mut s = format!("profile:{}", v.name);
+            if !v.description.is_empty() {
+                s.push_str(&format!("  {}", v.description));
+            }
+            s.push_str(&format!("\n  includes: {}", v.include.join(", ")));
+            match &v.error {
+                Some(e) => s.push_str(&format!("\n  error: {e}")),
+                None => s.push_str(&format!("\n  expands to: {}", v.resolved.join(", "))),
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn render_lane_list(lanes: &[LaneView]) -> String {
@@ -2733,7 +3101,17 @@ mod tests {
             ("repos list", "pons_repos"),
             ("repos add", "pons_repo_add"),
             ("repos rm", "pons_repo_remove"),
-            ("assets", "pons_assets"),
+            ("assets list", "pons_assets"),
+            ("assets inherit", "pons_assets_inherit"),
+            ("assets apply", "pons_assets_apply"),
+            ("assets drift", "pons_assets_drift"),
+            ("library list", "pons_library_list"),
+            ("library add", "pons_library_add"),
+            ("library show", "pons_library_show"),
+            ("library rm", "pons_library_remove"),
+            ("library profile new", "pons_library_profile_new"),
+            ("library profile edit", "pons_library_profile_edit"),
+            ("library profile list", "pons_library_profile_list"),
             ("adopt", "pons_adopt"),
             ("fetch", "pons_fetch"),
             ("push", "pons_push"),
