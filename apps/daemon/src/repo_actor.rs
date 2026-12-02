@@ -116,10 +116,13 @@ fn run(
                 Msg::Call(request, reply) => {
                     let is_write = request.is_write();
                     let result = execute(&repo, *request).await;
-                    let _ = reply.send(result);
+                    // Watch new lanes before replying: a caller may write into
+                    // a lane as soon as it hears back, and inotify (Linux)
+                    // doesn't report events from before a watch exists.
                     if is_write {
                         reconcile_watches(&repo, &mut watcher, &mut watched);
                     }
+                    let _ = reply.send(result);
                 }
                 Msg::FilesChanged(paths) => {
                     // Plain git moved HEAD or a branch (a commit, pull or
