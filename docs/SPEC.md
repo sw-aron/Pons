@@ -196,7 +196,7 @@ author; commits fetched from the remote are recorded in lane `(remote)`.
 | | `git` (default) | `local` |
 |---|---|---|
 | Source of truth for trunk | the git remote (e.g. GitHub) | Pons |
-| Landing | fetch, land on the remote's trunk, push; a rejected push means fetch, rebase, retry (3 tries) | lands locally only |
+| Landing | fetch, land on the remote's trunk, push; a rejected push means fetch, rebase, retry (3 tries); with `land_via = "pr"`, lands locally and `pons publish` opens pull requests | lands locally only |
 | `pons fetch` | fast-forwards trunk; unpushed landings are rebased onto new remote commits (lanes and the main checkout are carried along) | fast-forwards trunk only; never rewrites, reports divergence |
 | `pons push` | happens on every land | mirrors trunk when you ask; never forces |
 | Storage | can be a thin cache (later) | full history locally |
@@ -210,6 +210,90 @@ fetches, rebases any local-only landings onto the remote, and pushes. Switching
 to `local` takes whatever the remote has (fast-forward only), then stops
 talking to it. It's safe because change ids are kept in git (header and
 trailers) and every Pons commit is an ordinary git commit.
+
+Under `git` authority, `land_via` in `.pons/config.toml` says how landings
+reach the remote: `push` (the default, above) or `pr` (pull requests, below).
+Switch with `pons authority --land-via push|pr` (MCP: `pons_authority` with
+`land_via`).
+
+## Publishing through pull requests (PR mode)
+
+When the remote's trunk is protected (pull request required, CI must pass,
+squash merges only), Pons can't push trunk. With `land_via = "pr"`:
+
+**Landing is unchanged: instant and local.** `pons land` fetches (best
+effort), lands on local trunk exactly as before (provenance trailers, lanes
+can sync onto it, the daemon's snapshots and undo are untouched) and doesn't
+push. The landing is *unpublished*: it's on local trunk but not on
+`<remote>/<trunk>`. `LandOutcome` says so with `publish_pending: true`.
+
+**`pons publish` sends unpublished landings to GitHub, one at a time, oldest
+first** (one PR per landing keeps every diff exactly one landing):
+
+1. Fetch. Take the oldest unpublished landing L.
+2. No pull request yet: push L's commit to `pons/<lane>-<first 8 of change
+   id>` (force-pushing that branch is fine; trunk is never pushed), then `gh pr
+   create --base <trunk> --head <branch>`. Title: the first line of L's
+   message. Body: the rest of it, which ends with L's trailers (`Pons-Change`,
+   `Pons-Lane`, `Pons-Actor`, `Pons-Thread`, `Pons-Check`). A `Closes #N`
+   line goes before the trailers once lanes can be linked to issues (hook:
+   `linked_issue` in `pons-api`).
+3. L was rebased since its branch was pushed (the remote moved on): push the
+   branch again, which updates the PR and re-runs CI.
+4. Otherwise ask `gh pr view --json state,mergeStateStatus,statusCheckRollup`:
+   - checks running (or none reported yet and GitHub doesn't say `CLEAN`):
+     "waiting on CI";
+   - a check failed: L is marked `checks_failed` with the failed check names
+     and the PR URL, and publishing stops;
+   - all passed: `gh pr merge --squash --subject "<title> (#n)" --body "<body
+     with trailers>" --match-head-commit <sha>`, then delete the branch (Pons
+     deletes it with `git push --delete` rather than `gh --delete-branch`,
+     which also touches local branches and the checkout);
+   - merged outside Pons (on github.com): fine, the next fetch adopts it;
+     closed without merging: L is marked `blocked`.
+5. After a merge, fetch, and go on with the next landing.
+
+Without `--wait`, publish goes as far as it can without waiting on CI (merge,
+adopt, open the next PR) and returns `waiting: true`; run it again later.
+`--wait` polls every `--interval` seconds (default 10) until everything is
+published, something fails, or `--timeout` (default 1800 s) passes.
+`pons publish --status` lists the unpublished landings and their state
+(`unpublished`, `checks_pending`, `checks_failed`, `blocked`, `merged`) without
+contacting GitHub; `pons log --json` has `published`, `publish_state`,
+`pr_url`, `pr_number` and `publish_detail` on every landing. MCP:
+`pons_publish` (`status`, `wait`, `timeout_secs`).
+
+**How provenance survives the squash merge.** GitHub's squash commit S is a
+new commit, so a plain fetch would rebase L onto S and leave an empty
+duplicate. Instead, when fetch finds local-only trunk commits it compares
+them with the remote's new commits: a landing whose `Pons-Change` trailer is
+in S's message (it is, because the squash body is the landing's message), or
+whose tree and base tree equal S's (if someone edited the message on GitHub),
+is *replaced* by S: jj records L as rewritten into S, so lanes and the main
+checkout on L move onto S, later unpublished landings are rebased onto the
+remote's tip, and the landing record keeps its change id, lane and actor with
+`commit_id` updated to S. `pons why` then attributes S's lines to the original
+landing. Only a leading run of landings is matched this way (publishing is
+serial, so that's always the case); anything else is rebased as before.
+
+**Where state lives.** PR numbers, URLs, branches, the last pushed commit and
+the state are kept in `.pons/publish.json`, keyed by change id, not in SQLite,
+so PR mode needs no metadata migration. Whether a landing is unpublished is
+never stored: it's computed from `<remote>/<trunk>..<trunk>`.
+
+**Where it runs.** `gh` runs in the caller's process (like checks), with the
+caller's login; repo changes go through small requests (`publish_status`,
+`publish_branch`, `publish_record`), so the daemon's repo thread never waits
+on GitHub. `gh` missing or not logged in is a clear error. `$PONS_GH`
+overrides which `gh` binary is used.
+
+**Failure handling.** A failed check stops publishing at that landing; later
+landings wait behind it. Re-running CI on GitHub and then `pons publish` picks
+up the new result. A merge GitHub refuses (e.g. a required review) marks the
+landing `blocked` with GitHub's message; run `pons publish` again once it's
+resolved. Not yet handled: fixing a failed landing by landing a follow-up
+(the follow-up queues behind the failed PR); for now fix it on the PR branch
+or with a new landing after removing the failed one by hand.
 
 ## API
 
@@ -732,8 +816,9 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
   - ignored build output is cloned into new lanes, so builds start warm
   - CI (fmt, clippy, tests on macOS and Linux) and `scripts/bench.sh`, run
     weekly against the Linux kernel by `.github/workflows/bench.yml`
-- Later: pull requests on GitHub as an alternative to landing directly,
-  adopting merge commits, and a shared cache for builds that embed absolute
+- Pull requests on GitHub instead of pushing trunk: `land_via = "pr"` and
+  `pons publish` (squash merges, adopted back as the original landings).
+- Later: adopting merge commits, and a shared cache for builds that embed absolute
   paths (Cargo's `target/` mostly rebuilds in a new lane).
 
 **M5: agent controls, then remote and team.**
@@ -860,6 +945,7 @@ against a mock backend, like the desktop app in a browser.
 | 2026-12-01 | The app gets a first-run tour with skippable MCP setup (headless included), auto-update, and stacked "what's new" tours for every version a user missed. |
 | 2026-12-01 | The desktop app checks for updates every minute while running and offers a one-click restart via a toast. |
 | 2026-12-01 | Phone app: React Native with Expo, a remote control over M5's transport; types shared with the desktop through `packages/pons-client`. |
+| 2026-12-01 | PR mode (`land_via = "pr"`): landing stays local; `pons publish` sends one landing per pull request, oldest first, squash-merged once CI passes; fetch replaces the landing with the squash commit (matched by `Pons-Change` trailer, else same tree on the same base) instead of rebasing; PR state lives in `.pons/publish.json` (no migration); `gh` runs in the caller's process. |
 | 2026-12-01 | Lane scopes are enforced at review and land, not snapshot (work is never lost), plus read-only files in the lane and Claude Code permission rules; exclusive scopes are locks with a conservative literal-prefix overlap test; protected paths in trunk's `pons.toml` need a human approval keyed on (tree, parent); agents (by `$PONS_ACTOR`) can't approve, and `pons_approve` needs `confirm_human`. |
 | 2026-12-01 | Checkpoints are jj's commit predecessors (evolution log) of a lane's current change; undo writes the chosen tree as a new snapshot, so undo is itself undoable, and replays onto the current base if the lane was synced since. |
 | 2026-12-01 | Secret scanning runs on added lines only, with hand-written matchers (no regex dependency); findings show `file:line`, kind and a redacted prefix, never the value; waivers per landing (`--allow-secret`) or as path globs in trunk's `pons.toml`. |

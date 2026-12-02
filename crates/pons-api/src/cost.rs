@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use pons_core::Landing;
 use pons_core::runs::{AgentRunRecord, RunTotals};
 use pons_engine::{PonsRepo, Review, WhyOutcome};
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LandingRuns {
     #[serde(flatten)]
-    pub landing: Landing,
+    pub landing: pons_engine::LogEntry,
     /// `null` when no agent run Pons started worked on this change.
     #[serde(default)]
     pub runs: Option<RunTotals>,

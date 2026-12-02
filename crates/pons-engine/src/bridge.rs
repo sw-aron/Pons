@@ -11,6 +11,10 @@
 //!   rebased onto the remote. Under `authority = "local"` Pons is the source
 //!   of truth and the remote is a mirror that only moves when you push.
 //!
+//! - **PR mode.** With `land_via = "pr"`, landing doesn't push; `pons publish`
+//!   squash-merges each landing through a pull request, and fetch swaps the
+//!   remote's squash commit in for the local landing (see `publish.rs`).
+//!
 //! For now this shells out to the git CLI for network operations and
 //! ancestry questions, which is fast and uses the user's git credentials.
 
@@ -27,7 +31,7 @@ use jj_lib::ref_name::{RefName, WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::Repo as _;
 use jj_lib::rewrite::rebase_commit;
 use jj_lib::transaction::Transaction;
-use pons_core::config::Authority;
+use pons_core::config::{Authority, LandVia};
 use pons_core::{Actor, Landing, Provenance};
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +68,9 @@ pub struct RemoteStatus {
     pub ahead: usize,
     /// Commits on the remote's trunk that we don't have.
     pub behind: usize,
+    /// How landings reach the remote under git authority: "push" or "pr".
+    #[serde(default)]
+    pub land_via: LandVia,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +85,20 @@ pub struct FetchOutcome {
     pub conflict: Option<String>,
     #[serde(flatten)]
     pub status: RemoteStatus,
+    /// Local landings the remote now has as squash commits (merged pull
+    /// requests): their commits were replaced, not rebased.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adopted: Vec<AdoptedMerge>,
+}
+
+/// A local landing replaced by its squash-merged counterpart on the remote.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdoptedMerge {
+    pub change_id: String,
+    /// The local commit that was dropped.
+    pub old_commit_id: String,
+    /// The remote's squash commit, now the landing's commit.
+    pub commit_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,6 +436,7 @@ impl PonsRepo {
             remote_commit_id: remote_commit,
             ahead,
             behind,
+            land_via: self.config.borrow().land_via,
         })
     }
 
@@ -446,6 +468,7 @@ impl PonsRepo {
             diverged: false,
             conflict: None,
             status: self.remote_status().await?,
+            adopted: Vec::new(),
         };
         let Some(theirs) = outcome.status.remote_commit_id.clone() else {
             return Ok(outcome);
@@ -472,7 +495,10 @@ impl PonsRepo {
             outcome.fast_forwarded = true;
         } else if self.config.borrow().authority == Authority::Git {
             match self.rebase_trunk_onto(&theirs).await? {
-                Ok(n) => outcome.rebased = n,
+                Ok((n, adopted)) => {
+                    outcome.rebased = n;
+                    outcome.adopted = adopted;
+                }
                 Err(why) => {
                     outcome.diverged = true;
                     outcome.conflict = Some(why);
@@ -487,8 +513,17 @@ impl PonsRepo {
 
     /// Rebase our trunk-only commits onto `onto` (the remote's trunk),
     /// carrying lanes and the main checkout along. Returns how many commits
-    /// moved, or why it couldn't (a conflict) with nothing changed.
-    async fn rebase_trunk_onto(&self, onto: &str) -> Result<std::result::Result<usize, String>> {
+    /// were rebased plus the landings that were replaced by their squash
+    /// commits, or why it couldn't (a conflict) with nothing changed.
+    ///
+    /// A local landing whose squash-merged pull request is on the remote
+    /// (matched by its `Pons-Change` trailer, or by the same tree on the same
+    /// base tree) is not rebased: that would leave an empty duplicate.
+    /// Instead it is replaced by the squash commit, so lanes on it move there.
+    async fn rebase_trunk_onto(
+        &self,
+        onto: &str,
+    ) -> Result<std::result::Result<(usize, Vec<AdoptedMerge>), String>> {
         // Capture unrecorded edits everywhere first; working copies get rewritten below.
         self.snapshot_path(&self.root).await?;
         for lane in self.meta.list_lanes()? {
@@ -507,17 +542,31 @@ impl PonsRepo {
                 "trunk has merge commits the remote doesn't; Pons can't rebase merges yet".into(),
             ));
         }
+        let matched = self.match_squash_merges(&ours, &trunk.id().hex(), onto)?;
+        let rest = &ours[matched.len()..];
         let before: BTreeMap<WorkspaceNameBuf, CommitId> = repo.view().wc_commit_ids().clone();
-        let first = repo
-            .store()
-            .get_commit_async(&cid(&ours[0])?)
-            .await
-            .ctx("reading commit")?;
         let onto_id = cid(onto)?;
         let mut tx = repo.start_transaction();
-        rebase_commit(tx.repo_mut(), first, vec![onto_id.clone()])
-            .await
-            .ctx("rebasing onto the remote")?;
+        if let Some(first) = rest.first() {
+            let first = repo
+                .store()
+                .get_commit_async(&cid(first)?)
+                .await
+                .ctx("reading commit")?;
+            rebase_commit(tx.repo_mut(), first, vec![onto_id.clone()])
+                .await
+                .ctx("rebasing onto the remote")?;
+        }
+        for (i, (old, squash)) in matched.iter().enumerate() {
+            // With nothing left to rebase, whatever sat on the newest adopted
+            // landing (lanes, trunk) moves to the remote's tip.
+            let target = if rest.is_empty() && i + 1 == matched.len() {
+                onto_id.clone()
+            } else {
+                cid(&squash.commit_id)?
+            };
+            tx.repo_mut().set_rewritten_commit(cid(old)?, target);
+        }
         tx.repo_mut()
             .rebase_descendants()
             .await
@@ -533,7 +582,7 @@ impl PonsRepo {
         if chain_has_conflict(&tx, &new_trunk, &onto_id).await? {
             return Ok(Err(format!(
                 "your unpushed landings conflict with new commits on the remote ({} commit(s)); nothing was changed",
-                ours.len()
+                rest.len()
             )));
         }
         let moved = self.move_workspaces(&mut tx, &before).await?;
@@ -559,11 +608,71 @@ impl PonsRepo {
                 .await
                 .ctx("updating working copy")?;
         }
+        let mut adopted = Vec::new();
+        for (old, squash) in matched {
+            self.meta.update_landing_commit(&old, &squash.commit_id)?;
+            self.mark_published(&squash.change_id, &squash.commit_id)?;
+            adopted.push(squash);
+        }
         let new_ids = rev_list(&self.root, &format!("{onto}..{}", new_trunk.hex()))?;
-        for (old, new) in ours.iter().zip(&new_ids) {
+        for (old, new) in rest.iter().zip(&new_ids) {
             self.meta.update_landing_commit(old, new)?;
         }
-        Ok(Ok(ours.len()))
+        // Everyone else's commits on the remote.
+        let theirs = rev_list(&self.root, &format!("{}..{onto}", trunk.id().hex()))?;
+        self.record_git_landings(&theirs, REMOTE_LANE)?;
+        Ok(Ok((rest.len(), adopted)))
+    }
+
+    /// The leading run of `ours` (local-only trunk commits, oldest first)
+    /// that the remote already has as squash commits, paired with them.
+    fn match_squash_merges(
+        &self,
+        ours: &[String],
+        trunk: &str,
+        onto: &str,
+    ) -> Result<Vec<(String, AdoptedMerge)>> {
+        let theirs = rev_list(&self.root, &format!("{trunk}..{onto}"))?;
+        if theirs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_change = BTreeMap::new();
+        let mut by_trees = BTreeMap::new();
+        for id in &theirs {
+            let message = git_output(&self.root, &["show", "-s", "--format=%B", id])?;
+            if let Some(change) = crate::publish::trailer(&message, "Pons-Change") {
+                by_change.entry(change).or_insert_with(|| id.clone());
+            }
+            if let Some(trees) = trees_of(&self.root, id) {
+                by_trees.entry(trees).or_insert_with(|| id.clone());
+            }
+        }
+        let mut matched = Vec::new();
+        for id in ours {
+            let message = git_output(&self.root, &["show", "-s", "--format=%B", id])?;
+            let change = match self.meta.landing_for_commit(id)? {
+                Some(l) => Some(l.change_id),
+                None => crate::publish::trailer(&message, "Pons-Change"),
+            };
+            let squash = change
+                .as_ref()
+                .and_then(|c| by_change.get(c))
+                .or_else(|| trees_of(&self.root, id).and_then(|t| by_trees.get(&t)));
+            match squash {
+                Some(squash) => matched.push((
+                    id.clone(),
+                    AdoptedMerge {
+                        change_id: change.unwrap_or_else(|| id.clone()),
+                        old_commit_id: id.clone(),
+                        commit_id: squash.clone(),
+                    },
+                )),
+                // Only a leading run can be swapped in; later landings are
+                // rebased as usual.
+                None => break,
+            }
+        }
+        Ok(matched)
     }
 
     /// After a rewrite, point each moved workspace's git HEAD at its new
@@ -654,6 +763,11 @@ impl PonsRepo {
         })
     }
 
+    /// Whether landing should push trunk (git authority, push mode).
+    pub(crate) fn pushes_on_land(&self) -> bool {
+        self.config.borrow().land_via == LandVia::Push
+    }
+
     /// Whether landing should talk to the remote.
     pub(crate) fn syncs_with_remote(&self) -> bool {
         self.config.borrow().authority == Authority::Git && self.remote().is_some()
@@ -665,6 +779,20 @@ impl PonsRepo {
         authority: Option<Authority>,
         remote: Option<String>,
     ) -> Result<RemoteStatus> {
+        self.set_authority_with(authority, remote, None).await
+    }
+
+    /// Like [`set_authority`](Self::set_authority), and also switch how
+    /// landings reach the remote: pushing trunk, or pull requests.
+    pub async fn set_authority_with(
+        &self,
+        authority: Option<Authority>,
+        remote: Option<String>,
+        land_via: Option<LandVia>,
+    ) -> Result<RemoteStatus> {
+        if let Some(land_via) = land_via {
+            self.update_config(|c| c.land_via = land_via)?;
+        }
         if let Some(remote) = remote {
             git_output(&self.root, &["remote", "get-url", &remote])
                 .map_err(|_| Error::Invalid(format!("no git remote named {remote:?}")))?;
@@ -681,7 +809,7 @@ impl PonsRepo {
                         "switched to git authority, but trunk couldn't be lined up with the remote: {conflict}"
                     )));
                 }
-                if fetched.status.ahead > 0 {
+                if fetched.status.ahead > 0 && self.config.borrow().land_via == LandVia::Push {
                     self.push().await?;
                 }
             }
@@ -786,7 +914,7 @@ fn count(root: &Path, range: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn remote_trunk(root: &Path, remote: &str, trunk: &str) -> Option<String> {
+pub(crate) fn remote_trunk(root: &Path, remote: &str, trunk: &str) -> Option<String> {
     git_output(
         root,
         &[
@@ -799,6 +927,22 @@ fn remote_trunk(root: &Path, remote: &str, trunk: &str) -> Option<String> {
     .ok()
     .map(|s| s.trim().to_owned())
     .filter(|s| !s.is_empty())
+}
+
+/// A commit's tree and its first parent's tree, for recognizing a squash
+/// commit that has exactly a landing's changes on the same base.
+fn trees_of(root: &Path, id: &str) -> Option<(String, String)> {
+    let out = git_output(
+        root,
+        &[
+            "rev-parse",
+            &format!("{id}^{{tree}}"),
+            &format!("{id}^^{{tree}}"),
+        ],
+    )
+    .ok()?;
+    let mut lines = out.lines();
+    Some((lines.next()?.to_owned(), lines.next()?.to_owned()))
 }
 
 /// The branch git HEAD is attached to, or None when detached.

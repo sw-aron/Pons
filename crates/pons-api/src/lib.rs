@@ -14,6 +14,7 @@ mod agents;
 mod ask;
 mod cost;
 mod fix;
+mod publish;
 mod queue;
 
 use std::path::{Path, PathBuf};
@@ -26,6 +27,10 @@ pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, 
 pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
 pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
 pub use queue::{QueueLaneResult, QueueRun, queue_run};
+
+pub use publish::{
+    PublishAction, PublishOptions, PublishOutcome, pr_text, publish, publish_status,
+};
 
 use pons_core::{Actor, CheckResult, Provenance};
 use pons_engine::{CheckPlan, PonsRepo, TestOutcome};
@@ -131,6 +136,24 @@ pub enum Request {
     Authority {
         set: Option<pons_core::config::Authority>,
         remote: Option<String>,
+        /// How landings reach the remote: push trunk, or pull requests.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        land_via: Option<pons_core::config::LandVia>,
+    },
+    /// PR mode: landings on local trunk the remote doesn't have yet, oldest
+    /// first, with their pull request state. `fetch` fetches first (which
+    /// also adopts squash-merged pull requests). Clients normally use
+    /// [`publish`] or [`publish_status`].
+    PublishStatus {
+        #[serde(default)]
+        fetch: bool,
+    },
+    /// PR mode: push the oldest unpublished landing to its `pons/...` branch.
+    PublishBranch { change_id: String },
+    /// PR mode: remember (or forget, with `pr: None`) a landing's pull request.
+    PublishRecord {
+        change_id: String,
+        pr: Option<pons_engine::PrRecord>,
     },
     /// Show or change copy-on-write lanes: whether new lanes are clones of
     /// the main checkout, and which top-level folders to leave out.
@@ -196,6 +219,7 @@ impl Request {
                 | Request::Why { .. }
                 | Request::Review { .. }
                 | Request::Files { .. }
+                | Request::PublishStatus { fetch: false }
                 | Request::LaneScope {
                     set: None,
                     clear: false,
@@ -343,10 +367,10 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::QueueFail { lane, reason } => json(repo.queue_fail(&lane, &reason).map_err(err)?),
         Request::Log { limit } => {
             agents::sync_runs(repo);
-            let landings = repo.recent_landings(limit).map_err(err)?;
+            let landings = repo.log(limit).await.map_err(err)?;
             let mut out = Vec::with_capacity(landings.len());
             for landing in landings {
-                let runs = repo.run_totals(&landing.change_id).map_err(err)?;
+                let runs = repo.run_totals(&landing.landing.change_id).map_err(err)?;
                 out.push(LandingRuns { landing, runs });
             }
             json(out)
@@ -383,8 +407,22 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::Adopt => json(repo.adopt().await.map_err(err)?),
         Request::Fetch => json(repo.fetch().await.map_err(err)?),
         Request::Push => json(repo.push().await.map_err(err)?),
-        Request::Authority { set, remote } => {
-            json(repo.set_authority(set, remote).await.map_err(err)?)
+        Request::Authority {
+            set,
+            remote,
+            land_via,
+        } => json(
+            repo.set_authority_with(set, remote, land_via)
+                .await
+                .map_err(err)?,
+        ),
+        Request::PublishStatus { fetch } => json(repo.publish_status(fetch).await.map_err(err)?),
+        Request::PublishBranch { change_id } => {
+            json(repo.publish_branch(&change_id).await.map_err(err)?)
+        }
+        Request::PublishRecord { change_id, pr } => {
+            repo.record_pr(&change_id, pr).map_err(err)?;
+            json(serde_json::json!({ "recorded": change_id }))
         }
         Request::LaneClone { set, skip } => {
             let config = repo.set_lane_clone(set, skip).map_err(err)?;

@@ -15,6 +15,7 @@ pub use cow::enabled as cow_enabled;
 mod error;
 mod inspect;
 mod notes;
+mod publish;
 mod queue;
 mod repo;
 mod runs;
@@ -23,10 +24,13 @@ mod secrets;
 mod settings;
 mod undo;
 
-pub use bridge::{AdoptOutcome, FetchOutcome, PushOutcome, RemoteStatus};
+pub use bridge::{AdoptOutcome, AdoptedMerge, FetchOutcome, PushOutcome, RemoteStatus};
 pub use checks::{CheckPlan, TestOutcome, discard_plan, run_checks};
 pub use error::{Error, Result};
 pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};
+pub use publish::{
+    BranchPush, LogEntry, PrRecord, PublishState, PublishStatus, UnpublishedLanding, pr_branch,
+};
 pub use repo::{
     FileChange, LandOptions, LandOutcome, LaneView, PonsRepo, SnapshotOutcome, SyncOutcome,
     find_root,

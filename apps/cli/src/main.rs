@@ -239,12 +239,42 @@ enum Command {
     /// git: the remote (e.g. GitHub) is the source of truth; landing fetches
     /// first and pushes after. local: Pons is the source of truth; the remote
     /// is a mirror that moves when you `pons push`.
+    ///
+    /// --land-via pr: under git authority, landing stays local (instant, and
+    /// lanes can sync onto it) and `pons publish` sends each landing to the
+    /// remote through a pull request with a squash merge, for protected
+    /// branches. --land-via push (the default) pushes trunk on every land.
     Authority {
         #[arg(value_enum)]
         set: Option<AuthorityArg>,
         /// Which git remote to sync with (default: origin).
         #[arg(long)]
         remote: Option<String>,
+        /// How landings reach the remote: push trunk, or pull requests.
+        #[arg(long, value_enum)]
+        land_via: Option<LandViaArg>,
+    },
+    /// Publish local landings through pull requests (`--land-via pr`).
+    ///
+    /// One landing at a time, oldest first: push it to a `pons/<lane>-<change>`
+    /// branch, open a pull request (`gh pr create`), and once its checks pass,
+    /// squash-merge it. The squash commit replaces the local landing on
+    /// trunk (same change id and provenance), and the next landing is
+    /// rebased onto it. Without --wait, goes as far as it can without
+    /// waiting on CI; run it again later. Needs the GitHub CLI (`gh`).
+    Publish {
+        /// Keep polling CI until everything is published or something fails.
+        #[arg(long, conflicts_with = "status")]
+        wait: bool,
+        /// With --wait: give up after this many seconds.
+        #[arg(long, default_value_t = 1800, value_name = "SECS")]
+        timeout: u64,
+        /// With --wait: seconds between polls.
+        #[arg(long, default_value_t = 10, value_name = "SECS")]
+        interval: u64,
+        /// Only show what's waiting to be published (doesn't contact GitHub).
+        #[arg(long)]
+        status: bool,
     },
     /// Show or change copy-on-write lanes.
     ///
@@ -350,6 +380,12 @@ enum QueueCommand {
 enum OnOff {
     On,
     Off,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum LandViaArg {
+    Push,
+    Pr,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -901,14 +937,55 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             })
         }
-        Command::Authority { set, remote } => {
+        Command::Authority {
+            set,
+            remote,
+            land_via,
+        } => {
             let set = set.map(|a| match a {
                 AuthorityArg::Git => pons_core::config::Authority::Git,
                 AuthorityArg::Local => pons_core::config::Authority::Local,
             });
-            let status: pons_engine::RemoteStatus =
-                call(&cwd, Request::Authority { set, remote }).await?;
+            let land_via = land_via.map(|v| match v {
+                LandViaArg::Push => pons_core::config::LandVia::Push,
+                LandViaArg::Pr => pons_core::config::LandVia::Pr,
+            });
+            let status: pons_engine::RemoteStatus = call(
+                &cwd,
+                Request::Authority {
+                    set,
+                    remote,
+                    land_via,
+                },
+            )
+            .await?;
             out.print(&status, || render_remote(&status))
+        }
+        Command::Publish { status: true, .. } => {
+            let status = pons_api::publish_status(&cwd)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&status, || render_publish_status(&status))
+        }
+        Command::Publish {
+            wait,
+            timeout,
+            interval,
+            status: false,
+        } => {
+            let options = pons_api::PublishOptions {
+                wait,
+                timeout_secs: timeout,
+                interval_secs: interval,
+            };
+            let outcome = pons_api::publish(&cwd, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&outcome, || render_publish(&outcome))?;
+            if outcome.failed.is_some() || outcome.timed_out {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Command::LaneClone { set, skip } => {
             let set = set.map(|v| matches!(v, OnOff::On));
@@ -1183,7 +1260,87 @@ fn render_landed(landed: &LandOutcome) -> String {
     if let Some(err) = &landed.push_error {
         text.push_str(&format!("\n  NOT pushed: {err}"));
     }
+    if landed.publish_pending {
+        text.push_str("\n  not published yet: `pons publish` opens its pull request");
+    }
     text
+}
+
+fn render_publish_state(l: &pons_engine::UnpublishedLanding) -> String {
+    let mut state = match l.state {
+        pons_engine::PublishState::Unpublished => "no pull request yet".to_owned(),
+        pons_engine::PublishState::ChecksPending => "waiting on CI".to_owned(),
+        pons_engine::PublishState::ChecksFailed => "FAILED".to_owned(),
+        pons_engine::PublishState::Blocked => "BLOCKED".to_owned(),
+        pons_engine::PublishState::Merged => "merged".to_owned(),
+    };
+    if let Some(pr) = &l.pr {
+        state.push_str(&format!(" (#{} {})", pr.number, pr.url));
+        if let Some(detail) = &pr.detail {
+            state.push_str(&format!("\n      {detail}"));
+        }
+    }
+    state
+}
+
+fn render_publish_status(s: &pons_engine::PublishStatus) -> String {
+    if s.landings.is_empty() {
+        return format!(
+            "Nothing to publish: {} has every landing on {}.",
+            s.remote.as_deref().unwrap_or("the remote"),
+            s.trunk
+        );
+    }
+    let mut out = format!(
+        "{} landing(s) to publish, oldest first:\n",
+        s.landings.len()
+    );
+    for l in &s.landings {
+        out.push_str(&format!(
+            "  {}  [{}] {}\n      {}\n",
+            short(&l.commit_id),
+            l.lane,
+            first_line(&l.intent),
+            render_publish_state(l)
+        ));
+    }
+    if s.land_via != pons_core::config::LandVia::Pr {
+        out.push_str("(this repo pushes on land; `pons authority --land-via pr` switches to pull requests)\n");
+    }
+    out.trim_end().to_owned()
+}
+
+fn render_publish(o: &pons_api::PublishOutcome) -> String {
+    let mut out = String::new();
+    for a in &o.actions {
+        let what = match a.action.as_str() {
+            "opened_pr" => "opened pull request",
+            "pushed_branch" => "updated pull request",
+            "checks_pending" => "waiting on CI for",
+            "checks_failed" => "checks failed on",
+            "blocked" => "blocked:",
+            "merged" => "squash-merged",
+            other => other,
+        };
+        out.push_str(&format!(
+            "{what} {} (change {})\n",
+            a.pr_url.as_deref().unwrap_or(""),
+            short(&a.change_id)
+        ));
+    }
+    if o.done {
+        out.push_str("Everything is published.");
+    } else if let Some(failed) = &o.failed {
+        out.push_str(&format!("Stopped: {failed}"));
+    } else if o.timed_out {
+        out.push_str("Gave up waiting on CI; run `pons publish` again later.");
+    } else if o.waiting {
+        out.push_str("Waiting on CI; run `pons publish` again later, or `pons publish --wait`.");
+    }
+    if !o.done {
+        out.push_str(&format!("\n\n{}", render_publish_status(&o.status)));
+    }
+    out.trim().to_owned()
 }
 
 fn render_remote(s: &pons_engine::RemoteStatus) -> String {
@@ -1203,11 +1360,15 @@ fn render_remote(s: &pons_engine::RemoteStatus) -> String {
             (a, b) => format!("{r}, diverged ({a} ahead, {b} behind)"),
         },
     };
-    format!(
+    let mut text = format!(
         "authority: {who}\nremote:    {remote}\ntrunk:     {} at {}",
         s.trunk,
         short(&s.trunk_commit_id)
-    )
+    );
+    if s.land_via == pons_core::config::LandVia::Pr {
+        text.push_str("\nlanding:   local; `pons publish` sends landings through pull requests");
+    }
+    text
 }
 
 fn render_why(with_runs: &pons_api::WhyRuns, one_line: bool) -> String {
@@ -1517,11 +1678,23 @@ fn render_log(landings: &[pons_api::LandingRuns]) -> String {
             let l = &with_runs.landing;
             let mut line = format!(
                 "{}  {}  [{}] {}",
-                short(&l.commit_id),
-                l.provenance.actor,
-                l.lane,
-                first_line(&l.intent)
+                short(&l.landing.commit_id),
+                l.landing.provenance.actor,
+                l.landing.lane,
+                first_line(&l.landing.intent)
             );
+            match (l.publish_state, &l.pr_url) {
+                (Some(pons_engine::PublishState::Merged), Some(url)) => {
+                    line.push_str(&format!("\n              pr: {url}"));
+                }
+                (Some(state), url) => line.push_str(&format!(
+                    "\n              unpublished: {}{}",
+                    state.as_str(),
+                    url.as_ref().map(|u| format!(" {u}")).unwrap_or_default()
+                )),
+                _ => {}
+            }
+            let l = &l.landing;
             if let Some(thread) = &l.provenance.thread {
                 line.push_str(&format!("\n              thread: {thread}"));
             }
@@ -1807,6 +1980,7 @@ mod tests {
             ("fetch", "pons_fetch"),
             ("push", "pons_push"),
             ("authority", "pons_authority"),
+            ("publish", "pons_publish"),
             ("lane-clone", "pons_lane_clone"),
             ("agent start", "pons_agent_start"),
             ("agent list", "pons_agents"),

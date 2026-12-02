@@ -159,6 +159,7 @@ fn agent_workflow_over_mcp() {
             "pons_lanes",
             "pons_log",
             "pons_note",
+            "pons_publish",
             "pons_push",
             "pons_queue_add",
             "pons_queue_list",
