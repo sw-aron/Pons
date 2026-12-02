@@ -162,9 +162,11 @@ a { color: var(--acc-text); text-decoration: none; }
 .btn:disabled { opacity: 0.45; }
 .btn.primary { background: var(--acc); border-color: var(--acc); color: var(--on-acc); }
 .btn.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--acc); }
-.btn.ghost { border-color: transparent; background: none; color: var(--text-2); }
-.btn.ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 .btn.small { height: 24px; padding: 0 8px; font-size: 12px; }
+/* The second button style: text only, no box. Underlines on hover. */
+.btn.ghost,
+.btn.ghost.small { border-color: transparent; background: none; padding: 0; color: var(--text-2); border-radius: 0; }
+.btn.ghost:hover:not(:disabled) { background: none; color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 .icon-btn {
   display: inline-grid;
   place-items: center;
@@ -470,7 +472,10 @@ table.plain tr:last-child td { border-bottom: 0; }
   outline: none;
   transition: top 0.18s ease, left 0.18s ease;
 }
-.tour-title { margin: 0 0 6px; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+.tour-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; }
+.tour-title { flex: 1; min-width: 0; margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+.tour-count { flex: none; }
+.tour-drag { position: fixed; top: 0; left: 0; right: 0; height: 46px; z-index: 1; }
 .tour-text { margin: 0; line-height: 1.5; color: var(--text-2); }
 .tour-text code, .tour-panel code, .whatsnew-item code { background: var(--bg-raised); border-radius: 4px; padding: 0 4px; }
 .tour-missing { margin-top: 8px; }
