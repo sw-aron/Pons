@@ -15,6 +15,26 @@ spec in the same change when you change behavior or make a design decision.
 Callers outside `pons-engine` must not use jj-lib directly. Go through
 `PonsRepo`, so the storage underneath can be swapped later.
 
+## Workflow
+
+Work is tracked in GitHub Issues (https://github.com/sw-aron/Pons/issues).
+
+- **Issue first.** Every change starts from an issue. Labels say priority
+  (`P0: critical` to `P3: low`), type (`type: feature|bug|perf|ux|chore`) and
+  area (`area: engine|cli-mcp|daemon|desktop|mobile|cloud|agents`); milestones
+  group them. Add `status: in progress` when you start, `status: blocked` when
+  stuck, `needs: owner` for anything that needs the repo owner (settings,
+  accounts, signing keys, secrets).
+- **One branch per issue**, named `<issue number>-<short-slug>`, e.g.
+  `10-pr-mode`. Never commit to `main` directly.
+- **Pull request** titled like the change, body starting with `Closes #<n>`.
+  CI (fmt, clippy, tests on macOS and Linux) must pass.
+- **Squash merge** only, so `main` has one commit per issue. The squash
+  message is the PR title and body; keep them clean. Head branches are
+  deleted after merging.
+- UI polish ideas go in as `type: ux` + `area: desktop` issues (they used to
+  live in `apps/desktop/FIXES.md`).
+
 ## Rules
 
 - **Everything a user can do in Pons must also be an MCP tool** (baseline rule).

@@ -1,5 +1,9 @@
 # Client fixes
 
+> Moved to GitHub Issues: label `type: ux` + `area: desktop`
+> (https://github.com/sw-aron/Pons/issues?q=label%3A%22type%3A+ux%22).
+> This file is kept for history; add new items as issues.
+
 The list of fixes for the Pons app, from hands-on testing. Newest at the top.
 Check an item off when it ships.
 
