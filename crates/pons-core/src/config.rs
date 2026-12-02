@@ -31,6 +31,15 @@ pub struct RepoConfig {
     /// The git remote trunk syncs with. Defaults to `origin` when it exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    /// Create lanes as copy-on-write clones of the main checkout where the
+    /// filesystem supports it (APFS, btrfs, XFS). `PONS_COW=off` overrides.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub lane_clone: bool,
+    /// Top-level folders of the main checkout not to clone into new lanes
+    /// (e.g. a huge `target`). Everything else, ignored build output
+    /// included, is cloned copy-on-write so lanes start warm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lane_clone_skip: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +58,14 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 impl RepoConfig {
     pub fn new(repo_id: String, trunk: String) -> Self {
         Self {
@@ -58,6 +75,8 @@ impl RepoConfig {
             lanes_dir: None,
             repo_id,
             remote: None,
+            lane_clone: true,
+            lane_clone_skip: Vec::new(),
         }
     }
 

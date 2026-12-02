@@ -1,0 +1,64 @@
+name: Bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: Repo to benchmark on
+        default: https://github.com/torvalds/linux.git
+      depth:
+        description: Clone depth (0 for a full clone)
+        default: "1"
+  schedule:
+    - cron: "17 4 * * 1"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: bench (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Configure git
+        run: |
+          git config --global user.name "pons-bench"
+          git config --global user.email "bench@example.invalid"
+          git config --global init.defaultBranch main
+
+      - name: Build pons (release)
+        run: cargo build --release -p pons-cli
+
+      - name: Run the benchmark
+        env:
+          REPO_URL: ${{ inputs.repo_url || 'https://github.com/torvalds/linux.git' }}
+          DEPTH: ${{ inputs.depth || '1' }}
+          PONS: ${{ github.workspace }}/target/release/pons
+          WORK: ${{ runner.temp }}/pons-bench
+        run: |
+          {
+            if [ "$RUNNER_OS" = Linux ]; then
+              echo "> ext4 has no copy-on-write clones here, so expect the full-checkout fallback: lane creation will be slower than the target and each lane will use real disk. macOS (APFS) exercises the clone path."
+              echo
+            fi
+            scripts/bench.sh
+          } | tee "$RUNNER_TEMP/bench.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ runner.os }}
+          path: ${{ runner.temp }}/pons-bench/bench.json
+          if-no-files-found: warn

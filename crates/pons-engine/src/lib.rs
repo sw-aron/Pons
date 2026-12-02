@@ -10,6 +10,8 @@
 
 mod bridge;
 mod checks;
+mod cow;
+pub use cow::enabled as cow_enabled;
 mod error;
 mod inspect;
 mod repo;

@@ -92,6 +92,23 @@ pub enum Request {
         set: Option<pons_core::config::Authority>,
         remote: Option<String>,
     },
+    /// Show or change copy-on-write lanes: whether new lanes are clones of
+    /// the main checkout, and which top-level folders to leave out.
+    LaneClone {
+        set: Option<bool>,
+        skip: Option<Vec<String>>,
+    },
+}
+
+/// Result of [`Request::LaneClone`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaneCloneSettings {
+    /// The repo setting.
+    pub enabled: bool,
+    /// Top-level folders left out of clones.
+    pub skip: Vec<String>,
+    /// `PONS_COW=off` is set in the process that answered, overriding `enabled`.
+    pub env_off: bool,
 }
 
 impl Request {
@@ -178,6 +195,14 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::Push => json(repo.push().await.map_err(err)?),
         Request::Authority { set, remote } => {
             json(repo.set_authority(set, remote).await.map_err(err)?)
+        }
+        Request::LaneClone { set, skip } => {
+            let config = repo.set_lane_clone(set, skip).map_err(err)?;
+            json(LaneCloneSettings {
+                enabled: config.lane_clone,
+                skip: config.lane_clone_skip,
+                env_off: !pons_engine::cow_enabled(),
+            })
         }
         Request::CheckDiscard { plan } => {
             pons_engine::discard_plan(&plan);

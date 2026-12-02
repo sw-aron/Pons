@@ -143,6 +143,20 @@ enum Command {
         #[arg(long)]
         remote: Option<String>,
     },
+    /// Show or change copy-on-write lanes.
+    ///
+    /// When on (the default), a new lane is an instant clone of the main
+    /// checkout on filesystems that support it (APFS, btrfs, XFS): almost no
+    /// time or disk, and ignored build output comes along so builds start
+    /// warm. Elsewhere lanes get a normal checkout. `PONS_COW=off` overrides.
+    LaneClone {
+        #[arg(value_enum)]
+        set: Option<OnOff>,
+        /// Top-level folders to leave out of clones, comma separated
+        /// (e.g. `target`). Pass an empty string to clear.
+        #[arg(long)]
+        skip: Option<String>,
+    },
     /// Start coding agents in their own lanes and watch them work.
     #[command(subcommand)]
     Agent(AgentCommand),
@@ -182,6 +196,12 @@ enum LaneCommand {
     },
     /// Remove a lane and delete its working copy.
     Rm { name: String },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -586,6 +606,31 @@ async fn run(cli: Cli) -> Result<()> {
             let status: pons_engine::RemoteStatus =
                 call(&cwd, Request::Authority { set, remote }).await?;
             out.print(&status, || render_remote(&status))
+        }
+        Command::LaneClone { set, skip } => {
+            let set = set.map(|v| matches!(v, OnOff::On));
+            let skip = skip.map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            });
+            let s: pons_api::LaneCloneSettings =
+                call(&cwd, Request::LaneClone { set, skip }).await?;
+            out.print(&s, || {
+                let mut text = format!(
+                    "copy-on-write lanes: {}",
+                    if s.enabled { "on" } else { "off" }
+                );
+                if s.env_off {
+                    text.push_str(" (but PONS_COW=off is set, so lanes get a full checkout)");
+                }
+                if !s.skip.is_empty() {
+                    text.push_str(&format!("\nleft out of clones: {}", s.skip.join(", ")));
+                }
+                text
+            })
         }
         Command::Mcp => mcp::serve(cwd).await,
         Command::Daemon(DaemonCommand::Install) => {
@@ -1081,6 +1126,7 @@ mod tests {
             ("fetch", "pons_fetch"),
             ("push", "pons_push"),
             ("authority", "pons_authority"),
+            ("lane-clone", "pons_lane_clone"),
             ("agent start", "pons_agent_start"),
             ("agent list", "pons_agents"),
             ("agent log", "pons_agent_log"),

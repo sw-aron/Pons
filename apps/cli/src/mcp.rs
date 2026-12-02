@@ -138,6 +138,16 @@ pub struct AgentListArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct LaneCloneArgs {
+    /// true to make new lanes copy-on-write clones of the main checkout, false for full checkouts. Omit to just show.
+    pub enabled: Option<bool>,
+    /// Top-level folders to leave out of clones (e.g. ["target"]). Omit to keep; [] clears.
+    pub skip: Option<Vec<String>>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AuthorityArgs {
     /// "git" (the remote is the source of truth) or "local" (Pons is). Omit to just show the status.
     pub set: Option<String>,
@@ -501,6 +511,25 @@ or \"local\" (Pons is; the remote is a mirror updated by pons_push). Also shows 
             Request::Authority {
                 set,
                 remote: args.remote,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Show or change copy-on-write lanes. When enabled (the default), new lanes are instant clones of the main checkout \
+on APFS/btrfs/XFS, including ignored build output so builds start warm; other filesystems get a normal checkout. \
+`skip` lists top-level folders to leave out of clones."
+    )]
+    async fn pons_lane_clone(
+        &self,
+        Parameters(args): Parameters<LaneCloneArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::LaneClone {
+                set: args.enabled,
+                skip: args.skip,
             },
         )
         .await

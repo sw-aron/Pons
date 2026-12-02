@@ -124,7 +124,12 @@ fn run(
                 Msg::FilesChanged(paths) => {
                     // Plain git moved HEAD or a branch (a commit, pull or
                     // checkout in the main checkout): bring it onto trunk.
-                    if paths.iter().any(|p| moves_git_refs(p, &root)) {
+                    // Also before snapshotting the main checkout, which would
+                    // otherwise adopt the same commits without saying so.
+                    let affected = affected_workspaces(&paths, &watched);
+                    if paths.iter().any(|p| moves_git_refs(p, &root))
+                        || affected.iter().any(Option::is_none)
+                    {
                         match repo.adopt().await {
                             Ok(a) if !a.adopted.is_empty() => log(&format!(
                                 "{}: adopted {} git commit(s) onto trunk",
@@ -145,7 +150,7 @@ fn run(
                             )),
                         }
                     }
-                    for lane in affected_workspaces(&paths, &watched) {
+                    for lane in affected {
                         match repo.snapshot(lane.as_deref()).await {
                             Ok(outcome) if outcome.changed => log(&format!(
                                 "{}: snapshotted {}",

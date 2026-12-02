@@ -116,7 +116,7 @@ Five layers, each with one job:
 | 2. Trees (snapshots of the repo) | git trees | own trees behind the same jj-lib `Backend` trait |
 | 3. Metadata (lanes, intent, provenance, landings) | SQLite at `.pons/pons.db` | Postgres for the cloud tier |
 | 4. Derived data (blame, history, "why") | computed on demand | cached, incremental indexes (milestone 3) |
-| 5. Working copies | one directory per lane under `~/.pons/lanes/<repo id>/`, each also a git worktree | copy-on-write clones, then a virtual filesystem |
+| 5. Working copies | one directory per lane under `~/.pons/lanes/<repo id>/`, each also a git worktree; created as copy-on-write clones of the main checkout where the filesystem allows (M4) | a virtual filesystem |
 
 Why jj-lib: it already provides stable change ids, an operation log with undo,
 first-class conflicts, multiple workspaces on one repo, and a git backend. Its
@@ -382,6 +382,29 @@ Pons supplies what that needs:
 - provenance recording which model did each unit, and in which thread
 - testing agents as independent reviewers
 
+## Copy-on-write lanes (M4)
+
+A new lane is a clone of the main checkout, not a fresh checkout:
+
+1. Snapshot the main checkout, so jj's stat cache (`.jj/working_copy/tree_state`,
+   which records each file's size and mtime) matches the disk.
+2. Clone every top-level entry except `.git`, `.jj`, `.pons`, folders listed in
+   `lane_clone_skip`, and any folder containing the lanes directory. macOS uses
+   one `clonefile(2)` per entry (APFS clones whole directory trees); Linux uses
+   the `FICLONE` ioctl per file (btrfs, XFS, bcachefs). Timestamps are kept.
+3. Copy the stat cache, so the lane believes it has the main checkout's tree.
+4. Check out trunk: jj rewrites only what differs, which is the main
+   checkout's own unlanded edits.
+5. Snapshot the lane. Anything that changed in the main checkout between steps
+   1 and 2 shows up as a difference, and trunk's version is checked out again.
+   This step is what makes the clone safe, so it is never skipped.
+
+Ignored files (`node_modules`, `target/`, other build output) are cloned too, so
+a new lane starts with a warm build at no disk cost. That is the "shared build
+cache" for now. Filesystems without reflinks (ext4, tmpfs, network mounts) fall
+back to a normal checkout. `pons lane-clone on|off [--skip a,b]` changes the
+setting; `PONS_COW=off` overrides it for one process.
+
 ## Scale targets
 
 The benchmark repo is the Linux kernel (about 90k files, about 1.3M commits).
@@ -439,22 +462,43 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
   - landing fetches and pushes under git authority
   - lanes are carried along when trunk is rebased
   - remote status, Fetch and Push in the app
-- Part 2, scale:
-  - copy-on-write lanes (APFS `clonefile`, Linux reflinks)
-  - shared build caches across lanes
-  - the Linux-kernel benchmark in CI
-- Later: pull requests on GitHub as an alternative to landing directly, and
-  adopting merge commits.
+- Part 2, scale (done):
+  - copy-on-write lanes (see "Copy-on-write lanes"), with `pons lane-clone`
+  - ignored build output is cloned into new lanes, so builds start warm
+  - CI (fmt, clippy, tests on macOS and Linux) and `scripts/bench.sh`, run
+    weekly against the Linux kernel by `.github/workflows/bench.yml`
+- Later: pull requests on GitHub as an alternative to landing directly,
+  adopting merge commits, and a shared cache for builds that embed absolute
+  paths (Cargo's `target/` mostly rebuilds in a new lane).
 
-**M5: remote and team.** An authenticated remote transport for the daemon
-(Cloudflare Tunnel plus Access first, end-to-end encryption after; Tailscale as
-an alternative), the cloud tier (`apps/cloud`, same API, local daemons act as
-caches), Terraform, and per-user and per-agent permissions.
+**M5: agent controls, then remote and team.**
+- Part 1, agent controls (all approved 2026-12-01):
+  - lane scopes: which paths a lane may change, enforced at snapshot and land,
+    made read-only in the lane, and passed to the agents Pons starts (Claude
+    Code permission rules, Codex sandbox)
+  - exclusive scopes act as locks between lanes
+  - protected paths that always need a human to approve
+  - a landing queue: lanes land one at a time (sync, test, land, next)
+  - checkpoints and undo: rewind a lane to an earlier snapshot
+  - secret scanning at land
+  - cost per lane: tokens, cost and time of each agent run, kept with the
+    provenance
+  - auto-fix lanes: on failed checks, start a fixer agent with the output
+  - handoff notes: an agent leaves what's done and what's next; `review`
+    shows it first
+  - semantic `why`: ask a question about code, answered from changes,
+    intents, conversations and checks
+- Part 2, remote and team: an authenticated remote transport for the daemon
+  (Cloudflare Tunnel plus Access first, end-to-end encryption after; Tailscale
+  as an alternative), the cloud tier (`apps/cloud`, same API, local daemons
+  act as caches), Terraform, and per-user permissions.
 
 **M6: shared assets and cross-project changes.** A library of MCP servers,
 skills, rules, tools, agent definitions and secret references, inherited by
-projects with per-repo overrides. Multi-repo changes that are reviewed and
-landed together.
+projects with per-repo overrides. A secrets broker: agents get references, and
+Pons injects the values at run time, so keys never land in a lane, log or
+transcript, and one agent's access can be revoked alone. Multi-repo changes
+that are reviewed and landed together.
 
 **M7 and beyond: the Pons app.** The editor, git client and agent app in one,
 with flowform-style orchestration, replacing VS Code, GitHub Desktop and T3
@@ -472,7 +516,10 @@ An early version exists already (started alongside M3):
 
 Its look is two colors (gray and blue) and mimics T3 Code until a custom
 design pass. Editing files, chat with agents, and sharing assets between
-projects come later.
+projects come later, along with desktop notifications (an agent finished, a
+check failed, a lane is ready) and lane previews (run a lane's dev server on
+its own port to try a change before landing). Open UI fixes are listed in
+`apps/desktop/FIXES.md`.
 
 ## Decisions log
 
@@ -496,3 +543,5 @@ projects come later.
 | 2026-12-01 | Checks are configured in a tracked `pons.toml`; trunk's copy gates landing; results are keyed on (tree, parent). |
 | 2026-12-01 | Checks run in the caller's process, not the daemon, so long checks never block the repo. |
 | 2026-12-01 | The Pons app (M7) is built with Tauri: a Rust backend linking the Pons crates, and a React + TypeScript frontend. |
+| 2026-12-01 | Lanes are copy-on-write clones of the main checkout, including ignored build output, with jj's stat cache copied and a verifying snapshot; full checkout where reflinks aren't available. |
+| 2026-12-01 | Twelve agent-workflow features approved for M5 to M7: lane scopes and locks, protected paths, landing queue, undo, secret scanning, cost per lane, auto-fix lanes, handoff notes, semantic `why`, secrets broker, notifications, lane previews. |

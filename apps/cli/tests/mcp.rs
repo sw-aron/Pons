@@ -147,6 +147,7 @@ fn agent_workflow_over_mcp() {
             "pons_files",
             "pons_init",
             "pons_land",
+            "pons_lane_clone",
             "pons_lane_describe",
             "pons_lane_new",
             "pons_lane_rm",

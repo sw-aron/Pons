@@ -256,6 +256,24 @@ impl PonsRepo {
         self.update_config(|c| c.lanes_dir = Some(dir.to_string_lossy().into_owned()))
     }
 
+    /// Turn copy-on-write lanes on or off, and/or set the top-level folders
+    /// left out of the clone. Returns the resulting config.
+    pub fn set_lane_clone(
+        &self,
+        on: Option<bool>,
+        skip: Option<Vec<String>>,
+    ) -> Result<RepoConfig> {
+        self.update_config(|c| {
+            if let Some(on) = on {
+                c.lane_clone = on;
+            }
+            if let Some(skip) = skip {
+                c.lane_clone_skip = skip;
+            }
+        })?;
+        Ok(self.config())
+    }
+
     /// Directory that holds lane working copies.
     pub fn lanes_dir(&self) -> PathBuf {
         let config = self.config.borrow();
@@ -288,6 +306,11 @@ impl PonsRepo {
         if path.exists() {
             return Err(Error::Invalid(format!("{} already exists", path.display())));
         }
+        // Copy-on-write lanes clone the main checkout's files and its stat
+        // cache, so the cache must match the disk first.
+        let clone = self.config.borrow().lane_clone
+            && crate::cow::enabled()
+            && self.snapshot_path(&self.root).await.is_ok();
         std::fs::create_dir_all(&path).map_err(io_err(format!("creating {}", path.display())))?;
 
         let main_ws = self.load_workspace(&self.root)?;
@@ -339,10 +362,51 @@ impl PonsRepo {
             .commit(format!("pons: new lane {name}"))
             .await
             .ctx("committing lane")?;
-        lane_ws
-            .check_out(repo.op_id().clone(), None, &wc)
-            .await
-            .ctx("writing lane files")?;
+        if clone && self.clone_main_checkout(&path) {
+            // The lane now holds the main checkout's files and believes it
+            // has the main checkout's tree. Checking out trunk rewrites only
+            // what differs (the main checkout's own edits).
+            let mut locked = lane_ws
+                .start_working_copy_mutation()
+                .await
+                .ctx("locking lane working copy")?;
+            locked
+                .locked_wc()
+                .check_out(&wc)
+                .await
+                .ctx("writing lane files")?;
+            // Anything that changed in the main checkout between its snapshot
+            // and the clone shows up here; put trunk's version back.
+            let base_ignores = self.base_ignores()?;
+            let options = SnapshotOptions {
+                base_ignores,
+                progress: None,
+                start_tracking_matcher: &EverythingMatcher,
+                force_tracking_matcher: &NothingMatcher,
+                max_new_file_size: MAX_NEW_FILE_SIZE,
+            };
+            let (tree, _) = locked
+                .locked_wc()
+                .snapshot(&options)
+                .await
+                .ctx("checking cloned lane")?;
+            if tree.tree_ids() != wc.tree().tree_ids() {
+                locked
+                    .locked_wc()
+                    .check_out(&wc)
+                    .await
+                    .ctx("repairing cloned lane")?;
+            }
+            locked
+                .finish(repo.op_id().clone())
+                .await
+                .ctx("saving lane working copy")?;
+        } else {
+            lane_ws
+                .check_out(repo.op_id().clone(), None, &wc)
+                .await
+                .ctx("writing lane files")?;
+        }
         ignore_jj_dir(&path)?;
         let pointer = path.join(".jj").join(LANE_ROOT_POINTER);
         std::fs::write(&pointer, self.root.to_string_lossy().as_bytes())
@@ -399,12 +463,7 @@ impl PonsRepo {
             .await
             .ctx("reading working-copy commit")?;
 
-        let base_ignores = GitIgnoreFile::empty()
-            .chain_with_file(
-                RepoPath::root(),
-                self.root.join(".git").join("info").join("exclude"),
-            )
-            .ctx("reading .git/info/exclude")?;
+        let base_ignores = self.base_ignores()?;
         let options = SnapshotOptions {
             base_ignores,
             progress: None,
@@ -888,6 +947,38 @@ impl PonsRepo {
             .ok_or_else(|| Error::NoSuchLane(name.to_owned()))
     }
 
+    fn base_ignores(&self) -> Result<Arc<GitIgnoreFile>> {
+        GitIgnoreFile::empty()
+            .chain_with_file(
+                RepoPath::root(),
+                self.root.join(".git").join("info").join("exclude"),
+            )
+            .ctx("reading .git/info/exclude")
+    }
+
+    /// Fill an empty lane directory with copy-on-write clones of the main
+    /// checkout (ignored files too, so builds start warm) plus its jj stat
+    /// cache. Returns false, leaving the lane empty again, when the
+    /// filesystem can't clone; the caller then does a normal checkout.
+    fn clone_main_checkout(&self, lane: &Path) -> bool {
+        let config = self.config();
+        let mut skip: Vec<&str> = vec![".git", ".jj", ".pons"];
+        skip.extend(config.lane_clone_skip.iter().map(String::as_str));
+        let lanes_dir = canonical(&self.lanes_dir());
+        // Never clone a folder that contains the lanes themselves.
+        let keep_out = |p: &Path| lanes_dir.starts_with(canonical(p));
+        let state = |root: &Path| root.join(".jj").join("working_copy").join("tree_state");
+        let result = crate::cow::clone_dir_contents(&self.root, lane, &skip, &keep_out)
+            .and_then(|_| std::fs::copy(state(&self.root), state(lane)).map(|_| ()));
+        match result {
+            Ok(()) => true,
+            Err(_) => {
+                let _ = crate::cow::clear_dir(lane, &[".git", ".jj"]);
+                false
+            }
+        }
+    }
+
     pub(crate) fn load_workspace(&self, path: &Path) -> Result<Workspace> {
         let loader = DefaultWorkspaceLoaderFactory
             .create(path)
@@ -1066,6 +1157,10 @@ fn detect_trunk(root: &Path, repo: &Arc<ReadonlyRepo>) -> String {
         }
     }
     "main".to_owned()
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Keep `.jj/` out of git and out of snapshots (the jj CLI does the same).

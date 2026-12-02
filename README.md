@@ -59,6 +59,27 @@ safely.
 | `infra/terraform` | Infrastructure for the cloud tier (milestone 5) |
 | `docs/` | [Spec](docs/SPEC.md) and design notes |
 
+## Benchmarks
+
+`scripts/bench.sh` times Pons on a big repo (the Linux kernel by default) and
+compares the numbers to the scale targets in [docs/SPEC.md](docs/SPEC.md):
+`init`, creating a lane (with copy-on-write clones and with `PONS_COW=off`),
+a no-op snapshot, a one-file snapshot, landing a one-file change, and the real
+disk used per lane. It prints a Markdown table and writes `bench.json` into the
+work directory.
+
+```sh
+PONS=build scripts/bench.sh                  # builds a release pons, shallow-clones the kernel
+REPO_URL=https://github.com/you/small.git DEPTH=0 scripts/bench.sh   # any repo, full history
+```
+
+Set `REPO_URL`, `DEPTH` (`0` is a full clone; default `1`), `WORK` (scratch dir;
+default a new temp dir) and `PONS` (binary path; default `pons` on `PATH`).
+The script uses a private `PONS_HOME`, runs without the daemon, and needs
+`git`, `python3` and a filesystem with clone support to show the best numbers
+(APFS, or a reflink-capable Linux filesystem such as btrfs or XFS). The
+`bench` workflow runs it weekly on macOS and Linux.
+
 ## Development
 
 ```sh
