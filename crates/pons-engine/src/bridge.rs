@@ -5,6 +5,9 @@
 //!   they sit on top of it, rebased when trunk has moved on, and left alone
 //!   (and reported) if that rebase conflicts. Moving the trunk branch with
 //!   git (`git pull`, a commit on a checked-out trunk) is picked up too.
+//!   Merge commits are adopted like any other commit: trunk's history is its
+//!   first-parent line, so a merge is one landing, and rebasing it keeps the
+//!   branches it merged as its other parents.
 //! - **Remotes.** `fetch` brings in the remote's trunk; `push` sends ours.
 //!   Under `authority = "git"` the remote is the source of truth: landing
 //!   fetches first and pushes after, and local landings that raced a push are
@@ -116,6 +119,10 @@ impl PonsRepo {
     /// plain git in the main checkout. Cheap when nothing changed.
     pub async fn adopt(&self) -> Result<AdoptOutcome> {
         let trunk_name = self.trunk_name();
+        // Which branch the main checkout is on, read before and after
+        // importing HEAD: a user switching back from a branch in between must
+        // not get that branch's commits adopted as if made on trunk.
+        let branch_before = symbolic_head(&self.root);
         let old_trunk = {
             let repo = self.load_repo().await?;
             self.trunk_commit(&repo).await.ok().map(|c| c.id().hex())
@@ -214,14 +221,19 @@ impl PonsRepo {
             && *old != trunk.id().hex()
             && is_ancestor(&self.root, old, &trunk.id().hex())
         {
-            let ids = rev_list(&self.root, &format!("{old}..{}", trunk.id().hex()))?;
+            let ids = rev_list(
+                &self.root,
+                &format!("--first-parent {old}..{}", trunk.id().hex()),
+            )?;
             self.record_git_landings(&ids, GIT_LANE)?;
             outcome.adopted.extend(ids);
         }
 
         // Phase 2: commits in the main checkout that aren't on trunk yet.
-        if let Some(branch) = symbolic_head(&self.root)
-            && branch != trunk_name
+        if let Some(branch) = [symbolic_head(&self.root), branch_before]
+            .into_iter()
+            .flatten()
+            .find(|b| *b != trunk_name)
         {
             outcome.trunk_commit_id = trunk.id().hex();
             let ahead = rev_list(&self.root, &format!("{}..HEAD", trunk.id().hex()))?;
@@ -237,20 +249,13 @@ impl PonsRepo {
             outcome.trunk_commit_id = trunk.id().hex();
             return Ok(outcome);
         };
-        let pending = rev_list(&self.root, &format!("{}..{parent}", trunk.id().hex()))?;
-        if pending.is_empty() {
-            outcome.trunk_commit_id = trunk.id().hex();
-            return Ok(outcome);
-        }
-        if !rev_list(
+        // Merges count once: trunk's history is its first-parent line, and
+        // the branches they merge ride along as the merges' other parents.
+        let pending = rev_list(
             &self.root,
-            &format!("--merges {}..{parent}", trunk.id().hex()),
-        )?
-        .is_empty()
-        {
-            outcome.pending = Some(
-                "the main checkout has merge commits that aren't on trunk; Pons can't adopt merges yet".into(),
-            );
+            &format!("--first-parent {}..{parent}", trunk.id().hex()),
+        )?;
+        if pending.is_empty() {
             outcome.trunk_commit_id = trunk.id().hex();
             return Ok(outcome);
         }
@@ -287,8 +292,9 @@ impl PonsRepo {
             .get_commit_async(&cid(&pending[0])?)
             .await
             .ctx("reading commit")?;
+        let new_parents = rebased_parents(&self.root, &first, trunk.id())?;
         let mut tx = repo.start_transaction();
-        rebase_commit(tx.repo_mut(), first, vec![trunk.id().clone()])
+        rebase_commit(tx.repo_mut(), first, new_parents)
             .await
             .ctx("rebasing onto trunk")?;
         tx.repo_mut()
@@ -327,7 +333,7 @@ impl PonsRepo {
             .ctx("updating files")?;
         let ids = rev_list(
             &self.root,
-            &format!("{}..{}", trunk.id().hex(), new_head.hex()),
+            &format!("--first-parent {}..{}", trunk.id().hex(), new_head.hex()),
         )?;
         self.record_git_landings(&ids, GIT_LANE)?;
         outcome.adopted.extend(ids);
@@ -489,7 +495,7 @@ impl PonsRepo {
                 .await
                 .ctx("committing fast-forward")?;
             self.record_git_landings(
-                &rev_list(&self.root, &format!("{ours}..{theirs}"))?,
+                &rev_list(&self.root, &format!("--first-parent {ours}..{theirs}"))?,
                 REMOTE_LANE,
             )?;
             outcome.fast_forwarded = true;
@@ -531,17 +537,11 @@ impl PonsRepo {
         }
         let repo = self.load_repo().await?;
         let trunk = self.trunk_commit(&repo).await?;
-        let ours = rev_list(&self.root, &format!("{onto}..{}", trunk.id().hex()))?;
-        if !rev_list(
+        // Trunk's own line only: merged branches stay where they are.
+        let ours = rev_list(
             &self.root,
-            &format!("--merges {onto}..{}", trunk.id().hex()),
-        )?
-        .is_empty()
-        {
-            return Ok(Err(
-                "trunk has merge commits the remote doesn't; Pons can't rebase merges yet".into(),
-            ));
-        }
+            &format!("--first-parent {onto}..{}", trunk.id().hex()),
+        )?;
         let matched = self.match_squash_merges(&ours, &trunk.id().hex(), onto)?;
         let rest = &ours[matched.len()..];
         let before: BTreeMap<WorkspaceNameBuf, CommitId> = repo.view().wc_commit_ids().clone();
@@ -553,7 +553,8 @@ impl PonsRepo {
                 .get_commit_async(&cid(first)?)
                 .await
                 .ctx("reading commit")?;
-            rebase_commit(tx.repo_mut(), first, vec![onto_id.clone()])
+            let new_parents = rebased_parents(&self.root, &first, &onto_id)?;
+            rebase_commit(tx.repo_mut(), first, new_parents)
                 .await
                 .ctx("rebasing onto the remote")?;
         }
@@ -614,12 +615,18 @@ impl PonsRepo {
             self.mark_published(&squash.change_id, &squash.commit_id)?;
             adopted.push(squash);
         }
-        let new_ids = rev_list(&self.root, &format!("{onto}..{}", new_trunk.hex()))?;
+        let new_ids = rev_list(
+            &self.root,
+            &format!("--first-parent {onto}..{}", new_trunk.hex()),
+        )?;
         for (old, new) in rest.iter().zip(&new_ids) {
             self.meta.update_landing_commit(old, new)?;
         }
         // Everyone else's commits on the remote.
-        let theirs = rev_list(&self.root, &format!("{}..{onto}", trunk.id().hex()))?;
+        let theirs = rev_list(
+            &self.root,
+            &format!("--first-parent {}..{onto}", trunk.id().hex()),
+        )?;
         self.record_git_landings(&theirs, REMOTE_LANE)?;
         Ok(Ok((rest.len(), adopted)))
     }
@@ -870,6 +877,20 @@ async fn chain_has_conflict(tx: &Transaction, head: &CommitId, base: &CommitId) 
         }
     }
     Ok(false)
+}
+
+/// The parents for `first`, the oldest commit on trunk's first-parent line
+/// that's being moved onto `base`: `base` replaces its first parent, and a
+/// merge keeps its other parents (the branches it merged) unless `base`
+/// already contains them.
+fn rebased_parents(root: &Path, first: &Commit, base: &CommitId) -> Result<Vec<CommitId>> {
+    let mut parents = vec![base.clone()];
+    for other in first.parent_ids().iter().skip(1) {
+        if other != base && !is_ancestor(root, &other.hex(), &base.hex()) {
+            parents.push(other.clone());
+        }
+    }
+    Ok(parents)
 }
 
 fn cid(hex: &str) -> Result<CommitId> {
