@@ -151,6 +151,14 @@ pub struct ChatStopArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatSessionArgs {
+    /// The session number (from pons_chat_sessions).
+    pub id: u64,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ServeRemoteArgs {
     /// Address to listen on, e.g. 127.0.0.1:7878 (default when turning on). Keep it on localhost.
     pub listen: Option<String>,
@@ -1243,8 +1251,9 @@ agent (Claude Code or Codex) in the same lane with the failing output; it never 
     }
 
     #[tool(
-        description = "What the coding agents Pons started cost: tokens, USD (Claude Code reports it; Codex only tokens) and time, \
-per lane and per agent and model, plus every run. Filter by lane and by days."
+        description = "What the coding agents Pons started used: tokens, time and cost_usd, per lane and per agent and model, \
+plus every run. cost_usd is Claude Code's ESTIMATE at API prices (total_cost_usd), not a charge: with a subscription login it \
+isn't billed (Codex reports only tokens). Filter by lane and by days."
     )]
     async fn pons_cost(
         &self,
@@ -1772,7 +1781,9 @@ It runs as the next turn, queued behind a running one. Returns the message id; f
     }
 
     #[tool(
-        description = "Whether the main chat is running a turn, what's queued, its Claude Code session and what it cost so far."
+        description = "Whether the main chat is running a turn, what's queued, its session (number, Claude Code session, lanes it \
+created, whether it's ending), context use (context_tokens of context_limit) and cost_usd, the estimated API-equivalent cost so \
+far (not a charge on a subscription)."
     )]
     async fn pons_chat_status(
         &self,
@@ -1837,6 +1848,68 @@ failed, lane ready, approval needed, landed, queue failed. With no arguments, th
             },
         )
         .await
+    }
+
+    #[tool(
+        description = "End the main chat's session: a final turn settles the lanes this session created (lands what's ready, \
+removes empty ones, leaves a pons_note handoff on unfinished ones) and writes a session summary. Then the transcript is archived \
+(read-only) and the next message starts a fresh session whose first turn gets a briefing from Pons state instead of the old \
+transcript. Returns the settle turn's message id (follow it with pons_chat_log since=id-1). Use pons_chat_reset to skip settling."
+    )]
+    async fn pons_chat_end(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_in_chat("pons_chat_end") {
+            return Ok(refused);
+        }
+        self.run(args.repo, Request::ChatEnd).await
+    }
+
+    #[tool(
+        description = "The main chat's sessions, oldest first: archived ones (how they ended, turns, estimated API-equivalent \
+cost, lanes created, summary) and the current one."
+    )]
+    async fn pons_chat_sessions(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::ChatSessions).await
+    }
+
+    #[tool(
+        description = "One main-chat session (archived or current) with its full transcript and summary."
+    )]
+    async fn pons_chat_show(
+        &self,
+        Parameters(args): Parameters<ChatSessionArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::ChatShow { id: args.id }).await
+    }
+
+    #[tool(
+        description = "Delete an archived main-chat session (transcript, logs and summary). The current session can't be deleted."
+    )]
+    async fn pons_chat_delete(
+        &self,
+        Parameters(args): Parameters<ChatSessionArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_in_chat("pons_chat_delete") {
+            return Ok(refused);
+        }
+        self.run(args.repo, Request::ChatDelete { id: args.id })
+            .await
+    }
+
+    #[tool(
+        description = "The briefing a fresh main-chat session starts with, built from Pons state: the last session's summary, \
+open lanes with owners and handoff notes, running agents, the landing queue, open issues and recent landings."
+    )]
+    async fn pons_chat_briefing(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::ChatBriefing).await
     }
 
     #[tool(

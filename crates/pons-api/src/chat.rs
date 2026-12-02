@@ -19,6 +19,18 @@
 //!   pipe, so a turn survives its runner dying; the next runner picks it up.
 //! - **Stop** kills the running turn's process group; queued messages then run
 //!   (unless the queue is cleared too).
+//! - **Sessions** (#69): the chat is a series of numbered sessions. `end`
+//!   queues a settle turn (land what's ready, remove empty lanes, leave a
+//!   handoff note on the rest, answer with a session summary); when it
+//!   finishes, the transcript, raw logs, summary and `session.json` move to
+//!   `sessions/<n>/` (read-only) and the next message starts session n+1.
+//!   `reset` archives the same way without the settle turn. A fresh
+//!   session's first turn is prefixed with a briefing built from Pons state
+//!   ([`Request::ChatBriefing`](crate::Request::ChatBriefing)) instead of
+//!   the old transcript.
+//! - **Context meter:** the latest assistant message's input + cache tokens
+//!   are the session's context size; past [`CONTEXT_NOTICE_PERCENT`] of the
+//!   model's window a notice offers to end the session.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -45,12 +57,21 @@ pub const CHAT_AGENT: &str = "main-chat";
 pub const CHAT_LANE: &str = "(main chat)";
 /// MCP tools the chat must not call on itself (messaging, stopping or
 /// resetting itself would loop), plus approvals, which are a person's.
-pub const SELF_TOOLS: [&str; 4] = [
+pub const SELF_TOOLS: [&str; 6] = [
     "pons_chat_send",
     "pons_chat_stop",
     "pons_chat_reset",
+    "pons_chat_end",
+    "pons_chat_delete",
     "pons_approve",
 ];
+
+/// Past this share of the context window, the chat offers to end the session.
+pub const CONTEXT_NOTICE_PERCENT: u64 = 70;
+/// The context window assumed when Claude Code doesn't report one.
+pub const DEFAULT_CONTEXT_LIMIT: u64 = 200_000;
+/// [`QueuedMessage::source`] of the settle turn `end` queues.
+const END_SOURCE: &str = "end";
 
 /// Tool results are kept up to this many bytes in the transcript.
 const RESULT_MAX: usize = 2000;
@@ -138,6 +159,41 @@ pub struct ChatState {
     pub created_at: i64,
     #[serde(default)]
     pub resets: u32,
+    /// The current session's number (1 for the first; 0 in old state files
+    /// means 1).
+    #[serde(default)]
+    pub session: u64,
+    /// When the current session began, unix milliseconds (0: with the chat).
+    #[serde(default)]
+    pub session_started_at: i64,
+    /// Lanes the current session created (its own `pons_lane_new` and
+    /// `pons_agent_start` calls that succeeded): the lanes it owns.
+    #[serde(default)]
+    pub session_lanes: Vec<String>,
+    #[serde(default)]
+    pub session_turns: u64,
+    /// Estimated API-equivalent cost of the current session's turns.
+    #[serde(default)]
+    pub session_cost_usd: f64,
+    /// The queued settle turn's message id while the session is ending.
+    #[serde(default)]
+    pub ending: Option<u64>,
+    /// The session's current context size in tokens (input + cache tokens
+    /// of the latest assistant message).
+    #[serde(default)]
+    pub context_tokens: u64,
+    /// The model's context window, as Claude Code last reported it.
+    #[serde(default)]
+    pub context_limit: Option<u64>,
+    /// Whether the "context is getting full" notice went out this session.
+    #[serde(default)]
+    pub context_noticed: bool,
+}
+
+impl ChatState {
+    fn session_number(&self) -> u64 {
+        self.session.max(1)
+    }
 }
 
 /// One line of the transcript.
@@ -222,11 +278,83 @@ pub struct ChatStatus {
     pub session_id: Option<String>,
     pub model: Option<String>,
     pub turns: u64,
-    /// What every turn so far cost.
+    /// Estimated API-equivalent cost of every turn so far: Claude Code's
+    /// `total_cost_usd`, priced at API rates. Not a charge when Claude Code
+    /// is logged in with a subscription.
     pub cost_usd: f64,
     pub total_tokens: u64,
     /// The newest entry's `seq` (0 for an empty chat).
     pub last_seq: u64,
+    /// The current session's number.
+    #[serde(default)]
+    pub session: u64,
+    /// Lanes the current session created (the lanes `end` settles).
+    #[serde(default)]
+    pub session_lanes: Vec<String>,
+    /// Whether `end` is settling the session (its settle turn is queued or
+    /// running).
+    #[serde(default)]
+    pub ending: bool,
+    /// The session's current context size in tokens.
+    #[serde(default)]
+    pub context_tokens: u64,
+    /// The model's context window in tokens.
+    #[serde(default)]
+    pub context_limit: u64,
+}
+
+/// A chat session, archived or current (`pons chat sessions`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatSession {
+    /// The session's number.
+    pub id: u64,
+    /// The Claude Code session it resumed.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Unix milliseconds.
+    pub started_at: i64,
+    /// Unix milliseconds; None for the current session.
+    #[serde(default)]
+    pub ended_at: Option<i64>,
+    /// `end` (settled and summarized) or `reset`; None for the current one.
+    #[serde(default)]
+    pub ended_by: Option<String>,
+    pub turns: u64,
+    /// Estimated API-equivalent cost of its turns (not a charge on a
+    /// subscription).
+    pub cost_usd: f64,
+    /// Lanes it created.
+    #[serde(default)]
+    pub lanes: Vec<String>,
+    /// The summary its settle turn wrote (`end` only).
+    #[serde(default)]
+    pub summary: Option<String>,
+    pub current: bool,
+}
+
+/// `pons chat show <id>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSessionView {
+    pub session: ChatSession,
+    pub entries: Vec<ChatEntry>,
+}
+
+/// `pons chat end`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatEnded {
+    /// The settle turn's message id, when one was queued (follow it like a
+    /// sent message). None when there was nothing to settle and the session
+    /// was archived at once.
+    pub id: Option<u64>,
+    /// The archived session, when it was archived at once.
+    pub archived: Option<ChatSession>,
+    pub status: ChatStatus,
+}
+
+/// `pons chat briefing`: what a fresh session is told about the repo.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatBriefing {
+    pub text: String,
 }
 
 /// `pons chat send`.
@@ -304,6 +432,9 @@ struct Chat {
     dir: PathBuf,
     state: ChatState,
     new: Vec<ChatEntry>,
+    /// Entries already appended to the transcript during this update (by
+    /// [`Chat::flush`]); still returned to the caller.
+    written: Vec<ChatEntry>,
 }
 
 impl Chat {
@@ -318,6 +449,32 @@ impl Chat {
         });
         self.state.last_seq
     }
+
+    /// Append the entries pushed so far to the transcript now (before it's
+    /// archived, so they stay with their session).
+    fn flush(&mut self) -> Result<(), String> {
+        append_entries(&self.dir, &self.new)?;
+        self.written.append(&mut self.new);
+        Ok(())
+    }
+}
+
+fn append_entries(dir: &Path, entries: &[ChatEntry]) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut text = String::new();
+    for entry in entries {
+        text.push_str(&serde_json::to_string(entry).unwrap());
+        text.push('\n');
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("transcript.jsonl"))
+        .map_err(|e| format!("opening transcript: {e}"))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("writing transcript: {e}"))
 }
 
 /// Read-modify-write the chat under its lock. Nothing is saved if `f` fails.
@@ -340,25 +497,15 @@ fn update<T>(
         state: read_state(&dir, root),
         dir: dir.clone(),
         new: Vec::new(),
+        written: Vec::new(),
     };
     let out = f(&mut chat)?;
-    if !chat.new.is_empty() {
-        let mut text = String::new();
-        for entry in &chat.new {
-            text.push_str(&serde_json::to_string(entry).unwrap());
-            text.push('\n');
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("transcript.jsonl"))
-            .map_err(|e| format!("opening transcript: {e}"))?;
-        file.write_all(text.as_bytes())
-            .map_err(|e| format!("writing transcript: {e}"))?;
-    }
+    append_entries(&dir, &chat.new)?;
     write_state(&dir, &chat.state)?;
     drop(lock);
-    Ok((out, chat.new))
+    let mut entries = chat.written;
+    entries.append(&mut chat.new);
+    Ok((out, entries))
 }
 
 fn status_of(state: &ChatState) -> ChatStatus {
@@ -375,7 +522,24 @@ fn status_of(state: &ChatState) -> ChatStatus {
         cost_usd: state.cost_usd,
         total_tokens: state.total_tokens,
         last_seq: state.last_seq,
+        session: state.session_number(),
+        session_lanes: state.session_lanes.clone(),
+        ending: state.ending.is_some(),
+        context_tokens: state.context_tokens,
+        context_limit: context_limit(state),
     }
+}
+
+/// The context window for the chat's model: what Claude Code reported, else
+/// 1M for `[1m]` models, else [`DEFAULT_CONTEXT_LIMIT`].
+fn context_limit(state: &ChatState) -> u64 {
+    state.context_limit.unwrap_or_else(|| {
+        if state.model.as_deref().is_some_and(|m| m.contains("[1m]")) {
+            1_000_000
+        } else {
+            DEFAULT_CONTEXT_LIMIT
+        }
+    })
 }
 
 /// The chat's state now.
@@ -470,40 +634,258 @@ pub fn stop(root: &Path, clear_queue: bool) -> Result<ChatStatus, String> {
     Ok(status(root))
 }
 
-/// Start a new Claude Code session. The old transcript and raw logs move to
-/// `archive/<unix ms>/`; queued messages go to the new session. Refused while
-/// a turn runs.
+/// Start a new session without settling it: the old transcript and raw logs
+/// are archived to `sessions/<n>/` (see [`sessions`]); queued messages go to
+/// the new session, a pending `end` is dropped. Refused while a turn runs.
 pub fn reset(root: &Path) -> Result<ChatStatus, String> {
     update(root, |chat| {
         if chat.state.running.is_some() {
             return Err("a turn is running; stop it first (`pons chat stop`)".into());
         }
-        let archive = chat.dir.join("archive").join(now_ms().to_string());
-        std::fs::create_dir_all(&archive).map_err(|e| format!("creating archive: {e}"))?;
-        for name in ["transcript.jsonl", "turns"] {
-            let from = chat.dir.join(name);
-            if from.exists() {
-                std::fs::rename(&from, archive.join(name))
-                    .map_err(|e| format!("archiving {name}: {e}"))?;
-            }
+        if let Some(id) = chat.state.ending.take() {
+            chat.state.queue.retain(|m| m.id != id);
         }
-        std::fs::create_dir_all(chat.dir.join("turns")).map_err(|e| e.to_string())?;
-        chat.state.session_id = None;
-        chat.state.session_started = false;
+        let archived = archive_session(chat, "reset", None)?;
         chat.state.resets += 1;
         chat.push(
             None,
             None,
             ChatEntryKind::Notice {
                 text: format!(
-                    "started a new session (the old transcript is in {})",
-                    archive.display()
+                    "started session {} (session {} is archived: `pons chat show {}`)",
+                    chat.state.session_number(),
+                    archived.id,
+                    archived.id
                 ),
             },
         );
         Ok(())
     })?;
     Ok(status(root))
+}
+
+/// The settle turn's prompt.
+fn settle_prompt(lanes: &[String]) -> String {
+    let owned = if lanes.is_empty() {
+        "none recorded (check `pons_lanes` for lanes you created this session)".to_owned()
+    } else {
+        lanes.join(", ")
+    };
+    format!(
+        "[Pons] The person is ending this chat session. Its transcript will be archived and the next session starts \
+fresh, with only a briefing from Pons state and the summary you write now.\n\n\
+Settle the lanes this session owns: {owned}.\n\
+- Ready (reviewed, checks pass or none configured): land it (`pons_land` with test=true, or queue it).\n\
+- No changes: remove it (`pons_lane_rm`).\n\
+- Unfinished: leave it and write a `pons_note` handoff on it (what's done, what's next, gotchas).\n\
+Don't start new work or agents; running agents keep going, so mention them.\n\n\
+Then answer with the session summary only, in markdown, under these headings: Done, Landed, Still open \
+(lane: state, next step), Decisions, Next action. Keep it under 40 lines; Pons stores it and gives it to the next session."
+    )
+}
+
+/// End the session: queue a settle turn (after anything already queued);
+/// when it finishes, the session is archived with its summary and the next
+/// message starts a fresh one. A chat with nothing to settle (no session
+/// started, nothing queued) is archived at once.
+pub fn end(root: &Path) -> Result<ChatEnded, String> {
+    let ((id, archived), _) = update(root, |chat| {
+        if chat.state.ending.is_some() {
+            return Err("the session is already ending".into());
+        }
+        let idle = chat.state.running.is_none() && chat.state.queue.is_empty();
+        if idle && !chat.state.session_started {
+            let archived = archive_session(chat, "end", None)?;
+            chat.push(
+                None,
+                None,
+                ChatEntryKind::Notice {
+                    text: format!(
+                        "session {} ended with nothing to settle; started session {}",
+                        archived.id,
+                        chat.state.session_number()
+                    ),
+                },
+            );
+            return Ok((None, Some(archived)));
+        }
+        let id = chat.push(
+            None,
+            None,
+            ChatEntryKind::Notice {
+                text: format!(
+                    "ending session {}: settling its lanes and writing a summary",
+                    chat.state.session_number()
+                ),
+            },
+        );
+        chat.state.queue.push(QueuedMessage {
+            id,
+            text: "End the session".into(),
+            from: "pons".into(),
+            source: END_SOURCE.into(),
+            at: now_ms(),
+        });
+        chat.state.ending = Some(id);
+        Ok((Some(id), None))
+    })?;
+    Ok(ChatEnded {
+        id,
+        archived,
+        status: status(root),
+    })
+}
+
+fn sessions_dir(dir: &Path) -> PathBuf {
+    dir.join("sessions")
+}
+
+fn read_session(dir: &Path) -> Option<ChatSession> {
+    std::fs::read_to_string(dir.join("session.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+fn current_session(state: &ChatState) -> ChatSession {
+    ChatSession {
+        id: state.session_number(),
+        session_id: state.session_id.clone(),
+        started_at: if state.session_started_at > 0 {
+            state.session_started_at
+        } else {
+            state.created_at * 1000
+        },
+        ended_at: None,
+        ended_by: None,
+        turns: state.session_turns,
+        cost_usd: state.session_cost_usd,
+        lanes: state.session_lanes.clone(),
+        summary: None,
+        current: true,
+    }
+}
+
+/// Make a file read-only (archived transcripts aren't edited).
+fn read_only(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        let _ = std::fs::set_permissions(path, perms);
+    }
+}
+
+/// Move the current session's transcript and raw logs to `sessions/<n>/`
+/// with its `session.json` (and `summary.md`), then start session n+1.
+/// Entries pushed so far in this update are written first, so they stay
+/// with the archived session.
+fn archive_session(
+    chat: &mut Chat,
+    ended_by: &str,
+    summary: Option<String>,
+) -> Result<ChatSession, String> {
+    chat.flush()?;
+    let mut session = current_session(&chat.state);
+    session.current = false;
+    session.ended_at = Some(now_ms());
+    session.ended_by = Some(ended_by.to_owned());
+    session.summary = summary.filter(|s| !s.trim().is_empty());
+    let archive = sessions_dir(&chat.dir).join(session.id.to_string());
+    if archive.exists() {
+        // A leftover from a crash mid-archive: keep it under another name.
+        let _ = std::fs::rename(&archive, archive.with_extension(now_ms().to_string()));
+    }
+    std::fs::create_dir_all(&archive).map_err(|e| format!("creating archive: {e}"))?;
+    for name in ["transcript.jsonl", "turns"] {
+        let from = chat.dir.join(name);
+        if from.exists() {
+            std::fs::rename(&from, archive.join(name))
+                .map_err(|e| format!("archiving {name}: {e}"))?;
+        }
+    }
+    std::fs::create_dir_all(chat.dir.join("turns")).map_err(|e| e.to_string())?;
+    if let Some(summary) = &session.summary {
+        std::fs::write(archive.join("summary.md"), summary)
+            .map_err(|e| format!("writing summary: {e}"))?;
+        read_only(&archive.join("summary.md"));
+    }
+    std::fs::write(
+        archive.join("session.json"),
+        serde_json::to_string_pretty(&session).unwrap(),
+    )
+    .map_err(|e| format!("writing session.json: {e}"))?;
+    for name in ["transcript.jsonl", "session.json"] {
+        read_only(&archive.join(name));
+    }
+    let state = &mut chat.state;
+    state.session = session.id + 1;
+    state.session_started_at = now_ms();
+    state.session_id = None;
+    state.session_started = false;
+    state.session_lanes.clear();
+    state.session_turns = 0;
+    state.session_cost_usd = 0.0;
+    state.ending = None;
+    state.context_tokens = 0;
+    state.context_limit = None;
+    state.context_noticed = false;
+    Ok(session)
+}
+
+/// Every session, oldest first: the archived ones and the current one.
+pub fn sessions(root: &Path) -> Vec<ChatSession> {
+    let dir = chat_dir(root);
+    let mut out: Vec<ChatSession> = std::fs::read_dir(sessions_dir(&dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| read_session(&e.path()))
+        .collect();
+    out.sort_by_key(|s| s.id);
+    out.push(current_session(&read_state(&dir, root)));
+    out
+}
+
+/// One session with its transcript.
+pub fn show(root: &Path, id: u64) -> Result<ChatSessionView, String> {
+    let dir = chat_dir(root);
+    let state = read_state(&dir, root);
+    if id == state.session_number() {
+        return Ok(ChatSessionView {
+            session: current_session(&state),
+            entries: read_entries(&dir),
+        });
+    }
+    let archive = sessions_dir(&dir).join(id.to_string());
+    let session = read_session(&archive).ok_or_else(|| format!("no chat session {id}"))?;
+    Ok(ChatSessionView {
+        session,
+        entries: read_entries(&archive),
+    })
+}
+
+/// Delete an archived session (its transcript, logs and summary). The
+/// current session can't be deleted; end or reset it first.
+pub fn delete(root: &Path, id: u64) -> Result<ChatSession, String> {
+    let (session, _) = update(root, |chat| {
+        if id == chat.state.session_number() {
+            return Err(format!(
+                "session {id} is the current one; end it first (`pons chat end`)"
+            ));
+        }
+        let archive = sessions_dir(&chat.dir).join(id.to_string());
+        let session = read_session(&archive).ok_or_else(|| format!("no chat session {id}"))?;
+        std::fs::remove_dir_all(&archive).map_err(|e| format!("deleting session {id}: {e}"))?;
+        Ok(session)
+    })?;
+    Ok(session)
+}
+
+/// The newest archived session with a summary.
+pub fn latest_summary(root: &Path) -> Option<ChatSession> {
+    sessions(root)
+        .into_iter()
+        .rev()
+        .find(|s| !s.current && s.summary.is_some())
 }
 
 fn read_entries(dir: &Path) -> Vec<ChatEntry> {
@@ -521,8 +903,35 @@ fn read_entries(dir: &Path) -> Vec<ChatEntry> {
         .collect()
 }
 
-/// Transcript entries after `since` (a `seq`), or the last `limit` entries.
-/// With `wait`, waits up to that long for an entry after `since` to arrive.
+/// Entries after `since` that were archived with ended sessions (newest
+/// sessions first, stopping at one that has none), oldest first. A cursor
+/// taken before a session ended still sees the end of that session (its
+/// settle turn's `turn_end`), not just the new transcript.
+fn archived_since(dir: &Path, since: u64) -> Vec<ChatEntry> {
+    let mut ids: Vec<u64> = std::fs::read_dir(sessions_dir(dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    let mut out = Vec::new();
+    for id in ids {
+        let mut entries = read_entries(&sessions_dir(dir).join(id.to_string()));
+        entries.retain(|e| e.seq > since);
+        if entries.is_empty() {
+            break;
+        }
+        entries.append(&mut out);
+        out = entries;
+    }
+    out
+}
+
+/// Transcript entries after `since` (a `seq`), or the last `limit` entries
+/// of the current session. With `since`, entries of sessions that ended
+/// after it come first. With `wait`, waits up to that long for an entry
+/// after `since` to arrive.
 pub fn log(
     root: &Path,
     since: Option<u64>,
@@ -535,6 +944,11 @@ pub fn log(
         let mut entries = read_entries(&dir);
         if let Some(since) = since {
             entries.retain(|e| e.seq > since);
+            if entries.first().is_none_or(|e| e.seq > since + 1) {
+                let mut archived = archived_since(&dir, since);
+                archived.append(&mut entries);
+                entries = archived;
+            }
         }
         let limit = limit.unwrap_or(if since.is_some() { usize::MAX } else { 200 });
         if entries.len() > limit {
@@ -595,7 +1009,11 @@ pub fn drain(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
         if let Some(turn) = read_state(&dir, root).running {
             follow(root, turn, emit)?;
         }
-        while let Some(turn) = start_turn(root, emit)? {
+        loop {
+            let briefing = next_turn_briefing(root);
+            let Some(turn) = start_turn(root, briefing, emit)? else {
+                break;
+            };
             follow(root, turn, emit)?;
         }
         drop(lock);
@@ -673,14 +1091,61 @@ fn new_session_id() -> String {
     )
 }
 
-/// Take everything queued and start a turn for it. `None` when the queue is
-/// empty.
-fn start_turn(root: &Path, emit: &dyn Fn(Value)) -> Result<Option<RunningTurn>, String> {
+/// The briefing for the next turn, if it starts a fresh session (and isn't
+/// a settle turn). Built outside the chat's lock: it asks the repo (through
+/// `ponsd` when it's running) for lanes, agents, the queue and issues.
+fn next_turn_briefing(root: &Path) -> Option<String> {
+    let state = read_state(&chat_dir(root), root);
+    let fresh = state.running.is_none() && !state.session_started;
+    let first = state.queue.first()?;
+    if !fresh || first.source == END_SOURCE || !root.join(".pons").is_dir() {
+        return None;
+    }
+    let repo = root.to_owned();
+    let fetched = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(crate::dispatch(&repo, crate::Request::ChatBriefing))
+    })
+    .join()
+    .unwrap_or_else(|_| Err("the briefing thread panicked".into()));
+    Some(
+        match fetched
+            .and_then(|v| serde_json::from_value::<ChatBriefing>(v).map_err(|e| e.to_string()))
+        {
+            Ok(b) => b.text,
+            Err(e) => format!(
+                "# Briefing\n\nPons couldn't build the briefing ({e}). Start with `pons_status`, `pons_lanes` and `pons_agents`."
+            ),
+        },
+    )
+}
+
+/// The messages the next turn answers: everything queued, except that a
+/// settle turn (`end`) runs on its own, after the messages queued before it.
+fn take_turn_messages(queue: &mut Vec<QueuedMessage>) -> Vec<QueuedMessage> {
+    match queue.iter().position(|m| m.source == END_SOURCE) {
+        Some(0) => vec![queue.remove(0)],
+        Some(i) => queue.drain(..i).collect(),
+        None => std::mem::take(queue),
+    }
+}
+
+/// Take what's queued (see [`take_turn_messages`]) and start a turn for it.
+/// `briefing` prefixes the prompt of a fresh session's first turn. `None`
+/// when the queue is empty.
+fn start_turn(
+    root: &Path,
+    briefing: Option<String>,
+    emit: &dyn Fn(Value),
+) -> Result<Option<RunningTurn>, String> {
     let (turn, entries) = update(root, |chat| {
         if chat.state.running.is_some() || chat.state.queue.is_empty() {
             return Ok(None);
         }
-        let messages = std::mem::take(&mut chat.state.queue);
+        let messages = take_turn_messages(&mut chat.state.queue);
         chat.state.turns += 1;
         let n = chat.state.turns;
         let resumed = chat.state.session_started && chat.state.session_id.is_some();
@@ -689,7 +1154,19 @@ fn start_turn(root: &Path, emit: &dyn Fn(Value)) -> Result<Option<RunningTurn>, 
             _ => new_session_id(),
         };
         chat.state.session_id = Some(session_id.clone());
-        let prompt = turn_prompt(&messages);
+        let settling = messages.iter().any(|m| m.source == END_SOURCE);
+        let mut prompt = if settling {
+            settle_prompt(&chat.state.session_lanes)
+        } else {
+            turn_prompt(&messages)
+        };
+        let briefed = briefing.is_some() && !resumed && !settling;
+        if let (Some(briefing), true) = (&briefing, briefed) {
+            let _ = std::fs::write(turn_file(&chat.dir, n, "briefing"), briefing);
+            prompt = format!(
+                "{briefing}\n\n---\n\nThe person's message (this is the first turn of a fresh session):\n\n{prompt}"
+            );
+        }
         let model = chat.state.model.clone();
         let mut turn = RunningTurn {
             turn: n,
@@ -709,6 +1186,18 @@ fn start_turn(root: &Path, emit: &dyn Fn(Value)) -> Result<Option<RunningTurn>, 
                 let _ = std::fs::write(turn_file(&chat.dir, n, "exit"), "127\n");
                 turn.spawn_error = Some(e);
             }
+        }
+        if briefed {
+            chat.push(
+                Some(n),
+                None,
+                ChatEntryKind::Notice {
+                    text: format!(
+                        "session {} starts with a briefing from Pons state (not the old transcript)",
+                        chat.state.session_number()
+                    ),
+                },
+            );
         }
         chat.push(
             Some(n),
@@ -921,6 +1410,7 @@ fn spawn_turn(root: &Path, dir: &Path, turn: &RunningTurn, prompt: &str) -> Resu
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
+    agents::guard_api_billing(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -1056,6 +1546,19 @@ fn finish(
         }
         chat.state.cost_usd += parsed.usage.cost_usd.unwrap_or(0.0);
         chat.state.total_tokens += parsed.usage.total_tokens().unwrap_or(0);
+        chat.state.session_cost_usd += parsed.usage.cost_usd.unwrap_or(0.0);
+        chat.state.session_turns += 1;
+        for lane in &parser.created_lanes {
+            if !chat.state.session_lanes.contains(lane) {
+                chat.state.session_lanes.push(lane.clone());
+            }
+        }
+        if let Some(tokens) = parser.context_tokens {
+            chat.state.context_tokens = tokens;
+        }
+        if let Some(window) = parser.context_window {
+            chat.state.context_limit = Some(window);
+        }
         chat.state.running = None;
         let record = AgentRunRecord {
             id: format!(
@@ -1084,6 +1587,7 @@ fn finish(
             .map_err(|e| format!("opening turns.jsonl: {e}"))?;
         writeln!(file, "{}", serde_json::to_string(&record).unwrap())
             .map_err(|e| format!("writing turns.jsonl: {e}"))?;
+        let failed = error.is_some();
         chat.push(
             Some(n),
             None,
@@ -1097,6 +1601,56 @@ fn finish(
                 result: parsed.answer.clone(),
             },
         );
+        let settled = chat
+            .state
+            .ending
+            .is_some_and(|id| turn.messages.contains(&id));
+        if settled && (stopped || failed) {
+            chat.state.ending = None;
+            chat.push(
+                None,
+                None,
+                ChatEntryKind::Notice {
+                    text: format!(
+                        "the session wasn't ended ({}); it continues. Try `pons chat end` again, or `pons chat reset` to start fresh without settling",
+                        if stopped { "the settle turn was stopped" } else { "the settle turn failed" }
+                    ),
+                },
+            );
+        } else if settled {
+            let archived = archive_session(chat, "end", parsed.answer.clone())?;
+            chat.push(
+                None,
+                None,
+                ChatEntryKind::Notice {
+                    text: format!(
+                        "session {} ended and archived (`pons chat show {}`); the next message starts session {} with a briefing",
+                        archived.id,
+                        archived.id,
+                        chat.state.session_number()
+                    ),
+                },
+            );
+        } else if !chat.state.context_noticed && chat.state.ending.is_none() {
+            let limit = context_limit(&chat.state);
+            let used = chat.state.context_tokens;
+            if limit > 0 && used * 100 >= limit * CONTEXT_NOTICE_PERCENT {
+                chat.state.context_noticed = true;
+                chat.push(
+                    None,
+                    None,
+                    ChatEntryKind::Notice {
+                        text: format!(
+                            "this session's context is {}% full ({} of {} tokens). End the session to settle its lanes, \
+write a handoff summary and start fresh with a briefing: `pons chat end`",
+                            used * 100 / limit,
+                            pons_core::runs::human_count(used),
+                            pons_core::runs::human_count(limit)
+                        ),
+                    },
+                );
+            }
+        }
         Ok(())
     })?;
     emit_entries(root, &entries, emit);
@@ -1135,6 +1689,16 @@ pub(crate) struct StreamParser {
     /// From the `system`/`init` event: the session actually used.
     pub session_id: Option<String>,
     pub model: Option<String>,
+    /// tool_use id -> lane, for `pons_lane_new` / `pons_agent_start` calls
+    /// waiting for their result.
+    lane_calls: HashMap<String, String>,
+    /// Lanes created by this turn's successful `pons_lane_new` and
+    /// `pons_agent_start` calls.
+    pub created_lanes: Vec<String>,
+    /// Input + cache tokens of the latest assistant message: the context size.
+    pub context_tokens: Option<u64>,
+    /// The model's context window, from the result's `modelUsage`.
+    pub context_window: Option<u64>,
 }
 
 fn truncate(text: &str, max: usize) -> (String, bool) {
@@ -1178,6 +1742,16 @@ impl StreamParser {
                 }
             }
             Some("assistant") => {
+                let usage = &event["message"]["usage"];
+                if usage.is_object() {
+                    let n = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let tokens = n("input_tokens")
+                        + n("cache_read_input_tokens")
+                        + n("cache_creation_input_tokens");
+                    if tokens > 0 {
+                        self.context_tokens = Some(tokens);
+                    }
+                }
                 for item in event["message"]["content"].as_array().into_iter().flatten() {
                     match item.get("type").and_then(Value::as_str) {
                         Some("text") => {
@@ -1191,6 +1765,17 @@ impl StreamParser {
                             let id = str_at(item, "id").unwrap_or_default();
                             let name = str_at(item, "name").unwrap_or_else(|| "tool".into());
                             self.tools.insert(id.clone(), name.clone());
+                            let lane_key = match name.strip_prefix("mcp__pons__") {
+                                Some("pons_lane_new") => Some("name"),
+                                Some("pons_agent_start") => Some("lane"),
+                                _ => None,
+                            };
+                            if let Some(lane) = lane_key
+                                .and_then(|k| item["input"].get(k))
+                                .and_then(Value::as_str)
+                            {
+                                self.lane_calls.insert(id.clone(), lane.to_owned());
+                            }
                             let mut input = item.get("input").cloned().unwrap_or(Value::Null);
                             let serialized = input.to_string();
                             if serialized.len() > INPUT_MAX {
@@ -1210,6 +1795,13 @@ impl StreamParser {
                         continue;
                     }
                     let id = str_at(item, "tool_use_id").unwrap_or_default();
+                    let is_error = item.get("is_error").and_then(Value::as_bool) == Some(true);
+                    if let Some(lane) = self.lane_calls.remove(&id)
+                        && !is_error
+                        && !self.created_lanes.contains(&lane)
+                    {
+                        self.created_lanes.push(lane);
+                    }
                     let text = match &item["content"] {
                         Value::String(s) => s.clone(),
                         Value::Array(parts) => parts
@@ -1224,10 +1816,21 @@ impl StreamParser {
                     out.push(ChatEntryKind::ToolResult {
                         name: self.tools.get(&id).cloned(),
                         id,
-                        is_error: item.get("is_error").and_then(Value::as_bool) == Some(true),
+                        is_error,
                         text,
                         truncated,
                     });
+                }
+            }
+            Some("result") => {
+                let window = event["modelUsage"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|m| m.values())
+                    .filter_map(|u| u.get("contextWindow").and_then(Value::as_u64))
+                    .max();
+                if window.is_some() {
+                    self.context_window = window;
                 }
             }
             _ => {}
@@ -1268,7 +1871,7 @@ pub fn render_entry(entry: &ChatEntry) -> String {
         } => {
             let mut parts = Vec::new();
             if let Some(c) = usage.cost_usd {
-                parts.push(format!("${c:.2}"));
+                parts.push(format!("est. ${c:.2}"));
             }
             parts.push(pons_core::runs::human_duration(*duration_ms));
             let how = if *stopped {
@@ -1288,6 +1891,178 @@ pub fn render_entry(entry: &ChatEntry) -> String {
         }
         ChatEntryKind::Notice { text } => format!("— {text}"),
     }
+}
+
+fn ago_secs(secs: i64) -> String {
+    let d = (now_ms() / 1000 - secs).max(0);
+    match d {
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{}m ago", d / 60),
+        3600..86400 => format!("{}h ago", d / 3600),
+        _ => format!("{}d ago", d / 86400),
+    }
+}
+
+/// Indent a multi-line text under a list item, keeping at most `max` lines.
+fn quoted(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.trim().lines().collect();
+    let mut out: Vec<String> = lines.iter().take(max).map(|l| format!("  > {l}")).collect();
+    if lines.len() > max {
+        out.push(format!("  > (+{} more lines)", lines.len() - max));
+    }
+    out.join("\n")
+}
+
+/// The briefing a fresh session starts with: the last session's summary and
+/// the repo's live state (open lanes with owners and handoff notes, running
+/// agents, the landing queue, open issues, recent landings).
+pub(crate) async fn briefing(repo: &pons_engine::PonsRepo) -> Result<ChatBriefing, String> {
+    let root = repo.root();
+    let mut out = String::from(
+        "# Briefing: Pons state at the start of this session\n\n\
+This is a fresh session: you don't have the earlier transcript. This briefing is a snapshot; \
+reconcile it with live state (`pons_lanes`, `pons_agents`) before acting on it.\n",
+    );
+    if let Some(last) = latest_summary(root) {
+        out.push_str(&format!(
+            "\n## Last session's summary (session {}, ended {})\n\n{}\n",
+            last.id,
+            ago_secs(last.ended_at.unwrap_or(0) / 1000),
+            last.summary.as_deref().unwrap_or("").trim()
+        ));
+    }
+
+    let lanes: Vec<pons_engine::LaneView> = repo
+        .lanes()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|l| l.lane.status == pons_core::LaneStatus::Open)
+        .collect();
+    out.push_str("\n## Open lanes\n\n");
+    if lanes.is_empty() {
+        out.push_str("None.\n");
+    }
+    for l in &lanes {
+        let mut flags = vec![format!("by {}", l.lane.provenance.actor)];
+        flags.push(match l.files.len() {
+            0 => "no changes".to_owned(),
+            1 => "1 file changed".to_owned(),
+            n => format!("{n} files changed"),
+        });
+        if l.has_conflict {
+            flags.push("CONFLICT".into());
+        }
+        if !l.on_trunk_tip {
+            flags.push("behind trunk".into());
+        }
+        if let Some(issue) = &l.issue {
+            flags.push(format!("issue {}", issue.key));
+        }
+        out.push_str(&format!(
+            "- {}: {} ({})\n",
+            l.lane.name,
+            agents::clip(l.lane.intent.lines().next().unwrap_or(""), 120),
+            flags.join(", ")
+        ));
+    }
+    let mut notes: Vec<&pons_core::HandoffNote> =
+        lanes.iter().filter_map(|l| l.note.as_ref()).collect();
+    notes.sort_by_key(|n| std::cmp::Reverse(n.updated_at));
+    if !notes.is_empty() {
+        out.push_str("\n## Latest handoff notes\n\n");
+        for n in notes.iter().take(8) {
+            out.push_str(&format!(
+                "- {} ({}, {}):\n{}\n",
+                n.lane,
+                n.actor,
+                ago_secs(n.updated_at),
+                quoted(&n.text, 12)
+            ));
+        }
+    }
+
+    let running: Vec<crate::AgentRun> = agents::agent_list(Some(root))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.running)
+        .collect();
+    out.push_str("\n## Running agents\n\n");
+    if running.is_empty() {
+        out.push_str("None.\n");
+    }
+    for r in &running {
+        out.push_str(&format!(
+            "- {} in lane {} (started {}): {}\n",
+            match &r.model {
+                Some(m) => format!("{}@{m}", r.agent),
+                None => r.agent.clone(),
+            },
+            r.lane,
+            ago_secs(r.started_at),
+            agents::clip(r.task.lines().next().unwrap_or(""), 120)
+        ));
+    }
+
+    let queue = repo.queue_list().map_err(|e| e.to_string())?;
+    if !queue.is_empty() {
+        out.push_str("\n## Landing queue\n\n");
+        for q in &queue {
+            out.push_str(&format!(
+                "- {} ({}{})\n",
+                q.lane,
+                q.status.as_str(),
+                q.reason
+                    .as_deref()
+                    .map(|r| format!(": {}", agents::clip(r, 120)))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+
+    let issues = repo
+        .issue_list(&pons_core::issues::IssueFilter {
+            state: Some(pons_core::issues::IssueState::Open),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    if !issues.is_empty() {
+        const MAX: usize = 15;
+        out.push_str(&format!(
+            "\n## Open issues ({}{})\n\n",
+            issues.len(),
+            if issues.len() > MAX {
+                format!(", first {MAX}")
+            } else {
+                String::new()
+            }
+        ));
+        for i in issues.iter().take(MAX) {
+            let labels = if i.labels.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", i.labels.join(", "))
+            };
+            out.push_str(&format!("- {} {}{labels}\n", i.key, i.title));
+        }
+    }
+
+    let landings = repo.log(5).await.map_err(|e| e.to_string())?;
+    if !landings.is_empty() {
+        out.push_str("\n## Recent landings\n\n");
+        for l in &landings {
+            let l = &l.landing;
+            out.push_str(&format!(
+                "- {} {}: {} ({}, {})\n",
+                &l.commit_id[..l.commit_id.len().min(10)],
+                l.lane,
+                agents::clip(l.intent.lines().next().unwrap_or(""), 120),
+                l.provenance.actor,
+                ago_secs(l.landed_at)
+            ));
+        }
+    }
+    Ok(ChatBriefing { text: out })
 }
 
 /// Start a detached `pons chat worker` for the repo if the chat needs a
@@ -1600,5 +2375,208 @@ warning: something on stderr
         assert_eq!(id.len(), 36);
         assert_eq!(&id[14..15], "4");
         assert_ne!(id, new_session_id());
+    }
+
+    #[test]
+    fn parser_tracks_created_lanes_and_context() {
+        let mut p = StreamParser::default();
+        for line in STREAM.lines() {
+            p.line(line);
+        }
+        assert_eq!(p.created_lanes, vec!["hello".to_owned()]);
+        // The latest assistant message with usage: 3 input tokens.
+        assert_eq!(p.context_tokens, Some(3));
+        assert_eq!(p.context_window, None);
+
+        let mut p = StreamParser::default();
+        let lines = [
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"a","name":"mcp__pons__pons_agent_start","input":{"lane":"api","task":"x"}},
+                {"type":"tool_use","id":"b","name":"mcp__pons__pons_lane_new","input":{"name":"taken"}}
+            ],"usage":{"input_tokens":10,"cache_read_input_tokens":120000,"cache_creation_input_tokens":2000,"output_tokens":50}}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"a","content":"ok"},
+                {"type":"tool_result","tool_use_id":"b","content":"lane exists","is_error":true}
+            ]}}),
+            json!({"type":"result","subtype":"success","modelUsage":{"claude-opus-5-5":{"contextWindow":200000}}}),
+        ];
+        for line in lines {
+            p.line(&line.to_string());
+        }
+        assert_eq!(
+            p.created_lanes,
+            vec!["api".to_owned()],
+            "failed calls don't count"
+        );
+        assert_eq!(p.context_tokens, Some(122_010));
+        assert_eq!(p.context_window, Some(200_000));
+    }
+
+    #[test]
+    fn end_turns_run_alone_after_earlier_messages() {
+        let m = |id, source: &str| QueuedMessage {
+            id,
+            text: "t".into(),
+            from: "human:me".into(),
+            source: source.into(),
+            at: 0,
+        };
+        let mut queue = vec![m(1, "user"), m(2, "event"), m(3, END_SOURCE), m(4, "user")];
+        let ids = |v: &[QueuedMessage]| v.iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(&take_turn_messages(&mut queue)), vec![1, 2]);
+        assert_eq!(ids(&take_turn_messages(&mut queue)), vec![3]);
+        assert_eq!(ids(&take_turn_messages(&mut queue)), vec![4]);
+        assert!(queue.is_empty());
+        let prompt = settle_prompt(&["a".into(), "b".into()]);
+        assert!(prompt.contains("owns: a, b."), "{prompt}");
+        assert!(prompt.contains("pons_note"));
+    }
+
+    /// Run a fake finished turn for the queued messages: write `stream` as
+    /// its raw log with exit 0 and record it the way the runner does.
+    fn fake_turn(root: &Path, stream: &str) {
+        let (turn, _) = update(root, |chat| {
+            let messages = take_turn_messages(&mut chat.state.queue);
+            chat.state.turns += 1;
+            let turn = RunningTurn {
+                turn: chat.state.turns,
+                pid: 0,
+                started_at: now_ms(),
+                messages: messages.iter().map(|m| m.id).collect(),
+                session_id: "s".into(),
+                resumed: false,
+                model: None,
+                stop_requested: false,
+                spawn_error: None,
+                task: "t".into(),
+            };
+            std::fs::write(turn_file(&chat.dir, turn.turn, "log"), stream).unwrap();
+            std::fs::write(turn_file(&chat.dir, turn.turn, "exit"), "0\n").unwrap();
+            chat.state.running = Some(turn.clone());
+            Ok(turn)
+        })
+        .unwrap();
+        follow(root, turn, &|_| {}).unwrap();
+    }
+
+    #[test]
+    fn end_settles_then_archives_the_session_with_its_summary() {
+        let root = temp_home().join("repo-end");
+        std::fs::create_dir_all(&root).unwrap();
+        let msg = |text: &str| ChatSendOptions {
+            text: text.into(),
+            from: Some("human:me".into()),
+            ..Default::default()
+        };
+
+        // Nothing to settle: archived at once.
+        let ended = end(&root).unwrap();
+        assert!(ended.id.is_none());
+        assert_eq!(ended.archived.as_ref().unwrap().id, 1);
+        assert_eq!(ended.status.session, 2);
+
+        // A turn creates a lane; then `end` queues a settle turn.
+        send(&root, &msg("add hello")).unwrap();
+        fake_turn(&root, STREAM);
+        let status = status(&root);
+        assert_eq!(status.session_lanes, vec!["hello".to_owned()]);
+        assert_eq!(status.context_tokens, 3);
+        let ended = end(&root).unwrap();
+        let id = ended.id.expect("a settle turn is queued");
+        assert!(ended.status.ending);
+        assert!(end(&root).is_err(), "already ending");
+        send(&root, &msg("next thing")).unwrap();
+
+        let summary = json!({"type":"result","subtype":"success","is_error":false,
+            "result":"## Done\nLanded hello.","session_id":"11111111-2222-4333-8444-555555555555","total_cost_usd":0.01});
+        fake_turn(&root, &format!("{summary}\n"));
+        let status = super::status(&root);
+        assert_eq!(status.session, 3);
+        assert!(!status.ending);
+        assert!(status.session_lanes.is_empty());
+        assert_eq!(status.context_tokens, 0);
+        assert_eq!(status.queued, 1, "the later message waits for session 3");
+
+        let all = sessions(&root);
+        assert_eq!(all.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        let s2 = &all[1];
+        assert_eq!(s2.ended_by.as_deref(), Some("end"));
+        assert_eq!(s2.summary.as_deref(), Some("## Done\nLanded hello."));
+        assert_eq!(s2.lanes, vec!["hello".to_owned()]);
+        assert_eq!(s2.turns, 2);
+        assert!(all[2].current);
+        assert_eq!(latest_summary(&root).unwrap().id, 2);
+
+        let shown = show(&root, 2).unwrap();
+        assert!(shown.entries.iter().any(|e| matches!(
+            &e.entry,
+            ChatEntryKind::TurnEnd { result: Some(r), .. } if r.contains("Landed hello")
+        )));
+        assert!(shown.entries.iter().any(|e| e.seq == id));
+        let archived = chat_dir(&root).join("sessions/2/transcript.jsonl");
+        assert!(
+            std::fs::metadata(&archived)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        // The new transcript starts with the "archived" notice.
+        let current = show(&root, 3).unwrap();
+        assert!(matches!(
+            &current.entries[0].entry,
+            ChatEntryKind::Notice { text } if text.contains("session 2 ended")
+        ));
+
+        assert!(delete(&root, 3).is_err(), "the current session stays");
+        assert_eq!(delete(&root, 2).unwrap().id, 2);
+        assert!(show(&root, 2).is_err());
+        assert!(delete(&root, 2).is_err());
+
+        // reset archives too, without a summary, and drops a pending end.
+        end(&root).unwrap();
+        reset(&root).unwrap();
+        let status = super::status(&root);
+        assert_eq!(status.session, 4);
+        assert!(!status.ending);
+        assert_eq!(status.queued, 1, "the user's message survives the reset");
+        let s3 = show(&root, 3).unwrap().session;
+        assert_eq!(s3.ended_by.as_deref(), Some("reset"));
+        assert!(s3.summary.is_none());
+    }
+
+    #[test]
+    fn a_full_context_offers_to_end_the_session_once() {
+        let root = temp_home().join("repo-context");
+        std::fs::create_dir_all(&root).unwrap();
+        let big = [
+            json!({"type":"system","subtype":"init","session_id":"s1"}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"ok"}],
+                "usage":{"input_tokens":5,"cache_read_input_tokens":150000}}}),
+            json!({"type":"result","subtype":"success","result":"ok","modelUsage":{"m":{"contextWindow":200000}}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let notices = |root: &Path| {
+            log(root, None, None, None)
+                .entries
+                .into_iter()
+                .filter(|e| matches!(&e.entry, ChatEntryKind::Notice { text } if text.contains("context is")))
+                .count()
+        };
+        for _ in 0..2 {
+            send(
+                &root,
+                &ChatSendOptions {
+                    text: "hi".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            fake_turn(&root, &big);
+        }
+        let status = status(&root);
+        assert_eq!(status.context_tokens, 150_005);
+        assert_eq!(status.context_limit, 200_000);
+        assert_eq!(notices(&root), 1, "offered once per session");
     }
 }

@@ -449,6 +449,7 @@ fn spawn(
         command.process_group(0);
     }
     injection.apply(&mut command);
+    guard_api_billing(&mut command);
     let child = command
         .spawn()
         .map_err(|e| format!("could not start {}: {e}", spec.agent))?;
@@ -580,6 +581,31 @@ fn with_live_state(mut run: AgentRun) -> AgentRun {
         }
     }
     run
+}
+
+/// Environment variables that make Claude Code bill an Anthropic API key
+/// instead of the person's subscription login.
+pub const API_BILLING_VARS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/// Whether agent runs and chat turns may bill an API key: only with
+/// `PONS_ALLOW_API_BILLING=1` (or `true`/`yes`) in Pons's own environment.
+pub fn api_billing_allowed() -> bool {
+    std::env::var("PONS_ALLOW_API_BILLING")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Remove [`API_BILLING_VARS`] from a command Pons starts for an agent or a
+/// chat turn, so an API key left in the shell (or granted as a secret) never
+/// silently turns subscription use into per-token API charges. Call it after
+/// everything else that sets the environment. Opt out with
+/// `PONS_ALLOW_API_BILLING=1`.
+pub(crate) fn guard_api_billing(command: &mut Command) {
+    if api_billing_allowed() {
+        return;
+    }
+    for var in API_BILLING_VARS {
+        command.env_remove(var);
+    }
 }
 
 pub(crate) fn pid_alive(pid: u32) -> bool {
@@ -1153,6 +1179,46 @@ fn render_lines(raw: &str) -> (Vec<String>, Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_keys_are_stripped_unless_allowed() {
+        let removed = |c: &Command| -> Vec<String> {
+            c.get_envs()
+                .filter(|(_, v)| v.is_none())
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect()
+        };
+        // SAFETY: only this test in the crate reads PONS_ALLOW_API_BILLING.
+        unsafe { std::env::remove_var("PONS_ALLOW_API_BILLING") };
+        let mut c = Command::new("true");
+        c.env("ANTHROPIC_API_KEY", "sk-test");
+        guard_api_billing(&mut c);
+        let gone = removed(&c);
+        assert!(gone.contains(&"ANTHROPIC_API_KEY".to_owned()), "{gone:?}");
+        assert!(gone.contains(&"ANTHROPIC_AUTH_TOKEN".to_owned()));
+        let out = Command::new("sh")
+            .args(["-c", "echo \"${ANTHROPIC_API_KEY:-unset}\""])
+            .env("ANTHROPIC_API_KEY", "sk-test")
+            .env_remove("PONS_ALLOW_API_BILLING")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "sk-test");
+        let mut c = Command::new("sh");
+        c.args(["-c", "echo \"${ANTHROPIC_API_KEY:-unset}\""])
+            .env("ANTHROPIC_API_KEY", "sk-test");
+        guard_api_billing(&mut c);
+        assert_eq!(
+            String::from_utf8_lossy(&c.output().unwrap().stdout).trim(),
+            "unset"
+        );
+
+        unsafe { std::env::set_var("PONS_ALLOW_API_BILLING", "1") };
+        assert!(api_billing_allowed());
+        let mut c = Command::new("true");
+        guard_api_billing(&mut c);
+        assert!(removed(&c).is_empty());
+        unsafe { std::env::remove_var("PONS_ALLOW_API_BILLING") };
+    }
 
     const CLAUDE: &str = r#"{"type":"system","subtype":"init","model":"claude-opus-5-5","session_id":"s"}
 {"type":"assistant","message":{"content":[{"type":"text","text":"Looking at the parser."},{"type":"tool_use","name":"Edit","input":{"file_path":"src/x.rs","old_string":"a","new_string":"b"}}]}}

@@ -407,7 +407,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Why does this line exist | `pons why <file>[:<line>] [--lane\|--trunk]` | `pons_why` |
 | Review a change | `pons review [lane] [--stat]` | `pons_review` |
 | Run checks | `pons test [lane] [--fix [--agent] [--model]]` | `pons_test` (`fix`, `agent`, `model`) |
-| What agent runs cost | `pons cost [--lane] [--since <days>]` | `pons_cost` |
+| What agent runs used (tokens, time, estimated API-equivalent cost) | `pons cost [--lane] [--since <days>]` | `pons_cost` |
 | Ask about the code | `pons ask "<question>" [--lane] [--agent] [--model] [--context-only]` | `pons_ask` |
 | List files | `pons files [lane] [--trunk]` | `pons_files` |
 | Start an agent in a new lane | `pons agent start <lane> -t <task> [--issue <n>] [--agent claude\|codex] [--model] [--scope <glob>…] [--exclusive]` | `pons_agent_start` (`issue`) |
@@ -415,6 +415,9 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Message the repo's main chat | `pons chat send "<message>" [--wait] [--model] [--actor]` | `pons_chat_send` (`model`, `actor`) |
 | The main chat's transcript | `pons chat log [--since <seq>] [--limit N] [-f]` | `pons_chat_log` (`since`, `limit`, `wait_ms`) |
 | Main chat state, stop, new session | `pons chat status\|stop [--clear-queue]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`), `pons_chat_reset` |
+| End the chat session (settle lanes, summary, archive) | `pons chat end [--wait]` | `pons_chat_end` |
+| Chat sessions: list, show, delete | `pons chat sessions\|show <id>\|delete <id>` | `pons_chat_sessions`, `pons_chat_show` (`id`), `pons_chat_delete` (`id`) |
+| The briefing a fresh chat session gets | `pons chat briefing` | `pons_chat_briefing` |
 | Preview a lane (dev server on its own port) | `pons preview start <lane> [--cmd <command>] [--timeout <s>]` | `pons_preview_start` (`command`, `timeout_secs`) |
 | Previews and their output | `pons preview list [--all]\|status <lane>\|stop <lane>\|logs <lane> [--kb]` | `pons_previews` (`all`), `pons_preview_status`, `pons_preview_stop`, `pons_preview_logs` (`kb`) |
 | Known repos | `pons repos list\|add\|rm` | `pons_repos`, `pons_repo_add`, `pons_repo_remove` |
@@ -1054,9 +1057,26 @@ Where it shows (new JSON fields; nothing renamed):
 
 Totals are `runs`, `fix_runs`, the token counts, `total_tokens`, `cost_usd`
 (`null` if no run reported one), `runs_without_cost`, `duration_ms` and
-`agents`. The text output reads "cost $0.42, 38k tokens, 6 min (1 run:
+`agents`. The text output reads "est. $0.42 API cost, 38k tokens, 6 min (1 run:
 claude@claude-opus-5-5)", with a `+` after the cost when some runs reported
 tokens only.
+
+**Cost is an estimate, not a bill.** Claude Code's `total_cost_usd` is what
+the run would cost at Anthropic API prices. When Claude Code is logged in with
+a Claude subscription, nothing is charged per token; the number is still
+useful to compare runs. So every user-facing surface labels it as estimated
+API-equivalent cost (`pons cost`, `pons chat status`, agent and chat logs, MCP
+descriptions, the app's Cost tab); the JSON field stays `cost_usd`.
+
+**Billing safety.** Claude Code bills an API key instead of the subscription
+when `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) is in its environment, so
+a key left in a shell profile would silently turn agent work into API
+charges. Pons removes both from the environment of every agent run, auto-fix,
+`pons ask` and main-chat turn it starts (after secrets are injected, so a
+granted secret of that name doesn't get through either), unless
+`PONS_ALLOW_API_BILLING=1` (or `true`/`yes`) is set in the environment of the
+Pons process that starts them (`ponsd`'s for daemon-run turns). `pons secret
+run` and checks are unaffected.
 
 ## Pons chat (M8)
 
@@ -1108,7 +1128,8 @@ rather than asked about:
   `WebFetch`, `WebSearch`, `Task`, `Agent`, the edit tools on `//<repo>/**`
   (unless the lanes dir is inside the repo, where that would cover the lanes
   too), and the pons tools the chat must not call on itself:
-  `pons_chat_send`, `pons_chat_stop`, `pons_chat_reset`, `pons_approve`;
+  `pons_chat_send`, `pons_chat_stop`, `pons_chat_reset`, `pons_chat_end`,
+  `pons_chat_delete`, `pons_approve`;
 - `--strict-mcp-config`: only the pons server, never the user's other MCP
   servers (or a second `pons` with a different actor).
 `pons mcp` started with `$PONS_CHAT` also refuses `pons_chat_send|stop|reset`
@@ -1122,11 +1143,11 @@ agent runs use, from the repo root):
 
 | File | What |
 |---|---|
-| `chat.json` | `ChatState`: `session_id`, `session_started`, `model`, `last_seq`, `turns`, `queue`, `running` (turn, pid, started_at, messages, session, stop_requested), `recorded_turns`, `cost_usd`, `total_tokens` |
-| `transcript.jsonl` | append-only `ChatEntry` lines: `{seq, ts (unix ms), turn?, line?, kind, ...}` |
-| `turns/<n>.log`, `.exit`, `.prompt` | each turn's raw stream-json (0600), exit code and prompt |
-| `turns.jsonl` | finished turns as `AgentRunRecord`s |
-| `archive/<unix ms>/` | transcript and raw logs from before a `reset` |
+| `chat.json` | `ChatState`: `session_id`, `session_started`, `model`, `last_seq`, `turns`, `queue`, `running` (turn, pid, started_at, messages, session, stop_requested), `recorded_turns`, `cost_usd`, `total_tokens`; per session (#69): `session` (number), `session_started_at`, `session_lanes`, `session_turns`, `session_cost_usd`, `ending` (the settle message id), `context_tokens`, `context_limit`, `context_noticed` |
+| `transcript.jsonl` | the current session's append-only `ChatEntry` lines: `{seq, ts (unix ms), turn?, line?, kind, ...}` |
+| `turns/<n>.log`, `.exit`, `.prompt`, `.briefing` | each turn's raw stream-json (0600), exit code, prompt and (first turn of a session) briefing |
+| `turns.jsonl` | finished turns as `AgentRunRecord`s (all sessions) |
+| `sessions/<n>/` | an ended session: `session.json` (`ChatSession`), `transcript.jsonl`, `turns/`, `summary.md` (`end` only); files read-only |
 | `lock`, `runner.lock` | `flock`s: state updates; the one runner |
 
 Entry kinds (`kind`): `user {text, from}`, `event {text, source}` (#65),
@@ -1135,7 +1156,10 @@ Entry kinds (`kind`): `user {text, from}`, `event {text, source}` (#65),
 `tool_result {id, name, is_error, text, truncated}` (first 2000 bytes),
 `stderr {text}` (non-JSON output lines), `turn_end {exit_code, stopped, error,
 duration_ms, usage, model, result}` and `notice {text}` (reset, dropped
-messages). `seq` is a cursor that keeps increasing across resets. Assistant
+messages, session ends and briefings, the context meter). `seq` is a cursor
+that keeps increasing across resets and sessions. `chat_log {since}` also returns
+entries newer than `since` from sessions archived since, so a follower whose
+cursor predates an `end` still sees the settle turn's `turn_end`. Assistant
 text arrives per message block, not token by token (no
 `--include-partial-messages` yet).
 
@@ -1173,8 +1197,13 @@ model?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?}` →
 `{entries, status}` (`wait_ms` ≤ 30000 long-polls for an entry after `since`,
 so clients follow without a stream); `chat_status` → `ChatStatus {repo,
 running, turn, turn_started_at, queued, queue, session_id, model, turns,
-cost_usd, total_tokens, last_seq}`; `chat_stop {clear_queue?}` and
-`chat_reset` → `ChatStatus`; `chat_events` (see below).
+cost_usd, total_tokens, last_seq, session, session_lanes, ending,
+context_tokens, context_limit}`; `chat_stop {clear_queue?}` and
+`chat_reset` → `ChatStatus`; `chat_end` → `{id?, archived?, status}` (`id` is
+the settle message to follow like a sent one); `chat_sessions` →
+`[ChatSession {id, session_id, started_at, ended_at, ended_by, turns,
+cost_usd, lanes, summary, current}]`; `chat_show {id}` → `{session,
+entries}`; `chat_delete {id}` → `ChatSession`; `chat_briefing` → `{text}`; `chat_events` (see below).
 `pons chat send --wait` follows with `chat_log`
 until the turn answering its message ends (non-zero exit if it failed or was
 stopped); `pons chat log -f` follows forever. For the app (#66): load with
@@ -1196,13 +1225,65 @@ marked "est." (API prices; subscriptions aren't billed per turn). Messages in
 mid-turn is placed before the `turn_start` that answers it. Composer: Enter
 sends, Shift+Enter is a new line; Stop (`chat_stop`), "Stop and drop queue"
 (`clear_queue`, after a confirmDialog) and New session (`chat_reset`, after
-a confirmDialog). A reset notice ("started a new session") clears what came
+a confirmDialog). A new-session notice ("started session N", "session N ended") clears what came
 before it. Unknown entry kinds render as notices.
 
 **Remote permissions.** `chat_log`/`chat_status` are `read`. `chat_send`,
 `chat_stop` and `chat_reset` are `agent-start`, and `chat_send`/`chat_reset`
+**Sessions (#69).** The chat is a series of numbered sessions so context
+doesn't bloat. **End** (`pons chat end`, `pons_chat_end`, `chat_end`) queues a
+settle turn after anything already queued (it runs alone, resuming the
+session): the chat is told the lanes this session owns and to land what's
+ready (`pons_land test=true` or queue it), remove lanes with no changes, leave
+a `pons_note` handoff on unfinished ones, start nothing new, and answer with a
+session summary (Done, Landed, Still open, Decisions, Next action; under 40
+lines). When that turn finishes, its answer becomes the summary, the
+transcript and raw logs move to `sessions/<n>/` read-only with `session.json`
+and `summary.md`, and the next message starts session n+1 with a new Claude
+Code session id. If the settle turn is stopped or fails, the session
+continues (a notice says so). With nothing to settle (no session started,
+nothing queued) `end` archives at once. `reset` stays as the hard version:
+same archive, no settle turn, no summary (`ended_by: "reset"`), and it drops a
+pending end. **Lanes a session owns** are the lanes its own successful
+`pons_lane_new` (`name`) and `pons_agent_start` (`lane`) calls created,
+tracked from the stream into `session_lanes` (the chat's thread is the same
+for every session, and agent lanes carry the agent's thread, so provenance
+alone can't tell). `sessions` lists archived sessions and the current one;
+`show <id>` returns one with its transcript; `delete <id>` removes an archived
+one (the current one is refused). The issue's later pause/finish/continue
+model and a repo-wide `pons handoff` are not built yet.
+
+**Briefing.** The first turn of a fresh session (not a settle turn) starts
+with a briefing built from Pons state instead of the old transcript: the last
+ended session's summary, open lanes (owner actor, files changed, conflict,
+behind trunk, issue), the latest handoff notes, running agents, the landing
+queue, open issues (first 15) and the last 5 landings. It's prepended to the
+first turn's prompt (followed by the person's message) rather than passed with
+`--append-system-prompt`, because the system prompt is given again on every
+`--resume` and the briefing must stay in the session's history as of its
+start, not be refreshed or lost. The runner builds it before taking the chat
+lock with a `chat_briefing` request, which unlike other chat requests runs on
+the repo's owner thread (through `ponsd` when it's up, else in-process); if it
+fails, the turn gets a short note telling the chat to look with `pons_status`
+and `pons_lanes`. `pons chat briefing` prints what a fresh session would get
+now.
+
+**Context meter.** From the stream, the latest top-level assistant message's
+`input_tokens + cache_read_input_tokens + cache_creation_input_tokens` is the
+session's context size (`context_tokens`); the window (`context_limit`) is
+the `result` event's `modelUsage[*].contextWindow`, else 1M for `[1m]` models,
+else 200k. After a turn that leaves the context at 70% or more, a `notice`
+(once per session) offers to end the session and hand off. Claude Code's own
+auto-compaction stays the safety net.
+
+**Remote permissions.** `chat_log`/`chat_status`/`chat_sessions`/`chat_show`/
+`chat_briefing` are `read`. `chat_send`, `chat_stop`, `chat_reset` and
+`chat_end` are `agent-start`, and `chat_send`/`chat_reset`/`chat_end`
 additionally need what an unscoped agent needs (maintainer), since the chat
-starts any agent and lands. A remote sender is recorded as `human:<principal>`
+starts any agent and lands. `chat_delete` is `land` (maintainer). The chat
+itself can't call `pons_chat_end` or `pons_chat_delete` (denied in its
+settings and refused by `pons mcp` under `$PONS_CHAT`): ending is the
+person's call. A remote sender is recorded as `human:<principal>`
 whatever `from` claims, unless it claims an `agent:`.
 `chat_events` is `read` with no fields; changing it is `agent-start` plus the
 same maintainer check (events start turns).
@@ -2121,3 +2202,4 @@ browser.
 | 2026-12-01 | Lane previews (#24): dev servers run like agent runs (an `sh` wrapper in its own process group, state and logs in `~/.pons/previews/`, liveness from the exit file and pid), not owned by ponsd, so they work without the daemon and survive whoever started them. The command is `--cmd`, else `[preview] run` in the lane's own `pons.toml`, else package.json's `dev` script; ports are per-lane stable (hash-picked start in 4300-4999, previous port reused), readiness is a loopback connect or an HTTP 2xx/3xx on `ready_path`; one preview per lane; removing a lane stops it. Secrets: trunk's `[secrets] needs` plus `lane:` grants, redacted from logs. Remotely, starting one is a `land` action (maintainer: it runs lane code in a shell), stopping one `write`, listing and logs `read`. |
 | 2026-12-01 | Watched snapshots (#12): `ponsd` records every changed path per workspace from a raw notify watcher (its own debounce for auto-snapshots: quiet for `--debounce-ms`, at most ten periods) and hands them to jj-lib as fsmonitor changed files (`FsmonitorSettings::Test` via `replace_fsmonitor_settings`, behind `pons_engine::FsMonitor`), each as `<path>/.gitignore` so jj rescans the path's whole subtree (directory moves and deletions). Every snapshot of a watched workspace syncs with the watcher first by writing a cookie into `.jj` and waiting for its event, so changes made before a request are never missed. Full scans: first snapshot since watching, watcher errors, rescan notices, `.gitignore` or `.git/info/exclude` changes, more than 20k paths, a lost cookie, a failed snapshot, a working-copy tree the daemon's last snapshot didn't leave, and every 15 minutes in the background. The in-process CLI keeps full scans. |
 | 2026-12-02 | Pons chat engine (#64): one main chat per repo, each turn a short `claude -p --output-format stream-json` process (`--session-id` on the first turn, `--resume` after; prompt on stdin) with only this machine's `pons mcp` attached, rather than a long-lived Claude process or the stream-json input mode, so nothing runs between turns and a turn survives the CLI, the app and the daemon. State and an append-only JSONL transcript in `~/.pons/chat/<repo key>/` like agent runs (not in the repo's `.pons`, so nothing is committed or snapshotted). Queued messages merge into one follow-up turn; stop keeps the queue unless asked. Safe default without approvals: `dontAsk` with pons tools, reads and lanes-dir edits allowed and Bash/web/subagents, main-checkout edits and the chat's self-tools denied. ponsd runs turns and streams `chat` events; without it a detached `pons chat worker` does, and `chat_log wait_ms` long-polling gives every client live updates over the existing request/reply socket. Turns are recorded as agent `main-chat` runs on lane `(main chat)`. |
+| 2026-12-02 | Chat sessions (#69): `end` is a settle turn (land ready lanes, remove empty ones, handoff notes, a summary as its answer) followed by archiving to `sessions/<n>/`; `reset` stays as the hard version. A session's owned lanes are tracked from its own successful `pons_lane_new`/`pons_agent_start` calls, not provenance (the chat thread is shared across sessions and agent lanes carry the agent's thread). Fresh sessions get a briefing from Pons state prepended to the first prompt (it must stay in the resumed history; the system prompt is re-sent each turn). A context meter from the stream's per-message usage offers to end at 70%. Claude Code's `total_cost_usd` is labelled an estimated API-equivalent cost everywhere, and `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` are stripped from agent and chat processes unless `PONS_ALLOW_API_BILLING=1`, so a stray key can't turn subscription use into API charges. |

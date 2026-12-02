@@ -776,7 +776,8 @@ export function timeAgo(unixSeconds: number): string {
 export function costLine(t: RunTotals | null | undefined): string {
   if (!t || !t.runs) return "no agent runs";
   const parts: string[] = [];
-  if (t.cost_usd !== null) parts.push(`$${t.cost_usd.toFixed(2)}${t.runs_without_cost ? "+" : ""}`);
+  // cost_usd is Claude Code's estimate at API prices, not a subscription charge.
+  if (t.cost_usd !== null) parts.push(`est. $${t.cost_usd.toFixed(2)}${t.runs_without_cost ? "+" : ""}`);
   parts.push(`${tokens(t.total_tokens)} tokens`);
   parts.push(duration(t.duration_ms));
   return parts.join(", ");

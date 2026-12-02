@@ -270,6 +270,8 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
     assert_eq!(
         kinds,
         [
+            // The fresh session's briefing (built through ponsd itself).
+            "notice",
             "turn_start",
             "assistant",
             "tool_call",

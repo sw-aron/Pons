@@ -33,7 +33,8 @@ pub use agents::{
 };
 pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
 pub use chat::{
-    ChatEntry, ChatEntryKind, ChatLog, ChatSendOptions, ChatSent, ChatStatus, render_entry,
+    ChatBriefing, ChatEnded, ChatEntry, ChatEntryKind, ChatLog, ChatSendOptions, ChatSent,
+    ChatSession, ChatSessionView, ChatStatus, render_entry,
 };
 pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
 pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
@@ -324,8 +325,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         clear_queue: bool,
     },
-    /// Start a new Claude Code session for the main chat; the old transcript
-    /// is archived.
+    /// Start a new session for the main chat without settling it; the old
+    /// transcript is archived as a session (see `ChatSessions`).
     ChatReset,
     /// Which Pons events wake the main chat (see `chat::events`): with no
     /// fields, the settings; `on` sets the master switch, `enable` and
@@ -338,6 +339,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         disable: Vec<String>,
     },
+    /// End the main chat's session: a settle turn lands what's ready, removes
+    /// empty lanes, leaves handoff notes and writes a session summary; then
+    /// the session is archived and the next message starts a fresh one with
+    /// a briefing.
+    ChatEnd,
+    /// The main chat's sessions, archived and current.
+    ChatSessions,
+    /// One chat session with its transcript.
+    ChatShow { id: u64 },
+    /// Delete an archived chat session.
+    ChatDelete { id: u64 },
+    /// The briefing a fresh chat session starts with, built from Pons state.
+    /// Handled by the repo's owner thread (it reads lanes, the queue and
+    /// issues), unlike the other chat requests.
+    ChatBriefing,
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -355,6 +371,10 @@ impl Request {
                 | Request::ChatStop { .. }
                 | Request::ChatReset
                 | Request::ChatEvents { .. }
+                | Request::ChatEnd
+                | Request::ChatSessions
+                | Request::ChatShow { .. }
+                | Request::ChatDelete { .. }
         )
     }
 }
@@ -417,6 +437,14 @@ pub fn execute_chat(
                 json(&chat::events::set(root, on, &enable, &disable)?)
             }
         }
+        Request::ChatEnd => {
+            let ended = chat::end(root)?;
+            ensure_runner(root)?;
+            json(&ended)
+        }
+        Request::ChatSessions => json(&chat::sessions(root)),
+        Request::ChatShow { id } => json(&chat::show(root, id)?),
+        Request::ChatDelete { id } => json(&chat::delete(root, id)?),
         other => Err(format!("not a chat request: {other:?}")),
     }
 }
@@ -483,6 +511,9 @@ impl Request {
                 }
                 | Request::ChatLog { .. }
                 | Request::ChatStatus
+                | Request::ChatSessions
+                | Request::ChatShow { .. }
+                | Request::ChatBriefing
         )
     }
 }
@@ -522,6 +553,9 @@ impl Request {
             | Request::ChatStop { .. }
             | Request::ChatReset
             | Request::ChatEvents { .. } => Action::AgentStart,
+            Request::ChatEnd => Action::AgentStart,
+            // Deleting a transcript is like removing history: maintainer.
+            Request::ChatDelete { .. } => Action::Land,
             _ => Action::Write,
         }
     }
@@ -568,9 +602,14 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatStatus
         | Request::ChatStop { .. }
         | Request::ChatReset
-        | Request::ChatEvents { .. }) => {
+        | Request::ChatEvents { .. }
+        | Request::ChatEnd
+        | Request::ChatSessions
+        | Request::ChatShow { .. }
+        | Request::ChatDelete { .. }) => {
             execute_chat(repo.root(), request, &chat::ensure_local_runner)
         }
+        Request::ChatBriefing => json(chat::briefing(repo).await?),
         Request::Lanes => json(repo.lanes().await.map_err(err)?),
         Request::Status { lane } => json(repo.lane(&lane).await.map_err(err)?),
         Request::LaneNew {
@@ -1208,6 +1247,24 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_session_permissions() {
+        use pons_core::permissions::{Action, Role};
+        assert_eq!(Request::ChatSessions.action(), Action::Read);
+        assert_eq!(Request::ChatShow { id: 1 }.action(), Action::Read);
+        assert_eq!(Request::ChatBriefing.action(), Action::Read);
+        assert_eq!(
+            Request::ChatDelete { id: 1 }.action().min_role(),
+            Role::Maintainer
+        );
+        assert_eq!(Request::ChatEnd.action(), Action::AgentStart);
+        assert!(Request::ChatEnd.is_chat() && Request::ChatDelete { id: 1 }.is_chat());
+        assert!(
+            !Request::ChatBriefing.is_chat(),
+            "the briefing needs the repo"
+        );
+    }
 
     #[test]
     fn remote_scopes() {

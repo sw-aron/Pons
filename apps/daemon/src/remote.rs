@@ -306,13 +306,14 @@ impl Remote {
             Err(response) => return response,
         };
         // The main chat starts any agent and lands, so talking to it (or
-        // resetting it) needs what starting an unscoped agent needs.
-        // Choosing which events wake it is the same: they start turns.
+        // resetting or ending it) needs what starting an unscoped agent
+        // needs (maintainer). Choosing which events wake it is the same: they
+        // start turns. Deleting a session is a `Land` action.
         let chat_events_change =
             matches!(envelope.request, Request::ChatEvents { .. }) && envelope.request.is_write();
         if (matches!(
             envelope.request,
-            Request::ChatSend { .. } | Request::ChatReset
+            Request::ChatSend { .. } | Request::ChatReset | Request::ChatEnd
         ) || chat_events_change)
             && let Err(why) =
                 pons_core::permissions::agent_start_allowed(decision.effective, "claude", &[])
