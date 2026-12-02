@@ -4,7 +4,7 @@
 import { useState } from "react";
 import { api, short, timeAgo, type PublishOutcome, type QueueRun } from "../api";
 import type { Go } from "../App";
-import { ErrorBox, ExternalLink, PublishChip, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { ErrorBox, ExternalLink, PublishChip, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
 
 export function LandingTab({ repo, go }: { repo: string; go: Go }) {
   return (
@@ -37,6 +37,7 @@ function QueueSection({ repo, go }: { repo: string; go: Go }) {
       setRun(null);
       const out = await api.queueRun(repo);
       setRun(out);
+      if (out.results.some((r) => r.landed)) remoteChanged(repo);
       await Promise.all([queue.reload(), lanes.reload()]);
     });
 
@@ -48,11 +49,13 @@ function QueueSection({ repo, go }: { repo: string; go: Go }) {
           <div className="faint small-text">Lanes land one at a time, in order: sync onto trunk, run checks, land if green.</div>
         </div>
         <select className="select" style={{ width: 200 }} value={pick} onChange={(e) => setPick(e.target.value)} disabled={!!action.busy}>
-          <option value="">Add a lane…</option>
+          <option value="">{addable.length ? "Add a lane…" : "No lanes with changes to add"}</option>
           {addable.map((l) => <option key={l.name} value={l.name}>{l.name}</option>)}
         </select>
-        <button className="btn small" disabled={!pick || !!action.busy} onClick={() => void add(pick)}>Add</button>
-        <button className="btn primary small" disabled={!queuedCount || !!action.busy} onClick={() => void runQueue()}>
+        <button className="btn small" disabled={!pick || !!action.busy} onClick={() => void add(pick)}
+          title={pick ? undefined : addable.length ? "Pick a lane first" : "Only open lanes with changes can be queued"}>Add</button>
+        <button className="btn primary small" disabled={!queuedCount || !!action.busy} onClick={() => void runQueue()}
+          title={queuedCount ? undefined : "Nothing queued to run"}>
           {action.busy === "run" && <Spinner />} Run queue{queuedCount ? ` (${queuedCount})` : ""}
         </button>
       </div>
@@ -142,9 +145,10 @@ function PublishSection({ repo, go }: { repo: string; go: Go }) {
       setOutcome(null);
       const out = await api.publish(repo, wait);
       setOutcome(out);
+      remoteChanged(repo);
       await status.reload();
     });
-  const refresh = () => action.run("fetch", async () => { await api.publishStatus(repo, true); await status.reload(); });
+  const refresh = () => action.run("fetch", async () => { await api.publishStatus(repo, true); await status.reload(); remoteChanged(repo); });
 
   if (!s) return status.error ? <div className="section"><ErrorBox error={status.error} /></div> : null;
 
@@ -175,11 +179,11 @@ function PublishSection({ repo, go }: { repo: string; go: Go }) {
           {action.busy === "fetch" && <Spinner />} Refresh
         </button>
         <button className="btn small" disabled={!s.landings.length || !!action.busy} onClick={() => void publish(false)}
-          title="Go as far as possible without waiting on CI">
+          title={s.landings.length ? "Go as far as possible without waiting on CI" : "Nothing to publish: everything landed is on the remote"}>
           {action.busy === "publish" && <Spinner />} Publish
         </button>
         <button className="btn primary small" disabled={!s.landings.length || !!action.busy} onClick={() => void publish(true)}
-          title="Keep going, polling CI, until everything is merged or something fails (up to 30 minutes)">
+          title={s.landings.length ? "Keep going, polling CI, until everything is merged or something fails (up to 30 minutes)" : "Nothing to publish: everything landed is on the remote"}>
           {action.busy === "wait" && <Spinner />} Publish & wait
         </button>
       </div>

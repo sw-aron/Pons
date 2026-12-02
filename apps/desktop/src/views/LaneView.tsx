@@ -2,10 +2,10 @@
 // buttons to sync, test and land it. If Pons started an agent here, its live
 // output is shown too.
 
-import { useState } from "react";
-import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentRun, type TestOutcome } from "../api";
+import { useState, type ReactNode } from "react";
+import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentLog, type AgentRun, type LandOutcome, type TestOutcome } from "../api";
 import type { Go } from "../App";
-import { CheckList, confirmDialog, DiffView, Empty, ErrorBox, IssueChips, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { CheckList, confirmDialog, DiffView, DisabledReason, Empty, ErrorBox, IssueChips, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
 import { Checkpoints, findingKey, NoteCard, RulesPanel, ScopeChip, SecretFindings } from "./LanePanels";
 
 export function LaneView(props: {
@@ -19,6 +19,8 @@ export function LaneView(props: {
   const review = usePoll(() => api.review(repo, lane), [repo, lane], agent?.running ? 3000 : 6000);
   const action = useAction();
   const [notice, setNotice] = useState<string | null>(null);
+  // After a landing that stayed local (Pons owns trunk): offer to push.
+  const [unpushed, setUnpushed] = useState<string | null>(null);
   const [test, setTest] = useState<TestOutcome | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [waived, setWaived] = useState<string[]>([]);
@@ -30,6 +32,25 @@ export function LaneView(props: {
   const after = async () => {
     await review.reload();
   };
+  // Landed: refresh the remote chip now, and if the landing didn't reach the
+  // remote (local authority), say so and offer Push.
+  const afterLand = async (land: LandOutcome) => {
+    remoteChanged(repo);
+    if (land.pushed_to || land.publish_pending || land.push_error) return;
+    try {
+      const status = await api.remote(repo);
+      if (status.remote && status.authority === "local") setUnpushed(status.remote);
+    } catch {
+      /* the chip will show it */
+    }
+  };
+  const doPush = () =>
+    action.run("push", async () => {
+      const out = await api.push(repo);
+      setUnpushed(null);
+      setNotice(`Pushed ${short(out.commit_id, 10)} to ${out.remote}.`);
+      remoteChanged(repo);
+    });
   const doSync = () =>
     action.run("sync", async () => {
       const out = await api.sync(repo, lane);
@@ -39,6 +60,7 @@ export function LaneView(props: {
   const doTest = () =>
     action.run("test", async () => {
       setNotice(null);
+      setUnpushed(null);
       const out = await api.test(repo, lane);
       setTest(out);
       await after();
@@ -46,6 +68,7 @@ export function LaneView(props: {
   const doLand = (withChecks: boolean) =>
     action.run(withChecks ? "land-test" : "land", async () => {
       setNotice(null);
+      setUnpushed(null);
       const allow = waived.filter((k) => (r?.secrets ?? []).some((f) => findingKey(f) === k));
       if (withChecks) {
         const out = await api.landTested(repo, lane, allow);
@@ -59,6 +82,7 @@ export function LaneView(props: {
                 (out.land.issue ? `. ${out.land.issue.key} updated` : "") + "."
             : "Not landed: some checks didn't pass.",
         );
+        if (out.land) await afterLand(out.land);
       } else {
         const out = await api.land(repo, lane, allow);
         setTest(null);
@@ -70,6 +94,7 @@ export function LaneView(props: {
             (out.issue ? `. ${out.issue.key} updated` : "") +
             ". The lane continues with a fresh change.",
         );
+        await afterLand(out);
       }
       setWaived([]);
       await after();
@@ -112,8 +137,19 @@ export function LaneView(props: {
   }
 
   const busy = action.busy;
-  const canLand = r.files.length > 0 && !r.has_conflict;
+  const empty = r.files.length === 0;
+  const canLand = !empty && !r.has_conflict;
   const queued = (queue.data ?? []).find((q) => q.lane === lane);
+  const reveal = (
+    <button className="link-btn" onClick={() => api.reveal(r.path)} title={r.path}>Reveal</button>
+  );
+  // Why the land buttons are greyed out, in words (not while busy: that's temporary).
+  const landBlocked: ReactNode = empty ? (
+    <>Nothing to land yet: edit files in this lane ({reveal}) or have an agent work in it.</>
+  ) : r.has_conflict ? (
+    <>Can't land with conflicts: resolve them in the lane's files ({reveal}), then land.</>
+  ) : null;
+  const queueBlocked = !landBlocked && queued?.status === "queued" ? "Already in the landing queue: run it from the repo's Landing tab." : null;
   const panelBlocker = (b: string) =>
     (b.startsWith("out of scope") && (r.out_of_scope ?? []).length > 0) ||
     (b.startsWith("needs human approval") && (r.protected_files ?? []).length > 0) ||
@@ -122,7 +158,7 @@ export function LaneView(props: {
 
   return (
     <>
-      <TopBar title={lane} crumb={repoName}>
+      <TopBar title={lane} crumb={repoName} tip={r.path}>
         <button className="btn ghost small" onClick={() => api.reveal(r.path)} title={r.path}>Reveal</button>
         <button className="btn ghost small" onClick={() => void doRemove()} disabled={!!busy}>Remove</button>
       </TopBar>
@@ -177,27 +213,43 @@ export function LaneView(props: {
 
           {agent && <AgentPanel repo={repo} run={agent} onChanged={onAgentsChanged} />}
 
+          {empty && (
+            <div className="next-steps">
+              <b>This lane has no changes yet.</b>
+              <div className="muted small-text" style={{ marginTop: 4 }}>
+                {agent?.running ? "The agent is working; its edits show up here. Or edit" : "It's an isolated copy of the repo. Next: edit"} files in it ({reveal}, path{" "}
+                <span className="mono selectable">{r.path}</span>), or point an agent at it with the Pons MCP tools.
+                Pons picks up the edits on its own; then test and land here.
+              </div>
+            </div>
+          )}
+
           <div className="actions" data-tour="land">
-            <button className="btn primary" disabled={!!busy || !canLand} onClick={() => void doLand(r.configured_checks.length > 0)}>
+            <button className="btn primary" disabled={!!busy || !canLand} onClick={() => void doLand(r.configured_checks.length > 0)}
+              title={empty ? "Nothing to land yet" : r.has_conflict ? "Resolve the conflicts first" : undefined}>
               {busy === "land" || busy === "land-test" ? <Spinner /> : null}
               {r.configured_checks.length > 0 ? "Test & land" : "Land"}
             </button>
             {r.configured_checks.length > 0 && (
-              <button className="btn" disabled={!!busy || r.files.length === 0} onClick={() => void doTest()}>
+              <button className="btn" disabled={!!busy || empty} onClick={() => void doTest()}
+                title={empty ? "Nothing to check yet: the lane has no changes" : undefined}>
                 {busy === "test" && <Spinner />} Run checks
               </button>
             )}
             {r.configured_checks.length > 0 && !r.require_checks && (
-              <button className="btn" disabled={!!busy || !canLand} onClick={() => void doLand(false)}>Land without checks</button>
+              <button className="btn" disabled={!!busy || !canLand} onClick={() => void doLand(false)}
+                title={empty ? "Nothing to land yet" : r.has_conflict ? "Resolve the conflicts first" : undefined}>Land without checks</button>
             )}
             <button className="btn" disabled={!!busy} onClick={() => void doSync()}>
               {busy === "sync" && <Spinner />} Sync with trunk
             </button>
             <button className="btn" disabled={!!busy || !canLand || queued?.status === "queued"} onClick={() => void doQueue()}
-              title="Land it in order with other lanes, from the repo's Landing tab">
+              title={queueBlocked ?? (landBlocked ? "Nothing to queue until the lane can land" : "Land it in order with other lanes, from the repo's Landing tab")}>
               {busy === "queue" && <Spinner />} {queued?.status === "failed" ? "Retry in queue" : queued ? "In queue" : "Add to queue"}
             </button>
           </div>
+          {!busy && landBlocked && <DisabledReason>{landBlocked}</DisabledReason>}
+          {!busy && queueBlocked && <DisabledReason>{queueBlocked}</DisabledReason>}
           {busy === "test" || busy === "land-test" ? (
             <div className="faint small-text" style={{ marginTop: 8 }}>
               Running checks in a throwaway checkout. Agent checks can take a few minutes.
@@ -205,10 +257,22 @@ export function LaneView(props: {
           ) : null}
 
           <div className="section"><ErrorBox error={action.error} /></div>
-          {notice && <div className="banner acc" style={{ marginTop: 12 }}>{notice}</div>}
+          {notice && (
+            <div className="banner acc" style={{ marginTop: 12, alignItems: "center" }}>
+              <div className="grow">
+                {notice}
+                {unpushed && <> <b>Not pushed to {unpushed} yet</b> <span className="muted">(Pons owns trunk here).</span></>}
+              </div>
+              {unpushed && (
+                <button className="btn small" disabled={!!busy} onClick={() => void doPush()}>
+                  {busy === "push" && <Spinner />} Push to {unpushed}
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="section">
-            {r.ready ? (
+            {empty ? null : r.ready ? (
               <div className="banner acc"><StatusMark status="pass" /> <div><b>Ready to land.</b></div></div>
             ) : (
               <div className="banner">
@@ -232,7 +296,7 @@ export function LaneView(props: {
               <h3 className="section-title">
                 Checks {r.require_checks && <span className="faint">· required to land</span>}
               </h3>
-              <CheckList checks={test?.results ?? r.checks} configured={r.configured_checks} />
+              <CheckList checks={test?.results ?? r.checks} configured={r.configured_checks} empty={empty && !test} />
             </div>
           )}
 
@@ -294,22 +358,47 @@ function AgentPanel({ repo, run, onChanged }: { repo: string; run: AgentRun; onC
         )}
         <button className="btn ghost small" onClick={() => setOpen(!open)}>{open ? "Hide output" : "Show output"}</button>
       </div>
-      {open && (
-        <pre className="log mono">
-          {log.data ? (log.data.truncated ? "…\n" : "") + (log.data.output || "No output yet.") : log.error ?? "Loading…"}
-        </pre>
+      {log.data?.answer && !run.running && (
+        <div className="agent-answer selectable">{log.data.answer}</div>
       )}
+      {open && <AgentOutput log={log.data} error={log.error} />}
       <ErrorBox error={action.error} />
     </div>
   );
 }
 
-export function TopBar({ title, crumb, children }: { title: string; crumb?: string; children?: React.ReactNode }) {
+/** The agent's activity, with stderr (tool warnings) folded away. */
+function AgentOutput({ log, error }: { log: AgentLog | null; error: string | null }) {
+  if (!log) return <pre className="log mono">{error ?? "Loading…"}</pre>;
+  const split = log.activity !== undefined;
+  const text = split ? log.activity! : log.output;
+  const truncated = split ? log.activity_truncated : log.truncated;
+  const stderr = (log.stderr ?? "").trimEnd();
+  const lines = stderr ? stderr.split("\n").length : 0;
   return (
-    <div className="topbar">
-      {crumb && <span className="crumb">{crumb} /</span>}
-      <span className="title">{title}</span>
-      <span className="spacer" />
+    <>
+      <pre className="log mono">{(truncated ? "…\n" : "") + (text || "No output yet.")}</pre>
+      {lines > 0 && (
+        <details className="stderr">
+          <summary className="small-text faint">
+            {lines} {lines === 1 ? "warning" : "warnings"} from the tool (stderr)
+          </summary>
+          <pre className="log mono">{stderr}</pre>
+        </details>
+      )}
+    </>
+  );
+}
+
+// The top bar doubles as the window's drag handle (the macOS title bar is
+// drawn over the app). Tauri only drags from the element itself, so the
+// text in it carries the attribute too.
+export function TopBar({ title, crumb, tip, children }: { title: string; crumb?: string; tip?: string; children?: React.ReactNode }) {
+  return (
+    <div className="topbar" data-tauri-drag-region>
+      {crumb && <span className="crumb" data-tauri-drag-region>{crumb} /</span>}
+      <span className="title" title={tip} data-tauri-drag-region>{title}</span>
+      <span className="spacer" data-tauri-drag-region />
       {children}
     </div>
   );

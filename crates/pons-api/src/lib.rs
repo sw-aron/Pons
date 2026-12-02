@@ -170,6 +170,13 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         land_via: Option<pons_core::config::LandVia>,
     },
+    /// Add a git remote (`git remote add`), so fetch and push have
+    /// somewhere to go. `name` defaults to `origin`.
+    AddRemote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        url: String,
+    },
     /// PR mode: landings on local trunk the remote doesn't have yet, oldest
     /// first, with their pull request state. `fetch` fetches first (which
     /// also adopts squash-merged pull requests). Clients normally use
@@ -342,9 +349,10 @@ impl Request {
         match self {
             r if !r.is_write() => Action::Read,
             Request::Approve { .. } => Action::Approve,
-            Request::Init { .. } | Request::Authority { .. } | Request::LaneClone { .. } => {
-                Action::Settings
-            }
+            Request::Init { .. }
+            | Request::Authority { .. }
+            | Request::AddRemote { .. }
+            | Request::LaneClone { .. } => Action::Settings,
             Request::Land { .. }
             | Request::Unland { .. }
             | Request::CheckPrepare { .. }
@@ -611,6 +619,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                 .await
                 .map_err(err)?,
         ),
+        Request::AddRemote { name, url } => json(repo.add_remote(name, &url).await.map_err(err)?),
         Request::PublishStatus { fetch } => json(repo.publish_status(fetch).await.map_err(err)?),
         Request::PublishBranch { change_id } => {
             json(repo.publish_branch(&change_id).await.map_err(err)?)
@@ -1069,6 +1078,11 @@ mod tests {
             .required_scope(),
             Scope::Admin
         );
+        let add = Request::AddRemote {
+            name: None,
+            url: "git@example.com:a/b.git".into(),
+        };
+        assert_eq!(add.required_scope(), Scope::Admin);
         // Changing lane-clone settings is a setting now (owner, admin).
         assert_eq!(
             Request::LaneClone {

@@ -51,7 +51,8 @@ export function AddRepo({ onAdded }: { onAdded: (root: string) => void | Promise
               onChange={(e) => { setPath(e.target.value); setNeedsInit(false); }}
               onKeyDown={(e) => { if (e.key === "Enter") void add(); }}
             />
-            <button className="btn primary" disabled={!path.trim() || !!action.busy} onClick={() => void add()}>
+            <button className="btn primary" disabled={!path.trim() || !!action.busy} onClick={() => void add()}
+              title={path.trim() ? undefined : "Type the repo's folder first"}>
               {action.busy === "add" && <Spinner />} Add
             </button>
           </div>

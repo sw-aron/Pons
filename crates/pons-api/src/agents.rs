@@ -674,15 +674,33 @@ pub fn agent_log(repo: &Path, lane: &str, max_bytes: usize) -> Result<AgentLog, 
         &raw
     };
     let rendered = injected.redact(&render_log(raw));
-    let cut = rendered.len().saturating_sub(max_bytes);
-    let cut = (cut..=rendered.len())
-        .find(|&i| rendered.is_char_boundary(i))
-        .unwrap_or(rendered.len());
+    let (activity, stderr) = render_log_split(raw);
+    let (activity, stderr) = (injected.redact(&activity), injected.redact(&stderr));
+    let answer = parse_usage(raw)
+        .answer
+        .map(|a| injected.redact(a.trim()))
+        .filter(|a| !a.is_empty());
+    let (output, cut_output) = tail(&rendered, max_bytes);
+    let (activity, cut_activity) = tail(&activity, max_bytes);
+    let (stderr, _) = tail(&stderr, max_bytes);
     Ok(AgentLog {
-        output: rendered[cut..].to_owned(),
-        truncated: start > 0 || cut > 0,
+        output,
+        truncated: start > 0 || cut_output,
+        activity,
+        activity_truncated: start > 0 || cut_activity,
+        stderr,
+        answer,
         run,
     })
+}
+
+/// The last `max_bytes` of `text` (on a char boundary), and whether it was cut.
+fn tail(text: &str, max_bytes: usize) -> (String, bool) {
+    let cut = text.len().saturating_sub(max_bytes);
+    let cut = (cut..=text.len())
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(text.len());
+    (text[cut..].to_owned(), cut > 0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -691,6 +709,18 @@ pub struct AgentLog {
     pub run: AgentRun,
     pub output: String,
     pub truncated: bool,
+    /// `output` without the lines that weren't agent events (stderr).
+    #[serde(default)]
+    pub activity: String,
+    #[serde(default)]
+    pub activity_truncated: bool,
+    /// The lines that weren't agent events: the tool's warnings on stderr.
+    /// Empty for agents that write plain text.
+    #[serde(default)]
+    pub stderr: String,
+    /// The agent's final answer (claude's result, codex's last message).
+    #[serde(default)]
+    pub answer: Option<String>,
 }
 
 /// Stop a running agent (and anything it started). Its lane and edits stay.
@@ -940,13 +970,53 @@ fn tool_line(name: &str, input: &Value) -> String {
 /// codex JSONL events become messages and one-line tool calls; anything
 /// that isn't JSON is kept as it is.
 pub fn render_log(raw: &str) -> String {
+    let (lines, _) = render_lines(raw);
+    join_lines(lines, raw)
+}
+
+/// Like [`render_log`], split in two: the agent's own events (messages, tool
+/// calls, the result) and the lines that weren't events (stderr: warnings
+/// from the tool, e.g. about settings files). Output with no JSON events at
+/// all is an agent that writes plain text, so it all counts as events.
+pub fn render_log_split(raw: &str) -> (String, String) {
+    let (lines, plain) = render_lines(raw);
+    if plain.len() == lines.len() {
+        return (join_lines(lines, raw), String::new());
+    }
+    let mut events = Vec::new();
+    let mut other = Vec::new();
+    for (i, line) in lines.into_iter().enumerate() {
+        if plain.contains(&i) {
+            if !line.trim().is_empty() {
+                other.push(line);
+            }
+        } else {
+            events.push(line);
+        }
+    }
+    (join_lines(events, raw), join_lines(other, raw))
+}
+
+fn join_lines(lines: Vec<String>, raw: &str) -> String {
+    let mut text = lines.join("\n");
+    if raw.ends_with('\n') && !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+/// Rendered lines, and the indices of those that weren't JSON events.
+fn render_lines(raw: &str) -> (Vec<String>, Vec<usize>) {
     let mut out: Vec<String> = Vec::new();
+    let mut plain: Vec<usize> = Vec::new();
     for line in raw.lines() {
         let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
+            plain.push(out.len());
             out.push(line.to_owned());
             continue;
         };
         if !event.is_object() {
+            plain.push(out.len());
             out.push(line.to_owned());
             continue;
         }
@@ -1076,11 +1146,7 @@ pub fn render_log(raw: &str) -> String {
             _ => {}
         }
     }
-    let mut text = out.join("\n");
-    if raw.ends_with('\n') && !text.is_empty() {
-        text.push('\n');
-    }
-    text
+    (out, plain)
 }
 
 #[cfg(test)]
@@ -1152,5 +1218,17 @@ plain text from stderr
             text,
             "→ Bash ls src\n  ✗ exit 2\n→ Edit src/a.rs\nDone.\n— turn finished: 1k tokens\n"
         );
+    }
+
+    #[test]
+    fn splits_stderr_from_agent_events() {
+        let (events, stderr) = render_log_split(CLAUDE);
+        assert!(!events.contains("plain text from stderr"));
+        assert!(events.contains("Looking at the parser."));
+        assert_eq!(stderr, "plain text from stderr\n");
+        // An agent that writes plain text keeps all of it as output.
+        let (events, stderr) = render_log_split("hello\nworld\n");
+        assert_eq!(events, "hello\nworld\n");
+        assert_eq!(stderr, "");
     }
 }

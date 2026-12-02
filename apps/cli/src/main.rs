@@ -254,6 +254,15 @@ enum Command {
     Fetch,
     /// Push trunk to the git remote. Never forces.
     Push,
+    /// Add a git remote (`git remote add`) so fetch and push have somewhere
+    /// to go. Doesn't fetch or change authority.
+    AddRemote {
+        /// The remote's URL, e.g. git@github.com:me/repo.git.
+        url: String,
+        /// The remote's name (default: origin).
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Show or change who owns trunk.
     ///
     /// git: the remote (e.g. GitHub) is the source of truth; landing fetches
@@ -1623,6 +1632,16 @@ async fn run(cli: Cli) -> Result<()> {
                 } else {
                     format!("{} already has trunk ({})", p.remote, short(&p.commit_id))
                 }
+            })
+        }
+        Command::AddRemote { url, name } => {
+            let status: pons_engine::RemoteStatus =
+                call(&cwd, Request::AddRemote { name, url }).await?;
+            out.print(&status, || {
+                format!(
+                    "Added the git remote. `pons push` sends trunk there.\n{}",
+                    render_remote(&status)
+                )
             })
         }
         Command::Authority {
@@ -3550,6 +3569,7 @@ mod tests {
             ("adopt", "pons_adopt"),
             ("fetch", "pons_fetch"),
             ("push", "pons_push"),
+            ("add-remote", "pons_add_remote"),
             ("authority", "pons_authority"),
             ("publish", "pons_publish"),
             ("lane-clone", "pons_lane_clone"),

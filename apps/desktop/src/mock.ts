@@ -3,7 +3,7 @@
 
 import type {
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  NotifyKindSetting, PublishStatus, QueueEntry, Review, RunTotals, SecretInfo, UpdateInfo, WhyOutcome,
+  NotifyKindSetting, PublishStatus, QueueEntry, RemoteStatus, Review, RunTotals, SecretInfo, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -43,6 +43,37 @@ function readTours(): unknown {
   }
 }
 const REPO = "/Users/you/code/demo";
+// Same name as REPO, to show how clashing project names are told apart.
+const FORK = "/Users/you/forks/demo";
+const NO_REMOTE = "/Users/you/code/flowform";
+
+// Per repo: the sample repo uses git authority and PR mode; the fork is
+// local authority (landing there leaves origin behind); flowform has no
+// remote until you add one.
+const remotes: Record<string, RemoteStatus> = {
+  [REPO]: { authority: "git", remote: "origin", trunk: "main", trunk_commit_id: "791b9b985751", remote_commit_id: "791b9b985751", ahead: 2, behind: 0, land_via: "pr" },
+  [FORK]: { authority: "local", remote: "origin", trunk: "main", trunk_commit_id: "791b9b985751", remote_commit_id: "791b9b985751", ahead: 0, behind: 0, land_via: "push" },
+  [NO_REMOTE]: { authority: "local", remote: null, trunk: "main", trunk_commit_id: "44aa12cd9e01", remote_commit_id: null, ahead: 0, behind: 0, land_via: "push" },
+};
+function remoteOf(repo: unknown): RemoteStatus {
+  return remotes[String(repo)] ?? remotes[REPO];
+}
+/** Land in the sample repo: what reaches the remote depends on its authority. */
+function mockLand(repo: unknown, lane: string) {
+  const r = remoteOf(repo);
+  const out = { lane, change_id: "x", commit_id: "5e5e5e5e5e5e", trunk: "main", next_change_id: "y" };
+  r.trunk_commit_id = out.commit_id;
+  if (r.authority === "git" && r.land_via === "pr") {
+    r.ahead++;
+    return { ...out, publish_pending: true };
+  }
+  if (r.authority === "git" && r.remote) {
+    r.remote_commit_id = r.trunk_commit_id;
+    return { ...out, pushed_to: r.remote };
+  }
+  if (r.remote_commit_id) r.ahead++;
+  return out;
+}
 
 const claude = { kind: "agent" as const, name: "claude", model: "claude-opus-5-5" };
 const codex = { kind: "agent" as const, name: "codex", model: "gpt-6" };
@@ -105,6 +136,23 @@ const lanes: LaneView[] = [
     scope: { globs: ["src/config/**"], exclusive: false },
     note: null,
     issue: { id: 5, key: "L5", number: null, title: "Config parser crashes on empty input", url: null, state: "open", labels: ["type: bug"] },
+  },
+  {
+    // Landed earlier and continues with a fresh, empty change.
+    name: "rate-limit",
+    path: "/Users/you/.pons/lanes/demo/rate-limit",
+    change_id: "vvkqmzoplsnrtyui",
+    intent: "",
+    provenance: { actor: you, thread: null },
+    status: "open",
+    created_at: now - 5400,
+    commit_id: "e3e3e3e3e3e30000",
+    files: [],
+    has_conflict: false,
+    on_trunk_tip: true,
+    scope: null,
+    note: null,
+    issue: null,
   },
 ];
 
@@ -217,7 +265,16 @@ function review(lane: string): Review {
               output: "", tester: "agent:claude", duration_ms: 64000, created_at: now - 50,
             },
           ]
-        : [],
+        : view.files.length === 0
+          ? [
+              // A result from an earlier run on this same empty version: stale.
+              {
+                lane, change_id: view.change_id, commit_id: view.commit_id, name: "tester", kind: "agent",
+                status: "fail", summary: "Nothing to test: the lane has no changes.", output: "", tester: "agent:claude",
+                duration_ms: 21000, created_at: now - 3000,
+              },
+            ]
+          : [],
     configured_checks: ["tests", "tester"],
     require_checks: true,
     ...rules,
@@ -235,7 +292,9 @@ function review(lane: string): Review {
         ? ["behind trunk; run `pons sync docs-setup` then `pons test docs-setup`"]
         : view.name === "auth-refresh"
           ? []
-          : ["checks not passed: tests (not run), tester (not run)"]),
+          : view.files.length === 0
+            ? ["no changes to land"]
+            : ["checks not passed: tests (not run), tester (not run)"]),
   };
 }
 
@@ -434,7 +493,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "repos":
       return [
         { path: REPO, name: "demo", added_at: now },
-        { path: "/Users/you/code/flowform", name: "flowform", added_at: now },
+        { path: NO_REMOTE, name: "flowform", added_at: now },
+        { path: FORK, name: "demo", added_at: now },
       ];
     case "daemon_status":
       return { running: true, socket: "~/.pons/ponsd.sock", info: { version: "0.1.0", repos: [REPO] } };
@@ -442,10 +502,22 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return assets;
     case "agents":
       return agents;
-    case "agent_log":
-      return { ...agents[0], output: "Reading src/config/parse.ts…\nAdding a guard for empty input…\nRunning tests: 14 passed\n", truncated: false };
+    case "agent_log": {
+      // Claude Code's settings warnings arrive on stderr, mixed into the log.
+      const stderr = "Warning: ignoring invalid permission rule \"Bash(npm:*)\" in ~/.claude/settings.json\nWarning: 2 permission rules in ~/.claude/settings.json were skipped\n";
+      const activity = "[started, model gpt-6]\nReading src/config/parse.ts…\n→ Edit src/config/parse.ts\n→ Bash npm test\n— finished: success, 4 turns, 21k tokens, 3 min\n";
+      return {
+        ...agents[0], output: stderr + activity, truncated: false, activity, activity_truncated: false, stderr,
+        answer: "Empty input now returns the default config instead of throwing. Added a test for \"\" and whitespace-only input; all 14 tests pass.",
+      };
+    }
     case "whoami":
       return "human:you";
+    case "land_tested": {
+      await sleep(1200);
+      const test = { lane: args.lane, commit_id: "6007ef09", config_source: "trunk", results: review(String(args.lane)).checks, passed: true };
+      return { test, land: mockLand(args.repo, String(args.lane)) };
+    }
     case "test":
       await sleep(1200);
       return { lane: args.lane, commit_id: "6007ef09", config_source: "trunk", results: review(String(args.lane)).checks, passed: true };
@@ -521,8 +593,35 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
           });
         case "why":
           return { ...why, path: String(req.params?.path) };
-        case "authority":
-          return { authority: "git", remote: "origin", trunk: "main", trunk_commit_id: "791b9b985751", remote_commit_id: "791b9b985751", ahead: 2, behind: 0, land_via: "pr" };
+        case "authority": {
+          const r = remoteOf(args.repo);
+          if (p.set === "git" || p.set === "local") r.authority = p.set;
+          return { ...r };
+        }
+        case "add_remote": {
+          const r = remoteOf(args.repo);
+          const url = String(p.url ?? "").trim();
+          if (!url) throw "the remote's URL is empty";
+          if (r.remote) throw `this repo already has a git remote named "${r.remote}"`;
+          await sleep(400);
+          r.remote = (p.name as string) || "origin";
+          r.remote_commit_id = null;
+          return { ...r };
+        }
+        case "fetch": {
+          await sleep(600);
+          const r = remoteOf(args.repo);
+          if (!r.remote) throw "this repo has no git remote; add one with `git remote add origin <url>`";
+          return { ...r, status: { ...r }, fast_forwarded: false, rebased: 0, diverged: false, conflict: null };
+        }
+        case "push": {
+          await sleep(600);
+          const r = remoteOf(args.repo);
+          if (!r.remote) throw "this repo has no git remote; add one with `git remote add origin <url>`";
+          r.remote_commit_id = r.trunk_commit_id;
+          r.ahead = 0;
+          return { remote: r.remote, pushed: true, commit_id: r.trunk_commit_id };
+        }
         case "files":
           return { revision: "trunk", commit_id: "791b9b98", files };
         case "lane_new":
@@ -546,7 +645,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
         case "scan":
           return [{ lane: p.lane, commit_id: "6007ef09", findings: review(String(p.lane)).secrets, allowed: [] }];
         case "land":
-          return { lane: p.lane, change_id: "x", commit_id: "5e5e5e5e5e5e", trunk: "main", next_change_id: "y", publish_pending: true };
+          return mockLand(args.repo, String(p.lane));
         case "queue_list":
           return queue;
         case "queue_add":

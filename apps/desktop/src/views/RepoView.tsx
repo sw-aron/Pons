@@ -1,10 +1,10 @@
 // A repo: browse code (with who-wrote-this on every line), history of
 // landings, and the agents Pons has started here.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentRun, type WhyHunk } from "../api";
 import type { Go } from "../App";
-import { confirmDialog, Empty, ErrorBox, PublishChip, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { confirmDialog, Empty, ErrorBox, PublishChip, remoteChanged, Spinner, StatusMark, useAction, usePoll, useRemoteChanged } from "../ui";
 import { TopBar } from "./LaneView";
 import { LandingTab } from "./LandingTab";
 import { IssuesTab } from "./IssuesTab";
@@ -41,7 +41,7 @@ export function RepoView(props: {
   };
   return (
     <>
-      <TopBar title={name}>
+      <TopBar title={name} tip={repo}>
         <div className="tabs">
           {(Object.keys(TAB_LABEL) as RepoTab[]).map((t) => (
             <button key={t} data-tour={`tab-${t}`} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
@@ -72,10 +72,11 @@ export function RepoView(props: {
 
 function RemoteControls({ repo }: { repo: string }) {
   const status = usePoll(() => api.remote(repo), [repo], 15000);
+  useRemoteChanged(repo, () => void status.reload());
   const action = useAction();
   const s = status.data;
   if (!s) return null;
-  if (!s.remote) return <span className="chip" data-tour="remote" title="Add one with `git remote add origin <url>`">no remote</span>;
+  if (!s.remote) return <AddRemote repo={repo} onAdded={() => void status.reload()} />;
   const state =
     s.remote_commit_id === null ? "not pushed yet"
       : s.ahead && s.behind ? `diverged ${s.ahead}↑ ${s.behind}↓`
@@ -100,13 +101,65 @@ function RemoteControls({ repo }: { repo: string }) {
         onClick={() => void action.run("fetch", async () => { await api.fetch(repo); await status.reload(); })}>
         {action.busy === "fetch" ? <Spinner /> : null} Fetch
       </button>
-      {s.ahead > 0 && (
-        <button className="btn ghost small" data-tour="remote" disabled={!!action.busy} title={action.error ?? undefined}
-          onClick={() => void action.run("push", async () => { await api.push(repo); await status.reload(); })}>
+      {(s.ahead > 0 || s.remote_commit_id === null) && (
+        <button className="btn ghost small" data-tour="remote" disabled={!!action.busy}
+          title={action.error ?? (s.remote_commit_id === null ? `${s.remote} has no ${s.trunk} yet` : `${s.ahead} to push`)}
+          onClick={() => void action.run("push", async () => { await api.push(repo); await status.reload(); remoteChanged(repo); })}>
           {action.busy === "push" ? <Spinner /> : null} Push
         </button>
       )}
     </>
+  );
+}
+
+/**
+ * No git remote: say what that means (Fetch and Push need one) and offer to
+ * add one (`pons add-remote`, i.e. `git remote add origin <url>`).
+ */
+function AddRemote({ repo, onAdded }: { repo: string; onAdded: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [url, setUrl] = useState("");
+  const action = useAction();
+  const anchor = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => { if (!anchor.current?.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [open]);
+  const add = () =>
+    void action.run("add", async () => {
+      await api.addRemote(repo, url.trim());
+      setOpen(false);
+      setUrl("");
+      onAdded();
+    });
+  return (
+    <span className="popover-anchor" data-tour="remote" ref={anchor}>
+      <button className="chip" style={{ cursor: "pointer" }} onClick={() => setOpen(!open)}
+        title="No git remote: Fetch and Push need one. Click to add one.">
+        No git remote
+      </button>
+      <button className="btn ghost small" onClick={() => setOpen(!open)}>Add remote…</button>
+      {open && (
+        <div className="popover" onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>
+          <div style={{ fontWeight: 600 }}>No git remote: Fetch and Push need one</div>
+          <div className="muted small-text" style={{ margin: "4px 0 10px" }}>
+            Add one here as <span className="mono">origin</span>{" "}
+            (<span className="mono">git remote add origin &lt;url&gt;</span>); nothing is pushed until you click Push.
+          </div>
+          <div className="row">
+            <input className="input mono" autoFocus placeholder="git@github.com:you/repo.git" value={url}
+              onChange={(e) => setUrl(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && url.trim()) add(); }} />
+            <button className="btn primary small" disabled={!url.trim() || !!action.busy} onClick={add}
+              title={url.trim() ? undefined : "Paste the remote's URL first"}>
+              {action.busy === "add" && <Spinner />} Add
+            </button>
+          </div>
+          {action.error && <div style={{ marginTop: 8 }}><ErrorBox error={action.error} /></div>}
+        </div>
+      )}
+    </span>
   );
 }
 

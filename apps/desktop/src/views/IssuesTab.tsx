@@ -244,7 +244,8 @@ function IssueDetail({ repo, issue, go, onBack }: { repo: string; issue: string;
                     {action.busy === "reopen" && <Spinner />} Reopen
                   </button>
                 )}
-                <button className="btn primary small" disabled={!comment.trim() || !!action.busy} onClick={() => void doComment(false)}>
+                <button className="btn primary small" disabled={!comment.trim() || !!action.busy} onClick={() => void doComment(false)}
+                  title={comment.trim() ? undefined : "Write a comment first"}>
                   {action.busy === "comment" && <Spinner />} Comment
                 </button>
               </div>
