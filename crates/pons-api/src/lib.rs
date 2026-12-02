@@ -12,6 +12,7 @@
 
 mod agents;
 mod ask;
+pub mod chat;
 pub mod cli_tools;
 mod cost;
 mod fix;
@@ -31,6 +32,9 @@ pub use agents::{
     agent_start_with, agent_stop, render_log,
 };
 pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
+pub use chat::{
+    ChatEntry, ChatEntryKind, ChatLog, ChatSendOptions, ChatSent, ChatStatus, render_entry,
+};
 pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
 pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
 pub use issues::{IssueCreated, IssueSyncOutcome, github_repo, issue_sync, sync_landed_issue};
@@ -288,6 +292,110 @@ pub enum Request {
         cursor: Option<String>,
         issues: Vec<pons_core::issues::SyncedIssue>,
     },
+    /// Send the repo's main chat a message. It runs as the next turn, queued
+    /// behind a running one (see `chat`). Never handled by the repo's owner
+    /// thread: `ponsd` runs chat turns itself, else a `pons chat worker`.
+    ChatSend {
+        text: String,
+        /// Who sends it, `kind:name`; defaults to the local user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// Use this model for this and later turns.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// The main chat's transcript: entries after `since` (a `seq`), else the
+    /// last `limit` (default 200). `wait_ms` (at most 30000) waits for an
+    /// entry after `since` to arrive, for live views.
+    ChatLog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u64>,
+    },
+    /// Whether the main chat is running a turn, what's queued, its session
+    /// and what it cost so far.
+    ChatStatus,
+    /// Stop the main chat's running turn; `clear_queue` also drops queued
+    /// messages (otherwise they run next).
+    ChatStop {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clear_queue: bool,
+    },
+    /// Start a new Claude Code session for the main chat; the old transcript
+    /// is archived.
+    ChatReset,
+}
+
+/// The longest a [`Request::ChatLog`] waits.
+pub const CHAT_MAX_WAIT_MS: u64 = 30_000;
+
+impl Request {
+    /// Whether this is a main-chat request (handled outside the repo's owner
+    /// thread; see [`execute_chat`]).
+    pub fn is_chat(&self) -> bool {
+        matches!(
+            self,
+            Request::ChatSend { .. }
+                | Request::ChatLog { .. }
+                | Request::ChatStatus
+                | Request::ChatStop { .. }
+                | Request::ChatReset
+        )
+    }
+}
+
+/// Run a main-chat request for the repo at `root` (blocking). `ensure_runner`
+/// is called when the chat may need a runner: `ponsd` passes one that drains
+/// the chat in its own process; in-process callers start a detached
+/// `pons chat worker`.
+pub fn execute_chat(
+    root: &Path,
+    request: Request,
+    ensure_runner: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<Value, String> {
+    fn json<T: Serialize>(value: &T) -> Result<Value, String> {
+        serde_json::to_value(value).map_err(|e| e.to_string())
+    }
+    match request {
+        Request::ChatSend { text, from, model } => {
+            let sent = chat::send(
+                root,
+                &ChatSendOptions {
+                    text,
+                    from,
+                    model,
+                    event: None,
+                },
+            )?;
+            ensure_runner(root)?;
+            json(&sent)
+        }
+        Request::ChatLog {
+            since,
+            limit,
+            wait_ms,
+        } => {
+            let _ = ensure_runner(root);
+            let wait = wait_ms.map(|ms| std::time::Duration::from_millis(ms.min(CHAT_MAX_WAIT_MS)));
+            json(&chat::log(root, since, limit, wait))
+        }
+        Request::ChatStatus => {
+            let _ = ensure_runner(root);
+            json(&chat::status(root))
+        }
+        Request::ChatStop { clear_queue } => {
+            let status = chat::stop(root, clear_queue)?;
+            // The runner records the stopped turn (or a new one does, if the
+            // old runner went away).
+            let _ = ensure_runner(root);
+            json(&status)
+        }
+        Request::ChatReset => json(&chat::reset(root)?),
+        other => Err(format!("not a chat request: {other:?}")),
+    }
 }
 
 /// Result of [`Request::LaneClone`].
@@ -342,6 +450,8 @@ impl Request {
                     set: None,
                     skip: None,
                 }
+                | Request::ChatLog { .. }
+                | Request::ChatStatus
         )
     }
 }
@@ -375,6 +485,11 @@ impl Request {
             | Request::PublishBranch { .. }
             | Request::PublishRecord { .. }
             | Request::IssueSyncApply { .. } => Action::Publish,
+            // The chat starts agents and lands; ponsd also requires
+            // maintainer to send (see `agent_start_allowed`).
+            Request::ChatSend { .. } | Request::ChatStop { .. } | Request::ChatReset => {
+                Action::AgentStart
+            }
             _ => Action::Write,
         }
     }
@@ -416,6 +531,11 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
     let err = |e: pons_engine::Error| e.to_string();
     match request {
         Request::Ping => json(ping_info()),
+        request @ (Request::ChatSend { .. }
+        | Request::ChatLog { .. }
+        | Request::ChatStatus
+        | Request::ChatStop { .. }
+        | Request::ChatReset) => execute_chat(repo.root(), request, &chat::ensure_local_runner),
         Request::Lanes => json(repo.lanes().await.map_err(err)?),
         Request::Status { lane } => json(repo.lane(&lane).await.map_err(err)?),
         Request::LaneNew {

@@ -844,6 +844,7 @@ pub(crate) fn sync_runs(repo: &pons_engine::PonsRepo) {
             );
         }
     }
+    crate::chat::sync_runs(repo);
 }
 
 /// What an agent's output says about its usage.
@@ -933,7 +934,7 @@ pub(crate) fn parse_usage(text: &str) -> ParsedUsage {
     out
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     let line = s.lines().next().unwrap_or("").trim();
     if line.chars().count() > max {
         format!("{}…", line.chars().take(max).collect::<String>())
@@ -945,7 +946,7 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 /// One line for a tool call, e.g. `→ Edit src/x.rs` or `→ Bash cargo test`.
-fn tool_line(name: &str, input: &Value) -> String {
+pub(crate) fn tool_line(name: &str, input: &Value) -> String {
     let detail = [
         "file_path",
         "path",

@@ -332,6 +332,11 @@ enum Command {
     /// Start coding agents in their own lanes and watch them work.
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// The repo's main chat: a Claude Code conversation that works only
+    /// through Pons (lanes, agents, review, test, land, issues). Each message
+    /// runs as one turn; messages sent during a turn queue behind it.
+    #[command(subcommand)]
+    Chat(ChatCommand),
     /// Lane previews: run a lane's dev server on its own port to try a
     /// change before landing it. The command is `[preview] run` in the
     /// lane's pons.toml (the port is in $PORT), else package.json's `dev`
@@ -784,6 +789,48 @@ enum AgentCommand {
     },
     /// Stop a running agent. Its lane and edits stay.
     Stop { lane: String },
+}
+
+#[derive(Subcommand)]
+enum ChatCommand {
+    /// Send the main chat a message. It runs now, or after the running turn.
+    Send {
+        message: String,
+        /// Follow the transcript until the turn answering this message ends.
+        #[arg(long)]
+        wait: bool,
+        /// Claude model for this and later turns (e.g. `sonnet`, `haiku`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Who is sending, `kind:name` (default: you).
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Show the chat's transcript: the last entries, or those after --since.
+    Log {
+        /// Only entries after this `seq` (from a previous log or status).
+        #[arg(long)]
+        since: Option<u64>,
+        /// How many entries to show without --since.
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        /// Keep following new entries (Ctrl-C to stop).
+        #[arg(long, short)]
+        follow: bool,
+    },
+    /// Whether a turn is running, what's queued, the session and the cost.
+    Status,
+    /// Stop the running turn. Queued messages run next unless --clear-queue.
+    Stop {
+        #[arg(long)]
+        clear_queue: bool,
+    },
+    /// Start a new Claude Code session; the old transcript is archived.
+    Reset,
+    /// Run queued turns until the queue is empty (started in the background
+    /// by `pons chat send` when ponsd isn't running).
+    #[command(hide = true)]
+    Worker,
 }
 
 #[derive(Subcommand)]
@@ -1635,6 +1682,7 @@ async fn run(cli: Cli) -> Result<()> {
             let run = pons_api::agent_stop(&cwd, &lane).map_err(|e| anyhow!(e))?;
             out.print(&run, || format!("Stopped the agent in lane {}", run.lane))
         }
+        Command::Chat(command) => chat_command(&cwd, &out, command).await,
         Command::Preview(PreviewCommand::Start {
             lane,
             command,
@@ -3679,6 +3727,184 @@ fn preview_state(p: &pons_api::Preview) -> String {
     }
 }
 
+async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<()> {
+    match command {
+        ChatCommand::Send {
+            message,
+            wait,
+            model,
+            actor,
+        } => {
+            let from = actor_or_user(actor)?;
+            let sent: pons_api::ChatSent = call(
+                cwd,
+                Request::ChatSend {
+                    text: message,
+                    from: Some(from),
+                    model,
+                },
+            )
+            .await?;
+            if !wait {
+                return out.print(&sent, || {
+                    if sent.queued {
+                        format!(
+                            "Queued (message {}); it runs after the current turn.\n  watch: pons chat log -f",
+                            sent.id
+                        )
+                    } else {
+                        format!("Sent (message {}).\n  watch: pons chat log -f", sent.id)
+                    }
+                });
+            }
+            let (entries, failed) = follow_chat(cwd, out, sent.id - 1, Some(sent.id)).await?;
+            if out.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "id": sent.id,
+                        "entries": entries,
+                    }))?
+                );
+            }
+            match failed {
+                Some(error) => bail!("the turn failed: {error}"),
+                None => Ok(()),
+            }
+        }
+        ChatCommand::Log {
+            since,
+            limit,
+            follow,
+        } => {
+            let log: pons_api::ChatLog = call(
+                cwd,
+                Request::ChatLog {
+                    since,
+                    limit: Some(limit),
+                    wait_ms: None,
+                },
+            )
+            .await?;
+            if !follow {
+                return out.print(&log, || {
+                    let text = render_chat(&log.entries);
+                    if text.is_empty() {
+                        "The chat is empty. Try `pons chat send \"...\"`.".to_owned()
+                    } else {
+                        text
+                    }
+                });
+            }
+            print_chat(out, &log.entries);
+            let last = log.status.last_seq.max(since.unwrap_or(0));
+            follow_chat(cwd, out, last, None).await.map(|_| ())
+        }
+        ChatCommand::Status => {
+            let status: pons_api::ChatStatus = call(cwd, Request::ChatStatus).await?;
+            out.print(&status, || {
+                let state = match status.turn {
+                    Some(t) => format!("running turn {t}"),
+                    None => "idle".to_owned(),
+                };
+                format!(
+                    "{state}, {} queued\n  session: {}\n  model:   {}\n  turns:   {} (${:.2}, {} tokens)",
+                    status.queued,
+                    status.session_id.as_deref().unwrap_or("(none yet)"),
+                    status.model.as_deref().unwrap_or("(Claude Code's default)"),
+                    status.turns,
+                    status.cost_usd,
+                    pons_core::runs::human_count(status.total_tokens),
+                )
+            })
+        }
+        ChatCommand::Stop { clear_queue } => {
+            let status: pons_api::ChatStatus = call(cwd, Request::ChatStop { clear_queue }).await?;
+            out.print(&status, || match status.queued {
+                0 => "Stopped.".to_owned(),
+                n => format!("Stopped; {n} queued message(s) run next."),
+            })
+        }
+        ChatCommand::Reset => {
+            let status: pons_api::ChatStatus = call(cwd, Request::ChatReset).await?;
+            out.print(&status, || "Started a new chat session.".to_owned())
+        }
+        ChatCommand::Worker => {
+            let root = pons_engine::find_root(cwd)?;
+            tokio::task::spawn_blocking(move || pons_api::chat::drain(&root, &|_| {}))
+                .await?
+                .map_err(|e| anyhow!(e))
+        }
+    }
+}
+
+fn render_chat(entries: &[pons_api::ChatEntry]) -> String {
+    entries
+        .iter()
+        .map(pons_api::render_entry)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn print_chat(out: &Output, entries: &[pons_api::ChatEntry]) {
+    if out.json {
+        return;
+    }
+    let text = render_chat(entries);
+    if !text.is_empty() {
+        println!("{text}");
+    }
+}
+
+/// Print chat entries after `since` as they arrive. With `until` (a message
+/// id), stop when the turn answering it ends; returns the entries seen and
+/// the turn's error, if it failed.
+async fn follow_chat(
+    cwd: &Path,
+    out: &Output,
+    mut since: u64,
+    until: Option<u64>,
+) -> Result<(Vec<pons_api::ChatEntry>, Option<String>)> {
+    use pons_api::ChatEntryKind;
+    let mut seen = Vec::new();
+    let mut turn = None;
+    loop {
+        let log: pons_api::ChatLog = call(
+            cwd,
+            Request::ChatLog {
+                since: Some(since),
+                limit: None,
+                wait_ms: Some(pons_api::CHAT_MAX_WAIT_MS),
+            },
+        )
+        .await?;
+        print_chat(out, &log.entries);
+        for entry in log.entries {
+            since = since.max(entry.seq);
+            match &entry.entry {
+                ChatEntryKind::TurnStart { messages, .. }
+                    if until.is_some_and(|id| messages.contains(&id)) =>
+                {
+                    turn = entry.turn;
+                }
+                ChatEntryKind::TurnEnd { stopped, error, .. }
+                    if turn.is_some() && entry.turn == turn =>
+                {
+                    let failed = match (stopped, error) {
+                        (true, _) => Some("stopped".to_owned()),
+                        (false, e) => e.clone(),
+                    };
+                    seen.push(entry);
+                    return Ok((seen, failed));
+                }
+                _ => {}
+            }
+            seen.push(entry);
+        }
+    }
+}
+
 fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
@@ -3743,6 +3969,13 @@ mod tests {
             ("agent list", "pons_agents"),
             ("agent log", "pons_agent_log"),
             ("agent stop", "pons_agent_stop"),
+            ("chat send", "pons_chat_send"),
+            ("chat log", "pons_chat_log"),
+            ("chat status", "pons_chat_status"),
+            ("chat stop", "pons_chat_stop"),
+            ("chat reset", "pons_chat_reset"),
+            // Internal: the background runner `pons chat send` starts.
+            ("chat worker", ""),
             ("preview start", "pons_preview_start"),
             ("preview list", "pons_previews"),
             ("preview status", "pons_preview_status"),

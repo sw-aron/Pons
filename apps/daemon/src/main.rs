@@ -15,7 +15,7 @@ mod remote;
 mod repo_actor;
 mod watch;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -50,6 +50,60 @@ pub(crate) struct Daemon {
     debounce: Duration,
     /// Where the HTTP listener is bound, if it's on.
     http: Arc<Mutex<Option<String>>>,
+    /// Repos whose main chat this process is running turns for.
+    chats: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl Daemon {
+    /// Run the repo's queued chat turns in this process if nobody is (the
+    /// chat's runner lock also keeps out other processes). Turn progress
+    /// goes out as `chat` events on `/v1/events`.
+    fn ensure_chat_runner(&self, runtime: &tokio::runtime::Handle, root: &Path) {
+        if !pons_api::chat::needs_runner(root) {
+            return;
+        }
+        if !self
+            .chats
+            .lock()
+            .expect("chat registry poisoned")
+            .insert(root.to_owned())
+        {
+            return;
+        }
+        let daemon = self.clone();
+        let handle = runtime.clone();
+        let root = root.to_owned();
+        runtime.spawn_blocking(move || {
+            log(&format!("chat: running turns for {}", root.display()));
+            let drained = pons_api::chat::drain(&root, &events::emit);
+            if let Err(e) = &drained {
+                log(&format!("chat: {}: {e}", root.display()));
+            }
+            daemon
+                .chats
+                .lock()
+                .expect("chat registry poisoned")
+                .remove(&root);
+            // A message queued after the drain's last look, while this repo
+            // was still marked as running, would otherwise wait.
+            if drained.is_ok() {
+                daemon.ensure_chat_runner(&handle, &root);
+            }
+        });
+    }
+
+    async fn chat(&self, root: PathBuf, request: Request) -> Result<serde_json::Value, String> {
+        let daemon = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            pons_api::execute_chat(&root, request, &|root| {
+                daemon.ensure_chat_runner(&runtime, root);
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
 }
 
 fn main() -> Result<()> {
@@ -77,7 +131,15 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
         repos: Arc::new(Mutex::new(HashMap::new())),
         debounce: Duration::from_millis(args.debounce_ms),
         http: Arc::new(Mutex::new(None)),
+        chats: Arc::new(Mutex::new(HashSet::new())),
     };
+
+    // Chats with queued messages or a turn whose runner went away (the
+    // daemon restarted mid-turn) carry on.
+    let runtime = tokio::runtime::Handle::current();
+    for repo in pons_api::repos().unwrap_or_default() {
+        daemon.ensure_chat_runner(&runtime, Path::new(&repo.path));
+    }
 
     let config = match pons_core::remote::read_config() {
         Ok(config) => config,
@@ -201,6 +263,9 @@ pub(crate) async fn handle(
         return Ok(info);
     }
     let root = pons_engine::find_root(&envelope.repo).map_err(|e| e.to_string())?;
+    if envelope.request.is_chat() {
+        return daemon.chat(root, envelope.request).await;
+    }
     let handle = {
         let mut repos = daemon.repos.lock().expect("repo registry poisoned");
         match repos.get(&root) {

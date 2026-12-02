@@ -412,6 +412,9 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | List files | `pons files [lane] [--trunk]` | `pons_files` |
 | Start an agent in a new lane | `pons agent start <lane> -t <task> [--issue <n>] [--agent claude\|codex] [--model] [--scope <glob>…] [--exclusive]` | `pons_agent_start` (`issue`) |
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
+| Message the repo's main chat | `pons chat send "<message>" [--wait] [--model] [--actor]` | `pons_chat_send` (`model`, `actor`) |
+| The main chat's transcript | `pons chat log [--since <seq>] [--limit N] [-f]` | `pons_chat_log` (`since`, `limit`, `wait_ms`) |
+| Main chat state, stop, new session | `pons chat status\|stop [--clear-queue]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`), `pons_chat_reset` |
 | Preview a lane (dev server on its own port) | `pons preview start <lane> [--cmd <command>] [--timeout <s>]` | `pons_preview_start` (`command`, `timeout_secs`) |
 | Previews and their output | `pons preview list [--all]\|status <lane>\|stop <lane>\|logs <lane> [--kb]` | `pons_previews` (`all`), `pons_preview_status`, `pons_preview_stop`, `pons_preview_logs` (`kb`) |
 | Known repos | `pons repos list\|add\|rm` | `pons_repos`, `pons_repo_add`, `pons_repo_remove` |
@@ -564,7 +567,7 @@ Bind to localhost; the intended deployment is Cloudflare Tunnel to
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
 | `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write). The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
-| `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"), and a keep-alive comment every 15 s |
+| `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"; `{"type":"chat","event":"entry","repo","entry","ts"}` per main-chat transcript entry and `{"type":"chat","event":"status","repo","status","ts"}` when a turn starts or ends, for turns ponsd runs; see "Pons chat"), and a keep-alive comment every 15 s |
 
 HTTP status codes are for the transport (401 unauthenticated, 403 not
 permitted or repo not registered, 429 rate limited, 400 bad JSON, 500 when
@@ -1054,6 +1057,135 @@ Totals are `runs`, `fix_runs`, the token counts, `total_tokens`, `cost_usd`
 `agents`. The text output reads "cost $0.42, 38k tokens, 6 min (1 run:
 claude@claude-opus-5-5)", with a `+` after the cost when some runs reported
 tokens only.
+
+## Pons chat (M8)
+
+Each registered repo has one **main chat**: a Claude Code conversation that
+acts as the person's orchestrator and works only through Pons (#64; events
+waking it are #65, the app's chat view #66, lane agents as chats #67,
+interactive approvals #68).
+
+**Turns are short processes.** Nothing stays running between messages. A turn
+runs, with cwd = the repo root (the main checkout):
+
+```
+claude -p --output-format stream-json --verbose --permission-mode dontAsk \
+  --settings <permissions json> --append-system-prompt <orchestrator prompt> \
+  [--model <m>] (--session-id <uuid> | --resume <uuid>) \
+  --strict-mcp-config --mcp-config <json: pons = `<this pons> mcp`>
+```
+
+with the message on stdin (a file, so long messages stay out of argv and no
+variadic flag can swallow it). The first turn picks a UUID and starts the
+session with `--session-id`; once Claude Code's `system`/`init` event has
+reported the session, later turns `--resume` it (a first turn that dies before
+that starts a fresh id next time). The MCP server is this machine's `pons`
+(`$PONS_BIN`, the running `pons`, `pons` next to `ponsd`/the app, else PATH)
+with `PONS_ACTOR=agent:main-chat[@model]`, `PONS_THREAD=pons:chat/<repo dir
+name>` and `PONS_CHAT=<root>` (plus `PONS_HOME`/`PONS_SOCKET`/`PONS_DAEMON`
+when set). Like agent runs, `claude` runs under an `sh` wrapper in its own
+process group that writes an exit file, and its output goes to a file, not a
+pipe: a turn survives its runner dying, and the next runner carries on from
+the last line already in the transcript. `$PONS_CLAUDE` overrides the binary.
+
+**Orchestrator prompt.** `crates/pons-api/src/chat_prompt.md`
+(`include_str!`, with the repo, its name and the lanes dir filled in). It says:
+never edit the main checkout; there is no shell, use `pons_test`/`pons_review`;
+answer questions from the code without a lane; for small changes create its
+own lane (`pons_lane_new`, the request as intent or `issue=`), edit inside the
+lane path, review, `pons_land test=true`, leave a `pons_note`; delegate bigger
+or parallel work to `pons_agent_start` and report; ask when unclear; use
+issues; never approve protected paths or waive secrets.
+
+**Safety defaults** (until #68 adds interactive approvals). `--settings`
+sets `defaultMode: dontAsk`, so in print mode anything not allowed is refused
+rather than asked about:
+- allow: `mcp__pons` (every pons tool), `Read`, `Glob`, `Grep`, `LS`,
+  `TodoWrite`, and `Edit`/`Write`/`MultiEdit`/`NotebookEdit` on
+  `//<lanes dir>/**`, which is also an `additionalDirectories` entry (lanes
+  live outside the main checkout by default);
+- deny (wins over allow rules in the user's own settings): `Bash`,
+  `WebFetch`, `WebSearch`, `Task`, `Agent`, the edit tools on `//<repo>/**`
+  (unless the lanes dir is inside the repo, where that would cover the lanes
+  too), and the pons tools the chat must not call on itself:
+  `pons_chat_send`, `pons_chat_stop`, `pons_chat_reset`, `pons_approve`;
+- `--strict-mcp-config`: only the pons server, never the user's other MCP
+  servers (or a second `pons` with a different actor).
+`pons mcp` started with `$PONS_CHAT` also refuses `pons_chat_send|stop|reset`
+itself, so the chat can't message, stop or reset itself even if the rules
+changed. The chat gets no brokered secrets (lane agents it starts get theirs
+as usual); its tools still act as `agent:main-chat`, so protected paths and
+secret waivers still need a person.
+
+**Storage**, in `~/.pons/chat/<repo key>/` (`$PONS_HOME`; the key is the one
+agent runs use, from the repo root):
+
+| File | What |
+|---|---|
+| `chat.json` | `ChatState`: `session_id`, `session_started`, `model`, `last_seq`, `turns`, `queue`, `running` (turn, pid, started_at, messages, session, stop_requested), `recorded_turns`, `cost_usd`, `total_tokens` |
+| `transcript.jsonl` | append-only `ChatEntry` lines: `{seq, ts (unix ms), turn?, line?, kind, ...}` |
+| `turns/<n>.log`, `.exit`, `.prompt` | each turn's raw stream-json (0600), exit code and prompt |
+| `turns.jsonl` | finished turns as `AgentRunRecord`s |
+| `archive/<unix ms>/` | transcript and raw logs from before a `reset` |
+| `lock`, `runner.lock` | `flock`s: state updates; the one runner |
+
+Entry kinds (`kind`): `user {text, from}`, `event {text, source}` (#65),
+`turn_start {messages, session_id, resumed, model}`, `assistant {text}`,
+`tool_call {id, name, input}` (inputs over 4 KB become `{"_truncated": ...}`),
+`tool_result {id, name, is_error, text, truncated}` (first 2000 bytes),
+`stderr {text}` (non-JSON output lines), `turn_end {exit_code, stopped, error,
+duration_ms, usage, model, result}` and `notice {text}` (reset, dropped
+messages). `seq` is a cursor that keeps increasing across resets. Assistant
+text arrives per message block, not token by token (no
+`--include-partial-messages` yet).
+
+**Queue and concurrency.** One turn at a time per chat. `send` appends the
+message to the transcript and the queue; when the running turn ends,
+**everything queued runs as one follow-up turn** (merged: "N messages arrived
+while you were busy; answer them together: 1. … 2. …", events prefixed
+`[Pons event]`), so a burst costs one turn and the model sees it whole.
+`stop` sends SIGTERM to the turn's process group and writes exit 143; the turn
+ends with `stopped: true` and queued messages then run, unless
+`--clear-queue` drops them (a `notice` says so). `reset` (refused while a turn
+runs) archives the transcript and raw logs and forgets the session; queued
+messages go to the new session.
+
+**Who runs turns.** A runner (`pons_api::chat::drain`) holds `runner.lock`
+and works through the queue, picking up a turn left by a runner that died.
+`ponsd` runs chat requests itself (not on the repo's owner thread) and drains
+the chat on a blocking task, emitting each entry and status change as `chat`
+events on `/v1/events`; at startup it resumes any registered repo's chat with
+queued messages or an unfinished turn. Without the daemon, a chat request that
+leaves work starts a detached `pons chat worker` (hidden command, its own
+process group, output in `worker.log`). Every chat request checks whether a
+runner is needed, so nothing waits on a dead one for long.
+
+**Cost.** Each finished turn is an agent run: agent `main-chat`, kind `chat`,
+lane `(main chat)` (not a valid lane name, so it never mixes with a real
+lane), no change id, model from the stream, usage and cost from the `result`
+event. Like agent runs they're copied into `agent_runs` lazily (`log`,
+`review`, `why`, `cost`, `land`), so `pons cost` shows them under `by_agent`
+(`main-chat@<model>`) and `by_lane` (`(main chat)`). `pons chat status` has the
+running totals.
+
+**API.** Requests (socket, `/v1/rpc`, in-process): `chat_send {text, from?,
+model?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?}` →
+`{entries, status}` (`wait_ms` ≤ 30000 long-polls for an entry after `since`,
+so clients follow without a stream); `chat_status` → `ChatStatus {repo,
+running, turn, turn_started_at, queued, queue, session_id, model, turns,
+cost_usd, total_tokens, last_seq}`; `chat_stop {clear_queue?}` and
+`chat_reset` → `ChatStatus`. `pons chat send --wait` follows with `chat_log`
+until the turn answering its message ends (non-zero exit if it failed or was
+stopped); `pons chat log -f` follows forever. For the app (#66): load with
+`chat_log {limit}`, then follow with `chat_log {since: last seq, wait_ms}` (or
+`/v1/events` `chat` events remotely); send with `chat_send`, Stop with
+`chat_stop`; a message is queued until a `turn_start` lists its id.
+
+**Remote permissions.** `chat_log`/`chat_status` are `read`. `chat_send`,
+`chat_stop` and `chat_reset` are `agent-start`, and `chat_send`/`chat_reset`
+additionally need what an unscoped agent needs (maintainer), since the chat
+starts any agent and lands. A remote sender is recorded as `human:<principal>`
+whatever `from` claims, unless it claims an `agent:`.
 
 ## Secrets broker (M6)
 
@@ -1920,3 +2052,4 @@ browser.
 | 2026-12-01 | `pons add-remote` (`pons_add_remote`, `Request::AddRemote`) adds a git remote so the app can offer "add a remote" when a repo has none; named `add-remote` rather than `remote add` because `pons remote` is remote access (tokens, users). It never fetches or changes authority, and needs the settings permission. |
 | 2026-12-01 | Lane previews (#24): dev servers run like agent runs (an `sh` wrapper in its own process group, state and logs in `~/.pons/previews/`, liveness from the exit file and pid), not owned by ponsd, so they work without the daemon and survive whoever started them. The command is `--cmd`, else `[preview] run` in the lane's own `pons.toml`, else package.json's `dev` script; ports are per-lane stable (hash-picked start in 4300-4999, previous port reused), readiness is a loopback connect or an HTTP 2xx/3xx on `ready_path`; one preview per lane; removing a lane stops it. Secrets: trunk's `[secrets] needs` plus `lane:` grants, redacted from logs. Remotely, starting one is a `land` action (maintainer: it runs lane code in a shell), stopping one `write`, listing and logs `read`. |
 | 2026-12-01 | Watched snapshots (#12): `ponsd` records every changed path per workspace from a raw notify watcher (its own debounce for auto-snapshots: quiet for `--debounce-ms`, at most ten periods) and hands them to jj-lib as fsmonitor changed files (`FsmonitorSettings::Test` via `replace_fsmonitor_settings`, behind `pons_engine::FsMonitor`), each as `<path>/.gitignore` so jj rescans the path's whole subtree (directory moves and deletions). Every snapshot of a watched workspace syncs with the watcher first by writing a cookie into `.jj` and waiting for its event, so changes made before a request are never missed. Full scans: first snapshot since watching, watcher errors, rescan notices, `.gitignore` or `.git/info/exclude` changes, more than 20k paths, a lost cookie, a failed snapshot, a working-copy tree the daemon's last snapshot didn't leave, and every 15 minutes in the background. The in-process CLI keeps full scans. |
+| 2026-12-02 | Pons chat engine (#64): one main chat per repo, each turn a short `claude -p --output-format stream-json` process (`--session-id` on the first turn, `--resume` after; prompt on stdin) with only this machine's `pons mcp` attached, rather than a long-lived Claude process or the stream-json input mode, so nothing runs between turns and a turn survives the CLI, the app and the daemon. State and an append-only JSONL transcript in `~/.pons/chat/<repo key>/` like agent runs (not in the repo's `.pons`, so nothing is committed or snapshotted). Queued messages merge into one follow-up turn; stop keeps the queue unless asked. Safe default without approvals: `dontAsk` with pons tools, reads and lanes-dir edits allowed and Bash/web/subagents, main-checkout edits and the chat's self-tools denied. ponsd runs turns and streams `chat` events; without it a detached `pons chat worker` does, and `chat_log wait_ms` long-polling gives every client live updates over the existing request/reply socket. Turns are recorded as agent `main-chat` runs on lane `(main chat)`. |
