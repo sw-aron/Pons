@@ -18,6 +18,7 @@ mod issues;
 mod publish;
 mod queue;
 mod secrets;
+mod sets;
 
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,11 @@ pub use secrets::{
     ImportOutcome, ImportSkip, ScopeArgs, SecretInfo, SecretRunOptions, SecretRunOutcome, StaleRun,
     secret_grant, secret_import_env, secret_list, secret_remove, secret_revoke, secret_rotate,
     secret_run, secret_set,
+};
+pub use sets::{
+    SetCreated, SetLandOptions, SetLandOutcome, SetLane, SetMemberLanding, SetMemberStatus,
+    SetNewOptions, SetStatusView, set_attach, set_detach, set_land, set_list, set_new, set_remove,
+    set_status,
 };
 
 pub use publish::{
@@ -109,7 +115,14 @@ pub enum Request {
         /// Secret-scan findings to waive, as `path:line` (or `path`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allow_secrets: Vec<String>,
+        /// The change set this landing belongs to (a `Pons-Set` trailer).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<String>,
     },
+    /// Take a lane's latest landing off trunk again and put its change back
+    /// in the lane (used by `pons set land` when a later repo fails). Only
+    /// while trunk hasn't moved past it and it isn't on the remote.
+    Unland { lane: String, change_id: String },
     /// Recent landings with provenance.
     Log { limit: usize },
     /// Start managing the directory in the envelope's `repo` with Pons.
@@ -328,6 +341,7 @@ impl Request {
                 Action::Settings
             }
             Request::Land { .. }
+            | Request::Unland { .. }
             | Request::CheckPrepare { .. }
             | Request::CheckRecord { .. }
             | Request::CheckDiscard { .. }
@@ -489,13 +503,17 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::Land {
             lane,
             allow_secrets,
+            set,
         } => {
             agents::sync_runs(repo);
             json(
-                repo.land_with(&lane, &pons_engine::LandOptions { allow_secrets })
+                repo.land_with(&lane, &pons_engine::LandOptions { allow_secrets, set })
                     .await
                     .map_err(err)?,
             )
+        }
+        Request::Unland { lane, change_id } => {
+            json(repo.unland(&lane, &change_id).await.map_err(err)?)
         }
         Request::Checkpoints { lane } => json(repo.checkpoints(&lane).await.map_err(err)?),
         Request::Undo { lane, to } => json(repo.undo(&lane, to.as_deref()).await.map_err(err)?),
@@ -840,6 +858,7 @@ pub async fn land_tested_with(
                 Request::Land {
                     lane: lane.to_owned(),
                     allow_secrets: allow_secrets.to_vec(),
+                    set: None,
                 },
             )
             .await?,
@@ -1028,6 +1047,7 @@ mod tests {
         let land = Request::Land {
             lane: "a".into(),
             allow_secrets: Vec::new(),
+            set: None,
         };
         assert_eq!(land.required_scope(), Scope::Write);
         let approve = Request::Approve {
@@ -1070,12 +1090,21 @@ mod tests {
         assert_eq!(
             Request::Land {
                 lane: "a".into(),
-                allow_secrets: Vec::new()
+                allow_secrets: Vec::new(),
+                set: None
             }
             .action(),
             Action::Land
         );
         assert_eq!(Request::QueueAdd { lanes: vec![] }.action(), Action::Land);
+        assert_eq!(
+            Request::Unland {
+                lane: "a".into(),
+                change_id: "x".into()
+            }
+            .action(),
+            Action::Land
+        );
         assert_eq!(Request::Push.action(), Action::Publish);
         assert_eq!(
             Request::PublishStatus { fetch: true }.action(),

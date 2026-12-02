@@ -506,6 +506,56 @@ pub struct NoteArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetNewArgs {
+    /// Set name, also the lane name in every repo: letters, digits, '-', '_' or '.'.
+    pub name: String,
+    /// What the change is for, across all repos, in one line.
+    pub intent: String,
+    /// Registered repo names (from pons_repos) or paths; at least two.
+    pub repos: Vec<String>,
+    /// Who is working: agent:<name>@<model>. Defaults to $PONS_ACTOR, else agent:unknown.
+    pub actor: Option<String>,
+    /// Link or id of the conversation driving this work. Defaults to $PONS_THREAD.
+    pub thread: Option<String>,
+    /// Path globs every lane may change. Omit for no limit.
+    pub scope: Option<Vec<String>>,
+    /// Make the scope a lock in each repo.
+    pub exclusive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetAttachArgs {
+    /// Set id or name.
+    pub set: String,
+    /// Registered repo name or path.
+    pub repo: String,
+    /// The lane to attach (default: the set's name).
+    pub lane: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetDetachArgs {
+    /// Set id or name.
+    pub set: String,
+    /// Registered repo name or path of the member to take out.
+    pub repo: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetArg {
+    /// Set id or name, from pons_set_list.
+    pub set: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetLandArgs {
+    /// Set id or name.
+    pub set: String,
+    /// PR mode: open the pull requests now and cross-link them (default true).
+    pub publish: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueueAddArgs {
     /// Lanes to queue, in landing order.
     pub lanes: Vec<String>,
@@ -798,6 +848,7 @@ If the repo requires checks, landing without passing checks is refused."
             Request::Land {
                 lane: args.lane,
                 allow_secrets,
+                set: None,
             },
         )
         .await;
@@ -926,6 +977,99 @@ A lane that fails stays queued as failed with the reason, and the run continues.
     ) -> Result<CallToolResult, McpError> {
         let repo = self.repo(args.repo);
         Self::reply(pons_api::queue_run(&repo).await)
+    }
+
+    #[tool(
+        description = "Start a change set: one change across several repos, reviewed and landed together. \
+Creates a lane named after the set in each repo (all or none) with a shared set id and intent; returns each lane's path."
+    )]
+    async fn pons_set_new(
+        &self,
+        Parameters(args): Parameters<SetNewArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let actor = agent_actor(args.actor)?;
+        let options = pons_api::SetNewOptions {
+            name: args.name,
+            intent: args.intent,
+            repos: args.repos,
+            actor,
+            thread: args.thread.or_else(pons_core::thread_from_env),
+            scope: args.scope.unwrap_or_default(),
+            exclusive: args.exclusive.unwrap_or(false),
+        };
+        Self::reply(pons_api::set_new(&self.default_repo, &options).await)
+    }
+
+    #[tool(description = "Add an existing lane in another repo to a change set.")]
+    async fn pons_set_attach(
+        &self,
+        Parameters(args): Parameters<SetAttachArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            pons_api::set_attach(
+                &self.default_repo,
+                &args.set,
+                &args.repo,
+                args.lane.as_deref(),
+            )
+            .await,
+        )
+    }
+
+    #[tool(description = "Take a repo's lane out of a change set. The lane itself is kept.")]
+    async fn pons_set_detach(
+        &self,
+        Parameters(args): Parameters<SetDetachArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::set_detach(
+            &self.default_repo,
+            &args.set,
+            &args.repo,
+        ))
+    }
+
+    #[tool(
+        description = "List change sets (multi-repo changes), newest first, with their repos, lanes and status."
+    )]
+    async fn pons_set_list(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::set_list())
+    }
+
+    #[tool(
+        description = "Combined review of a change set across its repos: per repo, changed files, checks, protected-path \
+approval, scope, secret findings, conflicts with trunk and blockers, plus whether the whole set is ready to land."
+    )]
+    async fn pons_set_status(
+        &self,
+        Parameters(args): Parameters<SetArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::set_status(&args.set).await)
+    }
+
+    #[tool(
+        description = "Land every lane of a change set, or none: syncs and runs each repo's checks first and lands only if all \
+are ready; if a landing fails midway, the repos already landed are rolled back. PR-mode repos get cross-linked pull requests. \
+Can take minutes. Returns a result per repo."
+    )]
+    async fn pons_set_land(
+        &self,
+        Parameters(args): Parameters<SetLandArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let options = pons_api::SetLandOptions {
+            publish: args.publish.unwrap_or(true),
+        };
+        Self::reply(pons_api::set_land(&args.set, &options).await)
+    }
+
+    #[tool(description = "Forget a change set. Its lanes and landings are kept.")]
+    async fn pons_set_remove(
+        &self,
+        Parameters(args): Parameters<SetArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::set_remove(&args.set))
     }
 
     #[tool(

@@ -199,12 +199,14 @@ async fn secrets_block_landing_until_waived() {
     // A waiver for another line doesn't help.
     let wrong = LandOptions {
         allow_secrets: vec!["config.env:1".into()],
+        ..Default::default()
     };
     assert!(repo.land_with("s", &wrong).await.is_err());
     assert_eq!(git(&root, &["rev-parse", "main"]), main_before);
 
     let waived = LandOptions {
         allow_secrets: vec!["config.env:2".into()],
+        ..Default::default()
     };
     let landed = repo.land_with("s", &waived).await.unwrap();
     assert_eq!(git(&root, &["rev-parse", "main"]), landed.commit_id);

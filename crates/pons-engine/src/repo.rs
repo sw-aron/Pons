@@ -89,6 +89,10 @@ pub struct LandOptions {
     /// Secret-scan findings to waive, as `path:line` (or `path` for a whole file).
     #[serde(default)]
     pub allow_secrets: Vec<String>,
+    /// The change set this landing belongs to (`pons set land`), recorded
+    /// as a `Pons-Set` trailer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -751,6 +755,9 @@ impl PonsRepo {
         };
         let change_id = commit.change_id().reverse_hex();
         let mut description = with_trailers(&base, &change_id, name, &lane.provenance);
+        if let Some(set) = &options.set {
+            description.push_str(&format!("Pons-Set: {set}\n"));
+        }
         // Record checks that passed on exactly what's landing.
         for check in self.passing_checks_for(&commit)? {
             description.push_str(&format!("Pons-Check: {} pass\n", check.name));

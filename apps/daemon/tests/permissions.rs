@@ -302,6 +302,50 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
         .await;
     assert_eq!(status, 403, "{body}");
 
+    // A change set spanning both repos can't be used to land in `other`.
+    let member = |repo: &Path, name: &str| pons_core::sets::SetMember {
+        repo: repo.to_string_lossy().into_owned(),
+        repo_name: name.to_owned(),
+        lane: "x1".to_owned(),
+        change_id: None,
+        commit_id: None,
+        pr_url: None,
+    };
+    let set = pons_core::sets::create(pons_core::sets::ChangeSet {
+        id: pons_core::sets::new_id(),
+        name: "cross".to_owned(),
+        intent: "both repos".to_owned(),
+        status: Default::default(),
+        created_at: 0,
+        landed_at: None,
+        members: vec![member(&root, "repo"), member(&other, "other")],
+    })
+    .unwrap();
+    let jwt = c.assertion(None);
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/set_land",
+            &maint,
+            Some(&jwt),
+            Some(&json!({ "set": set.id })),
+        )
+        .await;
+    assert_eq!(
+        status, 403,
+        "a per-repo viewer can't land through a set: {body}"
+    );
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/set_status",
+            &maint,
+            Some(&jwt),
+            Some(&json!({ "set": set.id })),
+        )
+        .await;
+    assert_eq!(status, 200, "reading the set is fine: {body}");
+
     // Owner approves, recorded as the token's name.
     let (status, lane) = c.rpc(&owner, None, &root, "lane_new", lane_new("o1")).await;
     assert_eq!(status, 200, "{lane}");

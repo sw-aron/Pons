@@ -26,6 +26,7 @@ mod secrets;
 mod settings;
 mod timing;
 mod undo;
+mod unland;
 
 pub use bridge::{AdoptOutcome, AdoptedMerge, FetchOutcome, PushOutcome, RemoteStatus};
 pub use checks::{CheckPlan, TestOutcome, broker_prompt, discard_plan, run_checks};
@@ -42,3 +43,4 @@ pub use repo::{
 pub use scope::LaneRules;
 pub use secrets::{ScanOutcome, SecretFinding};
 pub use undo::{Checkpoint, CheckpointList, UndoOutcome};
+pub use unland::UnlandOutcome;

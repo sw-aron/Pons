@@ -8,8 +8,8 @@
 //!   (`{"id", "repo", "method", "params"}`), reply is its `Reply`.
 //! - `POST /v1/op/<name>`: helpers that run in the daemon's process instead
 //!   of being one request (`repos`, `agents`, `agent_log`, `test`,
-//!   `land_tested`, `agent_start`, `agent_stop`); reply `{"result"}` or
-//!   `{"error"}`.
+//!   `land_tested`, `agent_start`, `agent_stop`, and the change-set ops
+//!   `sets`, `set_status`, `set_land`); reply `{"result"}` or `{"error"}`.
 //! - `GET /v1/events`: Server-Sent Events, one `data:` line per event.
 //! - `GET /v1/whoami`: the calling token, principal, role and scope.
 //!
@@ -349,6 +349,21 @@ impl Remote {
             Ok(d) => d,
             Err(response) => return response,
         };
+        // A change set spans repos: the caller needs the action in every
+        // member repo, so a per-repo role can't be bypassed through a set.
+        if let Some(set) = args.get("set").and_then(Value::as_str)
+            && let Ok(set) = pons_core::sets::find(set)
+        {
+            for member in &set.members {
+                let member_root = match registered(Path::new(&member.repo)) {
+                    Ok(root) => root,
+                    Err(response) => return response,
+                };
+                if let Err(response) = authorize(caller, Some(&member_root), action) {
+                    return response;
+                }
+            }
+        }
         if name == "agent_start" {
             let agent = args
                 .get("agent")
@@ -422,9 +437,9 @@ fn registered(path: &Path) -> Result<PathBuf, HttpResponse> {
 
 fn op_action(name: &str) -> Option<Action> {
     match name {
-        "repos" | "agents" | "agent_log" => Some(Action::Read),
+        "repos" | "agents" | "agent_log" | "sets" | "set_status" => Some(Action::Read),
         "agent_start" | "agent_stop" => Some(Action::AgentStart),
-        "test" | "land_tested" => Some(Action::Land),
+        "test" | "land_tested" | "set_land" => Some(Action::Land),
         _ => None,
     }
 }
@@ -457,6 +472,27 @@ fn authorize(
 struct RepoLane {
     repo: PathBuf,
     lane: String,
+}
+
+#[derive(Deserialize)]
+struct SetArgs {
+    set: String,
+    #[serde(default)]
+    publish: Option<bool>,
+}
+
+/// A change set whose every member is a registered repo (remote callers
+/// can't reach other paths through a set either).
+#[allow(clippy::result_large_err)]
+fn registered_set(set: &str) -> Result<Result<String, String>, HttpResponse> {
+    let set = match pons_core::sets::find(set) {
+        Ok(set) => set,
+        Err(e) => return Ok(Err(e)),
+    };
+    for member in &set.members {
+        registered(Path::new(&member.repo))?;
+    }
+    Ok(Ok(set.id))
 }
 
 #[derive(Deserialize)]
@@ -543,6 +579,26 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
             let root = registered(&a.repo)?;
             to_json(pons_api::land_tested(&root, &a.lane).await)
         }
+        "sets" => to_json(pons_api::set_list()),
+        "set_status" => {
+            let a: SetArgs = args(value)?;
+            match registered_set(&a.set)? {
+                Ok(id) => to_json(pons_api::set_status(&id).await),
+                Err(e) => Err(e),
+            }
+        }
+        "set_land" => {
+            let a: SetArgs = args(value)?;
+            match registered_set(&a.set)? {
+                Ok(id) => {
+                    let options = pons_api::SetLandOptions {
+                        publish: a.publish.unwrap_or(true),
+                    };
+                    to_json(pons_api::set_land(&id, &options).await)
+                }
+                Err(e) => Err(e),
+            }
+        }
         "agent_start" => {
             let a: AgentStartArgs = args(value)?;
             let root = registered(&a.repo)?;
@@ -606,6 +662,8 @@ mod tests {
         assert_eq!(op_action("agents"), Some(Action::Read));
         assert_eq!(op_action("agent_start"), Some(Action::AgentStart));
         assert_eq!(op_action("land_tested"), Some(Action::Land));
+        assert_eq!(op_action("set_status"), Some(Action::Read));
+        assert_eq!(op_action("set_land"), Some(Action::Land));
         assert_eq!(op_action("rm_rf"), None);
     }
 }
