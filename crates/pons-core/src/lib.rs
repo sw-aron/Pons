@@ -10,6 +10,7 @@ pub mod issues;
 pub mod meta;
 pub mod project;
 pub mod registry;
+pub mod remote;
 pub mod runs;
 pub mod scope;
 mod types;

@@ -9,7 +9,9 @@ TypeScript source directly.
 - `client.ts`: the `PonsClient` interface.
 - `mock.ts`: `createMockClient()` / `mockClient`, an in-memory sample repo with
   simulated agents that finish, so UIs can be built without a backend.
-- `remote.ts`: `remoteClient(baseUrl, token)`, a stub until M5 part 2.
+- `remote.ts`: `remoteClient(baseUrl, token)`, a fetch-based client for `ponsd`'s
+  HTTP transport (`pons daemon serve-remote`, tokens from `pons remote token
+  create`), plus `remoteHealth(baseUrl)`. See "Remote access" in docs/SPEC.md.
 
 ```ts
 import { mockClient, type PonsClient } from "@pons/client";

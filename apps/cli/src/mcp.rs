@@ -101,6 +101,34 @@ pub struct ApproveArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ServeRemoteArgs {
+    /// Address to listen on, e.g. 127.0.0.1:7878 (default when turning on). Keep it on localhost.
+    pub listen: Option<String>,
+    /// true turns remote access off.
+    pub off: Option<bool>,
+    /// Require Cloudflare Access: team domain, e.g. myteam.cloudflareaccess.com. Needs cf_aud.
+    pub cf_team_domain: Option<String>,
+    /// The Access application's audience (AUD) tag. Needs cf_team_domain.
+    pub cf_aud: Option<String>,
+    /// true stops requiring Cloudflare Access.
+    pub no_cf_access: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TokenCreateArgs {
+    /// Device name, e.g. "phone". Approvals over remote are recorded as human:<name>.
+    pub name: String,
+    /// "read" (default), "write" or "admin".
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TokenRevokeArgs {
+    /// Token id from pons_remote_token_list (or its name, when unique).
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct DescribeArgs {
     /// Lane name.
     pub lane: String,
@@ -1061,6 +1089,77 @@ on APFS/btrfs/XFS, including ignored build output so builds start warm; other fi
         Parameters(_): Parameters<NoArgs>,
     ) -> Result<CallToolResult, McpError> {
         Self::reply(crate::service::install().map_err(|e| format!("{e:#}")))
+    }
+
+    #[tool(
+        description = "Turn ponsd's authenticated HTTP listener for remote clients on (default 127.0.0.1:7878) or off, \
+and set or clear Cloudflare Access. Saved in ~/.pons/remote.toml; restarts the background service if installed."
+    )]
+    async fn pons_daemon_serve_remote(
+        &self,
+        Parameters(args): Parameters<ServeRemoteArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let cf_access = match (args.cf_team_domain, args.cf_aud) {
+            (Some(team_domain), Some(aud)) => {
+                Some(pons_core::remote::CfAccess { team_domain, aud })
+            }
+            (None, None) => None,
+            _ => {
+                return Err(McpError::invalid_params(
+                    "cf_team_domain and cf_aud go together",
+                    None,
+                ));
+            }
+        };
+        Self::reply(crate::remote::serve_remote(
+            args.listen,
+            args.off.unwrap_or(false),
+            cf_access,
+            args.no_cf_access.unwrap_or(false),
+        ))
+    }
+
+    #[tool(
+        description = "Create a device token for remote access to ponsd (the phone app, another machine). \
+The secret is returned once; only its hash is stored. Scopes: read, write, admin. Only for a person setting up a device."
+    )]
+    async fn pons_remote_token_create(
+        &self,
+        Parameters(args): Parameters<TokenCreateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let scope = match args.scope.as_deref().unwrap_or("read").parse() {
+            Ok(scope) => scope,
+            Err(e) => return Err(McpError::invalid_params(format!("{e}"), None)),
+        };
+        Self::reply(crate::remote::token_create(&args.name, scope))
+    }
+
+    #[tool(description = "List remote-access device tokens: id, name, scope (never the secrets).")]
+    async fn pons_remote_token_list(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(crate::remote::token_list())
+    }
+
+    #[tool(
+        description = "Revoke a remote-access device token by id (or unique name). Takes effect immediately."
+    )]
+    async fn pons_remote_token_revoke(
+        &self,
+        Parameters(args): Parameters<TokenRevokeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(crate::remote::token_revoke(&args.id))
+    }
+
+    #[tool(
+        description = "Show whether ponsd serves remote clients over HTTP and where, the remote config and the device tokens."
+    )]
+    async fn pons_remote_status(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(crate::remote::status().await)
     }
 
     #[tool(description = "Stop ponsd and remove its background service.")]

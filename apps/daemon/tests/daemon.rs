@@ -33,6 +33,8 @@ struct Daemon {
 impl Daemon {
     async fn start(socket: &Path) -> Self {
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"))
+            // Never read the user's ~/.pons (registry, remote.toml).
+            .env("PONS_HOME", socket.parent().unwrap().join("pons-home"))
             .arg("--socket")
             .arg(socket)
             .arg("--debounce-ms")
@@ -168,6 +170,7 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
 
     // A second daemon refuses to take over the same socket.
     let second = Command::new(env!("CARGO_BIN_EXE_ponsd"))
+        .env("PONS_HOME", socket.parent().unwrap().join("pons-home"))
         .arg("--socket")
         .arg(&socket)
         .output()

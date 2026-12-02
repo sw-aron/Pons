@@ -6,7 +6,11 @@
 //!   through a single writer: no lock races between agents.
 //! - Watches each repo's main checkout and lanes and snapshots them shortly
 //!   after files change, so work is captured without anyone running `pons`.
+//! - Optionally serves the same protocol over authenticated HTTP for remote
+//!   clients (`--http`, or `listen` in `~/.pons/remote.toml`); see `remote`.
 
+mod events;
+mod remote;
 mod repo_actor;
 
 use std::collections::HashMap;
@@ -32,25 +36,59 @@ struct Args {
     /// How long files must be quiet before a lane is snapshotted.
     #[arg(long, default_value_t = 300, value_name = "MS")]
     debounce_ms: u64,
+    /// Also serve authenticated HTTP on this address (e.g. 127.0.0.1:7878).
+    /// Default: `listen` in ~/.pons/remote.toml, else off.
+    #[arg(long, value_name = "ADDR")]
+    http: Option<String>,
 }
 
 #[derive(Clone)]
-struct Daemon {
+pub(crate) struct Daemon {
     repos: Arc<Mutex<HashMap<PathBuf, RepoHandle>>>,
     debounce: Duration,
+    /// Where the HTTP listener is bound, if it's on.
+    http: Arc<Mutex<Option<String>>>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
-    let socket = args.socket.unwrap_or_else(socket_path);
+    let socket = args.socket.clone().unwrap_or_else(socket_path);
+    // Helpers that run in this process (remote ops like `test`) send their
+    // repo requests through `pons_api::dispatch`; point it back at this
+    // daemon so each repo keeps a single writer. Set before any threads start.
+    unsafe {
+        std::env::set_var("PONS_SOCKET", &socket);
+        std::env::set_var("PONS_DAEMON", "require");
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting tokio runtime")?
+        .block_on(serve(args, socket))
+}
+
+async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     let listener = bind(&socket).await?;
     log(&format!("listening on {}", socket.display()));
 
     let daemon = Daemon {
         repos: Arc::new(Mutex::new(HashMap::new())),
         debounce: Duration::from_millis(args.debounce_ms),
+        http: Arc::new(Mutex::new(None)),
     };
+
+    let config = match pons_core::remote::read_config() {
+        Ok(config) => config,
+        Err(e) => {
+            log(&format!("remote: ignoring unreadable config: {e}"));
+            Default::default()
+        }
+    };
+    if let Some(listen) = args.http.clone().or(config.listen) {
+        let addr = remote::start(daemon.clone(), &listen, config.cf_access).await?;
+        *daemon.http.lock().expect("http address poisoned") = Some(addr.to_string());
+        log(&format!("remote: listening on http://{addr}"));
+    }
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing SIGTERM handler")?;
@@ -136,7 +174,10 @@ async fn serve_connection(daemon: Daemon, stream: UnixStream) -> Result<()> {
     Ok(())
 }
 
-async fn handle(daemon: &Daemon, envelope: Envelope) -> Result<serde_json::Value, String> {
+pub(crate) async fn handle(
+    daemon: &Daemon,
+    envelope: Envelope,
+) -> Result<serde_json::Value, String> {
     if envelope.request == Request::Ping {
         let mut info = ping_info();
         let repos: Vec<String> = daemon
@@ -147,6 +188,7 @@ async fn handle(daemon: &Daemon, envelope: Envelope) -> Result<serde_json::Value
             .map(|p| p.display().to_string())
             .collect();
         info["repos"] = serde_json::json!(repos);
+        info["http"] = serde_json::json!(*daemon.http.lock().expect("http address poisoned"));
         return Ok(info);
     }
     let root = pons_engine::find_root(&envelope.repo).map_err(|e| e.to_string())?;

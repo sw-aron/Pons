@@ -1,0 +1,374 @@
+//! Remote access to `ponsd`: device tokens and the remote config.
+//!
+//! - `~/.pons/remote.toml` (or `$PONS_HOME/remote.toml`): whether `ponsd`
+//!   serves HTTP, where, and optional Cloudflare Access settings.
+//! - `~/.pons/remote-tokens.toml` (mode 0600): device tokens. Only a SHA-256
+//!   hash of each token is stored; the token itself is shown once, when it's
+//!   created.
+//!
+//! The daemon re-reads the token file on every request, so `pons remote
+//! token revoke` takes effect immediately without a restart.
+
+use std::fmt;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::ParseError;
+use crate::registry::pons_home;
+
+/// Prefix of every device token, so they're recognisable in logs and by
+/// secret scanners.
+pub const TOKEN_PREFIX: &str = "pons_";
+
+/// What a token may do. Ordered: each scope includes the ones before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    /// Requests that don't change anything.
+    Read,
+    /// Everything except admin-only requests.
+    Write,
+    /// Also approvals of protected paths and authority changes.
+    Admin,
+}
+
+impl Scope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Read => "read",
+            Scope::Write => "write",
+            Scope::Admin => "admin",
+        }
+    }
+
+    /// Whether a token with this scope may make a request needing `needed`.
+    pub fn allows(self, needed: Scope) -> bool {
+        self >= needed
+    }
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Scope {
+    type Err = ParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "read" => Ok(Scope::Read),
+            "write" => Ok(Scope::Write),
+            "admin" => Ok(Scope::Admin),
+            other => Err(ParseError(format!(
+                "unknown scope {other:?} (expected read, write or admin)"
+            ))),
+        }
+    }
+}
+
+/// A stored device token (no secret: only its hash).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenRecord {
+    /// Short public id, used to revoke.
+    pub id: String,
+    /// Device name, e.g. "phone". Recorded as `human:<name>` on approvals.
+    pub name: String,
+    pub scope: Scope,
+    /// Hex SHA-256 of the full token.
+    pub hash: String,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+/// A newly created token: the record plus the secret, shown once.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreatedToken {
+    #[serde(flatten)]
+    pub record: TokenRecord,
+    pub token: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct TokenFile {
+    #[serde(default, rename = "token")]
+    tokens: Vec<TokenRecord>,
+}
+
+/// Cloudflare Access settings. When present, every remote request must also
+/// carry a `Cf-Access-Jwt-Assertion` for this application.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CfAccess {
+    /// e.g. `myteam.cloudflareaccess.com`.
+    pub team_domain: String,
+    /// The Access application's audience (AUD) tag.
+    pub aud: String,
+}
+
+/// `~/.pons/remote.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteConfig {
+    /// Address `ponsd` serves HTTP on, e.g. `127.0.0.1:7878`. None: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_access: Option<CfAccess>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteError {
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        source: std::io::Error,
+    },
+    #[error("invalid {path}: {message}")]
+    Parse { path: String, message: String },
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn io(context: String) -> impl FnOnce(std::io::Error) -> RemoteError {
+    move |source| RemoteError::Io { context, source }
+}
+
+pub fn tokens_path() -> PathBuf {
+    pons_home().join("remote-tokens.toml")
+}
+
+pub fn config_path() -> PathBuf {
+    pons_home().join("remote.toml")
+}
+
+fn read_toml<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T, RemoteError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).map_err(|e| RemoteError::Parse {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(io(format!("reading {}", path.display()))(e)),
+    }
+}
+
+/// Write then rename, with the file private to this user from the start.
+fn write_private(path: &Path, text: &str) -> Result<(), RemoteError> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(io(format!("creating {}", dir.display())))?;
+    }
+    let tmp = path.with_extension(format!("toml.{}", std::process::id()));
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(io(format!("writing {}", tmp.display())))?;
+        file.write_all(text.as_bytes())
+            .map_err(io(format!("writing {}", tmp.display())))?;
+    }
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        .map_err(io(format!("restricting {}", tmp.display())))?;
+    std::fs::rename(&tmp, path).map_err(io(format!("writing {}", path.display())))
+}
+
+pub fn read_config() -> Result<RemoteConfig, RemoteError> {
+    read_toml(&config_path())
+}
+
+pub fn write_config(config: &RemoteConfig) -> Result<(), RemoteError> {
+    let text = toml::to_string(config).expect("remote config serializes");
+    write_private(&config_path(), &text)
+}
+
+/// Every stored token, oldest first.
+pub fn list_tokens() -> Result<Vec<TokenRecord>, RemoteError> {
+    Ok(read_toml::<TokenFile>(&tokens_path())?.tokens)
+}
+
+fn write_tokens(tokens: Vec<TokenRecord>) -> Result<(), RemoteError> {
+    let text = toml::to_string(&TokenFile { tokens }).expect("token file serializes");
+    write_private(&tokens_path(), &text)
+}
+
+/// Device names become `human:<name>` actors, so keep them simple.
+fn validate_name(name: &str) -> Result<(), RemoteError> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(RemoteError::Invalid(format!(
+            "token name {name:?} must be 1-64 letters, digits, '-', '_' or '.'"
+        )))
+    }
+}
+
+fn random_bytes(n: usize) -> Result<Vec<u8>, RemoteError> {
+    let mut buf = vec![0u8; n];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(io("reading /dev/urandom".to_owned()))?;
+    Ok(buf)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Hex SHA-256 of a token.
+pub fn hash_token(token: &str) -> String {
+    hex(&Sha256::digest(token.as_bytes()))
+}
+
+/// Compare without stopping at the first difference.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Create a token and store its hash. The returned secret isn't kept anywhere.
+pub fn create_token(name: &str, scope: Scope) -> Result<CreatedToken, RemoteError> {
+    validate_name(name)?;
+    let mut tokens = list_tokens()?;
+    let id = loop {
+        let id = hex(&random_bytes(4)?);
+        if !tokens.iter().any(|t| t.id == id) {
+            break id;
+        }
+    };
+    let token = format!("{TOKEN_PREFIX}{}", hex(&random_bytes(32)?));
+    let record = TokenRecord {
+        id,
+        name: name.to_owned(),
+        scope,
+        hash: hash_token(&token),
+        created_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    };
+    tokens.push(record.clone());
+    write_tokens(tokens)?;
+    Ok(CreatedToken { record, token })
+}
+
+/// Revoke by id (or by name, when exactly one token has it). Returns the
+/// revoked record.
+pub fn revoke_token(id_or_name: &str) -> Result<TokenRecord, RemoteError> {
+    let mut tokens = list_tokens()?;
+    let index = match tokens.iter().position(|t| t.id == id_or_name) {
+        Some(i) => i,
+        None => {
+            let named: Vec<usize> = tokens
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.name == id_or_name)
+                .map(|(i, _)| i)
+                .collect();
+            match named.as_slice() {
+                [i] => *i,
+                [] => {
+                    return Err(RemoteError::Invalid(format!(
+                        "no token with id or name {id_or_name:?}"
+                    )));
+                }
+                _ => {
+                    return Err(RemoteError::Invalid(format!(
+                        "several tokens are named {id_or_name:?}; revoke by id"
+                    )));
+                }
+            }
+        }
+    };
+    let record = tokens.remove(index);
+    write_tokens(tokens)?;
+    Ok(record)
+}
+
+/// The token record matching a presented secret, if any. Every stored hash
+/// is compared in constant time, so timing doesn't reveal which one matched.
+pub fn find_token<'a>(tokens: &'a [TokenRecord], presented: &str) -> Option<&'a TokenRecord> {
+    let hash = hash_token(presented);
+    let mut found = None;
+    for record in tokens {
+        if constant_time_eq(record.hash.as_bytes(), hash.as_bytes()) && found.is_none() {
+            found = Some(record);
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scopes_are_ordered() {
+        assert!(Scope::Admin.allows(Scope::Write));
+        assert!(Scope::Write.allows(Scope::Read));
+        assert!(!Scope::Read.allows(Scope::Write));
+        assert!(!Scope::Write.allows(Scope::Admin));
+        assert_eq!("write".parse::<Scope>().unwrap(), Scope::Write);
+        assert!("root".parse::<Scope>().is_err());
+    }
+
+    #[test]
+    fn hashing_and_lookup() {
+        let token = "pons_abc";
+        let record = TokenRecord {
+            id: "1".into(),
+            name: "phone".into(),
+            scope: Scope::Read,
+            hash: hash_token(token),
+            created_at: 0,
+        };
+        assert_eq!(record.hash.len(), 64);
+        assert_ne!(record.hash, token);
+        let tokens = vec![record];
+        assert_eq!(find_token(&tokens, token).unwrap().name, "phone");
+        assert!(find_token(&tokens, "pons_abd").is_none());
+        assert!(find_token(&tokens, "").is_none());
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn names_are_validated() {
+        assert!(validate_name("phone-1.home_x").is_ok());
+        assert!(validate_name("").is_err());
+        assert!(validate_name("a b").is_err());
+        assert!(validate_name("human:x").is_err());
+    }
+
+    #[test]
+    fn token_file_round_trips() {
+        let file = TokenFile {
+            tokens: vec![TokenRecord {
+                id: "ab12cd34".into(),
+                name: "phone".into(),
+                scope: Scope::Admin,
+                hash: hash_token("x"),
+                created_at: 1,
+            }],
+        };
+        let text = toml::to_string(&file).unwrap();
+        assert!(text.contains("scope = \"admin\""), "{text}");
+        let back: TokenFile = toml::from_str(&text).unwrap();
+        assert_eq!(back.tokens, file.tokens);
+    }
+}

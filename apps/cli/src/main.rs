@@ -5,6 +5,7 @@
 //! agents over MCP, and `pons daemon` manages `ponsd` as a background service.
 
 mod mcp;
+mod remote;
 mod service;
 
 use std::path::{Path, PathBuf};
@@ -304,6 +305,53 @@ enum Command {
     /// Manage ponsd, the background daemon.
     #[command(subcommand)]
     Daemon(DaemonCommand),
+    /// Remote access to ponsd: device tokens and status.
+    #[command(subcommand)]
+    Remote(RemoteCommand),
+}
+
+#[derive(Subcommand)]
+enum RemoteCommand {
+    /// Device tokens for remote clients (the phone app, other machines).
+    #[command(subcommand)]
+    Token(TokenCommand),
+    /// Show whether ponsd serves remote clients, the config and the tokens.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Create a token. It's printed once; only its hash is stored.
+    Create {
+        /// Device name, e.g. phone. Approvals over remote are recorded as human:<name>.
+        #[arg(long)]
+        name: String,
+        /// read: no changes; write: everything but admin requests; admin: also
+        /// approvals of protected paths and authority changes.
+        #[arg(long, value_enum, default_value_t = ScopeArg::Read)]
+        scope: ScopeArg,
+    },
+    /// List tokens (ids, names and scopes; never the secrets).
+    List,
+    /// Revoke a token by id (or by name when it's unique). Takes effect immediately.
+    Revoke { id: String },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ScopeArg {
+    Read,
+    Write,
+    Admin,
+}
+
+impl From<ScopeArg> for pons_core::remote::Scope {
+    fn from(s: ScopeArg) -> Self {
+        match s {
+            ScopeArg::Read => Self::Read,
+            ScopeArg::Write => Self::Write,
+            ScopeArg::Admin => Self::Admin,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -566,6 +614,25 @@ enum DaemonCommand {
     Uninstall,
     /// Show whether ponsd is running and which repos it serves.
     Status,
+    /// Serve remote clients over authenticated HTTP (saved in ~/.pons/remote.toml;
+    /// restarts the background service if installed). Default address 127.0.0.1:7878.
+    ServeRemote {
+        /// Address to listen on. Keep it on localhost and put Cloudflare Tunnel in front.
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<String>,
+        /// Turn remote access off.
+        #[arg(long, conflicts_with = "listen")]
+        off: bool,
+        /// Require Cloudflare Access: your team domain, e.g. myteam.cloudflareaccess.com.
+        #[arg(long, value_name = "DOMAIN", requires = "cf_aud")]
+        cf_team_domain: Option<String>,
+        /// The Access application's audience (AUD) tag.
+        #[arg(long, value_name = "AUD", requires = "cf_team_domain")]
+        cf_aud: Option<String>,
+        /// Stop requiring Cloudflare Access.
+        #[arg(long, conflicts_with = "cf_team_domain")]
+        no_cf_access: bool,
+    },
 }
 
 fn main() {
@@ -1233,6 +1300,38 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Daemon(DaemonCommand::Status) => {
             let status = service::status().await;
             out.print(&status, || service::render_status(&status))
+        }
+        Command::Daemon(DaemonCommand::ServeRemote {
+            listen,
+            off,
+            cf_team_domain,
+            cf_aud,
+            no_cf_access,
+        }) => {
+            let cf_access = cf_team_domain
+                .zip(cf_aud)
+                .map(|(team_domain, aud)| pons_core::remote::CfAccess { team_domain, aud });
+            let result = remote::serve_remote(listen, off, cf_access, no_cf_access)
+                .map_err(|e| anyhow!(e))?;
+            out.print(&result, || result.message.clone())
+        }
+        Command::Remote(RemoteCommand::Status) => {
+            let status = remote::status().await.map_err(|e| anyhow!(e))?;
+            out.print(&status, || remote::render_status(&status))
+        }
+        Command::Remote(RemoteCommand::Token(TokenCommand::Create { name, scope })) => {
+            let created = remote::token_create(&name, scope.into()).map_err(|e| anyhow!(e))?;
+            out.print(&created, || remote::render_created(&created))
+        }
+        Command::Remote(RemoteCommand::Token(TokenCommand::List)) => {
+            let tokens = remote::token_list().map_err(|e| anyhow!(e))?;
+            out.print(&tokens, || remote::render_tokens(&tokens))
+        }
+        Command::Remote(RemoteCommand::Token(TokenCommand::Revoke { id })) => {
+            let revoked = remote::token_revoke(&id).map_err(|e| anyhow!(e))?;
+            out.print(&revoked, || {
+                format!("Revoked token {} ({})", revoked.id, revoked.name)
+            })
         }
     }
 }
@@ -2386,6 +2485,11 @@ mod tests {
             ("daemon install", "pons_daemon_install"),
             ("daemon uninstall", "pons_daemon_uninstall"),
             ("daemon status", "pons_daemon_status"),
+            ("daemon serve-remote", "pons_daemon_serve_remote"),
+            ("remote token create", "pons_remote_token_create"),
+            ("remote token list", "pons_remote_token_list"),
+            ("remote token revoke", "pons_remote_token_revoke"),
+            ("remote status", "pons_remote_status"),
             // `pons mcp` is the MCP server itself.
             ("mcp", ""),
         ];

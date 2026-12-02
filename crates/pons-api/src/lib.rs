@@ -295,7 +295,36 @@ impl Request {
                 | Request::IssueShow { .. }
                 | Request::IssueSyncStart
                 | Request::IssueSyncCursor { .. }
+                | Request::Authority {
+                    set: None,
+                    remote: None,
+                    land_via: None,
+                }
+                | Request::LaneClone {
+                    set: None,
+                    skip: None,
+                }
         )
+    }
+}
+
+impl Request {
+    /// The token scope a remote caller needs for this request (see
+    /// `pons_core::remote`). Reads need `read`; approving protected paths,
+    /// changing who owns trunk and initializing repos need `admin`;
+    /// everything else needs `write`.
+    pub fn required_scope(&self) -> pons_core::remote::Scope {
+        use pons_core::remote::Scope;
+        match self {
+            Request::Approve { .. } | Request::Init { .. } => Scope::Admin,
+            Request::Authority {
+                set,
+                remote,
+                land_via,
+            } if set.is_some() || remote.is_some() || land_via.is_some() => Scope::Admin,
+            r if r.is_write() => Scope::Write,
+            _ => Scope::Read,
+        }
     }
 }
 
@@ -849,6 +878,40 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_scopes() {
+        use pons_core::remote::Scope;
+        assert_eq!(Request::Lanes.required_scope(), Scope::Read);
+        assert_eq!(
+            Request::Authority {
+                set: None,
+                remote: None,
+                land_via: None
+            }
+            .required_scope(),
+            Scope::Read
+        );
+        let land = Request::Land {
+            lane: "a".into(),
+            allow_secrets: Vec::new(),
+        };
+        assert_eq!(land.required_scope(), Scope::Write);
+        let approve = Request::Approve {
+            lane: "a".into(),
+            actor: "human:x".into(),
+        };
+        assert_eq!(approve.required_scope(), Scope::Admin);
+        assert_eq!(
+            Request::Authority {
+                set: None,
+                remote: Some("origin".into()),
+                land_via: None
+            }
+            .required_scope(),
+            Scope::Admin
+        );
+    }
 
     #[test]
     fn envelope_wire_format_is_stable() {
