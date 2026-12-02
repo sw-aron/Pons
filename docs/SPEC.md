@@ -1366,7 +1366,49 @@ First run and updates (requested 2026-12-01):
 - after an update, a "what's new" tour. Tours stack: someone who skipped two
   or more versions sees every version they missed, newest first. Skippable,
   and replayable from the menu. Each release carries its tour content, so
-  the notes are written once with the change. Open UI fixes are listed in
+  the notes are written once with the change.
+
+Tours as built (#20, #22; auto-update is still to come):
+- **First-run tour.** A spotlight (the window dims, a blue outline marks
+  the part, a callout sits beside it) with one stop per part of the app:
+  projects, lanes, Start work (New lane), Land / Test & land, the Landing
+  queue, Issues, History, the remote chip with Fetch and Push, Shared assets
+  and secrets, and Help. Steps say where they live (a repo tab, any lane,
+  shared assets), and the tour opens that place, then returns to where the
+  person was. Anchors are `data-tour="…"` attributes on the real UI; a step
+  whose part isn't on screen (no repo yet, no lanes) shows centered with a
+  note. Back, Next, Skip at every step; → or Enter, ←, Esc.
+- **Connect your agents** follows as a skippable last step: Claude Code
+  (`claude mcp add --scope user pons -- pons mcp`, user scope so it works in
+  every project), Codex (`codex mcp add pons -- pons mcp`, or the
+  `[mcp_servers.pons]` TOML), Cursor and other clients (an `mcpServers` JSON
+  snippet), and a Headless tab (`pons daemon install`, `pons agent start`,
+  `claude -p … --allowedTools "mcp__pons"`, `codex exec`, `pons test`,
+  `pons land --test`, `pons queue run`, `pons daemon serve-remote` and
+  `pons remote token create`). "Add for me" runs only those two fixed
+  commands (the `mcp_register` Tauri command), on a click, showing the
+  command first and its output after. Already-registered state comes from
+  cheap file reads (`mcpServers.pons` in `~/.claude.json`,
+  `[mcp_servers.pons]` in `~/.codex/config.toml`); nothing is run to check.
+- **What's new.** `apps/desktop/src/whatsnew/index.ts` holds one entry per
+  app version (version, date, items with title, text and an optional anchor
+  and place). On launch, if the app's version is newer than the last-seen
+  one, every missed entry plays as one tour, newest first and grouped by
+  version, with Skip all and Skip <version>. A fresh install gets the
+  first-run tour instead; finishing or skipping either tour marks the
+  current version seen. Bump the version in `package.json` and
+  `src-tauri/tauri.conf.json` together and add its entry in the same change.
+- **State** (`firstRunDone`, `lastSeenVersion`) is `tours.json` in the app
+  config dir (`tour_state_get`/`tour_state_set`); the browser preview keeps
+  it in localStorage, and `?tour=first`, `?tour=whatsnew` or
+  `?whatsnew=<version>` reset it to try either tour.
+- **Help** at the bottom of the sidebar: Take the tour, What's new (every
+  version, each replayable, or all as one tour), Connect your agents.
+- These are app-only UI, not repository actions, so the MCP parity rule
+  doesn't apply and there are no MCP tools for them (agents register
+  themselves with the commands above).
+
+Open UI fixes are listed in
 `apps/desktop/FIXES.md`.
 
 ## Phone app (draft)
@@ -1444,3 +1486,4 @@ browser.
 | 2026-12-02 | The app's human-only actions (approve protected paths, grant a secret) are separate Tauri commands that take `confirm_human` and always act as the app's user (`human:$USER`), sent only from a click after an in-app confirmation. Secret values go from a password field to the keychain once (`secret_set`/`secret_rotate` in the app's process) and are never returned or shown. Long helpers (test, land --test, queue run, publish, issue sync) run as async Tauri commands calling the pons-api functions, so the UI keeps working while they run. |
 | 2026-12-02 | Cloudflare Access JWTs are verified (RS256 only, against the team's JWKS, cached 1 h, refetched on an unknown kid at most every 10 s, stale keys usable for 24 h when a refresh fails, fail closed otherwise). Crates: `ring` for the signature and `ureq` (rustls on ring, webpki roots) to fetch the keys, rather than `jsonwebtoken` (which needs a crypto backend anyway) or `rsa` (pure-Rust RSA with an open timing advisory); the JWT itself is parsed by hand. |
 | 2026-12-02 | Per-user permissions for remote callers: roles `viewer` < `contributor` < `maintainer` < `owner` in `~/.pons/permissions.toml` (0600, re-read per request) for principals = token names, `email:<addr>` from verified Access JWTs (preferred over the token name when present) and `*`, with per-repo overrides; effective role = min(role, token scope cap). No entry and no `*` means `owner`, so existing setups keep working with scopes alone. Contributors may only start Claude Code in a scoped lane. Lane-clone settings moved from `write` to `admin` scope (they are settings). The local user is always owner (same-user trust boundary); management is host-only. Remote human actions are recorded as `human:<principal>`, and human actor names may contain `@`. |
+| 2026-12-02 | Tours (#20, #22): spotlight tours anchored on `data-tour` attributes, opening the place each step needs and returning afterwards; seen state in the app config dir (`tours.json`), not the repo or `~/.pons`; what's-new content per version in `src/whatsnew/`, stacked newest first and never shown on a fresh install; "Add for me" runs only `claude mcp add --scope user pons -- pons mcp` or `codex mcp add pons -- pons mcp`, on a click, with output shown; app-only UI, so no MCP tools. The app version goes to 0.2.0 so the seeded entries (0.1.0, 0.2.0) split what shipped before and with the M5/M6 app work. |

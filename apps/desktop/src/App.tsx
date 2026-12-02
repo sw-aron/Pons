@@ -6,6 +6,8 @@ import { NewLane } from "./views/NewLane";
 import { RepoView, type RepoTab } from "./views/RepoView";
 import { AssetsView } from "./views/AssetsView";
 import { AddRepo } from "./views/AddRepo";
+import { TourHost } from "./tour/Tours";
+import { HelpMenu } from "./tour/HelpMenu";
 
 export type Route =
   | { kind: "lane"; repo: string; lane: string }
@@ -55,19 +57,21 @@ export function App() {
   return (
     <div className="app">
       <ConfirmHost />
+      <TourHost repos={repos.data} reposFailed={!!repos.error} route={route} go={go} />
       <aside className="sidebar">
         <div className="side-top">
           <Logo />
           <span>Pons</span>
           {!inTauri && <span className="chip" title="Running in a browser with a sample repo">preview</span>}
         </div>
-        <div className="side-scroll">
+        <div className="side-scroll" data-tour="projects">
           <div className="side-label">
             <span>Projects</span>
             <button className="icon-btn" title="Add a repo" onClick={() => go({ kind: "add" })}>＋</button>
           </div>
-          {(repos.data ?? []).map((repo) => (
+          {(repos.data ?? []).map((repo, i) => (
             <RepoGroup
+              first={i === 0}
               key={repo.path}
               repo={repo}
               route={route}
@@ -81,12 +85,14 @@ export function App() {
         </div>
         <div className="side-bottom">
           <button
+            data-tour="assets"
             className={`side-item ${route?.kind === "assets" ? "active" : ""}`}
             onClick={() => go({ kind: "assets" })}
           >
             <span className="faint">◇</span>
             <span className="grow">Shared assets</span>
           </button>
+          <HelpMenu />
           <div
             className="side-item"
             title={daemon.data?.running ? `ponsd ${daemon.data.info?.version ?? ""} at ${daemon.data.socket}` : "Without ponsd, Pons runs each request in-process. Start it with `pons daemon install`."}
@@ -129,8 +135,9 @@ function RepoGroup(props: {
   collapsed: boolean;
   toggle: () => void;
   running: Set<string>;
+  first?: boolean;
 }) {
-  const { repo, route, go, collapsed, toggle, running } = props;
+  const { repo, route, go, collapsed, toggle, running, first } = props;
   const lanes = usePoll(() => api.lanes(repo.path), [repo.path], 4000);
   const here = route && "repo" in route && route.repo === repo.path;
   const open = (lanes.data ?? []).filter((l: Lane) => l.status !== "abandoned");
@@ -154,7 +161,7 @@ function RepoGroup(props: {
         </span>
       </button>
       {!collapsed && (
-        <>
+        <div data-tour={first ? "lanes" : undefined}>
           {lanes.error && <div className="side-sub faint ellipsis" title={lanes.error}>Can't open: {lanes.error}</div>}
           {open.map((lane) => {
             const active = route?.kind === "lane" && route.repo === repo.path && route.lane === lane.name;
@@ -179,7 +186,7 @@ function RepoGroup(props: {
               <span className="grow">No lanes yet. Start one</span>
             </button>
           )}
-        </>
+        </div>
       )}
     </div>
   );

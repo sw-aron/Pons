@@ -266,6 +266,128 @@ fn open_url(url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+// ---------- tours and agent setup (app-only, not repository actions) ----------
+
+/// Where the app keeps its own UI state (which tours were seen).
+fn tour_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("tours.json"))
+}
+
+/// The app's version and the saved tour state (`null` on a fresh install).
+#[tauri::command]
+fn tour_state_get(app: tauri::AppHandle) -> Reply {
+    let version = app.package_info().version.to_string();
+    let state = match std::fs::read(tour_file(&app)?) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    };
+    Ok(serde_json::json!({ "version": version, "state": state }))
+}
+
+#[tauri::command]
+fn tour_state_set(app: tauri::AppHandle, state: Value) -> Result<(), String> {
+    let path = tour_file(&app)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// Whether `name` is an executable on PATH.
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            let file = dir.join(name);
+            file.is_file()
+                && std::fs::metadata(&file).is_ok_and(|m| {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        m.permissions().mode() & 0o111 != 0
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = m;
+                        true
+                    }
+                })
+        })
+    })
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+/// Claude Code keeps user-scoped MCP servers in `~/.claude.json`.
+fn claude_has_pons() -> bool {
+    std::fs::read(home().join(".claude.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| v.pointer("/mcpServers/pons").is_some())
+}
+
+/// Codex keeps MCP servers in `~/.codex/config.toml` as `[mcp_servers.<name>]`.
+fn codex_has_pons() -> bool {
+    std::fs::read_to_string(home().join(".codex/config.toml")).is_ok_and(|text| {
+        text.lines().any(|l| {
+            let l = l.trim();
+            l == "[mcp_servers.pons]" || l == "[mcp_servers.\"pons\"]"
+        })
+    })
+}
+
+/// Which agent CLIs are installed and which already have Pons registered
+/// (cheap file reads; nothing is run).
+#[tauri::command]
+fn mcp_status() -> Reply {
+    Ok(serde_json::json!({
+        "pons": on_path("pons"),
+        "claude": { "cli": on_path("claude"), "registered": claude_has_pons() },
+        "codex": { "cli": on_path("codex"), "registered": codex_has_pons() },
+    }))
+}
+
+/// The exact command "Add for me" runs for each agent CLI.
+fn mcp_register_command(agent: &str) -> Option<Vec<&'static str>> {
+    match agent {
+        "claude" => Some(vec![
+            "claude", "mcp", "add", "--scope", "user", "pons", "--", "pons", "mcp",
+        ]),
+        "codex" => Some(vec!["codex", "mcp", "add", "pons", "--", "pons", "mcp"]),
+        _ => None,
+    }
+}
+
+/// Register `pons mcp` with an agent CLI. Only sent on a person's click; the
+/// app shows the command before and its output after.
+#[tauri::command]
+async fn mcp_register(agent: String) -> Reply {
+    let argv = mcp_register_command(&agent).ok_or_else(|| format!("unknown agent: {agent}"))?;
+    blocking(move || {
+        let out = std::process::Command::new(argv[0])
+            .args(&argv[1..])
+            .output()
+            .map_err(|e| format!("couldn't run {}: {e}", argv[0]))?;
+        let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
+        output.push_str(&String::from_utf8_lossy(&out.stderr));
+        Ok(serde_json::json!({
+            "command": argv.join(" "),
+            "ok": out.status.success(),
+            "code": out.status.code(),
+            "output": output.trim(),
+        }))
+    })
+    .await
+}
+
 fn expand(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
         Some(rest) => std::env::var_os("HOME")
@@ -323,7 +445,29 @@ fn main() {
             daemon_status,
             reveal,
             whoami,
+            tour_state_get,
+            tour_state_set,
+            mcp_status,
+            mcp_register,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Pons app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_for_me_runs_only_known_commands() {
+        assert_eq!(
+            mcp_register_command("claude").unwrap().join(" "),
+            "claude mcp add --scope user pons -- pons mcp"
+        );
+        assert_eq!(
+            mcp_register_command("codex").unwrap().join(" "),
+            "codex mcp add pons -- pons mcp"
+        );
+        assert!(mcp_register_command("sh -c rm").is_none());
+    }
 }
