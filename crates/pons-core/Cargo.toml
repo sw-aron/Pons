@@ -1,0 +1,16 @@
+[package]
+name = "pons-core"
+description = "Pons domain types and metadata store (changes, lanes, provenance)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

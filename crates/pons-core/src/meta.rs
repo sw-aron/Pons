@@ -1,0 +1,336 @@
+//! The metadata store: lanes, intents, provenance and landings, in SQLite at
+//! `.pons/pons.db`.
+//!
+//! File contents, trees and commits live in the engine's store. This database
+//! holds only what git has no place for, keyed by change id.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::{Actor, ActorKind, Landing, Lane, LaneStatus, Provenance};
+
+/// Each entry upgrades the schema by one version. Never edit an entry that has
+/// shipped; append a new one.
+const MIGRATIONS: &[&str] = &[
+    // v1
+    "CREATE TABLE lanes (
+        name        TEXT PRIMARY KEY,
+        path        TEXT NOT NULL,
+        change_id   TEXT NOT NULL,
+        intent      TEXT NOT NULL,
+        actor_kind  TEXT NOT NULL,
+        actor_name  TEXT NOT NULL,
+        actor_model TEXT,
+        thread      TEXT,
+        status      TEXT NOT NULL,
+        created_at  INTEGER NOT NULL
+    );
+    CREATE TABLE landings (
+        id          INTEGER PRIMARY KEY,
+        change_id   TEXT NOT NULL,
+        lane        TEXT NOT NULL,
+        commit_id   TEXT NOT NULL,
+        intent      TEXT NOT NULL,
+        actor_kind  TEXT NOT NULL,
+        actor_name  TEXT NOT NULL,
+        actor_model TEXT,
+        thread      TEXT,
+        landed_at   INTEGER NOT NULL
+    );
+    CREATE INDEX landings_change ON landings(change_id);
+    CREATE INDEX landings_commit ON landings(commit_id);",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum MetaError {
+    #[error("metadata database: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(
+        "metadata database is at schema v{found}, newer than this pons (v{supported}); upgrade pons"
+    )]
+    TooNew { found: usize, supported: usize },
+    #[error("corrupt metadata: {0}")]
+    Corrupt(String),
+}
+
+pub struct MetaStore {
+    conn: Connection,
+}
+
+impl MetaStore {
+    pub fn open(path: &Path) -> Result<Self, MetaError> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let mut store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&mut self) -> Result<(), MetaError> {
+        let current: i64 = self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let current = usize::try_from(current)
+            .map_err(|_| MetaError::Corrupt(format!("negative schema version {current}")))?;
+        if current > MIGRATIONS.len() {
+            return Err(MetaError::TooNew {
+                found: current,
+                supported: MIGRATIONS.len(),
+            });
+        }
+        for (index, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", (index + 1) as i64)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn insert_lane(&self, lane: &Lane) -> Result<(), MetaError> {
+        let p = &lane.provenance;
+        self.conn.execute(
+            "INSERT INTO lanes (name, path, change_id, intent, actor_kind, actor_name,
+                                actor_model, thread, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                lane.name,
+                lane.path,
+                lane.change_id,
+                lane.intent,
+                p.actor.kind.as_str(),
+                p.actor.name,
+                p.actor.model,
+                p.thread,
+                lane.status.as_str(),
+                lane.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_lane(&self, name: &str) -> Result<Option<Lane>, MetaError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT name, path, change_id, intent, actor_kind, actor_name, actor_model,
+                        thread, status, created_at
+                 FROM lanes WHERE name = ?1",
+                params![name],
+                lane_from_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    pub fn list_lanes(&self) -> Result<Vec<Lane>, MetaError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, path, change_id, intent, actor_kind, actor_name, actor_model,
+                    thread, status, created_at
+             FROM lanes ORDER BY created_at, name",
+        )?;
+        let rows = stmt.query_map([], lane_from_row)?;
+        let mut lanes = Vec::new();
+        for row in rows {
+            lanes.push(row??);
+        }
+        Ok(lanes)
+    }
+
+    /// Points a lane at a new change, e.g. after landing, when the lane
+    /// continues with a fresh change.
+    pub fn update_lane(
+        &self,
+        name: &str,
+        change_id: &str,
+        intent: &str,
+        status: LaneStatus,
+    ) -> Result<(), MetaError> {
+        let updated = self.conn.execute(
+            "UPDATE lanes SET change_id = ?2, intent = ?3, status = ?4 WHERE name = ?1",
+            params![name, change_id, intent, status.as_str()],
+        )?;
+        if updated == 0 {
+            return Err(MetaError::Corrupt(format!("lane {name:?} disappeared")));
+        }
+        Ok(())
+    }
+
+    pub fn delete_lane(&self, name: &str) -> Result<(), MetaError> {
+        self.conn
+            .execute("DELETE FROM lanes WHERE name = ?1", params![name])?;
+        Ok(())
+    }
+
+    pub fn insert_landing(&self, landing: &Landing) -> Result<(), MetaError> {
+        let p = &landing.provenance;
+        self.conn.execute(
+            "INSERT INTO landings (change_id, lane, commit_id, intent, actor_kind, actor_name,
+                                   actor_model, thread, landed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                landing.change_id,
+                landing.lane,
+                landing.commit_id,
+                landing.intent,
+                p.actor.kind.as_str(),
+                p.actor.name,
+                p.actor.model,
+                p.thread,
+                landing.landed_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The landing that produced a given trunk commit, if Pons landed it.
+    pub fn landing_for_commit(&self, commit_id: &str) -> Result<Option<Landing>, MetaError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT change_id, lane, commit_id, intent, actor_kind, actor_name, actor_model,
+                        thread, landed_at
+                 FROM landings WHERE commit_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![commit_id],
+                landing_from_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    pub fn recent_landings(&self, limit: usize) -> Result<Vec<Landing>, MetaError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT change_id, lane, commit_id, intent, actor_kind, actor_name, actor_model,
+                    thread, landed_at
+             FROM landings ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], landing_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+}
+
+fn provenance_from(
+    kind: String,
+    name: String,
+    model: Option<String>,
+    thread: Option<String>,
+) -> Result<Provenance, MetaError> {
+    let kind: ActorKind = kind
+        .parse()
+        .map_err(|e| MetaError::Corrupt(format!("{e}")))?;
+    Ok(Provenance {
+        actor: Actor { kind, name, model },
+        thread,
+    })
+}
+
+fn lane_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Lane, MetaError>> {
+    let status: String = row.get(8)?;
+    let provenance = provenance_from(row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
+    let name: String = row.get(0)?;
+    let path: String = row.get(1)?;
+    let change_id: String = row.get(2)?;
+    let intent: String = row.get(3)?;
+    let created_at: i64 = row.get(9)?;
+    Ok((|| {
+        Ok(Lane {
+            name,
+            path,
+            change_id,
+            intent,
+            provenance: provenance?,
+            status: status
+                .parse()
+                .map_err(|e| MetaError::Corrupt(format!("{e}")))?,
+            created_at,
+        })
+    })())
+}
+
+fn landing_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Landing, MetaError>> {
+    let provenance = provenance_from(row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
+    let change_id: String = row.get(0)?;
+    let lane: String = row.get(1)?;
+    let commit_id: String = row.get(2)?;
+    let intent: String = row.get(3)?;
+    let landed_at: i64 = row.get(8)?;
+    Ok(provenance.map(|provenance| Landing {
+        change_id,
+        lane,
+        commit_id,
+        intent,
+        provenance,
+        landed_at,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_lane(name: &str) -> Lane {
+        Lane {
+            name: name.into(),
+            path: format!("/tmp/lanes/{name}"),
+            change_id: "zzzz".into(),
+            intent: "add rate limiting".into(),
+            provenance: Provenance {
+                actor: Actor::agent("claude", Some("claude-opus-5-5".into())),
+                thread: Some("t3://thread/123".into()),
+            },
+            status: LaneStatus::Open,
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn lanes_and_landings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MetaStore::open(&dir.path().join("pons.db")).unwrap();
+        let lane = sample_lane("rate-limit");
+        store.insert_lane(&lane).unwrap();
+        assert_eq!(store.get_lane("rate-limit").unwrap(), Some(lane.clone()));
+        assert_eq!(store.list_lanes().unwrap(), vec![lane.clone()]);
+
+        store
+            .update_lane("rate-limit", "yyyy", "next thing", LaneStatus::Landed)
+            .unwrap();
+        let updated = store.get_lane("rate-limit").unwrap().unwrap();
+        assert_eq!(updated.change_id, "yyyy");
+        assert_eq!(updated.status, LaneStatus::Landed);
+
+        let landing = Landing {
+            change_id: "zzzz".into(),
+            lane: "rate-limit".into(),
+            commit_id: "abc".into(),
+            intent: lane.intent.clone(),
+            provenance: lane.provenance.clone(),
+            landed_at: 2,
+        };
+        store.insert_landing(&landing).unwrap();
+        assert_eq!(
+            store.landing_for_commit("abc").unwrap(),
+            Some(landing.clone())
+        );
+        assert_eq!(store.recent_landings(10).unwrap(), vec![landing]);
+    }
+
+    #[test]
+    fn reopening_keeps_data_and_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pons.db");
+        MetaStore::open(&path)
+            .unwrap()
+            .insert_lane(&sample_lane("a"))
+            .unwrap();
+        let store = MetaStore::open(&path).unwrap();
+        assert_eq!(store.list_lanes().unwrap().len(), 1);
+    }
+}

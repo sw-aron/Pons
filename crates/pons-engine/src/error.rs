@@ -1,0 +1,68 @@
+use std::path::PathBuf;
+
+/// Errors from the engine. jj-lib has many error types; anything we don't
+/// handle specially is carried as `Backend` with a short context string.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("not inside a Pons repo (looked upward from {0}); run `pons init` at the repo root")]
+    NotARepo(PathBuf),
+    #[error("{0} is already a Pons repo")]
+    AlreadyInitialized(PathBuf),
+    #[error(
+        "{0} already has a .jj directory; Pons manages its own jj state, so remove it or use another checkout"
+    )]
+    ExistingJj(PathBuf),
+    #[error("lane {0:?} already exists")]
+    LaneExists(String),
+    #[error("no lane named {0:?}")]
+    NoSuchLane(String),
+    #[error(
+        "trunk bookmark {0:?} doesn't exist and the repo has no commit to start from; make an initial commit first"
+    )]
+    NoTrunk(String),
+    #[error("trunk bookmark {0:?} is conflicted; resolve it before landing")]
+    TrunkConflicted(String),
+    #[error("lane {lane:?} has no changes to land")]
+    NothingToLand { lane: String },
+    #[error(
+        "lane {lane:?} conflicts with trunk after rebasing; resolve the conflicts in {path} and land again"
+    )]
+    LandConflict { lane: String, path: PathBuf },
+    #[error("invalid input: {0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Meta(#[from] pons_core::meta::MetaError),
+    #[error(transparent)]
+    Config(#[from] pons_core::config::ConfigError),
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        source: std::io::Error,
+    },
+    #[error("{context}: {message}")]
+    Backend {
+        context: &'static str,
+        message: String,
+    },
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Attach a context string to any displayable error from jj-lib.
+pub(crate) trait Context<T> {
+    fn ctx(self, context: &'static str) -> Result<T>;
+}
+
+impl<T, E: std::fmt::Display> Context<T> for std::result::Result<T, E> {
+    fn ctx(self, context: &'static str) -> Result<T> {
+        self.map_err(|err| Error::Backend {
+            context,
+            message: err.to_string(),
+        })
+    }
+}
+
+pub(crate) fn io_err(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> Error {
+    let context = context.into();
+    move |source| Error::Io { context, source }
+}

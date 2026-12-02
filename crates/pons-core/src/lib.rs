@@ -1,0 +1,18 @@
+//! Pons core: the domain model and the metadata store.
+//!
+//! This crate knows nothing about how file contents or trees are stored; that
+//! is the engine's job (`pons-engine`). It owns what makes Pons different from
+//! git: who made a change, why, in which lane, and what happened to it.
+
+pub mod config;
+pub mod meta;
+mod types;
+
+pub use types::*;
+
+/// Name of the per-repo state directory, at the root of the main workspace.
+pub const PONS_DIR: &str = ".pons";
+
+/// Inside a lane's `.jj/` directory: a file holding the absolute path of the
+/// repo root, so commands run from inside a lane can find their repo.
+pub const LANE_ROOT_POINTER: &str = "pons-root";

@@ -1,0 +1,888 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use futures::StreamExt;
+use jj_lib::commit::Commit;
+use jj_lib::default_backend_factories::{
+    default_backend_factories, default_working_copy_factories, default_working_copy_factory,
+};
+use jj_lib::git::{self, GitImportOptions};
+use jj_lib::gitignore::GitIgnoreFile;
+use jj_lib::matchers::{EverythingMatcher, NothingMatcher};
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::RefTarget;
+use jj_lib::ref_name::{RefName, WorkspaceName, WorkspaceNameBuf};
+use jj_lib::repo::{ReadonlyRepo, Repo as _};
+use jj_lib::repo_path::RepoPath;
+use jj_lib::rewrite::{merge_commit_trees, rebase_commit};
+use jj_lib::settings::UserSettings;
+use jj_lib::working_copy::SnapshotOptions;
+use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, Workspace, WorkspaceLoaderFactory};
+use pons_core::config::RepoConfig;
+use pons_core::meta::MetaStore;
+use pons_core::{
+    LANE_ROOT_POINTER, Landing, Lane, LaneStatus, PONS_DIR, Provenance, validate_lane_name,
+};
+use serde::Serialize;
+
+use crate::error::{Context, Error, Result, io_err};
+use crate::settings::user_settings;
+
+/// New untracked files larger than this are left untracked (jj's default).
+const MAX_NEW_FILE_SIZE: u64 = 1 << 20;
+
+/// A Pons-managed repository, opened from its root or from inside a lane.
+pub struct PonsRepo {
+    root: PathBuf,
+    config: RepoConfig,
+    meta: MetaStore,
+    settings: UserSettings,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotOutcome {
+    /// Whether the working copy had changes that weren't recorded yet.
+    pub changed: bool,
+    pub change_id: String,
+    pub commit_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileChange {
+    pub path: String,
+    /// "added", "modified", "deleted" or "conflict".
+    pub kind: &'static str,
+}
+
+/// A lane plus its live state in the repo.
+#[derive(Debug, Clone, Serialize)]
+pub struct LaneView {
+    #[serde(flatten)]
+    pub lane: Lane,
+    pub commit_id: String,
+    /// Files changed relative to the lane's parent (normally trunk).
+    pub files: Vec<FileChange>,
+    pub has_conflict: bool,
+    /// Whether the lane's change is based on the current trunk tip.
+    pub on_trunk_tip: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LandOutcome {
+    pub lane: String,
+    pub change_id: String,
+    /// The new trunk tip (also the git commit SHA).
+    pub commit_id: String,
+    pub trunk: String,
+    /// The fresh, empty change the lane continues with.
+    pub next_change_id: String,
+}
+
+impl PonsRepo {
+    /// Turn an existing directory into a Pons repo. Runs `git init` first if
+    /// it isn't a git repo yet.
+    pub async fn init(path: &Path) -> Result<Self> {
+        let root = dunce_canonicalize(path)?;
+        let pons_dir = root.join(PONS_DIR);
+        if pons_dir.exists() {
+            return Err(Error::AlreadyInitialized(root));
+        }
+        if root.join(".jj").exists() {
+            return Err(Error::ExistingJj(root));
+        }
+        let git_dir = root.join(".git");
+        if !git_dir.exists() {
+            run_git(&root, &["init", "--quiet"])?;
+        }
+        if !git_dir.is_dir() {
+            return Err(Error::Invalid(format!(
+                "{} is a git worktree or submodule (.git is a file); run pons init in the main checkout",
+                root.display()
+            )));
+        }
+
+        let settings = user_settings()?;
+        let (mut workspace, repo) =
+            Workspace::init_external_git(&settings, &root, WorkspaceName::DEFAULT, &git_dir)
+                .await
+                .ctx("initializing jj workspace")?;
+
+        ignore_jj_dir(&root)?;
+
+        // Bring in the existing git history and branches, then put the default
+        // workspace's working-copy commit on top of git HEAD.
+        let mut tx = repo.start_transaction();
+        git::import_head(tx.repo_mut(), WorkspaceName::DEFAULT, &root)
+            .await
+            .ctx("importing git HEAD")?;
+        git::import_refs(tx.repo_mut(), &import_options())
+            .await
+            .ctx("importing git refs")?;
+        let head_id = tx
+            .repo_mut()
+            .view()
+            .git_head(WorkspaceName::DEFAULT)
+            .as_normal()
+            .cloned();
+        let wc_commit = match head_id {
+            Some(head_id) => {
+                let head = tx
+                    .repo_mut()
+                    .store()
+                    .get_commit_async(&head_id)
+                    .await
+                    .ctx("reading HEAD")?;
+                let wc = tx
+                    .repo_mut()
+                    .check_out(WorkspaceName::DEFAULT.to_owned(), &head)
+                    .await
+                    .ctx("checking out HEAD")?;
+                // Detach git HEAD onto the working-copy parent, as jj does in a
+                // colocated repo, so moving the trunk branch later never
+                // changes what `git status` shows in this checkout.
+                git::reset_head(tx.repo_mut(), WorkspaceName::DEFAULT, &root, (None, &wc))
+                    .await
+                    .ctx("detaching git HEAD")?;
+                Some(wc)
+            }
+            None => None,
+        };
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .ctx("rebasing after import")?;
+        let repo = tx.commit("pons: init").await.ctx("committing init")?;
+        if let Some(wc) = &wc_commit {
+            // The files on disk already match HEAD; only record the new commit.
+            let mut locked = workspace
+                .start_working_copy_mutation()
+                .await
+                .ctx("locking working copy")?;
+            locked
+                .locked_wc()
+                .reset(wc)
+                .await
+                .ctx("recording working copy")?;
+            locked
+                .finish(repo.op_id().clone())
+                .await
+                .ctx("saving working copy")?;
+        }
+
+        let trunk = detect_trunk(&root, &repo);
+        std::fs::create_dir(&pons_dir)
+            .map_err(io_err(format!("creating {}", pons_dir.display())))?;
+        // Ignore everything in .pons, including this file (like jj's .jj/.gitignore).
+        std::fs::write(pons_dir.join(".gitignore"), "/*\n")
+            .map_err(io_err("writing .pons/.gitignore"))?;
+        let config = RepoConfig::new(new_repo_id(&root), trunk);
+        config.save(&pons_dir.join("config.toml"))?;
+        let meta = MetaStore::open(&pons_dir.join("pons.db"))?;
+        Ok(Self {
+            root,
+            config,
+            meta,
+            settings,
+        })
+    }
+
+    /// Open the repo containing `start`, which may be the repo root, a
+    /// directory below it, or a lane.
+    pub fn open(start: &Path) -> Result<Self> {
+        let start = dunce_canonicalize(start)?;
+        for dir in start.ancestors() {
+            if dir.join(PONS_DIR).join("config.toml").is_file() {
+                return Self::load(dir.to_owned());
+            }
+            let pointer = dir.join(".jj").join(LANE_ROOT_POINTER);
+            if pointer.is_file() {
+                let root = std::fs::read_to_string(&pointer)
+                    .map_err(io_err(format!("reading {}", pointer.display())))?;
+                return Self::load(PathBuf::from(root.trim()));
+            }
+        }
+        Err(Error::NotARepo(start))
+    }
+
+    fn load(root: PathBuf) -> Result<Self> {
+        let pons_dir = root.join(PONS_DIR);
+        let config = RepoConfig::load(&pons_dir.join("config.toml"))?;
+        let meta = MetaStore::open(&pons_dir.join("pons.db"))?;
+        let settings = user_settings()?;
+        Ok(Self {
+            root,
+            config,
+            meta,
+            settings,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn config(&self) -> &RepoConfig {
+        &self.config
+    }
+
+    /// Change where new lanes are created (existing lanes stay where they are).
+    pub fn set_lanes_dir(&mut self, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir).map_err(io_err(format!("creating {}", dir.display())))?;
+        let dir = dunce_canonicalize(dir)?;
+        self.config.lanes_dir = Some(dir.to_string_lossy().into_owned());
+        self.config
+            .save(&self.root.join(PONS_DIR).join("config.toml"))?;
+        Ok(())
+    }
+
+    /// Directory that holds lane working copies.
+    pub fn lanes_dir(&self) -> PathBuf {
+        match &self.config.lanes_dir {
+            Some(dir) => PathBuf::from(dir),
+            None => home_dir()
+                .join(".pons")
+                .join("lanes")
+                .join(&self.config.repo_id),
+        }
+    }
+
+    /// Create a lane: a new workspace whose working copy starts at trunk, with
+    /// one change described by `intent`.
+    pub async fn lane_new(
+        &self,
+        name: &str,
+        intent: &str,
+        provenance: Provenance,
+    ) -> Result<LaneView> {
+        validate_lane_name(name).map_err(|e| Error::Invalid(e.0))?;
+        if intent.trim().is_empty() {
+            return Err(Error::Invalid(
+                "a lane needs an intent (what the change is for)".into(),
+            ));
+        }
+        if self.meta.get_lane(name)?.is_some() {
+            return Err(Error::LaneExists(name.to_owned()));
+        }
+        let path = self.lanes_dir().join(name);
+        if path.exists() {
+            return Err(Error::Invalid(format!("{} already exists", path.display())));
+        }
+        std::fs::create_dir_all(&path).map_err(io_err(format!("creating {}", path.display())))?;
+
+        let main_ws = self.load_workspace(&self.root)?;
+        let repo = main_ws
+            .repo_loader()
+            .load_at_head(None)
+            .await
+            .ctx("loading repo")?;
+        let trunk = self.trunk_commit(&repo).await?;
+        let ws_name = WorkspaceNameBuf::from(name);
+        let (mut lane_ws, repo) = Workspace::init_workspace_with_existing_repo(
+            &path,
+            main_ws.repo_path(),
+            &repo,
+            &*default_working_copy_factory(),
+            ws_name.clone(),
+            None,
+        )
+        .await
+        .ctx("creating lane workspace")?;
+
+        let mut tx = repo.start_transaction();
+        tx.set_attribute("pons.lane".into(), name.into());
+        tx.set_attribute("pons.actor".into(), provenance.actor.to_string());
+        let wc = tx
+            .repo_mut()
+            .new_commit(vec![trunk.id().clone()], trunk.tree())
+            .set_description(intent)
+            .write()
+            .await
+            .ctx("creating lane change")?;
+        tx.repo_mut()
+            .edit(ws_name, &wc)
+            .await
+            .ctx("pointing lane at its change")?;
+        // `edit` abandons the placeholder commit the new workspace started on.
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .ctx("rebasing descendants")?;
+        let repo = tx
+            .commit(format!("pons: new lane {name}"))
+            .await
+            .ctx("committing lane")?;
+        lane_ws
+            .check_out(repo.op_id().clone(), None, &wc)
+            .await
+            .ctx("writing lane files")?;
+        ignore_jj_dir(&path)?;
+        let pointer = path.join(".jj").join(LANE_ROOT_POINTER);
+        std::fs::write(&pointer, self.root.to_string_lossy().as_bytes())
+            .map_err(io_err(format!("writing {}", pointer.display())))?;
+
+        let lane = Lane {
+            name: name.to_owned(),
+            path: path.to_string_lossy().into_owned(),
+            change_id: wc.change_id().reverse_hex(),
+            intent: intent.to_owned(),
+            provenance,
+            status: LaneStatus::Open,
+            created_at: now(),
+        };
+        self.meta.insert_lane(&lane)?;
+        self.view_lane(&repo, lane).await
+    }
+
+    /// Record whatever is on disk in a lane (or the main checkout when `lane`
+    /// is None) into its working-copy commit.
+    pub async fn snapshot(&self, lane: Option<&str>) -> Result<SnapshotOutcome> {
+        let path = match lane {
+            Some(name) => PathBuf::from(self.require_lane(name)?.path),
+            None => self.root.clone(),
+        };
+        self.snapshot_path(&path).await
+    }
+
+    async fn snapshot_path(&self, path: &Path) -> Result<SnapshotOutcome> {
+        let mut ws = self.load_workspace(path)?;
+        let repo = ws
+            .repo_loader()
+            .load_at_head(None)
+            .await
+            .ctx("loading repo")?;
+        let ws_name = ws.workspace_name().to_owned();
+        let wc_id = repo
+            .view()
+            .get_wc_commit_id(&ws_name)
+            .cloned()
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "workspace {} has no working-copy commit",
+                    ws_name.as_str()
+                ))
+            })?;
+        let wc_commit = repo
+            .store()
+            .get_commit_async(&wc_id)
+            .await
+            .ctx("reading working-copy commit")?;
+
+        let base_ignores = GitIgnoreFile::empty()
+            .chain_with_file(
+                RepoPath::root(),
+                self.root.join(".git").join("info").join("exclude"),
+            )
+            .ctx("reading .git/info/exclude")?;
+        let options = SnapshotOptions {
+            base_ignores,
+            progress: None,
+            start_tracking_matcher: &EverythingMatcher,
+            force_tracking_matcher: &NothingMatcher,
+            max_new_file_size: MAX_NEW_FILE_SIZE,
+        };
+
+        let mut locked = ws
+            .start_working_copy_mutation()
+            .await
+            .ctx("locking working copy")?;
+        if locked.locked_wc().old_tree().tree_ids() != wc_commit.tree().tree_ids() {
+            return Err(Error::Invalid(format!(
+                "the working copy at {} is out of date with its change (it was rewritten elsewhere); \
+                 run `pons lane refresh` (not yet implemented) or recreate the lane",
+                path.display()
+            )));
+        }
+        let (new_tree, _stats) = locked
+            .locked_wc()
+            .snapshot(&options)
+            .await
+            .ctx("snapshotting")?;
+        if new_tree.tree_ids() == wc_commit.tree().tree_ids() {
+            // Still save the working-copy state: its stat cache may have changed.
+            locked
+                .finish(repo.op_id().clone())
+                .await
+                .ctx("saving working copy")?;
+            return Ok(SnapshotOutcome {
+                changed: false,
+                change_id: wc_commit.change_id().reverse_hex(),
+                commit_id: wc_commit.id().hex(),
+            });
+        }
+
+        let mut tx = repo.start_transaction();
+        let new_commit = tx
+            .repo_mut()
+            .rewrite_commit(&wc_commit)
+            .set_tree(new_tree)
+            .write()
+            .await
+            .ctx("recording snapshot")?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .ctx("rebasing descendants")?;
+        let repo = tx
+            .commit(format!("pons: snapshot {}", ws_name.as_str()))
+            .await
+            .ctx("committing snapshot")?;
+        locked
+            .finish(repo.op_id().clone())
+            .await
+            .ctx("saving working copy")?;
+        Ok(SnapshotOutcome {
+            changed: true,
+            change_id: new_commit.change_id().reverse_hex(),
+            commit_id: new_commit.id().hex(),
+        })
+    }
+
+    /// All lanes that haven't been removed, with their live state. Snapshots
+    /// each lane first so the view matches what's on disk.
+    pub async fn lanes(&self) -> Result<Vec<LaneView>> {
+        let lanes = self.meta.list_lanes()?;
+        for lane in &lanes {
+            self.snapshot_path(Path::new(&lane.path)).await?;
+        }
+        let repo = self.load_repo().await?;
+        let mut views = Vec::with_capacity(lanes.len());
+        for lane in lanes {
+            views.push(self.view_lane(&repo, lane).await?);
+        }
+        Ok(views)
+    }
+
+    pub async fn lane(&self, name: &str) -> Result<LaneView> {
+        let lane = self.require_lane(name)?;
+        self.snapshot_path(Path::new(&lane.path)).await?;
+        let repo = self.load_repo().await?;
+        self.view_lane(&repo, lane).await
+    }
+
+    /// Put a lane's change on trunk: snapshot it, rebase it onto the trunk tip,
+    /// add provenance trailers, move trunk to it, and export to git. The lane
+    /// then continues with a fresh empty change.
+    pub async fn land(&self, name: &str) -> Result<LandOutcome> {
+        let lane = self.require_lane(name)?;
+        let lane_path = PathBuf::from(&lane.path);
+        self.snapshot_path(&lane_path).await?;
+
+        let mut lane_ws = self.load_workspace(&lane_path)?;
+        let repo = lane_ws
+            .repo_loader()
+            .load_at_head(None)
+            .await
+            .ctx("loading repo")?;
+        let ws_name = WorkspaceNameBuf::from(name);
+        let wc_id = repo
+            .view()
+            .get_wc_commit_id(&ws_name)
+            .cloned()
+            .ok_or_else(|| Error::NoSuchLane(name.to_owned()))?;
+        let wc_commit = repo
+            .store()
+            .get_commit_async(&wc_id)
+            .await
+            .ctx("reading lane change")?;
+        let parents = parent_commits(&repo, &wc_commit).await?;
+        let parent_tree = merge_commit_trees(repo.as_ref(), &parents)
+            .await
+            .ctx("merging parents")?;
+        if parent_tree.tree_ids() == wc_commit.tree().tree_ids() {
+            return Err(Error::NothingToLand {
+                lane: name.to_owned(),
+            });
+        }
+
+        let trunk = self.trunk_commit(&repo).await?;
+        let mut tx = repo.start_transaction();
+        tx.set_attribute("pons.lane".into(), name.into());
+        let mut commit = wc_commit.clone();
+        if commit.parent_ids() != [trunk.id().clone()] {
+            commit = rebase_commit(tx.repo_mut(), commit, vec![trunk.id().clone()])
+                .await
+                .ctx("rebasing lane onto trunk")?;
+            tx.repo_mut()
+                .rebase_descendants()
+                .await
+                .ctx("rebasing descendants")?;
+        }
+        if commit.tree().has_conflict() {
+            // Keep the rebase so the lane can resolve the conflicts in place.
+            let repo = tx
+                .commit(format!("pons: rebase lane {name} (conflicted)"))
+                .await
+                .ctx("committing rebase")?;
+            lane_ws
+                .check_out(repo.op_id().clone(), None, &commit)
+                .await
+                .ctx("updating lane files")?;
+            return Err(Error::LandConflict {
+                lane: name.to_owned(),
+                path: lane_path,
+            });
+        }
+
+        let base = if commit.description().trim().is_empty() {
+            lane.intent.clone()
+        } else {
+            commit.description().to_owned()
+        };
+        let change_id = commit.change_id().reverse_hex();
+        let description = with_trailers(&base, &change_id, name, &lane.provenance);
+        let landed = tx
+            .repo_mut()
+            .rewrite_commit(&commit)
+            .set_description(description)
+            .write()
+            .await
+            .ctx("writing landed commit")?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .ctx("rebasing descendants")?;
+        let trunk_name = RefName::new(&self.config.trunk);
+        tx.repo_mut()
+            .set_local_bookmark_target(trunk_name, RefTarget::normal(landed.id().clone()));
+        let next = tx
+            .repo_mut()
+            .new_commit(vec![landed.id().clone()], landed.tree())
+            .write()
+            .await
+            .ctx("creating next lane change")?;
+        tx.repo_mut()
+            .edit(ws_name, &next)
+            .await
+            .ctx("pointing lane at next change")?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .ctx("rebasing descendants")?;
+        let export = git::export_refs(tx.repo_mut()).ctx("exporting to git")?;
+        if !export.failed_bookmarks.is_empty() {
+            return Err(Error::Backend {
+                context: "exporting to git",
+                message: format!("could not update git refs: {:?}", export.failed_bookmarks),
+            });
+        }
+        let repo = tx
+            .commit(format!("pons: land {name}"))
+            .await
+            .ctx("committing landing")?;
+        lane_ws
+            .check_out(repo.op_id().clone(), None, &next)
+            .await
+            .ctx("updating lane files")?;
+
+        self.meta.insert_landing(&Landing {
+            change_id: change_id.clone(),
+            lane: name.to_owned(),
+            commit_id: landed.id().hex(),
+            intent: lane.intent.clone(),
+            provenance: lane.provenance.clone(),
+            landed_at: now(),
+        })?;
+        let next_change_id = next.change_id().reverse_hex();
+        self.meta
+            .update_lane(name, &next_change_id, "", LaneStatus::Landed)?;
+        Ok(LandOutcome {
+            lane: name.to_owned(),
+            change_id,
+            commit_id: landed.id().hex(),
+            trunk: self.config.trunk.clone(),
+            next_change_id,
+        })
+    }
+
+    /// Give a lane a new intent, e.g. to start the next change after landing.
+    pub async fn lane_describe(&self, name: &str, intent: &str) -> Result<LaneView> {
+        let lane = self.require_lane(name)?;
+        let repo = self.load_repo().await?;
+        let ws_name = WorkspaceNameBuf::from(name);
+        let wc_id = repo
+            .view()
+            .get_wc_commit_id(&ws_name)
+            .cloned()
+            .ok_or_else(|| Error::NoSuchLane(name.to_owned()))?;
+        let wc = repo
+            .store()
+            .get_commit_async(&wc_id)
+            .await
+            .ctx("reading lane change")?;
+        let mut tx = repo.start_transaction();
+        tx.repo_mut()
+            .rewrite_commit(&wc)
+            .set_description(intent)
+            .write()
+            .await
+            .ctx("describing lane change")?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .ctx("rebasing descendants")?;
+        let repo = tx
+            .commit(format!("pons: describe lane {name}"))
+            .await
+            .ctx("committing")?;
+        self.meta
+            .update_lane(name, &lane.change_id, intent, LaneStatus::Open)?;
+        let lane = self.require_lane(name)?;
+        self.view_lane(&repo, lane).await
+    }
+
+    /// Remove a lane: forget its workspace, abandon its change if empty, and
+    /// delete its working copy. Unlanded work in it is kept in the operation
+    /// log but no longer visible.
+    pub async fn lane_remove(&self, name: &str) -> Result<()> {
+        let lane = self.require_lane(name)?;
+        let repo = self.load_repo().await?;
+        let ws_name = WorkspaceNameBuf::from(name);
+        let mut tx = repo.start_transaction();
+        tx.repo_mut()
+            .remove_workspace(&ws_name)
+            .await
+            .ctx("removing lane workspace")?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .ctx("rebasing descendants")?;
+        let repo = tx
+            .commit(format!("pons: remove lane {name}"))
+            .await
+            .ctx("committing")?;
+        repo.loader()
+            .workspace_store()
+            .forget(&[&ws_name])
+            .ctx("forgetting lane workspace")?;
+        let path = PathBuf::from(&lane.path);
+        if path.starts_with(self.lanes_dir()) && path.exists() {
+            std::fs::remove_dir_all(&path)
+                .map_err(io_err(format!("deleting {}", path.display())))?;
+        }
+        self.meta.delete_lane(name)?;
+        Ok(())
+    }
+
+    pub fn recent_landings(&self, limit: usize) -> Result<Vec<Landing>> {
+        Ok(self.meta.recent_landings(limit)?)
+    }
+
+    // ---- internals ----
+
+    fn require_lane(&self, name: &str) -> Result<Lane> {
+        self.meta
+            .get_lane(name)?
+            .ok_or_else(|| Error::NoSuchLane(name.to_owned()))
+    }
+
+    fn load_workspace(&self, path: &Path) -> Result<Workspace> {
+        let loader = DefaultWorkspaceLoaderFactory
+            .create(path)
+            .ctx("finding workspace")?;
+        loader
+            .load(
+                &self.settings,
+                &default_backend_factories(),
+                &default_working_copy_factories(),
+            )
+            .ctx("loading workspace")
+    }
+
+    async fn load_repo(&self) -> Result<Arc<ReadonlyRepo>> {
+        let ws = self.load_workspace(&self.root)?;
+        ws.repo_loader()
+            .load_at_head(None)
+            .await
+            .ctx("loading repo")
+    }
+
+    async fn trunk_commit(&self, repo: &Arc<ReadonlyRepo>) -> Result<Commit> {
+        let target = repo
+            .view()
+            .get_local_bookmark(RefName::new(&self.config.trunk));
+        if !target.is_resolved() {
+            return Err(Error::TrunkConflicted(self.config.trunk.clone()));
+        }
+        let id = match target.as_normal() {
+            Some(id) => id.clone(),
+            None => repo
+                .view()
+                .git_head(WorkspaceName::DEFAULT)
+                .as_normal()
+                .cloned()
+                .ok_or_else(|| Error::NoTrunk(self.config.trunk.clone()))?,
+        };
+        repo.store()
+            .get_commit_async(&id)
+            .await
+            .ctx("reading trunk")
+    }
+
+    async fn view_lane(&self, repo: &Arc<ReadonlyRepo>, lane: Lane) -> Result<LaneView> {
+        let ws_name = WorkspaceNameBuf::from(lane.name.as_str());
+        let wc_id = repo
+            .view()
+            .get_wc_commit_id(&ws_name)
+            .cloned()
+            .ok_or_else(|| Error::NoSuchLane(lane.name.clone()))?;
+        let commit = repo
+            .store()
+            .get_commit_async(&wc_id)
+            .await
+            .ctx("reading lane change")?;
+        let parents = parent_commits(repo, &commit).await?;
+        let parent_tree = merge_commit_trees(repo.as_ref(), &parents)
+            .await
+            .ctx("merging parents")?;
+        let tree = commit.tree();
+        let mut files = Vec::new();
+        let mut diff = parent_tree.diff(&tree, &EverythingMatcher);
+        while let Some(entry) = diff.next().await {
+            let values = entry.values.ctx("diffing lane")?;
+            let kind = if !values.after.is_resolved() {
+                "conflict"
+            } else if values.before.is_absent() {
+                "added"
+            } else if values.after.is_absent() {
+                "deleted"
+            } else {
+                "modified"
+            };
+            files.push(FileChange {
+                path: entry.path.as_internal_file_string().to_owned(),
+                kind,
+            });
+        }
+        let on_trunk_tip = match self.trunk_commit(repo).await {
+            Ok(trunk) => commit.parent_ids() == [trunk.id().clone()],
+            Err(_) => false,
+        };
+        Ok(LaneView {
+            lane: Lane {
+                change_id: commit.change_id().reverse_hex(),
+                ..lane
+            },
+            commit_id: commit.id().hex(),
+            files,
+            has_conflict: tree.has_conflict(),
+            on_trunk_tip,
+        })
+    }
+}
+
+async fn parent_commits(repo: &Arc<ReadonlyRepo>, commit: &Commit) -> Result<Vec<Commit>> {
+    let mut parents = Vec::new();
+    for id in commit.parent_ids() {
+        parents.push(
+            repo.store()
+                .get_commit_async(id)
+                .await
+                .ctx("reading parent")?,
+        );
+    }
+    Ok(parents)
+}
+
+fn import_options() -> GitImportOptions {
+    GitImportOptions {
+        abandon_unreachable_commits: true,
+        record_synthetic_predecessors: false,
+        remote_auto_track_bookmarks: Default::default(),
+    }
+}
+
+/// Provenance goes into the git commit itself as trailers, so it survives
+/// even if `.pons/` is lost while git is the source of truth.
+fn with_trailers(
+    description: &str,
+    change_id: &str,
+    lane: &str,
+    provenance: &Provenance,
+) -> String {
+    let mut out = description.trim_end().to_owned();
+    out.push_str("\n\n");
+    out.push_str(&format!("Pons-Change: {change_id}\n"));
+    out.push_str(&format!("Pons-Lane: {lane}\n"));
+    out.push_str(&format!("Pons-Actor: {}\n", provenance.actor));
+    if let Some(thread) = &provenance.thread {
+        out.push_str(&format!("Pons-Thread: {thread}\n"));
+    }
+    out
+}
+
+/// The trunk is the branch git HEAD was on at init, else `main`.
+fn detect_trunk(root: &Path, repo: &Arc<ReadonlyRepo>) -> String {
+    let from_head = Command::new("git")
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty());
+    if let Some(name) = from_head {
+        return name;
+    }
+    for candidate in ["main", "master", "trunk"] {
+        if repo
+            .view()
+            .get_local_bookmark(RefName::new(candidate))
+            .is_present()
+        {
+            return candidate.to_owned();
+        }
+    }
+    "main".to_owned()
+}
+
+/// Keep `.jj/` out of git and out of snapshots (the jj CLI does the same).
+fn ignore_jj_dir(workspace_root: &Path) -> Result<()> {
+    let path = workspace_root.join(".jj").join(".gitignore");
+    std::fs::write(&path, "/*\n").map_err(io_err(format!("writing {}", path.display())))
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<()> {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .map_err(io_err("running git"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "`git {}` failed in {}",
+            args.join(" "),
+            dir.display()
+        )))
+    }
+}
+
+fn new_repo_id(root: &Path) -> String {
+    let mut hasher = DefaultHasher::new();
+    root.hash(&mut hasher);
+    SystemTime::now().hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn dunce_canonicalize(path: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(path).map_err(io_err(format!("resolving {}", path.display())))
+}
