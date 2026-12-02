@@ -541,12 +541,46 @@ First run and updates (requested 2026-12-01):
 - a first-run tour that shows what each part of the app does, then a
   skippable step that sets up the MCP server for Claude Code, Codex and
   others, including headless use (`pons mcp` for agents with no app open)
-- auto-update built into the app (Tauri's updater, signed releases)
+- auto-update built into the app (Tauri's updater, signed releases). The
+  running app checks every minute against a static `latest.json` on the
+  GitHub release (a file download, so no API rate limit), downloads the
+  update in the background, and shows a toast: "Pons 0.4 is ready, restart
+  to update". One click restarts in about a second and reopens the same
+  project, lane and tab. The app binary can't be swapped while running, so a
+  restart is needed, but the user never has to go and fetch an update.
 - after an update, a "what's new" tour. Tours stack: someone who skipped two
   or more versions sees every version they missed, newest first. Skippable,
   and replayable from the menu. Each release carries its tour content, so
   the notes are written once with the change. Open UI fixes are listed in
 `apps/desktop/FIXES.md`.
+
+## Phone app (draft)
+
+A phone is a remote control for Pons, not a place where repos live. It talks
+to a user's daemon or the cloud tier over M5's remote transport and does what
+you'd do away from the desk:
+- see lanes and agents across projects, with live agent output
+- get push notifications when an agent finishes, a check fails, or a lane
+  needs a human approval (protected paths)
+- review a lane: intent, diff, checks, cost and the handoff note
+- approve, land, queue, undo or stop an agent
+- start an agent on a task by typing or dictating it
+- ask `pons ask` questions about the code
+
+Stack: React Native with Expo (`apps/mobile`), for iOS and Android from one
+TypeScript codebase. Expo handles push notifications, over-the-air updates
+(the same "what's new" tours as the desktop) and store builds. Types and API
+calls are shared with the desktop app through a TypeScript package
+(`packages/pons-client`), so a new Request appears in both apps at once.
+
+Why not Tauri's mobile target: it would reuse the desktop web UI, but a
+desk-sized UI isn't what a phone needs, its mobile support is younger, and
+push notifications and background work are easier in Expo. The desktop stays
+on Tauri because it needs the Rust engine in-process; the phone never runs
+the engine.
+
+Depends on M5 part 2 (remote transport and auth). Until then the app runs
+against a mock backend, like the desktop app in a browser.
 
 ## Decisions log
 
@@ -573,3 +607,5 @@ First run and updates (requested 2026-12-01):
 | 2026-12-01 | Lanes are copy-on-write clones of the main checkout, including ignored build output, with jj's stat cache copied and a verifying snapshot; full checkout where reflinks aren't available. |
 | 2026-12-01 | Twelve agent-workflow features approved for M5 to M7: lane scopes and locks, protected paths, landing queue, undo, secret scanning, cost per lane, auto-fix lanes, handoff notes, semantic `why`, secrets broker, notifications, lane previews. |
 | 2026-12-01 | The app gets a first-run tour with skippable MCP setup (headless included), auto-update, and stacked "what's new" tours for every version a user missed. |
+| 2026-12-01 | The desktop app checks for updates every minute while running and offers a one-click restart via a toast. |
+| 2026-12-01 | Phone app: React Native with Expo, a remote control over M5's transport; types shared with the desktop through `packages/pons-client`. |
