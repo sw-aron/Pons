@@ -398,7 +398,6 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Start an agent in a new lane | `pons agent start <lane> -t <task> [--issue <n>] [--agent claude\|codex] [--model] [--scope <glob>…] [--exclusive]` | `pons_agent_start` (`issue`) |
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
 | Known repos | `pons repos list\|add\|rm` | `pons_repos`, `pons_repo_add`, `pons_repo_remove` |
-| Shared-assets inventory | `pons assets` | `pons_assets` |
 | Store a secret (keychain) | `pons secret set <NAME> [--repo <path>\|--global] [--from-env VAR] [-d]` (value on stdin) | `pons_secret_set` (`from_env`; `value` only with `allow_inline`) |
 | List secrets (never values) | `pons secret list` | `pons_secret_list` |
 | Delete a secret | `pons secret rm <NAME>` | `pons_secret_remove` |
@@ -406,6 +405,12 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Rotate a secret | `pons secret rotate <NAME> [--from-env VAR]` | `pons_secret_rotate` |
 | Import a `.env` | `pons secret import-env <path> [--repo\|--global] [--replace]` | `pons_secret_import_env` |
 | Run with secrets | `pons secret run [--lane L] -- <cmd...>` | `pons_secret_run` (output redacted) |
+| Shared-assets inventory | `pons assets [list]` | `pons_assets` |
+| Assets library | `pons library list [--kind]`, `pons library add <kind> <name> --from <path> [--entry] [--force]`, `pons library show <kind:name>`, `pons library rm <kind:name>` | `pons_library_list`, `pons_library_add`, `pons_library_show`, `pons_library_remove` |
+| Library profiles | `pons library profile new <name> -i <ref>... [-d] [--force]`, `pons library profile edit <name> [--add <ref>]... [--remove <ref>]... [-d]`, `pons library profile list` | `pons_library_profile_new`, `pons_library_profile_edit`, `pons_library_profile_list` |
+| What a repo inherits | `pons assets inherit [<ref>...] [--remove\|--disable\|--enable <ref>]...` | `pons_assets_inherit` |
+| Materialize inherited assets | `pons assets apply [--tool claude\|codex\|all] [--dry-run] [--force] [--inherit <ref>]...` | `pons_assets_apply` |
+| Repos drifted from their inheritance | `pons assets drift` | `pons_assets_drift` |
 | Adopt plain git commits (automatic) | `pons adopt` | `pons_adopt` |
 | Fetch / push the git remote | `pons fetch`, `pons push` | `pons_fetch`, `pons_push` |
 | Who owns trunk | `pons authority [git\|local] [--remote]` | `pons_authority` |
@@ -948,6 +953,125 @@ use it, and agents calling over MCP may prefer it since they can reason over
 the context themselves. Asks aren't lane work, so their cost isn't recorded in
 `agent_runs`.
 
+## Shared assets library (M6)
+
+One personal library of MCP servers, skills, agent definitions and rules,
+bundled into profiles, that repos inherit with per-repo overrides, so
+setting up a repo for Claude Code and Codex is one command
+(`pons assets apply --inherit profile:rust`). Code: `crates/pons-core/src/library.rs`.
+
+**Library.** `~/.pons/library/` (`$PONS_HOME/library/`), a plain directory
+(keep it in git yourself if you like):
+
+```text
+mcp/<name>.toml          command/args/env, or url/type/headers
+skills/<name>/SKILL.md   plus the skill's other files (executable bits kept)
+agents/<name>.md         Claude Code subagent definitions
+rules/<name>.md          instructions, inserted into AGENTS.md
+profiles/<name>.toml     description + include = ["mcp:github", "profile:base", ...]
+```
+
+Assets are named `kind:name` (`mcp`, `skill`, `agent`, `rule`, `profile`).
+Profiles may include profiles; cycles and references to missing assets are
+refused when a profile is saved, and reported when a repo resolves.
+
+**Secrets are references.** Library files never hold a secret value, only
+`pons-secret:NAME`, which the secrets broker resolves. `pons library add mcp`
+turns `${NAME}` (and `$NAME`, `${NAME:-default}`) into references, replaces a
+literal env value whose key or value looks secret with `pons-secret:<KEY>`, a
+literal auth-like header with `pons-secret:<SERVER>_TOKEN` or
+`<SERVER>_<HEADER>` (keeping a `Bearer ` scheme), and refuses a secret-looking
+argument or a URL with credentials. Each import reports the names to store
+with `pons secret set`. Codex sources' `env_vars`, `env_http_headers` and
+`bearer_token_env_var` import as references too.
+
+**Importing** (`pons library add <kind> <name> --from <path> [--entry E]`):
+MCP servers from a `.mcp.json`, `~/.claude.json` (also project-scoped
+entries) or Codex `config.toml`, or a repo holding `.mcp.json` /
+`.codex/config.toml`; skills from a skill directory or a repo
+(`.claude/skills`, `.agents/skills`, `.codex/skills`); agents from a `.md`
+file or a repo (`.claude/agents`); rules from a markdown file or a repo's
+`AGENTS.md` (else `CLAUDE.md`), whole or one section (`--entry <heading>`:
+the heading through the next heading of the same or a higher level), minus
+any Pons rules block. `--entry` also names the server, skill or agent when it
+differs from the library name. An existing asset needs `--force`.
+
+**Per repo.** `.pons/assets.toml`, untracked like the rest of `.pons/`: the
+library is personal, so what a repo inherits from it is too. What the team
+shares is the materialized files, which are ordinary tracked files.
+
+```toml
+inherit = ["profile:rust", "mcp:github", "skill:deploy"]
+tools = ["claude"]            # optional default for apply (else both)
+
+[override."mcp:db"]
+disabled = true               # leave out, even when a profile brings it
+
+[override."mcp:github"]
+args = ["-y", "@modelcontextprotocol/server-github", "--read-only"]
+env = { GITHUB_HOST = "github.example.com", OLD = "" }   # merged; "" removes
+```
+
+Overrides can replace an MCP server's `command`, `args` or `url` and merge
+`env` and `headers`; `disabled` works for every kind. `pons assets inherit`
+edits the file (`--remove`, `--disable`, `--enable`).
+
+**Apply** (`pons assets apply [--tool claude|codex|all] [--dry-run] [--force]
+[--inherit <ref>]...`) writes:
+
+- Claude Code: servers into `.mcp.json` `mcpServers`, merged with the user's
+  own entries (compared as JSON, so formatting-only differences are no
+  change); skills into `.claude/skills/<name>/`; agents into
+  `.claude/agents/<name>.md`.
+- Codex: servers into `.codex/config.toml` between `# pons:mcp begin` / `#
+  pons:mcp end` at the end of the file (the rest is left as written).
+  Codex reads a project's `.codex/config.toml` for trusted projects; where it
+  doesn't, add servers at user level with `codex mcp add`. Skills go into
+  `.agents/skills/<name>/`. Codex has no agent definitions.
+- Rules: into `AGENTS.md` between `<!-- pons:rules begin -->` and `<!--
+  pons:rules end -->` (appended when missing, removed when no rules are
+  inherited); text outside the markers is never touched. For Claude Code,
+  the same block goes into `CLAUDE.md` when it exists and doesn't mention
+  `AGENTS.md`, and a missing `CLAUDE.md` is created as `@AGENTS.md`.
+
+`--tool` defaults to the repo's `tools`, else what the last apply used, else
+both. `.pons/assets-applied.json` records the MCP servers and files Pons
+wrote (with hashes), so a later apply removes what is no longer inherited
+(files only when unedited; edited ones are kept with a warning) and never
+touches the user's own entries. A user's own same-named server, skill or agent
+file that differs is a conflict, left alone unless `--force`; identical ones
+are adopted. Files Pons manages are Pons's: hand edits to them are drift and
+the next apply restores them. Apply is idempotent (a second run reports no
+changes), and `--dry-run` returns every change with a line diff without
+writing anything (`--inherit` is then previewed, not saved).
+
+**Secrets at materialization.** Values are never written. In `.mcp.json` a
+reference becomes `${NAME}`, which Claude Code expands from its environment
+(in `command`, `args`, `env`, `url` and `headers`). Codex doesn't expand
+variables, so a reference must be a whole env value under its own name
+(`env_vars = ["NAME"]`), a whole header (`env_http_headers`) or a bearer
+token (`bearer_token_env_var`); a server that needs anything else is skipped
+for Codex with a warning. The value then comes from the agent's environment:
+agents Pons starts get their granted secrets injected by the broker; for an
+agent you start yourself, run it under `pons secret run -- claude`. The
+result lists `secret_refs` and `missing_secrets` (referenced names the
+broker has no secret for in this repo, from its metadata only; the keychain
+isn't touched). A
+wrapper command (`pons secret run -- <server>`) was rejected because it would
+make every server depend on Pons being installed and on the broker's grant
+rules for the server process rather than the agent.
+
+**Drift.** `pons assets drift` checks every registered repo that has
+`.pons/assets.toml` or was applied before: `drifted` when apply would change
+a file or hits a conflict, or when the inheritance no longer resolves (an
+asset left the library: `error`). Nothing is written.
+
+**Inventory.** `pons assets` adds a `library` field to each MCP server,
+skill and agent it finds: `same`, `differs` or `missing` (null for other
+kinds). MCP servers are compared after the same secret normalization as
+import (description and the default `http` type ignored), skills by all
+their files, agents byte for byte.
+
 ## Agent orchestration (beyond Pons)
 
 The long-term goal is a personal agent app, an equivalent of T3 Code, with
@@ -1128,7 +1252,9 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
 
 **M6: shared assets and cross-project changes.** A library of MCP servers,
 skills, rules, tools, agent definitions and secret references, inherited by
-projects with per-repo overrides. A secrets broker: agents get references, and
+projects with per-repo overrides (done for MCP servers, skills, agents and
+rules; see "Shared assets library". Left: tool configs and scripts, a team
+library). A secrets broker: agents get references, and
 Pons injects the values at run time, so keys never land in a lane, log or
 transcript, and one agent's access can be revoked alone (done; see "Secrets
 broker"). Multi-repo changes
@@ -1242,3 +1368,4 @@ browser.
 | 2026-12-01 | Issues live in `.pons/pons.db` (schema v6, idempotent like v4/v5) and sync with GitHub Issues through `gh` in the caller's process, like `pons publish`. Sync is a per-field three-way merge against the last-synced `base`, with last-writer-wins (local field edit time vs GitHub `updatedAt`, ties to GitHub) when both sides changed a field; nothing is deleted, comments are matched by URL. Local issues are `L<id>` until synced, then `#<number>`. Landing a linked lane comments on the issue and closes it unless it waits on a PR (`close_issues_on_land`, default true); the PR body gets `Closes #N`. |
 | 2026-12-02 | Remote transport is HTTP/1.1 served by ponsd (hyper, off by default, localhost behind Cloudflare Tunnel): `POST /v1/rpc` carries the socket's envelopes, `/v1/op/*` runs client-side helpers in the daemon, `/v1/events` is SSE. Auth is device tokens (SHA-256 hashes in `~/.pons/remote-tokens.toml`, 0600, re-read per request) with read/write/admin scopes; approvals need admin and record `human:<token name>`; only registered repos are reachable; failed auth is rate limited per client; token management is host-only. Cloudflare Access assertions are optional and claim-checked; signature verification is a TODO. |
 | 2026-12-01 | Secrets broker: values only in the OS keychain (`security` on macOS, `secret-tool` on Linux, by shelling out: no new dependencies), metadata (scope, grants, version) in `~/.pons/secrets.toml`; grants by agent, model, lane or all agents; people get everything in scope, agents only grants, and only people grant; no command prints a value (`pons secret run` is the way to use one); MCP refuses inline values without `allow_inline`; injected values are redacted to `[secret:NAME]` in logs, check output and answers, and an exact value in added lines blocks landing. Protects against leaks and over-broad access, not against a granted agent exfiltrating at run time. `PONS_SECRET_BACKEND=file:<dir>` is a test-only insecure backend. |
+| 2026-12-01 | Shared assets library: a plain directory at `~/.pons/library` (mcp TOML, skill dirs, agent and rule markdown, profiles); secrets only as `pons-secret:NAME` references; per-repo inheritance in untracked `.pons/assets.toml` with `override` entries; apply merges into `.mcp.json`, a marked block at the end of `.codex/config.toml`, `.claude/skills`, `.agents/skills`, `.claude/agents`, and a marked block in AGENTS.md (CLAUDE.md gets it or `@AGENTS.md`); `.pons/assets-applied.json` tracks what Pons owns; references materialize as `${NAME}` for Claude Code and `env_vars`/`env_http_headers`/`bearer_token_env_var` for Codex, never as values, rather than wrapping servers in `pons secret run`. |

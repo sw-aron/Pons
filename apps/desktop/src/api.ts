@@ -165,6 +165,8 @@ export interface Asset {
   tool: string;
   source: string;
   detail: string;
+  /** Compared with the Pons library: null for kinds the library doesn't hold. */
+  library?: "same" | "differs" | "missing" | null;
 }
 export interface DaemonStatus {
   running: boolean;

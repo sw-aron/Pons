@@ -8,6 +8,7 @@ pub mod assets;
 pub mod broker;
 pub mod config;
 pub mod issues;
+pub mod library;
 pub mod meta;
 pub mod project;
 pub mod registry;

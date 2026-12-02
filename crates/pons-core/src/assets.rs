@@ -2,8 +2,9 @@
 //! agent instructions and environment keys, across the user's own config and
 //! every registered repo.
 //!
-//! v1 only finds and lists them, so you can see what each project has and
-//! what's duplicated. Sharing them between projects comes later (M6).
+//! It finds and lists them, so you can see what each project has and what's
+//! duplicated, and marks each against the shared library
+//! ([`crate::library`]), which is how they are shared between projects.
 //!
 //! Nothing secret is returned: MCP servers show only their command name or
 //! URL host, and `.env` files only their variable names, never values.
@@ -35,6 +36,10 @@ pub struct Asset {
     pub source: String,
     /// A short, non-secret description.
     pub detail: String,
+    /// Compared with the Pons library (`pons library`): "same", "differs" or
+    /// "missing" for MCP servers, skills and agents; null for other kinds.
+    #[serde(default)]
+    pub library: Option<String>,
 }
 
 /// Find every asset in the user's config and in the given repo roots.
@@ -139,6 +144,9 @@ pub fn inventory(repos: &[PathBuf]) -> Vec<Asset> {
         instructions(&mut out, &repo.join("CLAUDE.md"), &scope, "claude");
         env_keys(&mut out, repo, &scope);
     }
+    for asset in &mut out {
+        asset.library = crate::library::library_status(asset);
+    }
     out
 }
 
@@ -192,6 +200,7 @@ fn mcp_from_json(
     for (name, spec) in servers {
         let get = |k: &str| spec.get(k).and_then(|v| v.as_str());
         out.push(Asset {
+            library: None,
             kind: AssetKind::McpServer,
             name: name.clone(),
             scope: scope.to_owned(),
@@ -215,6 +224,7 @@ fn mcp_from_codex(out: &mut Vec<Asset>, path: &Path, scope: &str) {
     for (name, spec) in servers {
         let get = |k: &str| spec.get(k).and_then(|v| v.as_str());
         out.push(Asset {
+            library: None,
             kind: AssetKind::McpServer,
             name: name.clone(),
             scope: scope.to_owned(),
@@ -238,6 +248,7 @@ fn skills_in(out: &mut Vec<Asset>, dir: &Path, scope: &str, tool: &str) {
     for entry in found {
         let file = entry.path().join("SKILL.md");
         out.push(Asset {
+            library: None,
             kind: AssetKind::Skill,
             name: entry.file_name().to_string_lossy().into_owned(),
             scope: scope.to_owned(),
@@ -261,6 +272,7 @@ fn agents_in(out: &mut Vec<Asset>, dir: &Path, scope: &str, tool: &str) {
     for entry in found {
         let file = entry.path();
         out.push(Asset {
+            library: None,
             kind: AssetKind::Agent,
             name: file
                 .file_stem()
@@ -286,6 +298,7 @@ fn instructions(out: &mut Vec<Asset>, file: &Path, scope: &str, tool: &str) {
         .trim_start_matches('#')
         .trim();
     out.push(Asset {
+        library: None,
         kind: AssetKind::Instructions,
         name: file
             .file_name()
@@ -327,6 +340,7 @@ fn env_keys(out: &mut Vec<Asset>, repo: &Path, scope: &str) {
             .filter(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
             .collect();
         out.push(Asset {
+            library: None,
             kind: AssetKind::EnvKeys,
             name: entry.file_name().to_string_lossy().into_owned(),
             scope: scope.to_owned(),

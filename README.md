@@ -94,6 +94,18 @@ pons secret revoke STRIPE_KEY --from agent:claude  # new runs stop getting it at
 Agent logs and stored check output show `[secret:STRIPE_KEY]` instead of the
 value, and landing refuses a change that contains one.
 
+Keep MCP servers, skills, agents and rules in one library and set up a new
+repo for Claude Code and Codex in one command:
+
+```sh
+pons library add mcp github --from ~/code/api       # from its .mcp.json; tokens become pons-secret:NAME
+pons library add skill deploy --from ~/code/api     # .claude/skills/deploy
+pons library add rule style --from ~/code/api --entry "Style"   # one AGENTS.md section
+pons library profile new rust -i mcp:github -i skill:deploy -i rule:style
+pons assets apply --inherit profile:rust            # .mcp.json, .codex/config.toml, skills, AGENTS.md
+pons assets drift                                   # repos whose files no longer match
+```
+
 ## Agents (MCP)
 
 ```sh
