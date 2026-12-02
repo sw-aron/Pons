@@ -341,6 +341,7 @@ impl Request {
                 Action::Settings
             }
             Request::Land { .. }
+            | Request::Unland { .. }
             | Request::CheckPrepare { .. }
             | Request::CheckRecord { .. }
             | Request::CheckDiscard { .. }
@@ -1089,12 +1090,21 @@ mod tests {
         assert_eq!(
             Request::Land {
                 lane: "a".into(),
-                allow_secrets: Vec::new()
+                allow_secrets: Vec::new(),
+                set: None
             }
             .action(),
             Action::Land
         );
         assert_eq!(Request::QueueAdd { lanes: vec![] }.action(), Action::Land);
+        assert_eq!(
+            Request::Unland {
+                lane: "a".into(),
+                change_id: "x".into()
+            }
+            .action(),
+            Action::Land
+        );
         assert_eq!(Request::Push.action(), Action::Publish);
         assert_eq!(
             Request::PublishStatus { fetch: true }.action(),
