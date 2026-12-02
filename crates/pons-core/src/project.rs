@@ -23,6 +23,7 @@
 //! paths = ["pons.toml", ".github/**"]   # landing needs `pons approve` by a human
 //! [secrets]
 //! allow = ["tests/fixtures/**"]   # never flag secrets added under these paths
+//! needs = ["STRIPE_KEY"]          # brokered secrets the checks get injected
 //! [fix]                   # optional: defaults for `pons test --fix`
 //! agent = "claude"
 //! max_attempts = 1
@@ -82,6 +83,11 @@ pub struct SecretsPolicy {
     /// e.g. test fixtures with fake keys.
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Secrets broker: names of secrets (see `pons secret`) this project's
+    /// processes need. Command checks get these injected; agents still
+    /// need a grant, and are told which needed names they lack.
+    #[serde(default)]
+    pub needs: Vec<String>,
 }
 
 /// `[fix]`: defaults for auto-fix runs (`pons test --fix`, `pons land --test --fix`).

@@ -163,6 +163,9 @@ pub async fn ask(repo: &Path, question: &str, options: &AskOptions) -> Result<As
             ));
         }
     };
+    // The ask agent gets no secrets, but it reads the repo and could quote
+    // one; answers are shown and may be stored, so redact every value in scope.
+    let answer = crate::secrets::redact_in_scope(repo, &answer)?;
     let (cited_change_ids, cited_lanes) = citations(&answer, &context);
     Ok(AskOutcome {
         question: context.question.clone(),
@@ -222,9 +225,18 @@ fn run_with_timeout(
     timeout: Duration,
 ) -> Result<(Option<i32>, String, String), String> {
     let (program, args) = argv.split_first().ok_or("empty command")?;
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(dir)
+    let mut command = Command::new(program);
+    command.args(args).current_dir(dir);
+    run_command_with_timeout(command, timeout)
+}
+
+/// Run `command` with stdout and stderr captured, killing it after `timeout`.
+pub(crate) fn run_command_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<(Option<i32>, String, String), String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

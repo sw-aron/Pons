@@ -399,6 +399,13 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
 | Known repos | `pons repos list\|add\|rm` | `pons_repos`, `pons_repo_add`, `pons_repo_remove` |
 | Shared-assets inventory | `pons assets` | `pons_assets` |
+| Store a secret (keychain) | `pons secret set <NAME> [--repo <path>\|--global] [--from-env VAR] [-d]` (value on stdin) | `pons_secret_set` (`from_env`; `value` only with `allow_inline`) |
+| List secrets (never values) | `pons secret list` | `pons_secret_list` |
+| Delete a secret | `pons secret rm <NAME>` | `pons_secret_remove` |
+| Grant / revoke a secret | `pons secret grant <NAME> --to <selector>`, `pons secret revoke <NAME> --from <selector>` | `pons_secret_grant` (`confirm_human`), `pons_secret_revoke` |
+| Rotate a secret | `pons secret rotate <NAME> [--from-env VAR]` | `pons_secret_rotate` |
+| Import a `.env` | `pons secret import-env <path> [--repo\|--global] [--replace]` | `pons_secret_import_env` |
+| Run with secrets | `pons secret run [--lane L] -- <cmd...>` | `pons_secret_run` (output redacted) |
 | Adopt plain git commits (automatic) | `pons adopt` | `pons_adopt` |
 | Fetch / push the git remote | `pons fetch`, `pons push` | `pons_fetch`, `pons_push` |
 | Who owns trunk | `pons authority [git\|local] [--remote]` | `pons_authority` |
@@ -824,6 +831,96 @@ Totals are `runs`, `fix_runs`, the token counts, `total_tokens`, `cost_usd`
 claude@claude-opus-5-5)", with a `+` after the cost when some runs reported
 tokens only.
 
+## Secrets broker (M6)
+
+Agents get references to secrets; Pons injects the real values only into the
+processes it starts. Values never land in a lane, a log, a transcript or
+Pons's own metadata in plaintext, and one agent's access can be revoked
+alone.
+
+**Store.** Values live in the OS keychain: the macOS login keychain through
+`security` (service `pons`, account = the name; the value goes in on stdin,
+hex encoded, so it is never in a process's arguments) or the Secret Service
+through `secret-tool` on Linux (libsecret; a clear error when it's missing).
+No new dependencies. `~/.pons/secrets.toml` (`$PONS_HOME`) holds only
+metadata, one `[[secret]]` per name: `name`, `description`, scope (`global`,
+or `repos` = repo roots), `created_at`, `rotated_at`, `version` and `grants`.
+Names are environment variable names and unique per user. A new secret is
+scoped to the repo it was set in (global outside a repo) unless `--repo` or
+`--global` says otherwise; setting an existing name replaces its value (a
+rotation) and keeps its scope unless told. `PONS_SECRET_BACKEND=file:<dir>`
+stores plain files instead: **insecure, for tests only** (CI has no keychain).
+
+**Commands.** `pons secret set|list|rm|grant|revoke|rotate|import-env|run`
+(table under API). Values come from stdin (prompted without echo on a
+terminal) or `--from-env VAR`, never argv. `pons_secret_set` and
+`pons_secret_rotate` refuse a `value` argument unless `allow_inline: true`,
+since transcripts keep tool arguments; `from_env` reads the MCP server's
+environment. There is **no command or tool that prints a value**: use one
+through `pons secret run -- <cmd>`. `import-env` stores each non-empty
+`KEY=VALUE` (scoped to the repo holding the file) and leaves the file alone
+unless `--replace`, which rewrites the values as `pons-secret:<NAME>`
+(dotenv loaders don't override variables already set, so `pons secret run`
+wins).
+
+**Grants.** A grant is a selector: `agent:claude` (any model),
+`agent:claude@<model>`, `agent:codex`, `lane:<name>` or `all-agents`. Agents
+get the secrets in scope that are granted to their actor or their lane. A
+person (`pons secret run` with `$PONS_ACTOR` unset or `human:`) gets every
+secret in scope. Granting is a person's decision: refused when
+`$PONS_ACTOR` is an agent, and `pons_secret_grant` needs `confirm_human`
+(as with `pons_approve`). `pons_secret_run` runs as the server's actor,
+`agent:unknown` when unset, so it gets only what was granted.
+
+**Injection.** Agents started by Pons (`agent start`, auto-fix runs) get
+their secrets as environment variables, and their prompt lists the names
+(never values) plus any name trunk's `pons.toml` needs that they lack. Each
+run records the names and versions it got (`secrets` in `pons agent
+list|log`). Testing-agent checks get what's granted to `agent:<agent>` or
+the lane. Command checks aren't agents, so they get the names trunk's
+`pons.toml` declares (a lane can't add any):
+
+```toml
+[secrets]
+allow = ["tests/fixtures/**"]   # secret-scan waivers, as before
+needs = ["STRIPE_KEY"]          # brokered secrets the checks get injected
+```
+
+`pons ask` gets no secrets.
+
+**Redaction.** Pons replaces every injected value (at least 8 bytes) with
+`[secret:NAME]` wherever it stores or shows output: rendered agent logs,
+check summaries and output before they go into `pons.db`, `pons secret run
+--json` and `pons_secret_run` output, and `pons ask` answers (every value
+in scope, since the agent reads the repo). A finished run's raw log is
+scrubbed in place the first time it's read or recorded; agent logs are
+created 0600. Before `rotate` or `rm` takes a value out of the keychain,
+every agent log is scrubbed of it, since nothing could recognize it
+afterwards.
+
+**Land-time scan.** The secret scan also looks for the exact value of every
+brokered secret in scope in the lines a change adds. A hit is a finding of
+kind `Pons secret <NAME>` shown as `[secret:<NAME>]`; it replaces any
+pattern finding on that line. `[secrets] allow` globs don't waive it (a
+fixture never needs a real key); `--allow-secret file:line` does. With no
+secrets in scope, no keychain is touched.
+
+**Revocation and rotation.** Grants are read when a process starts, so a
+revoke takes effect for the next run at once (running ones keep what they
+got). `pons secret rotate` bumps the version; `pons secret list` shows
+still-running agent runs that got an older version as `stale_runs`.
+
+**Threat model.** This protects against accidental leaks: keys committed
+into the repo, printed into logs and stored check output, pasted into
+transcripts or tool arguments, or left in `.env` files, and against giving
+every agent every key. It does **not** protect against a malicious agent
+exfiltrating a value it was granted at run time (it has the value in its
+environment and can send it anywhere), nor against processes running as the
+same user, which can ask the keychain themselves. A raw log of a run that
+is still going may hold a value the agent printed until the run is
+scrubbed, and a value printed after a rotation in its old form is redacted
+only by the scrub at rotation time.
+
 ## Semantic why (M5)
 
 `pons ask "<question>" [--lane L] [--agent claude|codex] [--model M]`
@@ -1033,7 +1130,8 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
 skills, rules, tools, agent definitions and secret references, inherited by
 projects with per-repo overrides. A secrets broker: agents get references, and
 Pons injects the values at run time, so keys never land in a lane, log or
-transcript, and one agent's access can be revoked alone. Multi-repo changes
+transcript, and one agent's access can be revoked alone (done; see "Secrets
+broker"). Multi-repo changes
 that are reviewed and landed together.
 
 **M7 and beyond: the Pons app.** The editor, git client and agent app in one,
@@ -1143,3 +1241,4 @@ browser.
 | 2026-12-01 | Agent runs take schema v5 (`agent_runs`, idempotent, also run on every open like v4) after lane scopes (v3) and notes/queue (v4); agents Pons starts in a scoped lane run Claude Code with `--permission-mode default` and scope `--settings` instead of `acceptEdits`, and every agent prompt carries both the handoff-note and scope sentences. |
 | 2026-12-01 | Issues live in `.pons/pons.db` (schema v6, idempotent like v4/v5) and sync with GitHub Issues through `gh` in the caller's process, like `pons publish`. Sync is a per-field three-way merge against the last-synced `base`, with last-writer-wins (local field edit time vs GitHub `updatedAt`, ties to GitHub) when both sides changed a field; nothing is deleted, comments are matched by URL. Local issues are `L<id>` until synced, then `#<number>`. Landing a linked lane comments on the issue and closes it unless it waits on a PR (`close_issues_on_land`, default true); the PR body gets `Closes #N`. |
 | 2026-12-02 | Remote transport is HTTP/1.1 served by ponsd (hyper, off by default, localhost behind Cloudflare Tunnel): `POST /v1/rpc` carries the socket's envelopes, `/v1/op/*` runs client-side helpers in the daemon, `/v1/events` is SSE. Auth is device tokens (SHA-256 hashes in `~/.pons/remote-tokens.toml`, 0600, re-read per request) with read/write/admin scopes; approvals need admin and record `human:<token name>`; only registered repos are reachable; failed auth is rate limited per client; token management is host-only. Cloudflare Access assertions are optional and claim-checked; signature verification is a TODO. |
+| 2026-12-01 | Secrets broker: values only in the OS keychain (`security` on macOS, `secret-tool` on Linux, by shelling out: no new dependencies), metadata (scope, grants, version) in `~/.pons/secrets.toml`; grants by agent, model, lane or all agents; people get everything in scope, agents only grants, and only people grant; no command prints a value (`pons secret run` is the way to use one); MCP refuses inline values without `allow_inline`; injected values are redacted to `[secret:NAME]` in logs, check output and answers, and an exact value in added lines blocks landing. Protects against leaks and over-broad access, not against a granted agent exfiltrating at run time. `PONS_SECRET_BACKEND=file:<dir>` is a test-only insecure backend. |

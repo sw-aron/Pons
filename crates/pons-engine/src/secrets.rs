@@ -97,6 +97,31 @@ impl PonsRepo {
                 blocking.push(finding);
             }
         }
+        // The exact value of a brokered secret is the strongest signal there
+        // is. Path globs in `[secrets] allow` don't waive it (a fixture never
+        // needs a real key); an explicit `--allow-secret file:line` does.
+        let brokered = brokered_values(&self.root)?;
+        if !brokered.is_empty() {
+            for (path, line, text) in added_lines(&diff) {
+                let Some(name) = brokered.find_in(text) else {
+                    continue;
+                };
+                let finding = SecretFinding {
+                    path,
+                    line,
+                    kind: format!("Pons secret {name}"),
+                    redacted: format!("[secret:{name}]"),
+                };
+                // Replace a pattern finding for the same line: this one says more.
+                blocking.retain(|f: &SecretFinding| f.location() != finding.location());
+                allowed.retain(|f: &SecretFinding| f.location() != finding.location());
+                if waivers.iter().any(|w| waiver_matches(w, &finding)) {
+                    allowed.push(finding);
+                } else {
+                    blocking.push(finding);
+                }
+            }
+        }
         Ok((blocking, allowed))
     }
 
@@ -137,6 +162,46 @@ fn waiver_matches(waiver: &str, finding: &SecretFinding) -> bool {
         }
         _ => waiver == finding.path,
     }
+}
+
+/// The values of every brokered secret in scope for this repo (none, and no
+/// keychain access, when the user has no secrets).
+fn brokered_values(root: &std::path::Path) -> Result<pons_core::broker::Injection> {
+    let secrets = pons_core::broker::select_in_scope(Some(root)).map_err(Error::Invalid)?;
+    pons_core::broker::Injection::load(&secrets)
+        .map_err(|e| Error::Invalid(format!("secret scan: {e}")))
+}
+
+/// Added lines of a `git diff --unified=0`: (path, 1-based line, text).
+pub fn added_lines(diff: &str) -> Vec<(String, usize, &str)> {
+    let mut out = Vec::new();
+    let mut path: Option<String> = None;
+    let mut line_no = 0usize;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            path = rest.strip_prefix("b/").map(str::to_owned);
+            continue;
+        }
+        if line.starts_with("--- ") || line.starts_with("diff --git ") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            line_no = rest
+                .split_whitespace()
+                .find_map(|w| w.strip_prefix('+'))
+                .and_then(|w| w.split(',').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            if let Some(p) = &path {
+                out.push((p.clone(), line_no, added));
+            }
+            line_no += 1;
+        }
+    }
+    out
 }
 
 /// Scan a `git diff --unified=0` for secrets on added lines.
