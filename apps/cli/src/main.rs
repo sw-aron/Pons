@@ -254,6 +254,16 @@ enum Command {
     Fetch,
     /// Push trunk to the git remote. Never forces.
     Push,
+    /// Take a landing back off trunk and put its change back in the lane
+    /// (the newest landing from the lane unless --change). Refused once the
+    /// landing is on the remote or trunk has moved past it; never forces.
+    Unland {
+        /// The lane the change was landed from.
+        lane: String,
+        /// The landed change id (default: the lane's most recent landing).
+        #[arg(long)]
+        change: Option<String>,
+    },
     /// Add a git remote (`git remote add`) so fetch and push have somewhere
     /// to go. Doesn't fetch or change authority.
     AddRemote {
@@ -1745,6 +1755,25 @@ async fn run(cli: Cli) -> Result<()> {
                 } else {
                     format!("{} already has trunk ({})", p.remote, short(&p.commit_id))
                 }
+            })
+        }
+        Command::Unland { lane, change } => {
+            let outcome: pons_engine::UnlandOutcome = call(
+                &cwd,
+                Request::Unland {
+                    lane,
+                    change_id: change.unwrap_or_default(),
+                },
+            )
+            .await?;
+            out.print(&outcome, || {
+                format!(
+                    "Took {} off trunk; change {} is back in lane {}.\ntrunk is at {} again.",
+                    short(&outcome.unlanded_commit_id),
+                    outcome.change_id,
+                    outcome.lane,
+                    short(&outcome.trunk_commit_id)
+                )
             })
         }
         Command::AddRemote { url, name } => {
@@ -3692,6 +3721,7 @@ mod tests {
             ("fetch", "pons_fetch"),
             ("push", "pons_push"),
             ("add-remote", "pons_add_remote"),
+            ("unland", "pons_unland"),
             ("authority", "pons_authority"),
             ("publish", "pons_publish"),
             ("lane-clone", "pons_lane_clone"),
