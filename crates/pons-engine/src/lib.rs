@@ -14,15 +14,22 @@ mod cow;
 pub use cow::enabled as cow_enabled;
 mod error;
 mod inspect;
+mod notes;
+mod queue;
 mod repo;
 mod scope;
+mod secrets;
 mod settings;
+mod undo;
 
 pub use bridge::{AdoptOutcome, FetchOutcome, PushOutcome, RemoteStatus};
 pub use checks::{CheckPlan, TestOutcome, discard_plan, run_checks};
 pub use error::{Error, Result};
 pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};
 pub use repo::{
-    FileChange, LandOutcome, LaneView, PonsRepo, SnapshotOutcome, SyncOutcome, find_root,
+    FileChange, LandOptions, LandOutcome, LaneView, PonsRepo, SnapshotOutcome, SyncOutcome,
+    find_root,
 };
 pub use scope::LaneRules;
+pub use secrets::{ScanOutcome, SecretFinding};
+pub use undo::{Checkpoint, CheckpointList, UndoOutcome};

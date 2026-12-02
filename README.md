@@ -30,7 +30,14 @@ pons status                  # what's changed in this lane
 pons land                    # rebase onto main, stamp provenance, move main
 pons sync --main             # bring the main checkout up to date
 pons log                     # who landed what, and why
+pons checkpoints             # earlier states of this lane; `pons undo` goes back one
+pons note auth-fix "Done: X. Next: Y."   # handoff note for whoever picks the lane up
+pons queue add a b && pons queue run     # land lanes one at a time (sync, test, land)
 ```
+
+Landing scans the lines a change adds for likely secrets (`pons scan` runs it
+on demand) and refuses until they're removed or waived with
+`--allow-secret <file:line>`.
 
 Every command accepts `--json`. Set `PONS_ACTOR` and `PONS_THREAD` once per
 agent session instead of passing flags.

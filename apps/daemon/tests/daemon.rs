@@ -140,6 +140,7 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
             &root,
             Request::Land {
                 lane: "auto".into(),
+                allow_secrets: Vec::new(),
             },
         )
         .await
@@ -155,6 +156,7 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
             &root,
             Request::Land {
                 lane: "nope".into(),
+                allow_secrets: Vec::new(),
             },
         )
         .await
@@ -207,7 +209,13 @@ async fn concurrent_clients_are_serialized_per_repo() {
             let path = PathBuf::from(lane["path"].as_str().unwrap());
             std::fs::write(path.join(format!("file{i}.txt")), format!("{i}\n")).unwrap();
             client
-                .call(&root, Request::Land { lane: name })
+                .call(
+                    &root,
+                    Request::Land {
+                        lane: name,
+                        allow_secrets: Vec::new(),
+                    },
+                )
                 .await
                 .unwrap()
         }));
@@ -250,4 +258,83 @@ async fn daemon_adopts_plain_git_commits() {
     );
     let log = client.call(&root, Request::Log { limit: 5 }).await.unwrap();
     assert_eq!(log[0]["intent"], "plain git edit");
+}
+
+/// Undo and handoff notes are plain requests, so they work through ponsd
+/// (which keeps the repo open and watches the lane while files change).
+#[tokio::test]
+async fn undo_and_notes_through_the_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fixture(tmp.path()).await;
+    let socket = tmp.path().join("ponsd.sock");
+    let daemon = Daemon::start(&socket).await;
+    let mut client = daemon.client().await;
+    let lane = client
+        .call(
+            &root,
+            Request::LaneNew {
+                name: "u".into(),
+                intent: "try undo".into(),
+                actor: "agent:claude".into(),
+                thread: None,
+                scope: Vec::new(),
+                exclusive: false,
+            },
+        )
+        .await
+        .unwrap();
+    let lane_path = PathBuf::from(lane["path"].as_str().unwrap());
+    std::fs::write(lane_path.join("f.txt"), "good\n").unwrap();
+    snapshot_lane(&mut client, &root, "u").await;
+    std::fs::write(lane_path.join("f.txt"), "bad\n").unwrap();
+    snapshot_lane(&mut client, &root, "u").await;
+
+    let undone = client
+        .call(
+            &root,
+            Request::Undo {
+                lane: "u".into(),
+                to: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(undone["restored"].is_string(), "{undone}");
+    assert_eq!(
+        std::fs::read_to_string(lane_path.join("f.txt")).unwrap(),
+        "good\n"
+    );
+    // The daemon's own snapshots after the undo see a clean lane.
+    let after = snapshot_lane(&mut client, &root, "u").await;
+    assert_eq!(after["changed"], false, "{after}");
+
+    client
+        .call(
+            &root,
+            Request::Note {
+                lane: "u".into(),
+                text: Some("next: land it".into()),
+                clear: false,
+                actor: Some("agent:claude".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let status = client
+        .call(&root, Request::Status { lane: "u".into() })
+        .await
+        .unwrap();
+    assert_eq!(status["note"]["text"], "next: land it");
+}
+
+async fn snapshot_lane(client: &mut Client, root: &Path, lane: &str) -> serde_json::Value {
+    client
+        .call(
+            root,
+            Request::Snapshot {
+                lane: Some(lane.into()),
+            },
+        )
+        .await
+        .unwrap()
 }

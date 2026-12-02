@@ -11,12 +11,14 @@
 //! [`Envelope`]; each line back is a [`Reply`] with the same `id`.
 
 mod agents;
+mod queue;
 
 use std::path::{Path, PathBuf};
 
 pub use agents::{
     AgentLog, AgentRun, agent_list, agent_log, agent_start, agent_start_scoped, agent_stop,
 };
+pub use queue::{QueueLaneResult, QueueRun, queue_run};
 
 use pons_core::{Actor, CheckResult, Provenance};
 use pons_engine::{CheckPlan, PonsRepo, TestOutcome};
@@ -78,7 +80,12 @@ pub enum Request {
     /// Move a lane (or the main checkout) onto the trunk tip.
     Sync { lane: Option<String> },
     /// Put a lane's change on trunk.
-    Land { lane: String },
+    Land {
+        lane: String,
+        /// Secret-scan findings to waive, as `path:line` (or `path`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_secrets: Vec<String>,
+    },
     /// Recent landings with provenance.
     Log { limit: usize },
     /// Start managing the directory in the envelope's `repo` with Pons.
@@ -124,6 +131,33 @@ pub enum Request {
         set: Option<bool>,
         skip: Option<Vec<String>>,
     },
+    /// Earlier states of a lane's current change, newest first.
+    Checkpoints { lane: String },
+    /// Restore a lane's files to a checkpoint (default: the previous state)
+    /// as a new snapshot.
+    Undo { lane: String, to: Option<String> },
+    /// Scan the lines a lane's change adds for likely secrets; `lane: None`
+    /// scans every lane.
+    Scan { lane: Option<String> },
+    /// Show a lane's handoff note, set it (`text`), or remove it (`clear`).
+    Note {
+        lane: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        clear: bool,
+        /// Who is writing the note, `kind:name[@model]`.
+        #[serde(default)]
+        actor: Option<String>,
+    },
+    /// Add lanes to the end of the landing queue (a failed lane is retried).
+    QueueAdd { lanes: Vec<String> },
+    /// The landing queue, in order.
+    QueueList,
+    /// Take a lane out of the landing queue.
+    QueueRemove { lane: String },
+    /// Mark a queued lane as failed (used by [`queue_run`]).
+    QueueFail { lane: String, reason: String },
 }
 
 /// Result of [`Request::LaneClone`].
@@ -153,6 +187,14 @@ impl Request {
                     set: None,
                     clear: false,
                     exclusive: None,
+                    ..
+                }
+                | Request::Checkpoints { .. }
+                | Request::Scan { .. }
+                | Request::QueueList
+                | Request::Note {
+                    text: None,
+                    clear: false,
                     ..
                 }
         )
@@ -234,7 +276,54 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         }
         Request::Snapshot { lane } => json(repo.snapshot(lane.as_deref()).await.map_err(err)?),
         Request::Sync { lane } => json(repo.sync(lane.as_deref()).await.map_err(err)?),
-        Request::Land { lane } => json(repo.land(&lane).await.map_err(err)?),
+        Request::Land {
+            lane,
+            allow_secrets,
+        } => json(
+            repo.land_with(&lane, &pons_engine::LandOptions { allow_secrets })
+                .await
+                .map_err(err)?,
+        ),
+        Request::Checkpoints { lane } => json(repo.checkpoints(&lane).await.map_err(err)?),
+        Request::Undo { lane, to } => json(repo.undo(&lane, to.as_deref()).await.map_err(err)?),
+        Request::Scan { lane } => {
+            let lanes = match lane {
+                Some(lane) => vec![lane],
+                None => repo
+                    .lane_records()
+                    .map_err(err)?
+                    .into_iter()
+                    .map(|l| l.name)
+                    .collect(),
+            };
+            let mut out = Vec::with_capacity(lanes.len());
+            for lane in lanes {
+                out.push(repo.scan_secrets(&lane).await.map_err(err)?);
+            }
+            json(out)
+        }
+        Request::Note {
+            lane,
+            text,
+            clear,
+            actor,
+        } => {
+            if clear {
+                repo.clear_note(&lane).map_err(err)?;
+                return json(Option::<pons_core::HandoffNote>::None);
+            }
+            match text {
+                Some(text) => {
+                    let actor = actor.unwrap_or_else(|| "agent:unknown".to_owned());
+                    json(Some(repo.set_note(&lane, &text, &actor).map_err(err)?))
+                }
+                None => json(repo.note(&lane).map_err(err)?),
+            }
+        }
+        Request::QueueAdd { lanes } => json(repo.queue_add(&lanes).map_err(err)?),
+        Request::QueueList => json(repo.queue_list().map_err(err)?),
+        Request::QueueRemove { lane } => json(repo.queue_remove(&lane).map_err(err)?),
+        Request::QueueFail { lane, reason } => json(repo.queue_fail(&lane, &reason).map_err(err)?),
         Request::Log { limit } => json(repo.recent_landings(limit).map_err(err)?),
         Request::Init { .. } => Err(format!("{} is already a Pons repo", repo.root().display())),
         Request::Why { path, line, lane } => {
@@ -353,6 +442,15 @@ pub struct TestedLanding {
 /// Fails without landing if syncing leaves conflicts. When a check fails,
 /// returns `Ok` with `land: None` so the caller can show the results.
 pub async fn land_tested(repo: &Path, lane: &str) -> Result<TestedLanding, String> {
+    land_tested_with(repo, lane, &[]).await
+}
+
+/// [`land_tested`] with secret-scan waivers (`path:line` or `path`).
+pub async fn land_tested_with(
+    repo: &Path,
+    lane: &str,
+    allow_secrets: &[String],
+) -> Result<TestedLanding, String> {
     let sync: pons_engine::SyncOutcome = decode(
         dispatch(
             repo,
@@ -374,6 +472,7 @@ pub async fn land_tested(repo: &Path, lane: &str) -> Result<TestedLanding, Strin
                 repo,
                 Request::Land {
                     lane: lane.to_owned(),
+                    allow_secrets: allow_secrets.to_vec(),
                 },
             )
             .await?,

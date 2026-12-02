@@ -11,8 +11,10 @@ pub mod project;
 pub mod registry;
 pub mod scope;
 mod types;
+mod workflow;
 
 pub use types::*;
+pub use workflow::*;
 
 /// Name of the per-repo state directory, at the root of the main workspace.
 pub const PONS_DIR: &str = ".pons";

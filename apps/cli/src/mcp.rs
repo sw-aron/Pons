@@ -112,6 +112,8 @@ pub struct LandArgs {
     pub lane: String,
     /// Sync onto trunk and run the checks in pons.toml first; land only if they all pass.
     pub test: Option<bool>,
+    /// Secret-scan findings that are false positives, as "file:line" (or a whole file).
+    pub allow_secrets: Option<Vec<String>>,
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -195,6 +197,38 @@ pub struct AuthorityArgs {
 pub struct RepoRemoveArgs {
     /// The repo's path, as listed by pons_repos.
     pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UndoArgs {
+    /// Lane name.
+    pub lane: String,
+    /// Commit id (or prefix) of the checkpoint to restore, from pons_checkpoints. Omit to go back one state.
+    pub to: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NoteArgs {
+    /// Lane name.
+    pub lane: String,
+    /// The new note: what's done, what's next, gotchas. Omit to read the current note.
+    pub text: Option<String>,
+    /// true to remove the note.
+    pub clear: Option<bool>,
+    /// Who is writing: agent:<name>@<model>. Defaults to $PONS_ACTOR, else agent:unknown.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct QueueAddArgs {
+    /// Lanes to queue, in landing order.
+    pub lanes: Vec<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -384,11 +418,136 @@ If the repo requires checks, landing without passing checks is refused."
         &self,
         Parameters(args): Parameters<LandArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let allow_secrets = args.allow_secrets.unwrap_or_default();
         if args.test == Some(true) {
             let repo = self.repo(args.repo);
-            return Self::reply(pons_api::land_tested(&repo, &args.lane).await);
+            return Self::reply(
+                pons_api::land_tested_with(&repo, &args.lane, &allow_secrets).await,
+            );
         }
-        self.run(args.repo, Request::Land { lane: args.lane }).await
+        self.run(
+            args.repo,
+            Request::Land {
+                lane: args.lane,
+                allow_secrets,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List earlier states (checkpoints) of a lane's current change, newest first: every snapshot is one. \
+Each has its commit id, time, files changed against trunk, and what changed since the one before. Use with pons_undo."
+    )]
+    async fn pons_checkpoints(
+        &self,
+        Parameters(args): Parameters<LaneArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::Checkpoints { lane: args.lane })
+            .await
+    }
+
+    #[tool(
+        description = "Restore a lane's files to a checkpoint (default: the previous state). The restore is a new snapshot, \
+so nothing is lost: call pons_undo again to undo the undo. Use it to back out of a wrong turn."
+    )]
+    async fn pons_undo(
+        &self,
+        Parameters(args): Parameters<UndoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::Undo {
+                lane: args.lane,
+                to: args.to,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Scan the lines a lane's change adds for likely secrets (AWS/GitHub/Anthropic/OpenAI/Slack keys, private keys, \
+password = \"...\"). Landing runs the same scan and refuses on findings. Omit lane to scan every lane. Findings show file:line, \
+kind and a redacted prefix, never the secret."
+    )]
+    async fn pons_scan(
+        &self,
+        Parameters(args): Parameters<OptionalLaneArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::Scan { lane: args.lane }).await
+    }
+
+    #[tool(
+        description = "Read, set or clear a lane's handoff note: what's done, what's next, gotchas, for whoever picks the lane up next. \
+Leave one before you finish working in a lane. pons_review and pons_status show it."
+    )]
+    async fn pons_note(
+        &self,
+        Parameters(args): Parameters<NoteArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let actor = match &args.text {
+            Some(_) => {
+                let actor = args
+                    .actor
+                    .or_else(|| std::env::var("PONS_ACTOR").ok())
+                    .unwrap_or_else(|| "agent:unknown".to_owned());
+                if let Err(e) = actor.parse::<Actor>() {
+                    return Err(McpError::invalid_params(e.0, None));
+                }
+                Some(actor)
+            }
+            None => None,
+        };
+        self.run(
+            args.repo,
+            Request::Note {
+                lane: args.lane,
+                text: args.text,
+                clear: args.clear.unwrap_or(false),
+                actor,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Add lanes to the landing queue (in order). pons_queue_run then lands them one at a time. Re-adding a failed lane retries it."
+    )]
+    async fn pons_queue_add(
+        &self,
+        Parameters(args): Parameters<QueueAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::QueueAdd { lanes: args.lanes })
+            .await
+    }
+
+    #[tool(description = "Show the landing queue in order, with failed lanes and why they failed.")]
+    async fn pons_queue_list(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::QueueList).await
+    }
+
+    #[tool(description = "Take a lane out of the landing queue.")]
+    async fn pons_queue_remove(
+        &self,
+        Parameters(args): Parameters<LaneArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::QueueRemove { lane: args.lane })
+            .await
+    }
+
+    #[tool(
+        description = "Land the queued lanes one at a time: sync onto trunk, run the checks if the repo has any, land if green. \
+A lane that fails stays queued as failed with the reason, and the run continues. Can take minutes. Returns a result per lane."
+    )]
+    async fn pons_queue_run(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::queue_run(&repo).await)
     }
 
     #[tool(
@@ -713,7 +872,8 @@ on APFS/btrfs/XFS, including ignored build output so builds start warm; other fi
 #[tool_handler(router = self.tool_router, instructions = "Pons is source control for agents. Work in a lane, not the main checkout: \
 create one with pons_lane_new (give a clear intent), edit files in the lane directory it returns, \
 check progress with pons_status, review it with pons_review, run checks with pons_test, then pons_land \
-(test=true to sync, test and land in one step) to put the change on trunk. Before changing code you didn't write, \
+(test=true to sync, test and land in one step) to put the change on trunk. Before you finish, leave a handoff note \
+with pons_note (what's done, what's next, gotchas). pons_undo backs a lane out of a wrong turn. Before changing code you didn't write, \
 ask pons_why who wrote it and why. Edits are captured \
 automatically; there is no add or commit step. If landing reports a conflict, fix the files marked \
 with <<<<<<< ======= >>>>>>> in the lane and land again. Pass your identity as actor \

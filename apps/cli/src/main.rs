@@ -13,9 +13,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use pons_api::TestedLanding;
 use pons_api::{Request, dispatch};
-use pons_core::{Actor, CheckStatus, Landing};
+use pons_core::{Actor, CheckStatus, HandoffNote, Landing, QueueEntry, QueueStatus};
 use pons_engine::{
-    LandOutcome, LaneView, Review, SnapshotOutcome, SyncOutcome, TestOutcome, WhyOutcome,
+    CheckpointList, LandOutcome, LaneView, Review, ScanOutcome, SnapshotOutcome, SyncOutcome,
+    TestOutcome, UndoOutcome, WhyOutcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -65,7 +66,44 @@ enum Command {
         /// Sync onto trunk and run the checks first; land only if they all pass.
         #[arg(long)]
         test: bool,
+        /// Waive a secret-scan finding that is a false positive, as
+        /// file:line (or a whole file). Repeatable.
+        #[arg(long = "allow-secret", value_name = "FILE:LINE")]
+        allow_secret: Vec<String>,
     },
+    /// List earlier states (checkpoints) of a lane's current change, newest
+    /// first: every snapshot is one.
+    Checkpoints { lane: Option<String> },
+    /// Restore a lane's files to a checkpoint (default: the previous state).
+    ///
+    /// The restore is itself a new snapshot, so nothing is lost and an undo
+    /// can be undone (run `pons undo` again).
+    Undo {
+        lane: Option<String>,
+        /// Commit id (or prefix) of the checkpoint, from `pons checkpoints`.
+        #[arg(long, value_name = "COMMIT")]
+        to: Option<String>,
+    },
+    /// Scan the lines a lane's change adds for likely secrets (keys, tokens,
+    /// private keys). Landing runs the same scan. Default: the lane you're
+    /// in, else every lane.
+    Scan { lane: Option<String> },
+    /// Show, set or clear a lane's handoff note: what's done, what's next,
+    /// gotchas. `review` and `lane show` include it.
+    Note {
+        lane: String,
+        /// The new note. Omit to show the current one.
+        text: Option<String>,
+        /// Remove the note.
+        #[arg(long, conflicts_with = "text")]
+        clear: bool,
+        /// Who is writing it, as kind:name[@model]. Defaults to $PONS_ACTOR, else human:$USER.
+        #[arg(long, env = "PONS_ACTOR")]
+        actor: Option<String>,
+    },
+    /// The landing queue: lanes land one at a time (sync, test, land, next).
+    #[command(subcommand)]
+    Queue(QueueCommand),
     /// Show which change wrote each line of a file: who (human or agent, which
     /// model), why (the intent) and from which conversation.
     ///
@@ -235,6 +273,24 @@ enum LaneCommand {
     },
     /// Remove a lane and delete its working copy.
     Rm { name: String },
+}
+
+#[derive(Subcommand)]
+enum QueueCommand {
+    /// Add lanes to the end of the queue (re-adding a failed lane retries it).
+    Add {
+        #[arg(required = true)]
+        lanes: Vec<String>,
+    },
+    /// Show the queue in landing order.
+    List,
+    /// Take a lane out of the queue.
+    Rm { lane: String },
+    /// Land queued lanes one at a time: sync onto trunk, run the checks if
+    /// the repo has any, land if green. A lane that fails stays queued as
+    /// failed, with the reason, and the run moves on. Runs here, not in the
+    /// daemon, like `pons test`.
+    Run,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -495,14 +551,29 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             })
         }
-        Command::Land { lane, test: false } => {
+        Command::Land {
+            lane,
+            test: false,
+            allow_secret,
+        } => {
             let lane = resolve_lane(&cwd, lane)?;
-            let landed: LandOutcome = call(&cwd, Request::Land { lane }).await?;
+            let landed: LandOutcome = call(
+                &cwd,
+                Request::Land {
+                    lane,
+                    allow_secrets: allow_secret,
+                },
+            )
+            .await?;
             out.print(&landed, || render_landed(&landed))
         }
-        Command::Land { lane, test: true } => {
+        Command::Land {
+            lane,
+            test: true,
+            allow_secret,
+        } => {
             let lane = resolve_lane(&cwd, lane)?;
-            let outcome: TestedLanding = pons_api::land_tested(&cwd, &lane)
+            let outcome: TestedLanding = pons_api::land_tested_with(&cwd, &lane, &allow_secret)
                 .await
                 .map_err(|e| anyhow!(e))?;
             out.print(&outcome, || {
@@ -745,6 +816,87 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 text
             })
+        }
+        Command::Checkpoints { lane } => {
+            let lane = resolve_lane(&cwd, lane)?;
+            let list: CheckpointList = call(&cwd, Request::Checkpoints { lane }).await?;
+            out.print(&list, || render_checkpoints(&list))
+        }
+        Command::Undo { lane, to } => {
+            let lane = resolve_lane(&cwd, lane)?;
+            let undone: UndoOutcome = call(&cwd, Request::Undo { lane, to }).await?;
+            out.print(&undone, || {
+                let mut text = format!(
+                    "Restored lane {} to checkpoint {} ({} file(s) changed)\n  undo this: pons undo {} (or --to {})",
+                    undone.lane,
+                    short(&undone.restored),
+                    undone.files.len(),
+                    undone.lane,
+                    short(&undone.previous_commit_id)
+                );
+                if undone.has_conflict {
+                    text.push_str("\n  CONFLICT: the restored files conflict with trunk changes made since; resolve them in the lane");
+                }
+                text
+            })
+        }
+        Command::Scan { lane } => {
+            let lane = lane.or_else(|| current_lane(&cwd));
+            let scans: Vec<ScanOutcome> = call(&cwd, Request::Scan { lane }).await?;
+            out.print(&scans, || render_scans(&scans))?;
+            if scans.iter().any(|s| !s.findings.is_empty()) {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Note {
+            lane,
+            text,
+            clear,
+            actor,
+        } => {
+            let actor = match actor {
+                Some(a) => Some(a.parse::<Actor>()?.to_string()),
+                None if text.is_some() => Some(
+                    Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string(),
+                ),
+                None => None,
+            };
+            let note: Option<HandoffNote> = call(
+                &cwd,
+                Request::Note {
+                    lane: lane.clone(),
+                    text,
+                    clear,
+                    actor,
+                },
+            )
+            .await?;
+            out.print(&note, || match &note {
+                Some(n) => render_note(n),
+                None if clear => format!("Cleared the handoff note of lane {lane}"),
+                None => format!("Lane {lane} has no handoff note"),
+            })
+        }
+        Command::Queue(QueueCommand::Add { lanes }) => {
+            let queue: Vec<QueueEntry> = call(&cwd, Request::QueueAdd { lanes }).await?;
+            out.print(&queue, || render_queue(&queue))
+        }
+        Command::Queue(QueueCommand::List) => {
+            let queue: Vec<QueueEntry> = call(&cwd, Request::QueueList).await?;
+            out.print(&queue, || render_queue(&queue))
+        }
+        Command::Queue(QueueCommand::Rm { lane }) => {
+            let queue: Vec<QueueEntry> = call(&cwd, Request::QueueRemove { lane }).await?;
+            out.print(&queue, || render_queue(&queue))
+        }
+        Command::Queue(QueueCommand::Run) => {
+            let run = pons_api::queue_run(&cwd).await.map_err(|e| anyhow!(e))?;
+            out.print(&run, || render_queue_run(&run))?;
+            if run.results.iter().any(|r| !r.landed) {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Command::Mcp => mcp::serve(cwd).await,
         Command::Daemon(DaemonCommand::Install) => {
@@ -1009,6 +1161,16 @@ fn render_review(r: &Review, with_diff: bool) -> String {
     if let Some(a) = &r.rules.approval {
         out.push_str(&format!("  approved by {}\n", a.actor));
     }
+    if let Some(note) = &v.note {
+        out.push_str(&format!(
+            "  note:   ({}, {})\n",
+            note.actor,
+            ago(note.updated_at)
+        ));
+        for line in note.text.lines() {
+            out.push_str(&format!("    {line}\n"));
+        }
+    }
     out.push_str(&format!(
         "  change: {} on {}{}\n\n",
         short(&v.lane.change_id),
@@ -1194,6 +1356,14 @@ fn render_lane(v: &LaneView) -> String {
     if let Some(scope) = &v.scope {
         out.push_str(&format!("  scope:  {}\n", render_scope(scope)));
     }
+    if let Some(note) = &v.note {
+        out.push_str(&format!(
+            "  note:   {} ({}, {})\n",
+            first_line(&note.text),
+            note.actor,
+            ago(note.updated_at)
+        ));
+    }
     if v.has_conflict {
         out.push_str("  CONFLICT: resolve the files marked below, then `pons land`\n");
     }
@@ -1232,6 +1402,138 @@ fn render_log(landings: &[Landing]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn render_checkpoints(list: &CheckpointList) -> String {
+    let mut out = format!(
+        "Checkpoints of lane {} (change {}), newest first:\n",
+        list.lane,
+        short(&list.change_id)
+    );
+    for c in &list.checkpoints {
+        out.push_str(&format!(
+            "  {} {:>9}  {:>3} file(s)  {}{}\n",
+            short(&c.commit_id),
+            ago(c.time),
+            c.files.len(),
+            c.summary,
+            if c.current { "  (current)" } else { "" }
+        ));
+    }
+    out.push_str(&format!(
+        "Restore one with `pons undo {} --to <commit>`; `pons undo {}` goes back one state.",
+        list.lane, list.lane
+    ));
+    out
+}
+
+fn render_scans(scans: &[ScanOutcome]) -> String {
+    if scans.is_empty() {
+        return "No lanes to scan.".to_owned();
+    }
+    let mut out = Vec::new();
+    for s in scans {
+        if s.findings.is_empty() {
+            out.push(format!("lane {}: no likely secrets in added lines", s.lane));
+            continue;
+        }
+        let mut block = format!(
+            "lane {}: {} likely secret(s) in added lines",
+            s.lane,
+            s.findings.len()
+        );
+        for f in &s.findings {
+            block.push_str(&format!(
+                "\n  {}:{}  {} ({})",
+                f.path, f.line, f.kind, f.redacted
+            ));
+        }
+        block.push_str(&format!(
+            "\n  remove them, or waive false positives: pons land {} --allow-secret <file:line>",
+            s.lane
+        ));
+        out.push(block);
+    }
+    for s in scans.iter().filter(|s| !s.allowed.is_empty()) {
+        out.push(format!(
+            "lane {}: {} finding(s) allowed by [secrets] allow in pons.toml",
+            s.lane,
+            s.allowed.len()
+        ));
+    }
+    out.join("\n")
+}
+
+fn render_note(n: &HandoffNote) -> String {
+    format!(
+        "Handoff note for lane {} ({}, {}):\n{}",
+        n.lane,
+        n.actor,
+        ago(n.updated_at),
+        n.text
+    )
+}
+
+fn render_queue(queue: &[QueueEntry]) -> String {
+    if queue.is_empty() {
+        return "The landing queue is empty. Add lanes with `pons queue add <lane>...`.".to_owned();
+    }
+    queue
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let mut line = format!("{:>3}. {:<20} {}", i + 1, e.lane, e.status.as_str());
+            if e.status == QueueStatus::Failed
+                && let Some(reason) = &e.reason
+            {
+                line.push_str(&format!(": {}", first_line(reason)));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_queue_run(run: &pons_api::QueueRun) -> String {
+    if run.results.is_empty() {
+        return "Nothing queued to land.".to_owned();
+    }
+    let mut out: Vec<String> = run
+        .results
+        .iter()
+        .map(|r| match (&r.commit_id, &r.reason) {
+            (Some(commit), _) if r.landed => format!("  LANDED  {:<20} {}", r.lane, short(commit)),
+            (_, reason) => format!(
+                "  FAILED  {:<20} {}",
+                r.lane,
+                first_line(reason.as_deref().unwrap_or("unknown error"))
+            ),
+        })
+        .collect();
+    let landed = run.results.iter().filter(|r| r.landed).count();
+    out.insert(
+        0,
+        format!("Landed {landed} of {} queued lane(s):", run.results.len()),
+    );
+    if run.queue.iter().any(|e| e.status == QueueStatus::Failed) {
+        out.push("Failed lanes stay queued; fix them and `pons queue add <lane>` to retry.".into());
+    }
+    out.join("\n")
+}
+
+/// "5m ago" from Unix seconds.
+fn ago(time: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let secs = (now - time).max(0);
+    match secs {
+        0..60 => format!("{secs}s ago"),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
+    }
 }
 
 fn short(id: &str) -> &str {
@@ -1283,6 +1585,14 @@ mod tests {
             ("agent list", "pons_agents"),
             ("agent log", "pons_agent_log"),
             ("agent stop", "pons_agent_stop"),
+            ("checkpoints", "pons_checkpoints"),
+            ("undo", "pons_undo"),
+            ("scan", "pons_scan"),
+            ("note", "pons_note"),
+            ("queue add", "pons_queue_add"),
+            ("queue list", "pons_queue_list"),
+            ("queue rm", "pons_queue_remove"),
+            ("queue run", "pons_queue_run"),
             ("daemon install", "pons_daemon_install"),
             ("daemon uninstall", "pons_daemon_uninstall"),
             ("daemon status", "pons_daemon_status"),

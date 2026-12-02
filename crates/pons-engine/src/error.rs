@@ -31,6 +31,17 @@ pub enum Error {
     #[error("checks required before landing: {0}")]
     ChecksRequired(String),
     #[error(
+        "lane {lane:?} adds what look like secrets: {found}. Remove them (and rotate any real key), \
+         or waive false positives with `pons land {lane} --allow-secret {first}` or `[secrets] allow` in pons.toml"
+    )]
+    SecretsFound {
+        lane: String,
+        /// `path:line (kind, redacted prefix)` entries; never the secret itself.
+        found: String,
+        /// The first finding's `path:line`, for the hint.
+        first: String,
+    },
+    #[error(
         "{remote} has commits Pons doesn't have yet, so the push was refused; run `pons fetch` to bring them in"
     )]
     PushRejected { remote: String },

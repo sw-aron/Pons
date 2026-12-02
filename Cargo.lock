@@ -3950,6 +3950,7 @@ dependencies = [
  "pons-engine",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -4020,6 +4021,7 @@ dependencies = [
  "libc",
  "pons-core",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

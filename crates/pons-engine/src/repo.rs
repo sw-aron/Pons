@@ -74,6 +74,17 @@ pub struct LaneView {
     /// The paths the lane may change; None means anything.
     #[serde(default)]
     pub scope: Option<pons_core::scope::LaneScope>,
+    /// The lane's handoff note (what's done, what's next), if any.
+    #[serde(default)]
+    pub note: Option<pons_core::HandoffNote>,
+}
+
+/// Options for [`PonsRepo::land_with`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LandOptions {
+    /// Secret-scan findings to waive, as `path:line` (or `path` for a whole file).
+    #[serde(default)]
+    pub allow_secrets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -562,6 +573,11 @@ impl PonsRepo {
     /// Put a lane's change on trunk. Under git authority with a remote, this
     /// fetches first and pushes after (retrying if someone pushed meanwhile).
     pub async fn land(&self, name: &str) -> Result<LandOutcome> {
+        self.land_with(name, &LandOptions::default()).await
+    }
+
+    /// [`PonsRepo::land`] with options (e.g. secret-scan waivers).
+    pub async fn land_with(&self, name: &str, options: &LandOptions) -> Result<LandOutcome> {
         self.adopt().await?;
         let remote = self.syncs_with_remote();
         if remote {
@@ -569,7 +585,7 @@ impl PonsRepo {
             // push error is reported.
             let _ = self.fetch().await;
         }
-        let mut outcome = self.land_local(name).await?;
+        let mut outcome = self.land_local(name, options).await?;
         if remote {
             let mut attempts = 0;
             loop {
@@ -597,7 +613,7 @@ impl PonsRepo {
         Ok(outcome)
     }
 
-    async fn land_local(&self, name: &str) -> Result<LandOutcome> {
+    async fn land_local(&self, name: &str, options: &LandOptions) -> Result<LandOutcome> {
         let lane = self.require_lane(name)?;
         let lane_path = PathBuf::from(&lane.path);
         self.snapshot_path(&lane_path).await?;
@@ -636,6 +652,7 @@ impl PonsRepo {
         if project.land.require_checks && !project.checks.is_empty() {
             self.enforce_check_gate(&project, name, &wc_commit, &trunk)?;
         }
+        self.enforce_secret_scan(name, &wc_commit, &project, &options.allow_secrets)?;
         let mut tx = repo.start_transaction();
         tx.set_attribute("pons.lane".into(), name.into());
         let mut commit = wc_commit.clone();
@@ -835,6 +852,8 @@ impl PonsRepo {
         self.meta.delete_lane(name)?;
         // Releases the lane's lock, if its scope was exclusive.
         self.meta.delete_lane_scope(name)?;
+        self.meta.clear_note(name)?;
+        self.meta.queue_remove(name)?;
         Ok(())
     }
 
@@ -1073,6 +1092,7 @@ impl PonsRepo {
             Ok(trunk) => commit.parent_ids() == [trunk.id().clone()],
             Err(_) => false,
         };
+        let note = self.meta.get_note(&lane.name)?;
         Ok(LaneView {
             lane: Lane {
                 change_id: commit.change_id().reverse_hex(),
@@ -1083,6 +1103,7 @@ impl PonsRepo {
             has_conflict: tree.has_conflict(),
             on_trunk_tip,
             scope,
+            note,
         })
     }
 }

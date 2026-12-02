@@ -130,8 +130,12 @@ releases. Upgrades are deliberate.
 - `landings(id PK, change_id, lane, commit_id, intent, actor_kind, actor_name, actor_model, thread, landed_at)`
 - `checks(id PK, lane, change_id, commit_id, tree_id, parent_id, name, kind, status, summary, output, tester, duration_ms, created_at)` (v2)
 - `lane_scopes(lane PK, globs, exclusive, updated_at)` and `approvals(id PK, lane, change_id, commit_id, tree_id, parent_id, actor_kind, actor_name, files, created_at)` (v3)
+- `notes(lane PK, text, actor, change_id, updated_at)` and
+  `queue(lane PK, position, status, reason, added_at, updated_at)` (v4)
 
-Migrations are append-only and tracked with SQLite `user_version`.
+Migrations are append-only and tracked with SQLite `user_version`. v4 uses
+`CREATE TABLE IF NOT EXISTS` and is also re-run on every open, so it holds up
+however the parallel M5 branches (v3, v4, v5) are merged.
 
 ### Provenance in git
 
@@ -220,7 +224,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Set intent | `pons lane describe <name> -i <intent>` | `pons_lane_describe` |
 | Lane scope | `pons lane new … --scope <glob> [--exclusive]`, `pons lane scope <name> [--set <glob>…] [--clear] [--exclusive\|--shared]` | `pons_lane_new` (`scope`, `exclusive`), `pons_lane_scope` |
 | Approve protected changes (humans only) | `pons approve [lane] [--actor human:<name>]` | `pons_approve` (`confirm_human: true`) |
-| Land | `pons land [lane] [--test]` | `pons_land` (`test: true`) |
+| Land | `pons land [lane] [--test] [--allow-secret <file:line>]...` | `pons_land` (`test: true`, `allow_secrets`) |
 | Remove a lane | `pons lane rm <name>` | `pons_lane_rm` |
 | Recent landings | `pons log [-n]` | `pons_log` |
 | Move onto the trunk tip | `pons sync [lane] [--main]` | `pons_sync` |
@@ -235,6 +239,11 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Adopt plain git commits (automatic) | `pons adopt` | `pons_adopt` |
 | Fetch / push the git remote | `pons fetch`, `pons push` | `pons_fetch`, `pons_push` |
 | Who owns trunk | `pons authority [git\|local] [--remote]` | `pons_authority` |
+| Checkpoints of a lane's change | `pons checkpoints [lane]` | `pons_checkpoints` |
+| Rewind a lane | `pons undo [lane] [--to <commit>]` | `pons_undo` |
+| Scan for secrets | `pons scan [lane]` | `pons_scan` |
+| Handoff note | `pons note <lane> ["text"] [--clear]` | `pons_note` |
+| Landing queue | `pons queue add <lane>...\|list\|rm <lane>\|run` | `pons_queue_add`, `pons_queue_list`, `pons_queue_remove`, `pons_queue_run` |
 | Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
 | Manage the daemon | `pons daemon install\|uninstall\|status` | `pons_daemon_install`, `pons_daemon_uninstall`, `pons_daemon_status` |
 
@@ -437,6 +446,81 @@ part 2's authenticated transport and per-user permissions. For the same
 reason, an agent can still change its own lane's scope through
 `pons lane scope`; scopes are a guardrail, protected paths are the human gate.
 
+## Agent controls (M5)
+
+### Checkpoints and undo
+
+Every snapshot rewrites the lane's working-copy commit, and jj records the
+old commit as the new one's predecessor in the operation log. Those
+predecessors are the lane's **checkpoints**. `pons checkpoints [lane]` lists
+them newest first: commit id, time, files changed against the base (trunk at
+the time), and what changed since the checkpoint before.
+
+`pons undo [lane] [--to <commit prefix>]` snapshots the lane (so unrecorded
+edits become a checkpoint too), then writes the chosen checkpoint's files as a
+**new snapshot** of the same change. Nothing is destroyed: the state it
+replaced is the newest checkpoint, so `pons undo` again flips back. Without
+`--to` it goes to the most recent state whose files differ from now. If the
+lane was synced since the checkpoint, the checkpoint's changes are replayed
+onto the current base, so trunk's newer commits are kept (conflicts, if any,
+are written into the lane). Checkpoints cover the lane's current change;
+landing starts a new change with no history.
+
+### Secret scanning at land
+
+Before landing, Pons scans the lines the change adds (`git diff -U0` against
+its base) for likely secrets: AWS access keys (`AKIA`/`ASIA`…), GitHub tokens
+(`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), Anthropic (`sk-ant-`)
+and OpenAI (`sk-`) keys, Slack tokens (`xox[baprs]-`), private-key PEM headers,
+and `password|secret|token|api_key… = "<long random string>"` (at least 16
+characters, letters and digits, about 3.5 bits of entropy per character,
+obvious placeholders skipped). Matchers are hand-written; no regex dependency.
+
+- A finding blocks the landing with `SecretsFound`, naming `file:line` and the
+  kind with a redacted prefix (`AKIA…20 chars`). The secret itself is never
+  printed or stored.
+- `pons review` lists findings as a blocker (JSON field `secrets`).
+- False positives: `pons land <lane> --allow-secret <file:line>` (repeatable,
+  or a bare `file` for the whole file; MCP `allow_secrets`), or path globs in
+  trunk's `pons.toml` (a lane can't waive its own findings):
+
+  ```toml
+  [secrets]
+  allow = ["tests/fixtures/**", "*.example"]
+  ```
+
+- `pons scan [lane]` runs the scan on demand (every lane when none is given or
+  implied) and exits 1 on findings.
+
+### Handoff notes
+
+`pons note <lane> "text"` sets a lane's handoff note (what's done, what's next,
+gotchas), stored in `.pons/pons.db` with the author actor (`--actor`, else
+`$PONS_ACTOR`, else `human:$USER`), the lane's change id and the time.
+`pons note <lane>` shows it and `--clear` removes it. `pons review` shows it
+first, and `review`, `lane show`/`status` and `lanes` include it as the JSON
+field `note` (`null` when unset). It survives landing (the next session may
+want it) and is deleted with the lane. Agents started by `pons agent start`
+are asked to leave one via `pons_note` or `pons note` before finishing.
+
+### Landing queue
+
+`pons queue add <lane>...` appends lanes to a queue kept in `.pons/pons.db`
+(re-adding a failed lane resets it to `queued` and keeps its place);
+`pons queue list` and `pons queue rm <lane>` show and edit it.
+`pons queue run` lands queued lanes one at a time, in order: sync onto trunk;
+if trunk's `pons.toml` has checks, run them and land only if green (the same
+path as `pons land --test`); otherwise land. A lane that fails (conflict,
+failing check, secret, gate) stays in the queue as `failed` with the reason,
+and the run continues with the next lane. It prints a result per lane and
+exits 1 if any failed.
+
+Like checks, the run happens **in the caller's process**: the daemon only
+sees short requests (list, sync, land, mark), so a long queue never blocks
+other agents. Two runners would race for trunk, so a run holds
+`.pons/queue.lock` (with its pid); a second `queue run` is refused while the
+holder is alive, and a lock left by a dead process is taken over.
+
 ## Agent orchestration (beyond Pons)
 
 The long-term goal is a personal agent app, an equivalent of T3 Code, with
@@ -568,13 +652,14 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
   - exclusive scopes act as locks between lanes (done)
   - protected paths that always need a human to approve (done)
   - a landing queue: lanes land one at a time (sync, test, land, next)
-  - checkpoints and undo: rewind a lane to an earlier snapshot
-  - secret scanning at land
+    (done; see "Agent controls")
+  - checkpoints and undo: rewind a lane to an earlier snapshot (done)
+  - secret scanning at land (done)
   - cost per lane: tokens, cost and time of each agent run, kept with the
     provenance
   - auto-fix lanes: on failed checks, start a fixer agent with the output
   - handoff notes: an agent leaves what's done and what's next; `review`
-    shows it first
+    shows it first (done)
   - semantic `why`: ask a question about code, answered from changes,
     intents, conversations and checks
 - Part 2, remote and team: an authenticated remote transport for the daemon
@@ -682,3 +767,7 @@ against a mock backend, like the desktop app in a browser.
 | 2026-12-01 | The desktop app checks for updates every minute while running and offers a one-click restart via a toast. |
 | 2026-12-01 | Phone app: React Native with Expo, a remote control over M5's transport; types shared with the desktop through `packages/pons-client`. |
 | 2026-12-01 | Lane scopes are enforced at review and land, not snapshot (work is never lost), plus read-only files in the lane and Claude Code permission rules; exclusive scopes are locks with a conservative literal-prefix overlap test; protected paths in trunk's `pons.toml` need a human approval keyed on (tree, parent); agents (by `$PONS_ACTOR`) can't approve, and `pons_approve` needs `confirm_human`. |
+| 2026-12-01 | Checkpoints are jj's commit predecessors (evolution log) of a lane's current change; undo writes the chosen tree as a new snapshot, so undo is itself undoable, and replays onto the current base if the lane was synced since. |
+| 2026-12-01 | Secret scanning runs on added lines only, with hand-written matchers (no regex dependency); findings show `file:line`, kind and a redacted prefix, never the value; waivers per landing (`--allow-secret`) or as path globs in trunk's `pons.toml`. |
+| 2026-12-01 | Handoff notes and the landing queue live in `.pons/pons.db` (schema v4, idempotent `IF NOT EXISTS`, v3 reserved for lane scopes); one note per lane, kept across landings, deleted with the lane. |
+| 2026-12-01 | `pons queue run` runs in the caller's process like checks, with `.pons/queue.lock` (pid, stale locks taken over) so only one runner lands at a time; failed lanes stay queued with the reason and the run continues. |

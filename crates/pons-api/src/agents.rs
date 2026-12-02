@@ -61,7 +61,8 @@ fn prompt(task: &str, lane_path: &str, scope: &[String]) -> String {
          You are working in a Pons lane: an isolated checkout at {lane_path}. Make your changes there only. \
          Your edits are recorded automatically; don't commit, push or switch branches. Someone will review \
          and land the change after you finish, so end with a short summary of what you changed and how you \
-         checked it."
+         checked it. Before you finish, leave a handoff note for whoever picks this lane up next (what's done, \
+         what's next, gotchas) with the `pons_note` MCP tool or `pons note <lane> \"...\"`."
     );
     if !scope.is_empty() {
         text.push_str(&format!(
@@ -235,7 +236,7 @@ fn with_live_state(mut run: AgentRun) -> AgentRun {
     run
 }
 
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stderr(Stdio::null())
