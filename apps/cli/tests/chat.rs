@@ -33,6 +33,7 @@ pub const FAKE_CLAUDE: &str = r#"#!/bin/sh
 n=$(ls "$FAKE_OUT" | grep -c '^args-')
 for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
 cat > "$FAKE_OUT/prompt-$n.txt"
+echo "${ANTHROPIC_API_KEY:-unset}" > "$FAKE_OUT/key-$n.txt"
 mv "$FAKE_OUT/args-$n.tmp" "$FAKE_OUT/args-$n.txt"
 prompt=$(cat "$FAKE_OUT/prompt-$n.txt")
 session=""
@@ -182,6 +183,7 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
         kinds(entries),
         [
             "user",
+            "notice",
             "turn_start",
             "assistant",
             "tool_call",
@@ -190,16 +192,21 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
             "turn_end"
         ]
     );
-    assert_eq!(entries[1]["resumed"], false);
-    assert_eq!(entries[3]["name"], "mcp__pons__pons_lanes");
+    assert!(entries[1]["text"].as_str().unwrap().contains("briefing"));
+    assert_eq!(entries[2]["resumed"], false);
     assert_eq!(entries[4]["name"], "mcp__pons__pons_lanes");
-    let end = &entries[6];
+    assert_eq!(entries[5]["name"], "mcp__pons__pons_lanes");
+    let end = &entries[7];
     assert_eq!(end["exit_code"], 0);
     assert_eq!(end["usage"]["cost_usd"], 0.01);
     assert_eq!(end["result"], "done");
 
     // What claude was given.
-    assert_eq!(env.prompt(0), "hello there");
+    // A fresh session's first turn starts with the briefing.
+    let prompt = env.prompt(0);
+    assert!(prompt.starts_with("# Briefing"), "{prompt}");
+    assert!(prompt.contains("## Open lanes"), "{prompt}");
+    assert!(prompt.ends_with("hello there"), "{prompt}");
     let session = env.arg_after(0, "--session-id").expect("new session id");
     assert_eq!(session.len(), 36);
     assert!(env.arg_after(0, "--resume").is_none());
@@ -239,15 +246,15 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     let text = env.ok(&["chat", "send", "and again", "--wait"]);
     assert!(text.contains("— turn 2 started"), "{text}");
     assert!(text.contains("→ pons_lanes"), "{text}");
-    assert!(text.contains("— turn 2 finished: $0.01"), "{text}");
+    assert!(text.contains("— turn 2 finished: est. $0.01"), "{text}");
     assert_eq!(env.prompt(1), "and again");
     assert_eq!(env.arg_after(1, "--resume"), Some(session.clone()));
     assert!(env.arg_after(1, "--session-id").is_none());
     assert_eq!(env.arg_after(1, "--model").as_deref(), Some("haiku"));
 
     // `log --since` is a cursor; the text log renders the conversation.
-    let since = env.json(&["chat", "log", "--since", "7"]);
-    assert_eq!(since["entries"][0]["seq"], 8);
+    let since = env.json(&["chat", "log", "--since", "8"]);
+    assert_eq!(since["entries"][0]["seq"], 9);
     assert_eq!(since["entries"][0]["text"], "and again");
     let log = env.ok(&["chat", "log"]);
     assert!(
@@ -269,6 +276,94 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     env.ok(&["chat", "send", "fresh start", "--wait"]);
     let new_session = env.arg_after(2, "--session-id").expect("new session");
     assert_ne!(new_session, session);
+    assert!(env.prompt(2).starts_with("# Briefing"));
+}
+
+#[test]
+fn end_settles_archives_and_briefs_the_next_session() {
+    let env = Env::new();
+    // Billing safety: an API key in the environment never reaches a turn.
+    let send = |text: &str| {
+        let out = env
+            .command()
+            .args(["chat", "send", text, "--wait"])
+            .env("ANTHROPIC_API_KEY", "sk-test")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    send("make a lane");
+    assert_eq!(
+        std::fs::read_to_string(env.out.join("key-0.txt"))
+            .unwrap()
+            .trim(),
+        "unset"
+    );
+    let session = env.arg_after(0, "--session-id").unwrap();
+    let status = env.json(&["chat", "status"]);
+    assert_eq!(status["session"], 1);
+    assert_eq!(
+        status["context_tokens"], 0,
+        "the fake reports no message usage"
+    );
+    assert_eq!(status["context_limit"], 200_000);
+
+    let text = env.ok(&["chat", "end", "--wait"]);
+    assert!(text.contains("— turn 2 finished"), "{text}");
+    // The settle turn resumed the session and was told what to do.
+    assert_eq!(env.arg_after(1, "--resume"), Some(session.clone()));
+    let settle = env.prompt(1);
+    assert!(
+        settle.contains("Settle the lanes this session owns"),
+        "{settle}"
+    );
+    assert!(settle.contains("session summary"), "{settle}");
+    let status = env.json(&["chat", "status"]);
+    assert_eq!(status["session"], 2);
+    assert_eq!(status["ending"], false);
+    assert_eq!(status["session_id"], Value::Null);
+
+    let sessions = env.json(&["chat", "sessions"]);
+    let list = sessions.as_array().unwrap();
+    assert_eq!(list.len(), 2, "{sessions}");
+    assert_eq!(list[0]["id"], 1);
+    assert_eq!(list[0]["ended_by"], "end");
+    assert_eq!(list[0]["summary"], "done");
+    assert_eq!(list[0]["turns"], 2);
+    assert_eq!(list[1]["current"], true);
+    let shown = env.json(&["chat", "show", "1"]);
+    assert!(
+        shown["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["text"] == "make a lane"),
+        "{shown}"
+    );
+    assert!(env.ok(&["chat", "sessions"]).contains("end"));
+
+    // The briefing carries the summary; the next session starts with it.
+    let briefing = env.ok(&["chat", "briefing"]);
+    assert!(
+        briefing.contains("Last session's summary (session 1"),
+        "{briefing}"
+    );
+    send("what's next?");
+    let prompt = env.prompt(2);
+    assert!(prompt.contains("Last session's summary"), "{prompt}");
+    assert!(prompt.ends_with("what's next?"), "{prompt}");
+    assert_ne!(env.arg_after(2, "--session-id"), Some(session));
+
+    assert!(
+        !env.run(&["chat", "delete", "2"]).status.success(),
+        "current"
+    );
+    env.ok(&["chat", "delete", "1"]);
+    assert!(!env.run(&["chat", "show", "1"]).status.success());
 }
 
 #[test]
@@ -385,13 +480,23 @@ fn chat_tools_over_mcp_and_no_self_messaging() {
 
     // The chat's own MCP server can read but not message, stop or reset itself.
     let (mut child, mut mcp) = start(true);
-    for tool in ["pons_chat_send", "pons_chat_stop", "pons_chat_reset"] {
-        let (is_error, text) = mcp.call_tool(tool, json!({ "message": "loop" }));
+    for tool in [
+        "pons_chat_send",
+        "pons_chat_stop",
+        "pons_chat_reset",
+        "pons_chat_end",
+        "pons_chat_delete",
+    ] {
+        let (is_error, text) = mcp.call_tool(tool, json!({ "message": "loop", "id": 1 }));
         assert!(is_error, "{tool}: {text}");
         assert!(text.contains("main chat"), "{text}");
     }
     let (is_error, _) = mcp.call_tool("pons_chat_status", json!({}));
     assert!(!is_error);
+    let (is_error, text) = mcp.call_tool("pons_chat_sessions", json!({}));
+    assert!(!is_error, "{text}");
+    let (is_error, text) = mcp.call_tool("pons_chat_briefing", json!({}));
+    assert!(!is_error && text.contains("Briefing"), "{text}");
     child.kill().unwrap();
 }
 

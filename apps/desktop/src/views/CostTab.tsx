@@ -31,14 +31,14 @@ export function CostTab({ repo, go }: { repo: string; go: Go }) {
       {!c && !cost.error && <Spinner />}
       {c && c.total.runs === 0 && (
         <Empty title="No agent runs yet">
-          <p>Runs Pons starts (agents and auto-fixes) are recorded with their tokens and cost against the change they worked on.</p>
+          <p>Runs Pons starts (agents and auto-fixes) are recorded with their tokens and estimated API-equivalent cost against the change they worked on.</p>
         </Empty>
       )}
       {c && c.total.runs > 0 && (
         <>
           <div className="stat-row">
-            <Stat label="Cost" value={c.total.cost_usd === null ? "–" : `$${c.total.cost_usd.toFixed(2)}${c.total.runs_without_cost ? "+" : ""}`}
-              hint={c.total.runs_without_cost ? `${c.total.runs_without_cost} runs reported tokens only (Codex)` : undefined} />
+            <Stat label="Est. API cost" value={c.total.cost_usd === null ? "–" : `$${c.total.cost_usd.toFixed(2)}${c.total.runs_without_cost ? "+" : ""}`}
+              hint={`Claude Code's estimate at API prices, not a charge on a subscription login${c.total.runs_without_cost ? `; ${c.total.runs_without_cost} runs reported tokens only (Codex)` : ""}`} />
             <Stat label="Tokens" value={tokens(c.total.total_tokens)}
               hint={`${tokens(c.total.input_tokens)} in · ${tokens(c.total.output_tokens)} out · ${tokens(c.total.cache_read_tokens)} cache read`} />
             <Stat label="Runs" value={String(c.total.runs)} hint={c.total.fix_runs ? `${c.total.fix_runs} auto-fix` : undefined} />

@@ -119,8 +119,8 @@ impl RunTotals {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         match self.cost_usd {
-            Some(c) if self.runs_without_cost > 0 => parts.push(format!("cost ${c:.2}+")),
-            Some(c) => parts.push(format!("cost ${c:.2}")),
+            Some(c) if self.runs_without_cost > 0 => parts.push(format!("est. ${c:.2}+ API cost")),
+            Some(c) => parts.push(format!("est. ${c:.2} API cost")),
             None => parts.push("cost unknown".to_owned()),
         }
         parts.push(format!("{} tokens", human_count(self.total_tokens)));
@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(t.agents, vec!["claude@opus", "codex"]);
         assert_eq!(
             t.summary(),
-            "cost $0.40+, 38k tokens, 6 min (2 runs, 1 auto-fix: claude@opus, codex)"
+            "est. $0.40+ API cost, 38k tokens, 6 min (2 runs, 1 auto-fix: claude@opus, codex)"
         );
     }
 }

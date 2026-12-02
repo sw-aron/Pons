@@ -922,7 +922,7 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
     case "chat_reset": {
       if (chatMock.running) throw "a turn is running; stop it first (`pons chat stop`)";
       chatMock.session = null;
-      chatPush({ kind: "notice", text: "started a new session (the old transcript is in ~/.pons/chat/demo/archive)" });
+      chatPush({ kind: "notice", text: "started session 2 (session 1 is archived: `pons chat show 1`)" });
       chatMock.entries = chatMock.entries.slice(-1);
       return chatStatusMock();
     }

@@ -227,6 +227,7 @@ fn run_with_timeout(
     let (program, args) = argv.split_first().ok_or("empty command")?;
     let mut command = Command::new(program);
     command.args(args).current_dir(dir);
+    crate::agents::guard_api_billing(&mut command);
     run_command_with_timeout(command, timeout)
 }
 

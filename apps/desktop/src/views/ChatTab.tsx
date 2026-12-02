@@ -35,7 +35,7 @@ export function ChatTab({ repo, go }: { repo: string; go: Go }) {
       lastSeq.current = Math.max(lastSeq.current, ...incoming.map((e) => e.seq));
       // A reset (here or anywhere else) archives the transcript; what came
       // before its notice belongs to the old session.
-      const reset = incoming.filter((e) => e.kind === "notice" && /^started a new session/i.test(e.text)).pop();
+      const reset = incoming.filter((e) => e.kind === "notice" && /^(started (a new )?session|session \d+ ended)/i.test(e.text)).pop();
       setEntries((prev) => {
         if (reset) prev = prev.filter((e) => e.seq >= reset.seq);
         const seen = new Set(prev.map((e) => e.seq));

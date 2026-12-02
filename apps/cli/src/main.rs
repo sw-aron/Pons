@@ -192,8 +192,10 @@ enum Command {
         #[arg(long, requires = "fix")]
         model: Option<String>,
     },
-    /// What the agents Pons started cost: tokens, USD and time, per lane and
-    /// per agent and model.
+    /// What the agents Pons started used: tokens, time and the estimated
+    /// API-equivalent cost (Claude Code's estimate at API prices; not a
+    /// charge when it's logged in with a subscription), per lane and per
+    /// agent and model.
     Cost {
         /// Only this lane.
         #[arg(long)]
@@ -818,14 +820,16 @@ enum ChatCommand {
         #[arg(long, short)]
         follow: bool,
     },
-    /// Whether a turn is running, what's queued, the session and the cost.
+    /// Whether a turn is running, what's queued, the session, its context use
+    /// and the estimated API-equivalent cost.
     Status,
     /// Stop the running turn. Queued messages run next unless --clear-queue.
     Stop {
         #[arg(long)]
         clear_queue: bool,
     },
-    /// Start a new Claude Code session; the old transcript is archived.
+    /// Start a new session without settling the old one (its transcript is
+    /// archived). `pons chat end` settles lanes and writes a summary first.
     Reset,
     /// Which Pons events (agent finished, checks failed, lane ready, approval
     /// needed, landed, queue failed) wake the chat. No flags: show them.
@@ -843,6 +847,22 @@ enum ChatCommand {
         #[arg(long, value_name = "KIND")]
         disable: Vec<String>,
     },
+    /// End the session: a final turn lands what's ready, removes empty lanes,
+    /// leaves handoff notes and writes a summary; then the transcript is
+    /// archived and the next message starts a fresh session with a briefing.
+    End {
+        /// Follow the settle turn until the session is archived.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// List the chat's sessions (archived and current).
+    Sessions,
+    /// Show a session's transcript and summary.
+    Show { id: u64 },
+    /// Delete an archived session.
+    Delete { id: u64 },
+    /// Print the briefing a fresh session would start with now.
+    Briefing,
     /// Run queued turns until the queue is empty (started in the background
     /// by `pons chat send` when ponsd isn't running).
     #[command(hide = true)]
@@ -1674,7 +1694,7 @@ async fn run(cli: Cli) -> Result<()> {
                             .usage
                             .as_ref()
                             .and_then(|u| u.cost_usd)
-                            .map(|c| format!("${c:.2}"))
+                            .map(|c| format!("~${c:.2}"))
                             .unwrap_or_default();
                         format!(
                             "{:<16} {:<8} {:<8} {:>7} {}{}",
@@ -3641,7 +3661,7 @@ fn render_cost(report: &pons_api::CostReport) -> String {
     }
     let row = |g: &pons_api::CostGroup| {
         let cost = match g.totals.cost_usd {
-            Some(c) => format!("${c:.2}"),
+            Some(c) => format!("~${c:.2}"),
             None => "-".to_owned(),
         };
         format!(
@@ -3653,7 +3673,8 @@ fn render_cost(report: &pons_api::CostReport) -> String {
             g.totals.runs
         )
     };
-    let mut out = String::from("By lane:\n");
+    let mut out =
+        String::from("Estimated API-equivalent cost (~$), tokens and time.\n\nBy lane:\n");
     for g in &report.by_lane {
         out.push_str(&row(g));
         out.push('\n');
@@ -3664,6 +3685,10 @@ fn render_cost(report: &pons_api::CostReport) -> String {
         out.push('\n');
     }
     out.push_str(&format!("\nTotal: {}", report.total.summary()));
+    out.push_str(
+        "\n\n~$ is Claude Code's estimate at API prices (total_cost_usd), not a bill: with a Claude subscription \
+login these runs use your plan. Pons strips ANTHROPIC_API_KEY from agent runs unless PONS_ALLOW_API_BILLING=1.",
+    );
     if report.total.runs_without_cost > 0 {
         out.push_str("\n(+ means some runs reported tokens but no cost, e.g. Codex)");
     }
@@ -3687,7 +3712,7 @@ fn render_ask(a: &pons_api::AskOutcome) -> String {
             ));
         }
         if let Some(cost) = a.usage.as_ref().and_then(|u| u.cost_usd) {
-            out.push_str(&format!("cost: ${cost:.2}\n"));
+            out.push_str(&format!("est. API cost: ${cost:.2}\n"));
         }
         return out.trim_end().to_owned();
     }
@@ -3824,13 +3849,16 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     None => "idle".to_owned(),
                 };
                 format!(
-                    "{state}, {} queued\n  session: {}\n  model:   {}\n  turns:   {} (${:.2}, {} tokens)",
+                    "{state}{}, {} queued\n  session: {} ({})\n  context: {}\n  model:   {}\n  turns:   {} ({} tokens, est. ${:.2} at API prices; not billed on a subscription)",
+                    if status.ending { ", ending the session" } else { "" },
                     status.queued,
-                    status.session_id.as_deref().unwrap_or("(none yet)"),
+                    status.session,
+                    status.session_id.as_deref().unwrap_or("not started"),
+                    context_line(&status),
                     status.model.as_deref().unwrap_or("(Claude Code's default)"),
                     status.turns,
-                    status.cost_usd,
                     pons_core::runs::human_count(status.total_tokens),
+                    status.cost_usd,
                 )
             })
         }
@@ -3885,6 +3913,101 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                 text
             })
         }
+        ChatCommand::End { wait } => {
+            let ended: pons_api::ChatEnded = call(cwd, Request::ChatEnd).await?;
+            let Some(id) = ended.id.filter(|_| wait) else {
+                return out.print(&ended, || match (&ended.archived, ended.id) {
+                    (Some(s), _) => format!(
+                        "Nothing to settle; archived session {} and started session {}.",
+                        s.id, ended.status.session
+                    ),
+                    (None, Some(_)) => format!(
+                        "Ending session {}: a final turn settles its lanes and writes a summary, then it's archived.\n  watch: pons chat log -f",
+                        ended.status.session
+                    ),
+                    (None, None) => "Ended.".to_owned(),
+                });
+            };
+            let (entries, failed) = follow_chat(cwd, out, id - 1, Some(id)).await?;
+            if out.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "id": id,
+                        "entries": entries,
+                    }))?
+                );
+            }
+            match failed {
+                Some(error) => bail!("the settle turn failed: {error}"),
+                None => Ok(()),
+            }
+        }
+        ChatCommand::Sessions => {
+            let sessions: Vec<pons_api::ChatSession> = call(cwd, Request::ChatSessions).await?;
+            out.print(&sessions, || {
+                sessions
+                    .iter()
+                    .map(|s| {
+                        let how = match (s.current, s.ended_by.as_deref()) {
+                            (true, _) => "current".to_owned(),
+                            (false, Some(by)) => {
+                                format!("{by} {}", ago(s.ended_at.unwrap_or(0) / 1000))
+                            }
+                            (false, None) => "archived".to_owned(),
+                        };
+                        let mut line = format!(
+                            "{:>4}  {:<16} {:>3} turn(s)  est. ${:.2}  started {}",
+                            s.id,
+                            how,
+                            s.turns,
+                            s.cost_usd,
+                            ago(s.started_at / 1000)
+                        );
+                        if !s.lanes.is_empty() {
+                            line.push_str(&format!("\n      lanes: {}", s.lanes.join(", ")));
+                        }
+                        if let Some(summary) = &s.summary {
+                            line.push_str(&format!("\n      {}", first_line(summary.trim())));
+                        }
+                        line
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        ChatCommand::Show { id } => {
+            let view: pons_api::ChatSessionView = call(cwd, Request::ChatShow { id }).await?;
+            out.print(&view, || {
+                let s = &view.session;
+                let mut text = format!(
+                    "Session {}{} ({} turn(s), est. ${:.2} at API prices)\n",
+                    s.id,
+                    if s.current { " (current)" } else { "" },
+                    s.turns,
+                    s.cost_usd
+                );
+                if !s.lanes.is_empty() {
+                    text.push_str(&format!("lanes: {}\n", s.lanes.join(", ")));
+                }
+                if let Some(summary) = &s.summary {
+                    text.push_str(&format!("\nSummary:\n{}\n", summary.trim()));
+                }
+                let log = render_chat(&view.entries);
+                if !log.is_empty() {
+                    text.push_str(&format!("\n{log}"));
+                }
+                text.trim_end().to_owned()
+            })
+        }
+        ChatCommand::Delete { id } => {
+            let session: pons_api::ChatSession = call(cwd, Request::ChatDelete { id }).await?;
+            out.print(&session, || format!("Deleted chat session {}.", session.id))
+        }
+        ChatCommand::Briefing => {
+            let briefing: pons_api::ChatBriefing = call(cwd, Request::ChatBriefing).await?;
+            out.print(&briefing, || briefing.text.trim_end().to_owned())
+        }
         ChatCommand::Worker => {
             let root = pons_engine::find_root(cwd)?;
             tokio::task::spawn_blocking(move || pons_api::chat::drain(&root, &|_| {}))
@@ -3892,6 +4015,19 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                 .map_err(|e| anyhow!(e))
         }
     }
+}
+
+/// "42k of 200k tokens (21%)".
+fn context_line(status: &pons_api::ChatStatus) -> String {
+    if status.context_tokens == 0 {
+        return "(no turns yet this session)".to_owned();
+    }
+    format!(
+        "{} of {} tokens ({}%)",
+        pons_core::runs::human_count(status.context_tokens),
+        pons_core::runs::human_count(status.context_limit),
+        status.context_tokens * 100 / status.context_limit.max(1)
+    )
 }
 
 fn render_chat(entries: &[pons_api::ChatEntry]) -> String {
@@ -4031,6 +4167,11 @@ mod tests {
             ("chat stop", "pons_chat_stop"),
             ("chat reset", "pons_chat_reset"),
             ("chat events", "pons_chat_events"),
+            ("chat end", "pons_chat_end"),
+            ("chat sessions", "pons_chat_sessions"),
+            ("chat show", "pons_chat_show"),
+            ("chat delete", "pons_chat_delete"),
+            ("chat briefing", "pons_chat_briefing"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
             ("preview start", "pons_preview_start"),

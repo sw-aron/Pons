@@ -185,7 +185,7 @@ fn agent_cost_is_recorded_and_attached_to_the_landing() {
     assert_eq!(review["runs"]["total_tokens"], 38000, "{review}");
     let text = env.ok(&env.root, &["review", "helper", "--stat"], &[]);
     assert!(
-        text.contains("agents: cost $0.42, 38k tokens"),
+        text.contains("agents: est. $0.42 API cost, 38k tokens"),
         "review shows the cost: {text}"
     );
 
@@ -196,7 +196,10 @@ fn agent_cost_is_recorded_and_attached_to_the_landing() {
     assert_eq!(log[0]["runs"]["cost_usd"], 0.42, "{log}");
     assert_eq!(log[0]["runs"]["agents"][0], "claude@claude-test", "{log}");
     let text = env.ok(&env.root, &["log"], &[]);
-    assert!(text.contains("agents: cost $0.42, 38k tokens"), "{text}");
+    assert!(
+        text.contains("agents: est. $0.42 API cost, 38k tokens"),
+        "{text}"
+    );
 
     let why = env.json(&["why", "notes.txt:1"], &[]);
     let change = why["hunks"][0]["change_id"].as_str().unwrap();
@@ -216,7 +219,10 @@ fn agent_cost_is_recorded_and_attached_to_the_landing() {
     let only = env.json(&["cost", "--lane", "helper", "--since", "1"], &[]);
     assert_eq!(only["total"]["runs"], 1, "{only}");
     let text = env.ok(&env.root, &["cost"], &[]);
-    assert!(text.contains("Total: cost $0.84, 76k tokens"), "{text}");
+    assert!(
+        text.contains("Total: est. $0.84 API cost, 76k tokens"),
+        "{text}"
+    );
 }
 
 #[test]
