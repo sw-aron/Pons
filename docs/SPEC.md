@@ -2009,6 +2009,23 @@ Tours as built (#20, #22; auto-update is still to come):
   doesn't apply and there are no MCP tools for them (agents register
   themselves with the commands above).
 
+Right-click menus (#77). The app draws its own context menu
+(`apps/desktop/src/contextMenu.tsx`: the two-color `.menu-item` look, arrow
+keys, Enter, Escape, closes on an outside click, scroll or blur, kept inside
+the window) and suppresses the webview's native one ("Reload") everywhere
+except text fields, which keep copy and paste.
+- A repo (its sidebar row or the repo view's title): Show in Finder, New
+  lane, Collapse/Expand, Collapse/Expand all projects, and Remove from list…
+  (asks first; files and lanes are untouched). These replace the top bar's
+  Reveal and Forget buttons.
+- A lane (its sidebar row or the lane view's title): Open, Show in Finder,
+  and Remove lane… (asks first). This replaces the lane view's Reveal links.
+- Which projects are collapsed in the sidebar is remembered across launches
+  (localStorage), and the Projects header has a collapse-all/expand-all
+  toggle next to +.
+- Every item is an existing MCP tool (`pons_repo_remove`, `pons_lane_rm`) or
+  local UI, so the parity rule adds nothing.
+
 Open UI fixes are listed in
 `apps/desktop/FIXES.md`.
 

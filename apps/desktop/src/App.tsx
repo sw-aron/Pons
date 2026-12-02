@@ -11,6 +11,8 @@ import { HelpMenu } from "./tour/HelpMenu";
 import { SettingsView } from "./views/SettingsView";
 import { UpdateToast } from "./updates";
 import { useNotificationClicks } from "./notifications";
+import { ContextMenuHost, openContextMenu } from "./contextMenu";
+import { allCollapsed, collapse, confirmForgetRepo, confirmRemoveLane, laneMenu, repoMenu, useCollapsed } from "./menus";
 
 export type Route =
   | { kind: "lane"; repo: string; lane: string }
@@ -34,7 +36,7 @@ export function App() {
   const agents = usePoll(() => api.agents(null), [], 4000);
   const daemon = usePoll(() => api.daemon(), [], 10000);
   const [route, setRoute] = useState<Route | null>(loadRoute);
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const collapsed = useCollapsed();
 
   useEffect(() => {
     try {
@@ -56,6 +58,8 @@ export function App() {
   const go = (r: Route) => setRoute(r);
   useNotificationClicks(go);
   const labels = repoLabels(repos.data ?? []);
+  const repoPaths = (repos.data ?? []).map((r) => r.path);
+  const everyCollapsed = allCollapsed(collapsed, repoPaths);
   const runningLanes = new Set(
     (agents.data ?? []).filter((a) => a.running).map((a) => `${a.repo}\n${a.lane}`),
   );
@@ -63,6 +67,7 @@ export function App() {
   return (
     <div className={`app ${overlayTitleBar ? "overlay-titlebar" : ""}`}>
       <ConfirmHost />
+      <ContextMenuHost />
       <TourHost repos={repos.data} reposFailed={!!repos.error} route={route} go={go} />
       <UpdateToast />
       <aside className="sidebar">
@@ -75,7 +80,19 @@ export function App() {
         <div className="side-scroll" data-tour="projects">
           <div className="side-label">
             <span>Projects</span>
-            <button className="icon-btn" title="Add a repo" onClick={() => go({ kind: "add" })}>＋</button>
+            <span className="side-label-actions">
+              {repoPaths.length > 1 && (
+                <button
+                  className="icon-btn"
+                  title={everyCollapsed ? "Expand all projects" : "Collapse all projects"}
+                  aria-label={everyCollapsed ? "Expand all projects" : "Collapse all projects"}
+                  onClick={() => (everyCollapsed ? collapse.none() : collapse.all(repoPaths))}
+                >
+                  {everyCollapsed ? "⊞" : "⊟"}
+                </button>
+              )}
+              <button className="icon-btn" title="Add a repo" onClick={() => go({ kind: "add" })}>＋</button>
+            </span>
           </div>
           {(repos.data ?? []).map((repo, i) => (
             <RepoGroup
@@ -85,9 +102,10 @@ export function App() {
               label={labels.get(repo.path) ?? repo.name}
               route={route}
               go={go}
-              collapsed={!!collapsed[repo.path]}
-              toggle={() => setCollapsed({ ...collapsed, [repo.path]: !collapsed[repo.path] })}
+              collapsed={collapsed}
+              repos={repoPaths}
               running={runningLanes}
+              onRemoved={() => void repos.reload()}
             />
           ))}
           {repos.error && <div className="side-sub faint">{repos.error}</div>}
@@ -132,6 +150,7 @@ export function App() {
         {route?.kind === "repo" && (
           <RepoView key={route.repo} repo={route.repo} tab={route.tab} go={go}
             name={labels.get(route.repo) ?? route.repo}
+            repos={repoPaths}
             agents={(agents.data ?? []).filter((a) => a.repo === route.repo)}
             onRemoved={() => { void repos.reload(); setRoute(null); }} />
         )}
@@ -150,12 +169,44 @@ function RepoGroup(props: {
   label: string;
   route: Route | null;
   go: (r: Route) => void;
-  collapsed: boolean;
-  toggle: () => void;
+  collapsed: Record<string, boolean>;
+  repos: string[];
   running: Set<string>;
+  onRemoved: () => void;
   first?: boolean;
 }) {
-  const { repo, label, route, go, collapsed, toggle, running, first } = props;
+  const { repo, label, route, go, running, first } = props;
+  const collapsed = !!props.collapsed[repo.path];
+  const toggle = () => collapse.toggle(repo.path);
+  const [error, setError] = useState<string | null>(null);
+  const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
+  const forget = async () => {
+    if (!(await confirmForgetRepo(label))) return;
+    try {
+      await api.repoRemove(repo.path);
+      props.onRemoved();
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const removeLane = async (lane: string) => {
+    if (!(await confirmRemoveLane(lane))) return;
+    try {
+      await api.laneRemove(repo.path, lane);
+      if (route?.kind === "lane" && route.repo === repo.path && route.lane === lane) go({ kind: "repo", repo: repo.path, tab: "code" });
+      await lanes.reload();
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const onRepoMenu = (e: React.MouseEvent) =>
+    openContextMenu(e, repoMenu({
+      repo: repo.path,
+      repos: props.repos,
+      state: props.collapsed,
+      newLane: () => go({ kind: "new", repo: repo.path }),
+      forget: () => void forget(),
+    }));
   const lanes = usePoll(() => api.lanes(repo.path), [repo.path], 4000);
   const chat = usePoll(() => api.chatStatus(repo.path), [repo.path], 5000);
   const chatHere = route?.kind === "repo" && route.repo === repo.path && route.tab === "chat";
@@ -167,6 +218,7 @@ function RepoGroup(props: {
         className={`side-item repo-row ${here && route?.kind === "repo" && !chatHere ? "active" : ""}`}
         onClick={() => go({ kind: "repo", repo: repo.path, tab: route?.kind === "repo" ? route.tab : "code" })}
         title={repo.path}
+        onContextMenu={onRepoMenu}
       >
         <span className="faint" onClick={(e) => { e.stopPropagation(); toggle(); }} style={{ width: 10 }}>
           {collapsed ? "▸" : "▾"}
@@ -182,6 +234,9 @@ function RepoGroup(props: {
           ＋
         </span>
       </button>
+      {error && (
+        <div className="side-sub faint ellipsis" title={error} onClick={() => setError(null)}>{error}</div>
+      )}
       {!collapsed && (
         <button
           className={`side-item lane-row ${chatHere ? "active" : ""}`}
@@ -206,6 +261,11 @@ function RepoGroup(props: {
                 className={`side-item lane-row ${active ? "active" : ""}`}
                 onClick={() => go({ kind: "lane", repo: repo.path, lane: lane.name })}
                 title={lane.intent || lane.name}
+                onContextMenu={(e) => openContextMenu(e, laneMenu({
+                  path: lane.path,
+                  open: () => go({ kind: "lane", repo: repo.path, lane: lane.name }),
+                  remove: () => void removeLane(lane.name),
+                }))}
               >
                 {busy ? <span className="dot pulse" /> : <span className={`dot ${isAgent(lane.provenance.actor) ? "acc" : ""}`} style={{ opacity: busy ? 1 : 0.5 }} />}
                 <span className="grow">{lane.intent || lane.name}</span>
