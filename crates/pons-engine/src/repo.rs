@@ -10,7 +10,7 @@ use jj_lib::commit::Commit;
 use jj_lib::default_backend_factories::{
     default_backend_factories, default_working_copy_factories, default_working_copy_factory,
 };
-use jj_lib::git::{self, GitImportOptions};
+use jj_lib::git::{self, GitImportOptions, GitSubprocessOptions};
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::matchers::{EverythingMatcher, NothingMatcher};
 use jj_lib::object_id::ObjectId as _;
@@ -27,7 +27,7 @@ use pons_core::meta::MetaStore;
 use pons_core::{
     LANE_ROOT_POINTER, Landing, Lane, LaneStatus, PONS_DIR, Provenance, validate_lane_name,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Context, Error, Result, io_err};
 use crate::settings::user_settings;
@@ -43,7 +43,7 @@ pub struct PonsRepo {
     settings: UserSettings,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotOutcome {
     /// Whether the working copy had changes that weren't recorded yet.
     pub changed: bool,
@@ -51,15 +51,15 @@ pub struct SnapshotOutcome {
     pub commit_id: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileChange {
     pub path: String,
     /// "added", "modified", "deleted" or "conflict".
-    pub kind: &'static str,
+    pub kind: String,
 }
 
 /// A lane plus its live state in the repo.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaneView {
     #[serde(flatten)]
     pub lane: Lane,
@@ -71,7 +71,18 @@ pub struct LaneView {
     pub on_trunk_tip: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncOutcome {
+    /// The lane name, or "main checkout".
+    pub target: String,
+    /// False when it was already on the trunk tip.
+    pub moved: bool,
+    /// Conflicts were written into the working copy and need resolving.
+    pub has_conflict: bool,
+    pub trunk_commit_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LandOutcome {
     pub lane: String,
     pub change_id: String,
@@ -193,19 +204,7 @@ impl PonsRepo {
     /// Open the repo containing `start`, which may be the repo root, a
     /// directory below it, or a lane.
     pub fn open(start: &Path) -> Result<Self> {
-        let start = dunce_canonicalize(start)?;
-        for dir in start.ancestors() {
-            if dir.join(PONS_DIR).join("config.toml").is_file() {
-                return Self::load(dir.to_owned());
-            }
-            let pointer = dir.join(".jj").join(LANE_ROOT_POINTER);
-            if pointer.is_file() {
-                let root = std::fs::read_to_string(&pointer)
-                    .map_err(io_err(format!("reading {}", pointer.display())))?;
-                return Self::load(PathBuf::from(root.trim()));
-            }
-        }
-        Err(Error::NotARepo(start))
+        Self::load(find_root(start)?)
     }
 
     fn load(root: PathBuf) -> Result<Self> {
@@ -280,6 +279,10 @@ impl PonsRepo {
             .await
             .ctx("loading repo")?;
         let trunk = self.trunk_commit(&repo).await?;
+        // Back the lane with a real git worktree, so git, editors and agents
+        // that expect a git repo work inside it.
+        git::create_worktree(repo.store(), self.git_subprocess_options()?, &path)
+            .ctx("creating git worktree for lane")?;
         let ws_name = WorkspaceNameBuf::from(name);
         let (mut lane_ws, repo) = Workspace::init_workspace_with_existing_repo(
             &path,
@@ -303,7 +306,7 @@ impl PonsRepo {
             .await
             .ctx("creating lane change")?;
         tx.repo_mut()
-            .edit(ws_name, &wc)
+            .edit(ws_name.clone(), &wc)
             .await
             .ctx("pointing lane at its change")?;
         // `edit` abandons the placeholder commit the new workspace started on.
@@ -311,6 +314,9 @@ impl PonsRepo {
             .rebase_descendants()
             .await
             .ctx("rebasing descendants")?;
+        git::reset_head(tx.repo_mut(), &ws_name, &path, (None, &wc))
+            .await
+            .ctx("setting lane git HEAD")?;
         let repo = tx
             .commit(format!("pons: new lane {name}"))
             .await
@@ -513,6 +519,14 @@ impl PonsRepo {
         }
         if commit.tree().has_conflict() {
             // Keep the rebase so the lane can resolve the conflicts in place.
+            git::reset_head(
+                tx.repo_mut(),
+                &ws_name,
+                &lane_path,
+                (Some(&wc_commit), &commit),
+            )
+            .await
+            .ctx("setting lane git HEAD")?;
             let repo = tx
                 .commit(format!("pons: rebase lane {name} (conflicted)"))
                 .await
@@ -555,13 +569,21 @@ impl PonsRepo {
             .await
             .ctx("creating next lane change")?;
         tx.repo_mut()
-            .edit(ws_name, &next)
+            .edit(ws_name.clone(), &next)
             .await
             .ctx("pointing lane at next change")?;
         tx.repo_mut()
             .rebase_descendants()
             .await
             .ctx("rebasing descendants")?;
+        git::reset_head(
+            tx.repo_mut(),
+            &ws_name,
+            &lane_path,
+            (Some(&wc_commit), &next),
+        )
+        .await
+        .ctx("setting lane git HEAD")?;
         let export = git::export_refs(tx.repo_mut()).ctx("exporting to git")?;
         if !export.failed_bookmarks.is_empty() {
             return Err(Error::Backend {
@@ -659,6 +681,8 @@ impl PonsRepo {
             .forget(&[&ws_name])
             .ctx("forgetting lane workspace")?;
         let path = PathBuf::from(&lane.path);
+        // Best effort: a failure here only leaves stale git bookkeeping.
+        let _ = git::unlink_worktree(repo.store(), self.git_subprocess_options()?, &path);
         if path.starts_with(self.lanes_dir()) && path.exists() {
             std::fs::remove_dir_all(&path)
                 .map_err(io_err(format!("deleting {}", path.display())))?;
@@ -667,11 +691,84 @@ impl PonsRepo {
         Ok(())
     }
 
+    /// Move a lane (or the main checkout, when `lane` is None) onto the
+    /// current trunk tip, carrying its unlanded work along. Conflicts are
+    /// written into the working copy to resolve in place.
+    pub async fn sync(&self, lane: Option<&str>) -> Result<SyncOutcome> {
+        let (path, label) = match lane {
+            Some(name) => (
+                PathBuf::from(self.require_lane(name)?.path),
+                name.to_owned(),
+            ),
+            None => (self.root.clone(), "main checkout".to_owned()),
+        };
+        self.snapshot_path(&path).await?;
+        let mut ws = self.load_workspace(&path)?;
+        let repo = ws
+            .repo_loader()
+            .load_at_head(None)
+            .await
+            .ctx("loading repo")?;
+        let ws_name = ws.workspace_name().to_owned();
+        let wc_id = repo
+            .view()
+            .get_wc_commit_id(&ws_name)
+            .cloned()
+            .ok_or_else(|| Error::Invalid(format!("{label} has no working-copy commit")))?;
+        let wc_commit = repo
+            .store()
+            .get_commit_async(&wc_id)
+            .await
+            .ctx("reading working-copy commit")?;
+        let trunk = self.trunk_commit(&repo).await?;
+        if wc_commit.parent_ids() == [trunk.id().clone()] {
+            return Ok(SyncOutcome {
+                target: label,
+                moved: false,
+                has_conflict: wc_commit.tree().has_conflict(),
+                trunk_commit_id: trunk.id().hex(),
+            });
+        }
+        let mut tx = repo.start_transaction();
+        let rebased = rebase_commit(tx.repo_mut(), wc_commit.clone(), vec![trunk.id().clone()])
+            .await
+            .ctx("rebasing onto trunk")?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .ctx("rebasing descendants")?;
+        git::reset_head(tx.repo_mut(), &ws_name, &path, (Some(&wc_commit), &rebased))
+            .await
+            .ctx("setting git HEAD")?;
+        let repo = tx
+            .commit(format!("pons: sync {label}"))
+            .await
+            .ctx("committing sync")?;
+        ws.check_out(repo.op_id().clone(), None, &rebased)
+            .await
+            .ctx("updating files")?;
+        Ok(SyncOutcome {
+            target: label,
+            moved: true,
+            has_conflict: rebased.tree().has_conflict(),
+            trunk_commit_id: trunk.id().hex(),
+        })
+    }
+
+    /// Lanes as recorded, without touching their working copies.
+    pub fn lane_records(&self) -> Result<Vec<Lane>> {
+        Ok(self.meta.list_lanes()?)
+    }
+
     pub fn recent_landings(&self, limit: usize) -> Result<Vec<Landing>> {
         Ok(self.meta.recent_landings(limit)?)
     }
 
     // ---- internals ----
+
+    fn git_subprocess_options(&self) -> Result<GitSubprocessOptions> {
+        GitSubprocessOptions::from_settings(&self.settings).ctx("reading git settings")
+    }
 
     fn require_lane(&self, name: &str) -> Result<Lane> {
         self.meta
@@ -754,7 +851,7 @@ impl PonsRepo {
             };
             files.push(FileChange {
                 path: entry.path.as_internal_file_string().to_owned(),
-                kind,
+                kind: kind.to_owned(),
             });
         }
         let on_trunk_tip = match self.trunk_commit(repo).await {
@@ -772,6 +869,24 @@ impl PonsRepo {
             on_trunk_tip,
         })
     }
+}
+
+/// Find the root of the Pons repo containing `start` (the repo root, a
+/// directory below it, or a lane) without opening it.
+pub fn find_root(start: &Path) -> Result<PathBuf> {
+    let start = dunce_canonicalize(start)?;
+    for dir in start.ancestors() {
+        if dir.join(PONS_DIR).join("config.toml").is_file() {
+            return Ok(dir.to_owned());
+        }
+        let pointer = dir.join(".jj").join(LANE_ROOT_POINTER);
+        if pointer.is_file() {
+            let root = std::fs::read_to_string(&pointer)
+                .map_err(io_err(format!("reading {}", pointer.display())))?;
+            return Ok(PathBuf::from(root.trim()));
+        }
+    }
+    Err(Error::NotARepo(start))
 }
 
 async fn parent_commits(repo: &Arc<ReadonlyRepo>, commit: &Commit) -> Result<Vec<Commit>> {

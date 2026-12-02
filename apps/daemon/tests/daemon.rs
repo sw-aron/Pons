@@ -1,0 +1,226 @@
+//! Runs the real `ponsd` binary on a private socket and drives it with the
+//! `pons-api` client.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use pons_api::{Client, Request};
+use pons_engine::PonsRepo;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+struct Daemon {
+    child: tokio::process::Child,
+    log: tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
+    socket: PathBuf,
+}
+
+impl Daemon {
+    async fn start(socket: &Path) -> Self {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"))
+            .arg("--socket")
+            .arg(socket)
+            .arg("--debounce-ms")
+            .arg("100")
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start ponsd");
+        let log = BufReader::new(child.stderr.take().unwrap()).lines();
+        let mut daemon = Self {
+            child,
+            log,
+            socket: socket.to_owned(),
+        };
+        daemon.wait_for_log("listening on").await;
+        daemon
+    }
+
+    /// Wait until ponsd logs a line containing `needle`.
+    async fn wait_for_log(&mut self, needle: &str) -> String {
+        let wait = async {
+            while let Some(line) = self.log.next_line().await.unwrap() {
+                if line.contains(needle) {
+                    return line;
+                }
+            }
+            panic!("ponsd exited before logging {needle:?}");
+        };
+        tokio::time::timeout(Duration::from_secs(15), wait)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for ponsd to log {needle:?}"))
+    }
+
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket)
+            .await
+            .expect("connect to ponsd")
+    }
+}
+
+async fn fixture(tmp: &Path) -> PathBuf {
+    let root = tmp.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "--quiet", "-m", "initial"]);
+    let mut repo = PonsRepo::init(&root).await.unwrap();
+    repo.set_lanes_dir(&tmp.join("lanes")).unwrap();
+    root
+}
+
+#[tokio::test]
+async fn daemon_serves_requests_and_snapshots_automatically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fixture(tmp.path()).await;
+    let socket = tmp.path().join("ponsd.sock");
+    let mut daemon = Daemon::start(&socket).await;
+    let mut client = daemon.client().await;
+
+    let ping = client.call(Path::new("/"), Request::Ping).await.unwrap();
+    assert_eq!(ping["name"], "ponsd");
+
+    let lane = client
+        .call(
+            &root,
+            Request::LaneNew {
+                name: "auto".into(),
+                intent: "add notes".into(),
+                actor: "agent:claude@claude-opus-5-5".into(),
+                thread: Some("t3://thread/daemon".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let lane_path = PathBuf::from(lane["path"].as_str().unwrap());
+    daemon.wait_for_log("serving").await;
+
+    // Write in the lane and let the watcher pick it up: no pons command runs.
+    std::fs::write(lane_path.join("notes.md"), "captured automatically\n").unwrap();
+    let line = daemon.wait_for_log("snapshotted").await;
+    assert!(line.contains("auto"), "{line}");
+
+    // The daemon knows about the repo now.
+    let ping = client.call(Path::new("/"), Request::Ping).await.unwrap();
+    let canonical_root = std::fs::canonicalize(&root).unwrap();
+    assert_eq!(ping["repos"][0], canonical_root.display().to_string());
+
+    // Requests can address the repo through the lane's path too.
+    let status = client
+        .call(
+            &lane_path,
+            Request::Status {
+                lane: "auto".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["files"][0]["path"], "notes.md");
+
+    let landed = client
+        .call(
+            &root,
+            Request::Land {
+                lane: "auto".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&root, &["rev-parse", "main"]),
+        landed["commit_id"].as_str().unwrap()
+    );
+
+    // Errors come back as errors, and the connection stays usable.
+    let err = client
+        .call(
+            &root,
+            Request::Land {
+                lane: "nope".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("no lane named"), "{err}");
+    let lanes = client.call(&root, Request::Lanes).await.unwrap();
+    assert_eq!(lanes.as_array().unwrap().len(), 1);
+
+    // A second daemon refuses to take over the same socket.
+    let second = Command::new(env!("CARGO_BIN_EXE_ponsd"))
+        .arg("--socket")
+        .arg(&socket)
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already listening"));
+
+    daemon.child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_clients_are_serialized_per_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fixture(tmp.path()).await;
+    let socket = tmp.path().join("ponsd.sock");
+    let daemon = Daemon::start(&socket).await;
+
+    // Several "agents" create lanes and land at the same time.
+    let mut tasks = Vec::new();
+    for i in 0..4 {
+        let socket = socket.clone();
+        let root = root.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut client = Client::connect(&socket).await.unwrap();
+            let name = format!("agent{i}");
+            let lane = client
+                .call(
+                    &root,
+                    Request::LaneNew {
+                        name: name.clone(),
+                        intent: format!("add file {i}"),
+                        actor: format!("agent:bot{i}"),
+                        thread: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let path = PathBuf::from(lane["path"].as_str().unwrap());
+            std::fs::write(path.join(format!("file{i}.txt")), format!("{i}\n")).unwrap();
+            client
+                .call(&root, Request::Land { lane: name })
+                .await
+                .unwrap()
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    for i in 0..4 {
+        assert_eq!(
+            git(&root, &["show", &format!("main:file{i}.txt")]),
+            i.to_string()
+        );
+    }
+    assert_eq!(
+        git(&root, &["rev-list", "--count", "main"]),
+        "5",
+        "linear: initial + 4 landings"
+    );
+    drop(daemon);
+}

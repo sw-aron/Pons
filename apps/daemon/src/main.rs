@@ -1,9 +1,174 @@
-//! `ponsd`: the always-on daemon. Not built yet; this crate reserves its place
-//! in the workspace. See docs/SPEC.md, milestone 2: file watching and
-//! auto-snapshots, one owner for repo locks, and the RPC + MCP API that the
-//! CLI, agents and (through T3 Code) other devices use.
+//! `ponsd`: the always-on Pons daemon.
+//!
+//! - Listens on a Unix socket (`~/.pons/ponsd.sock`, or `$PONS_SOCKET`) and
+//!   speaks the newline-delimited JSON protocol from `pons-api`.
+//! - Gives each repo one owner thread, so every write to a repo goes
+//!   through a single writer: no lock races between agents.
+//! - Watches each repo's main checkout and lanes and snapshots them shortly
+//!   after files change, so work is captured without anyone running `pons`.
 
-fn main() {
-    eprintln!("ponsd is not implemented yet (milestone 2). See docs/SPEC.md.");
-    std::process::exit(2);
+mod repo_actor;
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use pons_api::{Envelope, Reply, Request, ping_info, socket_path};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::repo_actor::RepoHandle;
+
+#[derive(Parser)]
+#[command(name = "ponsd", version, about = "The Pons daemon")]
+struct Args {
+    /// Socket to listen on (default: $PONS_SOCKET or ~/.pons/ponsd.sock).
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+    /// How long files must be quiet before a lane is snapshotted.
+    #[arg(long, default_value_t = 300, value_name = "MS")]
+    debounce_ms: u64,
+}
+
+#[derive(Clone)]
+struct Daemon {
+    repos: Arc<Mutex<HashMap<PathBuf, RepoHandle>>>,
+    debounce: Duration,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let socket = args.socket.unwrap_or_else(socket_path);
+    let listener = bind(&socket).await?;
+    log(&format!("listening on {}", socket.display()));
+
+    let daemon = Daemon {
+        repos: Arc::new(Mutex::new(HashMap::new())),
+        debounce: Duration::from_millis(args.debounce_ms),
+    };
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing SIGTERM handler")?;
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let daemon = daemon.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = serve_connection(daemon, stream).await {
+                                log(&format!("connection error: {e:#}"));
+                            }
+                        });
+                    }
+                    Err(e) => log(&format!("accept failed: {e}")),
+                }
+            }
+            _ = tokio::signal::ctrl_c() => break,
+            _ = sigterm.recv() => break,
+        }
+    }
+    log("shutting down");
+    let _ = std::fs::remove_file(&socket);
+    Ok(())
+}
+
+/// Bind the socket, refusing to start if another daemon is already serving it
+/// and cleaning up a stale socket file otherwise.
+async fn bind(socket: &Path) -> Result<UnixListener> {
+    if let Some(parent) = socket.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    if socket.exists() {
+        if UnixStream::connect(socket).await.is_ok() {
+            bail!("another ponsd is already listening on {}", socket.display());
+        }
+        std::fs::remove_file(socket)
+            .with_context(|| format!("removing stale {}", socket.display()))?;
+    }
+    let listener =
+        UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
+    // Only this user may talk to the daemon.
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restricting {}", socket.display()))?;
+    Ok(listener)
+}
+
+async fn serve_connection(daemon: Daemon, stream: UnixStream) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Envelope>(&line) {
+            Ok(envelope) => {
+                let id = envelope.id;
+                match handle(&daemon, envelope).await {
+                    Ok(result) => Reply {
+                        id,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(error) => Reply {
+                        id,
+                        result: None,
+                        error: Some(error),
+                    },
+                }
+            }
+            Err(e) => Reply {
+                id: 0,
+                result: None,
+                error: Some(format!("bad request: {e}")),
+            },
+        };
+        let mut out = serde_json::to_string(&reply)?;
+        out.push('\n');
+        write.write_all(out.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+async fn handle(daemon: &Daemon, envelope: Envelope) -> Result<serde_json::Value, String> {
+    if envelope.request == Request::Ping {
+        let mut info = ping_info();
+        let repos: Vec<String> = daemon
+            .repos
+            .lock()
+            .expect("repo registry poisoned")
+            .keys()
+            .map(|p| p.display().to_string())
+            .collect();
+        info["repos"] = serde_json::json!(repos);
+        return Ok(info);
+    }
+    let root = pons_engine::find_root(&envelope.repo).map_err(|e| e.to_string())?;
+    let handle = {
+        let mut repos = daemon.repos.lock().expect("repo registry poisoned");
+        match repos.get(&root) {
+            Some(handle) if handle.is_alive() => handle.clone(),
+            _ => {
+                let handle = RepoHandle::start(root.clone(), daemon.debounce)?;
+                log(&format!("serving {}", root.display()));
+                repos.insert(root, handle.clone());
+                handle
+            }
+        }
+    };
+    handle.call(envelope.request).await
+}
+
+pub(crate) fn log(message: &str) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    eprintln!("[ponsd {secs}] {message}");
 }

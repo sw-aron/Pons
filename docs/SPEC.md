@@ -11,6 +11,26 @@ The name: the pons is the part of the brain stem that relays signals between
 regions (Latin for *bridge*). Pons relays work between agents, trunk and git
 remotes.
 
+## Vision
+
+Pons grows into the one local environment for development, replacing the
+editor (VS Code), the git client (GitHub Desktop), the agent app (T3 Code) and
+ad-hoc CLIs. Source control is the core it starts from, because everything else
+(editing, agents, testing, deploying) produces or consumes changes.
+
+Two ideas beyond a single repo:
+
+- **Cross-project development.** One intent can span several repos (for
+  example an API change and its client). Pons tracks it as one multi-repo
+  change: a lane in each repo, reviewed and landed together, with one
+  provenance record.
+- **Shared assets.** Everything a repo can carry can also be shared across
+  projects: MCP servers, skills, rules and instructions, tools and scripts,
+  agent definitions, and keys. Assets live in a personal (later team) library.
+  Projects inherit them and can override them per repo. Secrets are never
+  stored in git. They're kept in the OS keychain or a secret manager and
+  referenced by name, and handed to agents and tools only when needed.
+
 ## Goals
 
 1. **Many agents in parallel, safely.** Each agent works in its own lane. Lanes
@@ -64,16 +84,19 @@ remotes.
                           .git + .jj + .pons      git remotes (GitHub / Gitea)
 ```
 
-In v1 milestone 1 the CLI links the engine directly. From milestone 2 the
-daemon owns the repo, and the CLI and agents are clients of its API.
+`ponsd` owns each repo: one thread per repo runs every request in order (one
+writer, no lock races between agents) and watches the main checkout and the
+lanes. The CLI and the MCP server send requests to it, and run them in-process
+when it isn't running (`PONS_DAEMON=auto|require|off`).
 
 ### Monorepo layout
 
 ```
 crates/pons-core     domain types, repo config, SQLite metadata store
 crates/pons-engine   repos, lanes, snapshots, landing (jj-lib + git backend)
-apps/cli             `pons` binary
-apps/daemon          `ponsd` binary (milestone 2)
+crates/pons-api      the request type shared by CLI, daemon and MCP; the client
+apps/cli             `pons` binary, including `pons mcp`
+apps/daemon          `ponsd` binary
 apps/cloud           cloud tier, same API as ponsd (milestone 5)
 infra/terraform      infrastructure for the cloud tier (milestone 5)
 docs/                this spec and design notes
@@ -92,7 +115,7 @@ Five layers, each with one job:
 | 2. Trees (snapshots of the repo) | git trees | own trees behind the same jj-lib `Backend` trait |
 | 3. Metadata (lanes, intent, provenance, landings) | SQLite at `.pons/pons.db` | Postgres for the cloud tier |
 | 4. Derived data (blame, history, "why") | computed on demand | cached, incremental indexes (milestone 3) |
-| 5. Working copies | one directory per lane under `~/.pons/lanes/<repo id>/` | copy-on-write clones, then a virtual filesystem |
+| 5. Working copies | one directory per lane under `~/.pons/lanes/<repo id>/`, each also a git worktree | copy-on-write clones, then a virtual filesystem |
 
 Why jj-lib: it already provides stable change ids, an operation log with undo,
 first-class conflicts, multiple workspaces on one repo, and a git backend. Its
@@ -129,8 +152,16 @@ across a round trip through git.
 `pons init` turns the main checkout into a colocated jj workspace (the same
 model as `jj git init --colocate`). Git HEAD is **detached** onto the checked-out
 commit, so when a lane lands and moves `main`, the main checkout doesn't
-suddenly look dirty. Read-only git commands work normally. Note that `git log`
-shows HEAD, so use `git log main` to see trunk.
+suddenly look dirty. `pons sync --main` moves the main checkout to the trunk tip.
+
+Every lane is also a **git worktree** of the repo, with git HEAD kept on the
+lane's base commit. `git status`, `git diff`, editors, shell prompts and agents
+that expect git all work inside a lane. Pons resets the lane's git index when
+the lane moves (after landing or syncing), so `git status` shows exactly the
+lane's unlanded work.
+
+Conflicts are written with git-style markers (`<<<<<<<`, `=======`,
+`>>>>>>>`), which editors, merge tools and agents understand.
 
 ## Authority modes
 
@@ -161,11 +192,34 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Land | `pons land [lane]` | `pons_land` |
 | Remove a lane | `pons lane rm <name>` | `pons_lane_rm` |
 | Recent landings | `pons log [-n]` | `pons_log` |
+| Move onto the trunk tip | `pons sync [lane] [--main]` | `pons_sync` |
 | Why does this line exist | `pons why <file>:<line>` (M3) | `pons_why` |
+| Serve MCP on stdio | `pons mcp` | n/a |
+| Manage the daemon | `pons daemon install\|uninstall\|status` | n/a |
 
 Every command takes `--json`. The actor defaults to `$PONS_ACTOR`, and the
 thread to `$PONS_THREAD`, so an agent harness can set them once per session.
 Commands run inside a lane default to that lane.
+
+### Daemon protocol
+
+`ponsd` listens on a Unix socket (`~/.pons/ponsd.sock`, mode 0600, or
+`$PONS_SOCKET`). Each line from a client is a JSON envelope:
+`{"id": 1, "repo": "<any path in the repo or a lane>", "method": "land", "params": {"lane": "x"}}`.
+Each reply line is `{"id": 1, "result": ...}` or `{"id": 1, "error": "..."}`.
+Methods match the `Request` enum in `crates/pons-api`, and `PROTOCOL_VERSION`
+is bumped for breaking changes.
+
+### Registering the MCP server
+
+```sh
+claude mcp add pons -- pons mcp
+codex mcp add pons -- pons mcp
+```
+
+Every tool takes an optional `repo` path, defaulting to the directory the
+server was started in. An agent harness should set `PONS_ACTOR` (for example
+`agent:claude@claude-opus-5-5`) and `PONS_THREAD` in the server's environment.
 
 ## Remote access and T3 Code
 
@@ -184,7 +238,63 @@ other services. Pons uses that as follows:
 
 Direct remote access without an agent in between (a `pons` CLI on a laptop or a
 dashboard on a phone, talking to the home daemon) is milestone 5. It uses the
-same RPC over an authenticated transport (Tailscale HTTPS first).
+same API over an authenticated transport:
+
+- **Cloudflare Tunnel plus Cloudflare Access** is the planned way off T3
+  Connect, so Pons (and later your own agent app) isn't locked into it.
+  `cloudflared` dials out, so there are no open ports. Access handles sign-in
+  for people, and service tokens for agents and CLIs. It needs a domain on
+  Cloudflare. In early versions it's acceptable that Cloudflare terminates TLS
+  and can see traffic.
+- **End-to-end encryption** on top of the tunnel is a second-priority follow-up,
+  and a good first project for Pons's own agents to build.
+- **Tailscale** is a private alternative: end-to-end encrypted with no domain
+  needed, but every device needs the client.
+
+## Testing agents
+
+Pons includes testing agents: agents whose job is to check a lane's change,
+not write it. They work in their own lane at the candidate commit, so they
+never disturb the author's lane, and their verdict is recorded with the change
+as provenance (who tested it, how, and the result).
+
+Order of priority:
+
+1. **Headless.** Run the project's checks and have an agent write and run
+   targeted tests for the change's intent: unit and integration tests, CLI
+   runs, HTTP calls, headless browsers. No UI needed.
+2. **Simulated client interactions.** Drive the app's real client in a
+   simulated environment (for example a headless browser or simulator) with
+   scripted or agent-driven user flows, and capture screenshots, logs and
+   traces as evidence.
+3. **Real client interactions** on actual devices, when simulation isn't enough.
+
+Where they run:
+
+- **Before landing (gate):** `pons land` can require a passing verdict. A
+  failing verdict blocks the landing and is reported to the author's lane.
+- **After landing:** checks run on the new trunk. On failure, Pons can revert
+  automatically or open a fix lane, with provenance pointing at the cause.
+
+The test runner is pluggable: a command (`cargo test`), a headless agent
+(Claude Code or Codex in non-interactive mode), or both. Testing agents use the
+same MCP tools as every other agent.
+
+## Agent orchestration (beyond Pons)
+
+The long-term goal is a personal agent app, an equivalent of T3 Code, with
+Pons as its source-control layer. Its orchestration follows the `workflow`
+skill in `flowform-monorepo`: an orchestrator (Opus) triages work, splits it
+into independent units (each with its own definition of done, owned files and
+verification), and delegates to managers and workers on GPT and Claude models
+by tier (orchestrator → managers → workers, never deeper).
+
+Pons supplies what that needs:
+
+- one lane per unit instead of hand-made worktrees
+- landing that serializes results from parallel workers
+- provenance recording which model did each unit, and in which thread
+- testing agents as independent reviewers
 
 ## Scale targets
 
@@ -206,25 +316,40 @@ snapshots, landing with automatic rebase onto trunk, conflicts kept in the lane
 for resolution, provenance in SQLite and in git trailers, `--json` everywhere.
 End-to-end tests run against real git repos.
 
-**M2: daemon and MCP.** `ponsd` owns each repo: file watching with debounced
-auto-snapshots, one writer per repo (no lock races between agents), RPC over a
-Unix socket, an MCP server (stdio and localhost HTTP), and launchd and systemd
-units. The CLI becomes a client. A guide for registering with Claude Code,
-Codex and T3 Code.
+**M2: daemon and MCP (done).** `ponsd`: one owner thread per repo (single
+writer), file watching with debounced auto-snapshots of the main checkout and
+every lane, and the JSON protocol over a Unix socket. `pons mcp`: an MCP server
+on stdio with nine tools. The CLI sends requests through the daemon, or runs
+them in-process when it isn't running. `pons daemon install` sets up launchd or
+systemd. Also from testing M1: lanes are git worktrees, conflict markers are
+git style, and `pons sync` was added. Tests run the real binaries, including
+four agents landing concurrently through the daemon. Left for later: an MCP
+endpoint over localhost HTTP (stdio covers local agents), and an
+ignore-aware or `fsmonitor`-backed watcher for very large repos.
 
-**M3: understanding history.** `pons why <file>:<line>` (blame through to
-lane, actor and thread), history import that reads trailers back, intent-first
-review (`pons review <lane>`), `pons sync` to bring lanes and the main checkout
-up to the trunk tip, and post-land checks (run tests; on failure, auto-revert
-or open a fix lane).
+**M3: understanding history and testing agents.** `pons why <file>:<line>`
+(blame through to lane, actor and thread), history import that reads trailers
+back, intent-first review (`pons review <lane>`), and testing agents: headless
+first, then simulated client interactions, as a gate before landing and as
+checks after landing (on failure, auto-revert or open a fix lane).
 
 **M4: git bridge and scale.** Fetch and push for remotes, both authority modes
 and the flip command, copy-on-write lanes (APFS `clonefile`, Linux reflinks),
 shared build caches across lanes, and the Linux-kernel benchmark in CI.
 
-**M5: remote and team.** An authenticated remote transport for the daemon, the
-cloud tier (`apps/cloud`, same API, local daemons act as caches), Terraform,
-and per-user and per-agent permissions.
+**M5: remote and team.** An authenticated remote transport for the daemon
+(Cloudflare Tunnel plus Access first, end-to-end encryption after; Tailscale as
+an alternative), the cloud tier (`apps/cloud`, same API, local daemons act as
+caches), Terraform, and per-user and per-agent permissions.
+
+**M6: shared assets and cross-project changes.** A library of MCP servers,
+skills, rules, tools, agent definitions and secret references, inherited by
+projects with per-repo overrides. Multi-repo changes that are reviewed and
+landed together.
+
+**M7 and beyond: the Pons app.** The editor, git client and agent app in one,
+with flowform-style orchestration, replacing VS Code, GitHub Desktop and T3
+Code for daily work.
 
 ## Decisions log
 
@@ -236,3 +361,11 @@ and per-user and per-agent permissions.
 | 2026-12-01 | Lanes live outside the repo (`~/.pons/lanes/<repo id>/`) so tools scanning the repo don't see them. |
 | 2026-12-01 | The main checkout's git HEAD is detached at init, as in jj colocated repos. |
 | 2026-12-01 | Remote access goes through T3 Code first (MCP on the host); a direct transport comes later. |
+| 2026-12-01 | Lanes are git worktrees as well as jj workspaces, so git-based tools and agents work in them. |
+| 2026-12-01 | Conflict markers use git style. |
+| 2026-12-01 | One daemon per user, serving many repos; one owner thread per repo is the single writer. |
+| 2026-12-01 | Daemon protocol is newline-delimited JSON over a 0600 Unix socket; MCP is served by `pons mcp` over stdio. |
+| 2026-12-01 | Testing agents are part of Pons: headless first, then simulated client interactions, then real devices. |
+| 2026-12-01 | Long term: Pons is the source-control layer of a personal T3-Code-like app with flowform-style orchestration. |
+| 2026-12-01 | Vision: Pons becomes the single local dev environment (editor, git client, agent app), with cross-project changes and shared assets (MCPs, skills, rules, tools, keys). |
+| 2026-12-01 | Cloudflare Tunnel plus Access is the planned path off T3 Connect; Cloudflare seeing traffic is acceptable early, end-to-end encryption follows. |

@@ -13,4 +13,6 @@ mod repo;
 mod settings;
 
 pub use error::{Error, Result};
-pub use repo::{FileChange, LandOutcome, LaneView, PonsRepo, SnapshotOutcome};
+pub use repo::{
+    FileChange, LandOutcome, LaneView, PonsRepo, SnapshotOutcome, SyncOutcome, find_root,
+};

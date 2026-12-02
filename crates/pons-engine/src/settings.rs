@@ -29,7 +29,12 @@ pub(crate) fn user_settings() -> Result<UserSettings> {
     // Pons records provenance itself; synthetic predecessors would only add noise.
     let mut git = toml::Table::new();
     git.insert("record-synthetic-predecessors".into(), false.into());
+    // Git-style conflict markers (<<<<<<< ======= >>>>>>>) are what editors,
+    // merge tools and agents understand.
+    let mut ui = toml::Table::new();
+    ui.insert("conflict-marker-style".into(), "git".into());
     let mut root = toml::Table::new();
+    root.insert("ui".into(), ui.into());
     root.insert("user".into(), user.into());
     root.insert("operation".into(), operation.into());
     root.insert("git".into(), git.into());

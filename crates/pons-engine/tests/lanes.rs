@@ -110,6 +110,10 @@ async fn lane_lifecycle_new_edit_land() {
     // Commands run from inside the lane find the repo.
     assert_eq!(PonsRepo::open(&lane_path).unwrap().root(), repo.root());
 
+    // The lane is a real git worktree: clean status, HEAD at trunk.
+    assert_eq!(git(&lane_path, &["status", "--porcelain"]), "");
+    assert_eq!(git(&lane_path, &["rev-parse", "HEAD"]), trunk_before);
+
     // Edit in the lane; status sees it without any `add` or `commit`.
     std::fs::write(lane_path.join("CHANGELOG.md"), "- first entry\n").unwrap();
     std::fs::write(lane_path.join("app.txt"), "line one\nline 2\nline three\n").unwrap();
@@ -117,9 +121,15 @@ async fn lane_lifecycle_new_edit_land() {
     let mut files: Vec<_> = view
         .files
         .iter()
-        .map(|f| (f.path.as_str(), f.kind))
+        .map(|f| (f.path.as_str(), f.kind.as_str()))
         .collect();
     files.sort();
+    let git_status = git(&lane_path, &["status", "--porcelain"]);
+    assert!(
+        git_status.lines().any(|l| l.trim() == "M app.txt"),
+        "{git_status}"
+    );
+    assert!(git_status.contains("?? CHANGELOG.md"), "{git_status}");
     assert_eq!(
         files,
         vec![("CHANGELOG.md", "added"), ("app.txt", "modified")]
@@ -162,6 +172,9 @@ async fn lane_lifecycle_new_edit_land() {
     assert_eq!(view.lane.change_id, landed.next_change_id);
     assert!(view.files.is_empty());
     assert!(view.on_trunk_tip);
+    // The lane's git HEAD followed trunk, and its git status is clean again.
+    assert_eq!(git(&lane_path, &["rev-parse", "HEAD"]), trunk_after);
+    assert_eq!(git(&lane_path, &["status", "--porcelain"]), "");
     assert!(matches!(
         repo.land("feature").await,
         Err(Error::NothingToLand { .. })
@@ -247,8 +260,12 @@ async fn conflicting_lanes_report_conflict_and_keep_trunk() {
     );
     let on_disk = std::fs::read_to_string(Path::new(&b.lane.path).join("app.txt")).unwrap();
     assert!(
-        on_disk.contains("<<<<<<<"),
-        "conflict markers written to the lane: {on_disk}"
+        on_disk.contains("<<<<<<<") && on_disk.contains("=======") && on_disk.contains(">>>>>>>"),
+        "git-style conflict markers written to the lane: {on_disk}"
+    );
+    assert!(
+        !on_disk.contains("%%%%%%%"),
+        "no jj diff-style markers: {on_disk}"
     );
 
     // Resolve by writing the merged content, then land.
@@ -275,8 +292,13 @@ async fn remove_lane_deletes_workspace() {
         .await
         .unwrap();
     assert!(Path::new(&view.lane.path).exists());
+    assert!(git(&f.root, &["worktree", "list"]).contains("/tmp"));
     repo.lane_remove("tmp").await.unwrap();
     assert!(!Path::new(&view.lane.path).exists());
+    assert!(
+        !git(&f.root, &["worktree", "list"]).contains("lanes/tmp"),
+        "git worktree unlinked"
+    );
     assert!(repo.lanes().await.unwrap().is_empty());
     assert!(matches!(repo.lane("tmp").await, Err(Error::NoSuchLane(_))));
     // The name can be reused.
@@ -302,4 +324,49 @@ async fn rejects_bad_lane_input() {
         repo.lane_new("ok", "y", agent("c")).await,
         Err(Error::LaneExists(_))
     ));
+}
+
+#[tokio::test]
+async fn sync_moves_main_checkout_and_lanes_to_trunk() {
+    let f = fixture();
+    let repo = init(&f).await;
+    let a = repo
+        .lane_new("a", "add a.txt", agent("claude"))
+        .await
+        .unwrap();
+    let b = repo
+        .lane_new("b", "edit readme", agent("codex"))
+        .await
+        .unwrap();
+    std::fs::write(Path::new(&a.lane.path).join("a.txt"), "from a\n").unwrap();
+    std::fs::write(
+        Path::new(&b.lane.path).join("README.md"),
+        "# demo, edited\n",
+    )
+    .unwrap();
+    let landed = repo.land("a").await.unwrap();
+
+    // The main checkout is still on the old commit until synced.
+    assert!(!f.root.join("a.txt").exists());
+    let synced = repo.sync(None).await.unwrap();
+    assert!(synced.moved);
+    assert!(!synced.has_conflict);
+    assert!(f.root.join("a.txt").is_file());
+    assert_eq!(git(&f.root, &["rev-parse", "HEAD"]), landed.commit_id);
+    assert_eq!(git(&f.root, &["status", "--porcelain"]), "");
+    assert!(!repo.sync(None).await.unwrap().moved, "already up to date");
+
+    // A lane with unlanded work is rebased and keeps its edit.
+    let synced = repo.sync(Some("b")).await.unwrap();
+    assert!(synced.moved);
+    let b_path = Path::new(&b.lane.path);
+    assert!(b_path.join("a.txt").is_file());
+    assert_eq!(
+        std::fs::read_to_string(b_path.join("README.md")).unwrap(),
+        "# demo, edited\n"
+    );
+    assert_eq!(git(b_path, &["rev-parse", "HEAD"]), landed.commit_id);
+    let view = repo.lane("b").await.unwrap();
+    assert!(view.on_trunk_tip);
+    assert_eq!(view.files.len(), 1);
 }
