@@ -11,7 +11,7 @@
 //! Tool calls become `pons_api::Request`s and go through `dispatch`, so they
 //! use `ponsd` when it's running (one writer per repo) and work without it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use pons_api::{Request, dispatch};
@@ -119,6 +119,36 @@ pub struct TokenCreateArgs {
     /// Device name, e.g. "phone". Approvals over remote are recorded as human:<name>.
     pub name: String,
     /// "read" (default), "write" or "admin".
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UserSetArgs {
+    /// A token name, "email:<address>" (a Cloudflare Access identity) or "*" (everyone without an entry).
+    pub principal: String,
+    /// "viewer", "contributor", "maintainer" or "owner".
+    pub role: String,
+    /// Only in this repo (any path inside it). Omit for everywhere.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UserRemoveArgs {
+    /// The principal whose entry to remove.
+    pub principal: String,
+    /// Remove the entry for this repo only. Omit for the global entry.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CanArgs {
+    /// A token name, "email:<address>", "local" or "*".
+    pub principal: String,
+    /// read, write, agent-start, land, publish, approve, settings, secrets or tokens.
+    pub action: String,
+    /// Check in this repo (per-repo overrides apply).
+    pub repo: Option<String>,
+    /// Cap by this token scope: "read", "write" or "admin" (default: the named token's own scope).
     pub scope: Option<String>,
 }
 
@@ -1561,7 +1591,7 @@ and set or clear Cloudflare Access. Saved in ~/.pons/remote.toml; restarts the b
     ) -> Result<CallToolResult, McpError> {
         let cf_access = match (args.cf_team_domain, args.cf_aud) {
             (Some(team_domain), Some(aud)) => {
-                Some(pons_core::remote::CfAccess { team_domain, aud })
+                Some(pons_core::remote::CfAccess::new(team_domain, aud))
             }
             (None, None) => None,
             _ => {
@@ -1610,6 +1640,74 @@ The secret is returned once; only its hash is stored. Scopes: read, write, admin
         Parameters(args): Parameters<TokenRevokeArgs>,
     ) -> Result<CallToolResult, McpError> {
         Self::reply(crate::remote::token_revoke(&args.id))
+    }
+
+    #[tool(
+        description = "List per-user permissions for remote callers of ponsd (~/.pons/permissions.toml): roles by principal \
+(token name, email:<address>, *), globally and per repo. The local user is always owner."
+    )]
+    async fn pons_remote_user_list(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(crate::remote::user_list())
+    }
+
+    #[tool(
+        description = "Give a remote principal a role, globally or in one repo: viewer (reads), contributor (lanes, notes, issues, \
+scoped Claude agents), maintainer (land, checks, queue, push/publish, any agent), owner (approve, settings, secrets, tokens). \
+The device token's scope still caps it. Only for a person managing access."
+    )]
+    async fn pons_remote_user_set(
+        &self,
+        Parameters(args): Parameters<UserSetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let role = match args.role.parse() {
+            Ok(role) => role,
+            Err(e) => return Err(McpError::invalid_params(format!("{e}"), None)),
+        };
+        Self::reply(crate::remote::user_set(
+            &args.principal,
+            role,
+            args.repo.as_deref().map(Path::new),
+        ))
+    }
+
+    #[tool(
+        description = "Remove a remote principal's permissions entry, globally or for one repo."
+    )]
+    async fn pons_remote_user_remove(
+        &self,
+        Parameters(args): Parameters<UserRemoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(crate::remote::user_remove(
+            &args.principal,
+            args.repo.as_deref().map(Path::new),
+        ))
+    }
+
+    #[tool(
+        description = "Check whether a remote principal may do an action (read, write, agent-start, land, publish, approve, \
+settings, secrets, tokens), optionally in a repo and capped by a token scope; explains the role and where it came from."
+    )]
+    async fn pons_remote_can(
+        &self,
+        Parameters(args): Parameters<CanArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let action = match args.action.parse() {
+            Ok(action) => action,
+            Err(e) => return Err(McpError::invalid_params(format!("{e}"), None)),
+        };
+        let scope = match args.scope.as_deref().map(str::parse).transpose() {
+            Ok(scope) => scope,
+            Err(e) => return Err(McpError::invalid_params(format!("{e}"), None)),
+        };
+        Self::reply(crate::remote::can(
+            &args.principal,
+            action,
+            args.repo.as_deref().map(Path::new),
+            scope,
+        ))
     }
 
     #[tool(

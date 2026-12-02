@@ -331,6 +331,67 @@ enum RemoteCommand {
     Token(TokenCommand),
     /// Show whether ponsd serves remote clients, the config and the tokens.
     Status,
+    /// Per-user permissions for remote callers (~/.pons/permissions.toml).
+    #[command(subcommand)]
+    User(UserCommand),
+    /// Check whether a principal may do an action: read, write, agent-start,
+    /// land, publish, approve, settings, secrets or tokens.
+    Can {
+        /// A token name, email:<address>, local or *.
+        principal: String,
+        action: String,
+        /// The repo to check in (per-repo overrides apply).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Cap by this token scope (default: the named token's own scope).
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserCommand {
+    /// Roles by principal, globally and per repo.
+    List,
+    /// Give a principal a role: viewer (reads), contributor (lanes, notes,
+    /// issues, scoped agents), maintainer (land, checks, queue, push/publish,
+    /// any agent) or owner (approve, settings, secrets, tokens). The token
+    /// scope still caps it.
+    Set {
+        /// A token name, email:<address> (a Cloudflare Access identity), or *
+        /// (everyone without an entry).
+        principal: String,
+        #[arg(long, value_enum)]
+        role: RoleArg,
+        /// Only in this repo.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Remove a principal's entry (globally, or in one repo).
+    Rm {
+        principal: String,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RoleArg {
+    Viewer,
+    Contributor,
+    Maintainer,
+    Owner,
+}
+
+impl From<RoleArg> for pons_core::permissions::Role {
+    fn from(r: RoleArg) -> Self {
+        match r {
+            RoleArg::Viewer => Self::Viewer,
+            RoleArg::Contributor => Self::Contributor,
+            RoleArg::Maintainer => Self::Maintainer,
+            RoleArg::Owner => Self::Owner,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -1655,7 +1716,7 @@ async fn run(cli: Cli) -> Result<()> {
         }) => {
             let cf_access = cf_team_domain
                 .zip(cf_aud)
-                .map(|(team_domain, aud)| pons_core::remote::CfAccess { team_domain, aud });
+                .map(|(team_domain, aud)| pons_core::remote::CfAccess::new(team_domain, aud));
             let result = remote::serve_remote(listen, off, cf_access, no_cf_access)
                 .map_err(|e| anyhow!(e))?;
             out.print(&result, || result.message.clone())
@@ -1671,6 +1732,37 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Remote(RemoteCommand::Token(TokenCommand::List)) => {
             let tokens = remote::token_list().map_err(|e| anyhow!(e))?;
             out.print(&tokens, || remote::render_tokens(&tokens))
+        }
+        Command::Remote(RemoteCommand::User(UserCommand::List)) => {
+            let users = remote::user_list().map_err(|e| anyhow!(e))?;
+            out.print(&users, || remote::render_users(&users))
+        }
+        Command::Remote(RemoteCommand::User(UserCommand::Set {
+            principal,
+            role,
+            repo,
+        })) => {
+            let change = remote::user_set(&principal, role.into(), repo.as_deref())
+                .map_err(|e| anyhow!(e))?;
+            out.print(&change, || change.message.clone())
+        }
+        Command::Remote(RemoteCommand::User(UserCommand::Rm { principal, repo })) => {
+            let change =
+                remote::user_remove(&principal, repo.as_deref()).map_err(|e| anyhow!(e))?;
+            out.print(&change, || change.message.clone())
+        }
+        Command::Remote(RemoteCommand::Can {
+            principal,
+            action,
+            repo,
+            scope,
+        }) => {
+            let action = action
+                .parse()
+                .map_err(|e: pons_core::ParseError| anyhow!(e.0))?;
+            let decision = remote::can(&principal, action, repo.as_deref(), scope.map(Into::into))
+                .map_err(|e| anyhow!(e))?;
+            out.print(&decision, || remote::render_decision(&decision))
         }
         Command::Remote(RemoteCommand::Token(TokenCommand::Revoke { id })) => {
             let revoked = remote::token_revoke(&id).map_err(|e| anyhow!(e))?;
@@ -3154,6 +3246,10 @@ mod tests {
             ("remote token list", "pons_remote_token_list"),
             ("remote token revoke", "pons_remote_token_revoke"),
             ("remote status", "pons_remote_status"),
+            ("remote user list", "pons_remote_user_list"),
+            ("remote user set", "pons_remote_user_set"),
+            ("remote user rm", "pons_remote_user_remove"),
+            ("remote can", "pons_remote_can"),
             // `pons mcp` is the MCP server itself.
             ("mcp", ""),
         ];
