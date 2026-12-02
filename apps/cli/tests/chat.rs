@@ -24,34 +24,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-/// Stand-in for Claude Code in print mode with stream-json output. Writes
-/// its arguments (one per line) and the prompt it read on stdin to
-/// `$FAKE_OUT/args-<n>.txt` / `prompt-<n>.txt`, then prints stream-json
-/// events for the session it was given. A prompt containing SLOW waits 30s
-/// mid-turn.
-pub const FAKE_CLAUDE: &str = r#"#!/bin/sh
-n=$(ls "$FAKE_OUT" | grep -c '^args-')
-for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
-cat > "$FAKE_OUT/prompt-$n.txt"
-echo "${ANTHROPIC_API_KEY:-unset}" > "$FAKE_OUT/key-$n.txt"
-mv "$FAKE_OUT/args-$n.tmp" "$FAKE_OUT/args-$n.txt"
-prompt=$(cat "$FAKE_OUT/prompt-$n.txt")
-session=""
-prev=""
-for a; do
-  case "$prev" in --session-id|--resume) session="$a";; esac
-  prev="$a"
-done
-echo '{"type":"system","subtype":"init","cwd":"'"$PWD"'","session_id":"'"$session"'","model":"claude-fake","permissionMode":"dontAsk"}'
-case "$prompt" in *SLOW*)
-  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"thinking slowly"}]},"parent_tool_use_id":null}'
-  sleep 30;;
-esac
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"on it"},{"type":"tool_use","id":"toolu_1","name":"mcp__pons__pons_lanes","input":{}}]},"parent_tool_use_id":null}'
-echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"[]"}]},"parent_tool_use_id":null}'
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]},"parent_tool_use_id":null}'
-echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":2,"result":"done","session_id":"'"$session"'","total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}'
-"#;
+/// Stand-in for Claude Code (see the script): records each process's
+/// arguments (`args-<n>.txt`) and each message's prompt (`prompt-<m>.txt`,
+/// JSON-escaped in live mode), and speaks stream-json both ways.
+pub const FAKE_CLAUDE: &str = include_str!("fixtures/fake_claude.sh");
 
 struct Env {
     _tmp: tempfile::TempDir,
@@ -60,6 +36,26 @@ struct Env {
     home: PathBuf,
     out: PathBuf,
     path: String,
+}
+
+impl Drop for Env {
+    /// Close a live chat process the test left running.
+    fn drop(&mut self) {
+        let Ok(dirs) = std::fs::read_dir(self.home.join("chat")) else {
+            return;
+        };
+        for dir in dirs.flatten() {
+            let Ok(text) = std::fs::read_to_string(dir.path().join("chat.json")) else {
+                continue;
+            };
+            let state: Value = serde_json::from_str(&text).unwrap_or_default();
+            if let Some(pid) = state["live"]["pid"].as_u64() {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &format!("-{pid}")])
+                    .status();
+            }
+        }
+    }
 }
 
 impl Env {
@@ -101,6 +97,11 @@ impl Env {
             .env("PONS_HOME", &self.home)
             .env("PATH", &self.path)
             .env("FAKE_OUT", &self.out)
+            // A short idle timeout, so live chat processes go away soon.
+            .env("PONS_CHAT_IDLE_SECS", "4")
+            .env_remove("PONS_CHAT_LIVE")
+            .env_remove("PONS_APPROVAL_TIMEOUT_SECS")
+            .env_remove("PONS_LANE")
             .env_remove("PONS_CHAT")
             .env_remove("PONS_CLAUDE")
             .env_remove("PONS_ACTOR")
@@ -127,6 +128,18 @@ impl Env {
         let mut full = vec!["--json"];
         full.extend_from_slice(args);
         serde_json::from_str(&self.ok(&full)).unwrap()
+    }
+
+    /// How many `claude` processes ran.
+    fn processes(&self) -> usize {
+        std::fs::read_dir(&self.out)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("args-") && name.ends_with(".txt")
+            })
+            .count()
     }
 
     fn args(&self, n: usize) -> Vec<String> {
@@ -213,12 +226,22 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     assert_eq!(env.arg_after(0, "--model").as_deref(), Some("haiku"));
     assert_eq!(
         env.arg_after(0, "--permission-mode").as_deref(),
-        Some("dontAsk")
+        Some("default")
+    );
+    assert_eq!(
+        env.arg_after(0, "--permission-prompt-tool").as_deref(),
+        Some("mcp__pons__pons_permission_prompt")
     );
     assert_eq!(
         env.arg_after(0, "--output-format").as_deref(),
         Some("stream-json")
     );
+    // A live process: messages go in on stdin and come back when taken in.
+    assert_eq!(
+        env.arg_after(0, "--input-format").as_deref(),
+        Some("stream-json")
+    );
+    assert!(env.args(0).contains(&"--replay-user-messages".to_owned()));
     let args = env.args(0);
     assert!(args.contains(&"-p".to_owned()));
     assert!(args.contains(&"--strict-mcp-config".to_owned()));
@@ -234,23 +257,28 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     assert_eq!(server["env"]["PONS_THREAD"], "pons:chat/repo");
     let settings: Value = serde_json::from_str(&env.arg_after(0, "--settings").unwrap()).unwrap();
     let deny = settings["permissions"]["deny"].as_array().unwrap();
-    assert!(deny.contains(&json!("Bash")));
+    assert!(!deny.contains(&json!("Bash")), "Bash asks a person");
     assert!(deny.contains(&json!("mcp__pons__pons_chat_send")));
+    assert!(deny.contains(&json!("mcp__pons__pons_chat_answer")));
 
     let status = env.json(&["chat", "status"]);
     assert_eq!(status["session_id"], session.as_str());
     assert_eq!(status["running"], false);
     assert_eq!(status["turns"], 1);
 
-    // The second turn resumes the session, with the same model.
+    // The second turn continues the session (in the same live process, or
+    // a resumed one if it went idle), with the same model. Its cost is its
+    // own, not the process's running total.
     let text = env.ok(&["chat", "send", "and again", "--wait"]);
     assert!(text.contains("— turn 2 started"), "{text}");
     assert!(text.contains("→ pons_lanes"), "{text}");
     assert!(text.contains("— turn 2 finished: est. $0.01"), "{text}");
     assert_eq!(env.prompt(1), "and again");
-    assert_eq!(env.arg_after(1, "--resume"), Some(session.clone()));
-    assert!(env.arg_after(1, "--session-id").is_none());
-    assert_eq!(env.arg_after(1, "--model").as_deref(), Some("haiku"));
+    if env.processes() > 1 {
+        assert_eq!(env.arg_after(1, "--resume"), Some(session.clone()));
+        assert!(env.arg_after(1, "--session-id").is_none());
+        assert_eq!(env.arg_after(1, "--model").as_deref(), Some("haiku"));
+    }
 
     // `log --since` is a cursor; the text log renders the conversation.
     let since = env.json(&["chat", "log", "--since", "8"]);
@@ -270,13 +298,79 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     assert_eq!(cost["by_agent"][0]["key"], "main-chat@claude-fake");
     assert!((cost["total"]["cost_usd"].as_f64().unwrap() - 0.02).abs() < 1e-9);
 
-    // Reset: a new session next time, old transcript archived.
+    // Reset: a new session next time (a new process), old transcript archived.
     env.ok(&["chat", "reset"]);
     assert_eq!(kinds(&env.entries()), ["notice"]);
+    assert_eq!(env.json(&["chat", "status"])["live"], false);
     env.ok(&["chat", "send", "fresh start", "--wait"]);
-    let new_session = env.arg_after(2, "--session-id").expect("new session");
+    let last = env.processes() - 1;
+    let new_session = env.arg_after(last, "--session-id").expect("new session");
     assert_ne!(new_session, session);
     assert!(env.prompt(2).starts_with("# Briefing"));
+}
+
+#[test]
+fn an_idle_live_process_exits_and_the_next_message_resumes() {
+    let env = Env::new();
+    let send = |text: &str| {
+        let out = env
+            .command()
+            .args(["chat", "send", text, "--wait"])
+            .env("PONS_CHAT_IDLE_SECS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    send("first");
+    let session = env.arg_after(0, "--session-id").unwrap();
+    env.wait_until("the idle process to exit", |s| s["live"] == false);
+    send("second");
+    assert_eq!(env.processes(), 2);
+    assert_eq!(env.arg_after(1, "--resume"), Some(session));
+    assert_eq!(env.prompt(1), "second");
+    let entries = env.entries();
+    let start = entries
+        .iter()
+        .find(|e| e["kind"] == "turn_start" && e["turn"] == 2)
+        .unwrap();
+    assert_eq!(start["resumed"], true);
+}
+
+#[test]
+fn per_turn_processes_without_live_mode() {
+    let env = Env::new();
+    let send = |text: &str| {
+        let out = env
+            .command()
+            .args(["chat", "send", text, "--wait"])
+            .env("PONS_CHAT_LIVE", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    send("one");
+    let text = send("two");
+    assert!(text.contains("— turn 2 finished: est. $0.01"), "{text}");
+    assert_eq!(env.processes(), 2, "a process per turn");
+    assert!(env.arg_after(0, "--input-format").is_none());
+    assert_eq!(env.prompt(1), "two");
+    assert_eq!(
+        env.arg_after(1, "--resume"),
+        env.arg_after(0, "--session-id")
+    );
+    assert_eq!(
+        env.arg_after(1, "--permission-prompt-tool").as_deref(),
+        Some("mcp__pons__pons_permission_prompt")
+    );
 }
 
 #[test]
@@ -314,8 +408,10 @@ fn end_settles_archives_and_briefs_the_next_session() {
 
     let text = env.ok(&["chat", "end", "--wait"]);
     assert!(text.contains("— turn 2 finished"), "{text}");
-    // The settle turn resumed the session and was told what to do.
-    assert_eq!(env.arg_after(1, "--resume"), Some(session.clone()));
+    // The settle turn continued the session and was told what to do.
+    if env.processes() > 1 {
+        assert_eq!(env.arg_after(1, "--resume"), Some(session.clone()));
+    }
     let settle = env.prompt(1);
     assert!(
         settle.contains("Settle the lanes this session owns"),
@@ -326,6 +422,7 @@ fn end_settles_archives_and_briefs_the_next_session() {
     assert_eq!(status["session"], 2);
     assert_eq!(status["ending"], false);
     assert_eq!(status["session_id"], Value::Null);
+    assert_eq!(status["live"], false, "the session's process is closed");
 
     let sessions = env.json(&["chat", "sessions"]);
     let list = sessions.as_array().unwrap();
@@ -356,7 +453,11 @@ fn end_settles_archives_and_briefs_the_next_session() {
     let prompt = env.prompt(2);
     assert!(prompt.contains("Last session's summary"), "{prompt}");
     assert!(prompt.ends_with("what's next?"), "{prompt}");
-    assert_ne!(env.arg_after(2, "--session-id"), Some(session));
+    let last = env.processes() - 1;
+    assert!(last >= 1, "a new session is a new process");
+    let fresh = env.arg_after(last, "--session-id");
+    assert!(fresh.is_some());
+    assert_ne!(fresh, Some(session));
 
     assert!(
         !env.run(&["chat", "delete", "2"]).status.success(),
@@ -367,7 +468,7 @@ fn end_settles_archives_and_briefs_the_next_session() {
 }
 
 #[test]
-fn messages_queue_behind_a_turn_and_stop_kills_it() {
+fn messages_reach_a_live_turn_and_stop_interrupts_it() {
     let env = Env::new();
     let slow = env.json(&["chat", "send", "SLOW: take your time"]);
     assert_eq!(slow["queued"], false);
@@ -386,10 +487,16 @@ fn messages_queue_behind_a_turn_and_stop_kills_it() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // Both are written to the live process right away, but it hasn't taken
+    // them in yet (the turn is between steps): still queued.
+    env.wait_until("both messages to be written", |s| {
+        s["queue"][0]["sent"].is_string() && s["queue"][1]["sent"].is_string()
+    });
     let stopped = env.json(&["chat", "stop"]);
     assert_eq!(stopped["queued"], 2, "queued messages are kept");
 
-    // The queued messages then run together as one turn.
+    // The interrupt ends the turn; the waiting messages then run as the
+    // next turn, in the same process.
     env.wait_until("the queued turn to finish", |s| {
         s["running"] == false && s["queued"] == 0 && s["turns"] == 2
     });
@@ -400,22 +507,57 @@ fn messages_queue_behind_a_turn_and_stop_kills_it() {
     assert_eq!(ends[0]["turn"], 1);
     assert_eq!(ends[1]["stopped"], false);
     assert_eq!(ends[1]["exit_code"], 0);
-    let start = entries
+    // Turn 2 answers both: it started with one and took in the other.
+    let answered: Vec<Value> = entries
         .iter()
-        .find(|e| e["kind"] == "turn_start" && e["turn"] == 2)
-        .unwrap();
-    assert_eq!(start["messages"], json!([two["id"], three["id"]]));
-    let prompt = env.prompt(1);
+        .filter(|e| (e["kind"] == "turn_start" || e["kind"] == "turn_input") && e["turn"] == 2)
+        .flat_map(|e| e["messages"].as_array().unwrap().clone())
+        .collect();
+    assert_eq!(answered, vec![two["id"].clone(), three["id"].clone()]);
+    // One message each, or both merged if they were written together.
+    let prompts = (1..)
+        .map_while(|m| std::fs::read_to_string(env.out.join(format!("prompt-{m}.txt"))).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        prompt.contains("1. second") && prompt.contains("2. third"),
-        "{prompt}"
+        prompts.contains("second") && prompts.contains("third"),
+        "{prompts}"
     );
-    // The stopped turn had already started the session (its init came
-    // before the stop), so the next turn resumes it.
-    assert_eq!(
-        env.arg_after(1, "--resume"),
-        env.arg_after(0, "--session-id")
-    );
+    assert_eq!(env.processes(), 1, "stopping doesn't end the process");
+}
+
+#[test]
+fn a_message_sent_mid_turn_joins_it() {
+    let env = Env::new();
+    let out = env
+        .command()
+        .args(["--json", "chat", "send", "SLOW: take your time"])
+        .env("FAKE_SLOW_SECS", "3")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    for _ in 0..100 {
+        if env.entries().iter().any(|e| e["text"] == "thinking slowly") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The fake takes it in at the turn's next step, after its wait.
+    let later = env.json(&["chat", "send", "one more thing"]);
+    let status = env.wait_until("the turn to finish", |s| {
+        s["running"] == false && s["queued"] == 0
+    });
+    assert_eq!(status["turns"], 1, "no second turn");
+    let entries = env.entries();
+    let input = entries
+        .iter()
+        .find(|e| e["kind"] == "turn_input")
+        .expect("the message joined the running turn");
+    assert_eq!(input["turn"], 1);
+    assert_eq!(input["messages"], json!([later["id"]]));
+    assert_eq!(env.prompt(1), "one more thing");
+    let text = env.ok(&["chat", "log"]);
+    assert!(text.contains("took in message"), "{text}");
 }
 
 #[test]
@@ -542,4 +684,217 @@ impl Mcp {
             .to_owned();
         (is_error, text)
     }
+}
+
+/// `pons mcp` with extra environment (e.g. `PONS_CHAT` to be the chat's).
+fn start_mcp(env: &Env, vars: &[(&str, &str)]) -> (std::process::Child, Mcp) {
+    let mut cmd = env.command();
+    cmd.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut mcp = Mcp {
+        stdin: child.stdin.take().unwrap(),
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        next_id: 1,
+    };
+    mcp.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } }),
+    );
+    mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    (child, mcp)
+}
+
+/// Call the permission prompt tool and parse Claude Code's expected reply.
+fn prompt(mcp: &mut Mcp, tool: &str, input: Value) -> Value {
+    let (is_error, text) = mcp.call_tool(
+        "pons_permission_prompt",
+        json!({ "tool_name": tool, "input": input, "tool_use_id": "toolu_x" }),
+    );
+    assert!(!is_error, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn approvals_round_trip_through_the_permission_prompt_tool() {
+    let env = Env::new();
+    let root = env.root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+
+    // The policy answers at once: reads and lane work allowed, the main
+    // checkout and approving denied.
+    let reply = prompt(&mut mcp, "Read", json!({ "file_path": "/etc/hosts" }));
+    assert_eq!(reply["behavior"], "allow");
+    assert_eq!(reply["updatedInput"]["file_path"], "/etc/hosts");
+    let reply = prompt(&mut mcp, "mcp__pons__pons_lane_new", json!({ "name": "x" }));
+    assert_eq!(reply["behavior"], "allow");
+    let main = env.root.join("README.md").to_string_lossy().into_owned();
+    let reply = prompt(
+        &mut mcp,
+        "Write",
+        json!({ "file_path": main, "content": "x" }),
+    );
+    assert_eq!(reply["behavior"], "deny");
+    assert!(reply["message"].as_str().unwrap().contains("main checkout"));
+    let reply = prompt(&mut mcp, "mcp__pons__pons_chat_answer", json!({ "id": 1 }));
+    assert_eq!(reply["behavior"], "deny");
+    assert!(
+        env.json(&["chat", "approvals"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Anything else waits for a person. Answer it from another thread
+    // while the tool call blocks.
+    let answer = |args: &'static [&'static str]| {
+        let mut cmd = env.command();
+        cmd.args(args);
+        std::thread::spawn(move || {
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(100));
+                let out = cmd.output().unwrap();
+                if out.status.success() {
+                    return String::from_utf8_lossy(&out.stdout).into_owned();
+                }
+            }
+            panic!("never answered");
+        })
+    };
+    let answering = answer(&["chat", "answer", "1", "allow", "--always"]);
+    let reply = prompt(&mut mcp, "Bash", json!({ "command": "cargo test" }));
+    assert_eq!(reply["behavior"], "allow", "{reply}");
+    assert_eq!(reply["updatedInput"]["command"], "cargo test");
+    assert!(answering.join().unwrap().contains("Allowed approval 1"));
+    // "Always" allows Bash for the chat from now on, without asking.
+    let reply = prompt(&mut mcp, "Bash", json!({ "command": "ls" }));
+    assert_eq!(reply["behavior"], "allow");
+
+    // A denial comes back with the person's note.
+    let denying = answer(&["chat", "answer", "2", "deny", "-m", "not today"]);
+    let reply = prompt(
+        &mut mcp,
+        "WebFetch",
+        json!({ "url": "https://example.com" }),
+    );
+    assert_eq!(reply["behavior"], "deny");
+    assert!(reply["message"].as_str().unwrap().contains("not today"));
+    denying.join().unwrap();
+
+    // Both are in the transcript and the history.
+    let entries = env.entries();
+    let requests: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["kind"] == "approval_request")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["tool"], "Bash");
+    assert_eq!(requests[0]["requester"], "chat");
+    assert_eq!(requests[0]["summary"], "run `cargo test`");
+    let answers: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["kind"] == "approval_answer")
+        .collect();
+    assert_eq!(answers[0]["status"], "allowed");
+    assert_eq!(answers[0]["always"], true);
+    assert!(answers[0]["by"].as_str().unwrap().starts_with("human:"));
+    assert_eq!(answers[1]["status"], "denied");
+    let all = env.json(&["chat", "approvals", "--all"]);
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert!(
+        env.ok(&["chat", "log"])
+            .contains("approval 1 allowed (always)")
+    );
+
+    // Answered approvals can't be answered again; agents can't answer.
+    assert!(!env.run(&["chat", "answer", "1", "deny"]).status.success());
+    let out = env
+        .command()
+        .args(["chat", "answer", "1", "allow"])
+        .env("PONS_ACTOR", "agent:claude@x")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only a person"));
+    // The chat's own MCP server can't answer either.
+    let (is_error, text) = mcp.call_tool("pons_chat_answer", json!({ "id": 1, "answer": "allow" }));
+    assert!(is_error && text.contains("a person answers"), "{text}");
+    child.kill().unwrap();
+
+    // Nobody answers in time: denied, and the approval reads as expired.
+    let (mut child, mut mcp) = start_mcp(
+        &env,
+        &[("PONS_CHAT", &root), ("PONS_APPROVAL_TIMEOUT_SECS", "0.5")],
+    );
+    let reply = prompt(&mut mcp, "WebSearch", json!({ "query": "pons" }));
+    assert_eq!(reply["behavior"], "deny");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap()
+            .contains("Nobody approved")
+    );
+    let last = env.json(&["chat", "approvals", "--all"]);
+    assert_eq!(
+        last.as_array().unwrap().last().unwrap()["status"],
+        "expired"
+    );
+    child.kill().unwrap();
+
+    // Outside a chat turn or agent run, the prompt tool refuses.
+    let (mut child, mut mcp) = start_mcp(&env, &[]);
+    let (is_error, text) = mcp.call_tool(
+        "pons_permission_prompt",
+        json!({ "tool_name": "Bash", "input": {} }),
+    );
+    assert!(is_error && text.contains("only for Pons chat"), "{text}");
+    // A person's app can answer over MCP (none pending now).
+    let (is_error, text) = mcp.call_tool("pons_chat_answer", json!({ "id": 1, "answer": "allow" }));
+    assert!(is_error && text.contains("already"), "{text}");
+    let (is_error, text) = mcp.call_tool("pons_chat_approvals", json!({ "all": true }));
+    assert!(!is_error, "{text}");
+    child.kill().unwrap();
+}
+
+#[test]
+fn lane_agents_ask_through_pons() {
+    let env = Env::new();
+    env.ok(&["lane", "new", "api", "--intent", "API work"]);
+    let lanes = env.root.parent().unwrap().join("lanes");
+    let lane_path = std::fs::canonicalize(lanes.join("api")).unwrap();
+    let root = env.root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_LANE", "api"), ("PONS_AGENT_REPO", &root)]);
+    // Its own lane: allowed. The main checkout: denied. Bash: asks, and the
+    // request names the lane.
+    let inside = lane_path.join("src/a.rs").to_string_lossy().into_owned();
+    let reply = prompt(&mut mcp, "Edit", json!({ "file_path": inside }));
+    assert_eq!(reply["behavior"], "allow", "{reply}");
+    let main = env.root.join("src/a.rs").to_string_lossy().into_owned();
+    let reply = prompt(&mut mcp, "Edit", json!({ "file_path": main }));
+    assert_eq!(reply["behavior"], "deny");
+    let mut cmd = env.command();
+    cmd.args(["chat", "answer", "1", "allow"]);
+    let answering = std::thread::spawn(move || {
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            if cmd.output().unwrap().status.success() {
+                return;
+            }
+        }
+        panic!("never answered");
+    });
+    let reply = prompt(&mut mcp, "Bash", json!({ "command": "npm install" }));
+    assert_eq!(reply["behavior"], "allow");
+    answering.join().unwrap();
+    let approval = &env.json(&["chat", "approvals", "--all"])[0];
+    assert_eq!(approval["requester"], "agent");
+    assert_eq!(approval["lane"], "api");
+    let text = env.ok(&["chat", "log"]);
+    assert!(
+        text.contains("agent in api wants to run `npm install`"),
+        "{text}"
+    );
+    child.kill().unwrap();
 }

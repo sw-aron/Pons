@@ -294,6 +294,13 @@ impl Remote {
         if matches!(envelope.request, Request::Init { .. }) {
             return error(StatusCode::FORBIDDEN, "init runs only on the host");
         }
+        // Approval requests come from runs on this machine (`pons mcp`).
+        if matches!(envelope.request, Request::ChatApprovalRequest { .. }) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "approval requests come only from runs on the host",
+            );
+        }
         let root = if envelope.request == Request::Ping {
             None
         } else {
@@ -321,10 +328,20 @@ impl Remote {
         {
             return error(StatusCode::FORBIDDEN, &why);
         }
+        // Answering an approval for a landing that changes protected paths
+        // is approving it: that needs `approve` (owner), like `pons approve`.
+        if let (Request::ChatAnswer { answer }, Some(root)) = (&envelope.request, root.as_deref())
+            && pons_api::chat::approvals::get(root, answer.id)
+                .is_some_and(|a| a.category == "protected_paths")
+            && let Err(response) = authorize(caller, Some(root), Action::Approve)
+        {
+            return response;
+        }
         // Over remote, the human is the authenticated principal (the Access
         // email, else the token's device name), not whatever the client claims.
         match &mut envelope.request {
             Request::Approve { actor, .. } => *actor = caller.human(),
+            Request::ChatAnswer { answer } => answer.by = Some(caller.human()),
             Request::LaneNew { actor, .. } => caller.human_unless_agent(actor),
             Request::Note {
                 actor: Some(actor), ..

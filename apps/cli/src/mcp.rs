@@ -177,6 +177,41 @@ pub struct ChatStopArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatApprovalsArgs {
+    /// true also lists recently answered, expired and cancelled approvals.
+    pub all: Option<bool>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatAnswerArgs {
+    /// The approval's id (from pons_chat_approvals or the transcript).
+    pub id: u64,
+    /// "allow" or "deny".
+    pub answer: String,
+    /// With allow: also allow this tool from now on (for the chat's session, or the agent's lane).
+    pub always: Option<bool>,
+    /// A note for the run (e.g. why it was denied).
+    pub message: Option<String>,
+    /// The person answering as human:<name>. Defaults to the local user.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PermissionPromptArgs {
+    /// The tool Claude Code wants to use.
+    pub tool_name: String,
+    /// The tool's input.
+    #[serde(default)]
+    pub input: serde_json::Value,
+    /// Claude Code's id for the tool use.
+    pub tool_use_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatSessionArgs {
     /// The session number (from pons_chat_sessions).
     pub id: u64,
@@ -980,6 +1015,10 @@ If the repo requires checks, landing without passing checks is refused."
         Parameters(args): Parameters<LandArgs>,
     ) -> Result<CallToolResult, McpError> {
         let allow_secrets = args.allow_secrets.unwrap_or_default();
+        // Called by a chat turn or agent, Pons's own approvals (protected
+        // paths, secrets) ask a person in the chat and land on "allow".
+        let run = pons_api::chat::approvals::RunContext::from_env(&self.default_repo);
+        let lane = args.lane.clone();
         if args.test == Some(true) {
             let repo = self.repo(args.repo);
             let options = pons_api::FixOptions {
@@ -987,19 +1026,41 @@ If the repo requires checks, landing without passing checks is refused."
                 model: args.model,
             };
             let fix = (args.fix == Some(true)).then_some(&options);
-            let result = pons_api::land_tested_with(&repo, &args.lane, &allow_secrets, fix).await;
+            let result = pons_api::chat::approvals::land_with_approvals(
+                run.as_ref(),
+                &lane,
+                allow_secrets,
+                |allow| {
+                    let repo = repo.clone();
+                    let lane = lane.clone();
+                    async move { pons_api::land_tested_with(&repo, &lane, &allow, fix).await }
+                },
+            )
+            .await;
             if let Ok(Some(landed)) = result.as_ref().map(|r| r.land.as_ref()) {
                 let _ = pons_api::sync_landed_issue(&repo, landed).await;
             }
             return Self::reply(result);
         }
         let repo = self.repo(args.repo);
-        let result = dispatch(
-            &repo,
-            Request::Land {
-                lane: args.lane,
-                allow_secrets,
-                set: None,
+        let result = pons_api::chat::approvals::land_with_approvals(
+            run.as_ref(),
+            &lane,
+            allow_secrets,
+            |allow_secrets| {
+                let repo = repo.clone();
+                let lane = lane.clone();
+                async move {
+                    dispatch(
+                        &repo,
+                        Request::Land {
+                            lane,
+                            allow_secrets,
+                            set: None,
+                        },
+                    )
+                    .await
+                }
             },
         )
         .await;
@@ -1795,6 +1856,101 @@ queued, session_id, archived, can_send). Use since (a seq) with wait_ms to wait 
             .wait_ms
             .map(|ms| std::time::Duration::from_millis(ms.min(pons_api::AGENT_CHAT_MAX_WAIT_MS)));
         Self::reply(pons_api::agent_chat_log(&repo, &args.lane, args.since, args.limit, wait).await)
+    }
+
+    /// Chat turns ($PONS_CHAT) and Pons lane agents ($PONS_LANE) run this
+    /// server; no run answers approvals (its own or anyone's).
+    fn refuse_in_runs(tool: &str) -> Option<CallToolResult> {
+        pons_api::chat::approvals::RunContext::from_env(Path::new(".")).map(|_| {
+            CallToolResult::error(vec![ContentBlock::text(format!(
+                "{tool} isn't available to the main chat or agents; a person answers approvals"
+            ))])
+        })
+    }
+
+    #[tool(
+        description = "Approvals waiting for a person: permission requests from the main chat's turns and lane agents \
+(e.g. a Bash command, a web fetch, landing), and Pons's own (a landing that changes protected paths or adds what look \
+like secrets). Each has an id, the tool, its input, a summary and who asked. all=true includes recently answered ones."
+    )]
+    async fn pons_chat_approvals(
+        &self,
+        Parameters(args): Parameters<ChatApprovalsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::ChatApprovals {
+                all: args.all.unwrap_or(false),
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Answer an approval as a PERSON: allow or deny (always=true with allow also allows the tool from now on, \
+for the chat's session or the agent's lane). The waiting run continues at once. Only for apps acting on a human's click; \
+refused for the main chat and agents."
+    )]
+    async fn pons_chat_answer(
+        &self,
+        Parameters(args): Parameters<ChatAnswerArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_in_runs("pons_chat_answer") {
+            return Ok(refused);
+        }
+        let allow = match args.answer.trim().to_lowercase().as_str() {
+            "allow" | "yes" | "approve" => true,
+            "deny" | "no" | "reject" => false,
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("answer must be allow or deny, not {other:?}"),
+                    None,
+                ));
+            }
+        };
+        // The server's own identity wins (an agent harness sets it).
+        let by = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty())
+            .or(args.actor);
+        self.run(
+            args.repo,
+            Request::ChatAnswer {
+                answer: pons_api::ApprovalAnswer {
+                    id: args.id,
+                    allow,
+                    always: args.always.unwrap_or(false),
+                    message: args.message,
+                    by,
+                },
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Claude Code's permission prompt for Pons chat turns and lane agents (--permission-prompt-tool); \
+not for calling directly. Applies the Pons policy and, when it says ask, waits for a person's answer in the chat."
+    )]
+    async fn pons_permission_prompt(
+        &self,
+        Parameters(args): Parameters<PermissionPromptArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(ctx) = pons_api::chat::approvals::RunContext::from_env(&self.default_repo) else {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "pons_permission_prompt is only for Pons chat turns and agent runs",
+            )]));
+        };
+        let reply = pons_api::chat::approvals::permission_prompt(
+            &ctx,
+            &args.tool_name,
+            &args.input,
+            args.tool_use_id,
+        )
+        .await;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            reply.to_string(),
+        )]))
     }
 
     /// The repo's main chat runs this server with $PONS_CHAT set; it must not

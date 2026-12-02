@@ -1,0 +1,109 @@
+#!/bin/sh
+# Fake Claude Code for the chat tests. Per process: args-<n>.txt (one
+# argument per line) and key-<n>.txt; per message: prompt-<m>.txt. With
+# `--input-format stream-json` it reads stream-json user messages until end
+# of input: each is echoed back (replayed) when taken in, a message arriving
+# mid-turn joins the turn at its next step, an `interrupt` control request
+# ends the turn (queued messages then run). Otherwise it reads one prompt
+# from stdin. A prompt with SLOW waits mid-turn ($FAKE_SLOW_SECS, else 30s).
+n=$(ls "$FAKE_OUT" | grep -c '^args-')
+for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
+echo "${ANTHROPIC_API_KEY:-unset}" > "$FAKE_OUT/key-$n.txt"
+mv "$FAKE_OUT/args-$n.tmp" "$FAKE_OUT/args-$n.txt"
+session=""; prev=""; live=""
+for a; do
+  case "$prev" in --session-id|--resume) session="$a";; esac
+  if [ "$prev" = "--input-format" ] && [ "$a" = "stream-json" ]; then live=1; fi
+  prev="$a"
+done
+record() {
+  m=$(ls "$FAKE_OUT" | grep -c '^prompt-')
+  printf '%s' "$1" > "$FAKE_OUT/prompt-$m.tmp"
+  mv "$FAKE_OUT/prompt-$m.tmp" "$FAKE_OUT/prompt-$m.txt"
+}
+init() {
+  echo '{"type":"system","subtype":"init","cwd":"'"$PWD"'","session_id":"'"$session"'","model":"claude-fake","permissionMode":"default"}'
+}
+slow() {
+  case "$1" in *SLOW*)
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"thinking slowly"}]},"parent_tool_use_id":null}'
+    sleep "${FAKE_SLOW_SECS:-30}";;
+  esac
+}
+tools() {
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"on it"},{"type":"tool_use","id":"toolu_1","name":"mcp__pons__pons_lanes","input":{}}]},"parent_tool_use_id":null}'
+  echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"[]"}]},"parent_tool_use_id":null}'
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]},"parent_tool_use_id":null}'
+}
+result() {
+  echo '{"type":"result","subtype":"'"$1"'","is_error":false,"duration_ms":10,"num_turns":2,"result":"done","session_id":"'"$session"'","total_cost_usd":'"$2"',"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}'
+}
+if [ -z "$live" ]; then
+  prompt=$(cat); record "$prompt"; init; slow "$prompt"; tools; result success 0.01
+  exit 0
+fi
+
+# Live: a turn runs in the background so input keeps being read. The lock
+# keeps "is a turn running / what's pending" consistent between the two.
+q="$FAKE_OUT/pending-$n"
+busy="$FAKE_OUT/busy-$n"
+lk="$FAKE_OUT/lock-$n"
+count="$FAKE_OUT/turns-$n"
+echo 0 > "$count"
+tab=$(printf '\t')
+lock() { while ! mkdir "$lk" 2>/dev/null; do sleep 0.05; done; }
+unlock() { rmdir "$lk"; }
+cost() { k=$(( $(cat "$count") + 1 )); echo $k > "$count"; printf '0.%02d' "$k"; }
+# Replay and record each message in file $1; their text goes to $1.text.
+take_in() {
+  : > "$1.text"
+  while IFS="$tab" read -r u c; do
+    echo '{"type":"user","message":{"role":"user","content":"(replayed)"},"session_id":"'"$session"'","parent_tool_use_id":null,"uuid":"'"$u"'","isReplay":true}'
+    record "$c"
+    printf '%s\n' "$c" >> "$1.text"
+  done < "$1"
+}
+turn() {
+  batch="$1"
+  while :; do
+    init
+    take_in "$batch"
+    slow "$(cat "$batch.text")"
+    # Messages that came in meanwhile join this turn at its next step.
+    lock; joined=""; if [ -s "$q" ]; then mv "$q" "$batch.join"; joined=1; fi; unlock
+    [ -n "$joined" ] && take_in "$batch.join"
+    tools
+    result success "$(cost)"
+    # Anything later is the next turn.
+    lock
+    if [ -s "$q" ]; then mv "$q" "$batch"; unlock; else rm -f "$busy"; unlock; return; fi
+  done
+}
+start() { touch "$busy"; mv "$q" "$q.b"; turn "$q.b" 2>/dev/null & job=$!; }
+job=""
+while IFS= read -r line; do
+  case "$line" in
+    *'"control_request"'*)
+      rid=$(printf '%s\n' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$rid"'"}}'
+      lock
+      if [ -e "$busy" ]; then
+        pkill -P "$job" 2>/dev/null; kill "$job" 2>/dev/null; wait "$job" 2>/dev/null
+        rm -f "$busy"
+        echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":null}'
+        result error_during_execution "$(cost)"
+        if [ -s "$q" ]; then start; fi
+      fi
+      unlock
+      ;;
+    *'"type":"user"'*)
+      u=$(printf '%s\n' "$line" | sed 's/.*"uuid":"\([^"]*\)".*/\1/')
+      c=$(printf '%s\n' "$line" | sed 's/.*"content":"\(.*\)"}}$/\1/')
+      lock
+      printf '%s\t%s\n' "$u" "$c" >> "$q"
+      [ -e "$busy" ] || start
+      unlock
+      ;;
+  esac
+done
+wait

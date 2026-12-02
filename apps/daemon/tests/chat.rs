@@ -1,7 +1,8 @@
 //! The main chat run by `ponsd`: turns stream as `chat` events on
-//! `/v1/events`, remote senders need maintainer, and a turn in progress plus
-//! the transcript survive the daemon restarting. Uses a fake `claude` on
-//! ponsd's PATH (no real model calls).
+//! `/v1/events`, remote senders need maintainer, and a live turn in progress
+//! plus the transcript survive the daemon restarting (the new daemon
+//! reattaches to the live process). Uses a fake `claude` on ponsd's PATH (no
+//! real model calls).
 //!
 //! One test per file on purpose: it points `$PONS_HOME` at a temp dir for
 //! this process (to create tokens and register the repo) and for ponsd.
@@ -18,29 +19,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
-/// Same fake as `apps/cli/tests/chat.rs`: records args and the stdin prompt,
-/// prints stream-json for the session it was given; SLOW waits 30s.
-const FAKE_CLAUDE: &str = r#"#!/bin/sh
-n=$(ls "$FAKE_OUT" | grep -c '^args-')
-for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
-cat > "$FAKE_OUT/prompt-$n.txt"
-mv "$FAKE_OUT/args-$n.tmp" "$FAKE_OUT/args-$n.txt"
-prompt=$(cat "$FAKE_OUT/prompt-$n.txt")
-session=""
-prev=""
-for a; do
-  case "$prev" in --session-id|--resume) session="$a";; esac
-  prev="$a"
-done
-echo '{"type":"system","subtype":"init","session_id":"'"$session"'","model":"claude-fake"}'
-case "$prompt" in *SLOW*)
-  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"thinking slowly"}]},"parent_tool_use_id":null}'
-  sleep 30;;
-esac
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"on it"},{"type":"tool_use","id":"toolu_1","name":"mcp__pons__pons_lanes","input":{}}]},"parent_tool_use_id":null}'
-echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"[]"}]},"parent_tool_use_id":null}'
-echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":2,"result":"done","session_id":"'"$session"'","total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":20}}'
-"#;
+/// The CLI tests' fake `claude` (live stream-json mode; SLOW waits 30s).
+const FAKE_CLAUDE: &str = include_str!("../../cli/tests/fixtures/fake_claude.sh");
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -69,6 +49,8 @@ impl Setup {
             .env("PONS_HOME", &self.home)
             .env("PATH", &self.path)
             .env("FAKE_OUT", &self.out)
+            .env("PONS_CHAT_IDLE_SECS", "20")
+            .env_remove("PONS_CHAT_LIVE")
             .env_remove("PONS_CLAUDE")
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -276,6 +258,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
             "assistant",
             "tool_call",
             "tool_result",
+            "assistant",
             "turn_end"
         ]
     );
@@ -345,9 +328,10 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
         1,
         "the new runner doesn't repeat entries"
     );
-    assert_eq!(setup.arg_after(1, "--resume"), Some(session.clone()));
+    // The live process carried on through the restart: no new one.
+    assert!(!setup.out.join("args-1.txt").exists());
 
-    // Stop kills it; the new daemon records the end.
+    // Stop interrupts it; the new daemon records the end.
     let stopped = client
         .call(&root, Request::ChatStop { clear_queue: false })
         .await
@@ -374,8 +358,16 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
         e["kind"] == "turn_end" && e["turn"] == 3
     })
     .await;
-    assert_eq!(setup.arg_after(2, "--resume"), Some(session));
+    // Still the same process and session.
+    assert!(!setup.out.join("args-1.txt").exists());
+    assert_eq!(log["status"]["session_id"], session.as_str());
     let status = client.call(&root, Request::ChatStatus).await.unwrap();
     assert_eq!(status["running"], false);
     assert_eq!(status["turns"], 3);
+    assert_eq!(status["live"], true);
+
+    // Reset closes the live process (it belongs to the session).
+    client.call(&root, Request::ChatReset).await.unwrap();
+    let status = client.call(&root, Request::ChatStatus).await.unwrap();
+    assert_eq!(status["live"], false);
 }

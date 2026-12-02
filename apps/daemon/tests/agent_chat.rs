@@ -237,9 +237,11 @@ async fn lane_agent_follow_ups_through_ponsd() {
     );
 
     // It resumed the agent's session.
-    let resumed = (0..10).map(|n| args(&out, n)).any(|a| {
-        after(&a, "--resume") == Some(session.as_str()) && !a.contains(&"--mcp-config".to_owned())
-    });
+    // (The agent's session id differs from the main chat's; since #68 agent
+    // runs also get the pons MCP server for permission prompts.)
+    let resumed = (0..10)
+        .map(|n| args(&out, n))
+        .any(|a| after(&a, "--resume") == Some(session.as_str()));
     assert!(resumed, "a lane agent run resumed {session}");
     let read = json!({ "repo": root, "lane": "lane1", "since": id - 1 });
     let (code, body) = http(&addr, &admin.token, "/v1/op/agent_chat_log", &read).await;
