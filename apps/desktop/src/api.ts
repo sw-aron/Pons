@@ -394,6 +394,9 @@ export interface RepoEntry {
   path: string;
   name: string;
   added_at: number;
+  /** The git remote trunk syncs with; absent when the repo is local only. */
+  remote?: string;
+  remote_url?: string;
 }
 export interface AgentRun {
   repo: string;

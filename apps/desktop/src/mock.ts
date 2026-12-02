@@ -501,9 +501,9 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return true; // The sample list is fixed; the repo comes back on the next poll.
     case "repos":
       return [
-        { path: REPO, name: "demo", added_at: now },
+        { path: REPO, name: "demo", added_at: now, remote: "origin", remote_url: "git@github.com:you/demo.git" },
         { path: NO_REMOTE, name: "flowform", added_at: now },
-        { path: FORK, name: "demo", added_at: now },
+        { path: FORK, name: "demo", added_at: now, remote: "origin", remote_url: "git@github.com:you/demo.git" },
       ];
     case "daemon_status":
       return { running: true, socket: "~/.pons/ponsd.sock", info: { version: "0.1.0", repos: [REPO] } };

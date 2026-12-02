@@ -1520,7 +1520,13 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 repos
                     .iter()
-                    .map(|r| format!("{:<20} {}", r.name, r.path))
+                    .map(|r| {
+                        let tag = match &r.remote {
+                            Some(remote) => format!("(remote: {remote})"),
+                            None => "(local)".to_owned(),
+                        };
+                        format!("{:<20} {:<16} {}", r.entry.name, tag, r.entry.path)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n")
             })

@@ -1408,7 +1408,7 @@ over it yourself (fast, no model call)."
     }
 
     #[tool(
-        description = "List the repos this machine's Pons knows about, with their paths. Pass a path as the repo argument of other tools to work across projects."
+        description = "List the repos this machine's Pons knows about, with their paths and git remote (`remote`/`remote_url`; absent means local only). Pass a path as the repo argument of other tools to work across projects."
     )]
     async fn pons_repos(
         &self,

@@ -44,7 +44,7 @@ impl Batcher {
 
     /// Registered repos whose chat wants events.
     pub fn wanted_repos() -> Vec<PathBuf> {
-        pons_api::repos()
+        pons_api::registered_repos()
             .unwrap_or_default()
             .into_iter()
             .map(|r| PathBuf::from(r.path))
