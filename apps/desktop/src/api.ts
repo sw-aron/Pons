@@ -416,6 +416,8 @@ export interface AgentRun {
   recorded?: boolean;
   scope?: string[];
   secrets?: { name: string; version: number }[];
+  /** The Claude Code session it started or resumed (#67). */
+  session_id?: string | null;
 }
 export interface AgentLog extends AgentRun {
   output: string;
@@ -586,6 +588,31 @@ export interface ChatSent {
   status: ChatStatus;
 }
 
+// ---------- lane agent chats (#67) ----------
+// Shapes from pons_api::agent_chat. The status overlaps ChatStatus, so the
+// shared ChatPanel shows either.
+export interface AgentChatStatus extends ChatStatus {
+  lane: string;
+  agent: string;
+  run_id: string | null;
+  /** Read-only: the lane landed or was removed. */
+  archived: boolean;
+  archived_reason: string | null;
+  archived_at: number | null;
+  /** Follow-up messages are accepted (a Claude Code agent with a session, not archived). */
+  can_send: boolean;
+}
+export interface AgentChatLog {
+  entries: ChatEntry[];
+  status: AgentChatStatus;
+}
+export interface AgentSent {
+  id: number;
+  queued: boolean;
+  run: AgentRun | null;
+  status: AgentChatStatus;
+}
+
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 async function call<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -714,6 +741,12 @@ export const api = {
     }),
   agentLog: (repo: string, lane: string) => call<AgentLog>("agent_log", { repo, lane }),
   agentStop: (repo: string, lane: string) => call<AgentRun>("agent_stop", { repo, lane }),
+  // A lane agent's chat (#67); also MCP tools (pons_agent_send, pons_agent_chat_log).
+  agentChatLog: (repo: string, lane: string, opts: { since?: number; limit?: number; waitMs?: number } = {}) =>
+    call<AgentChatLog>("agent_chat_log", {
+      repo, lane, since: opts.since ?? null, limit: opts.limit ?? null, waitMs: opts.waitMs ?? null,
+    }),
+  agentSend: (repo: string, lane: string, text: string) => call<AgentSent>("agent_send", { repo, lane, text }),
 
   // The repo's main chat. Each is also an MCP tool (pons_chat_*).
   chatLog: (repo: string, opts: { since?: number; limit?: number; waitMs?: number } = {}) =>

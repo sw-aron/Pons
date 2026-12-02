@@ -135,7 +135,9 @@ fn agent_workflow_over_mcp() {
         [
             "pons_add_remote",
             "pons_adopt",
+            "pons_agent_chat_log",
             "pons_agent_log",
+            "pons_agent_send",
             "pons_agent_start",
             "pons_agent_stop",
             "pons_agents",

@@ -10,6 +10,7 @@
 //! Wire format: newline-delimited JSON. Each line from the client is an
 //! [`Envelope`]; each line back is a [`Reply`] with the same `id`.
 
+mod agent_chat;
 mod agents;
 mod ask;
 pub mod chat;
@@ -27,6 +28,10 @@ mod sets;
 
 use std::path::{Path, PathBuf};
 
+pub use agent_chat::{
+    AGENT_CHAT_MAX_WAIT_MS, AgentChatArchived, AgentChatLog, AgentChatStatus, AgentSendOptions,
+    AgentSent, agent_chat_dir, agent_chat_drain, agent_chat_log, agent_chat_status, agent_send,
+};
 pub use agents::{
     AgentLog, AgentRun, AgentStartOptions, agent_list, agent_log, agent_start, agent_start_scoped,
     agent_start_with, agent_stop, render_log,
@@ -712,6 +717,8 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             // A preview serving from the lane's directory goes with it.
             preview::forget_lane(repo.root(), &lane);
             repo.lane_remove(&lane).await.map_err(err)?;
+            // Its agent chat goes read-only with it (#67).
+            agent_chat::archive(repo.root(), &lane, "removed");
             json(serde_json::json!({ "removed": lane }))
         }
         Request::Snapshot { lane } => json(repo.snapshot(lane.as_deref()).await.map_err(err)?),
@@ -722,11 +729,13 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             set,
         } => {
             agents::sync_runs(repo);
-            json(
-                repo.land_with(&lane, &pons_engine::LandOptions { allow_secrets, set })
-                    .await
-                    .map_err(err)?,
-            )
+            let landed = repo
+                .land_with(&lane, &pons_engine::LandOptions { allow_secrets, set })
+                .await
+                .map_err(err)?;
+            // Its agent chat goes read-only once the lane lands (#67).
+            agent_chat::archive(repo.root(), &lane, "landed");
+            json(landed)
         }
         Request::Unland { lane, change_id } => {
             json(repo.unland(&lane, &change_id).await.map_err(err)?)

@@ -76,6 +76,10 @@ pub struct AgentRun {
     /// Whether injected values have been scrubbed from the finished raw log.
     #[serde(default)]
     pub scrubbed: bool,
+    /// The Claude Code session this run started (`--session-id`) or resumed
+    /// (`--resume`, a follow-up message; see `agent_chat`). None for codex.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 fn task_kind() -> String {
@@ -261,7 +265,7 @@ pub async fn agent_start_with(
         None => task.to_owned(),
     };
     let needs = crate::fix::trunk_project(repo).await.secrets.needs;
-    spawn(
+    let run = spawn(
         &view,
         &needs,
         SpawnSpec {
@@ -271,7 +275,11 @@ pub async fn agent_start_with(
             model: model.map(str::to_owned),
             kind: "task".to_owned(),
         },
-    )
+    )?;
+    // A new agent in the lane starts a new chat (an older one, from a lane
+    // of the same name, moves to history).
+    crate::agent_chat::started(&run, &body, true);
+    Ok(run)
 }
 
 /// The task text for an agent working on an issue.
@@ -320,7 +328,10 @@ pub(crate) async fn spawn_in_lane(
         .await?,
     )?;
     let needs = crate::fix::trunk_project(repo).await.secrets.needs;
-    spawn(&view, &needs, spec)
+    let task = spec.task.clone();
+    let run = spawn(&view, &needs, spec)?;
+    crate::agent_chat::started(&run, &task, false);
+    Ok(run)
 }
 
 /// The secrets an agent started by Pons gets: those granted to its actor
@@ -363,6 +374,18 @@ fn spawn(
     view: &pons_engine::LaneView,
     needs: &[String],
     spec: SpawnSpec,
+) -> Result<AgentRun, String> {
+    spawn_with(view, needs, spec, None)
+}
+
+/// [`spawn`], resuming Claude Code session `resume` when given: a follow-up
+/// message to a lane agent (see `agent_chat`). The prompt is then just the
+/// message; the lane instructions are already in the session.
+pub(crate) fn spawn_with(
+    view: &pons_engine::LaneView,
+    needs: &[String],
+    spec: SpawnSpec,
+    resume: Option<&str>,
 ) -> Result<AgentRun, String> {
     let lane = view.lane.name.as_str();
     let root = pons_engine::find_root(Path::new(&view.lane.path)).map_err(|e| e.to_string())?;
@@ -415,14 +438,35 @@ fn spawn(
         );
         argv.push(m.to_owned());
     }
+    // Claude Code: start a known session (so follow-ups can resume it at
+    // once), or resume one for a follow-up.
+    let session_id = match (spec.agent.as_str(), resume) {
+        ("claude", Some(id)) => {
+            argv.push("--resume".to_owned());
+            argv.push(id.to_owned());
+            Some(id.to_owned())
+        }
+        ("claude", None) => {
+            let id = crate::chat::new_session_id();
+            argv.push("--session-id".to_owned());
+            argv.push(id.clone());
+            Some(id)
+        }
+        (_, Some(_)) => return Err("only Claude Code agents can take follow-up messages".into()),
+        _ => None,
+    };
     if spec.agent == "claude" {
         argv.push("-p".to_owned());
     }
-    argv.push(format!(
-        "{}{}",
-        spec.prompt,
-        secrets_prompt(&injection, needs)
-    ));
+    if resume.is_some() {
+        argv.push(spec.prompt.clone());
+    } else {
+        argv.push(format!(
+            "{}{}",
+            spec.prompt,
+            secrets_prompt(&injection, needs)
+        ));
+    }
 
     // `sh` waits for the agent and writes its exit code, so status survives
     // this process exiting. Arguments pass through "$@" unquoted-safe.
@@ -477,6 +521,7 @@ fn spawn(
         scope,
         secrets: injection.refs(),
         scrubbed: false,
+        session_id,
     };
     write_state(&dir.join(format!("{key}.json")), &run)?;
     Ok(run)
@@ -767,7 +812,7 @@ pub fn agent_stop(repo: &Path, lane: &str) -> Result<AgentRun, String> {
 
 /// The current values of the secrets a run was given, for redaction. Values
 /// of removed secrets are gone (they were scrubbed from logs on removal).
-fn run_injection(run: &AgentRun) -> Result<Injection, String> {
+pub(crate) fn run_injection(run: &AgentRun) -> Result<Injection, String> {
     if run.secrets.is_empty() {
         return Ok(Injection::default());
     }

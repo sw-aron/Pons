@@ -569,7 +569,7 @@ Bind to localhost; the intended deployment is Cloudflare Tunnel to
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write). The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write). The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"; `{"type":"chat","event":"entry","repo","entry","ts"}` per main-chat transcript entry and `{"type":"chat","event":"status","repo","status","ts"}` when a turn starts or ends, for turns ponsd runs; see "Pons chat"), and a keep-alive comment every 15 s |
 
 HTTP status codes are for the transport (401 unauthenticated, 403 not
@@ -1287,6 +1287,77 @@ person's call. A remote sender is recorded as `human:<principal>`
 whatever `from` claims, unless it claims an `agent:`.
 `chat_events` is `read` with no fields; changing it is `agent-start` plus the
 same maintainer check (events start turns).
+
+### Lane agent chats (#67)
+
+Every lane agent Pons starts is also a chat: it has a transcript like the
+main chat's, and people (or the main chat) can send it follow-up messages that
+resume its Claude Code session in the same lane, to steer it or answer its
+questions.
+
+- **Session ids.** New Claude Code runs get `--session-id <uuid>` (so the
+  session is known at once and recorded as the run's `session_id`); the
+  `system`/`init` event confirms it.
+- **A follow-up is an agent run.** It goes through the same spawn path as
+  `pons agent start` (same cwd, permission mode, scope `--settings`, model,
+  secrets injection and `ANTHROPIC_API_KEY` stripping) plus `--resume
+  <session>`, with only the message as the prompt (the lane instructions are
+  already in the session); kind `followup`. So `pons agent list|log|stop`,
+  cost records against the lane's change (`pons cost`, estimated) and the
+  `agent_finished` notification (which wakes the main chat, #65) all work for
+  follow-ups unchanged. `pons agent log` shows the latest run.
+- **Queue.** One turn at a time. Messages sent while a turn runs are queued;
+  when it ends, everything queued runs as one follow-up turn (merged like the
+  main chat's: "N messages arrived while you were busy; …"). Stopping the
+  agent (`pons agent stop`) ends the turn as `stopped`; queued messages then
+  run.
+- **Transcript.** `~/.pons/agents/chats/<lane key>/`: `chat.json`
+  (`AgentChatState`: repo, lane, agent, model, `session_id`, `last_seq`,
+  `turns` (run id, kind, messages, session, lines read, ended), `queue`,
+  `cost_usd`, `total_tokens`, `archived {at, reason}`), `transcript.jsonl`
+  (the main chat's `ChatEntry` kinds: `user`, `turn_start`, `assistant`,
+  `tool_call`, `tool_result`, `stderr`, `turn_end`, `notice`), `lock`,
+  `runner.lock`, `worker.log`. Entries are parsed from the runs' raw logs
+  with the main chat's stream parser, with injected secret values redacted.
+  There's no daemon-side runner: whoever looks (`send`, `chat-log`, status)
+  brings the transcript up to date and starts a queued follow-up when the
+  agent is idle; `send` that queues also starts a detached
+  `pons agent worker <lane>` (hidden) that does so until nothing is queued
+  or running. `pons agent start` starts a new chat for the lane (an older
+  one, from a lane of the same name, moves to `chats/history/`); a fixer
+  started in the lane joins its chat as a new session. Runs from before
+  agent chats get a chat on first use. Codex runs get a transcript of
+  user/turn entries but can't take follow-ups.
+- **Lifetime follows the lane** (with #69's sessions in mind: an agent chat
+  belongs to its lane). Landing (`land`) or removing (`lane rm`) the lane
+  archives the chat: read-only, queued messages dropped (a notice says so),
+  further messages refused; a running turn still finishes into the
+  transcript. `send` also archives it if it finds the lane gone or no longer
+  open. Archiving is final: unlanding the lane doesn't reopen it; a new
+  `pons agent start` in a lane of that name starts a new chat.
+- **Who may send.** People and the main chat (`pons_agent_send` isn't one of
+  its self-tools). A lane agent may not message agents at all (its tools run
+  with `$PONS_LANE`, and `send` refuses a sender with a lane), so agents
+  can't loop by messaging themselves or each other.
+- **API** (library calls like `agent_start`, not socket requests):
+  `agent_send(repo, lane|run id, {text, from?, from_lane?})` → `{id, queued,
+  run?, status}`; `agent_chat_log(repo, lane, since?, limit?, wait?)` →
+  `{entries, status}` (`wait` ≤ 30 s long-polls); `agent_chat_status`.
+  `AgentChatStatus` overlaps `ChatStatus` (`running`, `turn`,
+  `turn_started_at`, `queued`, `queue`, `session_id`, `model`, `turns`,
+  `cost_usd`, `total_tokens`, `last_seq`) plus `lane`, `agent`, `run_id`,
+  `archived`, `archived_reason`, `archived_at`, `can_send`. CLI: `pons agent
+  send <lane> <message> [--wait]`, `pons agent chat-log <lane> [--since]
+  [--limit] [-f]`. MCP: `pons_agent_send`, `pons_agent_chat_log` (with
+  `since`/`wait_ms`). Remote: `/v1/op/agent_send` needs `agent-start` and,
+  like `agent_start`, what starting that agent needs (its kind and the lane's
+  scope: an unscoped agent needs maintainer); the sender is recorded as the
+  authenticated caller unless it claims an `agent:`. `/v1/op/agent_chat_log`
+  is a read. Tauri: `agent_send`, `agent_chat_log`.
+- **App.** The lane page shows the agent's chat under its run card, with the
+  same panel as the Chat tab (the shared `ChatPanel` component): transcript,
+  queued messages, Stop (stops the run), "est." costs. An archived chat, or
+  one that can't take follow-ups, shows a note instead of the composer.
 
 ### Pons events wake the chat (#65)
 
@@ -2203,3 +2274,4 @@ browser.
 | 2026-12-01 | Watched snapshots (#12): `ponsd` records every changed path per workspace from a raw notify watcher (its own debounce for auto-snapshots: quiet for `--debounce-ms`, at most ten periods) and hands them to jj-lib as fsmonitor changed files (`FsmonitorSettings::Test` via `replace_fsmonitor_settings`, behind `pons_engine::FsMonitor`), each as `<path>/.gitignore` so jj rescans the path's whole subtree (directory moves and deletions). Every snapshot of a watched workspace syncs with the watcher first by writing a cookie into `.jj` and waiting for its event, so changes made before a request are never missed. Full scans: first snapshot since watching, watcher errors, rescan notices, `.gitignore` or `.git/info/exclude` changes, more than 20k paths, a lost cookie, a failed snapshot, a working-copy tree the daemon's last snapshot didn't leave, and every 15 minutes in the background. The in-process CLI keeps full scans. |
 | 2026-12-02 | Pons chat engine (#64): one main chat per repo, each turn a short `claude -p --output-format stream-json` process (`--session-id` on the first turn, `--resume` after; prompt on stdin) with only this machine's `pons mcp` attached, rather than a long-lived Claude process or the stream-json input mode, so nothing runs between turns and a turn survives the CLI, the app and the daemon. State and an append-only JSONL transcript in `~/.pons/chat/<repo key>/` like agent runs (not in the repo's `.pons`, so nothing is committed or snapshotted). Queued messages merge into one follow-up turn; stop keeps the queue unless asked. Safe default without approvals: `dontAsk` with pons tools, reads and lanes-dir edits allowed and Bash/web/subagents, main-checkout edits and the chat's self-tools denied. ponsd runs turns and streams `chat` events; without it a detached `pons chat worker` does, and `chat_log wait_ms` long-polling gives every client live updates over the existing request/reply socket. Turns are recorded as agent `main-chat` runs on lane `(main chat)`. |
 | 2026-12-02 | Chat sessions (#69): `end` is a settle turn (land ready lanes, remove empty ones, handoff notes, a summary as its answer) followed by archiving to `sessions/<n>/`; `reset` stays as the hard version. A session's owned lanes are tracked from its own successful `pons_lane_new`/`pons_agent_start` calls, not provenance (the chat thread is shared across sessions and agent lanes carry the agent's thread). Fresh sessions get a briefing from Pons state prepended to the first prompt (it must stay in the resumed history; the system prompt is re-sent each turn). A context meter from the stream's per-message usage offers to end at 70%. Claude Code's `total_cost_usd` is labelled an estimated API-equivalent cost everywhere, and `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` are stripped from agent and chat processes unless `PONS_ALLOW_API_BILLING=1`, so a stray key can't turn subscription use into API charges. |
+| 2026-12-02 | Lane agent chats (#67): a follow-up message to a lane agent is a new agent run (kind `followup`) through the normal spawn path with `--resume <session>`, so cost, `agent log/stop`, notifications and main-chat events need nothing new; new Claude Code runs get `--session-id` so the session is known up front. The transcript is a separate store (`~/.pons/agents/chats/`) using the main chat's entry kinds and stream parser rather than generalizing `chat.rs` (kept additive while #68 reworks the main chat's process model), and it's brought up to date by whoever reads it plus a detached worker while messages queue, instead of a daemon runner. The chat is archived when its lane lands or is removed. Lane agents can't message agents at all, which rules out loops. |
