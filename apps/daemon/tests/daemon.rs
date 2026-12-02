@@ -268,6 +268,45 @@ async fn daemon_adopts_plain_git_commits() {
     assert_eq!(log[0]["intent"], "plain git edit");
 }
 
+/// A `git merge` in the main checkout reaches trunk as one landing with both parents.
+#[tokio::test]
+async fn daemon_adopts_plain_git_merges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fixture(tmp.path()).await;
+    let socket = tmp.path().join("ponsd.sock");
+    let mut daemon = Daemon::start(&socket).await;
+    let mut client = daemon.client().await;
+    client.call(&root, Request::Lanes).await.unwrap();
+    daemon.wait_for_log("serving").await;
+
+    let trunk = git(&root, &["rev-parse", "main"]);
+    git(&root, &["branch", "feature", "main"]);
+    git(&root, &["checkout", "--quiet", "feature"]);
+    std::fs::write(root.join("feature.txt"), "feature\n").unwrap();
+    git(&root, &["add", "feature.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "feature work"]);
+    let feature = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["checkout", "--quiet", "--detach", "main"]);
+    git(
+        &root,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "Merge feature",
+            "feature",
+        ],
+    );
+    daemon.wait_for_log("adopted 1 git commit").await;
+    assert_eq!(
+        git(&root, &["rev-list", "--parents", "-n1", "main"]),
+        format!("{} {trunk} {feature}", git(&root, &["rev-parse", "HEAD"]))
+    );
+    let log = client.call(&root, Request::Log { limit: 5 }).await.unwrap();
+    assert_eq!(log[0]["intent"], "Merge feature");
+}
+
 /// Undo and handoff notes are plain requests, so they work through ponsd
 /// (which keeps the repo open and watches the lane while files change).
 #[tokio::test]

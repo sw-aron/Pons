@@ -197,9 +197,19 @@ sync, new lane and land.
   business and are never adopted.
 - **Moving trunk with git itself** (`git pull` on a checked-out trunk) is
   picked up too.
+- **Merge commits** (`git merge feature`, `git pull` that merges, an octopus
+  merge, a merge whose conflicts the user resolved) are adopted like any other
+  commit, keeping all their parents. On an older trunk the merge is rebased
+  with trunk's line: the new trunk replaces its first parent and the merged
+  branches stay as its other parents (a branch trunk already contains is
+  dropped). The same holds when unpushed merges are rebased onto the remote
+  under git authority.
 
-Adopted commits are recorded as landings in lane `(git)` with their git
-author; commits fetched from the remote are recorded in lane `(remote)`.
+Trunk's history is its first-parent line. Adopted commits on it are recorded
+as landings in lane `(git)` with their git author; commits fetched from the
+remote are recorded in lane `(remote)`. A merge is one landing: the commits
+of the branch it merged come along as its second parent and aren't recorded
+separately (git still has them).
 
 ## Authority modes
 
@@ -1376,7 +1386,8 @@ ignore-aware or `fsmonitor`-backed watcher for very large repos.
     weekly against the Linux kernel by `.github/workflows/bench.yml`
 - Pull requests on GitHub instead of pushing trunk: `land_via = "pr"` and
   `pons publish` (squash merges, adopted back as the original landings).
-- Later: adopting merge commits, and a shared cache for builds that embed absolute
+- Adopting merge commits made with plain git (#13).
+- Later: a shared cache for builds that embed absolute
   paths (Cargo's `target/` mostly rebuilds in a new lane).
 
 **M5: agent controls, then remote and team.**
@@ -1676,3 +1687,4 @@ browser.
 | 2026-12-02 | Tours (#20, #22): spotlight tours anchored on `data-tour` attributes, opening the place each step needs and returning afterwards; seen state in the app config dir (`tours.json`), not the repo or `~/.pons`; what's-new content per version in `src/whatsnew/`, stacked newest first and never shown on a fresh install; "Add for me" runs only `claude mcp add --scope user pons -- pons mcp` or `codex mcp add pons -- pons mcp`, on a click, with output shown; app-only UI, so no MCP tools. The app version goes to 0.2.0 so the seeded entries (0.1.0, 0.2.0) split what shipped before and with the M5/M6 app work. |
 | 2026-12-01 | Notifications are derived by polling repo snapshots (`pons_core::notify::derive`, transitions only, a lane's first snapshot only records) rather than pushed, since agents, checks and queue runs run in other processes. Six kinds (agent finished, checks failed, lane ready, approval needed, landed, queue failed), each switchable in `~/.pons/notify.toml` (all on by default) via `pons notify` and MCP. The app shows them through `tauri-plugin-notification` (click opens the lane; nothing for what the person did in the app in the last 30 s); `ponsd` emits them on `/v1/events` only while someone listens. |
 | 2026-12-01 | Auto-update uses `tauri-plugin-updater` from the Rust side (check at launch and every 60 s, background download, toast with Restart/Later, `AppHandle::restart` instead of `tauri-plugin-process`, which only adds the same restart for JavaScript). The updater is off in debug builds and while the public key is the placeholder; no private key is ever committed. Releases: `release.yml` on `v*` tags, universal macOS via `tauri-action`, signed updater artifacts and `latest.json` on a non-draft GitHub release. |
+| 2026-12-02 | Merge commits made with plain git are adopted (#13). Trunk's history is its first-parent line: a merge is one landing, the branch it merged is not recorded as landings, and rebasing (onto a newer trunk, or onto the remote) moves only trunk's line, replacing the oldest moved commit's first parent and keeping a merge's other parents unless the new base contains them. jj rebases the merges themselves, so a user's conflict resolution is carried along. Adoption reads the main checkout's branch both before and after importing HEAD, so switching back from a feature branch mid-adoption can't adopt that branch onto trunk. |

@@ -350,3 +350,302 @@ async fn local_authority_keeps_the_remote_as_a_mirror_and_flipping_reconciles() 
     assert!(pushed.pushed);
     assert_eq!(f.origin_main(), pushed.commit_id);
 }
+
+// ---------- merge commits made with plain git ----------
+
+/// Commit `files` on a new branch `name` starting at `base`, then put the
+/// main checkout back on a detached `back`, as a user switching branches would.
+fn branch_with(root: &Path, name: &str, base: &str, files: &[(&str, &str)], back: &str) -> String {
+    git(root, &["checkout", "--quiet", "-b", name, base]);
+    for (file, text) in files {
+        std::fs::write(root.join(file), text).unwrap();
+        git(root, &["add", file]);
+        git(
+            root,
+            &["commit", "--quiet", "-m", &format!("{name}: {file}")],
+        );
+    }
+    let tip = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["checkout", "--quiet", "--detach", back]);
+    tip
+}
+
+fn parents(root: &Path, rev: &str) -> Vec<String> {
+    git(root, &["rev-list", "--parents", "-n1", rev])
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_merge_on_top_of_trunk_is_adopted_with_both_parents() {
+    let (f, repo) = fixture(false).await;
+    let trunk0 = git(&f.root, &["rev-parse", "main"]);
+    let open = repo.lane_new("open", "open work", me()).await.unwrap();
+    std::fs::write(Path::new(&open.lane.path).join("wip.txt"), "wip\n").unwrap();
+    let feature = branch_with(
+        &f.root,
+        "feature",
+        "main",
+        &[("f1.txt", "1\n"), ("f2.txt", "2\n")],
+        "main",
+    );
+    git(
+        &f.root,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "Merge feature",
+            "feature",
+        ],
+    );
+    let merge = git(&f.root, &["rev-parse", "HEAD"]);
+
+    let adopted = repo.adopt().await.unwrap();
+    assert!(adopted.pending.is_none(), "{adopted:?}");
+    assert!(!adopted.rebased);
+    assert_eq!(
+        adopted.adopted,
+        std::slice::from_ref(&merge),
+        "first parents only"
+    );
+    assert_eq!(adopted.trunk_commit_id, merge);
+    assert_eq!(git(&f.root, &["rev-parse", "main"]), merge);
+    assert_eq!(parents(&f.root, "main"), vec![trunk0, feature.clone()]);
+
+    // History shows the merge as one landing; the branch's commits ride along.
+    let log = repo.recent_landings(10).unwrap();
+    assert_eq!(log[0].commit_id, merge);
+    assert_eq!(log[0].lane, "(git)");
+    assert_eq!(log[0].intent, "Merge feature");
+    assert!(!log.iter().any(|l| l.commit_id == feature));
+    assert!(repo.adopt().await.unwrap().adopted.is_empty());
+
+    // Lanes open before the merge sync onto it; new landings go on top.
+    repo.sync(Some("open")).await.unwrap();
+    let lane_dir = Path::new(&open.lane.path);
+    assert!(lane_dir.join("f1.txt").is_file() && lane_dir.join("wip.txt").is_file());
+    let landed = repo.land("open").await.unwrap();
+    assert_eq!(parents(&f.root, &landed.commit_id), vec![merge]);
+}
+
+#[tokio::test]
+async fn a_merge_on_an_old_trunk_is_rebased_keeping_the_merged_branch() {
+    let (f, repo) = fixture(false).await;
+    let feature = branch_with(&f.root, "feature", "main", &[("f.txt", "f\n")], "main");
+    let landed = land_edit(&repo, "docs", "README.md", "# demo\n\nmore docs\n").await;
+    // The main checkout is still on the old trunk; merge there with plain git.
+    git(
+        &f.root,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "Merge feature",
+            "feature",
+        ],
+    );
+
+    let adopted = repo.adopt().await.unwrap();
+    assert!(adopted.pending.is_none(), "{adopted:?}");
+    assert!(adopted.rebased, "{adopted:?}");
+    assert_eq!(adopted.adopted.len(), 1, "{adopted:?}");
+    let main = git(&f.root, &["rev-parse", "main"]);
+    assert_eq!(adopted.trunk_commit_id, main);
+    assert_eq!(parents(&f.root, "main"), vec![landed.commit_id, feature]);
+    assert_eq!(
+        git(&f.root, &["log", "-1", "--format=%s", "main"]),
+        "Merge feature"
+    );
+    assert!(f.root.join("f.txt").is_file());
+    assert!(
+        std::fs::read_to_string(f.root.join("README.md"))
+            .unwrap()
+            .contains("more docs")
+    );
+    assert_eq!(git(&f.root, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test]
+async fn a_merge_whose_conflicts_the_user_resolved_is_adopted() {
+    let (f, repo) = fixture(false).await;
+    let feature = branch_with(
+        &f.root,
+        "feature",
+        "main",
+        &[("app.txt", "uno\ntwo\nthree\n")],
+        "main",
+    );
+    let landed = land_edit(&repo, "docs", "README.md", "# demo\n\nmore docs\n").await;
+    std::fs::write(f.root.join("app.txt"), "ONE\ntwo\nthree\n").unwrap();
+    git(&f.root, &["commit", "--quiet", "-am", "shout"]);
+    let merge = Command::new("git")
+        .args(["merge", "--no-ff", "feature"])
+        .current_dir(&f.root)
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "the merge conflicts as expected");
+    std::fs::write(f.root.join("app.txt"), "ONE uno\ntwo\nthree\n").unwrap();
+    git(&f.root, &["add", "app.txt"]);
+    git(&f.root, &["commit", "--quiet", "--no-edit"]);
+
+    let adopted = repo.adopt().await.unwrap();
+    assert!(adopted.pending.is_none(), "{adopted:?}");
+    assert!(adopted.rebased);
+    assert_eq!(adopted.adopted.len(), 2, "shout and the merge: {adopted:?}");
+    assert_eq!(
+        git(
+            &f.root,
+            &["log", "--first-parent", "--format=%s", "-3", "main"]
+        ),
+        "Merge branch 'feature' into HEAD\nshout\nedit README.md"
+    );
+    assert_eq!(parents(&f.root, "main")[1], feature);
+    assert_eq!(git(&f.root, &["rev-parse", "main~2"]), landed.commit_id);
+    assert_eq!(
+        git(&f.root, &["show", "main:app.txt"]),
+        "ONE uno\ntwo\nthree"
+    );
+    assert!(git(&f.root, &["show", "main:README.md"]).contains("more docs"));
+}
+
+#[tokio::test]
+async fn an_octopus_merge_is_adopted() {
+    let (f, repo) = fixture(false).await;
+    let a = branch_with(&f.root, "a", "main", &[("a.txt", "a\n")], "main");
+    let b = branch_with(&f.root, "b", "main", &[("b.txt", "b\n")], "main");
+    git(
+        &f.root,
+        &["merge", "--quiet", "--no-ff", "--no-edit", "a", "b"],
+    );
+    let merge = git(&f.root, &["rev-parse", "HEAD"]);
+    assert_eq!(parents(&f.root, &merge).len(), 3);
+
+    let adopted = repo.adopt().await.unwrap();
+    assert!(adopted.pending.is_none(), "{adopted:?}");
+    assert_eq!(adopted.adopted, std::slice::from_ref(&merge));
+    assert_eq!(parents(&f.root, "main")[1..], [a, b]);
+    let landed = land_edit(&repo, "next", "c.txt", "c\n").await;
+    assert_eq!(parents(&f.root, &landed.commit_id), vec![merge]);
+}
+
+#[tokio::test]
+async fn a_merge_on_a_checked_out_trunk_is_picked_up() {
+    let (f, repo) = fixture(false).await;
+    let feature = branch_with(&f.root, "feature", "main", &[("f.txt", "f\n")], "main");
+    git(&f.root, &["checkout", "--quiet", "main"]);
+    git(
+        &f.root,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "Merge feature",
+            "feature",
+        ],
+    );
+    let merge = git(&f.root, &["rev-parse", "main"]);
+
+    let adopted = repo.adopt().await.unwrap();
+    assert!(adopted.pending.is_none(), "{adopted:?}");
+    assert_eq!(adopted.adopted, std::slice::from_ref(&merge));
+    let log = repo.recent_landings(10).unwrap();
+    assert!(!log.iter().any(|l| l.commit_id == feature));
+}
+
+#[tokio::test]
+async fn git_pull_with_a_merge_is_adopted_and_landing_pushes_on_top() {
+    let (f, repo) = fixture(true).await;
+    let theirs = f.teammate_pushes("t.txt", "t\n");
+    std::fs::write(f.root.join("app.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    git(&f.root, &["commit", "--quiet", "-am", "add four"]);
+    git(
+        &f.root,
+        &[
+            "pull",
+            "--quiet",
+            "--no-rebase",
+            "--no-edit",
+            "origin",
+            "main",
+        ],
+    );
+    let merge = git(&f.root, &["rev-parse", "HEAD"]);
+    assert_eq!(parents(&f.root, &merge)[1], theirs);
+
+    let adopted = repo.adopt().await.unwrap();
+    assert!(adopted.pending.is_none(), "{adopted:?}");
+    assert_eq!(
+        adopted.adopted.len(),
+        2,
+        "add four and the merge: {adopted:?}"
+    );
+    assert_eq!(adopted.trunk_commit_id, merge);
+
+    let landed = land_edit(&repo, "a", "a.txt", "a\n").await;
+    assert!(landed.push_error.is_none(), "{landed:?}");
+    assert_eq!(f.origin_main(), landed.commit_id);
+    assert_eq!(parents(&f.root, &landed.commit_id), vec![merge]);
+}
+
+#[tokio::test]
+async fn git_pull_rebase_is_adopted() {
+    let (f, repo) = fixture(true).await;
+    let theirs = f.teammate_pushes("t.txt", "t\n");
+    std::fs::write(f.root.join("app.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    git(&f.root, &["commit", "--quiet", "-am", "add four"]);
+    git(&f.root, &["pull", "--quiet", "--rebase", "origin", "main"]);
+    let head = git(&f.root, &["rev-parse", "HEAD"]);
+
+    let adopted = repo.adopt().await.unwrap();
+    assert!(adopted.pending.is_none(), "{adopted:?}");
+    assert_eq!(adopted.adopted, vec![theirs.clone(), head.clone()]);
+    assert_eq!(git(&f.root, &["rev-parse", "main"]), head);
+
+    let landed = land_edit(&repo, "a", "a.txt", "a\n").await;
+    assert!(landed.push_error.is_none(), "{landed:?}");
+    assert_eq!(f.origin_main(), landed.commit_id);
+    assert_eq!(parents(&f.root, &landed.commit_id), vec![head]);
+}
+
+#[tokio::test]
+async fn an_unpushed_merge_is_rebased_onto_the_remote_when_landing() {
+    let (f, repo) = fixture(true).await;
+    let feature = branch_with(&f.root, "feature", "main", &[("f.txt", "f\n")], "main");
+    git(
+        &f.root,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "Merge feature",
+            "feature",
+        ],
+    );
+    let adopted = repo.adopt().await.unwrap();
+    assert_eq!(adopted.adopted.len(), 1, "{adopted:?}");
+    // A teammate pushes before our merge reaches the remote.
+    let theirs = f.teammate_pushes("t.txt", "t\n");
+
+    let landed = land_edit(&repo, "a", "a.txt", "a\n").await;
+    assert!(landed.push_error.is_none(), "{landed:?}");
+    assert_eq!(f.origin_main(), landed.commit_id);
+    let merge = parents(&f.root, &landed.commit_id);
+    assert_eq!(merge.len(), 1);
+    assert_eq!(parents(&f.root, &merge[0]), vec![theirs, feature]);
+    let log = repo.recent_landings(10).unwrap();
+    let recorded = log.iter().find(|l| l.intent == "Merge feature").unwrap();
+    assert_eq!(
+        recorded.commit_id, merge[0],
+        "landing record follows the rebase"
+    );
+    for file in ["f.txt", "t.txt", "a.txt"] {
+        git(&f.root, &["cat-file", "-e", &format!("main:{file}")]);
+    }
+}
