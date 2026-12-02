@@ -44,14 +44,14 @@ export function RepoView(props: {
       <TopBar title={name}>
         <div className="tabs">
           {(Object.keys(TAB_LABEL) as RepoTab[]).map((t) => (
-            <button key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
+            <button key={t} data-tour={`tab-${t}`} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
               {TAB_LABEL[t]}{t === "agents" && agents.some((a) => a.running) ? " ●" : ""}
             </button>
           ))}
         </div>
         <span style={{ width: 8 }} />
         <RemoteControls repo={repo} />
-        <button className="btn small" onClick={() => go({ kind: "new", repo })}>New lane</button>
+        <button className="btn small" data-tour="new-lane" onClick={() => go({ kind: "new", repo })}>New lane</button>
         <button className="btn ghost small" onClick={() => api.reveal(repo)} title={repo}>Reveal</button>
         <button className="btn ghost small" onClick={() => void forget()}>Forget</button>
       </TopBar>
@@ -75,7 +75,7 @@ function RemoteControls({ repo }: { repo: string }) {
   const action = useAction();
   const s = status.data;
   if (!s) return null;
-  if (!s.remote) return <span className="chip" title="Add one with `git remote add origin <url>`">no remote</span>;
+  if (!s.remote) return <span className="chip" data-tour="remote" title="Add one with `git remote add origin <url>`">no remote</span>;
   const state =
     s.remote_commit_id === null ? "not pushed yet"
       : s.ahead && s.behind ? `diverged ${s.ahead}↑ ${s.behind}↓`
@@ -92,16 +92,16 @@ function RemoteControls({ repo }: { repo: string }) {
   };
   return (
     <>
-      <button className="chip" style={{ cursor: "pointer" }} onClick={() => void flip()}
+      <button className="chip" data-tour="remote" style={{ cursor: "pointer" }} onClick={() => void flip()}
         title={action.error ?? `Authority: ${s.authority === "git" ? `${s.remote} is the source of truth` : "Pons is the source of truth"}. Click to switch.`}>
         {s.authority === "git" ? `${s.remote} owns trunk` : "Pons owns trunk"} · {state}
       </button>
-      <button className="btn ghost small" disabled={!!action.busy}
+      <button className="btn ghost small" data-tour="remote" disabled={!!action.busy}
         onClick={() => void action.run("fetch", async () => { await api.fetch(repo); await status.reload(); })}>
         {action.busy === "fetch" ? <Spinner /> : null} Fetch
       </button>
       {s.ahead > 0 && (
-        <button className="btn ghost small" disabled={!!action.busy} title={action.error ?? undefined}
+        <button className="btn ghost small" data-tour="remote" disabled={!!action.busy} title={action.error ?? undefined}
           onClick={() => void action.run("push", async () => { await api.push(repo); await status.reload(); })}>
           {action.busy === "push" ? <Spinner /> : null} Push
         </button>

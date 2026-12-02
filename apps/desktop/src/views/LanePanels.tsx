@@ -249,7 +249,7 @@ export function Checkpoints({ repo, lane, version, onChanged }: { repo: string; 
     });
   const checkpoints = list.data?.checkpoints ?? [];
   return (
-    <div className="section">
+    <div className="section" data-tour="checkpoints">
       <div className="row">
         <h3 className="section-title grow clickable-title" style={{ margin: 0 }} onClick={() => setOpen(!open)}>
           <span className="faint">{open ? "▾" : "▸"}</span> Checkpoints

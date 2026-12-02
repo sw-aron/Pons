@@ -6,7 +6,42 @@ import type {
   PublishStatus, QueueEntry, Review, RunTotals, SecretInfo, WhyOutcome,
 } from "./api";
 
+import pkg from "../package.json";
+
 const now = Math.floor(Date.now() / 1000);
+
+// Tours in the browser preview: state lives in localStorage. Query params
+// reset it so both tours can be tried:
+//   ?tour=first            fresh install: the first-run tour
+//   ?tour=whatsnew         an update from the oldest version: every what's-new entry
+//   ?whatsnew=0.1.0        an update from 0.1.0: entries newer than that
+const TOUR_KEY = "pons.tours";
+const mockMcp = {
+  pons: true,
+  claude: { cli: true, registered: false },
+  codex: { cli: true, registered: true },
+};
+function tourParams() {
+  if (typeof window === "undefined") return;
+  const q = new URLSearchParams(window.location.search);
+  const tour = q.get("tour");
+  const from = q.get("whatsnew") ?? (tour === "whatsnew" ? "0.0.0" : null);
+  try {
+    if (tour === "first") localStorage.removeItem(TOUR_KEY);
+    else if (from) localStorage.setItem(TOUR_KEY, JSON.stringify({ firstRunDone: true, lastSeenVersion: from }));
+  } catch {
+    /* no storage: the preview starts as a fresh install every time */
+  }
+}
+tourParams();
+function readTours(): unknown {
+  try {
+    const raw = localStorage.getItem(TOUR_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
 const REPO = "/Users/you/code/demo";
 
 const claude = { kind: "agent" as const, name: "claude", model: "claude-opus-5-5" };
@@ -354,6 +389,23 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
   const req = (args.request ?? {}) as { method?: string; params?: Record<string, unknown> };
   const p = req.params ?? {};
   switch (command) {
+    case "tour_state_get":
+      return { version: pkg.version, state: readTours() };
+    case "tour_state_set":
+      try {
+        localStorage.setItem(TOUR_KEY, JSON.stringify(args.state));
+      } catch {
+        /* not remembered */
+      }
+      return null;
+    case "mcp_status":
+      return mockMcp;
+    case "mcp_register": {
+      const agent = args.agent as "claude" | "codex";
+      const command = agent === "claude" ? "claude mcp add --scope user pons -- pons mcp" : "codex mcp add pons -- pons mcp";
+      mockMcp[agent].registered = true;
+      return { command, ok: true, code: 0, output: `(preview) would run: ${command}\nAdded stdio MCP server pons with command: pons mcp` };
+    }
     case "repos":
       return [
         { path: REPO, name: "demo", added_at: now },

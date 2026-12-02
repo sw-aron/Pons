@@ -149,7 +149,7 @@ export function LaneView(props: {
             </div>
           )}
 
-          <div className="meta-row">
+          <div className="meta-row" data-tour="lane-meta">
             <span className={`chip ${isAgent(r.provenance.actor) ? "acc" : ""}`}>
               {isAgent(r.provenance.actor) ? "agent" : "human"} · {actorLabel(r.provenance.actor)}
             </span>
@@ -177,7 +177,7 @@ export function LaneView(props: {
 
           {agent && <AgentPanel repo={repo} run={agent} onChanged={onAgentsChanged} />}
 
-          <div className="actions">
+          <div className="actions" data-tour="land">
             <button className="btn primary" disabled={!!busy || !canLand} onClick={() => void doLand(r.configured_checks.length > 0)}>
               {busy === "land" || busy === "land-test" ? <Spinner /> : null}
               {r.configured_checks.length > 0 ? "Test & land" : "Land"}

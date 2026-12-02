@@ -437,6 +437,27 @@ export interface DaemonStatus {
   info?: { version: string; repos?: string[] };
 }
 
+/** Which tours this install has seen (stored in the app config dir). */
+export interface TourState {
+  firstRunDone: boolean;
+  lastSeenVersion: string | null;
+}
+export interface McpAgentStatus {
+  cli: boolean;
+  registered: boolean;
+}
+export interface McpStatus {
+  pons: boolean;
+  claude: McpAgentStatus;
+  codex: McpAgentStatus;
+}
+export interface McpRegisterOutcome {
+  command: string;
+  ok: boolean;
+  code: number | null;
+  output: string;
+}
+
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 async function call<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -536,6 +557,13 @@ export const api = {
     }),
   agentLog: (repo: string, lane: string) => call<AgentLog>("agent_log", { repo, lane }),
   agentStop: (repo: string, lane: string) => call<AgentRun>("agent_stop", { repo, lane }),
+
+  // App-only UI state and agent setup (not repository actions, so no MCP tools).
+  tourState: () => call<{ version: string; state: TourState | null }>("tour_state_get"),
+  tourStateSet: (state: TourState) => call<void>("tour_state_set", { state }),
+  mcpStatus: () => call<McpStatus>("mcp_status"),
+  /** Runs `claude|codex mcp add …`. Only call from a click; show the output. */
+  mcpRegister: (agent: "claude" | "codex") => call<McpRegisterOutcome>("mcp_register", { agent }),
 };
 
 export function errorText(err: unknown): string {
