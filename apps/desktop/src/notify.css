@@ -77,3 +77,8 @@
 .card-head .spacer { flex: 1; }
 button.chip { cursor: pointer; }
 button.chip:hover:not(.acc) { color: var(--text); }
+
+/* Settings › Paired devices (#146) */
+.paired-device .row-gap { display: flex; gap: 8px; align-items: center; }
+.paired-device .row-gap .input { max-width: 240px; }
+.paired-device .segmented { display: flex; gap: 6px; flex-wrap: wrap; }

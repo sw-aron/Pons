@@ -1,7 +1,8 @@
 //! "Pair a phone" (#26): create a device token for the Pons phone app and
 //! hand it over as a QR code of `pons://pair?url=...&token=...`.
 //!
-//! The token is made by `pons_core::remote::create_token`, the same as
+//! The token is made by `pons_core::remote::create_token_with` (purpose
+//! `phone`, so Paired devices labels it), the same as
 //! `pons remote token create` (host-only: never over the remote transport).
 //! The secret goes into the QR code and the reply, once; only its hash is
 //! stored. Nothing here is kept by the app.
@@ -99,7 +100,13 @@ pub fn pair_phone(
         (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => Some((id, secret)),
         _ => None,
     };
-    let created = pons_core::remote::create_token(name.trim(), scope).map_err(|e| e.to_string())?;
+    // Labelled as a phone so Settings › Paired devices can say so (#146).
+    let created = pons_core::remote::create_token_with(
+        name.trim(),
+        scope,
+        Some(pons_core::remote::PURPOSE_PHONE),
+    )
+    .map_err(|e| e.to_string())?;
     let link = pair_url(&url, &created.token, &created.record.name, cf);
     let qr_svg = qr_svg(&link)?;
     Ok(Pairing {
@@ -115,6 +122,38 @@ pub fn pair_revoke(id: String) -> Result<(), String> {
     pons_core::remote::revoke_token(&id)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// Settings › Paired devices (#146): every device token, with kind, last
+/// seen and pushes (`pons_api::paired_devices`, shared with the CLI, MCP
+/// and the phone). No secrets or hashes.
+#[tauri::command]
+pub fn paired_devices() -> Result<Vec<pons_api::paired_devices::PairedDevice>, String> {
+    pons_api::paired_devices::list(false, None)
+}
+
+#[tauri::command]
+pub fn paired_device_rename(
+    id: String,
+    name: String,
+) -> Result<pons_api::paired_devices::PairedDevice, String> {
+    pons_api::paired_devices::rename(&id, &name, false)
+}
+
+#[tauri::command]
+pub fn paired_device_scope(
+    id: String,
+    scope: String,
+) -> Result<pons_api::paired_devices::PairedDevice, String> {
+    let scope: Scope = scope.parse().map_err(|e: pons_core::ParseError| e.0)?;
+    pons_api::paired_devices::set_scope(&id, scope, false)
+}
+
+/// Remove a device: revoke its token and forget its pushes. The app asks
+/// first (confirmDialog).
+#[tauri::command]
+pub fn paired_device_remove(id: String) -> Result<pons_api::paired_devices::Removed, String> {
+    pons_api::paired_devices::remove(&id)
 }
 
 #[cfg(test)]

@@ -501,6 +501,22 @@ pub struct TokenRevokeArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct TokenRenameArgs {
+    /// Token id from pons_remote_token_list (or its name, when unique).
+    pub id: String,
+    /// The new device name: 1-64 letters, digits, '-', '_' or '.'.
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TokenScopeArgs {
+    /// Token id from pons_remote_token_list (or its name, when unique).
+    pub id: String,
+    /// read, write or admin.
+    pub scope: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct DescribeArgs {
     /// Lane name.
     pub lane: String,
@@ -3634,7 +3650,23 @@ The secret is returned once; only its hash is stored. Scopes: read, write, admin
         Self::reply(crate::remote::token_create(&args.name, scope))
     }
 
-    #[tool(description = "List remote-access device tokens: id, name, scope (never the secrets).")]
+    /// Device tokens are the owner's to manage: the main chat ($PONS_CHAT)
+    /// and lane agents ($PONS_LANE) run this server and must not rename
+    /// devices or change their access (#146).
+    fn refuse_owner_only(tool: &str) -> Option<CallToolResult> {
+        let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
+        (set("PONS_CHAT") || set("PONS_LANE")).then(|| {
+            CallToolResult::error(vec![ContentBlock::text(format!(
+                "{tool} isn't available to the main chat or agents; only the owner manages paired devices"
+            ))])
+        })
+    }
+
+    #[tool(
+        description = "List remote-access device tokens, i.e. paired devices: id, name, kind (phone, machine, other), \
+scope, created_at, last_seen_at and last_seen_addr (to within a minute), pushes (phones registered for push \
+notifications). Never the secrets."
+    )]
     async fn pons_remote_token_list(
         &self,
         Parameters(_): Parameters<NoArgs>,
@@ -3643,13 +3675,46 @@ The secret is returned once; only its hash is stored. Scopes: read, write, admin
     }
 
     #[tool(
-        description = "Revoke a remote-access device token by id (or unique name). Takes effect immediately."
+        description = "Revoke a remote-access device token by id (or unique name). Takes effect immediately; its \
+phones' push registrations are forgotten too."
     )]
     async fn pons_remote_token_revoke(
         &self,
         Parameters(args): Parameters<TokenRevokeArgs>,
     ) -> Result<CallToolResult, McpError> {
         Self::reply(crate::remote::token_revoke(&args.id))
+    }
+
+    #[tool(
+        description = "Rename a paired device (its remote-access token) by id. Its permissions entries and push \
+registrations follow the new name. Owner only: refused for the main chat and agents."
+    )]
+    async fn pons_remote_token_rename(
+        &self,
+        Parameters(args): Parameters<TokenRenameArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_owner_only("pons_remote_token_rename") {
+            return Ok(refused);
+        }
+        Self::reply(crate::remote::token_rename(&args.id, &args.name))
+    }
+
+    #[tool(
+        description = "Change a paired device's access (its token's scope: read, write or admin) by id. Takes effect \
+on its next request. Owner only: refused for the main chat and agents."
+    )]
+    async fn pons_remote_token_scope(
+        &self,
+        Parameters(args): Parameters<TokenScopeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_owner_only("pons_remote_token_scope") {
+            return Ok(refused);
+        }
+        let scope = match args.scope.parse() {
+            Ok(scope) => scope,
+            Err(e) => return Err(McpError::invalid_params(format!("{e}"), None)),
+        };
+        Self::reply(crate::remote::token_scope(&args.id, scope))
     }
 
     #[tool(

@@ -12,6 +12,7 @@ export const SETTINGS_SECTIONS = [
   { id: "notifications", title: "Notifications" },
   { id: "remote-access", title: "Remote access" },
   { id: "pair-phone", title: "Pair a phone" },
+  { id: "paired-devices", title: "Paired devices" },
   { id: "updates", title: "Updates" },
   { id: "cli-tools", title: "Command line tools" },
 ] as const;

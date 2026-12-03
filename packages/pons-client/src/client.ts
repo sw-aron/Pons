@@ -25,7 +25,10 @@ import type {
   NotifyKind,
   NotifyKindSetting,
   DeviceList,
+  PairedDevice,
+  PairedDeviceList,
   PushDevice,
+  RemovedDevice,
   QueueEntry,
   RemoteStatus,
   RepoEntry,
@@ -123,4 +126,13 @@ export interface PonsClient {
   pushUnregister(expoToken: string): Promise<{ removed: number }>;
   pushDevices(): Promise<PushDevice[]>;
   pushTest(): Promise<{ sent: number }>;
+
+  /** Paired devices (#146): all of them for the owner, else just this one. */
+  pairedDevices(): Promise<PairedDeviceList>;
+  /** Rename a device (itself, or any with an admin token). */
+  pairedDeviceRename(id: string, name: string): Promise<PairedDevice>;
+  /** Change a device's access (admin token). */
+  pairedDeviceScope(id: string, scope: PairedDevice["scope"]): Promise<PairedDevice>;
+  /** Revoke a device's token and forget its pushes (itself, or any with an admin token). */
+  pairedDeviceRemove(id: string): Promise<RemovedDevice>;
 }

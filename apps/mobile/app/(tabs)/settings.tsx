@@ -1,4 +1,5 @@
-// Hosts (pair, switch, remove), this device's access, push notifications and
+// Hosts (pair, switch, remove), this device's access, paired devices
+// (devices.tsx, #146), push notifications and
 // the host's notification switches (`pons notify`, admin only).
 import type { NotifyKindSetting } from "@pons/client";
 import Constants from "expo-constants";
@@ -127,6 +128,19 @@ export default function Settings() {
               <View style={{ flex: 1, gap: 2 }}>
                 <Text style={{ color: t.text, fontSize: 16 }}>Machines on {host?.label}</Text>
                 <Text style={{ color: t.text2, fontSize: 13 }}>Which computers run checks, and what they're running.</Text>
+              </View>
+              <Text style={{ color: t.text3, fontSize: 18 }}>›</Text>
+            </Row>
+          </Card>
+
+          <Label>Paired devices</Label>
+          <Card>
+            <Row last onPress={() => router.push("/devices")}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ color: t.text, fontSize: 16 }}>Devices paired with {host?.label}</Text>
+                <Text style={{ color: t.text2, fontSize: 13 }}>
+                  {admin ? "Phones, machines and laptops: rename, change access, remove." : "This phone: rename or remove it."}
+                </Text>
               </View>
               <Text style={{ color: t.text3, fontSize: 18 }}>›</Text>
             </Row>

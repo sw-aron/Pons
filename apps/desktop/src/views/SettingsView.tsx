@@ -1,6 +1,7 @@
 // Settings: a sticky table of contents beside the sections (settingsSections.tsx), then
 // agents (AgentSettings.tsx), git accounts (GitAccounts.tsx), the cloud host (CloudHost.tsx),
-// which notifications to show, remote access (RemoteAccess.tsx), auto-update status, and the bundled
+// which notifications to show, remote access (RemoteAccess.tsx), pairing a phone and the paired devices
+// (PairedDevices.tsx), auto-update status, and the bundled
 // command line tools (cliTools.tsx).
 // Notification switches are Pons's global settings (~/.pons/notify.toml), the
 // same ones `pons notify` and the MCP tools change.
@@ -15,6 +16,7 @@ import { GitAccountsCard } from "./GitAccounts";
 import { CloudHostCard } from "./CloudHost";
 import { RemoteAccessCard } from "./RemoteAccess";
 import { PairPhoneCard } from "../pairPhone";
+import { PairedDevicesCard } from "./PairedDevices";
 import { SETTINGS_SECTIONS, SettingsSection, sectionElementId, type SettingsSectionId } from "./settingsSections";
 import "../notify.css";
 
@@ -121,6 +123,7 @@ export function SettingsView({ section, at, openMachines }: { section?: Settings
             <NotificationSettings />
             <RemoteAccessCard />
             <PairPhoneCard />
+            <PairedDevicesCard openMachines={openMachines} />
             <UpdateSettings />
             <CliToolsCard />
           </div>
