@@ -959,6 +959,8 @@ pub struct TaskSplitArgs {
     /// "claude" or "codex"; omitted: the agent settings pick one per sub-task (with model and effort for its role).
     pub agent: Option<String>,
     pub model: Option<String>,
+    /// low, medium, high, xhigh or max; omitted: the agent settings' default. Pick per job (low for simple, high for hard).
+    pub effort: Option<String>,
     /// A tier label, recorded on the sub-tasks and their runs (agent settings presets pick models).
     pub tier: Option<String>,
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
@@ -985,6 +987,8 @@ pub struct TaskStepArgs {
     pub note: Option<String>,
     pub agent: Option<String>,
     pub model: Option<String>,
+    /// low, medium, high, xhigh or max for the step agent.
+    pub effort: Option<String>,
     pub tier: Option<String>,
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
@@ -998,6 +1002,8 @@ pub struct TaskRetryArgs {
     pub reason: Option<String>,
     pub agent: Option<String>,
     pub model: Option<String>,
+    /// low, medium, high, xhigh or max for the new attempt (a retry may deserve more).
+    pub effort: Option<String>,
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -1560,7 +1566,8 @@ Can take minutes. Returns a result per repo."
     #[tool(
         description = "Create a root task (layer 1) that you own: a goal you split into workers with pons_task_split, \
 or do yourself in its own lane (then mark it done with pons_task_step mark=done). Tasks are at most 3 agent layers deep: \
-root → workers, or root → coordinators → workers. Give steps [\"tester\",\"reviewer\"] for a big task."
+root → workers, or root → coordinators → workers. Give steps [\"tester\",\"reviewer\"] for a big task. Only for big work: a small \
+change is one lane you land yourself."
     )]
     async fn pons_task_new(
         &self,
@@ -1605,6 +1612,7 @@ split their own task into workers. Returns the task with its sub-tasks and the a
                 .collect(),
             agent: args.agent,
             model: args.model,
+            effort: args.effort,
             tier: args.tier,
             caller: task_caller(None)?,
         };
@@ -1660,6 +1668,7 @@ lanes are combined into one lane and a step agent works there. Or mark the task 
             reason: args.note,
             agent: args.agent,
             model: args.model,
+            effort: args.effort,
             tier: args.tier,
             caller: task_caller(None)?,
         };
@@ -1668,7 +1677,7 @@ lanes are combined into one lane and a step agent works there. Or mark the task 
 
     #[tool(
         description = "Retry a failed worker: attempt B is a fresh lane like the failed one with a fresh agent told what \
-failed. Refused past the task's max attempts (default 2). The failed lane is kept."
+failed. Refused past the task's max attempts (the agent settings' max_attempts, default 2): then stop and report. The failed lane is kept."
     )]
     async fn pons_task_retry(
         &self,
@@ -1679,6 +1688,7 @@ failed. Refused past the task's max attempts (default 2). The failed lane is kep
             reason: args.reason,
             agent: args.agent,
             model: args.model,
+            effort: args.effort,
             caller: task_caller(None)?,
         };
         Self::reply(pons_api::task_retry(&repo, &args.task, &options).await)

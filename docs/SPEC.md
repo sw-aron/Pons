@@ -461,11 +461,11 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Combined review of a set | `pons set status <set>` | `pons_set_status` |
 | Land a set (all or nothing) | `pons set land <set> [--no-publish]` | `pons_set_land` (`publish`) |
 | Create a root task | `pons task new <goal> [--lane L] [--step tester\|reviewer]... [--max-attempts N] [--max-agents N] [--scope G]...` | `pons_task_new` |
-| Split a task into sub-tasks (starts agents) | `pons task split <task> -g <goal>... [--coordinator [--step R]...] [--lane L] [--scope G]... [--agent A] [--model M] [--tier T]` | `pons_task_split` (`tasks: [{goal, coordinator, lane, scope, steps}]`) |
+| Split a task into sub-tasks (starts agents) | `pons task split <task> -g <goal>... [--coordinator [--step R]...] [--lane L] [--scope G]... [--agent A] [--model M] [--effort E] [--tier T]` | `pons_task_split` (`tasks: [{goal, coordinator, lane, scope, steps}]`) |
 | One task with its sub-tasks | `pons task status <task>` | `pons_task_status` |
 | Every task as a tree | `pons task tree` | `pons_tasks` |
 | Start the next task-level step, or mark done/failed | `pons task step <task> [role] [--done\|--fail why] [--note text]` | `pons_task_step` (`role`, `mark`, `note`) |
-| Retry a failed worker (attempt B) | `pons task retry <task> [--reason why]` | `pons_task_retry` |
+| Retry a failed worker (attempt B) | `pons task retry <task> [--reason why] [--agent A] [--model M] [--effort E]` | `pons_task_retry` |
 | Land a task as one unit | `pons task land <task> [--no-publish]` | `pons_task_land` |
 | Forget a task tree | `pons task rm <task> [--stop]` | `pons_task_remove` |
 | Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
@@ -1079,8 +1079,8 @@ recorded on sub-tasks, steps and their runs, not interpreted.
 through `agent_start_with` / the lane queue, so `resolve_agent` fills in
 the subscription, model and effort: workers resolve as role `worker`,
 coordinators as `coordinator`, step agents as their queue step role (which
-runs as a worker). `--agent` / `--model` on `split`, `step` and `retry`
-name them; omitted, the settings decide (and balance) per agent start. A
+runs as a worker). `--agent` / `--model` / `--effort` on `split`, `step`
+and `retry` name them; omitted, the settings decide (and balance) per agent start. A
 task stores only what was named, so a retry is balanced afresh.
 
 **Stored** per repo in `~/.pons/tasks/<repo key>.json` (written under a
@@ -1110,15 +1110,18 @@ remote):
   worker's lane, and from a coordinator's (it starts workers with
   `task split`, so the tree stays the record); other lanes are unaffected.
 - **Attempts:** a failed worker can be retried until it has used
-  `max_attempts` (default 2, `--max-attempts` on the root, inherited by the
-  tree). Attempt B is a fresh lane like the failed one (`<lane>-b`, same
+  `max_attempts` (`--max-attempts` on the root, else the agent settings'
+  `max_attempts`, default 2; inherited by the tree). Past it, `retry` is
+  refused with an error naming the cap. Attempt B is a fresh lane like the failed one (`<lane>-b`, same
   goal and scope, from trunk; the engine has no lane-from-lane copy) with a
   fresh agent whose prompt says this is attempt N and what failed (`--reason`,
   else the recorded failure, the failed agent's last answer and its handoff
   note). The failed lane is kept.
 - **Concurrency** is a soft cap only: `--max-agents` on the root (or
   `$PONS_MAX_AGENTS`) makes `split`, `step` and `retry` warn when they'd push
-  the repo's running agents past it. Nothing is refused.
+  the repo's running agents past it, and the agent settings' `soft_cap`
+  warnings from each agent start are copied into the result's `warnings`
+  (#82). Nothing is refused.
 
 **Statuses update themselves.** Every read (`status`, `tree`, and each
 command before it acts) re-derives every task, deepest first, from the
@@ -1180,6 +1183,8 @@ stops its running agents first).
 **Not here** (separate issues): how the main chat
 sizes and splits work (#82); the coordinator and step prompts here are
 minimal. Retrying a failed coordinator or step is done by starting the step
+**Not here** (separate issues): the sidebar UI (#81). How the main chat
+sizes and splits work (#82) is under Pons chat › Orchestrator prompt. Retrying a failed coordinator or step is done by starting the step
 again or splitting anew; `retry` is for workers. A sub-task retried after
 its parent's combined lane exists isn't recombined automatically.
 
@@ -1289,7 +1294,10 @@ each job. There are no fixed tiers; named presets are optional.
   to claude. The run records `role`, `effort`, `picked` (why) and `warnings`.
 - **Soft cap.** `soft_cap` (0 = off, the default) running agents across Pons;
   above it a start warns (`soft_cap_mode = "warn"`) or waits 5 s per agent
-  over, up to 30 s (`"slow"`). It never refuses. `max_concurrent` likewise
+  over, up to 30 s (`"slow"`). It never refuses; the main chat tells the
+  person when it goes over (#82).
+- **Attempts.** `max_attempts` (default 2, at least 1): tries per problem in
+  a task tree (#79) unless the root task sets `--max-attempts`. `max_concurrent` likewise
   only steers balancing and warns.
 - **Availability.** `pons agent config show` / MCP `pons_agent_options` /
   remote op `agent_options` return the settings plus, per subscription,
@@ -1304,7 +1312,7 @@ each job. There are no fixed tiers; named presets are optional.
   `agent_config_set` / `_unset`), dotted keys such as
   `subscriptions.codex.enabled`, `subscriptions.claude.models`
   (comma-separated), `orchestrator.effort`, `presets.quick.model`,
-  `soft_cap`; `unset presets.<name>` removes a preset. The merged result is
+  `soft_cap`, `max_attempts`; `unset presets.<name>` removes a preset. The merged result is
   validated before anything is written. Remotely, reading needs `read` and
   changing needs maintainer (the `land` action). Settings › Agents in the app
   edits the global file as a whole form.
@@ -1349,9 +1357,28 @@ the last line already in the transcript. `$PONS_CLAUDE` overrides the binary.
 never edit the main checkout; there is no shell, use `pons_test`/`pons_review`;
 answer questions from the code without a lane; for small changes create its
 own lane (`pons_lane_new`, the request as intent or `issue=`), edit inside the
-lane path, review, `pons_land test=true`, leave a `pons_note`; delegate bigger
-or parallel work to `pons_agent_start` and report; ask when unclear; use
-issues; never approve protected paths or waive secrets.
+lane path, review, `pons_land test=true`, leave a `pons_note`; ask when
+unclear; use issues; never approve protected paths or waive secrets. Work is
+**sized first** (#82): before doing anything the chat states a one-line
+sizing plan, so overkill is visible, then:
+
+| Size | Shape |
+|---|---|
+| small | one lane, one coder (usually the chat itself), checks, land; no tester, reviewer or retries |
+| medium | one lane: a coder, then a reviewer queued after it (`pons_agent_start queue=true role=reviewer`, #80) |
+| big | a task (`pons_task_new` named by its goal, `steps=["tester","reviewer"]`), split into problems A–Z (`pons_task_split`), task-level tester and reviewer on the combined result, attempt B on failure (`pons_task_retry`), landed as one unit (`pons_task_land`) |
+
+It also states the depth rules (≤ 3 agent layers; workers can't spawn,
+coordinators spawn only workers; nothing is called "lead"), picks
+subscription/model/effort per agent from `pons_agent_options` (cheap and
+fast for simple work, the strongest with high effort for hard work, passed
+to `pons_agent_start` and the task tools), and the guardrails: a soft-cap
+warning in a tool result means the start happened and the chat must say it
+is over the cap (never a refusal); the attempt cap (`max_attempts`) means
+stop and report; the person's overrides ("just do it yourself", "use opus",
+"no tester") win. Coordinators get a shorter version of the same rules in
+their prompt (`tasks::COORDINATOR_RULES`). A unit test checks the prompts
+carry these rules and name real tools.
 
 **Safety defaults.** `--settings` (`defaultMode: default`) mirrors the
 approval policy (#68), so whatever isn't allowed or denied there goes to the
@@ -1758,9 +1785,12 @@ ask, it calls that tool, which `pons mcp` serves only inside a run
    if it has one; deny edits to the main checkout, `pons_approve`,
    `pons_chat_answer`, `pons_permission_prompt` and (for the chat) the chat
    self-tools; a tool on the chat's (or lane's) "always allow" list is
-   allowed; the main chat (not agents) may also `pons_land`, `pons_agent_send`
-   and `pons_agent_chat_log` without asking (checks, protected paths and secret
-   scanning still gate a landing); everything else asks.
+   allowed; the main chat (not agents) may also `pons_land`, `pons_agent_send`,
+   `pons_agent_chat_log`, `pons_task_new` and `pons_task_land` without asking
+   (checks, protected paths and secret scanning still gate a landing);
+   `pons_task_split`, `pons_task_retry` and `pons_task_step` are lane tools
+   (they start agents in their own lanes, and the task tree's rules refuse
+   workers themselves, #82); everything else asks.
 2. **Ask.** A request (`chat_approval_request`) is stored in `chat.json`
    `approvals` under the chat lock (`id`, `category`, `tool`, `input`,
    `summary`, `requester` chat|agent, `lane`, `actor`, `turn`, `created_at`,
@@ -2968,6 +2998,7 @@ browser.
 | 2026-12-02 | Agent settings (#90): settings list what's available (subscriptions claude/codex, roles, models, defaults, limits) and the orchestrator and coordinators choose model and effort per agent; tiers were dropped for optional presets. One resolver (`pons_api::resolve_agent`) behind every agent start validates and fills defaults, and balances unnamed starts (missing CLI, recent usage-limit failure, `max_concurrent`, then least busy). The soft cap and per-subscription limits never refuse a start. `~/.pons/agents.toml` with a per-repo `.pons/agents.toml` layered over built-in defaults; changes are maintainer-only remotely. Effort maps to Claude Code's `--effort` and Codex's `model_reasoning_effort`. |
 | 2026-12-02 | Git accounts (#97): non-secret fields in `~/.pons/accounts.toml`, tokens in the keychain via the broker's backend, a repo's account as `account` in its `.pons/config.toml` (unset: the default; `system`: global setup). Credentials are per invocation only: a `-c credential.helper` that reads the token from the child's env, `GIT_SSH_COMMAND` for SSH keys, `GH_TOKEN` for gh; never git config. Push permission is checked through the GitHub API before pushing (5-minute cache). Device-flow sign-in needs a configured OAuth client id: Pons doesn't borrow the GitHub CLI's, and offers `import-gh` and token paste meanwhile. `ureq` moves into `pons-core` (already in the lockfile for ponsd). |
 | 2026-12-02 | Per-lane agent queue (#80): queued agents are a per-lane file next to the agent runs, moved along by the #67 agent worker and by every read of the lane's chat or queue, not by the daemon, so it works without `ponsd`. Pending follow-up messages for the running step run before the next queued agent (they're part of the step). A failed step pauses the queue by default (`--continue-on-failure` per step opts out) and reuses `agent_finished` (title "Agent failed", body says the queue paused) rather than a new notification kind, so the main chat's existing event switches cover it. Role and tier are free-form strings recorded on the run; tier is only recorded (agent settings presets, #90, pick models). With #90 there is one `role`: an agent settings role (orchestrator, coordinator, worker) is resolved as such, any other word is a queue step role that runs as a worker. A queued agent's subscription, model and effort are resolved by `resolve_agent` when it's queued, not when it starts, and kept on the queue item, so the agent that will run is known while it waits (remote permission checks for queue, unqueue and resume see it); balancing therefore uses the load at queue time. |
+| 2026-12-02 | Main chat sizing (#82): the chat states a size before working (small = one lane, one coder, checks, land, with no tester/reviewer/retries; medium = lane + queued reviewer; big = task split into problems with task-level tester/reviewer and attempt B), all in the orchestrator prompt rather than code, since sizing is judgement. Code enforces what it can: depth and spawn rules (already #79), the attempt cap now defaulting from a new agent settings key `max_attempts` (default 2), and soft caps that only warn, with agent-start warnings lifted into task results so the chat can say it went over. `--effort` added to task split/step/retry so the chat picks effort per agent there too. Task split/retry/step become lane tools and task new/land chat-only tools in the approval policy, so tasks don't prompt a person more than the equivalent agent starts and landings did. |
 | 2026-12-02 | Tasks (#79): a per-repo task tree in `~/.pons/tasks/<repo key>.json`, at most three agent layers (root → workers, or root → coordinators → workers; no "lead" naming, every node is a task labelled by its goal), with the rules enforced in pons-api from the caller's `$PONS_LANE` (workers can't create tasks or start agents; coordinators split only their own task into workers). Statuses are derived on every read from lanes, agent runs and children and stored, so the notification watcher reports changes as a new `task_status` kind. Task-level steps run in a combined lane made by syncing the sub-task lanes and copying their changed files (same-file edits refused), since the engine can't merge lanes; landing goes through a change set (the combined lane, else every sub-task lane in the same repo together), reusing `set_land`'s all-or-nothing landing. Attempt B is a fresh lane from trunk with the failure in its prompt. Tasks are pons-api functions and remote ops like change sets (they start agents in the caller's process), not `Request`s. |
 | 2026-12-02 | Chat composer (#104): attachments are copied into the chat's directory (not referenced in place) so history and resumed turns keep working; images go to live turns as base64 content blocks, everything else by path. The chat keeps its own `effort` beside `model` (orchestrator defaults otherwise); changing either restarts the live process. The picker offers only Claude models because the main chat and agent follow-ups resume Claude Code sessions. |
 | 2026-12-02 | Sidebar (#81): the project row is the main chat (no "Chat" row); tasks fold and problems are single rows with a status line, all labelled by goal. The desktop reads the tree through a `task_tree` Tauri command calling `pons_api::task_tree` directly (like `agent_queue`), polled with the lanes, rather than a new `Request`. Lanes used by a task show only under it. The top-bar New lane button moved to the project row's ＋ and right-click menu. |
