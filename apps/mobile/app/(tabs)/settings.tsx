@@ -10,7 +10,7 @@ import { Banner, Button, Card, Chip, Empty, ErrorBox, Label, Row } from "../../c
 import { confirm } from "../../lib/confirm";
 import { removeHost, updateHost } from "../../lib/hosts";
 import { useAction, usePoll } from "../../lib/hooks";
-import { easProjectId, turnOffPush, turnOnPush } from "../../lib/push";
+import { easProjectId, pushAvailable, turnOffPush, turnOnPush } from "../../lib/push";
 import { canAdmin, useSession } from "../../lib/session";
 import { space, useTheme } from "../../lib/theme";
 
@@ -36,6 +36,7 @@ export default function Settings() {
   const [kinds, setKinds] = useState<NotifyKindSetting[] | null>(null);
   const notify = usePoll(() => client.notifyList(), [], 0);
   const shownKinds = kinds ?? notify.data;
+  const canPush = pushAvailable();
 
   const forget = async (id: string, label: string) => {
     const ok = await confirm(`Remove ${label}?`, "This phone forgets the host and its token. Revoke the token on the Mac too if the phone is lost.", "Remove", true);
@@ -127,19 +128,21 @@ export default function Settings() {
                 <Text style={{ color: t.text, fontSize: 16 }}>Pushes from {host?.label}</Text>
                 <Text style={{ color: t.text2, fontSize: 13 }}>Approvals, agents finishing, chat replies. Names only, never code.</Text>
               </View>
-              <Switch value={!!host?.push} disabled={action.busy === "push"} onValueChange={togglePush} trackColor={{ true: t.acc }} thumbColor="#ffffff" {...{ activeThumbColor: "#ffffff" }} />
+              <Switch value={canPush && !!host?.push} disabled={!canPush || action.busy === "push"} onValueChange={togglePush} trackColor={{ true: t.acc }} thumbColor="#ffffff" {...{ activeThumbColor: "#ffffff" }} />
             </Row>
             <View style={s.pad}>
               <Button
                 title="Send a test push"
                 kind="ghost"
-                disabled={!host?.push || !!action.busy}
+                disabled={!canPush || !host?.push || !!action.busy}
                 busy={action.busy === "test"}
                 onPress={() => void action.run("test", async () => `Sent to ${(await client.pushTest()).sent} phone(s).`)}
               />
             </View>
           </Card>
-          {!easProjectId() && (
+          {!canPush ? (
+            <Text style={[s.hint, { color: t.text3 }]}>This build has no push notifications (installed with a free Apple ID). Everything else works; reinstall with a paid developer account to get pushes.</Text>
+          ) : !easProjectId() && (
             <Text style={[s.hint, { color: t.text3 }]}>This build has no EAS project id yet, so it can't get a push token (owner setup: eas init).</Text>
           )}
         </>

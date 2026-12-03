@@ -62,3 +62,12 @@ test("a tapped push opens the right screen", () => {
   assert.equal(pushTarget(null), null);
   assert.equal(pushTarget({ kind: "landed" }), null);
 });
+
+test("a build without pushes says so without asking the OS", async () => {
+  const client = { pushRegister: async () => assert.fail("should not register") };
+  const { p, calls } = platform({ supported: false });
+  const r = await enablePush(client, p, "proj-1");
+  assert.equal(r.ok, false);
+  assert.equal(!r.ok && r.reason, "unsupported");
+  assert.deepEqual(calls, []);
+});
