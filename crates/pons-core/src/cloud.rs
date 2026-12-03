@@ -98,18 +98,20 @@ pub fn host(name: Option<&str>) -> Result<CloudHost, RemoteError> {
     }
 }
 
-/// Normalize and check a host's base URL: `https://`, or `http://` on
-/// loopback (tests, a tunnel on this machine). No path, query or userinfo.
+/// Normalize and check a host's base URL: `https://`, or `http://` where
+/// the network already encrypts and authenticates the connection: loopback
+/// (tests, a tunnel on this machine) and the owner's tailnet (a MagicDNS
+/// name under `.ts.net` or a Tailscale address; WireGuard carries it, see
+/// apps/cloud's Tailscale mode). No path, query or userinfo.
 pub fn normalize_url(url: &str) -> Result<String, RemoteError> {
     let url = url.trim().trim_end_matches('/');
     let bad = |why: &str| RemoteError::Invalid(format!("{url:?} isn't a usable host URL: {why}"));
     let rest = if let Some(rest) = url.strip_prefix("https://") {
         rest
     } else if let Some(rest) = url.strip_prefix("http://") {
-        let host = rest.split([':', '/']).next().unwrap_or("");
-        if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        if !plain_http_ok(url_host(rest)) {
             return Err(bad(
-                "use https:// (plain http is only allowed on localhost)",
+                "use https:// (plain http is only allowed on localhost and on a tailnet: a .ts.net name or a Tailscale address)",
             ));
         }
         rest
@@ -123,6 +125,29 @@ pub fn normalize_url(url: &str) -> Result<String, RemoteError> {
         return Err(bad("give only the base URL, like https://pons.example.com"));
     }
     Ok(url.to_owned())
+}
+
+/// The host part of `host[:port][/...]`, without IPv6 brackets.
+fn url_host(rest: &str) -> &str {
+    if let Some(v6) = rest.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or("");
+    }
+    rest.split([':', '/']).next().unwrap_or("")
+}
+
+/// Whether plain http is fine for this host: loopback, or on the tailnet.
+fn plain_http_ok(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if host == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback() || crate::tailscale::is_tailscale_ip(ip);
+    }
+    // `<machine>.<tailnet>.ts.net`: MagicDNS names only resolve inside the
+    // tailnet, so traffic to them goes over WireGuard.
+    host.strip_suffix(".ts.net")
+        .is_some_and(|name| name.contains('.') && !name.starts_with('.'))
 }
 
 pub fn validate_host_name(name: &str) -> Result<(), RemoteError> {
@@ -285,5 +310,37 @@ mod tests {
         assert!(normalize_url("https://user:pw@x.com").is_err());
         assert!(normalize_url("https://x.com/v1").is_err());
         assert!(normalize_url("https://").is_err());
+    }
+
+    #[test]
+    fn tailnet_urls_may_be_plain_http() {
+        for ok in [
+            "http://pons-cloud.tail1a2b3.ts.net:7878",
+            "http://Pons-Cloud.Tail1A2B3.TS.NET:7878/",
+            "http://pons-cloud.tail1a2b3.ts.net",
+            "http://100.101.102.103:7878",
+            "http://[fd7a:115c:a1e0::9]:7878",
+            "http://[::1]:7878",
+            "http://localhost:7878",
+        ] {
+            assert!(normalize_url(ok).is_ok(), "{ok}");
+        }
+        assert_eq!(
+            normalize_url("http://pons-cloud.tail1a2b3.ts.net:7878/").unwrap(),
+            "http://pons-cloud.tail1a2b3.ts.net:7878"
+        );
+        for bad in [
+            "http://ts.net:7878",
+            "http://tail1a2b3.ts.net.evil.com:7878",
+            "http://evil-ts.net:7878",
+            "http://.ts.net",
+            "http://192.168.1.5:7878",
+            "http://100.128.0.1:7878",
+            "http://[2001:db8::1]:7878",
+            "http://pons-cloud:7878",
+            "http://pons-cloud.tail1a2b3.ts.net:7878/v1",
+        ] {
+            assert!(normalize_url(bad).is_err(), "{bad}");
+        }
     }
 }

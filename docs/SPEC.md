@@ -841,6 +841,32 @@ container exits and the platform restarts it. The default target is a Fly.io
 machine with a volume (`infra/cloud/fly.toml`); `docker-compose.yml` runs the
 same on any VPS. The owner's checklist is `apps/cloud/README.md`.
 
+**Network modes (#109).** The host reaches clients one of two ways, chosen
+by `PONS_NETWORK`, else `tailscale` when `TS_AUTHKEY` is set or the volume
+already holds a tailnet identity (`/data/tailscale/tailscaled.state`), else
+`cloudflare` (what earlier images did):
+- `tailscale` (the documented default; no domain needed): `tailscaled
+  --tun=userspace-networking --statedir=/data/tailscale` runs as the
+  non-root user with no capabilities or `/dev/net/tun`, so the same image
+  works on Fly and plain Docker; `tailscale up --auth-key=file:<0600 file>
+  --hostname=$TS_HOSTNAME` (default `pons-cloud`) joins on first start, and
+  the identity on the volume makes the key unnecessary afterwards. The
+  key leaves the environment before `ponsd` starts and never appears on a
+  command line or in the log. Userspace networking has no local tailnet
+  address to bind, so `ponsd` does not use #107's `--tailscale` mode here:
+  it stays on `127.0.0.1:7878` (`serve-remote --listen`, no Access) and
+  `tailscale serve --bg --tcp=7878 tcp://127.0.0.1:7878` forwards the tailnet
+  port to it. Threat model: only tailnet devices the policy lets reach
+  `pons-cloud:7878` get in (WireGuard authenticates and encrypts them), every
+  request still needs a device token, and nothing listens publicly. Since
+  `ponsd` sees every tailnet client as 127.0.0.1, the failed-auth limiter is
+  one bucket for all of them. A setup error (no key on a host that hasn't
+  joined, a bad or used key, an unapproved machine) is logged as one
+  `ERROR:` line and the container exits after `PONS_FAIL_DELAY` (30 s), so a
+  restart loop is slow and visible.
+- `cloudflare`: `cloudflared` with `TUNNEL_TOKEN` and Cloudflare Access, as
+  above.
+
 **Getting repos onto the host.** `pons cloud host-clone <url>` runs the
 `repo_clone` op: the host clones a network URL (never a local path) with its
 own credentials into `repos_dir` (`remote.toml`, else `$PONS_REPOS_DIR`, else
@@ -849,7 +875,9 @@ since `/v1/git/<name>` addresses it. It needs the `settings` action (owner).
 
 **Clients.** `pons cloud connect <url>` (or Settings › Cloud host in the app)
 tests the host with the token (health and whoami) and only then saves the
-host: name and URL (`https://`, or `http://` on loopback) and the optional
+host: name and URL (`https://`, or `http://` on loopback or the tailnet: a
+`<machine>.<tailnet>.ts.net` name or a Tailscale address, where WireGuard
+already encrypts; such a host needs no Access headers) and the optional
 Access service-token client id in `~/.pons/cloud.toml` (0600); the device
 token and the Access client secret as raw keychain items (`cloud:<host>:token`,
 `cloud:<host>:cf-secret`) under Pons's keychain service but outside the
@@ -3238,3 +3266,4 @@ because it needs the Rust engine in-process; the phone never runs it.
 | 2026-12-02 | Sidebar (#81): the project row is the main chat (no "Chat" row); tasks fold and problems are single rows with a status line, all labelled by goal. The desktop reads the tree through a `task_tree` Tauri command calling `pons_api::task_tree` directly (like `agent_queue`), polled with the lanes, rather than a new `Request`. Lanes used by a task show only under it. The top-bar New lane button moved to the project row's ＋ and right-click menu. |
 | 2026-12-02 | Project tabs (#91): Chat · Issues · Files · Activity. The owner merged History and Cost into one Activity tab (Landed with undo, Usage marked as estimates) instead of #91's original separate History and Cost tabs. The landing queue and PR publishing moved into Activity › Landed and show only while something waits, rather than into each task or lane view, so Run queue and Publish stay one place; lanes still join from the lane. Fetch, the authority switch and the git account fold into the remote chip's menu; Push stays visible while there is something to push. |
 | 2026-12-02 | Remote access over Tailscale (#107): `--tailscale` binds the tailnet address ponsd finds itself (the CLI's `status --json`, including the Mac App Store app's binary, else interfaces in Tailscale's ranges) instead of `tailscale serve` (unavailable from the App Store app, and it would put tailscaled in the request path) or binding 0.0.0.0 (exposes the port on every network). Peers outside 100.64.0.0/10, fd7a:115c:a1e0::/48 and loopback are dropped; device tokens stay required. Separately, the HTTP listener for any address now binds in the background with backoff (1 s to 60 s) and reports `starting/listening/waiting/retrying/error` through `ping`, so a missing address or taken port never stops ponsd. Remote status and serve-remote moved to `pons_api::remote_access` so the app's Settings card shares them. |
+| 2026-12-02 | Cloud host on Tailscale (#109): the image ships a pinned, checksum-verified Tailscale and joins the owner's tailnet with userspace networking (no `/dev/net/tun`, no root, same on Fly and Docker), state on the volume so the auth key is needed once; `ponsd` stays on loopback and `tailscale serve --tcp` forwards the tailnet port, rather than #107's `--tailscale` bind, which needs a real tailnet interface. Mode: `PONS_NETWORK`, else tailscale when `TS_AUTHKEY` or saved state exists, else cloudflare (back-compat). Tailscale is the documented default (no domain, no public services); Cloudflare stays an option. Clients accept plain `http://` only for loopback, `*.<tailnet>.ts.net` and Tailscale addresses. Recommended key: one-off, pre-approved, tagged `tag:pons` (tagged nodes don't expire). |

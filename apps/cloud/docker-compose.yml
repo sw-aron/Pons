@@ -3,7 +3,10 @@
 #   docker compose -f apps/cloud/docker-compose.yml up -d --build
 #
 # Secrets go in apps/cloud/.env (ignored by git and by the image build);
-# see apps/cloud/README.md.
+# see apps/cloud/README.md. No ports are published in either network mode:
+# with TS_AUTHKEY the host joins your tailnet (userspace networking, no
+# extra privileges), with TUNNEL_TOKEN it dials out to Cloudflare. The
+# tailnet identity lives on the pons-data volume.
 services:
   pons:
     build:

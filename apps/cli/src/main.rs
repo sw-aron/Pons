@@ -536,7 +536,8 @@ enum CloudCommand {
     /// URL in ~/.pons/cloud.toml and the device token (stdin, or
     /// --token-env) in the OS keychain.
     Connect {
-        /// The host's base URL, e.g. https://pons.example.com.
+        /// The host's base URL: http://pons-cloud.<tailnet>.ts.net:7878 on
+        /// Tailscale, or https://pons.example.com behind Cloudflare.
         url: String,
         /// A name for the host (default: cloud).
         #[arg(long)]
