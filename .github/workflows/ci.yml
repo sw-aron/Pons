@@ -21,10 +21,10 @@ jobs:
   check:
     name: check (${{ matrix.os }})
     # macOS runs on the owner's Mac mini (self-hosted, label pons-mac) for
-    # pushes and same-repo PRs; fork PRs stay on GitHub's hosted runner so
+    # pushes and same-repo PRs by the owner's accounts (sw-aron, aronNormal); fork PRs stay on GitHub's hosted runner so
     # outside code never reaches the owner's machine. The runner also has a
     # job-start guard that refuses anything not started by the owner.
-    runs-on: ${{ (matrix.os == 'macos-latest' && github.repository == 'sw-aron/Pons' && github.actor == 'sw-aron' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","pons-mac"]') || matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && github.repository == 'sw-aron/Pons' && contains(fromJSON('["sw-aron","aronNormal"]'), github.actor) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","pons-mac"]') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
