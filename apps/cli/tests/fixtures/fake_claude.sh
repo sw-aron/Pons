@@ -5,7 +5,8 @@
 # of input: each is echoed back (replayed) when taken in, a message arriving
 # mid-turn joins the turn at its next step, an `interrupt` control request
 # ends the turn (queued messages then run). Otherwise it reads one prompt
-# from stdin. Live stdin lines are kept in stdin-<n>.jsonl. A prompt with SLOW waits mid-turn ($FAKE_SLOW_SECS, else 30s).
+# from stdin. Live stdin lines are kept in stdin-<n>.jsonl; with
+# $FAKE_OUT/stall present, the next line read makes it stop reading (stuck). A prompt with SLOW waits mid-turn ($FAKE_SLOW_SECS, else 30s).
 n=0
 while ! mkdir "$FAKE_OUT/claim-args-$n" 2>/dev/null; do n=$((n+1)); done
 for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
@@ -85,6 +86,8 @@ start() { touch "$busy"; mv "$q" "$q.b"; turn "$q.b" 2>/dev/null & job=$!; }
 job=""
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$FAKE_OUT/stdin-$n.jsonl"
+  # A stuck process: stops reading its input (once per $FAKE_OUT/stall).
+  if [ -e "$FAKE_OUT/stall" ]; then rm -f "$FAKE_OUT/stall"; sleep 600; fi
   case "$line" in
     *'"control_request"'*)
       rid=$(printf '%s\n' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')

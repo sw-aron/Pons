@@ -19,6 +19,11 @@
 //!   closed when the model or effort changes or the session is archived.
 //! - **Attachments** (#104): image attachments go in the user message as
 //!   base64 `image` content blocks; other files are referenced by path.
+//! - **Writes never block** (#159): a batch is marked sent under the chat's
+//!   lock and written after it's let go, non-blocking, within
+//!   [`write_timeout`]. A process that doesn't read the whole line by then is
+//!   stuck: its group is killed (part of the line may be in the pipe) and the
+//!   batch is resent to a fresh `--resume` process.
 //! - **Stop** writes a stream-json `interrupt` control request; if the turn
 //!   hasn't ended within [`STOP_GRACE`] the process group is killed.
 //! - **Cost:** Claude Code's `total_cost_usd` is cumulative per process, so
@@ -145,6 +150,10 @@ fn exit_path(dir: &Path, n: u64) -> PathBuf {
     live_dir(dir).join(format!("{n}.exit"))
 }
 
+fn write_lock_path(dir: &Path, n: u64) -> PathBuf {
+    live_dir(dir).join(format!("{n}.in.lock"))
+}
+
 /// Kill a process group.
 fn kill_group(pid: u32, signal: &str) {
     if pid > 0 {
@@ -180,17 +189,105 @@ pub(crate) fn discard(dir: &Path, state: &mut ChatState) {
     }
 }
 
-/// Write one line to the live process's stdin.
-fn write_line(dir: &Path, n: u64, line: &str) -> Result<(), String> {
+/// How long writing a line to the live process may take before it's
+/// presumed stuck (it stopped reading its input): `$PONS_CHAT_WRITE_SECS`
+/// (fractions allowed), else [`DEFAULT_WRITE_SECS`].
+pub fn write_timeout() -> Duration {
+    std::env::var("PONS_CHAT_WRITE_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|s| *s >= 0.0)
+        .map(Duration::from_secs_f64)
+        .unwrap_or(Duration::from_secs(DEFAULT_WRITE_SECS))
+}
+
+/// The default [`write_timeout`].
+pub const DEFAULT_WRITE_SECS: u64 = 30;
+/// How long `stop` (under the chat's lock) waits to write its interrupt.
+const INTERRUPT_WRITE: Duration = Duration::from_secs(1);
+
+/// Why a line couldn't be written to the live process.
+#[derive(Debug)]
+enum WriteError {
+    /// Not all of it went in by the deadline: the process isn't reading its
+    /// input, and part of the line may be in the pipe.
+    Timeout,
+    Failed(String),
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("the chat's process stopped reading its input"),
+            Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Write one line to the live process's stdin, giving up after `timeout`.
+/// Never blocks past the deadline (#159): the FIFO is written non-blocking,
+/// and writers take turns through `live/<n>.in.lock` so lines don't
+/// interleave. Must not be called with a long `timeout` under the chat's
+/// lock.
+fn write_line(dir: &Path, n: u64, line: &str, timeout: Duration) -> Result<(), WriteError> {
+    let deadline = std::time::Instant::now() + timeout;
+    let fifo = fifo_path(dir, n);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(write_lock_path(dir, n))
+        .map_err(|e| WriteError::Failed(format!("opening the chat's input lock: {e}")))?;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(WriteError::Failed(format!("locking the chat's input: {e}")));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(WriteError::Timeout);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // Read+write never blocks on opening a FIFO, and the wrapper holds it
     // open for reading through the process.
-    let mut fifo = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(fifo_path(dir, n))
-        .map_err(|e| format!("opening the chat's input: {e}"))?;
-    fifo.write_all(format!("{line}\n").as_bytes())
-        .map_err(|e| format!("writing to the chat: {e}"))
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(&fifo)
+        .map_err(|e| WriteError::Failed(format!("opening the chat's input: {e}")))?;
+    let data = format!("{line}\n");
+    let mut rest = data.as_bytes();
+    while !rest.is_empty() {
+        match file.write(rest) {
+            Ok(0) => {
+                return Err(WriteError::Failed(
+                    "writing to the chat: no progress".into(),
+                ));
+            }
+            Ok(k) => rest = &rest[k..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(WriteError::Timeout);
+                }
+                // The process went away (closed or discarded meanwhile).
+                if !fifo.exists() || exit_path(dir, n).exists() {
+                    return Err(WriteError::Failed("the chat's process went away".into()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(WriteError::Failed(format!("writing to the chat: {e}"))),
+        }
+    }
+    Ok(())
 }
 
 /// A stream-json user message, its fields in a fixed order (the content
@@ -209,14 +306,16 @@ fn user_line(uuid: &str, text: &str, images: &[attachments::ChatAttachment]) -> 
 }
 
 /// Ask the live process to interrupt its turn. Called from `stop` (under the
-/// chat's lock).
+/// chat's lock), so it waits only briefly: if the line can't go in (the
+/// process isn't reading, or a big message is still being written), the
+/// caller closes the process instead.
 pub(crate) fn interrupt(dir: &Path, p: &LiveProcess) -> Result<(), String> {
     let line = json!({
         "type": "control_request",
         "request_id": format!("pons-stop-{}", now_ms()),
         "request": { "subtype": "interrupt" },
     });
-    write_line(dir, p.n, &line.to_string())
+    write_line(dir, p.n, &line.to_string(), INTERRUPT_WRITE).map_err(|e| e.to_string())
 }
 
 /// Messages that can go to the live process now, and whether it's the settle
@@ -764,6 +863,7 @@ fn exited(root: &Path, t: &mut Tail, emit: &dyn Fn(Value)) -> Result<(), String>
         }
         let _ = std::fs::remove_file(fifo_path(&dir, p.n));
         let _ = std::fs::remove_file(exit_path(&dir, p.n));
+        let _ = std::fs::remove_file(write_lock_path(&dir, p.n));
         Ok(())
     })?;
     emit_entries(root, &entries, emit);
@@ -804,7 +904,7 @@ fn send(
     emit: &dyn Fn(Value),
 ) -> Result<Option<(u64, Started)>, String> {
     let ids: Vec<u64> = batch.iter().map(|m| m.id).collect();
-    let (child, entries) = update(root, |chat| {
+    let (out, entries) = update(root, |chat| {
         // Still what can go now (the lock was let go)?
         let fresh = sendable(&chat.state);
         if fresh
@@ -812,7 +912,7 @@ fn send(
             .map(|b| b.iter().map(|m| m.id).collect::<Vec<_>>())
             != Some(ids.clone())
         {
-            return Ok(None);
+            return Ok((None, None));
         }
         let dir = chat.dir.clone();
         let mut child = None;
@@ -822,7 +922,7 @@ fn send(
                 Err(e) => {
                     // Couldn't start: answer the batch with a failed turn.
                     spawn_failed(chat, &batch, &e)?;
-                    return Ok(None);
+                    return Ok((None, None));
                 }
             }
         }
@@ -849,11 +949,8 @@ fn send(
             );
         }
         let uuid = new_session_id();
-        if let Err(e) = write_line(&dir, p.n, &user_line(&uuid, &prompt, &images)) {
-            // The next poll sees the process gone and puts it back.
-            chat.push(None, None, ChatEntryKind::Notice { text: e });
-            return Ok(child.map(|c| (p.n, c)));
-        }
+        // Marked sent now, written after the lock is let go (#159).
+        let line = user_line(&uuid, &prompt, &images);
         for m in &mut chat.state.queue {
             if ids.contains(&m.id) {
                 m.sent = Some(uuid.clone());
@@ -871,11 +968,54 @@ fn send(
             },
             sent_at: now_ms(),
         });
-        Ok(child.map(|c| (p.n, c)))
+        Ok((child.map(|c| (p.n, c)), Some((p.n, line))))
+    })?;
+    let (child, write) = out;
+    emit_entries(root, &entries, emit);
+    emit_status(root, emit);
+    let Some((n, line)) = write else {
+        return Ok(child);
+    };
+    // The process may be slow to read (or not reading at all): never block
+    // on it while holding the chat's lock, and not past the deadline.
+    if let Err(e) = write_line(&chat_dir(root), n, &line, write_timeout()) {
+        written_badly(root, n, &e, emit)?;
+    }
+    Ok(child)
+}
+
+/// A batch couldn't be written to live process `n`: unless it's already
+/// gone, close it (killed: part of the line may be in its input) so it
+/// exits and the batch goes back in the queue, to be resent to a fresh
+/// `--resume` process, like one that didn't take a message in.
+fn written_badly(root: &Path, n: u64, e: &WriteError, emit: &dyn Fn(Value)) -> Result<(), String> {
+    let (_, entries) = update(root, |chat| {
+        let dir = chat.dir.clone();
+        if let Some(p) = chat.state.live.as_mut().filter(|p| p.n == n)
+            && p.closing.is_none()
+        {
+            close(
+                &dir,
+                p,
+                match e {
+                    WriteError::Timeout => "it stopped reading its input",
+                    WriteError::Failed(_) => "a message couldn't be written to it",
+                },
+            );
+            kill_group(p.pid, "-KILL");
+            chat.push(
+                None,
+                None,
+                ChatEntryKind::Notice {
+                    text: format!("{e}; restarting it to resend the message"),
+                },
+            );
+        }
+        Ok(())
     })?;
     emit_entries(root, &entries, emit);
     emit_status(root, emit);
-    Ok(child)
+    Ok(())
 }
 
 /// Record a batch that couldn't start a process as a failed turn.
@@ -1096,6 +1236,33 @@ mod tests {
         let mut stopping = state.clone();
         stopping.running.as_mut().unwrap().stop_requested = true;
         assert_eq!(ids(sendable(&stopping)), None);
+    }
+
+    #[test]
+    fn writes_give_up_when_nobody_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(live_dir(dir)).unwrap();
+        let made = Command::new("mkfifo")
+            .arg(fifo_path(dir, 1))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // A small line fits in the pipe.
+        write_line(dir, 1, "hello", Duration::from_millis(200)).unwrap();
+        // A big one (an image as base64) doesn't when nothing reads it: the
+        // write gives up at the deadline instead of blocking forever.
+        let big = "x".repeat(1024 * 1024);
+        let start = std::time::Instant::now();
+        let err = write_line(dir, 1, &big, Duration::from_millis(300)).unwrap_err();
+        assert!(matches!(err, WriteError::Timeout), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // A process that went away ends the wait early.
+        std::fs::write(exit_path(dir, 1), "143\n").unwrap();
+        let start = std::time::Instant::now();
+        let err = write_line(dir, 1, &big, Duration::from_secs(60)).unwrap_err();
+        assert!(matches!(err, WriteError::Failed(_)), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

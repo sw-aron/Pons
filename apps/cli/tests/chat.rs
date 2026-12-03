@@ -1001,6 +1001,87 @@ fn attachments_and_effort_reach_claude() {
     assert!(!out.status.success());
 }
 
+/// A live process that stops reading its input must not wedge the chat
+/// (#159): a big message (an image as base64, more than the pipe holds) is
+/// written outside the chat's lock with a deadline, other chat requests keep
+/// answering meanwhile, and the stuck process is killed and the messages
+/// resent to a fresh `--resume` process.
+#[test]
+fn a_process_that_stops_reading_is_restarted_and_gets_the_message() {
+    let env = Env::new();
+    let run = |args: &[&str]| -> Value {
+        let out = env
+            .command()
+            .arg("--json")
+            .args(args)
+            .env("PONS_CHAT_WRITE_SECS", "2")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pons {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    run(&["chat", "send", "first", "--wait"]);
+    let session = env.arg_after(0, "--session-id").unwrap();
+
+    // The process takes in the next line, then stops reading.
+    std::fs::write(env.out.join("stall"), "").unwrap();
+    let hold = run(&["chat", "send", "hold on"]);
+    env.wait_until("the stalling process to read the message", |_| {
+        !env.out.join("stall").exists()
+    });
+    // ~400 KB of base64: far more than a pipe buffer.
+    let png = env.root.join("big.png");
+    let mut data = b"\x89PNG".to_vec();
+    data.resize(300 * 1024, 7);
+    std::fs::write(&png, &data).unwrap();
+    let started = std::time::Instant::now();
+    let big = run(&["chat", "send", "look", "--attach", "big.png"]);
+    assert!(started.elapsed() < Duration::from_secs(5), "send hung");
+    // The chat keeps answering while the write waits on the stuck process.
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        run(&["chat", "status"]);
+        assert!(started.elapsed() < Duration::from_secs(3), "status hung");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // It's restarted (resuming the session) and both messages are answered.
+    let status = env.wait_until("the messages to be answered", |s| {
+        s["queued"] == 0 && s["running"] == false && s["turns"].as_u64() >= Some(2)
+    });
+    assert_eq!(env.processes(), 2, "{status}");
+    assert_eq!(env.arg_after(1, "--resume"), Some(session));
+    let entries = env.entries();
+    let answered: Vec<Value> = entries
+        .iter()
+        .filter(|e| {
+            (e["kind"] == "turn_start" || e["kind"] == "turn_input")
+                && e["turn"].as_u64() >= Some(2)
+        })
+        .flat_map(|e| e["messages"].as_array().unwrap().clone())
+        .collect();
+    assert!(answered.contains(&hold["id"]), "{answered:?}");
+    assert!(answered.contains(&big["id"]), "{answered:?}");
+    assert!(
+        entries.iter().any(|e| e["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("stopped reading"))),
+        "a notice says why it restarted"
+    );
+    // The fresh process got the whole image.
+    let stdin = std::fs::read_to_string(env.out.join("stdin-1.jsonl")).unwrap();
+    let line = stdin.lines().find(|l| l.contains("\"image\"")).unwrap();
+    let line: Value = serde_json::from_str(line).unwrap();
+    let image = line["message"]["content"][0]["source"]["data"]
+        .as_str()
+        .unwrap();
+    assert_eq!(image.len(), (data.len() as f64 / 3.0).ceil() as usize * 4);
+}
+
 #[test]
 fn per_turn_runs_reference_attachments_by_path() {
     let env = Env::new();

@@ -2077,7 +2077,13 @@ per-turn runs.
   hasn't ended after 5 s the process group is killed. `--clear-queue` also
   drops messages already written but not taken in (closing the process).
 - **Recovery and fallback.** A batch not taken in within 3 minutes closes the
-  process and is resent. A process that exits without taking anything in
+  process and is resent. Writing to the FIFO never happens under the chat's
+  lock (#159): the batch is marked sent, then written non-blocking (writers
+  take turns via `live/<n>.in.lock`); if the line isn't all in within
+  `PONS_CHAT_WRITE_SECS` (default 30) the process isn't reading its input, so
+  its group is killed (part of the line may be in the pipe) and the batch is
+  resent to a fresh `--resume` process. `stop` waits at most 1 s to write its
+  interrupt and otherwise closes the process. A process that exits without taking anything in
   fails the turn, unless its stderr says the stream-json flags are unknown,
   which sets `live_unsupported` and falls back to per-turn runs. A live
   process left by a crashed runner is adopted by the next one.
