@@ -24,6 +24,7 @@ import type {
   LaneView,
   NotifyKind,
   NotifyKindSetting,
+  DeviceList,
   PushDevice,
   QueueEntry,
   RemoteStatus,
@@ -110,6 +111,8 @@ export interface PonsClient {
   issueComment(repo: string, key: string, body: string): Promise<Issue>;
 
   notifyList(): Promise<NotifyKindSetting[]>;
+  /** The host's machines and their check runs (#134). Read only: adding, removing and routing are host-only. */
+  devices(): Promise<DeviceList>;
   notifySet(kind: NotifyKind, enabled: boolean): Promise<NotifyKindSetting[]>;
 
   /** Who this device is (token name, scope, role). */

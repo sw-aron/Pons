@@ -486,6 +486,37 @@ export function createMockClient(): PonsClient {
         actor: you, files: l.view.files.map((f) => f.path), created_at: nowSec(),
       };
     },
+    async devices() {
+      await delay(80);
+      const gb = 1024 ** 3;
+      const studioRun = {
+        id: "r1", device: "studio", repo: repos[0]?.entry.path ?? "/Users/you/code/demo", lane: "auth-refresh",
+        commit_id: hex(16), state: "running" as const, summary: "1 check(s)", started_at: nowSec() - 40,
+      };
+      const laptopRun = {
+        id: "r0", device: "laptop", repo: repos[0]?.entry.path ?? "/Users/you/code/demo", lane: "parser-edge",
+        commit_id: hex(16), state: "pass" as const, summary: "tests pass", started_at: nowSec() - 9000, finished_at: nowSec() - 8700,
+      };
+      return {
+        devices: [
+          {
+            name: "studio", connection: "ssh" as const, url: "", ssh: "studio-agent",
+            labels: ["macos", "arm64", "cpus:14", "mem:36g", "node", "git", "xcode"], owner_labels: [],
+            info: { hostname: "studio", os: "macos", arch: "arm64", cpus: 14, memory_bytes: 36 * gb, tools: ["node", "git", "xcode"], version: "" },
+            added_at: t0 - 86400 * 3, online: true, last_seen: nowSec() - 20, last_run: studioRun,
+          },
+          {
+            name: "laptop", connection: "ssh" as const, url: "", ssh: "me@laptop",
+            labels: ["windows", "x86_64", "cpus:22", "mem:63g", "cargo", "node", "git"], owner_labels: ["builds"],
+            info: { hostname: "LAPTOP", os: "windows", arch: "x86_64", cpus: 22, memory_bytes: 63 * gb, tools: ["cargo", "node", "git"], version: "" },
+            added_at: t0 - 86400, online: false, last_seen: nowSec() - 7200, last_run: laptopRun,
+          },
+        ],
+        routes: {},
+        joined: [],
+        runs: [studioRun, laptopRun],
+      };
+    },
     ...createMockChats({
       repos: () => repos.map((r) => r.entry.path),
       lanes: (path) => repo(path).lanes.map((l) => l.view),

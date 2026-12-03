@@ -84,6 +84,22 @@ pub struct TokenRecord {
     pub hash: String,
     /// Unix seconds.
     pub created_at: i64,
+    /// What the token is for when it isn't a general remote-access token.
+    /// [`PURPOSE_DEVICE_RUNNER`]: a host that paired this machine as a
+    /// device (#134); accepted only on the `/v1/device/*` endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+}
+
+/// The purpose of the token a paired host uses to run checks on this
+/// machine (see `crate::devices`).
+pub const PURPOSE_DEVICE_RUNNER: &str = "device-runner";
+
+impl TokenRecord {
+    /// Whether this token only lets a paired host run work here.
+    pub fn is_device_runner(&self) -> bool {
+        self.purpose.as_deref() == Some(PURPOSE_DEVICE_RUNNER)
+    }
 }
 
 /// A newly created token: the record plus the secret, shown once.
@@ -289,7 +305,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), RemoteError> {
     }
 }
 
-fn random_bytes(n: usize) -> Result<Vec<u8>, RemoteError> {
+pub(crate) fn random_bytes(n: usize) -> Result<Vec<u8>, RemoteError> {
     let mut buf = vec![0u8; n];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut buf))
@@ -297,7 +313,7 @@ fn random_bytes(n: usize) -> Result<Vec<u8>, RemoteError> {
     Ok(buf)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -316,6 +332,15 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Create a token and store its hash. The returned secret isn't kept anywhere.
 pub fn create_token(name: &str, scope: Scope) -> Result<CreatedToken, RemoteError> {
+    create_token_with(name, scope, None)
+}
+
+/// [`create_token`] with a purpose (see [`TokenRecord::purpose`]).
+pub fn create_token_with(
+    name: &str,
+    scope: Scope,
+    purpose: Option<&str>,
+) -> Result<CreatedToken, RemoteError> {
     validate_name(name)?;
     let mut tokens = list_tokens()?;
     let id = loop {
@@ -334,6 +359,7 @@ pub fn create_token(name: &str, scope: Scope) -> Result<CreatedToken, RemoteErro
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
+        purpose: purpose.map(str::to_owned),
     };
     tokens.push(record.clone());
     write_tokens(tokens)?;
@@ -371,6 +397,7 @@ pub fn import_token(name: &str, scope: Scope, token: &str) -> Result<TokenRecord
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
+        purpose: None,
     };
     tokens.push(record.clone());
     write_tokens(tokens)?;
@@ -446,6 +473,7 @@ mod tests {
             scope: Scope::Read,
             hash: hash_token(token),
             created_at: 0,
+            purpose: None,
         };
         assert_eq!(record.hash.len(), 64);
         assert_ne!(record.hash, token);
@@ -487,6 +515,7 @@ mod tests {
                 scope: Scope::Admin,
                 hash: hash_token("x"),
                 created_at: 1,
+                purpose: None,
             }],
         };
         let text = toml::to_string(&file).unwrap();

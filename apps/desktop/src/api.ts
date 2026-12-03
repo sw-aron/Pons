@@ -783,6 +783,60 @@ export type NotifyKind =
   | "chat_reply"
   | "chat_approval";
 
+/** What a machine reported about itself (#134); its automatic labels come from this. */
+export interface DeviceInfo {
+  hostname: string;
+  os: string;
+  arch: string;
+  cpus: number;
+  memory_bytes: number;
+  tools: string[];
+  version: string;
+}
+/** One check run on a machine. */
+export interface DeviceRun {
+  id: string;
+  device: string;
+  repo: string;
+  lane: string;
+  commit_id: string;
+  state: "running" | "pass" | "fail" | "error";
+  summary: string;
+  started_at: number;
+  finished_at?: number;
+}
+/** A machine Pons can run work on: paired over Tailscale (ponsd) or reached with ssh. */
+export interface DeviceView {
+  name: string;
+  connection: "ponsd" | "ssh";
+  url: string;
+  ssh?: string;
+  labels: string[];
+  owner_labels: string[];
+  info: DeviceInfo;
+  added_at: number;
+  online: boolean;
+  last_seen?: number;
+  error?: string;
+  last_run?: DeviceRun;
+}
+export interface DeviceList {
+  devices: DeviceView[];
+  /** Routing rules by repo root: ordered targets (device name, label:<l>, local). */
+  routes: Record<string, { checks?: string[] }>;
+  joined: { host: string; url: string; token_id: string; joined_at: number }[];
+  runs: DeviceRun[];
+}
+/** A one-time join code for a new machine and its QR code; works once, for ten minutes. */
+export interface DeviceJoinCode {
+  code: string;
+  url: string;
+  host: string;
+  expires_at: number;
+  command: string;
+  qr_svg: string;
+}
+
 /** A device token for the phone app and its QR code (`pons://pair?...`), shown once. */
 export interface PhonePairing {
   record: { id: string; name: string; scope: "read" | "write" | "admin"; created_at: number };
@@ -1130,6 +1184,14 @@ export const api = {
     call<SecretInfo>("secret_set", { name, value, repo, global, description }),
   secretRotate: (name: string, value: string) => call<SecretInfo>("secret_rotate", { name, value }),
   /** Cloud hosts (#15), tested now. Never returns a token. */
+  devices: (probe = false) => call<DeviceList>("devices_list", { probe }),
+  deviceCode: (url: string | null) => call<DeviceJoinCode>("device_code", { url }),
+  deviceAddSsh: (target: string, name: string | null) => call<unknown>("device_add_ssh", { target, name }),
+  deviceRemove: (name: string) => call<{ removed: string; device_revoked_token: boolean }>("device_remove", { name }),
+  deviceRename: (name: string, newName: string) => call<unknown>("device_rename", { name, newName }),
+  deviceLabel: (name: string, add: string[], remove: string[]) => call<unknown>("device_label", { name, add, remove }),
+  deviceRoute: (repo: string, checks: string[] | null, clear = false) =>
+    call<{ repo: string; routes: { checks?: string[] } }>("device_route", { repo, checks, clear }),
   cloudStatus: () => call<CloudHostStatus[]>("cloud_status"),
   /** The token goes to the keychain once and is never returned. */
   cloudConnect: (url: string, token: string, cfClientId: string | null, cfSecret: string | null) =>

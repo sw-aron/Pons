@@ -238,6 +238,8 @@ mod tests {
                 result("tests", CheckStatus::Fail, &"x".repeat(10_000)),
             ],
             passed: false,
+            device: None,
+            routing: None,
         };
         let project =
             ProjectConfig::parse("[[check]]\nname = \"tests\"\nrun = \"cargo test\"\n").unwrap();

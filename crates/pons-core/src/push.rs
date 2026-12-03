@@ -530,6 +530,7 @@ mod tests {
             scope: Scope::Write,
             hash: String::new(),
             created_at: 0,
+            purpose: None,
         }
     }
 

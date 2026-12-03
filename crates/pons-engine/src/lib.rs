@@ -32,7 +32,9 @@ mod undo;
 mod unland;
 
 pub use bridge::{AdoptOutcome, AdoptedMerge, FetchOutcome, PushOutcome, RemoteStatus, git_remote};
-pub use checks::{CheckPlan, TestOutcome, broker_prompt, discard_plan, run_checks};
+pub use checks::{
+    CheckPlan, TestOutcome, broker_prompt, discard_plan, run_checks, run_command_check,
+};
 pub use error::{Error, Result};
 pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};
 pub use issues::{IssueEdit, IssueSyncStart};

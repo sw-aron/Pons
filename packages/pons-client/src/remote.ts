@@ -21,6 +21,7 @@ import type {
   Landing,
   LaneView,
   NotifyKindSetting,
+  DeviceList,
   PushDevice,
   QueueEntry,
   RemoteStatus,
@@ -173,6 +174,7 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     issueComment: (repo, key, body) => request<Issue>(repo, "issue_comment", { issue: key, body, author: actor }),
 
     notifyList: () => op<NotifyKindSetting[]>("notify_list"),
+    devices: () => op<DeviceList>("devices"),
     notifySet: (kind, enabled) => op<NotifyKindSetting[]>("notify_set", { kind, enabled }),
 
     whoami: () => send<WhoAmI>("/v1/whoami", { headers: { ...options.headers, Authorization: `Bearer ${token}` } }),

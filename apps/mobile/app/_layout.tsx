@@ -47,6 +47,7 @@ export default function RootLayout() {
         <Stack.Screen name="issues" options={{ title: "Issues" }} />
         <Stack.Screen name="issue" options={{ title: "Issue" }} />
         <Stack.Screen name="history" options={{ title: "History & cost" }} />
+        <Stack.Screen name="machines" options={{ title: "Machines" }} />
         <Stack.Screen name="pair" options={{ title: "Add a host" }} />
         <Stack.Screen name="start-agent" options={sheet} />
         <Stack.Screen name="issue-new" options={sheet} />

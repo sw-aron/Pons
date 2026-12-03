@@ -459,6 +459,27 @@ impl Remote {
             info["ok"] = true.into();
             return json_response(StatusCode::OK, &info);
         }
+        // Devices (#134): only tailnet peers and this machine, never through
+        // a proxy, whatever mode the listener is in.
+        let device_route = path.starts_with("/v1/device/") || path == "/v1/devices/join";
+        if device_route {
+            let forwarded = ["cf-connecting-ip", "x-forwarded-for", "forwarded"]
+                .iter()
+                .any(|h| req.headers().contains_key(*h));
+            if !pons_core::devices::device_peer_allowed(peer.ip(), forwarded) {
+                log(&format!(
+                    "remote: refused {} on {path}: devices are reached only over the tailnet",
+                    peer.ip()
+                ));
+                return error(
+                    StatusCode::FORBIDDEN,
+                    "devices are reached only over the tailnet",
+                );
+            }
+        }
+        if method == Method::POST && path == "/v1/devices/join" {
+            return self.device_join(peer.ip(), req).await;
+        }
         let caller = match self.authenticate(peer.ip(), req.headers()).await {
             Ok(caller) => caller,
             Err(Denied::TooMany) => {
@@ -469,6 +490,21 @@ impl Remote {
             }
             Err(Denied::Unauthorized(why)) => return error(StatusCode::UNAUTHORIZED, &why),
         };
+        // A paired host's token runs checks here and does nothing else; the
+        // device endpoints take nothing else.
+        if caller.token.is_device_runner() != path.starts_with("/v1/device/") {
+            return error(
+                StatusCode::FORBIDDEN,
+                if caller.token.is_device_runner() {
+                    "this token only lets a paired host run checks on this device"
+                } else {
+                    "only a host that paired this device may use it (pons device join)"
+                },
+            );
+        }
+        if path.starts_with("/v1/device/") {
+            return self.device(&caller, method, &path, req).await;
+        }
         match (method, path.as_str()) {
             (Method::GET, "/v1/whoami") => match authorize(&caller, None, Action::Read) {
                 Ok(d) => json_response(
@@ -500,6 +536,164 @@ impl Remote {
                 let name = p.trim_start_matches("/v1/op/").to_owned();
                 match read_json::<Value>(req).await {
                     Ok(args) => self.op(&caller, &name, args).await,
+                    Err(response) => response,
+                }
+            }
+            _ => error(StatusCode::NOT_FOUND, "no such endpoint"),
+        }
+    }
+
+    /// `POST /v1/devices/join`: a new device presents a one-time join code
+    /// the owner made here (as the bearer) with its URL and token.
+    async fn device_join(&self, ip: IpAddr, req: HttpRequest) -> HttpResponse {
+        let client = ip.to_string();
+        {
+            let mut failures = self.failures.lock().expect("rate limiter poisoned");
+            let now = Instant::now();
+            failures.retain(|_, (start, _)| now.duration_since(*start) < FAILURE_WINDOW);
+            if failures
+                .get(&client)
+                .is_some_and(|(_, n)| *n >= MAX_FAILURES)
+            {
+                return error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many failed authentications; try again in a minute",
+                );
+            }
+        }
+        let join_token = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|t| t.trim().to_owned())
+            .unwrap_or_default();
+        let request = match read_json::<pons_api::devices::JoinRequest>(req).await {
+            Ok(r) => r,
+            Err(response) => return response,
+        };
+        let result = blocking(move || pons_api::devices::accept_join(&join_token, request))
+            .await
+            .and_then(|r| r);
+        match result {
+            Ok(value) => {
+                log(&format!(
+                    "devices: {} joined from {client}",
+                    value["name"].as_str().unwrap_or("")
+                ));
+                json_response(StatusCode::OK, &value)
+            }
+            Err(why) => {
+                let mut failures = self.failures.lock().expect("rate limiter poisoned");
+                failures
+                    .entry(client.clone())
+                    .or_insert((Instant::now(), 0))
+                    .1 += 1;
+                log(&format!("devices: refused a join from {client}: {why}"));
+                error(StatusCode::FORBIDDEN, &why)
+            }
+        }
+    }
+
+    /// The runner endpoints a paired host uses (`/v1/device/*`). The caller
+    /// holds a device-runner token; it must also be admin-scoped and its
+    /// principal an owner here, so only the owner's own host runs work.
+    async fn device(
+        &self,
+        caller: &Caller,
+        method: Method,
+        path: &str,
+        req: HttpRequest,
+    ) -> HttpResponse {
+        if caller.token.scope != pons_core::remote::Scope::Admin {
+            return error(
+                StatusCode::FORBIDDEN,
+                "only an owner-scoped host token may run work on this device",
+            );
+        }
+        if let Err(response) = authorize(caller, None, Action::Settings) {
+            return response;
+        }
+        let rest = path.trim_start_matches("/v1/device/");
+        match (method, rest) {
+            (Method::GET, "info") => {
+                json_response(StatusCode::OK, &pons_api::devices::runner_info())
+            }
+            (Method::POST, "run") => {
+                let request = match read_json::<pons_api::devices::RunRequest>(req).await {
+                    Ok(r) => r,
+                    Err(response) => return response,
+                };
+                match blocking(move || pons_api::devices::runner_start(request))
+                    .await
+                    .and_then(|r| r)
+                {
+                    Ok(job) => {
+                        log(&format!("devices: {} started job {job}", caller.token.name));
+                        json_response(StatusCode::OK, &json!({ "job": job }))
+                    }
+                    Err(e) => error(StatusCode::BAD_REQUEST, &e),
+                }
+            }
+            (Method::GET, p) if p.starts_with("jobs/") => {
+                let id = p.trim_start_matches("jobs/").to_owned();
+                let since = req
+                    .uri()
+                    .query()
+                    .unwrap_or("")
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("since="))
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                match pons_api::devices::runner_poll(&id, since) {
+                    Ok(view) => json_response(
+                        StatusCode::OK,
+                        &serde_json::to_value(view).unwrap_or_default(),
+                    ),
+                    Err(e) => error(StatusCode::NOT_FOUND, &e),
+                }
+            }
+            (Method::POST, "leave") => match pons_api::devices::runner_leave(&caller.token.id) {
+                Ok(v) => {
+                    log(&format!(
+                        "devices: {} removed this device",
+                        caller.token.name
+                    ));
+                    json_response(StatusCode::OK, &v)
+                }
+                Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+            },
+            (method, p) if p.starts_with("git/") => {
+                let p = p.trim_start_matches("git/");
+                let Some((key, rest)) = p.split_once('/') else {
+                    return error(StatusCode::NOT_FOUND, "no such endpoint");
+                };
+                let query = req.uri().query().unwrap_or("").to_owned();
+                // The host only ever pushes the commit to test.
+                if git_service(&method, rest, &query) != Some("git-receive-pack") {
+                    return error(
+                        StatusCode::NOT_FOUND,
+                        "devices only accept pushes of the commit to test",
+                    );
+                }
+                let checkout = match pons_api::devices::runner_repo(key) {
+                    Ok(c) => c,
+                    Err(e) => return error(StatusCode::BAD_REQUEST, &e),
+                };
+                let key = key.to_owned();
+                match http_backend(
+                    req,
+                    &method,
+                    &query,
+                    &checkout.join(".git"),
+                    format!("/{rest}"),
+                    &caller.token.name,
+                    &[("receive.denyCurrentBranch", "ignore")],
+                    &key,
+                )
+                .await
+                {
+                    Ok((response, _)) => response,
                     Err(response) => response,
                 }
             }
@@ -707,81 +901,28 @@ impl Remote {
         if let Err(response) = authorize(caller, Some(&root), action) {
             return response;
         }
-        let header = |name: &str| {
-            req.headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_owned()
+        let (response, ok) = match http_backend(
+            req,
+            &method,
+            &query,
+            &root.join(".git"),
+            format!("/{rest}"),
+            &caller.principal.actor_name(),
+            // The host's main checkout may have trunk checked out in git. A
+            // push may still move it: Pons adopts trunk moves made with git
+            // right after (below), and its working copies are jj's, not
+            // git's index.
+            &[("receive.denyCurrentBranch", "ignore")],
+            name,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(response) => return response,
         };
-        let content_type = header("content-type");
-        let encoding = header("content-encoding");
-        let protocol = header("git-protocol");
-        let body = match Limited::new(req.into_body(), MAX_GIT_BODY).collect().await {
-            Ok(b) => b.to_bytes(),
-            Err(e) => {
-                return error(StatusCode::PAYLOAD_TOO_LARGE, &format!("reading body: {e}"));
-            }
-        };
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.arg("http-backend")
-            .env("GIT_PROJECT_ROOT", root.join(".git"))
-            .env("GIT_HTTP_EXPORT_ALL", "1")
-            .env("PATH_INFO", format!("/{rest}"))
-            .env("REQUEST_METHOD", method.as_str())
-            .env("QUERY_STRING", &query)
-            .env("CONTENT_TYPE", &content_type)
-            .env("CONTENT_LENGTH", body.len().to_string())
-            .env("REMOTE_USER", caller.principal.actor_name())
-            .env("REMOTE_ADDR", "127.0.0.1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        // The host's main checkout may have trunk checked out in git. A push
-        // may still move it: Pons adopts trunk moves made with git right
-        // after (below), and its working copies are jj's, not git's index.
-        cmd.env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "receive.denyCurrentBranch")
-            .env("GIT_CONFIG_VALUE_0", "ignore");
-        if !encoding.is_empty() {
-            cmd.env("HTTP_CONTENT_ENCODING", &encoding);
-        }
-        if !protocol.is_empty() {
-            cmd.env("GIT_PROTOCOL", &protocol);
-        }
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                return error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("running git http-backend: {e}"),
-                );
-            }
-        };
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let writer = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(&body).await;
-        });
-        let output = match child.wait_with_output().await {
-            Ok(output) => output,
-            Err(e) => {
-                return error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("git http-backend: {e}"),
-                );
-            }
-        };
-        let _ = writer.await;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.trim().is_empty() {
-            log(&format!("remote: git {name}: {}", stderr.trim()));
-        }
-        let response = cgi_response(&output.stdout);
         // A push may have moved trunk: bring it in now, so the host's lanes
         // and listings see it without waiting for the next request.
-        if service == "git-receive-pack" && method == Method::POST && output.status.success() {
+        if service == "git-receive-pack" && method == Method::POST && ok {
             let envelope = Envelope {
                 id: 0,
                 repo: root.clone(),
@@ -1077,6 +1218,97 @@ async fn push_op(caller: &Caller, name: &str, args: Value) -> HttpResponse {
     )
 }
 
+/// Run `git http-backend` for one request against the repo at
+/// `project_root` (its git dir) and turn its output into a response, with
+/// whether git succeeded. `config` is passed as `GIT_CONFIG_*` for that
+/// process only.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+async fn http_backend(
+    req: HttpRequest,
+    method: &Method,
+    query: &str,
+    project_root: &Path,
+    path_info: String,
+    user: &str,
+    config: &[(&str, &str)],
+    label: &str,
+) -> Result<(HttpResponse, bool), HttpResponse> {
+    let header = |name: &str| {
+        req.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let content_type = header("content-type");
+    let encoding = header("content-encoding");
+    let protocol = header("git-protocol");
+    let body = match Limited::new(req.into_body(), MAX_GIT_BODY).collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => {
+            return Err(error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!("reading body: {e}"),
+            ));
+        }
+    };
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("http-backend")
+        .env("GIT_PROJECT_ROOT", project_root)
+        .env("GIT_HTTP_EXPORT_ALL", "1")
+        .env("PATH_INFO", path_info)
+        .env("REQUEST_METHOD", method.as_str())
+        .env("QUERY_STRING", query)
+        .env("CONTENT_TYPE", &content_type)
+        .env("CONTENT_LENGTH", body.len().to_string())
+        .env("REMOTE_USER", user)
+        .env("REMOTE_ADDR", "127.0.0.1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    cmd.env("GIT_CONFIG_COUNT", config.len().to_string());
+    for (i, (k, v)) in config.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), k)
+            .env(format!("GIT_CONFIG_VALUE_{i}"), v);
+    }
+    if !encoding.is_empty() {
+        cmd.env("HTTP_CONTENT_ENCODING", &encoding);
+    }
+    if !protocol.is_empty() {
+        cmd.env("GIT_PROTOCOL", &protocol);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("running git http-backend: {e}"),
+            ));
+        }
+    };
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let writer = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(&body).await;
+    });
+    let output = match child.wait_with_output().await {
+        Ok(output) => output,
+        Err(e) => {
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("git http-backend: {e}"),
+            ));
+        }
+    };
+    let _ = writer.await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        log(&format!("remote: git {label}: {}", stderr.trim()));
+    }
+    Ok((cgi_response(&output.stdout), output.status.success()))
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1136,6 +1368,9 @@ fn op_action(name: &str) -> Option<Action> {
         // reading is a viewer's, changing them is a setting (owner).
         "notify_list" => Some(Action::Read),
         "notify_set" => Some(Action::Settings),
+        // The owner's devices and their runs (#134): read only. Pairing,
+        // removing, labels and routing are host-only, like tokens.
+        "devices" => Some(Action::Read),
         "agent_start" | "agent_stop" | "agent_send" | "agent_unqueue" => Some(Action::AgentStart),
         // Creating a root task makes at most a lane; splitting, steps and
         // retries start agents; landing a task lands; forgetting one is a
@@ -1581,6 +1816,9 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpResponse> {
     Ok(match name {
         "repos" => to_json(pons_api::repos()),
+        "devices" => blocking(|| to_json(pons_api::devices::device_list(false)))
+            .await
+            .and_then(|r| r),
         "accounts" => to_json(pons_api::account_list()),
         "account_default" => {
             let a: AccountDefaultArgs = args(value)?;

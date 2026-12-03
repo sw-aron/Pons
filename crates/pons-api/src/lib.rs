@@ -21,6 +21,8 @@ pub mod chat;
 pub mod cli_tools;
 pub mod cloud;
 mod cost;
+pub mod devices;
+pub mod devices_ssh;
 pub mod exit;
 mod fix;
 mod issues;
@@ -207,6 +209,10 @@ pub enum Request {
     CheckRecord {
         plan: CheckPlan,
         results: Vec<CheckResult>,
+        /// The device the command checks ran on (#134), for the `check`
+        /// event; absent when they ran on the caller's machine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
     },
     /// Delete a prepared checkout without recording anything.
     CheckDiscard { plan: CheckPlan },
@@ -992,7 +998,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         }
         Request::Files { lane } => json(repo.files(lane.as_deref()).await.map_err(err)?),
         Request::CheckPrepare { lane } => json(repo.check_plan(&lane).await.map_err(err)?),
-        Request::CheckRecord { plan, results } => {
+        Request::CheckRecord { plan, results, .. } => {
             json(repo.record_checks(&plan, &results).map_err(err)?)
         }
         Request::Adopt => json(repo.adopt().await.map_err(err)?),
@@ -1254,7 +1260,20 @@ pub fn assets_drift() -> Result<Vec<library::DriftReport>, String> {
 /// repo); the checks themselves run here, in the caller's process, with the
 /// caller's environment (PATH, agent logins). That keeps long checks from
 /// holding up the daemon.
+///
+/// When the owner routed this repo's checks to a device (#134) and it's
+/// online, the command checks run there instead (testing agents still run
+/// here); the results are recorded on the lane exactly like local ones.
 pub async fn test(repo: &Path, lane: &str) -> Result<TestOutcome, String> {
+    test_with_log(repo, lane, None).await
+}
+
+/// [`test`], passing a device run's log to `on_log` as it arrives.
+pub async fn test_with_log(
+    repo: &Path,
+    lane: &str,
+    on_log: Option<devices::LogSink>,
+) -> Result<TestOutcome, String> {
     let plan: CheckPlan = decode(
         dispatch(
             repo,
@@ -1265,15 +1284,125 @@ pub async fn test(repo: &Path, lane: &str) -> Result<TestOutcome, String> {
         .await?,
     )?;
     let run_plan = plan.clone();
-    let results =
-        match tokio::task::spawn_blocking(move || pons_engine::run_checks(&run_plan)).await {
-            Ok(results) => results,
-            Err(e) => {
-                let _ = dispatch(repo, Request::CheckDiscard { plan }).await;
-                return Err(format!("running checks failed: {e}"));
+    let ran = tokio::task::spawn_blocking(move || run_routed(&run_plan, on_log.as_ref())).await;
+    let (results, device, routing) = match ran {
+        Ok(ran) => ran,
+        Err(e) => {
+            let _ = dispatch(repo, Request::CheckDiscard { plan }).await;
+            return Err(format!("running checks failed: {e}"));
+        }
+    };
+    let mut outcome: TestOutcome = decode(
+        dispatch(
+            repo,
+            Request::CheckRecord {
+                plan,
+                results,
+                device: device.clone(),
+            },
+        )
+        .await?,
+    )?;
+    outcome.device = device;
+    outcome.routing = routing;
+    Ok(outcome)
+}
+
+/// Run a plan's checks where the repo's rule says: command checks on the
+/// chosen device, everything else here. Returns the results in the plan's
+/// order, the device used and how it was routed.
+fn run_routed(
+    plan: &CheckPlan,
+    on_log: Option<&devices::LogSink>,
+) -> (Vec<CheckResult>, Option<String>, Option<String>) {
+    let decision = devices::route_checks(&plan.root);
+    let Some(device) = decision.device else {
+        return (pons_engine::run_checks(plan), None, decision.why);
+    };
+    if !plan.secrets_needed.is_empty() {
+        return (
+            pons_engine::run_checks(plan),
+            None,
+            Some(format!(
+                "ran here, not on {}: these checks need secrets, and devices never receive secrets",
+                device.name
+            )),
+        );
+    }
+    let (remote, local): (Vec<_>, Vec<_>) =
+        plan.checks.iter().cloned().partition(|c| c.run.is_some());
+    if remote.is_empty() {
+        return (
+            pons_engine::run_checks(plan),
+            None,
+            Some(format!(
+                "ran here, not on {}: only command checks run on devices",
+                device.name
+            )),
+        );
+    }
+    let why = decision.why.unwrap_or_default();
+    match devices::run_on_device(&device, plan, &remote, on_log) {
+        Ok(mut results) => {
+            if !local.is_empty() {
+                let local_plan = CheckPlan {
+                    checks: local,
+                    ..plan.clone()
+                };
+                results.extend(pons_engine::run_checks(&local_plan));
             }
-        };
-    decode(dispatch(repo, Request::CheckRecord { plan, results }).await?)
+            let order = |r: &CheckResult| {
+                plan.checks
+                    .iter()
+                    .position(|c| c.name == r.name)
+                    .unwrap_or(usize::MAX)
+            };
+            results.sort_by_key(order);
+            (
+                results,
+                Some(device.name.clone()),
+                Some(format!("on {} ({why})", device.name)),
+            )
+        }
+        Err(devices::RemoteFailure::NotStarted(e)) => (
+            pons_engine::run_checks(plan),
+            None,
+            Some(format!(
+                "ran here: {} couldn't start the run ({e})",
+                device.name
+            )),
+        ),
+        Err(devices::RemoteFailure::Lost(e)) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let results = plan
+                .checks
+                .iter()
+                .map(|spec| CheckResult {
+                    lane: plan.lane.clone(),
+                    change_id: plan.change_id.clone(),
+                    commit_id: plan.commit_id.clone(),
+                    tree_id: plan.tree_id.clone(),
+                    parent_id: plan.parent_id.clone(),
+                    name: spec.name.clone(),
+                    kind: spec.kind().to_owned(),
+                    status: pons_core::CheckStatus::Error,
+                    summary: e.clone(),
+                    output: String::new(),
+                    tester: format!("device:{}", device.name),
+                    duration_ms: 0,
+                    created_at: now,
+                })
+                .collect();
+            (
+                results,
+                Some(device.name.clone()),
+                Some(format!("on {} ({why})", device.name)),
+            )
+        }
+    }
 }
 
 /// What `land --test` did.

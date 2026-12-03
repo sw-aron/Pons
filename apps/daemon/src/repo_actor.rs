@@ -149,7 +149,28 @@ fn run(
                     let method = serde_json::to_value(&*request)
                         .ok()
                         .and_then(|v| v["method"].as_str().map(str::to_owned));
+                    // Recorded check results go out as a `check` event with
+                    // where they ran: the hook for GitHub check runs (#135).
+                    let check_run = match &*request {
+                        Request::CheckRecord {
+                            plan,
+                            results,
+                            device,
+                        } => Some(pons_api::devices::CheckRun::new(
+                            plan,
+                            results,
+                            device.clone(),
+                        )),
+                        _ => None,
+                    };
                     let result = execute(&repo, *request).await;
+                    if let (Some(run), Ok(_)) = (check_run, &result) {
+                        crate::events::emit(serde_json::json!({
+                            "type": "check",
+                            "repo": root,
+                            "run": run,
+                        }));
+                    }
                     if is_write {
                         crate::events::emit(serde_json::json!({
                             "type": "request",

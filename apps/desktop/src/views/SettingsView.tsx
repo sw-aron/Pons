@@ -34,7 +34,7 @@ const LABEL: Record<NotifyKind, string> = {
  * `section` scrolls to that section; `at` changes each time the sidebar menu
  * picks one, so picking the same section again scrolls back to it.
  */
-export function SettingsView({ section, at }: { section?: SettingsSectionId; at?: number }) {
+export function SettingsView({ section, at, openMachines }: { section?: SettingsSectionId; at?: number; openMachines?: () => void }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [current, setCurrent] = useState<SettingsSectionId>(section ?? SETTINGS_SECTIONS[0].id);
 
@@ -117,6 +117,7 @@ export function SettingsView({ section, at }: { section?: SettingsSectionId; at?
             <AgentSettingsCard />
             <GitAccountsCard />
             <CloudHostCard />
+            <MachinesLink open={openMachines} />
             <NotificationSettings />
             <RemoteAccessCard />
             <PairPhoneCard />
@@ -126,6 +127,28 @@ export function SettingsView({ section, at }: { section?: SettingsSectionId; at?
         </div>
       </div>
     </>
+  );
+}
+
+/** Machines live in Shared assets (#134); Settings links there. */
+function MachinesLink({ open }: { open?: () => void }) {
+  const devices = usePoll(() => api.devices(), [], 0);
+  const list = devices.data?.devices ?? [];
+  const online = list.filter((d) => d.online).length;
+  return (
+    <SettingsSection id="machines" actions={open && <button className="btn ghost small" onClick={open}>Open Machines</button>}>
+      <div className="card-body small-text">
+        {devices.data
+          ? list.length
+            ? `${list.length} machine${list.length === 1 ? "" : "s"}, ${online} online. `
+            : "No machines yet. "
+          : ""}
+        <span className="faint">
+          Your other computers (over SSH or paired on your tailnet) run checks for the repos you route to them. Add,
+          rename and remove them, and choose where checks run, in Shared assets › Machines.
+        </span>
+      </div>
+    </SettingsSection>
   );
 }
 
