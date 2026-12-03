@@ -702,6 +702,28 @@ export interface UpdateStatus {
 // Shapes from pons_api::chat. Fields are added over time (sessions, context
 // size), and new entry kinds may appear, so everything past the basics is
 // optional and unknown kinds are shown as notices.
+/** A file sent with a chat message (#104), stored in the chat's directory. */
+export interface ChatAttachment {
+  name: string;
+  mime: string;
+  path: string;
+  size: number;
+}
+/** An attachment to send: a path on this machine, or base64 bytes. */
+export interface AttachmentInput {
+  name?: string;
+  mime?: string;
+  path?: string;
+  data?: string;
+}
+/** What goes with a message besides its text. */
+export interface SendExtras {
+  attachments?: AttachmentInput[];
+  /** For this and later turns. */
+  model?: string;
+  /** For this and later turns; "" goes back to the default. */
+  effort?: string;
+}
 export interface ChatQueued {
   id: number;
   text: string;
@@ -743,6 +765,8 @@ export interface ChatStatus {
   queue: ChatQueued[];
   session_id: string | null;
   model: string | null;
+  /** The chat's effort for next turns (null: the default). */
+  effort?: string | null;
   turns: number;
   cost_usd: number;
   total_tokens: number;
@@ -762,7 +786,7 @@ interface ChatEntryBase {
   line?: number;
 }
 export type ChatEntry = ChatEntryBase & (
-  | { kind: "user"; text: string; from: string }
+  | { kind: "user"; text: string; from: string; attachments?: ChatAttachment[] }
   | { kind: "event"; text: string; source: string }
   | { kind: "turn_start"; messages: number[]; session_id: string; resumed: boolean; model?: string | null }
   | { kind: "assistant"; text: string }
@@ -992,7 +1016,10 @@ export const api = {
     call<AgentChatLog>("agent_chat_log", {
       repo, lane, since: opts.since ?? null, limit: opts.limit ?? null, waitMs: opts.waitMs ?? null,
     }),
-  agentSend: (repo: string, lane: string, text: string) => call<AgentSent>("agent_send", { repo, lane, text }),
+  agentSend: (repo: string, lane: string, text: string, extras: SendExtras = {}) =>
+    call<AgentSent>("agent_send", {
+      repo, lane, text, model: extras.model ?? null, effort: extras.effort ?? null, attachments: extras.attachments ?? [],
+    }),
 
   // The repo's main chat. Each is also an MCP tool (pons_chat_*).
   chatLog: (repo: string, opts: { since?: number; limit?: number; waitMs?: number } = {}) =>
@@ -1002,7 +1029,15 @@ export const api = {
       ...(opts.waitMs !== undefined ? { wait_ms: opts.waitMs } : {}),
     }),
   chatStatus: (repo: string) => request<ChatStatus>(repo, "chat_status"),
-  chatSend: (repo: string, text: string) => request<ChatSent>(repo, "chat_send", { text }),
+  chatSend: (repo: string, text: string, extras: SendExtras = {}) =>
+    request<ChatSent>(repo, "chat_send", {
+      text,
+      ...(extras.model ? { model: extras.model } : {}),
+      ...(extras.effort !== undefined ? { effort: extras.effort } : {}),
+      ...(extras.attachments?.length ? { attachments: extras.attachments } : {}),
+    }),
+  /** The system file picker (chat attachments); [] when cancelled. */
+  pickFiles: (title: string | null = null) => call<string[]>("pick_files", { title }),
   chatStop: (repo: string, clearQueue = false) =>
     request<ChatStatus>(repo, "chat_stop", clearQueue ? { clear_queue: true } : {}),
   /** Starts a new session; only after a confirmDialog. */

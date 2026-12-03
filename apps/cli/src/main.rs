@@ -977,10 +977,21 @@ enum AgentCommand {
     Send {
         /// The agent's lane (or run id).
         lane: String,
+        #[arg(default_value = "")]
         message: String,
         /// Follow the transcript until the turn answering this message ends.
         #[arg(long)]
         wait: bool,
+        /// Attach a file (repeatable; at most 10 MB each). It's stored with
+        /// the chat and its path given to the agent.
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<PathBuf>,
+        /// Claude model for this and later follow-ups.
+        #[arg(long)]
+        model: Option<String>,
+        /// Effort for this and later follow-ups: low, medium, high, xhigh or max.
+        #[arg(long)]
+        effort: Option<String>,
         /// Who is sending, `kind:name` (default: $PONS_ACTOR, else you).
         #[arg(long)]
         actor: Option<String>,
@@ -1032,6 +1043,7 @@ enum AgentConfigCommand {
 enum ChatCommand {
     /// Send the main chat a message. It runs now, or after the running turn.
     Send {
+        #[arg(default_value = "")]
         message: String,
         /// Follow the transcript until the turn answering this message ends.
         #[arg(long)]
@@ -1039,6 +1051,14 @@ enum ChatCommand {
         /// Claude model for this and later turns (e.g. `sonnet`, `haiku`).
         #[arg(long)]
         model: Option<String>,
+        /// Effort for this and later turns: low, medium, high, xhigh or max
+        /// (an empty value goes back to the agent settings' default).
+        #[arg(long)]
+        effort: Option<String>,
+        /// Attach a file (repeatable; at most 10 MB each). Images go to
+        /// Claude as images; other files by path.
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<PathBuf>,
         /// Who is sending, `kind:name` (default: you).
         #[arg(long)]
         actor: Option<String>,
@@ -2193,6 +2213,9 @@ async fn run(cli: Cli) -> Result<()> {
             lane,
             message,
             wait,
+            attach,
+            model,
+            effort,
             actor,
         }) => {
             let from = match actor.or_else(|| std::env::var("PONS_ACTOR").ok()) {
@@ -2206,6 +2229,9 @@ async fn run(cli: Cli) -> Result<()> {
                     text: message,
                     from,
                     from_lane: std::env::var("PONS_LANE").ok(),
+                    model,
+                    effort,
+                    attachments: attachment_inputs(&cwd, &attach),
                 },
             )
             .await
@@ -4858,6 +4884,17 @@ fn render_notify(kinds: &[pons_core::notify::KindSetting]) -> String {
         .join("\n")
 }
 
+/// `--attach` paths as attachments (absolute, so `ponsd` finds them).
+fn attachment_inputs(cwd: &Path, paths: &[PathBuf]) -> Vec<pons_api::AttachmentInput> {
+    paths
+        .iter()
+        .map(|p| pons_api::AttachmentInput {
+            path: Some(cwd.join(p).to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .collect()
+}
+
 fn preview_state(p: &pons_api::Preview) -> String {
     match (p.running, p.exit_code) {
         (true, _) if p.ready => "running".to_owned(),
@@ -4873,6 +4910,8 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             message,
             wait,
             model,
+            effort,
+            attach,
             actor,
         } => {
             let from = actor_or_user(actor)?;
@@ -4882,6 +4921,8 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     text: message,
                     from: Some(from),
                     model,
+                    effort,
+                    attachments: attachment_inputs(cwd, &attach),
                 },
             )
             .await?;

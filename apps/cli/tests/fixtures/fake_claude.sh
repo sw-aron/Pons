@@ -5,7 +5,7 @@
 # of input: each is echoed back (replayed) when taken in, a message arriving
 # mid-turn joins the turn at its next step, an `interrupt` control request
 # ends the turn (queued messages then run). Otherwise it reads one prompt
-# from stdin. A prompt with SLOW waits mid-turn ($FAKE_SLOW_SECS, else 30s).
+# from stdin. Live stdin lines are kept in stdin-<n>.jsonl. A prompt with SLOW waits mid-turn ($FAKE_SLOW_SECS, else 30s).
 n=$(ls "$FAKE_OUT" | grep -c '^args-')
 for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
 echo "${ANTHROPIC_API_KEY:-unset}" > "$FAKE_OUT/key-$n.txt"
@@ -82,6 +82,7 @@ turn() {
 start() { touch "$busy"; mv "$q" "$q.b"; turn "$q.b" 2>/dev/null & job=$!; }
 job=""
 while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$FAKE_OUT/stdin-$n.jsonl"
   case "$line" in
     *'"control_request"'*)
       rid=$(printf '%s\n' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')

@@ -93,6 +93,9 @@ pub struct AgentChatState {
     pub agent: String,
     #[serde(default)]
     pub model: Option<String>,
+    /// `--effort` for follow-ups, when a person picked one (#104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// The Claude Code session follow-ups resume (the latest run's).
     #[serde(default)]
     pub session_id: Option<String>,
@@ -129,6 +132,9 @@ pub struct AgentChatStatus {
     pub lane: String,
     pub agent: String,
     pub model: Option<String>,
+    /// The effort follow-ups use (`None`: the agent's default).
+    #[serde(default)]
+    pub effort: Option<String>,
     pub running: bool,
     /// The running turn's number.
     pub turn: Option<u64>,
@@ -196,6 +202,16 @@ pub struct AgentSendOptions {
     /// (`$PONS_LANE` in its tools' environment). Refused: lane agents don't
     /// message agents, so they can't loop.
     pub from_lane: Option<String>,
+    /// Use this model for this and later follow-ups (Claude models only).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Use this effort for this and later follow-ups; empty clears it.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Files to send with the message (#104): stored in the agent's chat
+    /// directory and referenced by path in the follow-up's prompt.
+    #[serde(default)]
+    pub attachments: Vec<chat::AttachmentInput>,
 }
 
 fn now_ms() -> i64 {
@@ -371,6 +387,7 @@ fn record_start(run: &AgentRun, text: &str, fresh: bool, from: Option<&str>) -> 
             ChatEntryKind::User {
                 text: text.trim().to_owned(),
                 from: from.map(str::to_owned).unwrap_or_else(default_sender),
+                attachments: Vec::new(),
             },
         );
         let n = c.state.turns.len() as u64 + 1;
@@ -565,6 +582,7 @@ fn status_of(state: &AgentChatState) -> AgentChatStatus {
         lane: state.lane.clone(),
         agent: state.agent.clone(),
         model: state.model.clone(),
+        effort: state.effort.clone(),
         running: running.is_some(),
         turn: running.map(|t| t.turn),
         turn_started_at: running.map(|t| t.started_at),
@@ -720,7 +738,7 @@ async fn advance_followups(
             agent: c.state.agent.clone(),
             model: c.state.model.clone(),
             kind: FOLLOWUP_KIND.to_owned(),
-            effort: None,
+            effort: c.state.effort.clone(),
             step,
         };
         match agents::spawn_with(&view, &[], spec, Some(&session)) {
@@ -778,9 +796,11 @@ pub async fn agent_send(
     options: &AgentSendOptions,
 ) -> Result<AgentSent, String> {
     let text = options.text.trim();
-    if text.is_empty() {
+    if text.is_empty() && options.attachments.is_empty() {
         return Err("the message is empty".into());
     }
+    let effort = chat::check_effort(options.effort.as_deref())?;
+    let loaded = chat::attachments::load(&options.attachments)?;
     if let Some(from) = options.from_lane.as_deref().filter(|l| !l.is_empty()) {
         return Err(format!(
             "lane agents can't message agents (this one runs in lane {from:?}); only people and the main chat can, so agents can't loop"
@@ -818,12 +838,14 @@ pub async fn agent_send(
         if c.state.archived.is_some() {
             return Err(format!("the agent chat in lane {lane:?} is archived"));
         }
+        let files = chat::attachments::store(&dir, c.state.last_seq + 1, loaded)?;
         let id = c.push(
             None,
             None,
             ChatEntryKind::User {
                 text: text.to_owned(),
                 from: from.clone(),
+                attachments: files.clone(),
             },
         );
         c.state.queue.push(QueuedMessage {
@@ -833,7 +855,14 @@ pub async fn agent_send(
             source: "user".into(),
             at: now_ms(),
             sent: None,
+            attachments: files,
         });
+        if let Some(model) = options.model.as_deref().filter(|m| !m.is_empty()) {
+            c.state.model = Some(model.to_owned());
+        }
+        if let Some(effort) = &effort {
+            c.state.effort = Some(effort.clone()).filter(|e| !e.is_empty());
+        }
         Ok(id)
     })?;
     let run = advance(&root, &dir, &lane).await?;

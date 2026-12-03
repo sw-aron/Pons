@@ -455,8 +455,8 @@ function AgentQueueCard({ repo, lane, run, onChanged }: { repo: string; lane: st
 function AgentChat({ repo, lane, go, onChanged }: { repo: string; lane: string; go: Go; onChanged: () => void }) {
   const source = useMemo<ChatSource<AgentChatStatus>>(() => ({
     log: (opts) => api.agentChatLog(repo, lane, opts),
-    send: async (text) => {
-      const sent = await api.agentSend(repo, lane, text);
+    send: async (text, extras) => {
+      const sent = await api.agentSend(repo, lane, text, extras);
       onChanged();
       return sent;
     },
@@ -472,6 +472,8 @@ function AgentChat({ repo, lane, go, onChanged }: { repo: string; lane: string; 
         reloadKey={`${repo}\n${lane}`}
         draftKey={`${repo}#agent:${lane}`}
         noun="the agent"
+        kind="agent"
+        lane={lane}
         historyHint={`\`pons agent chat-log ${lane}\` has the rest.`}
         header={({ status }) => (
           <div className="chat-header">

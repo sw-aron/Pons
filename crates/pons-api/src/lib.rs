@@ -61,8 +61,8 @@ pub use agents::{
 pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
 pub use chat::approvals::{Approval, ApprovalAnswer, ApprovalRequest, ApprovalStatus};
 pub use chat::{
-    ChatBriefing, ChatEnded, ChatEntry, ChatEntryKind, ChatLog, ChatSendOptions, ChatSent,
-    ChatSession, ChatSessionView, ChatStatus, render_entry,
+    AttachmentInput, ChatAttachment, ChatBriefing, ChatEnded, ChatEntry, ChatEntryKind, ChatLog,
+    ChatSendOptions, ChatSent, ChatSession, ChatSessionView, ChatStatus, render_entry,
 };
 pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
 pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
@@ -353,6 +353,13 @@ pub enum Request {
         /// Use this model for this and later turns.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Use this effort (`low` … `max`) for this and later turns; empty
+        /// clears it (#104).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        /// Files sent with the message (#104): paths, or base64 data.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<chat::AttachmentInput>,
     },
     /// The main chat's transcript: entries after `since` (a `seq`), else the
     /// last `limit` (default 200). `wait_ms` (at most 30000) waits for an
@@ -468,13 +475,21 @@ pub fn execute_chat(
         serde_json::to_value(value).map_err(|e| e.to_string())
     }
     match request {
-        Request::ChatSend { text, from, model } => {
+        Request::ChatSend {
+            text,
+            from,
+            model,
+            effort,
+            attachments,
+        } => {
             let sent = chat::send(
                 root,
                 &ChatSendOptions {
                     text,
                     from,
                     model,
+                    effort,
+                    attachments,
                     event: None,
                 },
             )?;

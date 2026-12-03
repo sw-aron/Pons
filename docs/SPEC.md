@@ -419,7 +419,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
 | Queue an agent in a lane (coder → tester → reviewer) | `pons agent start <lane> -t <task> --queue [--role] [--tier] [--continue-on-failure]` | `pons_agent_start` (`queue`, `role`, `tier`, `continue_on_failure`) |
 | A lane's agent queue | `pons agent queue <lane> [--resume]`, `pons agent unqueue <lane> <id>` | `pons_agent_queue` (`resume`), `pons_agent_unqueue` |
-| Message the repo's main chat | `pons chat send "<message>" [--wait] [--model] [--actor]` | `pons_chat_send` (`model`, `actor`) |
+| Message the repo's main chat | `pons chat send "<message>" [--wait] [--model] [--effort] [--attach <path>…] [--actor]` | `pons_chat_send` (`model`, `effort`, `attachments`, `actor`) |
 | The main chat's transcript | `pons chat log [--since <seq>] [--limit N] [-f]` | `pons_chat_log` (`since`, `limit`, `wait_ms`) |
 | Main chat state, stop, new session | `pons chat status\|stop [--clear-queue]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`), `pons_chat_reset` |
 | End the chat session (settle lanes, summary, archive) | `pons chat end [--wait]` | `pons_chat_end` |
@@ -1263,7 +1263,8 @@ each job. There are no fixed tiers; named presets are optional.
   `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`.
 - **Orchestrator.** `[orchestrator] subscription/model/effort` is the main
   chat's default: a turn passes `--model` (unless the chat picked one with
-  `chat send --model`) and `--effort`. The main chat runs Claude Code, so the
+  `chat send --model`) and `--effort` (unless the chat picked one with
+`chat send --effort`, #104). The main chat runs Claude Code, so the
   subscription must be `claude` and allowed the orchestrator role.
 - **Presets.** `[presets.<name>]` with optional `subscription`, `model`,
   `effort`, `description`; a start naming a preset gets what it doesn't give
@@ -1437,12 +1438,12 @@ event. Like agent runs they're copied into `agent_runs` lazily (`log`,
 running totals.
 
 **API.** Requests (socket, `/v1/rpc`, in-process): `chat_send {text, from?,
-model?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?}` →
+model?, effort?, attachments?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?}` →
 `{entries, status}` (`wait_ms` ≤ 30000 long-polls for an entry after `since`,
 so clients follow without a stream); `chat_status` → `ChatStatus {repo,
 running, turn, turn_started_at, queued, queue, session_id, model, turns,
 cost_usd, total_tokens, last_seq, session, session_lanes, ending,
-context_tokens, context_limit}`; `chat_stop {clear_queue?}` and
+context_tokens, context_limit, effort}`; `chat_stop {clear_queue?}` and
 `chat_reset` → `ChatStatus`; `chat_end` → `{id?, archived?, status}` (`id` is
 the settle message to follow like a sent one); `chat_sessions` →
 `[ChatSession {id, session_id, started_at, ended_at, ended_by, turns,
@@ -1466,11 +1467,44 @@ tools (Read, Write, ...) are muted. Pons events are a tinted card; notices
 are centered lines; `turn_end` shows how it ended, its duration and the cost
 marked "est." (API prices; subscriptions aren't billed per turn). Messages in
 `status.queue` show as queued below the running turn, and a message sent
-mid-turn is placed before the `turn_start` that answers it. Composer: Enter
-sends, Shift+Enter is a new line; Stop (`chat_stop`), "Stop and drop queue"
-(`clear_queue`, after a confirmDialog) and New session (`chat_reset`, after
-a confirmDialog). A new-session notice ("started session N", "session N ended") clears what came
+mid-turn is placed before the `turn_start` that answers it. Composer (#104,
+shared with lane agent chats, like T3 Code's): a textarea ("Ask anything. @
+files, / commands"; Enter sends, Shift+Enter is a new line), attachment chips,
+and a row with a paperclip, the model and effort button and Send, which is a
+round Stop (the only red in the app, a state colour) while a turn runs;
+"Stop and drop queue" (`clear_queue`, after a confirmDialog) shows while
+messages are queued, and New session (`chat_reset`, after a confirmDialog)
+sits in the header. A new-session notice ("started session N", "session N ended") clears what came
 before it. Unknown entry kinds render as notices.
+
+**Composer details (#104).**
+- **Attachments.** The paperclip opens the system file picker (Tauri
+  `pick_files`); files can also be dropped on the chat (Tauri gives paths) or
+  pasted (images and files are read in the webview and sent as base64).
+  `chat_send` takes `attachments: [{name?, mime?, path? | data?}]` (at most
+  10 per message, 10 MB each; a clear error otherwise; a message may be only
+  attachments). They're copied to the chat's `attachments/<message seq>/`
+  and recorded on the `user` entry and the queued message as `{name, mime,
+  path, size}`, so history shows them as chips. Live turns send images
+  (PNG, JPEG, GIF, WebP) as base64 `image` content blocks in the stream-json
+  user message and list other files by path in the text; per-turn runs
+  (`PONS_CHAT_LIVE=0`) and lane agent follow-ups list every file by path
+  ("Attached files (read them from these paths): …"). `pons chat send
+  --attach <path>` and `pons_chat_send attachments` (paths) do the same;
+  `pons agent send --attach/--model/--effort` and `pons_agent_send` match.
+- **@ files.** Typing `@` lists the repo's files (the lane's for an agent
+  chat, from `files`), filtered as you type; Enter/Tab inserts `@path`.
+- **Model and effort.** The button shows the model and effort in effect
+  (the chat's own, else the agent settings' default) with the provider's
+  mark. Its popover has a rail (favourites, Claude, Codex), a search box, the
+  models from agent settings (#90) with ⌘1–⌘4 for the first four, a star per
+  model (favourites in localStorage), and a Reasoning column (Default, Low,
+  Medium, High, Extra High, Max). Only Claude models can be picked (the main
+  chat and agent follow-ups run Claude Code); Codex and disabled
+  subscriptions are greyed with a tooltip. The choice goes with the next
+  message as `model`/`effort` and sticks in `chat.json` like the model
+  (`effort: ""` goes back to the default). A live process is restarted when
+  the model or effort changes.
 
 **Remote permissions.** `chat_log`/`chat_status` are `read`. `chat_send`,
 `chat_stop` and `chat_reset` are `agent-start`, and `chat_send`/`chat_reset`
@@ -2848,3 +2882,4 @@ browser.
 | 2026-12-02 | Git accounts (#97): non-secret fields in `~/.pons/accounts.toml`, tokens in the keychain via the broker's backend, a repo's account as `account` in its `.pons/config.toml` (unset: the default; `system`: global setup). Credentials are per invocation only: a `-c credential.helper` that reads the token from the child's env, `GIT_SSH_COMMAND` for SSH keys, `GH_TOKEN` for gh; never git config. Push permission is checked through the GitHub API before pushing (5-minute cache). Device-flow sign-in needs a configured OAuth client id: Pons doesn't borrow the GitHub CLI's, and offers `import-gh` and token paste meanwhile. `ureq` moves into `pons-core` (already in the lockfile for ponsd). |
 | 2026-12-02 | Per-lane agent queue (#80): queued agents are a per-lane file next to the agent runs, moved along by the #67 agent worker and by every read of the lane's chat or queue, not by the daemon, so it works without `ponsd`. Pending follow-up messages for the running step run before the next queued agent (they're part of the step). A failed step pauses the queue by default (`--continue-on-failure` per step opts out) and reuses `agent_finished` (title "Agent failed", body says the queue paused) rather than a new notification kind, so the main chat's existing event switches cover it. Role and tier are free-form strings recorded on the run; tier is only recorded (agent settings presets, #90, pick models). With #90 there is one `role`: an agent settings role (orchestrator, coordinator, worker) is resolved as such, any other word is a queue step role that runs as a worker. A queued agent's subscription, model and effort are resolved by `resolve_agent` when it's queued, not when it starts, and kept on the queue item, so the agent that will run is known while it waits (remote permission checks for queue, unqueue and resume see it); balancing therefore uses the load at queue time. |
 | 2026-12-02 | Tasks (#79): a per-repo task tree in `~/.pons/tasks/<repo key>.json`, at most three agent layers (root → workers, or root → coordinators → workers; no "lead" naming, every node is a task labelled by its goal), with the rules enforced in pons-api from the caller's `$PONS_LANE` (workers can't create tasks or start agents; coordinators split only their own task into workers). Statuses are derived on every read from lanes, agent runs and children and stored, so the notification watcher reports changes as a new `task_status` kind. Task-level steps run in a combined lane made by syncing the sub-task lanes and copying their changed files (same-file edits refused), since the engine can't merge lanes; landing goes through a change set (the combined lane, else every sub-task lane in the same repo together), reusing `set_land`'s all-or-nothing landing. Attempt B is a fresh lane from trunk with the failure in its prompt. Tasks are pons-api functions and remote ops like change sets (they start agents in the caller's process), not `Request`s. |
+| 2026-12-02 | Chat composer (#104): attachments are copied into the chat's directory (not referenced in place) so history and resumed turns keep working; images go to live turns as base64 content blocks, everything else by path. The chat keeps its own `effort` beside `model` (orchestrator defaults otherwise); changing either restarts the live process. The picker offers only Claude models because the main chat and agent follow-ups resume Claude Code sessions. |

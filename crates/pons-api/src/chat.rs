@@ -54,8 +54,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agents::{self, parse_usage, pid_alive};
+pub use attachments::{AttachmentInput, ChatAttachment};
 
 pub mod approvals;
+pub mod attachments;
 pub mod events;
 pub mod live;
 
@@ -109,6 +111,9 @@ pub struct QueuedMessage {
     /// Written to the live process (the batch's uuid) and not yet taken in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<String>,
+    /// Files sent with it (#104).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachment>,
 }
 
 fn user_source() -> String {
@@ -130,6 +135,10 @@ pub struct RunningTurn {
     pub resumed: bool,
     #[serde(default)]
     pub model: Option<String>,
+    /// `--effort` for the turn (the chat's own; `None`: the orchestrator
+    /// default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub stop_requested: bool,
     /// Why the process couldn't be started.
@@ -163,6 +172,10 @@ pub struct ChatState {
     /// `--model` for turns; `None` is Claude Code's default.
     #[serde(default)]
     pub model: Option<String>,
+    /// `--effort` for turns (#104); `None` is the orchestrator default from
+    /// the agent settings.
+    #[serde(default)]
+    pub effort: Option<String>,
     /// The last `seq` given out (survives resets).
     #[serde(default)]
     pub last_seq: u64,
@@ -272,7 +285,13 @@ pub struct ChatEntry {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatEntryKind {
     /// A message from a person (or another agent).
-    User { text: String, from: String },
+    User {
+        text: String,
+        from: String,
+        /// Files sent with it (#104), stored in the chat's directory.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ChatAttachment>,
+    },
     /// A Pons event that wakes the chat (#65).
     Event { text: String, source: String },
     TurnStart {
@@ -360,6 +379,9 @@ pub struct ChatStatus {
     pub queue: Vec<QueuedMessage>,
     pub session_id: Option<String>,
     pub model: Option<String>,
+    /// The chat's effort for next turns (`None`: the orchestrator default).
+    #[serde(default)]
+    pub effort: Option<String>,
     pub turns: u64,
     /// Estimated API-equivalent cost of every turn so far: Claude Code's
     /// `total_cost_usd`, priced at API rates. Not a charge when Claude Code
@@ -471,6 +493,13 @@ pub struct ChatSendOptions {
     pub from: Option<String>,
     /// Use this model for this and later turns.
     pub model: Option<String>,
+    /// Use this effort (`low` … `max`) for this and later turns; empty
+    /// clears it.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Files to send with the message.
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
     /// Set for Pons events (#65): the event's source, e.g. `checks_failed`.
     pub event: Option<String>,
 }
@@ -646,6 +675,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         queue: state.queue.clone(),
         session_id: state.session_id.clone(),
         model: state.model.clone(),
+        effort: state.effort.clone(),
         turns: state.turns,
         cost_usd: state.cost_usd,
         total_tokens: state.total_tokens,
@@ -681,13 +711,20 @@ pub fn status(root: &Path) -> ChatStatus {
 /// [`needs_runner`]); `dispatch` does that.
 pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> {
     let text = options.text.trim();
-    if text.is_empty() {
+    if text.is_empty() && options.attachments.is_empty() {
         return Err("the message is empty".into());
     }
+    if options.event.is_some() && !options.attachments.is_empty() {
+        return Err("Pons events can't have attachments".into());
+    }
+    let effort = check_effort(options.effort.as_deref())?;
+    let loaded = attachments::load(&options.attachments)?;
     let from = options.from.clone().unwrap_or_else(|| {
         pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
     });
     let ((id, queued), _) = update(root, |chat| {
+        // The attachments go under the seq the message gets.
+        let files = attachments::store(&chat.dir, chat.state.last_seq + 1, loaded)?;
         let (entry, source) = match &options.event {
             Some(source) => (
                 ChatEntryKind::Event {
@@ -700,6 +737,7 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
                 ChatEntryKind::User {
                     text: text.to_owned(),
                     from: from.clone(),
+                    attachments: files.clone(),
                 },
                 "user",
             ),
@@ -713,9 +751,13 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
             source: source.to_owned(),
             at: now_ms(),
             sent: None,
+            attachments: files,
         });
         if let Some(model) = &options.model {
             chat.state.model = Some(model.clone()).filter(|m| !m.is_empty());
+        }
+        if let Some(effort) = &effort {
+            chat.state.effort = Some(effort.clone()).filter(|e| !e.is_empty());
         }
         Ok((id, queued))
     })?;
@@ -724,6 +766,25 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
         queued,
         status: status(root),
     })
+}
+
+/// An effort level, checked (`Some("")` clears the chat's own).
+pub(crate) fn check_effort(effort: Option<&str>) -> Result<Option<String>, String> {
+    match effort.map(str::trim) {
+        None => Ok(None),
+        Some("") => Ok(Some(String::new())),
+        Some(e) => {
+            let e = e.to_ascii_lowercase();
+            if pons_core::agent_settings::EFFORTS.contains(&e.as_str()) {
+                Ok(Some(e))
+            } else {
+                Err(format!(
+                    "unknown effort {e:?}; use one of {}",
+                    pons_core::agent_settings::EFFORTS.join(", ")
+                ))
+            }
+        }
+    }
 }
 
 /// Stop the running turn: interrupt a live turn (its process is killed if
@@ -882,6 +943,7 @@ pub fn end(root: &Path) -> Result<ChatEnded, String> {
             source: END_SOURCE.into(),
             at: now_ms(),
             sent: None,
+            attachments: Vec::new(),
         });
         chat.state.ending = Some(id);
         Ok((Some(id), None))
@@ -1214,11 +1276,18 @@ pub(crate) fn emit_status(root: &Path, emit: &dyn Fn(Value)) {
     }));
 }
 
-/// The prompt for a turn answering `messages`.
+/// The prompt for a turn answering `messages` (attachments referenced by
+/// path).
 pub(crate) fn turn_prompt(messages: &[QueuedMessage]) -> String {
+    turn_prompt_with(messages, false)
+}
+
+/// The prompt for a turn answering `messages`; with `inline_images`, image
+/// attachments are left out of the text (they go as content blocks).
+pub(crate) fn turn_prompt_with(messages: &[QueuedMessage], inline_images: bool) -> String {
     let render = |m: &QueuedMessage| match m.source.as_str() {
         "event" => format!("[Pons event] {}", m.text),
-        _ => m.text.clone(),
+        _ => attachments::with_note(&m.text, &m.attachments, inline_images),
     };
     if messages.len() == 1 {
         return render(&messages[0]);
@@ -1344,6 +1413,7 @@ fn start_turn(
             session_id: session_id.clone(),
             resumed,
             model: model.clone(),
+            effort: chat.state.effort.clone(),
             stop_requested: false,
             spawn_error: None,
             task: agents::clip(&prompt, 120),
@@ -1531,14 +1601,14 @@ pub(crate) fn claude_args(root: &Path, turn: &RunningTurn) -> Vec<String> {
     args.push(claude_settings(root, &lanes).to_string());
     args.push("--append-system-prompt".into());
     args.push(prompt);
-    // The chat's own model wins; otherwise the orchestrator default from the
-    // agent settings (#90), and its effort.
-    let (default_model, effort) = crate::agent_options::orchestrator_default(root);
+    // The chat's own model and effort win (#104); otherwise the orchestrator
+    // defaults from the agent settings (#90).
+    let (default_model, default_effort) = crate::agent_options::orchestrator_default(root);
     if let Some(model) = turn.model.clone().or(default_model) {
         args.push("--model".into());
         args.push(model);
     }
-    if let Some(effort) = effort {
+    if let Some(effort) = turn.effort.clone().or(default_effort) {
         args.push("--effort".into());
         args.push(effort);
     }
@@ -2051,7 +2121,17 @@ impl StreamParser {
 /// One entry as readable text (empty for entries not worth a line).
 pub fn render_entry(entry: &ChatEntry) -> String {
     match &entry.entry {
-        ChatEntryKind::User { text, from } => format!("[{from}] {text}"),
+        ChatEntryKind::User {
+            text,
+            from,
+            attachments,
+        } => {
+            let mut line = format!("[{from}] {text}");
+            for a in attachments {
+                line.push_str(&format!("\n  📎 {} ({})", a.name, a.path));
+            }
+            line
+        }
         ChatEntryKind::Event { text, source } => format!("[event: {source}] {text}"),
         ChatEntryKind::TurnStart { resumed, .. } => format!(
             "— turn {} started{}",
@@ -2488,6 +2568,7 @@ warning: something on stderr
             entry: ChatEntryKind::User {
                 text: "hi".into(),
                 from: "human:me".into(),
+                attachments: Vec::new(),
             },
         };
         let text = serde_json::to_string(&entry).unwrap();
@@ -2507,6 +2588,7 @@ warning: something on stderr
             source: source.into(),
             at: 0,
             sent: None,
+            attachments: Vec::new(),
         };
         assert_eq!(turn_prompt(&[m(1, "one", "user")]), "one");
         let merged = turn_prompt(&[m(1, "one", "user"), m(2, "checks failed", "event")]);
@@ -2593,6 +2675,7 @@ warning: something on stderr
                 session_id: "s".into(),
                 resumed: false,
                 model: None,
+                effort: None,
                 stop_requested: false,
                 spawn_error: None,
                 task: "first".into(),
@@ -2724,6 +2807,7 @@ warning: something on stderr
             source: source.into(),
             at: 0,
             sent: None,
+            attachments: Vec::new(),
         };
         let mut queue = vec![m(1, "user"), m(2, "event"), m(3, END_SOURCE), m(4, "user")];
         let ids = |v: &[QueuedMessage]| v.iter().map(|m| m.id).collect::<Vec<_>>();
@@ -2750,6 +2834,7 @@ warning: something on stderr
                 session_id: "s".into(),
                 resumed: false,
                 model: None,
+                effort: None,
                 stop_requested: false,
                 spawn_error: None,
                 task: "t".into(),

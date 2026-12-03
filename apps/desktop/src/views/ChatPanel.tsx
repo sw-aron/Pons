@@ -4,11 +4,13 @@
 // composer that sends (queued while a turn runs) and stops.
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, duration, errorText, type ApprovalStatus, type ChatEntry, type ChatStatus } from "../api";
+import { api, duration, errorText, type ApprovalStatus, type ChatEntry, type ChatStatus, type SendExtras } from "../api";
 import type { Go } from "../App";
 import { Markdown } from "../markdown";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner } from "../ui";
 import { describeTool, toolName, type ActionLink } from "./chatActions";
+import { Composer, PaperclipIcon, size } from "./ChatComposer";
+import { useAgentOptions } from "./ModelPicker";
 
 const HISTORY = 200;
 const WAIT_MS = 25000;
@@ -19,7 +21,7 @@ type ResultEntry = Extract<ChatEntry, { kind: "tool_result" }>;
 /** Where a chat panel's transcript comes from and goes to. */
 export interface ChatSource<S extends ChatStatus = ChatStatus> {
   log: (opts: { since?: number; limit?: number; waitMs?: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
-  send: (text: string) => Promise<{ status: S }>;
+  send: (text: string, extras: SendExtras) => Promise<{ status: S }>;
   /** Stop the running turn; `clearQueue` also drops queued messages. */
   stop: (clearQueue: boolean) => Promise<S | void>;
   /** Whether `stop` can drop the queue. */
@@ -36,6 +38,10 @@ export interface ChatPanelProps<S extends ChatStatus> {
   draftKey: string;
   /** "the chat", "the agent": used in the composer. */
   noun: string;
+  /** The main chat (orchestrator defaults) or a lane agent's (worker defaults). */
+  kind: "main" | "agent";
+  /** The lane whose files `@` completes (lane agent chats). */
+  lane?: string | null;
   /** Shown above the transcript. */
   header?: (ctx: { status: S | null; setError: (error: string | null) => void; clear: () => void }) => ReactNode;
   /** Shown when the transcript is empty. */
@@ -47,7 +53,15 @@ export interface ChatPanelProps<S extends ChatStatus> {
 }
 
 export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
-  const { repo, go, source, reloadKey, draftKey, noun, header, empty, historyHint, readOnly } = props;
+  const { repo, go, source, reloadKey, draftKey, noun, kind, lane, header, empty, historyHint, readOnly } = props;
+  const agentOptions = useAgentOptions();
+  const defaults = useMemo(() => {
+    const s = agentOptions?.settings;
+    if (!s) return { model: null, effort: null };
+    if (kind === "main") return { model: s.orchestrator.model ?? null, effort: s.orchestrator.effort ?? null };
+    const claude = s.subscriptions.claude;
+    return { model: claude?.default_model ?? null, effort: claude?.default_effort ?? null };
+  }, [agentOptions, kind]);
   const [entries, setEntries] = useState<ChatEntry[]>([]);
   const [status, setStatus] = useState<S | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -111,10 +125,10 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     return () => { cancelled = true; };
   }, [reloadKey]);
 
-  const send = async (text: string) => {
+  const send = async (text: string, extras: SendExtras) => {
     setError(null);
     try {
-      const sent = await source.send(text);
+      const sent = await source.send(text, extras);
       setStatus(sent.status);
       return true;
     } catch (err) {
@@ -145,7 +159,8 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           {locked ? (
             <div className="chat-notice">{locked}</div>
           ) : (
-            <Composer draftKey={draftKey} noun={noun} status={status} canClearQueue={source.canClearQueue}
+            <Composer repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
+              canClearQueue={source.canClearQueue} defaults={defaults}
               onSend={send} onStop={(clear) => void stop(clear)} />
           )}
         </div>
@@ -347,7 +362,18 @@ function EntryRow(props: {
               {queued && <span className="chip">queued</span>}
             </div>
           )}
-          <div className="chat-bubble selectable">{e.text}</div>
+          {e.text && <div className="chat-bubble selectable">{e.text}</div>}
+          {!!e.attachments?.length && (
+            <div className="chat-attachments">
+              {e.attachments.map((a) => (
+                <span key={a.path} className="attachment-chip" title={a.path}>
+                  <PaperclipIcon size={12} />
+                  <span className="ellipsis">{a.name}</span>
+                  <span className="faint">{size(a.size)}</span>
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       );
     case "event":
@@ -460,80 +486,4 @@ function LinkChip({ link, go }: { link: ActionLink; go: Go }) {
       {link.label}
     </button>
   );
-}
-
-// ---------- composer ----------
-
-function Composer(props: {
-  draftKey: string; noun: string; status: ChatStatus | null; canClearQueue: boolean;
-  onSend: (text: string) => Promise<boolean>; onStop: (clearQueue: boolean) => void;
-}) {
-  const { draftKey, noun, status, canClearQueue, onSend, onStop } = props;
-  const [text, setText] = useState(() => readDraft(draftKey));
-  const [sending, setSending] = useState(false);
-  const area = useRef<HTMLTextAreaElement>(null);
-  const running = !!status?.running;
-
-  useEffect(() => { writeDraft(draftKey, text); }, [draftKey, text]);
-  useLayoutEffect(() => {
-    const el = area.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
-  }, [text]);
-  useEffect(() => { area.current?.focus(); }, []);
-
-  const submit = async () => {
-    const msg = text.trim();
-    if (!msg || sending) return;
-    setSending(true);
-    setText("");
-    const ok = await onSend(msg);
-    if (!ok) setText(msg);
-    setSending(false);
-    area.current?.focus();
-  };
-
-  return (
-    <div className="chat-composer">
-      <textarea
-        ref={area}
-        className="chat-input"
-        rows={1}
-        placeholder={running
-          ? status?.live ? `Message ${noun} (it sees this at its next step)` : `Message ${noun} (queued until this turn ends)`
-          : `Message ${noun}`}
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-            e.preventDefault();
-            void submit();
-          }
-        }}
-      />
-      <div className="chat-composer-bar">
-        <span className="faint small-text grow ellipsis">
-          {running
-            ? `Working on turn ${status?.turn ?? ""}${status?.queued ? ` · ${status.queued} queued` : ""}`
-            : "Enter to send · Shift+Enter for a new line"}
-        </span>
-        {running && canClearQueue && status && status.queued > 0 && (
-          <button className="btn ghost small" onClick={() => onStop(true)}>Stop and drop queue</button>
-        )}
-        {running && <button className="btn small" title="Interrupt the running turn" onClick={() => onStop(false)}>Stop</button>}
-        <button className="btn primary small" disabled={!text.trim() || sending} onClick={() => void submit()}>
-          {sending ? <Spinner /> : null} {running && !status?.live ? "Queue" : "Send"}
-        </button>
-      </div>
-    </div>
-  );
-}
-
-// An unsent draft survives switching tabs (per-viewer convenience only).
-function readDraft(key: string): string {
-  try { return sessionStorage.getItem(`pons.chat.draft:${key}`) ?? ""; } catch { return ""; }
-}
-function writeDraft(key: string, text: string) {
-  try { sessionStorage.setItem(`pons.chat.draft:${key}`, text); } catch { /* not remembered */ }
 }

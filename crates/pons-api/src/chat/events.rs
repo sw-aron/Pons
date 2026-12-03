@@ -409,6 +409,8 @@ Send the chat a message to resume."
             text: render(&events),
             from: Some(EVENT_SENDER.to_owned()),
             model: None,
+            effort: None,
+            attachments: Vec::new(),
             event: Some(kinds.into_iter().collect::<Vec<_>>().join(",")),
         },
     )?;
