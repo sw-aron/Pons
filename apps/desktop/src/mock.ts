@@ -622,6 +622,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
   switch (command) {
     case "tour_state_get":
       return { version: pkg.version, state: readTours() };
+    case "open_in_terminal":
+      throw "The browser preview can't open a terminal.";
     case "tour_state_set":
       try {
         localStorage.setItem(TOUR_KEY, JSON.stringify(args.state));
@@ -1345,6 +1347,7 @@ function chatStatusMock() {
     background_tasks: chatMock.background.map((t) => ({ ...t })),
     agent_started: chatMock.turns > 0 || !!chatMock.running,
     exit: exitMock[REPO] ?? null,
+    shells: [...shellMock.keys()].filter((id) => !shellMock.get(id)!.done).map(shellCommandMock),
   };
 }
 
@@ -1426,7 +1429,58 @@ function sampleTurn(turn: number, messages: number[], t0: number, slug: string, 
   chatMock.cost = 0.07;
   sampleTurn(1, [id], t0, "hello-txt", false).forEach((e, i) => chatPush(e, t0 + 1000 + i * 3000));
   chatPush({ kind: "event", text: "Checks failed on lane rate-limit: tests (2 failing).", source: "checks_failed" }, t0 + 60_000);
+  // A `!` command the person ran (#147), and an answer with a command for them.
+  const t1 = t0 + 120_000;
+  const shell = chatPush({ kind: "shell", id: 0, command: "npm test", cwd: REPO, by: "human:you" }, t1);
+  chatMock.entries[chatMock.entries.length - 1].id = shell;
+  chatPush({ kind: "shell_output", id: shell, text: "> demo@0.1.0 test\n> vitest run\n\n ✓ src/config/parse.test.ts (14)\n ✗ src/limit.test.ts (2 failed)\n" }, t1 + 2000);
+  chatPush({ kind: "shell_end", id: shell, exit_code: 1, stopped: false, duration_ms: 3400, bytes: 140 }, t1 + 3400);
+  const ask = chatPush({ kind: "user", text: "How do I try it on my phone?", from: "human:you" }, t1 + 60_000);
+  chatMock.turns = 2;
+  chatPush({ kind: "turn_start", turn: 2, messages: [ask], session_id: chatMock.session, resumed: true, model: "claude-opus-5-5" }, t1 + 61_000);
+  chatPush({
+    kind: "assistant", turn: 2,
+    text: "Start Metro from the repo root, then open the app on your phone:\n\n```sh\nnpx expo start --dev-client\n```\n\nWait for `Logs for your project will appear below.` before opening the app.",
+  }, t1 + 64_000);
+  chatPush({ kind: "turn_end", turn: 2, exit_code: 0, stopped: false, error: null, duration_ms: 4000, usage: { input_tokens: 12, output_tokens: 120, cache_read_tokens: 40_000, cache_write_tokens: 0, cost_usd: 0.02, num_turns: 1 }, model: "claude-opus-5-5", result: null }, t1 + 65_000);
 })();
+
+// `!` commands in the preview: a few lines of output, then exit 0 (or
+// running until stopped, for commands that look like servers).
+const shellMock = new Map<number, { command: string; timer: number | null; started: number; output: string; done: boolean; stopped: boolean }>();
+function shellRun(command: string) {
+  const id = chatPush({ kind: "shell", id: 0, command, cwd: REPO, by: "human:you" });
+  chatMock.entries[chatMock.entries.length - 1].id = id;
+  const server = /\b(start|dev|serve|watch)\b/.test(command);
+  const lines = server
+    ? ["Starting Metro Bundler", "Waiting on http://localhost:8081", "Logs for your project will appear below."]
+    : [`$ ${command}`, "working…", "done"];
+  const s = { command, timer: null as number | null, started: Date.now(), output: "", done: false, stopped: false };
+  shellMock.set(id, s);
+  let i = 0;
+  const tick = () => {
+    if (s.done) return;
+    if (i < lines.length) {
+      const text = `${lines[i++]}\n`;
+      s.output += text;
+      chatPush({ kind: "shell_output", id, text });
+      s.timer = window.setTimeout(tick, 600);
+    } else if (!server) {
+      s.done = true;
+      chatPush({ kind: "shell_end", id, exit_code: 0, stopped: false, duration_ms: Date.now() - s.started, bytes: s.output.length });
+    }
+  };
+  s.timer = window.setTimeout(tick, 300);
+  return id;
+}
+function shellCommandMock(id: number) {
+  const s = shellMock.get(id);
+  if (!s) throw `no command ${id} in this chat (see the transcript)`;
+  return {
+    id, command: s.command, cwd: REPO, repo: REPO, by: "human:you", pid: 4242, started_at: s.started,
+    running: !s.done, exit_code: s.done && !s.stopped ? 0 : null, stopped: s.stopped, bytes: s.output.length,
+  };
+}
 function chatRun() {
   if (chatMock.running || !chatMock.queue.length) return;
   const msgs = chatMock.queue.splice(0);
@@ -1512,6 +1566,27 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
       }
       setTimeout(chatRun, 300);
       return chatStatusMock();
+    }
+    case "chat_run": {
+      if (p.lane) throw "The browser preview runs ! commands in the main chat only.";
+      const command = String(p.command ?? "").trim();
+      if (!command) throw "the command is empty";
+      return shellCommandMock(shellRun(command));
+    }
+    case "chat_run_stop": {
+      const s = shellMock.get(Number(p.id));
+      if (s && !s.done) {
+        if (s.timer) clearTimeout(s.timer);
+        s.done = true;
+        s.stopped = true;
+        chatPush({ kind: "shell_end", id: Number(p.id), exit_code: null, stopped: true, duration_ms: Date.now() - s.started, bytes: s.output.length });
+      }
+      return shellCommandMock(Number(p.id));
+    }
+    case "chat_run_output": {
+      const s = shellMock.get(Number(p.id));
+      const output = s?.output ?? "> demo@0.1.0 test\n> vitest run\n";
+      return { command: s ? shellCommandMock(Number(p.id)) : null, output, offset: 0, next_offset: output.length, truncated: false };
     }
     case "chat_approvals":
       return [];

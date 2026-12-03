@@ -127,10 +127,12 @@ pub enum Action {
     Secrets,
     /// Manage device tokens and permissions.
     Tokens,
+    /// Run shell commands on the host as its user (`!` commands in a chat).
+    Shell,
 }
 
 impl Action {
-    pub const ALL: [Action; 9] = [
+    pub const ALL: [Action; 10] = [
         Action::Read,
         Action::Write,
         Action::AgentStart,
@@ -140,6 +142,7 @@ impl Action {
         Action::Settings,
         Action::Secrets,
         Action::Tokens,
+        Action::Shell,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -153,6 +156,7 @@ impl Action {
             Action::Settings => "settings",
             Action::Secrets => "secrets",
             Action::Tokens => "tokens",
+            Action::Shell => "shell",
         }
     }
 
@@ -162,7 +166,11 @@ impl Action {
             Action::Read => Role::Viewer,
             Action::Write | Action::AgentStart => Role::Contributor,
             Action::Land | Action::Publish => Role::Maintainer,
-            Action::Approve | Action::Settings | Action::Secrets | Action::Tokens => Role::Owner,
+            Action::Approve
+            | Action::Settings
+            | Action::Secrets
+            | Action::Tokens
+            | Action::Shell => Role::Owner,
         }
     }
 }

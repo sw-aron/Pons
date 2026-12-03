@@ -1251,3 +1251,125 @@ fn stop_background_stops_the_tasks_with_its_own_notice() {
         env.arg_after(0, "--session-id")
     );
 }
+
+/// `!` commands (#147): run as the person in the repo, output cleaned into
+/// the transcript, its context in the next turn, Stop, and never for agents.
+#[test]
+fn bang_commands_run_for_people_only() {
+    let env = Env::new();
+    let run = |args: &[&str], vars: &[(&str, &str)]| {
+        let mut cmd = env.command();
+        cmd.env("SHELL", "/bin/sh").args(args);
+        for (k, v) in vars {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    let out = run(
+        &[
+            "chat",
+            "run",
+            r#"printf '\033[31mred\033[0m\n'; pwd; echo "$PONS_ACTOR"; exit 3"#,
+        ],
+        &[],
+    );
+    assert!(!out.status.success(), "a failing command fails the CLI");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("red\n"), "{stdout}");
+    assert!(!stdout.contains('\x1b'), "ANSI is stripped: {stdout:?}");
+    assert!(stdout.contains("human:"), "it runs as the person: {stdout}");
+    assert!(stderr.contains("exit 3"), "{stderr}");
+
+    let entries = env.entries();
+    let start = entries.iter().find(|e| e["kind"] == "shell").unwrap();
+    let id = start["id"].as_u64().unwrap();
+    assert_eq!(start["seq"].as_u64(), Some(id));
+    let root = std::fs::canonicalize(&env.root).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(start["cwd"].as_str().unwrap()).unwrap(),
+        root
+    );
+    let output: String = entries
+        .iter()
+        .filter(|e| e["kind"] == "shell_output" && e["id"] == id)
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert!(output.starts_with("red\n"), "{output:?}");
+    let end = entries.iter().find(|e| e["kind"] == "shell_end").unwrap();
+    assert_eq!(end["exit_code"], 3);
+    assert_eq!(end["stopped"], false);
+
+    // The chat hears about it with the next message, once.
+    env.ok(&["chat", "send", "what happened?", "--wait"]);
+    let prompt = env.prompt(0);
+    assert!(prompt.contains("shell commands themselves"), "{prompt}");
+    assert!(prompt.contains("exit 3"), "{prompt}");
+    assert!(prompt.contains("what happened?"), "{prompt}");
+    env.ok(&["chat", "send", "and now?", "--wait"]);
+    assert!(!env.prompt(1).contains("shell commands themselves"));
+
+    // A long-running command survives the request; Stop ends it.
+    let started: Value = serde_json::from_slice(
+        &run(&["--json", "chat", "run", "--detach", "sleep 30"], &[]).stdout,
+    )
+    .unwrap();
+    let id = started["id"].as_u64().unwrap();
+    assert_eq!(started["running"], true);
+    let status = env.json(&["chat", "status"]);
+    assert!(
+        status["shells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id),
+        "{status}"
+    );
+    let stopped = env.json(&["chat", "run-stop", &id.to_string()]);
+    assert_eq!(stopped["stopped"], true);
+    assert_eq!(stopped["running"], false);
+    let entries = env.entries();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["kind"] == "shell_end" && e["id"] == id && e["stopped"] == true),
+        "{entries:?}"
+    );
+
+    // Agents can't: not through the CLI as an agent, nor the chat's or an
+    // agent's MCP server.
+    let out = run(
+        &["chat", "run", "echo nope"],
+        &[("PONS_ACTOR", "agent:claude@x")],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("person"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let root_text = env.root.to_string_lossy().into_owned();
+    for vars in [
+        vec![("PONS_CHAT", root_text.as_str())],
+        vec![
+            ("PONS_LANE", "some-lane"),
+            ("PONS_AGENT_REPO", root_text.as_str()),
+        ],
+    ] {
+        let (mut child, mut mcp) = start_mcp(&env, &vars);
+        for tool in ["pons_chat_run", "pons_chat_run_stop"] {
+            let (is_error, text) = mcp.call_tool(tool, json!({ "command": "echo nope", "id": 1 }));
+            assert!(is_error, "{tool}: {text}");
+        }
+        let (is_error, text) = mcp.call_tool("pons_chat_run_output", json!({ "id": id }));
+        assert!(!is_error, "{text}");
+        child.kill().unwrap();
+    }
+    let shells = env
+        .entries()
+        .iter()
+        .filter(|e| e["kind"] == "shell")
+        .count();
+    assert_eq!(shells, 2, "nothing else ran");
+}

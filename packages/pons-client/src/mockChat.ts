@@ -18,6 +18,7 @@ import type {
   PairedDevice,
   PushDevice,
   QueueEntry,
+  ShellCommand,
 } from "./types";
 
 type Extras = Pick<
@@ -38,6 +39,9 @@ type Extras = Pick<
   | "exitStatus"
   | "exitQueue"
   | "exitCancel"
+  | "chatRun"
+  | "chatRunStop"
+  | "chatRunOutput"
   | "issues"
   | "issue"
   | "issueNew"
@@ -82,6 +86,8 @@ interface ChatState {
   cost: number;
   /** The live process's background tasks (#163). */
   background: ChatBackgroundTask[];
+  /** `!` commands (#147): a few lines of output each, then exit 0. */
+  shells: Map<number, { command: ShellCommand; output: string; timer: ReturnType<typeof setTimeout> | null }>;
 }
 
 const DEFAULT_NOTIFY: NotifyKindSetting[] = [
@@ -127,7 +133,8 @@ export function createMockChats(ctx: Ctx): Extras {
     let c = chats.get(repo);
     if (c) return c;
     c = { entries: [], seq: 0, turn: 0, running: null, queue: [], approvals: [], session: 2, sessions: [], cost: 0.84,
-      background: [{ id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 }] };
+      background: [{ id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 }],
+      shells: new Map() };
     const t = Date.now() - 3600_000;
     const name = repo.split("/").pop();
     c.sessions.push({
@@ -150,6 +157,18 @@ export function createMockChats(ctx: Ctx): Extras {
       kind: "turn_end", exit_code: 0, stopped: false, duration_ms: 9500, ts: t + 9500,
       usage: { input_tokens: 4200, output_tokens: 380, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.12, num_turns: 2 },
     });
+    add(c, { kind: "user", text: "How do I check the release build myself?", from: "human:you", ts: t + 60_000 });
+    add(c, { kind: "turn_start", messages: [c.seq], session_id: "s-2", resumed: true, ts: t + 60_500 });
+    add(c, {
+      kind: "assistant",
+      ts: t + 64_000,
+      text: "Run the checks and the release build from the repo root:\n\n```sh\nnpm test && npm run build\n```\n\nBoth should end without errors.",
+    });
+    add(c, {
+      kind: "turn_end", exit_code: 0, stopped: false, duration_ms: 4000, ts: t + 64_500,
+      usage: { input_tokens: 900, output_tokens: 60, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.02, num_turns: 1 },
+    });
+    c.turn = 2;
     c.running = null;
     // One pending approval, from the lane agent, so the inbox has something.
     const lane = ctx.lanes(repo)[0]?.name ?? "auth-refresh";
@@ -191,6 +210,7 @@ export function createMockChats(ctx: Ctx): Extras {
       session_cost_usd: c.cost,
       agent_started: c.turn > 0 || !!c.running,
       exit: exits.get(repo) ? { ...exits.get(repo)! } : null,
+      shells: [...c.shells.values()].filter((x) => x.command.running).map((x) => ({ ...x.command })),
     };
   }
 
@@ -201,6 +221,24 @@ export function createMockChats(ctx: Ctx): Extras {
     if (!e) return;
     Object.assign(e, patch, { updated_at: Date.now() });
     if (next) setTimeout(() => { if (exits.get(repo) === e && e.phase !== "cancelled") next(); }, ms);
+  }
+
+  function shellOf(repo: string, id: number) {
+    const sh = chat(repo).shells.get(id);
+    if (!sh) throw new Error(`no command ${id} in this chat (see the transcript)`);
+    return sh;
+  }
+
+  function endShell(repo: string, id: number, stopped: boolean) {
+    const c = chat(repo);
+    const sh = shellOf(repo, id);
+    if (!sh.command.running) return;
+    if (sh.timer) clearTimeout(sh.timer);
+    sh.command = { ...sh.command, running: false, stopped, exit_code: stopped ? null : 0, ended_at: Date.now() };
+    add(c, {
+      kind: "shell_end", id, exit_code: sh.command.exit_code ?? null, stopped, duration_ms: Date.now() - sh.command.started_at,
+      bytes: sh.output.length,
+    });
   }
 
   function startTurn(repo: string) {
@@ -441,6 +479,40 @@ export function createMockChats(ctx: Ctx): Extras {
       if (e.phase === "finishing" || e.phase === "pausing") throw new Error(`the exit is already ${e.phase}, so it can't be cancelled`);
       exits.set(repo, null);
       return null;
+    },
+    async chatRun(repo, command, lane = null) {
+      await delay(120);
+      if (lane) throw new Error("the demo runs ! commands in the main chat only");
+      const text = command.trim();
+      if (!text) throw new Error("the command is empty");
+      const c = chat(repo);
+      const e = add(c, { kind: "shell", id: c.seq + 1, command: text, cwd: repo, by: "human:phone", turn: undefined });
+      const cmd: ShellCommand = { id: e.seq, command: text, cwd: repo, repo, by: "human:phone", pid: 4242, started_at: Date.now(), running: true };
+      const sh = { command: cmd, output: "", timer: null as ReturnType<typeof setTimeout> | null };
+      c.shells.set(e.seq, sh);
+      const lines = [`> ${text}`, "working…", "done"];
+      let i = 0;
+      const tick = () => {
+        if (!sh.command.running) return;
+        if (i < lines.length) {
+          const out = `${lines[i++]}\n`;
+          sh.output += out;
+          add(c, { kind: "shell_output", id: e.seq, text: out, turn: undefined });
+          sh.timer = setTimeout(tick, 500);
+        } else endShell(repo, e.seq, false);
+      };
+      sh.timer = setTimeout(tick, 300);
+      return { ...cmd };
+    },
+    async chatRunStop(repo, id) {
+      await delay(120);
+      endShell(repo, id, true);
+      return { ...shellOf(repo, id).command };
+    },
+    async chatRunOutput(repo, id) {
+      await delay(80);
+      const sh = shellOf(repo, id);
+      return { command: { ...sh.command }, output: sh.output, offset: 0, next_offset: sh.output.length, truncated: false };
     },
     async agentChatLog(repo, lane) {
       await delay(100);

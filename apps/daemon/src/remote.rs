@@ -865,6 +865,8 @@ impl Remote {
         match &mut envelope.request {
             Request::Approve { actor, .. } => *actor = caller.human(),
             Request::ChatAnswer { answer } => answer.by = Some(caller.human()),
+            // `!` commands run as the authenticated person, never an agent.
+            Request::ChatRun { by, .. } => *by = Some(caller.human()),
             Request::LaneNew { actor, .. } => caller.human_unless_agent(actor),
             Request::Note {
                 actor: Some(actor), ..

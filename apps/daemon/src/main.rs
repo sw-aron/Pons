@@ -57,6 +57,8 @@ pub(crate) struct Daemon {
     remote: remote::Shared,
     /// Repos whose main chat this process is running turns for.
     chats: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Chats whose `!` commands this process follows (#147).
+    shells: Arc<Mutex<HashSet<pons_api::chat::shell::Target>>>,
 }
 
 impl Daemon {
@@ -97,6 +99,43 @@ impl Daemon {
         });
     }
 
+    /// Follow a chat's running `!` commands in this process if nobody is:
+    /// their output goes into the transcript and out as events.
+    pub(crate) fn ensure_shell_follower(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        target: pons_api::chat::shell::Target,
+    ) {
+        if !pons_api::chat::shell::needs_follower(&target) {
+            return;
+        }
+        if !self
+            .shells
+            .lock()
+            .expect("shell registry poisoned")
+            .insert(target.clone())
+        {
+            return;
+        }
+        let daemon = self.clone();
+        let handle = runtime.clone();
+        runtime.spawn_blocking(move || {
+            let followed = pons_api::chat::shell::follow(&target, &events::emit);
+            if let Err(e) = &followed {
+                log(&format!("shell: {}: {e}", target.root().display()));
+            }
+            daemon
+                .shells
+                .lock()
+                .expect("shell registry poisoned")
+                .remove(&target);
+            // A command started while this follower was finishing.
+            if followed.is_ok() {
+                daemon.ensure_shell_follower(&handle, target);
+            }
+        });
+    }
+
     async fn chat(&self, root: PathBuf, request: Request) -> Result<serde_json::Value, String> {
         let daemon = self.clone();
         let runtime = tokio::runtime::Handle::current();
@@ -111,6 +150,17 @@ impl Daemon {
         // Queueing, cancelling or dismissing an exit shows at once.
         let exit_event = matches!(request, Request::ExitQueue { .. } | Request::ExitCancel);
         let repo = root.clone();
+        // The chat whose `!` commands this request may start or move.
+        let shell_target = pons_api::chat::shell::Target::new(
+            &root,
+            match &request {
+                Request::ChatRun { lane, .. }
+                | Request::ChatRunStop { lane, .. }
+                | Request::ChatRunOutput { lane, .. } => lane.as_deref(),
+                _ => None,
+            },
+        );
+        let started_shell = matches!(request, Request::ChatRun { .. });
         let result = tokio::task::spawn_blocking(move || {
             pons_api::execute_chat(&root, request, &|root| {
                 daemon.ensure_chat_runner(&runtime, root);
@@ -133,6 +183,17 @@ impl Daemon {
                 pons_api::exit::status(&repo).as_ref(),
             ));
         }
+        if started_shell
+            && let Ok(value) = &result
+            && let Ok(command) =
+                serde_json::from_value::<pons_api::chat::shell::ShellCommand>(value.clone())
+        {
+            shell_target.emit(
+                &[pons_api::chat::shell::start_entry(&command)],
+                &events::emit,
+            );
+        }
+        self.ensure_shell_follower(&tokio::runtime::Handle::current(), shell_target);
         result
     }
 }
@@ -163,6 +224,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
         debounce: Duration::from_millis(args.debounce_ms),
         remote: Arc::new(Mutex::new(None)),
         chats: Arc::new(Mutex::new(HashSet::new())),
+        shells: Arc::new(Mutex::new(HashSet::new())),
     };
 
     // Chats with queued messages or a turn whose runner went away (the
@@ -170,6 +232,11 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
     for repo in pons_api::registered_repos().unwrap_or_default() {
         daemon.ensure_chat_runner(&runtime, Path::new(&repo.path));
+    }
+    // `!` commands left running by an earlier daemon (one that crashed) are
+    // followed again; ones that ended meanwhile get their end recorded.
+    for target in pons_api::chat::shell::unfinished() {
+        daemon.ensure_shell_follower(&runtime, target);
     }
 
     let config = match pons_core::remote::read_config() {
@@ -230,6 +297,8 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     }
     log("shutting down");
     let _ = std::fs::remove_file(&socket);
+    // `!` commands don't outlive the daemon that ran them (#147).
+    let _ = tokio::task::spawn_blocking(|| pons_api::chat::shell::stop_all(&events::emit)).await;
     Ok(())
 }
 

@@ -63,6 +63,17 @@ test("queued exits (#129) are requests: exit_queue, exit_cancel, exit_status", a
   );
 });
 
+test("! commands are chat requests with an optional lane", async () => {
+  const { f, calls } = fakeFetch(() => ({ status: 200, body: { id: 1, result: { id: 9, command: "ls", running: true } } }));
+  const c = remoteClient("https://h.example", "pons_t", { fetch: f, actor: "human:phone" });
+  await c.chatRun("/r", "npm test");
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), { id: 1, repo: "/r", method: "chat_run", params: { command: "npm test", by: "human:phone" } });
+  await c.chatRunStop("/r", 9, "fix-auth");
+  assert.deepEqual(JSON.parse(String(calls[1].init.body)).params, { id: 9, lane: "fix-auth" });
+  await c.chatRunOutput("/r", 9);
+  assert.equal(JSON.parse(String(calls[2].init.body)).method, "chat_run_output");
+});
+
 test("whoami reads the plain reply; errors carry the status", async () => {
   const { f } = fakeFetch((url) =>
     url.endsWith("/v1/whoami")

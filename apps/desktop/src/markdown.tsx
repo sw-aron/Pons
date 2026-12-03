@@ -2,8 +2,73 @@
 // quotes, fenced code, tables, inline code, bold, italic and links. It builds
 // React elements (never raw HTML), so model output can't inject markup.
 
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { ExternalLink } from "./ui";
+
+/** What a chat can do with a shell code block (#147); Copy is always there. */
+export interface CodeActions {
+  /** Run the command in this chat as the person (`!`). */
+  run?: (command: string) => void;
+  /** Open the person's terminal app in the chat's directory with the command. */
+  openInTerminal?: (command: string) => void;
+}
+
+const SHELL_LANGS = new Set(["sh", "bash", "zsh", "fish", "shell", "console", "shell-session", "terminal", "shellsession"]);
+// Commands an unlabeled block may start with and still count as shell.
+const COMMON_COMMANDS = new Set([
+  "npm", "npx", "pnpm", "yarn", "bun", "bunx", "node", "deno", "cargo", "rustup", "git", "gh", "pons", "brew", "make",
+  "cd", "ls", "cat", "open", "python", "python3", "pip", "pip3", "uv", "go", "docker", "kubectl", "curl", "xcrun",
+  "xcodebuild", "swift", "expo", "eas", "jj", "mkdir", "rm", "cp", "mv", "export", "source", "sudo", "tauri",
+]);
+const PROMPT = /^\s*[$%❯]\s+/;
+
+/** Whether a fenced block holds shell commands (Run here and Open in Terminal show on those). */
+export function isShellBlock(lang: string, text: string): boolean {
+  const l = lang.toLowerCase();
+  if (SHELL_LANGS.has(l)) return true;
+  if (l) return false;
+  const lines = text.trim().split("\n");
+  if (!lines[0] || lines.length > 6) return false;
+  if (PROMPT.test(lines[0])) return true;
+  const first = lines[0].trim().split(/\s+/)[0].replace(/^(\w+=\S*\s*)+/, "");
+  return COMMON_COMMANDS.has(first) || first.startsWith("./");
+}
+
+/** The command(s) in a shell block: with `$ ` prompts, only the prompted lines (prompt stripped), else all of it. */
+export function commandOf(text: string): string {
+  const lines = text.replace(/\s+$/, "").split("\n");
+  const prompted = lines.filter((l) => PROMPT.test(l));
+  if (prompted.length) return prompted.map((l) => l.replace(PROMPT, "")).join("\n");
+  return lines.join("\n").trim();
+}
+
+function CodeBlock({ lang, text, actions }: { lang: string; text: string; actions?: CodeActions }) {
+  const [copied, setCopied] = useState(false);
+  const shell = isShellBlock(lang, text);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(shell ? commandOf(text) : text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1200);
+    } catch { /* clipboard unavailable: the text is selectable */ }
+  };
+  return (
+    <div className="md-code-block">
+      <pre className="md-pre" data-lang={lang || undefined}>{text}</pre>
+      <div className="md-code-actions">
+        <button type="button" className="btn small code-action" onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</button>
+        {shell && actions?.run && (
+          <button type="button" className="btn small code-action" title="Run it here as you, in this chat's directory"
+            onClick={() => actions.run!(commandOf(text))}>Run here</button>
+        )}
+        {shell && actions?.openInTerminal && (
+          <button type="button" className="btn small code-action" title="Open your terminal in this chat's directory and run it there"
+            onClick={() => actions.openInTerminal!(commandOf(text))}>Open in Terminal</button>
+        )}
+      </div>
+    </div>
+  );
+}
 
 type Block =
   | { kind: "p"; text: string }
@@ -119,7 +184,7 @@ function Link({ href, children, onLink }: { href: string; children: ReactNode; o
   return <span className="md-link-text" title={href}>{children}</span>;
 }
 
-export function Markdown({ text, className }: { text: string; className?: string }) {
+export function Markdown({ text, className, actions }: { text: string; className?: string; actions?: CodeActions }) {
   const blocks = parseBlocks(text);
   return (
     <div className={`md ${className ?? ""}`}>
@@ -132,13 +197,13 @@ export function Markdown({ text, className }: { text: string; className?: string
             return <Tag key={i}>{inline(b.text)}</Tag>;
           }
           case "code":
-            return <pre key={i} className="md-pre" data-lang={b.lang || undefined}>{b.text}</pre>;
+            return <CodeBlock key={i} lang={b.lang} text={b.text} actions={actions} />;
           case "quote":
-            return <blockquote key={i}><Markdown text={b.text} /></blockquote>;
+            return <blockquote key={i}><Markdown text={b.text} actions={actions} /></blockquote>;
           case "hr":
             return <hr key={i} />;
           case "list": {
-            const items = b.items.map((it, j) => <li key={j}><Markdown text={it} className="md-tight" /></li>);
+            const items = b.items.map((it, j) => <li key={j}><Markdown text={it} className="md-tight" actions={actions} /></li>);
             return b.ordered ? <ol key={i} start={b.start}>{items}</ol> : <ul key={i}>{items}</ul>;
           }
           case "table":

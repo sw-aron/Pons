@@ -793,6 +793,16 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-composer { position: relative; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg-side); padding: 10px 10px 8px 12px; }
 .chat-composer:focus-within { border-color: var(--acc-border); }
 .chat-composer.dragging { border-color: var(--acc); border-style: dashed; background: var(--acc-softer); }
+/* A `!` command being typed (#147). */
+.chat-composer.shell .chat-input { font-family: var(--mono); font-size: 12.5px; }
+
+/* `!` commands in the transcript (#147): a terminal-style block. */
+.chat-shell { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.chat-shell-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.chat-shell-prompt { color: var(--acc-text); font-weight: 600; }
+.chat-shell-command { min-width: 0; }
+.chat-shell-output { max-height: 320px; border-radius: 8px; font-size: 11.5px; margin: 0; }
+.chat-shell-foot { display: flex; gap: 4px; align-items: baseline; }
 .chat-input { display: block; width: 100%; min-height: 40px; max-height: 220px; border: 0; outline: none; resize: none; background: none; line-height: 1.5; padding: 2px 0; user-select: text; cursor: text; }
 .chat-input::placeholder { color: var(--text-3); }
 .chat-composer-bar { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
@@ -867,6 +877,13 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .md hr { border: 0; border-top: 1px solid var(--border-strong); margin: 12px 0; }
 .md-code { background: var(--bg-raised); border-radius: 4px; padding: 0 4px; font-size: 11.5px; }
 .md-pre { padding: 10px 12px; border-radius: 8px; background: var(--bg-side); overflow-x: auto; white-space: pre; line-height: 1.5; }
+/* Code block actions (#147): Copy, Run here, Open in Terminal, on hover. */
+.md-code-block { position: relative; margin: 0 0 8px; }
+.md-code-block:last-child { margin-bottom: 0; }
+.md .md-code-block .md-pre { margin: 0; }
+.md-code-actions { position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; opacity: 0; transition: opacity 0.12s; }
+.md-code-block:hover .md-code-actions, .md-code-actions:focus-within { opacity: 1; }
+.btn.code-action { background: var(--bg); font-family: var(--font); }
 .md-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
 .md-table td, .md-table th { padding: 5px 10px; }
 .md-link-text { text-decoration: underline; text-decoration-color: var(--text-3); }

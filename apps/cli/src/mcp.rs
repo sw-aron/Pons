@@ -214,6 +214,40 @@ pub struct ChatApprovalsArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatRunArgs {
+    /// The shell command, run with the person's login shell (`$SHELL -lc`).
+    pub command: String,
+    /// Run it in this lane's agent chat, in the lane's directory (default: the main chat, in the repo root).
+    pub lane: Option<String>,
+    /// Wait up to this long (at most 120000) for it to finish and return its output; default 0 (return at once).
+    pub wait_ms: Option<u64>,
+    /// The person running it as human:<name>. Defaults to the local user.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatRunIdArgs {
+    /// The command's id (from pons_chat_run, or its `shell` entry in the transcript).
+    pub id: u64,
+    /// The lane whose agent chat ran it (default: the main chat).
+    pub lane: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatRunOutputArgs {
+    pub id: u64,
+    pub lane: Option<String>,
+    /// Read from this byte offset (next_offset of an earlier read); default: the last 1 MB.
+    pub offset: Option<u64>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatAnswerArgs {
     /// The approval's id (from pons_chat_approvals or the transcript).
     pub id: u64,
@@ -432,7 +466,7 @@ pub struct UserRemoveArgs {
 pub struct CanArgs {
     /// A token name, "email:<address>", "local" or "*".
     pub principal: String,
-    /// read, write, agent-start, land, publish, approve, settings, secrets or tokens.
+    /// read, write, agent-start, land, publish, approve, settings, secrets, tokens or shell.
     pub action: String,
     /// Check in this repo (per-repo overrides apply).
     pub repo: Option<String>,
@@ -2838,6 +2872,122 @@ not for calling directly. Applies the Pons policy and, when it says ask, waits f
         )]))
     }
 
+    #[tool(
+        description = "Run a shell command as a PERSON in a chat (like typing !<command> in the app's composer, or a code \
+block's Run here): in the repo root for the main chat, or the lane's directory with lane=. It runs as the local user with \
+their login shell's PATH and keeps running until it exits or is stopped (pons_chat_run_stop). Its output streams into \
+that chat's transcript and goes with the agent's next turn. Returns the command (id); wait_ms waits for it to finish and \
+returns its output. Only for apps acting for a human; refused for the main chat and agents."
+    )]
+    async fn pons_chat_run(
+        &self,
+        Parameters(args): Parameters<ChatRunArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) =
+            Self::refuse_in_runs_for("pons_chat_run", "! commands are a person's")
+        {
+            return Ok(refused);
+        }
+        // The server's own identity wins (an agent harness sets it).
+        let by = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty())
+            .or(args.actor);
+        let repo = self.repo(args.repo);
+        let started = match dispatch(
+            &repo,
+            Request::ChatRun {
+                command: args.command,
+                lane: args.lane.clone(),
+                by,
+            },
+        )
+        .await
+        .and_then(|v| {
+            serde_json::from_value::<pons_api::chat::shell::ShellCommand>(v)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(cmd) => cmd,
+            Err(e) => return Ok(CallToolResult::error(vec![ContentBlock::text(e)])),
+        };
+        let wait = std::time::Duration::from_millis(args.wait_ms.unwrap_or(0).min(120_000));
+        if wait.is_zero() {
+            return Self::reply(Ok(started));
+        }
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let output = dispatch(
+                &repo,
+                Request::ChatRunOutput {
+                    id: started.id,
+                    lane: args.lane.clone(),
+                    offset: None,
+                },
+            )
+            .await
+            .and_then(|v| {
+                serde_json::from_value::<pons_api::chat::shell::ShellOutput>(v)
+                    .map_err(|e| e.to_string())
+            });
+            match output {
+                Ok(o) if o.command.running && std::time::Instant::now() < deadline => {}
+                other => return Self::reply(other),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    #[tool(
+        description = "Stop a person's ! command (pons_chat_run): TERM its process group, then KILL it after a few seconds. \
+Only for apps acting for a human; refused for the main chat and agents."
+    )]
+    async fn pons_chat_run_stop(
+        &self,
+        Parameters(args): Parameters<ChatRunIdArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) =
+            Self::refuse_in_runs_for("pons_chat_run_stop", "! commands are a person's")
+        {
+            return Ok(refused);
+        }
+        self.run(
+            args.repo,
+            Request::ChatRunStop {
+                id: args.id,
+                lane: args.lane,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "A ! command's output (terminal colours stripped) and state (running, exit_code, stopped): the last \
+1 MB, or from offset (next_offset of an earlier read) to follow it."
+    )]
+    async fn pons_chat_run_output(
+        &self,
+        Parameters(args): Parameters<ChatRunOutputArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::ChatRunOutput {
+                id: args.id,
+                lane: args.lane,
+                offset: args.offset,
+            },
+        )
+        .await
+    }
+
+    /// [`Self::refuse_in_runs`] with another reason.
+    fn refuse_in_runs_for(tool: &str, why: &str) -> Option<CallToolResult> {
+        pons_api::chat::approvals::RunContext::from_env(Path::new(".")).map(|_| {
+            CallToolResult::error(vec![ContentBlock::text(format!(
+                "{tool} isn't available to the main chat or agents; {why}"
+            ))])
+        })
+    }
+
     /// The repo's main chat runs this server with $PONS_CHAT set; it must not
     /// message, stop or reset itself (that would loop).
     fn refuse_in_chat(tool: &str) -> Option<CallToolResult> {
@@ -3874,7 +4024,7 @@ the host owns trunk: landing here pushes there (owner role on the host), pons_fe
 
     #[tool(
         description = "Give a remote principal a role, globally or in one repo: viewer (reads), contributor (lanes, notes, issues, \
-scoped Claude agents), maintainer (land, checks, queue, push/publish, any agent), owner (approve, settings, secrets, tokens). \
+scoped Claude agents), maintainer (land, checks, queue, push/publish, any agent), owner (approve, settings, secrets, tokens, shell). \
 The device token's scope still caps it. Only for a person managing access."
     )]
     async fn pons_remote_user_set(
@@ -3907,7 +4057,7 @@ The device token's scope still caps it. Only for a person managing access."
 
     #[tool(
         description = "Check whether a remote principal may do an action (read, write, agent-start, land, publish, approve, \
-settings, secrets, tokens), optionally in a repo and capped by a token scope; explains the role and where it came from."
+settings, secrets, tokens, shell), optionally in a repo and capped by a token scope; explains the role and where it came from."
     )]
     async fn pons_remote_can(
         &self,

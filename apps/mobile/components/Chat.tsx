@@ -2,13 +2,14 @@
 // lane agent chats. Mirrors the desktop's ChatPanel at phone size: replies as
 // text, tool calls folded into one line per run, approval cards inline with
 // Allow (filled) and Always allow / Deny (text), a working line, the queue,
-// and Stop.
-import type { ApprovalStatus, ChatApproval, ChatEntry, ChatStatus } from "@pons/client";
+// and Stop. A message starting with `!` runs a shell command on the Mac
+// (#147); its output streams back as a shell row.
+import type { ApprovalStatus, ChatApproval, ChatEntry, ChatStatus, ShellOutput } from "@pons/client";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { FlatList, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
+import { FlatList, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { mono, space, useTheme } from "../lib/theme";
-import { Markdown } from "./Markdown";
+import { Markdown, type CodeActions } from "./Markdown";
 import { Button, ErrorBox } from "./ui";
 
 type Item =
@@ -17,7 +18,20 @@ type Item =
   | { key: string; kind: "tools"; calls: { name: string; error: boolean; detail: string }[] }
   | { key: string; kind: "line"; text: string; strong?: boolean }
   | { key: string; kind: "event"; text: string; source: string }
-  | { key: string; kind: "approval"; approval: ChatApproval };
+  | { key: string; kind: "approval"; approval: ChatApproval }
+  | { key: string; kind: "shell"; shell: ShellItem };
+
+/** A `!` command: its start, streamed output and end, as one row. */
+export interface ShellItem {
+  id: number;
+  command: string;
+  cwd: string;
+  output: string;
+  capped: boolean;
+  end: Extract<ChatEntry, { kind: "shell_end" }> | null;
+}
+
+const SHELL_LINES = 40;
 
 export function toolLabel(name: string): string {
   return name.replace(/^mcp__pons__/, "").replace(/^mcp__[^_]+__/, "");
@@ -44,9 +58,39 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
     if (e.kind === "tool_result") results.set(e.id, e.is_error);
   }
   const out: Item[] = [];
+  const shells = new Map<number, ShellItem>();
+  const shellOf = (id: number, key: string) => {
+    let sh = shells.get(id);
+    if (!sh) {
+      // Output whose start is outside the loaded history.
+      sh = { id, command: "", cwd: "", output: "", capped: false, end: null };
+      shells.set(id, sh);
+      out.push({ key, kind: "shell", shell: sh });
+    }
+    return sh;
+  };
   for (const e of entries) {
     const key = String(e.seq);
     switch (e.kind) {
+      case "shell": {
+        const sh = shells.get(e.id);
+        if (sh) Object.assign(sh, { command: e.command, cwd: e.cwd });
+        else {
+          const item: ShellItem = { id: e.id, command: e.command, cwd: e.cwd, output: "", capped: false, end: null };
+          shells.set(e.id, item);
+          out.push({ key, kind: "shell", shell: item });
+        }
+        break;
+      }
+      case "shell_output": {
+        const sh = shellOf(e.id, key);
+        sh.output += e.text;
+        if (e.capped) sh.capped = true;
+        break;
+      }
+      case "shell_end":
+        shellOf(e.id, key).end = e;
+        break;
       case "user":
         out.push({ key, kind: "user", text: e.text, from: e.from, ts: e.ts });
         break;
@@ -171,6 +215,76 @@ export function ApprovalCard({
   );
 }
 
+function ShellRow({ shell: sh, running, onStop, onRun, onOutput }: {
+  shell: ShellItem;
+  running: boolean;
+  onStop?: (id: number) => Promise<void>;
+  onRun?: (command: string) => Promise<void>;
+  onOutput?: (id: number) => Promise<ShellOutput>;
+}) {
+  const t = useTheme();
+  const [all, setAll] = useState<ShellOutput | null>(null);
+  const [busy, setBusy] = useState<"stop" | "all" | "again" | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const act = async (name: "stop" | "all" | "again", f: () => Promise<void>) => {
+    setBusy(name);
+    setErr(null);
+    try {
+      await f();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const lines = sh.output.replace(/\n$/, "").split("\n");
+  const cut = lines.length > SHELL_LINES;
+  let text = cut ? lines.slice(-SHELL_LINES).join("\n") : lines.join("\n");
+  if (sh.end?.tail) text += `${text ? "\n" : ""}…\n${sh.end.tail.replace(/\n$/, "")}`;
+  const more = cut || sh.capped || !!sh.end?.tail;
+  // The phone shows at most the last 200 KB of "all".
+  const LIMIT = 200_000;
+  const allText = all ? all.output.slice(-LIMIT) : "";
+  const shown = all ? (all.truncated || all.output.length > LIMIT ? "… (earlier output cut)\n" : "") + allText.replace(/\n$/, "") : text;
+  const how = running ? "running" : !sh.end ? "ended" : sh.end.stopped ? "stopped" : sh.end.exit_code === null ? "ended" : `exit ${sh.end.exit_code}`;
+  return (
+    <View style={[s.shell, { borderColor: t.border }]}>
+      <View style={s.shellHead}>
+        <Text selectable numberOfLines={2} style={[s.shellCommand, { color: t.text }]}>
+          <Text style={{ color: t.text3 }}>$ </Text>
+          {sh.command || `command ${sh.id}`}
+        </Text>
+        <Text style={[s.meta, { color: how === "running" ? t.accText : how === "exit 0" ? t.text3 : t.text }]}>
+          {how}
+          {sh.end ? ` · ${secs(sh.end.duration_ms)}` : ""}
+        </Text>
+      </View>
+      {(shown || running) && (
+        <ScrollView horizontal style={[s.shellOut, { backgroundColor: t.raised }]}>
+          <Text selectable style={[s.shellText, { color: t.text2 }]}>
+            {shown || " "}
+          </Text>
+        </ScrollView>
+      )}
+      <View style={s.shellActions}>
+        {more && !all && <Text style={[s.meta, { color: t.text3, flex: 1 }]}>Showing the end of its output.</Text>}
+        {(more || all) && onOutput && (
+          <Button title={all ? "Show less" : "Show all"} kind="ghost" busy={busy === "all"} disabled={!!busy}
+            onPress={() => void act("all", async () => setAll(all ? null : await onOutput(sh.id)))} />
+        )}
+        {running && onStop && (
+          <Button title="Stop" kind="ghost" busy={busy === "stop"} disabled={!!busy} onPress={() => void act("stop", () => onStop(sh.id))} />
+        )}
+        {!running && sh.command && onRun && (
+          <Button title="Run again" kind="ghost" busy={busy === "again"} disabled={!!busy} onPress={() => void act("again", () => onRun(sh.command))} />
+        )}
+      </View>
+      {!!sh.end?.note && <Text style={[s.meta, { color: t.text3 }]}>{sh.end.note}</Text>}
+      {err && <ErrorBox message={err} />}
+    </View>
+  );
+}
+
 function ToolLine({ calls }: { calls: { name: string; error: boolean; detail: string }[] }) {
   const t = useTheme();
   const [open, setOpen] = useState(false);
@@ -212,6 +326,13 @@ export interface ChatViewProps {
   initialText?: string;
   /** Focus the composer once loaded when the transcript is empty (a fresh session). */
   autoFocus?: boolean;
+  /** `!` commands (#147): run on the Mac in the chat's directory. Unset: no
+   * `!` and no Run here (they need an admin token). */
+  onRun?(command: string): Promise<void>;
+  onRunStop?(id: number): Promise<void>;
+  onRunOutput?(id: number): Promise<ShellOutput>;
+  /** Where `!` commands run, for the hint ("the repo", "the lane"). */
+  runWhere?: string;
 }
 
 export function ChatView(p: ChatViewProps) {
@@ -229,6 +350,16 @@ export function ChatView(p: ChatViewProps) {
   const pending = useMemo(() => (p.status?.approvals ?? []).filter((a) => a.status === "pending"), [p.status]);
   const items = useMemo(() => chatItems(p.entries, pending), [p.entries, pending]);
   const running = !!p.status?.running;
+  const shellRunning = useMemo(() => new Set((p.status?.shells ?? []).filter((x) => x.running).map((x) => x.id)), [p.status]);
+  const shellMode = !!p.onRun && text.startsWith("!");
+  const actions = useMemo<CodeActions>(() => ({
+    run: p.onRun
+      ? async (command: string) => {
+          await p.onRun!(command);
+          atBottom.current = true;
+        }
+      : undefined,
+  }), [p.onRun]);
 
   // Ready to type: once the status is in, focus an empty session's composer (once).
   const loaded = !!p.status;
@@ -250,7 +381,11 @@ export function ChatView(p: ChatViewProps) {
     setSending(true);
     setSendError(null);
     try {
-      await p.onSend(body);
+      if (shellMode) {
+        const command = body.slice(1).trim();
+        if (!command) throw new Error("Type a command after the !");
+        await p.onRun!(command);
+      } else await p.onSend(body);
       setText("");
       atBottom.current = true;
     } catch (e) {
@@ -297,7 +432,7 @@ export function ChatView(p: ChatViewProps) {
       case "assistant":
         return (
           <View style={s.assistant}>
-            <Markdown text={item.text} />
+            <Markdown text={item.text} actions={actions} />
           </View>
         );
       case "tools":
@@ -313,6 +448,17 @@ export function ChatView(p: ChatViewProps) {
         );
       case "line":
         return <Text style={[s.line, { color: item.strong ? t.text : t.text3, fontWeight: item.strong ? "600" : "400" }]}>{item.text}</Text>;
+      case "shell":
+        return (
+          <ShellRow
+            shell={item.shell}
+            // Not in the status yet (just started) counts as running until it ends.
+            running={!item.shell.end && (shellRunning.has(item.shell.id) || !p.status)}
+            onStop={p.onRunStop}
+            onRun={actions.run}
+            onOutput={p.onRunOutput}
+          />
+        );
       case "approval":
         return (
           <ApprovalCard
@@ -356,14 +502,19 @@ export function ChatView(p: ChatViewProps) {
           </Text>
         )}
         {sendError && <ErrorBox message={sendError} />}
+        {shellMode && (
+          <Text numberOfLines={2} style={[s.meta, { color: t.text3 }]}>
+            Runs as you on your Mac, in {p.runWhere ?? "the repo"}. The chat sees the output with your next message.
+          </Text>
+        )}
         {p.cantSend ? (
           <Text style={[s.meta, { color: t.text2, paddingVertical: space.sm }]}>{p.cantSend}</Text>
         ) : (
           <View style={s.inputRow}>
             <TextInput
               ref={input}
-              style={[s.input, { color: t.text, backgroundColor: t.raised, borderColor: t.border }]}
-              placeholder={p.placeholder ?? (running ? (p.status?.live ? "It sees this at its next step" : "Queued until this turn ends") : "Message")}
+              style={[s.input, shellMode && { fontFamily: mono, fontSize: 14 }, { color: t.text, backgroundColor: t.raised, borderColor: t.border }]}
+              placeholder={p.placeholder ?? (running ? (p.status?.live ? "It sees this at its next step" : "Queued until this turn ends") : p.onRun ? "Message, or ! to run a command" : "Message")}
               placeholderTextColor={t.text3}
               value={text}
               onChangeText={setText}
@@ -373,7 +524,7 @@ export function ChatView(p: ChatViewProps) {
             {running && p.onStop && !text.trim() ? (
               <Button title="Stop" kind="ghost" busy={stopping} disabled={stopping} onPress={() => void stop()} />
             ) : (
-              <Button title="Send" kind="primary" busy={sending} disabled={sending || !text.trim()} onPress={() => void send()} />
+              <Button title={shellMode ? "Run" : "Send"} kind="primary" busy={sending} disabled={sending || !text.trim()} onPress={() => void send()} />
             )}
           </View>
         )}
@@ -400,6 +551,12 @@ const s = StyleSheet.create({
   cardTitle: { fontSize: 15, fontWeight: "600", lineHeight: 21 },
   summary: { fontFamily: mono, fontSize: 12, lineHeight: 18 },
   answerRow: { flexDirection: "row", flexWrap: "wrap", gap: space.sm },
+  shell: { borderLeftWidth: 2, paddingLeft: space.md, gap: space.xs },
+  shellHead: { flexDirection: "row", alignItems: "flex-start", gap: space.sm },
+  shellCommand: { flex: 1, fontFamily: mono, fontSize: 13, lineHeight: 19 },
+  shellOut: { borderRadius: 8, padding: space.sm, maxHeight: 320 },
+  shellText: { fontFamily: mono, fontSize: 12, lineHeight: 17 },
+  shellActions: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", gap: space.xs },
   composer: { borderTopWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: space.sm, gap: space.xs },
   inputRow: { flexDirection: "row", alignItems: "flex-end", gap: space.sm },
   input: { flex: 1, minHeight: 42, maxHeight: 140, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: 11, paddingBottom: 11, fontSize: 15 },

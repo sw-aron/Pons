@@ -30,6 +30,8 @@ import type {
   RemoteStatus,
   RepoEntry,
   Review,
+  ShellCommand,
+  ShellOutput,
   SyncOutcome,
   TestOutcome,
   TestedLanding,
@@ -172,6 +174,10 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     chatApprovals: (repo, all = false) => request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
     chatAnswer: (repo, id, allow, always = false) =>
       request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}) }),
+    // `!` commands (#147); the host runs them as `human:<this device>`.
+    chatRun: (repo, command, lane = null) => request<ShellCommand>(repo, "chat_run", defined({ command, lane, by: actor })),
+    chatRunStop: (repo, id, lane = null) => request<ShellCommand>(repo, "chat_run_stop", defined({ id, lane })),
+    chatRunOutput: (repo, id, lane = null) => request<ShellOutput>(repo, "chat_run_output", defined({ id, lane })),
 
     issues: (repo, state) => request<Issue[]>(repo, "issue_list", { state, label: null, milestone: null }),
     issue: (repo, key) => request<Issue>(repo, "issue_show", { issue: key }),

@@ -15,6 +15,8 @@ import type {
   ChatStatus,
   CostReport,
   ExitState,
+  ShellCommand,
+  ShellOutput,
   HandoffNote,
   Issue,
   IssueEdit,
@@ -100,6 +102,14 @@ export interface PonsClient {
   chatApprovals(repo: string, all?: boolean): Promise<ChatApproval[]>;
   /** A person's answer. Recorded as `human:<device>` by the host, whatever the client says. */
   chatAnswer(repo: string, id: number, allow: boolean, always?: boolean): Promise<ChatApproval>;
+  /**
+   * Run a shell command on the host as the person (`!`, a code block's Run here; #147), in the repo root, or the
+   * lane for `lane`'s agent chat. Its output streams into that chat's transcript. Needs an admin token (owner).
+   */
+  chatRun(repo: string, command: string, lane?: string | null): Promise<ShellCommand>;
+  chatRunStop(repo: string, id: number, lane?: string | null): Promise<ShellCommand>;
+  /** A command's output (the last 1 MB) and state. */
+  chatRunOutput(repo: string, id: number, lane?: string | null): Promise<ShellOutput>;
 
   /** The project's queued exit (#129), or null. Also in `chatStatus().exit`. */
   exitStatus(repo: string): Promise<ExitState | null>;

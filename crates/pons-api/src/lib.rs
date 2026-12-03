@@ -475,6 +475,34 @@ pub enum Request {
     ExitCancel,
     /// The repo's queued exit, if any (also in `ChatStatus.exit`).
     ExitStatus,
+    /// Run a shell command as a person in the chat's directory (`!`, #147):
+    /// the repo root for the main chat, the lane for `lane`'s agent chat. Its
+    /// output streams into that chat's transcript and goes with the agent's
+    /// next turn. Refused for agent actors.
+    ChatRun {
+        command: String,
+        /// The lane whose agent chat runs it (none: the main chat).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+        /// The person running it, `human:<name>`; defaults to the local user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Stop a `!` command (TERM, then KILL after a few seconds).
+    ChatRunStop {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+    },
+    /// A `!` command and its output: the tail (up to 1 MB), or from
+    /// `offset` (a byte offset from an earlier read) on.
+    ChatRunOutput {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+    },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -508,6 +536,9 @@ impl Request {
                 | Request::ExitQueue { .. }
                 | Request::ExitCancel
                 | Request::ExitStatus
+                | Request::ChatRun { .. }
+                | Request::ChatRunStop { .. }
+                | Request::ChatRunOutput { .. }
         )
     }
 }
@@ -603,6 +634,20 @@ pub fn execute_chat(
         Request::ExitQueue { from } => json(&exit::queue(root, from)?),
         Request::ExitCancel => json(&exit::cancel(root)?),
         Request::ExitStatus => json(&exit::status(root)),
+        Request::ChatRun { command, lane, by } => json(&chat::shell::run(
+            &chat::shell::Target::new(root, lane.as_deref()),
+            &command,
+            by.as_deref(),
+        )?),
+        Request::ChatRunStop { id, lane } => json(&chat::shell::stop(
+            &chat::shell::Target::new(root, lane.as_deref()),
+            id,
+        )?),
+        Request::ChatRunOutput { id, lane, offset } => json(&chat::shell::output(
+            &chat::shell::Target::new(root, lane.as_deref()),
+            id,
+            offset,
+        )?),
         other => Err(format!("not a chat request: {other:?}")),
     }
 }
@@ -691,6 +736,7 @@ impl Request {
                     set: None,
                     clear: false,
                 }
+                | Request::ChatRunOutput { .. }
         )
     }
 }
@@ -745,6 +791,8 @@ impl Request {
             // done (and ponsd also requires what the chat needs): maintainer.
             // Cancelling stops that from happening: the same.
             Request::ExitQueue { .. } | Request::ExitCancel => Action::Land,
+            // `!` commands run anything as the host's user (#147).
+            Request::ChatRun { .. } | Request::ChatRunStop { .. } => Action::Shell,
             _ => Action::Write,
         }
     }
@@ -803,7 +851,12 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatApprovalRequest { .. }
         | Request::ExitQueue { .. }
         | Request::ExitCancel
-        | Request::ExitStatus) => execute_chat(repo.root(), request, &chat::ensure_local_runner),
+        | Request::ExitStatus
+        | Request::ChatRun { .. }
+        | Request::ChatRunStop { .. }
+        | Request::ChatRunOutput { .. }) => {
+            execute_chat(repo.root(), request, &chat::ensure_local_runner)
+        }
         Request::ChatBriefing => json(chat::briefing(repo).await?),
         Request::Lanes => json(repo.lanes().await.map_err(err)?),
         Request::Status { lane } => json(repo.lane(&lane).await.map_err(err)?),

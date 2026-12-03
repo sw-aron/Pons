@@ -528,7 +528,7 @@ enum RemoteCommand {
     #[command(subcommand)]
     Push(PushCommand),
     /// Check whether a principal may do an action: read, write, agent-start,
-    /// land, publish, approve, settings, secrets or tokens.
+    /// land, publish, approve, settings, secrets, tokens or shell.
     Can {
         /// A token name, email:<address>, local or *.
         principal: String,
@@ -561,7 +561,7 @@ enum UserCommand {
     List,
     /// Give a principal a role: viewer (reads), contributor (lanes, notes,
     /// issues, scoped agents), maintainer (land, checks, queue, push/publish,
-    /// any agent) or owner (approve, settings, secrets, tokens). The token
+    /// any agent) or owner (approve, settings, secrets, tokens, shell). The token
     /// scope still caps it.
     Set {
         /// A token name, email:<address> (a Cloudflare Access identity), or *
@@ -1385,6 +1385,35 @@ enum ChatCommand {
         /// A note for the run (e.g. why it was denied).
         #[arg(long, short)]
         message: Option<String>,
+    },
+    /// Run a shell command yourself in the chat's directory, like `!` in the
+    /// app (#147): the repo root, or the lane with --lane. It runs as you
+    /// with your login shell's PATH; its output streams into the chat's
+    /// transcript and goes with the agent's next turn. Follows the output
+    /// until it exits (Ctrl-C leaves it running) unless --detach.
+    Run {
+        /// The command (quote it, or put it after the flags).
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+        /// Run it in this lane's agent chat (in the lane's directory).
+        #[arg(long)]
+        lane: Option<String>,
+        /// Start it and return at once.
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Stop a command `pons chat run` (or `!`) started: TERM, then KILL.
+    RunStop {
+        /// The command's id (printed when it starts; its entry's seq).
+        id: u64,
+        #[arg(long)]
+        lane: Option<String>,
+    },
+    /// A command's output (up to the last 1 MB) and whether it's running.
+    RunOutput {
+        id: u64,
+        #[arg(long)]
+        lane: Option<String>,
     },
     /// Run queued turns until the queue is empty (started in the background
     /// by `pons chat send` when ponsd isn't running).
@@ -5926,6 +5955,144 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                 .await?
                 .map_err(|e| anyhow!(e))
         }
+        ChatCommand::Run {
+            command,
+            lane,
+            detach,
+        } => chat_run(cwd, out, command.join(" "), lane, detach).await,
+        ChatCommand::RunStop { id, lane } => {
+            let cmd: pons_api::chat::shell::ShellCommand =
+                call(cwd, Request::ChatRunStop { id, lane }).await?;
+            out.print(&cmd, || {
+                if cmd.stopped {
+                    format!("Stopped command {id}.")
+                } else {
+                    format!("Command {id} had already ended.")
+                }
+            })
+        }
+        ChatCommand::RunOutput { id, lane } => {
+            let output: pons_api::chat::shell::ShellOutput = call(
+                cwd,
+                Request::ChatRunOutput {
+                    id,
+                    lane,
+                    offset: None,
+                },
+            )
+            .await?;
+            out.print(&output, || {
+                let mut text = String::new();
+                if output.truncated {
+                    text.push_str("… (earlier output cut)\n");
+                }
+                text.push_str(output.output.trim_end());
+                text.push_str(&format!("\n— {}", shell_state(&output.command)));
+                text
+            })
+        }
+    }
+}
+
+/// "running", "exit 0", "stopped".
+fn shell_state(cmd: &pons_api::chat::shell::ShellCommand) -> String {
+    if cmd.running {
+        format!(
+            "command {} is running (pons chat run-stop {})",
+            cmd.id, cmd.id
+        )
+    } else if cmd.stopped {
+        format!("command {} was stopped", cmd.id)
+    } else {
+        match cmd.exit_code {
+            Some(code) => format!("command {} exited with {code}", cmd.id),
+            None => format!("command {} ended", cmd.id),
+        }
+    }
+}
+
+/// `pons chat run`: start the command, then follow its output until it ends.
+async fn chat_run(
+    cwd: &Path,
+    out: &Output,
+    command: String,
+    lane: Option<String>,
+    detach: bool,
+) -> Result<()> {
+    // An agent's shell ($PONS_ACTOR) is refused: `!` commands are a person's.
+    let by = std::env::var("PONS_ACTOR")
+        .ok()
+        .filter(|a| !a.trim().is_empty())
+        .map(Ok)
+        .unwrap_or_else(|| actor_or_user(None))?;
+    let cmd: pons_api::chat::shell::ShellCommand = call(
+        cwd,
+        Request::ChatRun {
+            command,
+            lane: lane.clone(),
+            by: Some(by),
+        },
+    )
+    .await?;
+    if detach {
+        return out.print(&cmd, || {
+            format!(
+                "Running command {id} in {}.\n  output: pons chat run-output {id}\n  stop:   pons chat run-stop {id}",
+                cmd.cwd,
+                id = cmd.id
+            )
+        });
+    }
+    if !out.json {
+        eprintln!(
+            "$ {}   (command {id} in {}; Ctrl-C leaves it running, pons chat run-stop {id} stops it)",
+            cmd.command,
+            cmd.cwd,
+            id = cmd.id
+        );
+    }
+    let mut offset = 0;
+    let last = loop {
+        let part: pons_api::chat::shell::ShellOutput = call(
+            cwd,
+            Request::ChatRunOutput {
+                id: cmd.id,
+                lane: lane.clone(),
+                offset: Some(offset),
+            },
+        )
+        .await?;
+        if !out.json && !part.output.is_empty() {
+            use std::io::Write as _;
+            print!("{}", part.output);
+            let _ = std::io::stdout().flush();
+        }
+        let more = part.next_offset > offset;
+        offset = part.next_offset;
+        if !part.command.running && !more {
+            break part.command;
+        }
+        if !more {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    };
+    if out.json {
+        let full: pons_api::chat::shell::ShellOutput = call(
+            cwd,
+            Request::ChatRunOutput {
+                id: cmd.id,
+                lane,
+                offset: None,
+            },
+        )
+        .await?;
+        println!("{}", serde_json::to_string_pretty(&full)?);
+    } else {
+        eprintln!("— {}", shell_state(&last));
+    }
+    match (last.stopped, last.exit_code) {
+        (false, Some(0)) => Ok(()),
+        _ => bail!("{}", shell_state(&last)),
     }
 }
 
@@ -6300,6 +6467,9 @@ mod tests {
             ("chat briefing", "pons_chat_briefing"),
             ("chat approvals", "pons_chat_approvals"),
             ("chat answer", "pons_chat_answer"),
+            ("chat run", "pons_chat_run"),
+            ("chat run-stop", "pons_chat_run_stop"),
+            ("chat run-output", "pons_chat_run_output"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
             ("preview start", "pons_preview_start"),

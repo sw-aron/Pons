@@ -170,6 +170,9 @@ pub struct AgentChatStatus {
     /// Why the lane's agent queue is paused, if it is.
     #[serde(default)]
     pub agent_queue_paused: Option<crate::agent_queue::QueuePause>,
+    /// `!` commands still running in the lane (#147).
+    #[serde(default)]
+    pub shells: Vec<chat::shell::ShellCommand>,
 }
 
 /// `pons agent chat-log`.
@@ -304,6 +307,47 @@ fn update<T>(
 
 fn existing<T>(dir: &Path, f: impl FnOnce(&mut Chat) -> Result<T, String>) -> Result<T, String> {
     update(dir, AgentChatState::default, f)
+}
+
+impl chat::shell::Entries for Chat {
+    fn next_seq(&self) -> u64 {
+        self.state.last_seq + 1
+    }
+
+    fn push_entry(&mut self, entry: ChatEntryKind) -> u64 {
+        self.push(None, None, entry)
+    }
+}
+
+/// Change an existing lane agent chat under its lock for `!` commands
+/// (#147); returns `f`'s result and the entries it appended.
+pub(crate) fn with_entries<T>(
+    dir: &Path,
+    f: impl FnOnce(&mut dyn chat::shell::Entries) -> Result<T, String>,
+) -> Result<(T, Vec<ChatEntry>), String> {
+    if read_state(dir).is_none() {
+        return Err("this lane has no agent chat".into());
+    }
+    existing(dir, |c| {
+        let out = f(c)?;
+        Ok((out, c.new.clone()))
+    })
+}
+
+/// Where a lane chat's `!` commands run: the lane's directory, while the
+/// chat is open (#147).
+pub(crate) fn shell_dir_for(root: &Path, lane: &str) -> Result<PathBuf, String> {
+    let (dir, lane) = ensure_chat(root, lane)?;
+    let state = read_state(&dir).ok_or_else(|| format!("lane {lane:?} has no agent chat"))?;
+    if let Some(archived) = &state.archived {
+        return Err(format!(
+            "the agent chat in lane {lane:?} is archived (the lane was {}); commands run only in open lanes",
+            archived.reason
+        ));
+    }
+    agents::current_run(&state.repo, &state.lane)
+        .map(|r| PathBuf::from(r.lane_path))
+        .ok_or_else(|| format!("no agent was started in lane {lane:?}"))
 }
 
 /// Who started an agent: `$PONS_ACTOR` (the main chat's tools set it), else
@@ -602,6 +646,7 @@ fn status_of(state: &AgentChatState) -> AgentChatStatus {
         tier: latest.as_ref().and_then(|r| r.tier.clone()),
         agent_queue: queue.items,
         agent_queue_paused: queue.paused,
+        shells: chat::shell::running(&dir_for(&state.repo, &state.lane)),
     }
 }
 
@@ -856,6 +901,7 @@ pub async fn agent_send(
             at: now_ms(),
             sent: None,
             attachments: files,
+            context: chat::shell::context_in(&dir),
         });
         if let Some(model) = options.model.as_deref().filter(|m| !m.is_empty()) {
             c.state.model = Some(model.to_owned());
@@ -895,8 +941,10 @@ pub async fn agent_chat_log(
     let root = root_of(repo)?;
     let (dir, lane) = ensure_chat(&root, lane)?;
     let deadline = wait.map(|w| std::time::Instant::now() + w);
+    let target = chat::shell::Target::Lane(root.clone(), lane.clone());
     loop {
         let _ = advance(&root, &dir, &lane).await;
+        chat::shell::try_catch_up(&target);
         let mut entries = chat::read_entries(&dir);
         if let Some(since) = since {
             entries.retain(|e| e.seq > since);

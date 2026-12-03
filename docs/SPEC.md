@@ -779,7 +779,7 @@ is an action (`Request::action`), and each action needs a role:
 | `viewer` | `read`: anything with `is_write() == false` (lanes, status, review, log, why, files, cost, issues, reading settings), the read ops, `/v1/events`, `/v1/whoami` |
 | `contributor` | also `write` (create, describe, remove, sync, snapshot and scope lanes; undo; notes; issue new/edit/comment; stopping lane previews) and `agent-start` (start/stop agents), but only Claude Code in a scoped lane (`agent_start` op with `scope`), whose permission rules confine its edits and give it no shell |
 | `maintainer` | also `land` (land, `test`/`land_tested`, check steps, the landing queue, starting lane previews), `publish` (fetch, push, adopt, PR publishing, issue-sync apply) and any agent |
-| `owner` | also `approve` (protected paths), `settings` (authority, lane clones, init, a repo's git account), `secrets` (including managing git accounts: `account_default`, `account_remove`) and `tokens` |
+| `owner` | also `approve` (protected paths), `settings` (authority, lane clones, init, a repo's git account), `secrets` (including managing git accounts: `account_default`, `account_remove`), `tokens` and `shell` (`!` commands in a chat, #147) |
 
 Principals: a device token by name (`phone`; `token:<name>` also works), a
 Cloudflare Access identity (`email:alice@example.com`, the lowercased
@@ -1599,6 +1599,9 @@ the last line already in the transcript. `$PONS_CLAUDE` overrides the binary.
 **Orchestrator prompt.** `crates/pons-api/src/chat_prompt.md`
 (`include_str!`, with the repo, its name and the lanes dir filled in). It says:
 never edit the main checkout; there is no shell, use `pons_test`/`pons_review`;
+commands for the person go in their own fenced code block marked `sh` (they
+get Run here and Open in Terminal, #147), never "use Claude Code's Terminal
+panel", and `!` output arriving with a message is not to be re-run;
 answer questions from the code without a lane; for small changes create its
 own lane (`pons_lane_new`, the request as intent or `issue=`), edit inside the
 lane path, review, `pons_land test=true`, leave a `pons_note`; ask when
@@ -1638,7 +1641,7 @@ permission prompt tool and a person answers it:
   cover the lanes too), and the pons tools the chat must not call on itself:
   `pons_chat_send`, `pons_chat_stop`, `pons_chat_reset`, `pons_chat_end`,
   `pons_chat_delete`, `pons_approve`, `pons_chat_answer`,
-  `pons_permission_prompt`;
+  `pons_permission_prompt`, `pons_chat_run`, `pons_chat_run_stop` (#147);
 - everything else (`Bash`, `WebFetch`, `pons_land`, `pons_publish`, issue
   writes, ...) asks;
 - `--strict-mcp-config`: only the pons server, never the user's other MCP
@@ -1669,8 +1672,11 @@ always, by, message}` (#68), `assistant {text}`,
 `tool_call {id, name, input}` (inputs over 4 KB become `{"_truncated": ...}`),
 `tool_result {id, name, is_error, text, truncated}` (first 2000 bytes),
 `stderr {text}` (non-JSON output lines), `turn_end {exit_code, stopped, error,
-duration_ms, usage, model, result}` and `notice {text}` (reset, dropped
-messages, session ends and briefings, the context meter). `seq` is a cursor
+duration_ms, usage, model, result}`, `notice {text}` (reset, dropped
+messages, session ends and briefings, the context meter), and for `!`
+commands (#147) `shell {id, command, cwd, by, lane?}`, `shell_output {id,
+text, capped?}` and `shell_end {id, exit_code, stopped, duration_ms, bytes,
+tail?, note?}`. `seq` is a cursor
 that keeps increasing across resets and sessions. `chat_log {since}` also returns
 entries newer than `since` from sessions archived since, so a follower whose
 cursor predates an `end` still sees the settle turn's `turn_end`. Assistant
@@ -1721,7 +1727,10 @@ context_tokens, context_limit, effort, agent_started}`; `chat_stop {clear_queue?
 the settle message to follow like a sent one); `chat_sessions` →
 `[ChatSession {id, session_id, started_at, ended_at, ended_by, turns,
 cost_usd, lanes, summary, current}]`; `chat_show {id}` → `{session,
-entries}`; `chat_delete {id}` → `ChatSession`; `chat_briefing` → `{text}`; `chat_events` (see below).
+entries}`; `chat_delete {id}` → `ChatSession`; `chat_briefing` → `{text}`; `chat_events` (see below);
+`chat_run`, `chat_run_stop` and `chat_run_output` ([`!`
+commands](#-commands-and-code-block-actions-147)). `ChatStatus.shells` lists
+the chat's running commands.
 `pons chat send --wait` follows with `chat_log`
 until the turn answering its message ends (non-zero exit if it failed or was
 stopped); `pons chat log -f` follows forever. For the app (#66): load with
@@ -2086,6 +2095,90 @@ in one lane.
   with a role. The agent chat header shows the step and queue state; the
   Activity › Usage list of agent runs shows each run's role and tier. `pons agent list` and `log`
   tag runs `[tester · tier fast]`.
+
+### `!` commands and code block actions (#147)
+
+The person can run shell commands from a chat, and act on the commands the
+chat suggests, without leaving Pons.
+
+**Code blocks.** Every fenced block in assistant text has Copy (on hover on
+the desktop; always shown on the phone). Shell blocks (marked `sh`, `bash`,
+`zsh`, `console`, ...; or an unmarked block of at most 6 lines starting with a
+`$ ` prompt or a common command such as `npm`, `cargo`, `git`) also get **Run
+here**, which runs it as a `!` command in that chat, and on the desktop **Open
+in Terminal**. `$ `/`% `/`❯ ` prompts are stripped (with prompts, only the
+prompted lines run).
+
+**`!` commands.** A composer message starting with `!` runs the rest as a
+shell command instead of messaging the chat (the button reads Run, also while
+a turn runs; attachments are refused). It runs as the owner's own user with
+`$SHELL -lc '<command>'` (login shell, so the PATH is the one their terminal
+has; `/bin/zsh` on macOS without `$SHELL`) in the chat's directory: the repo
+root for the main chat, the lane for a lane agent chat (archived lane chats
+refuse). Like turns, it runs under an `sh` wrapper in its own process group
+that writes an exit file, with output (stdout and stderr together) going to a
+file, so it outlives the request, the turn and the client; `PONS_CHAT`,
+`PONS_LANE`, `PONS_AGENT_REPO` and `PONS_THREAD` are removed and `PONS_ACTOR`
+is the person. Files: `<chat dir>/shell/<id>.json|.log|.exit`, where `id` is
+the `seq` of its `shell` entry (`<chat dir>` is the main chat's or the lane
+chat's).
+
+Output goes into the transcript as `shell_output` chunks with ANSI escapes,
+carriage-return redraws and other control characters removed, at most 64 KB
+per command (the chunk that hits the cap is marked `capped`); `shell_end`
+then carries the last 4000 characters as `tail` when output was cut, plus
+how it ended. The UI shows the last 200 lines (40 on the phone) and the
+tail, with **Show all** reading the log (`chat_run_output {id, offset?}`,
+1 MB at most per call, the end when `offset` is left out). Rows show `$
+command`, running or exit code/stopped and duration, Stop while it runs, Run
+again and Open in Terminal after.
+
+Who writes those entries: `ponsd` follows every running command (polling its
+log every 250 ms) while holding `shell/follow.lock`, and emits the entries as
+`chat` events (main chat) or `agent_chat` `entry` events (lane chats). Without
+the daemon, `chat_log`/`agent_chat_log` catch up when no follower holds the
+lock, so the CLI's in-process mode works and nothing is written twice. On
+start `ponsd` follows every command still running from before.
+
+**Stop** (`chat_run_stop {id}`) marks it stopped, sends SIGTERM to the process
+group, and SIGKILL after 3 s. `ponsd` stops every running command when it
+shuts down (a command started without the daemon runs until it ends or is
+stopped).
+
+**Context for the agent.** When the next message is queued (`chat_send`,
+`agent_send`), commands that started or ended since the chat last heard go
+with it (`QueuedMessage.context`, rendered before the message text): the
+command, its directory, running or exit code, and the last 4000 characters of
+output (16000 in all). Each command is told once running and once ended. The
+prompt tells the chat not to re-run them.
+
+**Owner only.** `!` commands are the person's action, not an agent's:
+`chat_run` refuses an `agent:` actor (`by` must be a person; remotely it is
+the caller's `human:<principal>`), `pons mcp` refuses `pons_chat_run` and
+`pons_chat_run_stop` inside any run (`$PONS_CHAT`, or an agent's
+`$PONS_LANE`), and both are in the chat's and agents' deny lists. They don't go
+through approvals. Remotely `chat_run` and `chat_run_stop` are the new
+`shell` action, which needs the owner role (an admin token);
+`chat_run_output` is `read`.
+
+**CLI and MCP.** `pons chat run '<command>' [--lane <name>] [--detach]`
+starts it and follows its output (non-zero exit if it fails or is stopped);
+`pons chat run-stop <id>` and `pons chat run-output <id>`; `pons_chat_run
+{command, lane?, wait_ms?}`, `pons_chat_run_stop`, `pons_chat_run_output`.
+
+**Open in Terminal** (desktop only, the `open_in_terminal` Tauri command)
+writes a 0700 script to the temp directory that deletes itself, `cd`s to the
+directory, prints `$ <command>`, runs it with the login shell and then stays
+in an interactive login shell; directory, command and shell are
+single-quoted. Each terminal is given only the script's path: Terminal via
+`open -a Terminal`, iTerm via AppleScript with the path as an argument,
+Ghostty via `open -na Ghostty --args -e`, Warp via a launch configuration
+(`~/.warp/launch_configurations/pons-run.yaml`). Settings › General picks the
+app (Terminal by default; stored in the app's local storage).
+
+**Phone.** Copy (the clipboard; builds without `expo-clipboard` fall back to
+the share sheet) and Run here, plus `!` in the composer, for admin tokens;
+the command runs on the Mac and its output comes back with the chat log.
 
 ### Live turns and approvals (#68)
 
@@ -3664,3 +3757,4 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | Chat background tasks (#163): the live process's Claude Code background tasks are tracked from the stream and shown in the chat status (`background_tasks`); the idle timeout goes from 5 to 15 minutes, and idle exit still happens with tasks running (the owner's call: a forgotten dev server shouldn't keep a chat process forever) but says which background services it shut down. Other closes that stop tasks say so too; `chat_stop --background` stops them on purpose. |
 | 2026-12-03 | CLI tools on the PATH (#145): Install no longer ends with "add it to ~/.zshrc". It picks the link directory from the login shell's PATH (`$SHELL -lc`), preferring a writable directory already on it (`/usr/local/bin`, `/opt/homebrew/bin`), else `~/.local/bin` plus one marked, idempotent line in the shell's login profile (`~/.zprofile` for zsh, not `~/.zshrc`, because `-lc` and new terminals both read it; bash's actual login file; a fish `conf.d` file), skipped when an equivalent line is already there, and removed by Uninstall. Exposed as `pons cli status/install/uninstall` and `pons_cli_*` MCP tools; install/uninstall are owner actions refused for the main chat and lane agents. |
 | 2026-12-03 | Paired devices (#146): one list of device tokens for Settings, the phone, the CLI and MCP, built in `pons_api::paired_devices` from the token file, a separate last-seen file and the push file. Last seen lives in its own file (`remote-seen.toml`) written only by ponsd, at most once a minute per token and off the request path, so the token file (rewritten by the CLI) never races ponsd and authentication stays read-only on the hot path. Kind comes from the token's optional `purpose` (same field and `device-runner` value as Devices #134, plus `phone` from Pair a phone), push registrations, then the name for older phone tokens. Renaming moves the principal's permissions entries so a rename never changes what a device may do, and refuses duplicate names so principals stay unambiguous. Over HTTP the owner (admin token, `tokens` action) manages every device and other tokens only themselves; creating tokens stays host-only. MCP rename and scope refuse inside the main chat and lane agents. "Change access" is the token scope (read/write/admin); roles stay in `pons remote user`. The HTTP ops are `paired_device*`, since `devices` is the machines list from Devices (#134). |
+| 2026-12-03 | `!` commands and code block actions (#147): commands run as the owner with `$SHELL -lc` in the chat's directory (repo root or lane), detached in their own process group and tracked under the chat dir, so they outlive turns and clients; `ponsd` follows them under a lock (readers catch up when it isn't running) and stops them all on shutdown. Owner-only (refused for `agent:` actors, in runs, in the chat's and agents' deny lists; remote `shell` action needs the owner role), never through approvals. Transcript output is cleaned of ANSI and capped at 64 KB with a 4000-char tail; the full log (1 MB per read) is behind Show all. The output reaches the chat as context on the next queued message, not as a turn of its own. Open in Terminal hands each terminal only a self-deleting quoted script's path; the terminal choice is a desktop setting. The phone uses `expo-clipboard` with a share-sheet fallback. |

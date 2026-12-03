@@ -1,12 +1,17 @@
 // The chat panel shared by the repo's main chat (ChatTab, #66) and lane
 // agent chats (the lane view, #67): a transcript of `ChatEntry`s that loads
 // with `log {limit}` (or `open`) and follows with `log {since, waitMs}` long-polls, and a
-// composer that sends (queued while a turn runs) and stops.
+// composer that sends (queued while a turn runs) and stops. `!command` in the
+// composer, and Run here on a shell code block, run a command as the person
+// in the chat's directory (#147); it shows as a terminal-style entry.
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, duration, errorText, type ApprovalStatus, type ChatEntry, type ChatStatus, type SendExtras } from "../api";
+import {
+  api, duration, errorText, inTauri, terminalApp, type ApprovalStatus, type ChatEntry, type ChatStatus, type SendExtras,
+  type ShellOutput,
+} from "../api";
 import type { Go } from "../App";
-import { Markdown } from "../markdown";
+import { Markdown, type CodeActions } from "../markdown";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner } from "../ui";
 import { describeTool, toolName, type ActionLink } from "./chatActions";
 import { Composer, PaperclipIcon, size } from "./ChatComposer";
@@ -28,6 +33,12 @@ export interface ChatSource<S extends ChatStatus = ChatStatus> {
   stop: (clearQueue: boolean) => Promise<S | void>;
   /** Whether `stop` can drop the queue. */
   canClearQueue: boolean;
+  /** `!` commands (#147): run one as the person in the chat's directory. */
+  run?: (command: string) => Promise<unknown>;
+  runStop?: (id: number) => Promise<unknown>;
+  runOutput?: (id: number) => Promise<ShellOutput>;
+  /** The chat's directory (repo root, or the lane), for Open in Terminal. */
+  cwd?: string | null;
 }
 
 export interface ChatPanelProps<S extends ChatStatus> {
@@ -128,6 +139,25 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     return () => { cancelled = true; };
   }, [reloadKey]);
 
+  const run = async (command: string) => {
+    if (!source.run) return false;
+    setError(null);
+    try {
+      await source.run(command);
+      return true;
+    } catch (err) {
+      setError(errorText(err));
+      return false;
+    }
+  };
+  const cwd = source.cwd ?? null;
+  const codeActions = useMemo<CodeActions>(() => ({
+    run: source.run ? (command) => void run(command) : undefined,
+    openInTerminal: cwd && inTauri
+      ? (command) => { api.openInTerminal(cwd, command, terminalApp()).catch((err) => setError(errorText(err))); }
+      : undefined,
+  }), [source, cwd]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const send = async (text: string, extras: SendExtras) => {
     setError(null);
     try {
@@ -155,7 +185,8 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   return (
     <div className="chat">
       {header?.({ status, setError, clear: () => setEntries([]) })}
-      <Transcript repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={empty} historyHint={historyHint} />
+      <Transcript repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={empty} historyHint={historyHint}
+        actions={codeActions} source={source} setError={setError} />
       <div className="chat-bottom">
         <div className="chat-column">
           <ErrorBox error={error ?? (connError ? `Can't reach the chat: ${connError}` : null)} />
@@ -164,7 +195,8 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           ) : (
             <Composer repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
               canClearQueue={source.canClearQueue} defaults={defaults}
-              onSend={send} onStop={(clear) => void stop(clear)} />
+              onSend={send} onStop={(clear) => void stop(clear)}
+              onRun={source.run ? run : undefined} runDir={cwd} />
           )}
         </div>
       </div>
@@ -180,8 +212,9 @@ function sleep(ms: number) {
 
 function Transcript(props: {
   repo: string; go: Go; entries: ChatEntry[]; status: ChatStatus | null; loaded: boolean; empty: ReactNode; historyHint: string;
+  actions: CodeActions; source: ChatSource<ChatStatus>; setError: (error: string | null) => void;
 }) {
-  const { repo, go, entries, status, loaded, empty, historyHint } = props;
+  const { repo, go, entries, status, loaded, empty, historyHint, actions, source, setError } = props;
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
 
@@ -205,6 +238,25 @@ function Transcript(props: {
     for (const e of entries) if (e.kind === "approval_answer") map.set(e.id, e);
     return map;
   }, [entries]);
+  // `!` commands: their output and end fold into the row of their start.
+  const shells = useMemo(() => {
+    const map = new Map<number, ShellState>();
+    const of = (id: number) => {
+      let s = map.get(id);
+      if (!s) map.set(id, (s = { id, command: null, cwd: null, chunks: [], capped: false, end: null }));
+      return s;
+    };
+    for (const e of entries) {
+      if (e.kind === "shell") Object.assign(of(e.id), { command: e.command, cwd: e.cwd });
+      else if (e.kind === "shell_output") {
+        const s = of(e.id);
+        s.chunks.push(e.text);
+        s.capped ||= !!e.capped;
+      } else if (e.kind === "shell_end") of(e.id).end = e;
+    }
+    return map;
+  }, [entries]);
+  const shown = new Set<number>();
   // Messages already written to the live process show in place, not as queued.
   const queued = useMemo(() => new Set((status?.queue ?? []).filter((q) => !q.sent).map((q) => q.id)), [status]);
 
@@ -251,11 +303,20 @@ function Transcript(props: {
       rows.push(<StderrRow key={e.seq} lines={lines} />);
       continue;
     }
+    if (e.kind === "shell" || e.kind === "shell_output" || e.kind === "shell_end") {
+      // Shown once, where it starts (or where its first entry in view is).
+      if (shown.has(e.id)) continue;
+      shown.add(e.id);
+      const running = !shells.get(e.id)?.end && (status?.shells ? status.shells.some((c) => c.id === e.id) : true);
+      rows.push(<ShellRow key={e.seq} shell={shells.get(e.id)!} running={running} source={source} actions={actions} setError={setError} />);
+      continue;
+    }
     if (e.kind === "tool_result" && calls.has(e.id)) continue;
     rows.push(
       <Fragment key={e.seq}>
         <EntryRow repo={repo} go={go} entry={e} result={e.kind === "tool_call" ? results.get(e.id) : undefined}
-          live={liveTurn !== null && e.turn === liveTurn} queued={queued.has(e.seq)} spoke={e.turn !== undefined && spoke.has(e.turn)} />
+          live={liveTurn !== null && e.turn === liveTurn} queued={queued.has(e.seq)} spoke={e.turn !== undefined && spoke.has(e.turn)}
+          actions={actions} />
       </Fragment>,
     );
   }
@@ -352,9 +413,9 @@ function ApprovalCard({ repo, entry: e, answer }: { repo: string; entry: Request
 }
 
 function EntryRow(props: {
-  repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; spoke: boolean;
+  repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; spoke: boolean; actions?: CodeActions;
 }) {
-  const { repo, go, entry: e, result, live, queued, spoke } = props;
+  const { repo, go, entry: e, result, live, queued, spoke, actions } = props;
   switch (e.kind) {
     case "user":
       return (
@@ -400,7 +461,7 @@ function EntryRow(props: {
     case "turn_start":
       return e.resumed ? null : <div className="chat-notice">New session{e.model ? ` · ${e.model}` : ""}</div>;
     case "assistant":
-      return <Markdown text={e.text} className="chat-assistant selectable" />;
+      return <Markdown text={e.text} className="chat-assistant selectable" actions={actions} />;
     case "tool_call":
       return <ToolRow repo={repo} go={go} name={e.name} input={e.input} result={result} live={live} />;
     case "tool_result":
@@ -409,7 +470,7 @@ function EntryRow(props: {
     case "turn_end":
       return (
         <>
-          {!spoke && e.result && <Markdown text={e.result} className="chat-assistant selectable" />}
+          {!spoke && e.result && <Markdown text={e.result} className="chat-assistant selectable" actions={actions} />}
           <TurnEnd entry={e} />
         </>
       );
@@ -432,6 +493,88 @@ function TurnEnd({ entry: e }: { entry: Extract<ChatEntry, { kind: "turn_end" }>
       <span className="faint">· {duration(e.duration_ms)}</span>
       {typeof cost === "number" && <span className="faint" title={COST_NOTE}>· ${cost.toFixed(2)} est.</span>}
       {e.error && <span className="muted ellipsis selectable" title={e.error}>· {e.error}</span>}
+    </div>
+  );
+}
+
+type ShellEnd = Extract<ChatEntry, { kind: "shell_end" }>;
+interface ShellState {
+  id: number;
+  /** Null when its start is outside the loaded history. */
+  command: string | null;
+  cwd: string | null;
+  chunks: string[];
+  /** The transcript got no more of its output (Show all reads the rest). */
+  capped: boolean;
+  end: ShellEnd | null;
+}
+
+/** Lines of output shown before Show all. */
+const SHELL_LINES = 200;
+
+// A `!` command (#147): `$ command`, its output (the last lines; Show all
+// reads everything), Stop while it runs, and how it ended.
+function ShellRow(props: {
+  shell: ShellState; running: boolean; source: ChatSource<ChatStatus>; actions: CodeActions; setError: (error: string | null) => void;
+}) {
+  const { shell: s, running, source, actions, setError } = props;
+  const [all, setAll] = useState<ShellOutput | null>(null);
+  const [busy, setBusy] = useState<"stop" | "all" | null>(null);
+  const streamed = s.chunks.join("");
+  const lines = streamed.replace(/\n$/, "").split("\n");
+  const cut = lines.length > SHELL_LINES;
+  let text = cut ? lines.slice(-SHELL_LINES).join("\n") : lines.join("\n");
+  if (s.end?.tail) text += `${text ? "\n" : ""}…\n${s.end.tail.replace(/\n$/, "")}`;
+  const more = cut || s.capped || !!s.end?.tail;
+  const stop = async () => {
+    if (!source.runStop) return;
+    setBusy("stop");
+    setError(null);
+    try { await source.runStop(s.id); } catch (err) { setError(errorText(err)); } finally { setBusy(null); }
+  };
+  const showAll = async () => {
+    if (all) { setAll(null); return; }
+    if (!source.runOutput) return;
+    setBusy("all");
+    setError(null);
+    try { setAll(await source.runOutput(s.id)); } catch (err) { setError(errorText(err)); } finally { setBusy(null); }
+  };
+  const how = running ? null : !s.end ? "ended" : s.end.stopped ? "stopped" : s.end.exit_code === null ? "ended" : `exit ${s.end.exit_code}`;
+  const shown = all ? (all.truncated ? "… (earlier output cut)\n" : "") + all.output.replace(/\n$/, "") : text;
+  return (
+    <div className="chat-shell">
+      <div className="chat-shell-head">
+        <span className="mono chat-shell-prompt">$</span>
+        <span className="mono ellipsis selectable chat-shell-command" title={s.cwd ? `In ${s.cwd}` : undefined}>
+          {s.command ?? `command ${s.id}`}
+        </span>
+        <span className="grow" />
+        {running ? <span className="faint small-text row"><Spinner /> running</span> : (
+          <span className={`small-text ${how === "exit 0" ? "faint" : ""}`}>
+            {how}{s.end ? <span className="faint"> · {duration(s.end.duration_ms)}</span> : null}
+          </span>
+        )}
+        {running && source.runStop && (
+          <button type="button" className="btn ghost small" disabled={busy === "stop"} onClick={() => void stop()}>Stop</button>
+        )}
+        {!running && s.command && actions.run && (
+          <button type="button" className="btn ghost small" title="Run it again" onClick={() => actions.run!(s.command!)}>Run again</button>
+        )}
+        {s.command && actions.openInTerminal && (
+          <button type="button" className="btn ghost small" title="Open your terminal here and run it there (best for servers)"
+            onClick={() => actions.openInTerminal!(s.command!)}>Open in Terminal</button>
+        )}
+      </div>
+      {(shown || running) && <pre className="log selectable chat-shell-output">{shown || " "}</pre>}
+      {(more || all) && source.runOutput && (
+        <div className="chat-shell-foot small-text">
+          {more && !all && <span className="faint">Showing the end of its output. </span>}
+          <button type="button" className="btn ghost small" disabled={busy === "all"} onClick={() => void showAll()}>
+            {all ? "Show less" : "Show all"}
+          </button>
+        </div>
+      )}
+      {s.end?.note && <div className="faint small-text">{s.end.note}</div>}
     </div>
   );
 }
