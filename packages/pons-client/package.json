@@ -2,14 +2,16 @@
   "name": "@pons/client",
   "version": "0.1.0",
   "private": true,
-  "description": "Typed access to a Pons backend: API types, a PonsClient interface, a mock client and (soon) a remote transport.",
+  "description": "Typed access to a Pons backend: API types, a PonsClient interface, a mock client, the remote transport, pairing links, the event stream and push registration.",
   "main": "src/index.ts",
   "types": "src/index.ts",
   "sideEffects": false,
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "rm -rf .test-build && tsc -p tsconfig.test.json && node --test .test-build/test/"
   },
   "devDependencies": {
+    "@types/node": "26.6.11",
     "typescript": "6.0.3"
   }
 }

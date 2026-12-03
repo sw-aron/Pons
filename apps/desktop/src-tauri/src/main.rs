@@ -10,6 +10,7 @@
 
 mod cli_tools;
 mod notifications;
+mod pairing;
 mod updates;
 
 use std::path::{Path, PathBuf};
@@ -815,6 +816,8 @@ fn main() {
             tour_state_set,
             mcp_status,
             mcp_register,
+            pairing::pair_phone,
+            pairing::pair_revoke,
             notifications::notify_list,
             notifications::notify_set,
             notifications::notify_test,

@@ -54,6 +54,11 @@ export interface Review extends LaneView {
   require_checks: boolean;
   ready: boolean;
   blockers: string[];
+  /** Files under protected paths this change touches. */
+  protected_files?: string[];
+  /** The person's approval of this version, when protected files need one. */
+  approval?: Approval | null;
+  note?: HandoffNote | null;
 }
 export interface TestOutcome {
   lane: string;
@@ -193,4 +198,316 @@ export interface SetLandOutcome {
   /** Some landings couldn't be rolled back and are still on trunk. */
   partial?: boolean;
   members: SetMemberLanding[];
+}
+
+// ---------- handoff notes, approvals, queue, cost ----------
+export interface HandoffNote {
+  lane: string;
+  text: string;
+  /** `kind:name[@model]` */
+  actor: string;
+  change_id: string;
+  updated_at: number;
+}
+/** A recorded approval of a lane's protected paths (`pons approve`). */
+export interface Approval {
+  lane: string;
+  change_id: string;
+  commit_id: string;
+  tree_id: string;
+  parent_id: string;
+  actor: Actor;
+  files: string[];
+  created_at: number;
+}
+export interface QueueEntry {
+  lane: string;
+  position: number;
+  status: "queued" | "failed";
+  reason: string | null;
+  added_at: number;
+  updated_at: number;
+}
+export interface RunTotals {
+  runs: number;
+  fix_runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cost_usd: number | null;
+  runs_without_cost: number;
+  duration_ms: number;
+  agents: string[];
+}
+export interface RunUsage {
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  cost_usd: number | null;
+  num_turns: number | null;
+}
+export interface AgentRunRecord extends RunUsage {
+  id: string;
+  lane: string;
+  change_id: string;
+  agent: string;
+  model: string | null;
+  kind: string;
+  task: string;
+  started_at: number;
+  ended_at: number | null;
+  duration_ms: number | null;
+  exit_code: number | null;
+}
+export interface CostGroup extends RunTotals {
+  key: string;
+}
+export interface CostReport {
+  lane: string | null;
+  since_days: number | null;
+  total: RunTotals;
+  by_lane: CostGroup[];
+  by_agent: CostGroup[];
+  runs: AgentRunRecord[];
+}
+
+// ---------- issues ----------
+export type IssueState = "open" | "closed";
+export interface IssueComment {
+  id: number;
+  url: string | null;
+  author: string;
+  body: string;
+  created_at: number;
+}
+export interface Issue {
+  id: number;
+  number: number | null;
+  url: string | null;
+  key: string;
+  title: string;
+  body: string;
+  state: IssueState;
+  labels: string[];
+  milestone: string | null;
+  assignee: string | null;
+  author: string;
+  created_at: number;
+  updated_at: number;
+  pending_sync: boolean;
+  comments: IssueComment[];
+}
+export interface IssueEdit {
+  title?: string | null;
+  body?: string | null;
+  add_labels?: string[];
+  remove_labels?: string[];
+  milestone?: string | null;
+  assignee?: string | null;
+  state?: IssueState | null;
+}
+
+// ---------- chats (main chat M8, lane agent chats #67, approvals #68) ----------
+// Shapes from pons_api::chat (copied from apps/desktop/src/api.ts). Unknown
+// entry kinds may appear; show them as notices.
+export interface ChatQueued {
+  id: number;
+  text: string;
+  from: string;
+  source?: string;
+  at: number;
+  sent?: string | null;
+}
+export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
+/** A permission request from the chat or a lane agent, waiting for a person. */
+export interface ChatApproval {
+  id: number;
+  /** "tool", "protected_paths" or "secrets". */
+  category: string;
+  tool: string;
+  input: unknown;
+  summary: string;
+  /** "chat" or "agent". */
+  requester: string;
+  lane?: string | null;
+  actor?: string | null;
+  turn?: number | null;
+  created_at: number;
+  expires_at: number;
+  status: ApprovalStatus;
+  always?: boolean;
+  answered_by?: string | null;
+  answered_at?: number | null;
+  message?: string | null;
+}
+export interface ChatStatus {
+  repo: string;
+  running: boolean;
+  turn: number | null;
+  turn_started_at: number | null;
+  queued: number;
+  queue: ChatQueued[];
+  session_id: string | null;
+  model: string | null;
+  turns: number;
+  cost_usd: number;
+  total_tokens: number;
+  last_seq: number;
+  context_tokens?: number | null;
+  context_limit?: number | null;
+  live?: boolean;
+  approvals?: ChatApproval[];
+  /** Session number (#69). */
+  session?: number;
+  session_turns?: number;
+  session_cost_usd?: number;
+}
+interface ChatEntryBase {
+  seq: number;
+  /** Unix milliseconds. */
+  ts: number;
+  turn?: number;
+  line?: number;
+}
+export type ChatEntry = ChatEntryBase &
+  (
+    | { kind: "user"; text: string; from: string }
+    | { kind: "event"; text: string; source: string }
+    | { kind: "turn_start"; messages: number[]; session_id: string; resumed: boolean; model?: string | null }
+    | { kind: "assistant"; text: string }
+    | { kind: "tool_call"; id: string; name: string; input: unknown }
+    | { kind: "tool_result"; id: string; name?: string | null; is_error: boolean; text: string; truncated: boolean }
+    | { kind: "stderr"; text: string }
+    | {
+        kind: "turn_end";
+        exit_code: number | null;
+        stopped: boolean;
+        error?: string | null;
+        duration_ms: number;
+        usage: RunUsage;
+        model?: string | null;
+        result?: string | null;
+      }
+    | { kind: "notice"; text: string }
+    | { kind: "turn_input"; messages: number[] }
+    | {
+        kind: "approval_request";
+        id: number;
+        category: string;
+        tool: string;
+        input: unknown;
+        summary: string;
+        requester: string;
+        lane?: string | null;
+      }
+    | { kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null }
+  );
+export interface ChatLog {
+  entries: ChatEntry[];
+  status: ChatStatus;
+}
+export interface ChatSent {
+  id: number;
+  queued: boolean;
+  status: ChatStatus;
+}
+/** An ended main-chat session (#69). */
+export interface ChatSession {
+  id: number;
+  session_id: string | null;
+  started_at: number;
+  ended_at: number | null;
+  ended_by: string | null;
+  turns: number;
+  cost_usd: number;
+  lanes: string[];
+  summary?: string | null;
+  /** The session still going. */
+  current?: boolean;
+}
+export interface ChatSessionView {
+  session: ChatSession;
+  entries: ChatEntry[];
+}
+export interface ChatEnded {
+  id: number | null;
+  archived: ChatSession | null;
+  status: ChatStatus;
+}
+export interface AgentChatStatus extends ChatStatus {
+  lane: string;
+  agent: string;
+  run_id: string | null;
+  archived: boolean;
+  archived_reason: string | null;
+  archived_at: number | null;
+  can_send: boolean;
+}
+export interface AgentChatLog {
+  entries: ChatEntry[];
+  status: AgentChatStatus;
+}
+export interface AgentSent {
+  id: number;
+  queued: boolean;
+  run: AgentRun | null;
+  status: AgentChatStatus;
+}
+
+// ---------- remote: who am I, notifications, pushes ----------
+export type NotifyKind =
+  | "agent_finished"
+  | "checks_failed"
+  | "lane_ready"
+  | "approval_needed"
+  | "landed"
+  | "queue_failed"
+  | "task_status"
+  | "chat_reply"
+  | "chat_approval";
+export interface NotifyKindSetting {
+  kind: NotifyKind;
+  enabled: boolean;
+  description: string;
+}
+/** `GET /v1/whoami`. */
+export interface WhoAmI {
+  id: string;
+  name: string;
+  scope: "read" | "write" | "admin";
+  principal: unknown;
+  role: "viewer" | "contributor" | "maintainer" | "owner";
+  effective: "viewer" | "contributor" | "maintainer" | "owner";
+}
+/** `{"type":"notification",...}` on `/v1/events`. */
+export interface NotificationEvent {
+  type: "notification";
+  kind: NotifyKind;
+  repo: string;
+  repo_name: string;
+  lane: string | null;
+  title: string;
+  body: string;
+  ts: number;
+}
+/** Every `/v1/events` event; unknown types are passed through. */
+export type PonsEvent =
+  | NotificationEvent
+  | { type: "request"; repo: string; method: string; ok: boolean; ts: number }
+  | { type: "snapshot"; repo: string; lane: string | null; ts: number }
+  | { type: "chat"; event: "entry"; repo: string; entry: ChatEntry; ts: number }
+  | { type: "chat"; event: "status"; repo: string; status: ChatStatus; ts: number }
+  | { type: "chat"; event: "approval_request" | "approval_answer"; repo: string; approval: ChatApproval; ts: number }
+  | { type: string; [key: string]: unknown };
+/** A phone registered for pushes (`push_register`); the Expo token is masked. */
+export interface PushDevice {
+  id: string;
+  platform: string | null;
+  token_id: string;
+  token_name: string;
+  created_at: number;
+  expo_token: string;
 }

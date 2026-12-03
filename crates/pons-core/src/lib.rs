@@ -16,6 +16,7 @@ pub mod meta;
 pub mod notify;
 pub mod permissions;
 pub mod project;
+pub mod push;
 pub mod registry;
 pub mod remote;
 pub mod runs;

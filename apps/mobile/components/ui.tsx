@@ -1,8 +1,18 @@
 import type { CheckResult, CheckStatus } from "@pons/client";
 import { isAgent, actorLabel, type Actor } from "@pons/client";
 import type { ReactNode } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import { mono, space, useTheme } from "../lib/theme";
+
+/** A text action in the header. The web header doesn't pad its right edge. */
+export function HeaderAction({ label, onPress, a11y }: { label: string; onPress: () => void; a11y?: string }) {
+  const t = useTheme();
+  return (
+    <Pressable onPress={onPress} hitSlop={10} accessibilityLabel={a11y ?? label} style={{ paddingRight: Platform.OS === "web" ? space.lg : 0 }}>
+      <Text style={{ color: t.acc, fontSize: 17, fontWeight: "600" }}>{label}</Text>
+    </Pressable>
+  );
+}
 
 export function Label({ children, right }: { children: ReactNode; right?: ReactNode }) {
   const t = useTheme();
@@ -74,6 +84,7 @@ export function Button({
 }: {
   title: string;
   onPress: () => void;
+  /** primary: filled; default/ghost: text-only. */
   kind?: "primary" | "default" | "ghost";
   busy?: boolean;
   disabled?: boolean;
@@ -81,8 +92,9 @@ export function Button({
 }) {
   const t = useTheme();
   const off = disabled || busy;
-  const bg = kind === "primary" ? t.acc : kind === "default" ? t.raised : "transparent";
-  const fg = kind === "primary" ? t.onAcc : kind === "ghost" ? t.accText : t.text;
+  // Two kinds of button, as on the desktop: filled (the action) and text-only.
+  const bg = kind === "primary" ? t.acc : "transparent";
+  const fg = kind === "primary" ? t.onAcc : t.accText;
   return (
     <Pressable
       accessibilityRole="button"
@@ -90,7 +102,7 @@ export function Button({
       disabled={off}
       style={({ pressed }) => [
         s.button,
-        { backgroundColor: bg, borderColor: kind === "default" ? t.borderStrong : "transparent", opacity: off ? 0.45 : pressed ? 0.75 : 1 },
+        { backgroundColor: bg, borderColor: "transparent", opacity: off ? 0.45 : pressed ? 0.75 : 1 },
         style,
       ]}
     >

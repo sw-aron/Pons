@@ -1,0 +1,9 @@
+/* "Pair a phone" card (pairPhone.tsx). */
+.pair-form { display: flex; flex-direction: column; gap: 12px; }
+.pair-form .segmented { display: flex; gap: 6px; }
+.pair-form .align-start { align-self: flex-start; }
+.pair-body { display: flex; gap: 18px; align-items: flex-start; }
+.pair-qr { width: 196px; height: 196px; flex: none; border-radius: 10px; overflow: hidden; border: 1px solid var(--border); background: #fff; }
+.pair-qr svg { width: 100%; height: 100%; display: block; }
+.pair-text { display: flex; flex-direction: column; gap: 10px; line-height: 1.5; user-select: text; }
+.pair-text .row-gap { display: flex; gap: 8px; }

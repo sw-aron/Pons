@@ -43,6 +43,43 @@ pub fn render_tokens(tokens: &[TokenRecord]) -> String {
         .join("\n")
 }
 
+/// Phones registered for pushes (Expo tokens masked).
+pub fn push_list() -> Result<Vec<pons_core::push::PushDeviceView>, String> {
+    let devices = pons_core::push::list_devices().map_err(|e| e.to_string())?;
+    Ok(devices.iter().map(Into::into).collect())
+}
+
+pub fn render_push_devices(devices: &[pons_core::push::PushDeviceView]) -> String {
+    if devices.is_empty() {
+        return "No phones get pushes (turn them on in the Pons phone app)".to_owned();
+    }
+    devices
+        .iter()
+        .map(|d| {
+            format!(
+                "{}  {:<7}  token {} ({})  {}",
+                d.id,
+                d.platform.as_deref().unwrap_or("-"),
+                d.token_id,
+                d.token_name,
+                d.expo_token
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Stop pushes to a phone, by id. Errors when there's no such phone.
+pub fn push_remove(id: &str) -> Result<serde_json::Value, String> {
+    let removed = pons_core::push::unregister(id, None).map_err(|e| e.to_string())?;
+    if removed == 0 {
+        return Err(format!(
+            "no phone with id {id:?} (see `pons remote push list`)"
+        ));
+    }
+    Ok(serde_json::json!({ "id": id, "removed": removed }))
+}
+
 pub fn token_revoke(id: &str) -> Result<TokenRecord, String> {
     remote::revoke_token(id).map_err(|e| e.to_string())
 }

@@ -13,6 +13,7 @@ import { AgentSettingsCard } from "./AgentSettings";
 import { GitAccountsCard } from "./GitAccounts";
 import { CloudHostCard } from "./CloudHost";
 import { RemoteAccessCard } from "./RemoteAccess";
+import { PairPhoneCard } from "../pairPhone";
 import "../notify.css";
 
 const LABEL: Record<NotifyKind, string> = {
@@ -23,6 +24,8 @@ const LABEL: Record<NotifyKind, string> = {
   landed: "Landed",
   queue_failed: "Queue failed",
   task_status: "Task status changed",
+  chat_reply: "Chat replied",
+  chat_approval: "Chat asks to allow something",
 };
 
 export function SettingsView() {
@@ -36,6 +39,7 @@ export function SettingsView() {
           <CloudHostCard />
           <NotificationSettings />
           <RemoteAccessCard />
+          <PairPhoneCard />
           <UpdateSettings />
           <CliToolsCard />
         </div>

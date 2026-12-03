@@ -18,6 +18,8 @@ pons-api.workspace = true
 pons-core.workspace = true
 pons-engine.workspace = true
 
+qrcodegen = "1.8"
+
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13", features = [] }

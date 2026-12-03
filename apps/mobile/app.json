@@ -6,8 +6,56 @@
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
-    "ios": { "supportsTablet": false, "bundleIdentifier": "dev.pons.mobile" },
-    "android": { "package": "dev.pons.mobile" },
-    "plugins": ["expo-router"]
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "dev.pons.mobile",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Pons uses the camera to scan the pairing code your Mac shows.",
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true,
+          "NSExceptionDomains": {
+            "ts.net": {
+              "NSIncludesSubdomains": true,
+              "NSExceptionAllowsInsecureHTTPLoads": true
+            }
+          }
+        }
+      }
+    },
+    "android": {
+      "package": "dev.pons.mobile",
+      "permissions": ["android.permission.CAMERA", "android.permission.POST_NOTIFICATIONS"]
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      [
+        "expo-build-properties",
+        {
+          "android": { "usesCleartextTraffic": true }
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Pons uses the camera to scan the pairing code your Mac shows.",
+          "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#2563eb"
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {}
+    }
   }
 }

@@ -22,6 +22,7 @@ pub fn emit(mut event: Value) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     event["ts"] = ts.into();
+    crate::push::observe(&event);
     let _ = sender().send(event.to_string());
 }
 
@@ -34,8 +35,8 @@ pub fn has_subscribers() -> bool {
     sender().receiver_count() > 0
 }
 
-/// While someone listens to `/v1/events`, or a repo's main chat wants Pons
-/// events, poll the registered repos for notifications
+/// While someone listens to `/v1/events`, a phone wants pushes
+/// ([`crate::push`]), or a repo's main chat wants Pons events, poll the registered repos for notifications
 /// (`pons_api::NotifyWatcher`). Listeners get each one `pons notify` lets
 /// through as `{"type": "notification", ...}`; chats get theirs through
 /// [`crate::chat_events`]. With nobody interested the watcher is reset, so a
@@ -63,8 +64,9 @@ pub async fn watch_notifications(interval: std::time::Duration, daemon: crate::D
             }
         }
         let listening = has_subscribers();
+        let pushing = crate::push::has_devices();
         let chat_repos = crate::chat_events::Batcher::wanted_repos();
-        if !listening && chat_repos.is_empty() {
+        if !listening && !pushing && chat_repos.is_empty() {
             watcher.reset();
             prev_start = None;
             continue;
@@ -80,6 +82,12 @@ pub async fn watch_notifications(interval: std::time::Duration, daemon: crate::D
                 let mut event = serde_json::to_value(&notification).unwrap_or_default();
                 event["type"] = "notification".into();
                 emit(event);
+            }
+        }
+        if pushing {
+            // `push::notify` applies the same switches.
+            for notification in &all {
+                crate::push::notify(notification.clone());
             }
         }
         if let Some(window) = prev_start {

@@ -41,10 +41,30 @@ pub enum NotifyKind {
     /// A task's status changed (`pons task`, #79): an agent or sub-task
     /// finished or failed, a step became ready, the task landed.
     TaskStatus,
+    /// A main-chat turn ended (the chat replied, or failed). Phone pushes
+    /// only: the app shows the chat itself.
+    ChatReply,
+    /// The chat or a lane agent asks a person to allow something (#68).
+    /// Phone pushes only: the app shows the card in the chat.
+    ChatApproval,
 }
 
 impl NotifyKind {
-    pub const ALL: [NotifyKind; 7] = [
+    pub const ALL: [NotifyKind; 9] = [
+        NotifyKind::AgentFinished,
+        NotifyKind::ChecksFailed,
+        NotifyKind::LaneReady,
+        NotifyKind::ApprovalNeeded,
+        NotifyKind::Landed,
+        NotifyKind::QueueFailed,
+        NotifyKind::TaskStatus,
+        NotifyKind::ChatReply,
+        NotifyKind::ChatApproval,
+    ];
+
+    /// The kinds [`derive`] finds by comparing snapshots (and that can wake
+    /// a main chat). The chat kinds come from the chat itself.
+    pub const DERIVED: [NotifyKind; 7] = [
         NotifyKind::AgentFinished,
         NotifyKind::ChecksFailed,
         NotifyKind::LaneReady,
@@ -63,6 +83,8 @@ impl NotifyKind {
             NotifyKind::Landed => "landed",
             NotifyKind::QueueFailed => "queue_failed",
             NotifyKind::TaskStatus => "task_status",
+            NotifyKind::ChatReply => "chat_reply",
+            NotifyKind::ChatApproval => "chat_approval",
         }
     }
 
@@ -77,6 +99,10 @@ impl NotifyKind {
             NotifyKind::QueueFailed => "The landing queue couldn't land a lane",
             NotifyKind::TaskStatus => {
                 "A task's status changed (done, failed, ready for its next step, landed)"
+            }
+            NotifyKind::ChatReply => "The main chat replied (phone pushes)",
+            NotifyKind::ChatApproval => {
+                "The chat or an agent asks you to allow something (phone pushes)"
             }
         }
     }
@@ -553,6 +579,8 @@ pub fn sample(kind: NotifyKind) -> Notification {
         NotifyKind::Landed => ("Landed fix-login", "Fix the login redirect"),
         NotifyKind::QueueFailed => ("Queue couldn't land fix-login", "conflict in src/login.rs"),
         NotifyKind::TaskStatus => ("Task t2 done", "Fix the login redirect"),
+        NotifyKind::ChatReply => ("The chat replied", "Open the chat to read it."),
+        NotifyKind::ChatApproval => ("The chat wants to use Bash", "Allow or deny it in Pons."),
     };
     Notification {
         kind,

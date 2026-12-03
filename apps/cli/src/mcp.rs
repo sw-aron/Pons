@@ -372,7 +372,8 @@ pub struct AgentConfigUnsetArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NotifySetArgs {
-    /// agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed or task_status.
+    /// agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, task_status,
+    /// chat_reply or chat_approval.
     pub kind: String,
     /// true switches it on, false off.
     pub enabled: bool,
@@ -384,6 +385,12 @@ pub struct NotifyTestArgs {
     pub kind: Option<String>,
     /// true builds the notification without showing it.
     pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PushRemoveArgs {
+    /// Phone id from pons_remote_push_list.
+    pub id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3323,6 +3330,27 @@ the host owns trunk: landing here pushes there (owner role on the host), pons_fe
     }
 
     #[tool(
+        description = "List the phones that get Pons push notifications: id, platform and the device token that registered each \
+(push tokens masked). Phones turn pushes on themselves from the app."
+    )]
+    async fn pons_remote_push_list(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(crate::remote::push_list())
+    }
+
+    #[tool(
+        description = "Stop push notifications to a phone by id (from pons_remote_push_list). Revoke its device token to cut it off entirely."
+    )]
+    async fn pons_remote_push_remove(
+        &self,
+        Parameters(args): Parameters<PushRemoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(crate::remote::push_remove(&args.id))
+    }
+
+    #[tool(
         description = "List per-user permissions for remote callers of ponsd (~/.pons/permissions.toml): roles by principal \
 (token name, email:<address>, *), globally and per repo. The local user is always owner."
     )]
@@ -3402,7 +3430,7 @@ in Tailscale mode, or that it's waiting for Tailscale), the remote config and th
     }
 
     #[tool(
-        description = "List notification kinds (agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, task_status) and whether each is on. \
+        description = "List notification kinds (agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, task_status, chat_reply, chat_approval) and whether each is on. \
 The Pons app and ponsd's /v1/events follow these settings."
     )]
     async fn pons_notify_list(

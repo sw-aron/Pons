@@ -14,9 +14,12 @@
 //!   `sets`, `set_status`, `set_land`, and the lane-preview ops `previews`,
 //!   `preview_status`, `preview_logs`, `preview_start`, `preview_stop`,
 //!   the git-account ops `accounts` (read), `account_default` and
-//!   `account_remove` (owner, like secrets; never tokens; #97), and the task
+//!   `account_remove` (owner, like secrets; never tokens; #97), the task
 //!   ops (#79) `tasks`, `task_status`, `task_new`, `task_split`,
-//!   `task_step`, `task_retry`, `task_land`, `task_rm`);
+//!   `task_step`, `task_retry`, `task_land`, `task_rm`, the phone push ops
+//!   `push_register`, `push_unregister`, `push_devices`, `push_test`, which
+//!   act on the calling token's own phone, and `notify_list`, `notify_set`
+//!   for the `pons notify` switches);
 //!   reply `{"result"}` or `{"error"}`.
 //! - `GET /v1/events`: Server-Sent Events, one `data:` line per event.
 //! - `GET /v1/whoami`: the calling token, principal, role and scope.
@@ -803,6 +806,9 @@ impl Remote {
             Ok(d) => d,
             Err(response) => return response,
         };
+        if name.starts_with("push_") {
+            return push_op(caller, name, args).await;
+        }
         // A change set spans repos: the caller needs the action in every
         // member repo, so a per-repo role can't be bypassed through a set.
         if let Some(set) = args.get("set").and_then(Value::as_str)
@@ -989,6 +995,81 @@ impl Remote {
     }
 }
 
+#[derive(Deserialize)]
+struct NotifySetArgs {
+    kind: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct PushRegisterArgs {
+    expo_token: String,
+    #[serde(default)]
+    platform: Option<String>,
+}
+
+/// The push ops act on the calling device token's own registrations only:
+/// `push_register {expo_token, platform}` → the device (Expo token masked),
+/// `push_unregister {expo_token}` → `{removed}`, `push_devices` → this
+/// token's phones, `push_test` → `{sent}`.
+async fn push_op(caller: &Caller, name: &str, args: Value) -> HttpResponse {
+    let token = caller.token.clone();
+    let result: Result<Value, String> = match name {
+        "push_register" => {
+            let a: PushRegisterArgs = match self::args(args) {
+                Ok(a) => a,
+                Err(response) => return response,
+            };
+            blocking(move || {
+                pons_core::push::register(&token, &a.expo_token, a.platform.as_deref())
+                    .map(|d| json!(pons_core::push::PushDeviceView::from(&d)))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .and_then(|r| r)
+        }
+        "push_unregister" => {
+            let expo = args
+                .get("expo_token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            blocking(move || {
+                pons_core::push::unregister(&expo, Some(&token.id))
+                    .map(|removed| json!({ "removed": removed }))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .and_then(|r| r)
+        }
+        "push_devices" => blocking(move || {
+            pons_core::push::list_devices()
+                .map(|devices| {
+                    let mine: Vec<_> = devices
+                        .iter()
+                        .filter(|d| d.token_id == token.id)
+                        .map(pons_core::push::PushDeviceView::from)
+                        .collect();
+                    json!(mine)
+                })
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .and_then(|r| r),
+        "push_test" => crate::push::test(&token.id)
+            .await
+            .map(|sent| json!({ "sent": sent })),
+        _ => return error(StatusCode::NOT_FOUND, &format!("no op named {name:?}")),
+    };
+    json_response(
+        StatusCode::OK,
+        &match result {
+            Ok(value) => json!({ "result": value }),
+            Err(e) => json!({ "error": e }),
+        },
+    )
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1041,6 +1122,13 @@ fn op_action(name: &str) -> Option<Action> {
         "repos" | "agents" | "agent_log" | "agent_chat_log" | "agent_queue" | "sets"
         | "set_status" | "previews" | "preview_status" | "preview_logs" | "agent_options"
         | "tasks" | "task_status" => Some(Action::Read),
+        // A phone turning pushes on or off for itself (#26). Pushes say no
+        // more than `/v1/events` does, so any caller who may read may.
+        "push_register" | "push_unregister" | "push_devices" | "push_test" => Some(Action::Read),
+        // `pons notify` switches (which notifications and pushes go out):
+        // reading is a viewer's, changing them is a setting (owner).
+        "notify_list" => Some(Action::Read),
+        "notify_set" => Some(Action::Settings),
         "agent_start" | "agent_stop" | "agent_send" | "agent_unqueue" => Some(Action::AgentStart),
         // Creating a root task makes at most a lane; splitting, steps and
         // retries start agents; landing a task lands; forgetting one is a
@@ -1590,6 +1678,11 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
             let root = registered(&a.repo)?;
             to_json(pons_api::land_tested(&root, &a.lane).await)
         }
+        "notify_list" => to_json(pons_api::notify_list()),
+        "notify_set" => {
+            let a: NotifySetArgs = args(value)?;
+            to_json(pons_api::notify_set(&a.kind, a.enabled))
+        }
         "sets" => to_json(pons_api::set_list()),
         "set_status" => {
             let a: SetArgs = args(value)?;
@@ -1870,6 +1963,10 @@ mod tests {
         assert_eq!(op_action("task_land"), Some(Action::Land));
         assert_eq!(op_action("task_rm"), Some(Action::Write));
         assert_eq!(op_action("repo_clone"), Some(Action::Settings));
+        assert_eq!(op_action("push_register"), Some(Action::Read));
+        assert_eq!(op_action("push_test"), Some(Action::Read));
+        assert_eq!(op_action("notify_list"), Some(Action::Read));
+        assert_eq!(op_action("notify_set"), Some(Action::Settings));
         assert_eq!(op_action("rm_rf"), None);
         assert_eq!(op_action("accounts"), Some(Action::Read));
         assert_eq!(op_action("account_remove"), Some(Action::Secrets));

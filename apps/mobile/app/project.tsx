@@ -1,45 +1,55 @@
 import { actorLabel, timeAgo, type AgentRun } from "@pons/client";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { approvalTitle } from "../components/Chat";
 import { Screen } from "../components/Screen";
 import { AgentRow, LaneRow } from "../components/rows";
-import { Card, Chip, Empty, ErrorBox, Label, Row, Spinner } from "../components/ui";
-import { client } from "../lib/client";
-import { usePoll } from "../lib/hooks";
+import { Card, Chip, Dot, Empty, ErrorBox, HeaderAction, Label, Row, Spinner } from "../components/ui";
+import { aboutRepo, usePoll } from "../lib/hooks";
+import { canWrite, useClient, useSession } from "../lib/session";
 import { space, useTheme } from "../lib/theme";
 
 export default function Project() {
   const t = useTheme();
   const router = useRouter();
+  const client = useClient();
+  const { me, demo } = useSession();
   const { repo } = useLocalSearchParams<{ repo: string }>();
   const name = repo.split("/").pop() ?? repo;
 
   const { data, error, loading, reload } = usePoll(
     async () => {
-      const [lanes, agents, landings, remote] = await Promise.all([
+      const [lanes, agents, landings, remote, chat, queue] = await Promise.all([
         client.lanes(repo),
         client.agents(repo),
         client.log(repo, 5),
         client.remote(repo),
+        client.chatLog(repo, { limit: 30 }).catch(() => null),
+        client.queue(repo).catch(() => []),
       ]);
-      return { lanes, agents, landings, remote };
+      return { lanes, agents, landings, remote, chat, queue };
     },
     [repo],
-    3000,
+    4000,
+    aboutRepo(repo),
   );
   const agentFor = (lane: string): AgentRun | undefined => data?.agents.find((a) => a.lane === lane);
   const running = data?.agents.filter((a) => a.running) ?? [];
+  const lastReply = data?.chat?.entries.filter((e) => e.kind === "assistant").pop();
+  const chatStatus = data?.chat?.status;
+  const asks = chatStatus?.approvals?.filter((a) => a.status === "pending") ?? [];
+  const open = (pathname: string, params: Record<string, string> = {}) => router.push({ pathname: pathname as "/chat", params: { repo, ...params } });
 
   return (
     <Screen onRefresh={reload}>
       <Stack.Screen
         options={{
           title: name,
-          headerRight: () => (
-            <Pressable onPress={() => router.push({ pathname: "/start-agent", params: { repo } })} hitSlop={10}>
-              <Text style={{ color: t.acc, fontSize: 17, fontWeight: "600" }}>Start agent</Text>
-            </Pressable>
-          ),
+          headerRight: canWrite(me, demo)
+            ? () => (
+                <HeaderAction label="Start agent" onPress={() => router.push({ pathname: "/start-agent", params: { repo } })} />
+              )
+            : undefined,
         }}
       />
       {error && <ErrorBox message={error} />}
@@ -49,22 +59,47 @@ export default function Project() {
           <View style={s.chips}>
             <Chip mono>{data.remote.trunk}</Chip>
             {data.remote.remote && <Chip>{data.remote.remote}</Chip>}
-            <Chip>
-              {data.remote.ahead === 0 && data.remote.behind === 0 ? "in sync" : `↑${data.remote.ahead} ↓${data.remote.behind}`}
-            </Chip>
+            <Chip>{data.remote.ahead === 0 && data.remote.behind === 0 ? "in sync" : `↑${data.remote.ahead} ↓${data.remote.behind}`}</Chip>
           </View>
+
+          <Label>Chat</Label>
+          <Card>
+            <Row last onPress={() => open("/chat")}>
+              <Dot live={!!chatStatus?.running} />
+              <View style={{ flex: 1, gap: 3 }}>
+                <Text style={{ color: t.text, fontSize: 16, fontWeight: "500" }}>
+                  {chatStatus?.running ? (asks.length ? "Waiting for your approval" : "Working…") : "Main chat"}
+                </Text>
+                <Text numberOfLines={2} style={{ color: t.text2, fontSize: 13, lineHeight: 18 }}>
+                  {lastReply && lastReply.kind === "assistant" ? lastReply.text.replace(/[*`#]/g, "") : "Ask it to do something here; it works through lanes."}
+                </Text>
+                {(chatStatus?.queued ?? 0) > 0 && <Text style={{ color: t.text3, fontSize: 12 }}>{chatStatus?.queued} queued</Text>}
+              </View>
+              <Text style={{ color: t.text3, fontSize: 20 }}>›</Text>
+            </Row>
+          </Card>
+
+          {asks.length > 0 && (
+            <>
+              <Label>Waiting for you</Label>
+              <Card>
+                {asks.map((a, i) => (
+                  <Row key={a.id} last={i === asks.length - 1} onPress={() => (a.requester === "agent" && a.lane ? open("/agent", { lane: a.lane }) : open("/chat"))}>
+                    <Text style={{ color: t.accText, fontWeight: "700" }}>!</Text>
+                    <Text style={{ flex: 1, color: t.text, fontSize: 15 }}>{approvalTitle(a)}</Text>
+                    <Text style={{ color: t.text3, fontSize: 20 }}>›</Text>
+                  </Row>
+                ))}
+              </Card>
+            </>
+          )}
 
           {running.length > 0 && (
             <>
               <Label>Running agents</Label>
               <Card>
                 {running.map((a, i) => (
-                  <AgentRow
-                    key={a.lane}
-                    run={a}
-                    last={i === running.length - 1}
-                    onPress={() => router.push({ pathname: "/agent", params: { repo, lane: a.lane } })}
-                  />
+                  <AgentRow key={a.lane} run={a} last={i === running.length - 1} onPress={() => open("/agent", { lane: a.lane })} />
                 ))}
               </Card>
             </>
@@ -72,20 +107,47 @@ export default function Project() {
 
           <Label>Lanes</Label>
           {data.lanes.length === 0 ? (
-            <Empty>No lanes. Start an agent to make one.</Empty>
+            <Empty>No lanes. Ask the chat or start an agent to make one.</Empty>
           ) : (
             <Card>
               {data.lanes.map((lane, i) => (
-                <LaneRow
-                  key={lane.name}
-                  lane={lane}
-                  agent={agentFor(lane.name)}
-                  last={i === data.lanes.length - 1}
-                  onPress={() => router.push({ pathname: "/lane", params: { repo, lane: lane.name } })}
-                />
+                <LaneRow key={lane.name} lane={lane} agent={agentFor(lane.name)} last={i === data.lanes.length - 1} onPress={() => open("/lane", { lane: lane.name })} />
               ))}
             </Card>
           )}
+
+          {data.queue.length > 0 && (
+            <>
+              <Label>Landing queue</Label>
+              <Card>
+                {data.queue.map((q, i) => (
+                  <Row key={q.lane} last={i === data.queue.length - 1} onPress={() => open("/lane", { lane: q.lane })}>
+                    <Text style={{ color: t.text3, width: 20 }}>{q.position}</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ color: t.text, fontSize: 15 }}>{q.lane}</Text>
+                      {q.status === "failed" && <Text style={{ color: t.text2, fontSize: 13 }}>! failed{q.reason ? `: ${q.reason}` : ""}</Text>}
+                    </View>
+                  </Row>
+                ))}
+              </Card>
+            </>
+          )}
+
+          <Label>More</Label>
+          <Card>
+            <Row onPress={() => open("/issues")}>
+              <Text style={{ flex: 1, color: t.text, fontSize: 16 }}>Issues</Text>
+              <Text style={{ color: t.text3, fontSize: 20 }}>›</Text>
+            </Row>
+            <Row onPress={() => open("/history")}>
+              <Text style={{ flex: 1, color: t.text, fontSize: 16 }}>History & cost</Text>
+              <Text style={{ color: t.text3, fontSize: 20 }}>›</Text>
+            </Row>
+            <Row last onPress={() => open("/sessions")}>
+              <Text style={{ flex: 1, color: t.text, fontSize: 16 }}>Chat sessions</Text>
+              <Text style={{ color: t.text3, fontSize: 20 }}>›</Text>
+            </Row>
+          </Card>
 
           <Label>Recently landed</Label>
           {data.landings.length === 0 ? (
