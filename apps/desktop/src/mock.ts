@@ -665,6 +665,9 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       if (since !== null && typeof args.waitMs === "number") await sleep(Math.min(args.waitMs, 30000));
       return { entries: since === null ? entries : entries.filter((e) => e.seq > since), status };
     }
+    case "agent_queue":
+    case "agent_unqueue":
+      return { repo: REPO, lane: args.lane, items: [], paused: null, current: agents.find((r) => r.lane === args.lane) ?? null };
     case "whoami":
       return "human:you";
     case "land_tested": {

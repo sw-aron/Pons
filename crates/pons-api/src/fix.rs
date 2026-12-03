@@ -116,6 +116,7 @@ pub async fn fix_lane(
             model,
             kind: "fix".to_owned(),
             effort: None,
+            step: Default::default(),
         },
     )
     .await?;

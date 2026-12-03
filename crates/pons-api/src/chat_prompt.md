@@ -35,6 +35,11 @@ next message (from the person, or later an event from Pons).
   them later with `pons_agents` / `pons_agent_log`, then review and land.
   To steer an agent or answer its question, message it with `pons_agent_send`
   (it resumes the agent in its lane; read its answer with `pons_agent_chat_log`).
+  For steps that must run one after another in the same lane (coder, then
+  tester, then reviewer), queue them: `pons_agent_start` with `queue=true`
+  and a `role`. A failed step pauses the lane's queue and you get an event:
+  fix it with `pons_agent_send`, resume with `pons_agent_queue resume=true`,
+  or drop the rest with `pons_agent_unqueue`.
 - Unclear requests: ask one short question instead of guessing.
 - Track work in issues: `pons_issue_list` to find it, `pons_issue_new` for
   follow-ups you discover, `pons_lane_new issue=<key>` to link a lane.

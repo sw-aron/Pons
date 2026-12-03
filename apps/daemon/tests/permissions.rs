@@ -259,6 +259,66 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
         .await;
     assert_eq!(status, 403, "{body}");
     assert!(body["error"].as_str().unwrap().contains("scoped"), "{body}");
+    // Queueing an agent into an existing lane (#80) is checked against the
+    // lane's own scope (c1 has none), not the scope the caller passes.
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/agent_start",
+            &contrib,
+            Some(&jwt),
+            Some(&json!({
+                "repo": root, "lane": "c1", "task": "t", "queue": true,
+                "scope": ["docs/**"], "role": "tester",
+            })),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("scoped"), "{body}");
+    // Viewers can list a lane's agent queue but not change it.
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/agent_queue",
+            &viewer,
+            Some(&jwt),
+            Some(&json!({ "repo": root, "lane": "c1" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["items"], json!([]), "{body}");
+    for (op, args) in [
+        (
+            "agent_unqueue",
+            json!({ "repo": root, "lane": "c1", "id": "q1" }),
+        ),
+        (
+            "agent_queue",
+            json!({ "repo": root, "lane": "c1", "resume": true }),
+        ),
+    ] {
+        let (status, body) = c
+            .http(
+                "POST",
+                &format!("/v1/op/{op}"),
+                &viewer,
+                Some(&jwt),
+                Some(&args),
+            )
+            .await;
+        assert_eq!(status, 403, "{op}: {body}");
+    }
+    // A contributor can't resume an unscoped lane's queue either.
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/agent_queue",
+            &contrib,
+            Some(&jwt),
+            Some(&json!({ "repo": root, "lane": "c1", "resume": true })),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
     let (status, body) = c
         .http(
             "POST",

@@ -311,6 +311,10 @@ async fn agent_start(
     issue: Option<String>,
     effort: Option<String>,
     preset: Option<String>,
+    queue: Option<bool>,
+    role: Option<String>,
+    tier: Option<String>,
+    continue_on_failure: Option<bool>,
 ) -> Reply {
     let options = pons_api::AgentStartOptions {
         lane,
@@ -322,8 +326,15 @@ async fn agent_start(
         issue,
         effort,
         preset,
+        role,
+        tier,
+        queue: queue.unwrap_or(false),
+        continue_on_failure: continue_on_failure.unwrap_or(false),
         ..Default::default()
     };
+    if options.queue {
+        return json(pons_api::agent_start_queued(Path::new(&repo), &options).await?);
+    }
     json(pons_api::agent_start_with(Path::new(&repo), &options).await?)
 }
 
@@ -341,6 +352,18 @@ async fn agent_options() -> Reply {
 #[tauri::command]
 fn agent_config_save(settings: pons_api::AgentSettings) -> Reply {
     json(pons_api::agent_config_save(&settings)?)
+}
+
+/// A lane's agent queue (#80); `pons agent queue [--resume]`.
+#[tauri::command]
+async fn agent_queue(repo: String, lane: String, resume: Option<bool>) -> Reply {
+    json(pons_api::agent_queue(Path::new(&repo), &lane, resume.unwrap_or(false)).await?)
+}
+
+/// Remove a queued agent (#80); `pons agent unqueue`.
+#[tauri::command]
+fn agent_unqueue(repo: String, lane: String, id: String) -> Reply {
+    json(pons_api::agent_unqueue(Path::new(&repo), &lane, &id)?)
 }
 
 #[tauri::command]
@@ -666,6 +689,8 @@ fn main() {
             agent_stop,
             agent_send,
             agent_chat_log,
+            agent_queue,
+            agent_unqueue,
             previews,
             preview_status,
             preview_start,

@@ -100,18 +100,30 @@ pub async fn snapshot(repo: &Path) -> Result<RepoSnapshot, String> {
         })
         .collect();
 
+    // Runs that just moved to history count too: a queued step (#80) that
+    // starts right after one finishes moves it there before a poll sees it.
+    let root_s = pons_engine::find_root(repo)
+        .map(|r| r.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| repo.to_string_lossy().into_owned());
     let agents = agent_list(Some(repo))
         .unwrap_or_default()
         .into_iter()
-        .map(|a| AgentState {
-            id: a.id,
-            lane: a.lane,
-            agent: a.agent,
-            kind: a.kind,
-            running: a.running,
-            exit_code: a.exit_code,
-            cost_usd: a.usage.and_then(|u| u.cost_usd),
-            duration_ms: a.duration_ms,
+        .chain(crate::agents::recent_history(repo, 600))
+        .map(|a| {
+            let queued = crate::agent_queue::queued_count(&root_s, &a.lane);
+            AgentState {
+                id: a.id,
+                lane: a.lane,
+                agent: a.agent,
+                kind: a.kind,
+                running: a.running,
+                exit_code: a.exit_code,
+                cost_usd: a.usage.and_then(|u| u.cost_usd),
+                duration_ms: a.duration_ms,
+                role: a.role,
+                queued,
+                continue_on_failure: a.continue_on_failure,
+            }
         })
         .collect();
 

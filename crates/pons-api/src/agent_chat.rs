@@ -20,6 +20,11 @@
 //!   `pons agent worker <lane>` does while messages wait for a running turn.
 //! - **Queue.** Messages sent while a turn runs are queued; when it ends,
 //!   everything queued runs as one follow-up turn.
+//! - **Agent queue (#80).** Agents queued in the lane (`pons agent start
+//!   --queue`) start when the lane is idle: no run going and no follow-up
+//!   messages waiting, so follow-ups for the current step run first. The
+//!   same worker and every look at the chat move the queue along (see
+//!   `agent_queue`); each queued step joins this chat as a new session.
 //! - **Lifetime follows the lane.** When the lane lands or is removed the
 //!   chat is archived: read-only, queued messages dropped, further messages
 //!   refused. A running turn still finishes into the transcript.
@@ -148,6 +153,17 @@ pub struct AgentChatStatus {
     /// Whether follow-up messages are accepted (a Claude Code agent with a
     /// session, chat not archived).
     pub can_send: bool,
+    /// The latest run's step role and tier (#80).
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Agents queued in the lane, next first (#80).
+    #[serde(default)]
+    pub agent_queue: Vec<crate::agent_queue::QueuedAgent>,
+    /// Why the lane's agent queue is paused, if it is.
+    #[serde(default)]
+    pub agent_queue_paused: Option<crate::agent_queue::QueuePause>,
 }
 
 /// `pons agent chat-log`.
@@ -291,10 +307,41 @@ fn default_sender() -> String {
 /// archived one is never continued. Best effort: a failure here doesn't
 /// fail the run.
 pub(crate) fn started(run: &AgentRun, text: &str, fresh: bool) {
-    let _ = record_start(run, text, fresh);
+    let _ = record_start(run, text, fresh, None);
 }
 
-fn record_start(run: &AgentRun, text: &str, fresh: bool) -> Result<(), String> {
+/// [`started`] for a queued agent: joins the chat, sent by whoever queued it.
+pub(crate) fn started_from(run: &AgentRun, text: &str, from: &str) {
+    let _ = record_start(run, text, false, Some(from));
+}
+
+/// Add a notice to the lane's agent chat, if it has one. Best effort.
+pub(crate) fn notice(repo: &str, lane: &str, text: String) {
+    let dir = dir_for(repo, lane);
+    if read_state(&dir).is_none() {
+        return;
+    }
+    let _ = existing(&dir, |c| {
+        c.push(None, None, ChatEntryKind::Notice { text });
+        Ok(())
+    });
+}
+
+/// Whether follow-up messages wait in the lane's agent chat (they run
+/// before the next queued agent).
+pub(crate) fn has_queued_messages(repo: &str, lane: &str) -> bool {
+    read_state(&dir_for(repo, lane)).is_some_and(|s| s.archived.is_none() && !s.queue.is_empty())
+}
+
+/// Make sure a background worker moves the lane along (follow-ups, then
+/// queued agents). Best effort.
+pub(crate) fn kick(root: &Path, lane: &str) {
+    if let Ok((_, lane)) = ensure_chat(root, lane) {
+        let _ = ensure_local_runner(root, &lane);
+    }
+}
+
+fn record_start(run: &AgentRun, text: &str, fresh: bool, from: Option<&str>) -> Result<(), String> {
     let dir = dir_for(&run.repo, &run.lane);
     let stale = read_state(&dir).is_some_and(|s| s.archived.is_some());
     if (fresh || stale) && dir.exists() {
@@ -323,7 +370,7 @@ fn record_start(run: &AgentRun, text: &str, fresh: bool) -> Result<(), String> {
             None,
             ChatEntryKind::User {
                 text: text.trim().to_owned(),
-                from: default_sender(),
+                from: from.map(str::to_owned).unwrap_or_else(default_sender),
             },
         );
         let n = c.state.turns.len() as u64 + 1;
@@ -511,6 +558,8 @@ fn ingest(c: &mut Chat) {
 
 fn status_of(state: &AgentChatState) -> AgentChatStatus {
     let running = state.running_turn();
+    let latest = agents::current_run(&state.repo, &state.lane);
+    let queue = crate::agent_queue::read(&state.repo, &state.lane);
     AgentChatStatus {
         repo: state.repo.clone(),
         lane: state.lane.clone(),
@@ -531,6 +580,10 @@ fn status_of(state: &AgentChatState) -> AgentChatStatus {
         archived_reason: state.archived.as_ref().map(|a| a.reason.clone()),
         archived_at: state.archived.as_ref().map(|a| a.at),
         can_send: state.archived.is_none() && state.agent == "claude" && state.session_id.is_some(),
+        role: latest.as_ref().and_then(|r| r.role.clone()),
+        tier: latest.as_ref().and_then(|r| r.tier.clone()),
+        agent_queue: queue.items,
+        agent_queue_paused: queue.paused,
     }
 }
 
@@ -552,7 +605,7 @@ fn ensure_chat(root: &Path, lane: &str) -> Result<(PathBuf, String), String> {
     let run = find_target(root, lane)?;
     let dir = dir_for(&run.repo, &run.lane);
     if read_state(&dir).is_none() {
-        record_start(&run, &run.task, false)?;
+        record_start(&run, &run.task, false, None)?;
     }
     Ok((dir, run.lane))
 }
@@ -608,8 +661,20 @@ async fn open_lane(root: &Path, lane: &str) -> Result<Option<pons_engine::LaneVi
 }
 
 /// Bring the transcript up to date and, if the agent is idle with messages
-/// queued, start the follow-up turn. Returns the run it started.
+/// queued, start the follow-up turn; with none waiting, start the lane's
+/// next queued agent (#80). Returns the run it started.
 async fn advance(root: &Path, dir: &Path, lane: &str) -> Result<Option<AgentRun>, String> {
+    if let Some(run) = advance_followups(root, dir, lane).await? {
+        return Ok(Some(run));
+    }
+    Ok(crate::agent_queue::advance(root, lane).await)
+}
+
+async fn advance_followups(
+    root: &Path,
+    dir: &Path,
+    lane: &str,
+) -> Result<Option<AgentRun>, String> {
     let wants_turn = existing(dir, |c| {
         ingest(c);
         Ok(c.state.archived.is_none()
@@ -645,6 +710,10 @@ async fn advance(root: &Path, dir: &Path, lane: &str) -> Result<Option<AgentRun>
             return Ok(None);
         };
         let prompt = chat::turn_prompt(&messages);
+        // A follow-up continues the current step (role, tier).
+        let step = agents::current_run(&c.state.repo, &c.state.lane)
+            .map(|r| agents::Step::of(&r))
+            .unwrap_or_default();
         let spec = SpawnSpec {
             task: agents::clip(&prompt, 120),
             prompt,
@@ -652,6 +721,7 @@ async fn advance(root: &Path, dir: &Path, lane: &str) -> Result<Option<AgentRun>
             model: c.state.model.clone(),
             kind: FOLLOWUP_KIND.to_owned(),
             effort: None,
+            step,
         };
         match agents::spawn_with(&view, &[], spec, Some(&session)) {
             Ok(run) => {
@@ -852,16 +922,20 @@ pub async fn agent_chat_drain(repo: &Path, lane: &str) -> Result<(), String> {
     loop {
         advance(&root, &dir, lane).await?;
         let state = read_state(&dir).unwrap_or_default();
-        let running = state.running_turn().is_some();
-        if !running && (state.queue.is_empty() || state.archived.is_some()) {
+        let running = state.running_turn().is_some()
+            || agents::current_run(&state.repo, &state.lane).is_some_and(|r| r.running);
+        if !running
+            && (state.queue.is_empty() || state.archived.is_some())
+            && !crate::agent_queue::pending(&state.repo, &state.lane)
+        {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
-/// Start a detached `pons agent worker <lane>` if messages are queued and no
-/// worker is running.
+/// Start a detached `pons agent worker <lane>` if messages (or agents) are
+/// queued and no worker is running.
 fn ensure_local_runner(root: &Path, lane: &str) -> Result<(), String> {
     let dir = agent_chat_dir(root, lane);
     let lock = runner_lock(&dir)?;

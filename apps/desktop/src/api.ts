@@ -483,10 +483,16 @@ export interface AgentRun {
   session_id?: string | null;
   /** Effort level it started with (#90). */
   effort?: string | null;
+  /** Its role: orchestrator, coordinator or worker (#90), or its step's role
+   * in the lane's agent queue (#80): coder, tester, reviewer, any word. */
   role?: string | null;
   /** How Pons picked the subscription, when it did. */
   picked?: string | null;
   warnings?: string[];
+  tier?: string | null;
+  continue_on_failure?: boolean;
+  /** The queued agent it started from (`q<n>`). */
+  queue_id?: string | null;
 }
 
 // Agent settings (#90): ~/.pons/agents.toml; also `pons agent config` and
@@ -535,6 +541,41 @@ export interface AgentOptions {
   efforts: string[];
   roles: AgentRole[];
   effort_flags: string[];
+}
+// ---------- per-lane agent queue (#80) ----------
+export interface QueuedAgent {
+  id: string;
+  task: string;
+  prompt: string;
+  agent: string;
+  model: string | null;
+  effort?: string | null;
+  picked?: string | null;
+  role: string | null;
+  tier: string | null;
+  continue_on_failure: boolean;
+  issue: string | null;
+  from: string;
+  queued_at: number;
+}
+export interface QueuePause {
+  run_id: string | null;
+  reason: string;
+  at: number;
+}
+export interface AgentQueue {
+  repo: string;
+  lane: string;
+  items: QueuedAgent[];
+  paused: QueuePause | null;
+  current: AgentRun | null;
+}
+export interface AgentStartResult {
+  queued: boolean;
+  run: AgentRun | null;
+  item: QueuedAgent | null;
+  position: number | null;
+  paused: QueuePause | null;
 }
 export interface AgentLog extends AgentRun {
   output: string;
@@ -752,6 +793,11 @@ export interface AgentChatStatus extends ChatStatus {
   archived_at: number | null;
   /** Follow-up messages are accepted (a Claude Code agent with a session, not archived). */
   can_send: boolean;
+  /** The latest run's step (#80). */
+  role?: string | null;
+  tier?: string | null;
+  agent_queue?: QueuedAgent[];
+  agent_queue_paused?: QueuePause | null;
 }
 export interface AgentChatLog {
   entries: ChatEntry[];
@@ -915,6 +961,16 @@ export const api = {
       repo, lane, task, agent, model, scope: opts.scope ?? [], exclusive: opts.exclusive ?? false, issue: opts.issue ?? null,
       effort: opts.effort ?? null, preset: opts.preset ?? null,
     }),
+  /** Queue an agent behind the lane's running one (#80); also `pons_agent_start queue=true`. */
+  agentQueueStart: (repo: string, lane: string, task: string, agent: string | null, model: string | null,
+    opts: { role?: string | null; tier?: string | null; continueOnFailure?: boolean } = {}) =>
+    call<AgentStartResult>("agent_start", {
+      repo, lane, task, agent, model, scope: [], exclusive: false, issue: null, queue: true,
+      role: opts.role ?? null, tier: opts.tier ?? null, continueOnFailure: opts.continueOnFailure ?? false,
+    }),
+  // A lane's agent queue (#80); also MCP tools (pons_agent_queue, pons_agent_unqueue).
+  agentQueue: (repo: string, lane: string, resume = false) => call<AgentQueue>("agent_queue", { repo, lane, resume }),
+  agentUnqueue: (repo: string, lane: string, id: string) => call<AgentQueue>("agent_unqueue", { repo, lane, id }),
   agentLog: (repo: string, lane: string) => call<AgentLog>("agent_log", { repo, lane }),
   agentOptions: () => call<AgentOptions>("agent_options"),
   /** Saves the whole Settings › Agents form (validated by the backend). */
@@ -990,6 +1046,11 @@ export function timeAgo(unixSeconds: number): string {
 }
 
 /** "$0.42, 38k tokens, 6 min" (a `+` after the cost when some runs reported tokens only). */
+/** "tester · tier fast" for a run's (or queued agent's) step (#80), or "". */
+export function stepLabel(r: { role?: string | null; tier?: string | null }): string {
+  return [r.role, r.tier ? `tier ${r.tier}` : null].filter(Boolean).join(" · ");
+}
+
 export function costLine(t: RunTotals | null | undefined): string {
   if (!t || !t.runs) return "no agent runs";
   const parts: string[] = [];

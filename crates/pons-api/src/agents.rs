@@ -84,7 +84,10 @@ pub struct AgentRun {
     /// `model_reasoning_effort` for codex); None is the CLI's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// orchestrator, coordinator or worker (see agent settings, #90).
+    /// The role it was started with: an agent settings role (orchestrator,
+    /// coordinator or worker, #90), or its step's role in the lane's agent
+    /// queue (#80: `coder`, `tester`, `reviewer` or any other word; such
+    /// steps serve as workers). Follow-up turns keep their step's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     /// How the subscription was picked, when Pons picked it.
@@ -94,6 +97,42 @@ pub struct AgentRun {
     /// subscription at its limit).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The tier the step asked for (a name, recorded; agent settings
+    /// presets pick models, #90).
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// When this step fails, the lane's agent queue starts the next step
+    /// anyway instead of pausing.
+    #[serde(default)]
+    pub continue_on_failure: bool,
+    /// The queued agent this run started from (`q<n>`), if any.
+    #[serde(default)]
+    pub queue_id: Option<String>,
+}
+
+/// What a run is as a step of the lane's agent queue (#80).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub continue_on_failure: bool,
+    #[serde(default)]
+    pub queue_id: Option<String>,
+}
+
+impl Step {
+    /// The step of a run (a follow-up continues its step).
+    pub(crate) fn of(run: &AgentRun) -> Step {
+        Step {
+            role: run.role.clone(),
+            tier: run.tier.clone(),
+            continue_on_failure: run.continue_on_failure,
+            queue_id: run.queue_id.clone(),
+        }
+    }
 }
 
 fn task_kind() -> String {
@@ -173,7 +212,7 @@ fn actor_for(agent: &str, model: Option<&str>) -> String {
     }
 }
 
-fn check_agent(agent: &str) -> Result<(), String> {
+pub(crate) fn check_agent(agent: &str) -> Result<(), String> {
     match agent {
         "claude" | "codex" => Ok(()),
         other => Err(format!(
@@ -247,22 +286,33 @@ pub struct AgentStartOptions {
     /// A named preset from the agent settings (fills what's not given).
     #[serde(default)]
     pub preset: Option<String>,
-    /// orchestrator, coordinator or worker (default worker).
+    /// The role: an agent settings role (orchestrator, coordinator or
+    /// worker; default worker), or a step role for the lane's agent queue
+    /// (`coder`, `tester`, `reviewer`, any other word, #80), which runs as
+    /// a worker. Recorded on the run.
     #[serde(default)]
     pub role: Option<String>,
+    /// The tier asked for, recorded on the run (agent settings presets pick
+    /// models, #90).
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Queue behind the lane's running agent instead of refusing; the lane
+    /// may already exist (see `agent_start_queued`). Ignored by
+    /// [`agent_start_with`].
+    #[serde(default)]
+    pub queue: bool,
+    /// If this step fails, start the next queued agent anyway.
+    #[serde(default)]
+    pub continue_on_failure: bool,
 }
 
 impl AgentStartOptions {
     /// The settings request for this start; refuses `agent` and
-    /// `subscription` naming different subscriptions.
+    /// `subscription` naming different subscriptions. A queue step role
+    /// (not an agent settings role) asks for a worker.
     pub fn request(&self) -> Result<crate::agent_options::AgentRequest, String> {
         let agent = Some(self.agent.trim().to_owned()).filter(|a| !a.is_empty());
-        let sub = self
-            .subscription
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let sub = clean(&self.subscription);
         if let (Some(a), Some(s)) = (&agent, &sub)
             && a != s
         {
@@ -275,9 +325,31 @@ impl AgentStartOptions {
             model: self.model.clone(),
             effort: self.effort.clone(),
             preset: self.preset.clone(),
-            role: self.role.clone(),
+            role: settings_role(&self.role),
         })
     }
+
+    pub(crate) fn step(&self) -> Step {
+        Step {
+            role: clean(&self.role),
+            tier: clean(&self.tier),
+            continue_on_failure: self.continue_on_failure,
+            queue_id: None,
+        }
+    }
+}
+
+/// The agent settings role in `role`, if it is one (orchestrator,
+/// coordinator, worker); other words are queue step roles.
+fn settings_role(role: &Option<String>) -> Option<String> {
+    clean(role).filter(|r| pons_core::agent_settings::ROLES.contains(&r.as_str()))
+}
+
+fn clean(s: &Option<String>) -> Option<String> {
+    s.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// [`agent_start_scoped`], optionally from an issue.
@@ -306,7 +378,8 @@ pub async fn agent_start_with(
         agent: choice.subscription.clone(),
         model: choice.model.clone(),
         effort: choice.effort.clone(),
-        role: Some(choice.role.clone()),
+        // A queue step role (tester, ...) is kept; it runs as a worker.
+        role: clean(&options.role).or_else(|| Some(choice.role.clone())),
         ..options.clone()
     };
     let lane = options.lane.as_str();
@@ -345,17 +418,16 @@ pub async fn agent_start_with(
             model: model.map(str::to_owned),
             kind: "task".to_owned(),
             effort: options.effort.clone(),
+            step: options.step(),
         },
     )?;
     let run = AgentRun {
-        role: Some(choice.role.clone()),
         picked: (choice.reason != "requested").then(|| choice.reason.clone()),
         warnings: choice.warnings.clone(),
         ..run
     };
-    if run.role.is_some() || run.picked.is_some() || !run.warnings.is_empty() {
-        let state = agents_dir().join(format!("{}.json", key(&run.repo, &run.lane)));
-        write_state(&state, &run)?;
+    if run.picked.is_some() || !run.warnings.is_empty() {
+        save_run(&run)?;
     }
     // A new agent in the lane starts a new chat (an older one, from a lane
     // of the same name, moves to history).
@@ -363,8 +435,14 @@ pub async fn agent_start_with(
     Ok(run)
 }
 
+/// Save a lane's current run after changing it.
+pub(crate) fn save_run(run: &AgentRun) -> Result<(), String> {
+    let state = agents_dir().join(format!("{}.json", key(&run.repo, &run.lane)));
+    write_state(&state, run)
+}
+
 /// The task text for an agent working on an issue.
-fn issue_prompt(issue: &pons_core::issues::Issue, task: &str) -> String {
+pub(crate) fn issue_prompt(issue: &pons_core::issues::Issue, task: &str) -> String {
     let mut text = format!("Work on issue {}: {}", issue.key, issue.title);
     if let Some(url) = &issue.url {
         text.push_str(&format!(" ({url})"));
@@ -392,6 +470,8 @@ pub(crate) struct SpawnSpec {
     pub kind: String,
     /// Effort level (see `agent_options::effort_args`); None: the CLI's default.
     pub effort: Option<String>,
+    /// Its step in the lane's agent queue (role, tier).
+    pub step: Step,
 }
 
 /// Start an agent in an existing lane, in the background.
@@ -629,9 +709,12 @@ pub(crate) fn spawn_with(
         scrubbed: false,
         session_id,
         effort: spec.effort,
-        role: None,
+        role: spec.step.role,
         picked: None,
         warnings: Vec::new(),
+        tier: spec.step.tier,
+        continue_on_failure: spec.step.continue_on_failure,
+        queue_id: spec.step.queue_id,
     };
     write_state(&dir.join(format!("{key}.json")), &run)?;
     Ok(run)
@@ -817,6 +900,52 @@ pub(crate) fn lane_runs(repo: &Path, lane: &str) -> Result<Vec<AgentRun>, String
         .collect();
     runs.sort_by_key(|r| std::cmp::Reverse(r.started_at));
     Ok(runs)
+}
+
+/// The lane's current (latest) run with its live state, if it has one.
+/// `repo` is the repo root as a string.
+pub(crate) fn current_run(repo: &str, lane: &str) -> Option<AgentRun> {
+    read_state(&agents_dir().join(format!("{}.json", key(repo, lane)))).map(with_live_state)
+}
+
+/// Whether a finished run failed: a non-zero exit (stopped counts), no exit
+/// code at all, or Claude reporting an error in its result.
+pub(crate) fn run_failed(run: &AgentRun) -> bool {
+    if run.exit_code != Some(0) {
+        return true;
+    }
+    let text = std::fs::read(&run.log).unwrap_or_default();
+    parse_usage(&String::from_utf8_lossy(&text)).is_error
+}
+
+/// This repo's runs that finished in the last `window_secs` and moved to
+/// history since (a queued step started after them). Notifications look at
+/// these too, so a step that ends just before the next one starts still
+/// reports `agent_finished`.
+pub(crate) fn recent_history(repo: &Path, window_secs: i64) -> Vec<AgentRun> {
+    let Ok(root) = repo_root_string(repo) else {
+        return Vec::new();
+    };
+    let since = now() - window_secs;
+    let cutoff =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(window_secs.max(0) as u64);
+    let Ok(entries) = std::fs::read_dir(history_dir()) else {
+        return Vec::new();
+    };
+    // Only files archived within the window (history grows forever).
+    entries
+        .flatten()
+        .filter(|e| {
+            e.path().extension().is_some_and(|x| x == "json")
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t >= cutoff)
+        })
+        .filter_map(|e| read_state(&e.path()))
+        .filter(|r| r.repo == root && r.ended_at.is_some_and(|t| t >= since))
+        .map(with_live_state)
+        .filter(|r| !r.running)
+        .collect()
 }
 
 fn find(repo: &Path, lane: &str) -> Result<AgentRun, String> {

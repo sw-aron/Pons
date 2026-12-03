@@ -13,6 +13,7 @@
 mod accounts;
 mod agent_chat;
 mod agent_options;
+mod agent_queue;
 mod agents;
 mod ask;
 pub mod chat;
@@ -48,9 +49,13 @@ pub use agent_options::{
     agent_options, agent_settings, current_load, detect as detect_subscriptions, hit_limit,
     orchestrator_default, resolve_agent,
 };
+pub use agent_queue::{
+    AgentQueue, AgentStartResult, QueuePause, QueuedAgent, agent_queue, agent_queue_items,
+    agent_start_queued, agent_unqueue, existing_lane_scope, queued_item, resolve_queued,
+};
 pub use agents::{
-    AgentLog, AgentRun, AgentStartOptions, agent_list, agent_log, agent_start, agent_start_scoped,
-    agent_start_with, agent_stop, render_log,
+    AgentLog, AgentRun, AgentStartOptions, Step, agent_list, agent_log, agent_start,
+    agent_start_scoped, agent_start_with, agent_stop, render_log,
 };
 pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
 pub use chat::approvals::{Approval, ApprovalAnswer, ApprovalRequest, ApprovalStatus};

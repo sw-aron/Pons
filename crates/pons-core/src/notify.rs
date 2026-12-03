@@ -241,6 +241,15 @@ pub struct AgentState {
     pub exit_code: Option<i32>,
     pub cost_usd: Option<f64>,
     pub duration_ms: Option<u64>,
+    /// The step's role in the lane's agent queue (#80).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Agents waiting in the lane's queue.
+    #[serde(default)]
+    pub queued: usize,
+    /// A failure of this run doesn't pause the lane's agent queue.
+    #[serde(default)]
+    pub continue_on_failure: bool,
 }
 
 /// A failed entry in the landing queue.
@@ -294,6 +303,9 @@ fn agent_line(agent: &AgentState) -> String {
         Some(code) => format!("{} exited with {code}", agent.agent),
         None => format!("{} stopped", agent.agent),
     }];
+    if let Some(role) = &agent.role {
+        parts[0] = format!("{role}: {}", parts[0]);
+    }
     if let Some(cost) = agent.cost_usd {
         parts.push(format!("${cost:.2}"));
     }
@@ -303,6 +315,16 @@ fn agent_line(agent: &AgentState) -> String {
             format!("{}s", ms / 1000)
         } else {
             format!("{mins} min")
+        });
+    }
+    if agent.queued > 0 {
+        let failed = agent.exit_code != Some(0);
+        let n = agent.queued;
+        let s = if n == 1 { "" } else { "s" };
+        parts.push(if failed && !agent.continue_on_failure {
+            format!("queue paused, {n} agent{s} waiting")
+        } else {
+            format!("{n} queued agent{s} next")
         });
     }
     parts.join(" · ")
@@ -557,6 +579,24 @@ mod tests {
         let n = derive(&prev, &next);
         assert_eq!(n[0].title, "Agent failed in a");
         assert!(n[0].body.starts_with("claude exited with 2"));
+
+        // A queued step (#80): its role, and whether the queue paused.
+        next.agents[0].role = Some("tester".into());
+        next.agents[0].queued = 2;
+        let n = derive(&prev, &next);
+        assert!(
+            n[0].body.starts_with("tester: claude exited with 2"),
+            "{}",
+            n[0].body
+        );
+        assert!(
+            n[0].body.ends_with("queue paused, 2 agents waiting"),
+            "{}",
+            n[0].body
+        );
+        next.agents[0].exit_code = Some(0);
+        let n = derive(&prev, &next);
+        assert!(n[0].body.ends_with("2 queued agents next"), "{}", n[0].body);
     }
 
     #[test]
