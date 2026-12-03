@@ -8,6 +8,7 @@ pub mod accounts;
 pub mod agent_settings;
 pub mod assets;
 pub mod broker;
+pub mod cloud;
 pub mod config;
 pub mod issues;
 pub mod library;

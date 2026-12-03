@@ -562,6 +562,8 @@ function mockAddRepo(path: string, how: "add" | "new") {
   return entry;
 }
 
+let mockCloud: Record<string, unknown> | null = null;
+
 export async function mock(command: string, args: Record<string, unknown>): Promise<unknown> {
   await Promise.resolve();
   const req = (args.request ?? {}) as { method?: string; params?: Record<string, unknown> };
@@ -599,6 +601,29 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     }
     case "notify_test":
       return null;
+    case "cloud_status":
+      return mockCloud ? [mockCloud] : [];
+    case "cloud_connect": {
+      await sleep(500);
+      if (!String(args.token ?? "").startsWith("pons_")) throw "not connected: the host refused the device token (401)";
+      mockCloud = {
+        name: "cloud", url: String(args.url), cf_access: !!args.cfClientId, added_at: Date.now() / 1000,
+        reachable: true, version: pkg.version, protocol: 1,
+        whoami: { id: "ab12cd34", name: "owner", scope: "admin", principal: { token: "owner" }, role: "owner", effective: "owner" },
+      };
+      return mockCloud;
+    }
+    case "cloud_disconnect":
+      mockCloud = null;
+      return null;
+    case "cloud_repos":
+      return [{ name: "app", path: "/data/repos/app", added_at: 0, remote: "origin", remote_url: "https://github.com/me/app.git" }];
+    case "cloud_host_clone":
+      await sleep(600);
+      return null;
+    case "cloud_clone":
+      await sleep(800);
+      return { root: String(args.dest), trunk: "main", authority: "git", lanes_dir: "" };
     case "agent_options":
       await sleep(200);
       return { ...mockAgentOptions, settings: structuredClone(mockAgentSettings) };

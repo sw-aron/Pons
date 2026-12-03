@@ -20,6 +20,10 @@
 //!   reply `{"result"}` or `{"error"}`.
 //! - `GET /v1/events`: Server-Sent Events, one `data:` line per event.
 //! - `GET /v1/whoami`: the calling token, principal, role and scope.
+//! - `/v1/git/<repo name>/...`: git's smart HTTP protocol for a registered
+//!   repo (clone and fetch need read; push needs approve, since it moves
+//!   trunk without checks), served by `git http-backend`. The cloud tier
+//!   (#15): local Pons repos clone from and push to a host this way.
 //!
 //! Every route but health needs `Authorization: Bearer <device token>`, and a
 //! Cloudflare Access assertion with a valid signature when that's configured.
@@ -143,6 +147,50 @@ fn error(status: StatusCode, message: &str) -> HttpResponse {
     json_response(status, &json!({ "error": message }))
 }
 
+/// Turn a CGI program's output (headers, a blank line, the body) into a
+/// response.
+fn cgi_response(out: &[u8]) -> HttpResponse {
+    let split = out
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| out.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
+    let Some((at, len)) = split else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "git http-backend gave no headers",
+        );
+    };
+    let head = String::from_utf8_lossy(&out[..at]);
+    let body = Bytes::copy_from_slice(&out[at + len..]);
+    let mut builder = hyper::Response::builder().status(StatusCode::OK);
+    for line in head.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("status") {
+            let code = value
+                .split_whitespace()
+                .next()
+                .and_then(|c| c.parse::<u16>().ok())
+                .and_then(|c| StatusCode::from_u16(c).ok())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            builder = builder.status(code);
+        } else {
+            builder = builder.header(key.trim(), value);
+        }
+    }
+    builder
+        .body(Full::new(body).boxed_unsync())
+        .unwrap_or_else(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "bad headers from git http-backend",
+            )
+        })
+}
+
 /// Why a request isn't allowed.
 #[derive(Debug, PartialEq)]
 enum Denied {
@@ -214,6 +262,10 @@ impl Remote {
                 Ok(envelope) => self.rpc(&caller, envelope).await,
                 Err(response) => response,
             },
+            (method, p) if p.starts_with("/v1/git/") => {
+                let p = p.to_owned();
+                self.git(&caller, method, &p, req).await
+            }
             (Method::POST, p) if p.starts_with("/v1/op/") => {
                 let name = p.trim_start_matches("/v1/op/").to_owned();
                 match read_json::<Value>(req).await {
@@ -378,6 +430,135 @@ impl Remote {
             StatusCode::OK,
             &serde_json::to_value(reply).expect("reply serializes"),
         )
+    }
+
+    /// git's smart HTTP protocol for one registered repo, through
+    /// `git http-backend` (a CGI program that ships with git).
+    async fn git(
+        &self,
+        caller: &Caller,
+        method: Method,
+        path: &str,
+        req: HttpRequest,
+    ) -> HttpResponse {
+        let rest = path.trim_start_matches("/v1/git/");
+        let Some((name, rest)) = rest.split_once('/') else {
+            return error(StatusCode::NOT_FOUND, "no such endpoint");
+        };
+        let name = name.trim_end_matches(".git");
+        if pons_api::cloud::check_repo_name(name).is_err() {
+            return error(StatusCode::NOT_FOUND, "no such repo");
+        }
+        let query = req.uri().query().unwrap_or("").to_owned();
+        let Some(service) = git_service(&method, rest, &query) else {
+            return error(
+                StatusCode::NOT_FOUND,
+                "only git's smart HTTP protocol is served",
+            );
+        };
+        let root = match registered_by_name(name) {
+            Ok(root) => root,
+            Err(response) => return response,
+        };
+        // Fetching reads; pushing moves the host's trunk without its checks
+        // or protected-path approvals, so it needs what approving does.
+        let action = if service == "git-receive-pack" {
+            Action::Approve
+        } else {
+            Action::Read
+        };
+        if let Err(response) = authorize(caller, Some(&root), action) {
+            return response;
+        }
+        let header = |name: &str| {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let content_type = header("content-type");
+        let encoding = header("content-encoding");
+        let protocol = header("git-protocol");
+        let body = match Limited::new(req.into_body(), MAX_GIT_BODY).collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, &format!("reading body: {e}"));
+            }
+        };
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("http-backend")
+            .env("GIT_PROJECT_ROOT", root.join(".git"))
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", format!("/{rest}"))
+            .env("REQUEST_METHOD", method.as_str())
+            .env("QUERY_STRING", &query)
+            .env("CONTENT_TYPE", &content_type)
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .env("REMOTE_USER", caller.principal.actor_name())
+            .env("REMOTE_ADDR", "127.0.0.1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        // The host's main checkout may have trunk checked out in git. A push
+        // may still move it: Pons adopts trunk moves made with git right
+        // after (below), and its working copies are jj's, not git's index.
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "receive.denyCurrentBranch")
+            .env("GIT_CONFIG_VALUE_0", "ignore");
+        if !encoding.is_empty() {
+            cmd.env("HTTP_CONTENT_ENCODING", &encoding);
+        }
+        if !protocol.is_empty() {
+            cmd.env("GIT_PROTOCOL", &protocol);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("running git http-backend: {e}"),
+                );
+            }
+        };
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(&body).await;
+        });
+        let output = match child.wait_with_output().await {
+            Ok(output) => output,
+            Err(e) => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("git http-backend: {e}"),
+                );
+            }
+        };
+        let _ = writer.await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.trim().is_empty() {
+            log(&format!("remote: git {name}: {}", stderr.trim()));
+        }
+        let response = cgi_response(&output.stdout);
+        // A push may have moved trunk: bring it in now, so the host's lanes
+        // and listings see it without waiting for the next request.
+        if service == "git-receive-pack" && method == Method::POST && output.status.success() {
+            let envelope = Envelope {
+                id: 0,
+                repo: root.clone(),
+                request: Request::Adopt,
+            };
+            if let Err(e) = crate::handle(&self.daemon, envelope).await {
+                log(&format!("remote: adopting after push to {name}: {e}"));
+            }
+            log(&format!(
+                "remote: {} pushed to {name}",
+                caller.principal.actor_name()
+            ));
+        }
+        response
     }
 
     async fn op(&self, caller: &Caller, name: &str, args: Value) -> HttpResponse {
@@ -652,6 +833,8 @@ fn op_action(name: &str) -> Option<Action> {
         // a repo is the `Account` request (settings, also owner).
         "accounts" => Some(Action::Read),
         "account_default" | "account_remove" => Some(Action::Secrets),
+        // Cloning a new repo onto the host is a host setting (owner).
+        "repo_clone" => Some(Action::Settings),
         _ => None,
     }
 }
@@ -862,6 +1045,95 @@ impl TaskNewArgs {
 }
 
 #[derive(Deserialize)]
+struct RepoCloneArgs {
+    url: String,
+    /// The repo's name on the host (and at `/v1/git/<name>`); default: the
+    /// folder name git would pick.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Clone a git URL into the host's repos folder (`repos_dir` in
+/// remote.toml, else `$PONS_REPOS_DIR`, else `~/repos`), start Pons there
+/// and register it under its name. Names are unique on a host, since they
+/// address repos at `/v1/git/<name>`.
+async fn repo_clone_on_host(a: RepoCloneArgs) -> Result<Value, String> {
+    let name = match a.name.filter(|n| !n.trim().is_empty()) {
+        Some(n) => n,
+        None => pons_api::clone_dir_name(&a.url)
+            .ok_or_else(|| format!("can't tell a name from {}; pass name", a.url))?,
+    };
+    pons_api::cloud::check_repo_name(&name)?;
+    // Only network URLs: a remote caller must not make the host copy
+    // arbitrary local paths into a repo it can then read.
+    let url = a.url.trim();
+    let network = ["https://", "ssh://", "git@", "git://"]
+        .iter()
+        .any(|p| url.starts_with(p));
+    if !network {
+        return Err("give an https://, ssh:// or git@ URL to clone".into());
+    }
+    if pons_core::registry::list()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|r| r.name == name)
+    {
+        return Err(format!("a repo named {name:?} is already on this host"));
+    }
+    let dir = pons_core::remote::read_config()
+        .map_err(|e| e.to_string())?
+        .repos_dir();
+    let dest = dir.join(&name);
+    let mut info = pons_api::repo_clone(url, &dest).await?;
+    // Register under the requested name (init registered the folder name).
+    let entry = pons_api::repo_add(&dest, Some(&name))?;
+    info["name"] = entry.name.into();
+    Ok(info)
+}
+
+/// The registered repo named `name` (exactly one).
+#[allow(clippy::result_large_err)]
+fn registered_by_name(name: &str) -> Result<PathBuf, HttpResponse> {
+    let repos = pons_core::registry::list()
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let matches: Vec<_> = repos.iter().filter(|r| r.name == name).collect();
+    match matches.as_slice() {
+        [one] => registered(Path::new(&one.path)),
+        [] => Err(error(
+            StatusCode::NOT_FOUND,
+            &format!("no repo named {name:?} on this host"),
+        )),
+        _ => Err(error(
+            StatusCode::CONFLICT,
+            &format!(
+                "several repos are named {name:?} on this host; rename one (pons repos add --name)"
+            ),
+        )),
+    }
+}
+
+/// Largest git request body (a pushed pack).
+const MAX_GIT_BODY: usize = 1 << 30;
+
+/// Which git service a smart-HTTP request is for, from its path and query.
+/// None: not a smart-HTTP request (dumb HTTP isn't served).
+fn git_service(method: &Method, rest: &str, query: &str) -> Option<&'static str> {
+    let service = |s: &str| match s {
+        "git-upload-pack" => Some("git-upload-pack"),
+        "git-receive-pack" => Some("git-receive-pack"),
+        _ => None,
+    };
+    match (method, rest) {
+        (&Method::GET, "info/refs") => query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("service="))
+            .and_then(service),
+        (&Method::POST, s) => service(s),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
 struct PreviewStartArgs {
     repo: PathBuf,
     lane: String,
@@ -998,6 +1270,10 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
         "account_remove" => {
             let a: AccountIdArgs = args(value)?;
             to_json(pons_api::account_remove(&a.id).map(|removed| json!({ "removed": removed })))
+        }
+        "repo_clone" => {
+            let a: RepoCloneArgs = args(value)?;
+            repo_clone_on_host(a).await
         }
         "agents" => {
             let a: AgentsArgs = args(value)?;
@@ -1305,6 +1581,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn git_services() {
+        assert_eq!(
+            git_service(&Method::GET, "info/refs", "service=git-upload-pack"),
+            Some("git-upload-pack")
+        );
+        assert_eq!(
+            git_service(&Method::GET, "info/refs", "service=git-receive-pack"),
+            Some("git-receive-pack")
+        );
+        assert_eq!(
+            git_service(&Method::POST, "git-upload-pack", ""),
+            Some("git-upload-pack")
+        );
+        assert_eq!(git_service(&Method::GET, "info/refs", ""), None);
+        assert_eq!(git_service(&Method::GET, "HEAD", ""), None);
+        assert_eq!(git_service(&Method::GET, "objects/ab/cdef", ""), None);
+        assert_eq!(
+            git_service(&Method::GET, "info/refs", "service=git-shell"),
+            None
+        );
+    }
+
+    #[test]
+    fn cgi_output() {
+        let r = cgi_response(b"Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nno");
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(r.headers()[CONTENT_TYPE], "text/plain");
+        let r = cgi_response(b"Content-Type: application/x-git-upload-pack-advertisement\n\nbody");
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            cgi_response(b"garbage").status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
     fn op_actions() {
         assert_eq!(op_action("agents"), Some(Action::Read));
         assert_eq!(op_action("agent_start"), Some(Action::AgentStart));
@@ -1330,6 +1642,7 @@ mod tests {
         assert_eq!(op_action("task_retry"), Some(Action::AgentStart));
         assert_eq!(op_action("task_land"), Some(Action::Land));
         assert_eq!(op_action("task_rm"), Some(Action::Write));
+        assert_eq!(op_action("repo_clone"), Some(Action::Settings));
         assert_eq!(op_action("rm_rf"), None);
         assert_eq!(op_action("accounts"), Some(Action::Read));
         assert_eq!(op_action("account_remove"), Some(Action::Secrets));

@@ -18,6 +18,7 @@ mod agents;
 mod ask;
 pub mod chat;
 pub mod cli_tools;
+pub mod cloud;
 mod cost;
 mod fix;
 mod issues;

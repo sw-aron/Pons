@@ -100,8 +100,9 @@ crates/pons-api      the request type shared by CLI, daemon and MCP; the client
 apps/cli             `pons` binary, including `pons mcp`
 apps/daemon          `ponsd` binary
 apps/desktop         the Pons app (Tauri: Rust backend + React/TypeScript)
-apps/cloud           cloud tier, same API as ponsd (milestone 5)
-infra/terraform      infrastructure for the cloud tier (milestone 5)
+apps/cloud           cloud tier: ponsd packaged as an always-on host (Docker, cloudflared)
+infra/cloudflare     Terraform: Cloudflare Tunnel, DNS and Access in front of ponsd
+infra/cloud          where the cloud host runs (Fly.io machine + volume)
 docs/                this spec and design notes
 ```
 
@@ -473,6 +474,11 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Serve remote clients over HTTP | `pons daemon serve-remote [--listen <addr>] [--off] [--cf-team-domain --cf-aud] [--no-cf-access]` | `pons_daemon_serve_remote` |
 | Remote device tokens | `pons remote token create --name <device> [--scope read\|write\|admin]`, `pons remote token list`, `pons remote token revoke <id>` | `pons_remote_token_create`, `pons_remote_token_list`, `pons_remote_token_revoke` |
 | Remote access status | `pons remote status` | `pons_remote_status` |
+| Store a token made elsewhere (a cloud host's deploy secret) | `pons remote token import --name <n> [--scope] [--from-env VAR]` (token on stdin) | `pons_remote_token_import` (`from_env` only) |
+| Connect to a cloud host | `pons cloud connect <url> [--host] [--token-env VAR] [--cf-client-id ID --cf-secret-env VAR]` (token on stdin) | `pons_cloud_connect` (`token_env`, never a value) |
+| Cloud hosts: status, disconnect | `pons cloud status\|disconnect [--host]` | `pons_cloud_status`, `pons_cloud_disconnect` |
+| Repos on a cloud host; have it clone one | `pons cloud repos [--host]`, `pons cloud host-clone <git url> [--as <name>] [--host]` | `pons_cloud_repos`, `pons_cloud_host_clone` |
+| Clone a repo from a cloud host | `pons cloud clone <repo> [dest] [--host]` | `pons_cloud_clone` |
 | Remote permissions | `pons remote user list`, `pons remote user set <principal> --role viewer\|contributor\|maintainer\|owner [--repo <path>]`, `pons remote user rm <principal> [--repo <path>]` | `pons_remote_user_list`, `pons_remote_user_set`, `pons_remote_user_remove` |
 | May a principal do an action | `pons remote can <principal> <action> [--repo <path>] [--scope read\|write\|admin]` | `pons_remote_can` |
 | Notification settings | `pons notify list`, `pons notify set <kind> on\|off`, `pons notify test [kind] [--dry-run]` | `pons_notify_list`, `pons_notify_set`, `pons_notify_test` (`dry_run`) |
@@ -603,7 +609,8 @@ Bind to localhost; the intended deployment is Cloudflare Tunnel to
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
+| `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
 | `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"; `{"type":"chat","event":"entry","repo","entry","ts"}` per main-chat transcript entry and `{"type":"chat","event":"status","repo","status","ts"}` when a turn starts or ends, for turns ponsd runs; see "Pons chat"), and a keep-alive comment every 15 s |
 
 HTTP status codes are for the transport (401 unauthenticated, 403 not
@@ -726,6 +733,84 @@ give phones `write` only if needed and revoke lost devices.
 - Tailscale as a private alternative: end-to-end encrypted with no domain
   needed, but every device needs the client. It works today by pointing
   `--listen` at the tailnet address, with the warning above.
+
+## Cloud tier (#15)
+
+The cloud tier is not a second server: it is `ponsd` on always-on hardware,
+serving the remote API above, so every client (CLI, app, phone, agents over
+MCP on the host) uses one API whether it talks to a laptop or the cloud.
+
+**Host.** `apps/cloud` packages `ponsd` and `pons` (built for Linux) with
+git, `cloudflared` and optionally the Claude Code and Codex CLIs
+(`WITH_AGENTS=1`) into a Docker image: non-root user `pons`, a volume at
+`/data` (repos in `/data/repos`, `PONS_HOME=/data/.pons`), a health check on
+`/v1/health`. The entrypoint configures everything from environment
+variables (platform secrets): `PONS_OWNER_TOKEN` is imported as the admin
+token `owner` (`pons remote token import`, hash only) and removed from the
+environment; `PONS_CF_TEAM_DOMAIN`/`PONS_CF_AUD` turn on Access verification;
+`GITHUB_TOKEN` goes to a 0600 file read by a git credential helper for
+`https://github.com`; `TUNNEL_TOKEN` starts `cloudflared` beside `ponsd`, so
+the machine opens no ports and `infra/cloudflare`'s default origin
+(`http://localhost:7878`) is right. If `ponsd` or `cloudflared` exits, the
+container exits and the platform restarts it. The default target is a Fly.io
+machine with a volume (`infra/cloud/fly.toml`); `docker-compose.yml` runs the
+same on any VPS. The owner's checklist is `apps/cloud/README.md`.
+
+**Getting repos onto the host.** `pons cloud host-clone <url>` runs the
+`repo_clone` op: the host clones a network URL (never a local path) with its
+own credentials into `repos_dir` (`remote.toml`, else `$PONS_REPOS_DIR`, else
+`~/repos`) and registers it under a name that must be unique on the host,
+since `/v1/git/<name>` addresses it. It needs the `settings` action (owner).
+
+**Clients.** `pons cloud connect <url>` (or Settings › Cloud host in the app)
+tests the host with the token (health and whoami) and only then saves the
+host: name and URL (`https://`, or `http://` on loopback) and the optional
+Access service-token client id in `~/.pons/cloud.toml` (0600); the device
+token and the Access client secret as raw keychain items (`cloud:<host>:token`,
+`cloud:<host>:cf-secret`) under Pons's keychain service but outside the
+secrets broker's metadata, so they can't be listed, granted or injected into
+agents. No command, Tauri command or MCP tool returns them; `pons_cloud_connect`
+takes the token only from an environment variable of the MCP server
+(`token_env`), and `pons_remote_token_import` likewise (`from_env`).
+
+**Local daemons as caches (what exists).** `pons cloud clone <repo>` clones
+`<url>/v1/git/<repo>` with remote `cloud`, checks out the host's trunk
+(`main`, `master`, `trunk` or the only branch, since the host's git HEAD is
+detached), starts Pons and sets git authority with remote `cloud`. From then
+on the host is the source of truth through the existing git bridge: landing
+fetches from and pushes to the host, a race is rebased like any git remote,
+and `pons fetch` brings in what landed on the host. The host adopts a push
+into its trunk immediately (an `Adopt` right after `git-receive-pack`).
+Pons gives git the host's headers per command as `GIT_CONFIG_COUNT`/
+`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` (`http.<url>/.extraHeader`) when the
+remote's URL is under a connected host's `/v1/git/`, so credentials never
+land in `.git/config`, a command line or a log; plain `git fetch cloud` in
+the clone fails on purpose (agents use Pons). Pushing needs `approve`
+(owner) on the host, because it moves trunk without the host's checks and
+protected-path approvals; others land on the host over `/v1/rpc`. Lanes,
+notes, checks and agent runs stay per machine: a clone shares trunk with the
+host, not its lanes.
+
+**Not yet** (the fuller cache design):
+- An offline queue: landings made while the host is unreachable are landed
+  locally and the push error is reported; nothing retries them later. Next:
+  queue them per repo and push (with the usual rebase) when the host is back,
+  shown in the app as "waiting for the cloud".
+- Conflict handling beyond the git bridge's: a push that conflicts after a
+  rebase is reported, not resolved. Next: a conflict lane, like a failed
+  land, so a person or an agent resolves it.
+- Shared metadata: lanes, intents, provenance and agent runs live in each
+  machine's SQLite, so the host doesn't see a laptop's lanes until they land
+  (provenance travels in the git trailers). Next: Postgres for the host's
+  metadata (storage layer 3), with local SQLite as a cache synced by change
+  id, and lanes that can move between machines.
+- Reading through the cache: clients on the laptop could answer reads from
+  the local clone and forward writes to the host (`remoteClient` against the
+  host for repos that aren't cloned).
+- More than one host per repo, an upload path for a repo that's only local
+  (create an empty repo on the host and push), Basic auth for plain git
+  credential helpers, streaming large packs instead of buffering them
+  (pushes up to 1 GiB are read into memory), and repos hidden per principal.
 
 ## Testing agents
 
@@ -2477,8 +2562,10 @@ snapshots").
   "Remote access"; Access JWTs are signature-verified against the team's
   JWKS. Left: end-to-end encryption; Tailscale as an alternative), per-user
   permissions (done: roles per token, Access email and repo, capped by token
-  scope; see "Remote access"), the cloud tier (`apps/cloud`, same API, local
-  daemons act as caches), and Terraform.
+  scope; see "Remote access"), the cloud tier (MVP done: `apps/cloud` image,
+  Fly.io config, `pons cloud`, git over `/v1/git`, local clones that push to
+  the host; see "Cloud tier". Left: offline queue, Postgres metadata), and
+  Terraform (done for Cloudflare; Fly has none).
 
 **M6: shared assets and cross-project changes.** A library of MCP servers,
 skills, rules, tools, agent definitions and secret references, inherited by
@@ -2995,6 +3082,7 @@ browser.
 | 2026-12-02 | Lane agent chats (#67): a follow-up message to a lane agent is a new agent run (kind `followup`) through the normal spawn path with `--resume <session>`, so cost, `agent log/stop`, notifications and main-chat events need nothing new; new Claude Code runs get `--session-id` so the session is known up front. The transcript is a separate store (`~/.pons/agents/chats/`) using the main chat's entry kinds and stream parser rather than generalizing `chat.rs` (kept additive while #68 reworks the main chat's process model), and it's brought up to date by whoever reads it plus a detached worker while messages queue, instead of a daemon runner. The chat is archived when its lane lands or is removed. Lane agents can't message agents at all, which rules out loops. |
 | 2026-12-02 | Repo listings (`pons repos list`, `pons_repos`, the app's sidebar) carry `remote` and `remote_url` (#84): the remote `.pons/config.toml` names, else `origin`, else the first git remote; both absent means the repo is local only. Computed per listing from git config (one `git config --get-regexp`, no network), never stored in `repos.toml`. The sidebar tags each project "remote" or "local" in faint gray, with the URL as the tooltip. |
 | 2026-12-02 | Clone and create (#85): `pons clone` and `pons create` are plain pons-api functions like `repo_add` (no repo exists yet for a `Request` envelope or the daemon), ending in the same in-process init and registration as `pons init`. Clones shell out to `git clone` (credentials, ssh config and protocols as the person's git has them) with prompts disabled, rather than cloning through jj-lib or gix. The CLI's default destination is `./<name>` like git; MCP's is beside the server's directory. |
+| 2026-12-02 | Cloud tier MVP (#15): the cloud host is `ponsd` itself in a Docker image (with `cloudflared` inside, so no open ports) on a Fly.io machine with a volume, rather than a separate server or Postgres-backed service; owner secrets come from platform secrets through the entrypoint (`pons remote token import` stores the owner token's hash). Local repos are caches through the git bridge: `ponsd` serves git smart HTTP at `/v1/git/<registry name>` via `git http-backend` (read to fetch, approve to push; pushes adopted at once), and `pons cloud clone` sets git authority with remote `cloud`. Host credentials live in `~/.pons/cloud.toml` (URL, Access client id) and the keychain (token, Access secret) as raw items outside the broker, and reach git only as `GIT_CONFIG_*` environment on the git processes Pons runs, never `.git/config`. MCP takes cloud tokens only from environment variables. Offline queue, conflict lanes and Postgres metadata are written down as not yet. |
 | 2026-12-02 | Agent settings (#90): settings list what's available (subscriptions claude/codex, roles, models, defaults, limits) and the orchestrator and coordinators choose model and effort per agent; tiers were dropped for optional presets. One resolver (`pons_api::resolve_agent`) behind every agent start validates and fills defaults, and balances unnamed starts (missing CLI, recent usage-limit failure, `max_concurrent`, then least busy). The soft cap and per-subscription limits never refuse a start. `~/.pons/agents.toml` with a per-repo `.pons/agents.toml` layered over built-in defaults; changes are maintainer-only remotely. Effort maps to Claude Code's `--effort` and Codex's `model_reasoning_effort`. |
 | 2026-12-02 | Git accounts (#97): non-secret fields in `~/.pons/accounts.toml`, tokens in the keychain via the broker's backend, a repo's account as `account` in its `.pons/config.toml` (unset: the default; `system`: global setup). Credentials are per invocation only: a `-c credential.helper` that reads the token from the child's env, `GIT_SSH_COMMAND` for SSH keys, `GH_TOKEN` for gh; never git config. Push permission is checked through the GitHub API before pushing (5-minute cache). Device-flow sign-in needs a configured OAuth client id: Pons doesn't borrow the GitHub CLI's, and offers `import-gh` and token paste meanwhile. `ureq` moves into `pons-core` (already in the lockfile for ponsd). |
 | 2026-12-02 | Per-lane agent queue (#80): queued agents are a per-lane file next to the agent runs, moved along by the #67 agent worker and by every read of the lane's chat or queue, not by the daemon, so it works without `ponsd`. Pending follow-up messages for the running step run before the next queued agent (they're part of the step). A failed step pauses the queue by default (`--continue-on-failure` per step opts out) and reuses `agent_finished` (title "Agent failed", body says the queue paused) rather than a new notification kind, so the main chat's existing event switches cover it. Role and tier are free-form strings recorded on the run; tier is only recorded (agent settings presets, #90, pick models). With #90 there is one `role`: an agent settings role (orchestrator, coordinator, worker) is resolved as such, any other word is a queue step role that runs as a worker. A queued agent's subscription, model and effort are resolved by `resolve_agent` when it's queued, not when it starts, and kept on the queue item, so the agent that will run is known while it waits (remote permission checks for queue, unqueue and resume see it); balancing therefore uses the load at queue time. |

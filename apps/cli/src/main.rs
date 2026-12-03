@@ -381,6 +381,10 @@ enum Command {
     /// Remote access to ponsd: device tokens and status.
     #[command(subcommand)]
     Remote(RemoteCommand),
+    /// Use an always-on Pons cloud host: connect, list its repos, have it
+    /// clone one, clone one from it (the host stays the source of truth).
+    #[command(subcommand)]
+    Cloud(CloudCommand),
     /// Notifications (agent finished, checks failed, lane ready, approval
     /// needed, landed, queue failed): which kinds are on. The app and ponsd's
     /// /v1/events follow these settings (~/.pons/notify.toml).
@@ -494,6 +498,78 @@ enum TokenCommand {
     List,
     /// Revoke a token by id (or by name when it's unique). Takes effect immediately.
     Revoke { id: String },
+    /// Store a token made elsewhere (pons_ + 64 hex digits, e.g. a cloud
+    /// host's deploy secret), replacing any token with the same name. The
+    /// token is read from stdin or --from-env; only its hash is kept.
+    Import {
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_enum, default_value_t = ScopeArg::Read)]
+        scope: ScopeArg,
+        /// Read the token from this environment variable instead of stdin.
+        #[arg(long, value_name = "VAR")]
+        from_env: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CloudCommand {
+    /// Connect to a cloud host. Tests the connection first, then keeps the
+    /// URL in ~/.pons/cloud.toml and the device token (stdin, or
+    /// --token-env) in the OS keychain.
+    Connect {
+        /// The host's base URL, e.g. https://pons.example.com.
+        url: String,
+        /// A name for the host (default: cloud).
+        #[arg(long)]
+        host: Option<String>,
+        /// Read the device token from this environment variable instead of stdin.
+        #[arg(long, value_name = "VAR")]
+        token_env: Option<String>,
+        /// Cloudflare Access service token client id, when the host is behind Access.
+        #[arg(long, value_name = "ID")]
+        cf_client_id: Option<String>,
+        /// Environment variable holding the Access service token's client secret.
+        #[arg(long, value_name = "VAR")]
+        cf_secret_env: Option<String>,
+    },
+    /// Connected hosts: reachable or not, version, and who the token is.
+    Status {
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Forget a host and delete its secrets from the keychain.
+    Disconnect {
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// The repos on a host.
+    Repos {
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Have the host clone a git URL with its own credentials and serve it
+    /// (needs the owner role on the host).
+    HostClone {
+        /// The repository's URL (https, ssh or git@).
+        url: String,
+        /// Its name on the host (default: from the URL).
+        #[arg(long = "as", value_name = "NAME")]
+        name: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Clone a repo from the host to this machine. Its remote is `cloud`
+    /// and the host owns trunk: landing here pushes there (owner role on the
+    /// host), `pons fetch` brings in what landed there.
+    Clone {
+        /// The repo's name on the host (see `pons cloud repos`).
+        repo: String,
+        /// Where to clone to (default: a folder named after the repo, here).
+        dest: Option<PathBuf>,
+        #[arg(long)]
+        host: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -2663,6 +2739,24 @@ async fn run(cli: Cli) -> Result<()> {
                 .map_err(|e| anyhow!(e))?;
             out.print(&result, || result.message.clone())
         }
+        Command::Remote(RemoteCommand::Token(TokenCommand::Import {
+            name,
+            scope,
+            from_env,
+        })) => {
+            let token = read_secret_value("the token", from_env.as_deref())?;
+            let record = pons_core::remote::import_token(&name, scope.into(), &token)
+                .map_err(|e| anyhow!(e.to_string()))?;
+            out.print(&record, || {
+                format!(
+                    "Stored token {} ({}, {}); only its hash is kept",
+                    record.id,
+                    record.name,
+                    record.scope.as_str()
+                )
+            })
+        }
+        Command::Cloud(cmd) => run_cloud(cmd, &cwd, &out).await,
         Command::Remote(RemoteCommand::Status) => {
             let status = remote::status().await.map_err(|e| anyhow!(e))?;
             out.print(&status, || remote::render_status(&status))
@@ -2941,6 +3035,133 @@ async fn run_account(cwd: &Path, out: &Output, cmd: AccountCommand) -> Result<()
             out.print(&r, || render_repo_account(&r))
         }
     }
+}
+
+async fn run_cloud(cmd: CloudCommand, cwd: &Path, out: &Output) -> Result<()> {
+    match cmd {
+        CloudCommand::Connect {
+            url,
+            host,
+            token_env,
+            cf_client_id,
+            cf_secret_env,
+        } => {
+            let token = read_secret_value("the device token", token_env.as_deref())?;
+            let cf_secret = match (&cf_client_id, cf_secret_env) {
+                (Some(_), Some(var)) => Some(
+                    std::env::var(&var)
+                        .map_err(|_| anyhow!("environment variable {var} is not set"))?,
+                ),
+                (Some(_), None) => Some(read_secret_value("the Access client secret", None)?),
+                (None, Some(_)) => bail!("--cf-secret-env needs --cf-client-id"),
+                (None, None) => None,
+            };
+            let status = pons_api::cloud::cloud_connect(pons_api::cloud::ConnectOptions {
+                name: host,
+                url,
+                token,
+                cf_client_id,
+                cf_secret,
+            })
+            .map_err(|e| anyhow!(e))?;
+            out.print(&status, || {
+                format!("Connected.\n{}", render_cloud_host(&status))
+            })
+        }
+        CloudCommand::Status { host } => {
+            let hosts = pons_api::cloud::cloud_status(host.as_deref()).map_err(|e| anyhow!(e))?;
+            out.print(&hosts, || {
+                if hosts.is_empty() {
+                    "Not connected to a cloud host (pons cloud connect <url>)".to_owned()
+                } else {
+                    hosts
+                        .iter()
+                        .map(render_cloud_host)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            })
+        }
+        CloudCommand::Disconnect { host } => {
+            let result =
+                pons_api::cloud::cloud_disconnect(host.as_deref()).map_err(|e| anyhow!(e))?;
+            out.print(&result, || {
+                format!(
+                    "Disconnected from {} ({}); its secrets were deleted from the keychain",
+                    result["name"].as_str().unwrap_or(""),
+                    result["url"].as_str().unwrap_or("")
+                )
+            })
+        }
+        CloudCommand::Repos { host } => {
+            let repos = pons_api::cloud::cloud_repos(host.as_deref()).map_err(|e| anyhow!(e))?;
+            out.print(&repos, || {
+                let list = repos.as_array().cloned().unwrap_or_default();
+                if list.is_empty() {
+                    return "No repos on the host yet (pons cloud host-clone <git url>)".to_owned();
+                }
+                list.iter()
+                    .map(|r| {
+                        let remote = r["remote_url"].as_str().unwrap_or("local only");
+                        format!("{}  ({remote})", r["name"].as_str().unwrap_or(""))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        CloudCommand::HostClone { url, name, host } => {
+            let info = pons_api::cloud::cloud_host_clone(host.as_deref(), &url, name.as_deref())
+                .map_err(|e| anyhow!(e))?;
+            out.print(&info, || {
+                format!(
+                    "The host cloned {url} as {}\n  clone it here: pons cloud clone {}",
+                    info["name"].as_str().unwrap_or(""),
+                    info["name"].as_str().unwrap_or("")
+                )
+            })
+        }
+        CloudCommand::Clone { repo, dest, host } => {
+            let dest = cwd.join(dest.unwrap_or_else(|| PathBuf::from(&repo)));
+            let info = pons_api::cloud::cloud_clone(host.as_deref(), &repo, &dest)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&info, || {
+                format!(
+                    "Cloned {repo} from {} into {}\n  trunk: {} (remote `cloud` owns it)",
+                    info["cloud_host"].as_str().unwrap_or(""),
+                    info["root"].as_str().unwrap_or(""),
+                    info["trunk"].as_str().unwrap_or("")
+                )
+            })
+        }
+    }
+}
+
+fn render_cloud_host(h: &pons_api::cloud::HostStatus) -> String {
+    let mut line = format!("{}  {}", h.name, h.url);
+    if h.reachable {
+        line.push_str(&format!(
+            "\n  reachable, ponsd {}",
+            h.version.as_deref().unwrap_or("?")
+        ));
+    } else {
+        line.push_str("\n  not reachable");
+    }
+    if let Some(who) = &h.whoami {
+        line.push_str(&format!(
+            "\n  token: {} ({}), role: {}",
+            who["name"].as_str().unwrap_or("?"),
+            who["scope"].as_str().unwrap_or("?"),
+            who["effective"].as_str().unwrap_or("?")
+        ));
+    }
+    if h.cf_access {
+        line.push_str("\n  through Cloudflare Access (service token)");
+    }
+    if let Some(e) = &h.error {
+        line.push_str(&format!("\n  error: {e}"));
+    }
+    line
 }
 
 /// A secret's value from an environment variable, or stdin (no echo on a terminal).
@@ -5577,6 +5798,13 @@ mod tests {
             ("remote token create", "pons_remote_token_create"),
             ("remote token list", "pons_remote_token_list"),
             ("remote token revoke", "pons_remote_token_revoke"),
+            ("remote token import", "pons_remote_token_import"),
+            ("cloud connect", "pons_cloud_connect"),
+            ("cloud status", "pons_cloud_status"),
+            ("cloud disconnect", "pons_cloud_disconnect"),
+            ("cloud repos", "pons_cloud_repos"),
+            ("cloud host-clone", "pons_cloud_host_clone"),
+            ("cloud clone", "pons_cloud_clone"),
             ("remote status", "pons_remote_status"),
             ("remote user list", "pons_remote_user_list"),
             ("remote user set", "pons_remote_user_set"),

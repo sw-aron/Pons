@@ -1,0 +1,20 @@
+# The Pons cloud host on any Linux VPS with Docker. From the repo root:
+#
+#   docker compose -f apps/cloud/docker-compose.yml up -d --build
+#
+# Secrets go in apps/cloud/.env (ignored by git and by the image build);
+# see apps/cloud/README.md.
+services:
+  pons:
+    build:
+      context: ../..
+      dockerfile: apps/cloud/Dockerfile
+      args:
+        WITH_AGENTS: "0"
+    image: pons-cloud
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - pons-data:/data
+volumes:
+  pons-data:
