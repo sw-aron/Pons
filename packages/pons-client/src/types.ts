@@ -343,6 +343,16 @@ export interface ChatApproval {
   answered_at?: number | null;
   message?: string | null;
 }
+/** A background task the chat's live process started (#163), e.g. a dev
+ * server. It stops when the process idles out (15 minutes) or closes. */
+export interface ChatBackgroundTask {
+  id: string;
+  description: string;
+  /** Claude Code's task type: `local_bash`, `local_agent`, ... */
+  task_type: string;
+  /** Unix milliseconds. */
+  started_at: number;
+}
 export interface ChatStatus {
   repo: string;
   running: boolean;
@@ -359,6 +369,8 @@ export interface ChatStatus {
   context_tokens?: number | null;
   context_limit?: number | null;
   live?: boolean;
+  /** The live process's running background tasks (#163). */
+  background_tasks?: ChatBackgroundTask[];
   approvals?: ChatApproval[];
   /** Session number (#69). */
   session?: number;

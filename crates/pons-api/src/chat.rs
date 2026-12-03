@@ -413,6 +413,11 @@ pub struct ChatStatus {
     /// Whether a live Claude Code process is up (it takes messages mid-turn).
     #[serde(default)]
     pub live: bool,
+    /// The live process's running background tasks (#163), e.g. a dev
+    /// server. They stop when it idles out or closes (a notice says so);
+    /// `stop` with `background` stops them on purpose.
+    #[serde(default)]
+    pub background_tasks: Vec<live::BackgroundTask>,
     /// Approvals waiting for a person's answer.
     #[serde(default)]
     pub approvals: Vec<approvals::Approval>,
@@ -708,6 +713,12 @@ fn status_of(state: &ChatState) -> ChatStatus {
         context_tokens: state.context_tokens,
         context_limit: context_limit(state),
         live: state.live.is_some(),
+        background_tasks: state
+            .live
+            .as_ref()
+            .filter(|p| p.closing.is_none())
+            .map(|p| p.tasks.clone())
+            .unwrap_or_default(),
         approvals: approvals::pending(state),
         agent_started: state.session_started || state.running.is_some(),
         exit: crate::exit::status(Path::new(&state.repo)),
@@ -841,14 +852,33 @@ pub(crate) fn check_effort(effort: Option<&str>) -> Result<Option<String>, Strin
 /// Stop the running turn: interrupt a live turn (its process is killed if
 /// the turn hasn't ended within [`live::STOP_GRACE`]), or kill a per-turn
 /// process's group. Its pending approvals are cancelled. Queued messages run
-/// next unless `clear_queue` drops them.
-pub fn stop(root: &Path, clear_queue: bool) -> Result<ChatStatus, String> {
+/// next unless `clear_queue` drops them. `background` also stops the live
+/// process's background tasks (#163) by closing it (the next message resumes
+/// the session).
+pub fn stop(root: &Path, clear_queue: bool, background: bool) -> Result<ChatStatus, String> {
     update(root, |chat| {
         let dir = chat.dir.clone();
         approvals::cancel_in(chat, None, "the turn was stopped");
         // Messages already written to the live process can't be taken back:
         // dropping them means closing the process.
         let drop_sent = clear_queue && chat.state.live.as_ref().is_some_and(|p| !p.sent.is_empty());
+        let stop_tasks = background
+            && chat
+                .state
+                .live
+                .as_ref()
+                .is_some_and(|p| !p.tasks.is_empty() && p.closing.is_none());
+        if stop_tasks && let Some(p) = &mut chat.state.live {
+            let what: Vec<String> = p.tasks.iter().map(|t| t.description.clone()).collect();
+            live::close(&dir, p, live::STOP_TASKS);
+            chat.push(
+                None,
+                None,
+                ChatEntryKind::Notice {
+                    text: format!("stopped the chat's background tasks: {}", what.join("; ")),
+                },
+            );
+        }
         if let Some(turn) = &mut chat.state.running
             && !turn.stop_requested
             && turn.live.is_some()
@@ -856,7 +886,7 @@ pub fn stop(root: &Path, clear_queue: bool) -> Result<ChatStatus, String> {
             turn.stop_requested = true;
             turn.stop_at = Some(now_ms());
             if let Some(p) = &mut chat.state.live
-                && (drop_sent || live::interrupt(&dir, p).is_err())
+                && (drop_sent || stop_tasks || live::interrupt(&dir, p).is_err())
             {
                 live::close(&dir, p, "stopped");
             }
@@ -1171,7 +1201,9 @@ fn archive_session(
     for name in ["transcript.jsonl", "session.json"] {
         read_only(&archive.join(name));
     }
-    live::discard(&chat.dir, &mut chat.state);
+    if let Some(text) = live::discard(&chat.dir, &mut chat.state) {
+        chat.push(None, None, ChatEntryKind::Notice { text });
+    }
     approvals::cancel_in(chat, None, "the session ended");
     let state = &mut chat.state;
     state.always_allow.clear();
@@ -2882,7 +2914,7 @@ warning: something on stderr
         assert_eq!(second.id, first.id + 1);
         assert!(reset(&root).is_err(), "reset is refused while a turn runs");
 
-        let status = stop(&root, false).unwrap();
+        let status = stop(&root, false, false).unwrap();
         assert_eq!(status.queued, 1, "stop keeps queued messages");
         assert_eq!(child.wait().unwrap().code(), None, "killed by a signal");
         assert_eq!(
@@ -2924,7 +2956,7 @@ warning: something on stderr
             },
         )
         .unwrap();
-        assert_eq!(stop(&root, true).unwrap().queued, 0);
+        assert_eq!(stop(&root, true, false).unwrap().queued, 0);
         let last = log(&root, None, Some(1), None).entries;
         assert!(
             matches!(&last[0].entry, ChatEntryKind::Notice { text } if text.contains("dropped 1"))

@@ -17,6 +17,13 @@
 //! - **Idle exit:** with nothing to do for [`idle_timeout`] the process is
 //!   closed; the next message starts a new one with `--resume`. It's also
 //!   closed when the model or effort changes or the session is archived.
+//! - **Background tasks** (#163): Claude Code's background Bash commands
+//!   (e.g. a dev server) run in the process's group, so closing it stops
+//!   them. The runner tracks them from the stream (`background_tasks_changed`,
+//!   `task_started`, `task_updated`, `task_notification`) and shows them in
+//!   the chat's status. They don't keep the process from idling out (the
+//!   idle timeout is long for that reason), but a close that stops one adds a
+//!   notice, unless the owner asked for it ([`STOP_TASKS`]).
 //! - **Attachments** (#104): image attachments go in the user message as
 //!   base64 `image` content blocks; other files are referenced by path.
 //! - **Writes never block** (#159): a batch is marked sent under the chat's
@@ -58,7 +65,26 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// before the process is presumed stuck (closed; the message is resent).
 const TAKE_IN_TIMEOUT: Duration = Duration::from_secs(180);
 /// The default idle timeout.
-pub const DEFAULT_IDLE_SECS: u64 = 300;
+pub const DEFAULT_IDLE_SECS: u64 = 900;
+/// Why a process is closed when the owner stops its background tasks (no
+/// notice about stopping them, the owner asked for it).
+pub(crate) const STOP_TASKS: &str = "the owner stopped its background tasks";
+
+/// A background task the live process started (#163): a Claude Code
+/// background Bash command such as a dev server, or a backgrounded agent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackgroundTask {
+    /// Claude Code's task id.
+    pub id: String,
+    /// What it runs, as Claude Code describes it.
+    #[serde(default)]
+    pub description: String,
+    /// Claude Code's task type (`local_bash`, `local_agent`, ...).
+    #[serde(default)]
+    pub task_type: String,
+    /// When Pons first saw it, unix milliseconds.
+    pub started_at: i64,
+}
 
 /// The chat's live process.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -97,6 +123,119 @@ pub struct LiveProcess {
     /// Why it's being closed, and since when (unix ms).
     #[serde(default)]
     pub closing: Option<(String, i64)>,
+    /// Its running background tasks (#163).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<BackgroundTask>,
+}
+
+/// The notice for a close that stopped background tasks, or `None` when
+/// there were none or the owner asked for it.
+pub(crate) fn tasks_stopped_notice(p: &LiveProcess) -> Option<String> {
+    let why = p.closing.as_ref().map(|(why, _)| why.as_str());
+    if p.tasks.is_empty() || why == Some(STOP_TASKS) {
+        return None;
+    }
+    let what = p
+        .tasks
+        .iter()
+        .map(|t| {
+            if t.description.trim().is_empty() {
+                t.id.clone()
+            } else {
+                agents::clip(t.description.trim(), 120)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let s = if p.tasks.len() == 1 { "" } else { "s" };
+    if why == Some(IDLE) {
+        return Some(format!(
+            "{} of silence: shutting down the chat's background service{s} ({what}). Your next message picks up the same conversation.",
+            silence(idle_timeout())
+        ));
+    }
+    let because = match why {
+        Some(why) => format!(" ({why})"),
+        None => " (its process ended)".to_owned(),
+    };
+    Some(format!(
+        "Closing the chat stopped its background task{s}{because}: {what}"
+    ))
+}
+
+/// Why an idle process is closed.
+const IDLE: &str = "idle";
+
+/// "15 minutes", "90 seconds".
+fn silence(d: Duration) -> String {
+    let secs = d.as_secs();
+    let (n, unit) = if secs >= 60 && secs.is_multiple_of(60) {
+        (secs / 60, "minute")
+    } else {
+        (secs, "second")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Track background tasks from a `system` stream line. Returns whether the
+/// set changed.
+fn track_tasks(p: &mut LiveProcess, event: &Value) -> bool {
+    if event.get("type").and_then(Value::as_str) != Some("system") {
+        return false;
+    }
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let before = p.tasks.clone();
+    let id = text(event, "task_id");
+    match event.get("subtype").and_then(Value::as_str).unwrap_or("") {
+        "background_tasks_changed" => {
+            let Some(tasks) = event.get("tasks").and_then(Value::as_array) else {
+                return false;
+            };
+            let now = now_ms();
+            p.tasks = tasks
+                .iter()
+                .filter_map(|t| {
+                    let id = text(t, "task_id");
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let started_at = before
+                        .iter()
+                        .find(|b| b.id == id)
+                        .map_or(now, |b| b.started_at);
+                    Some(BackgroundTask {
+                        description: text(t, "description"),
+                        task_type: text(t, "task_type"),
+                        started_at,
+                        id,
+                    })
+                })
+                .collect();
+        }
+        "task_started" if event["is_backgrounded"] == true && !id.is_empty() => {
+            if !p.tasks.iter().any(|t| t.id == id) {
+                p.tasks.push(BackgroundTask {
+                    description: text(event, "description"),
+                    task_type: text(event, "task_type"),
+                    started_at: now_ms(),
+                    id,
+                });
+            }
+        }
+        "task_updated" | "task_notification" if !id.is_empty() => {
+            let status = event
+                .get("patch")
+                .and_then(|patch| patch.get("status"))
+                .or_else(|| event.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !status.is_empty() && !matches!(status, "running" | "pending") {
+                p.tasks.retain(|t| t.id != id);
+            }
+        }
+        _ => return false,
+    }
+    p.tasks != before
 }
 
 /// Messages written to the live process together.
@@ -177,16 +316,22 @@ pub(crate) fn close(dir: &Path, p: &mut LiveProcess, why: &str) {
 }
 
 /// Close the live process right away (the session is being archived): the
-/// runner sees it gone and drops it.
-pub(crate) fn discard(dir: &Path, state: &mut ChatState) {
+/// runner sees it gone and drops it. Returns the notice about background
+/// tasks it stopped, if any.
+pub(crate) fn discard(dir: &Path, state: &mut ChatState) -> Option<String> {
+    let mut stopped = None;
     if let Some(mut p) = state.live.take() {
         close(dir, &mut p, "the session ended");
+        if let Some(text) = tasks_stopped_notice(&p) {
+            stopped = Some(text);
+        }
         let _ = std::fs::remove_file(fifo_path(dir, p.n));
         // Unsent marks go; their messages run in the next session.
         for m in &mut state.queue {
             m.sent = None;
         }
     }
+    stopped
 }
 
 /// How long writing a line to the live process may take before it's
@@ -541,7 +686,7 @@ fn timers(root: &Path, state: &ChatState) -> Result<(), String> {
                     } else if stuck {
                         "it didn't take in a message"
                     } else {
-                        "idle"
+                        IDLE
                     },
                 );
             }
@@ -584,7 +729,8 @@ fn follow(root: &Path, t: &mut Tail, finished: bool, emit: &dyn Fn(Value)) -> Re
 }
 
 /// One log line. `replaying`: an earlier runner already recorded it (only
-/// rebuild what the tail remembers). Returns whether a turn started or ended.
+/// rebuild what the tail remembers). Returns whether the status changed (a
+/// turn started or ended, background tasks changed).
 fn line_in(
     chat: &mut Chat,
     t: &mut Tail,
@@ -676,11 +822,17 @@ fn line_in(
     if replaying {
         return Ok(false);
     }
+    // Background tasks coming and going change the status, not the idle
+    // timer: a finished task doesn't keep the process up longer.
+    let tasks_changed = match (&event, chat.state.live.as_mut().filter(|p| p.n == t.n)) {
+        (Some(event), Some(p)) => track_tasks(p, event),
+        _ => false,
+    };
     let turn = live_turn.map(|r| r.turn);
     for k in kinds {
         chat.push(turn, Some(no), k);
     }
-    Ok(false)
+    Ok(tasks_changed)
 }
 
 /// Claude Code took in batch `uuid`: start a turn with it, or add it to the
@@ -766,6 +918,9 @@ fn exited(root: &Path, t: &mut Tail, emit: &dyn Fn(Value)) -> Result<(), String>
             .ok()
             .and_then(|c| c.trim().parse().ok());
         let closed = p.closing.as_ref().map(|(why, _)| why.clone());
+        if let Some(text) = tasks_stopped_notice(&p) {
+            chat.push(None, None, ChatEntryKind::Notice { text });
+        }
         if let Some(turn) = chat.state.running.clone().filter(|r| r.live == Some(p.n)) {
             let error = (!turn.stop_requested).then(|| match &closed {
                 Some(why) => format!("the turn's process was closed ({why})"),
@@ -1162,6 +1317,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         consumed: false,
         turns: 0,
         closing: None,
+        tasks: Vec::new(),
     });
     Ok(Started { child, _fifo: hold })
 }
@@ -1286,5 +1442,83 @@ mod tests {
         assert_eq!(content[0]["source"]["media_type"], "image/png");
         assert_eq!(content[0]["source"]["data"], "UE5H");
         assert_eq!(content[1], json!({"type": "text", "text": "look"}));
+    }
+
+    fn process() -> LiveProcess {
+        LiveProcess {
+            n: 1,
+            pid: 1,
+            started_at: 0,
+            session_id: "s".into(),
+            resumed: false,
+            model: None,
+            effort: None,
+            lines: 0,
+            cost_seen: 0.0,
+            idle_since: 0,
+            sent: Vec::new(),
+            consumed: false,
+            turns: 0,
+            closing: None,
+            tasks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn background_tasks_follow_the_stream() {
+        // Shapes from a real `claude -p --output-format stream-json` log.
+        let mut p = process();
+        let started = serde_json::json!({"type":"system","subtype":"task_started","task_id":"b1","run_id":"r","tool_use_id":"t","description":"Restart Metro","is_backgrounded":true,"task_type":"local_bash"});
+        assert!(track_tasks(&mut p, &started));
+        assert!(!track_tasks(&mut p, &started), "seen already");
+        let changed = serde_json::json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r","task_type":"local_bash","description":"Restart Metro"},{"task_id":"b2","task_type":"local_bash","description":"Watch tests"}]});
+        let first_seen = p.tasks[0].started_at;
+        assert!(track_tasks(&mut p, &changed));
+        assert_eq!(p.tasks.len(), 2);
+        assert_eq!(
+            p.tasks[0].started_at, first_seen,
+            "keeps when it was first seen"
+        );
+        let running = serde_json::json!({"type":"system","subtype":"task_updated","task_id":"b2","patch":{"status":"running"}});
+        assert!(!track_tasks(&mut p, &running));
+        let killed = serde_json::json!({"type":"system","subtype":"task_updated","task_id":"b2","patch":{"status":"killed","end_time":1}});
+        assert!(track_tasks(&mut p, &killed));
+        let stopped = serde_json::json!({"type":"system","subtype":"task_notification","task_id":"b1","status":"stopped","summary":"Restart Metro"});
+        assert!(track_tasks(&mut p, &stopped));
+        assert!(p.tasks.is_empty());
+        let foreground = serde_json::json!({"type":"system","subtype":"task_started","task_id":"a1","is_backgrounded":false});
+        assert!(!track_tasks(&mut p, &foreground));
+        assert!(!track_tasks(
+            &mut p,
+            &serde_json::json!({"type":"assistant","task_id":"x"})
+        ));
+    }
+
+    #[test]
+    fn a_close_that_stops_tasks_says_so_unless_the_owner_asked() {
+        let mut p = process();
+        p.closing = Some((IDLE.into(), 0));
+        assert_eq!(tasks_stopped_notice(&p), None, "no tasks: quiet");
+        p.tasks.push(BackgroundTask {
+            id: "b1".into(),
+            description: "Restart Metro from the main checkout".into(),
+            task_type: "local_bash".into(),
+            started_at: 0,
+        });
+        let idle = tasks_stopped_notice(&p).unwrap();
+        assert!(
+            idle.ends_with(" of silence: shutting down the chat's background service (Restart Metro from the main checkout). Your next message picks up the same conversation."),
+            "{idle}"
+        );
+        p.closing = Some(("the model changed".into(), 0));
+        assert_eq!(
+            tasks_stopped_notice(&p).unwrap(),
+            "Closing the chat stopped its background task (the model changed): Restart Metro from the main checkout"
+        );
+        p.closing = Some((STOP_TASKS.into(), 0));
+        assert_eq!(tasks_stopped_notice(&p), None);
+        assert_eq!(silence(Duration::from_secs(900)), "15 minutes");
+        assert_eq!(silence(Duration::from_secs(60)), "1 minute");
+        assert_eq!(silence(Duration::from_secs(90)), "90 seconds");
     }
 }

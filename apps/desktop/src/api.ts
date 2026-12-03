@@ -925,6 +925,16 @@ export interface ChatApproval {
   message?: string | null;
 }
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
+/** A background task the chat's live process started (#163), e.g. a dev
+ * server. It stops when the process idles out (15 minutes) or closes. */
+export interface ChatBackgroundTask {
+  id: string;
+  description: string;
+  /** Claude Code's task type: `local_bash`, `local_agent`, ... */
+  task_type: string;
+  /** Unix milliseconds. */
+  started_at: number;
+}
 export interface ChatStatus {
   repo: string;
   running: boolean;
@@ -945,6 +955,8 @@ export interface ChatStatus {
   context_limit?: number | null;
   /** A live Claude Code process is up: it takes messages mid-turn. */
   live?: boolean;
+  /** The live process's running background tasks (#163). */
+  background_tasks?: ChatBackgroundTask[];
   /** Approvals waiting for a person. */
   approvals?: ChatApproval[];
   /** Whether the agent has run in this session; false for one only opened (#128). */
@@ -1289,8 +1301,12 @@ export const api = {
     }),
   /** The system file picker (chat attachments); [] when cancelled. */
   pickFiles: (title: string | null = null) => call<string[]>("pick_files", { title }),
-  chatStop: (repo: string, clearQueue = false) =>
-    request<ChatStatus>(repo, "chat_stop", clearQueue ? { clear_queue: true } : {}),
+  /** `background` also stops the chat's background tasks (#163). */
+  chatStop: (repo: string, clearQueue = false, background = false) =>
+    request<ChatStatus>(repo, "chat_stop", {
+      ...(clearQueue ? { clear_queue: true } : {}),
+      ...(background ? { background: true } : {}),
+    }),
   /** Starts a new session; only after a confirmDialog. */
   chatReset: (repo: string) => request<ChatStatus>(repo, "chat_reset"),
   chatApprovals: (repo: string, all = false) =>

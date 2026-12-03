@@ -1024,7 +1024,8 @@ fn a_process_that_stops_reading_is_restarted_and_gets_the_message() {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    run(&["chat", "send", "first", "--wait"]);
+    // It starts a background task (#163), which the restart stops.
+    run(&["chat", "send", "first BGTASK", "--wait"]);
     let session = env.arg_after(0, "--session-id").unwrap();
 
     // The process takes in the next line, then stops reading.
@@ -1071,6 +1072,11 @@ fn a_process_that_stops_reading_is_restarted_and_gets_the_message() {
             .as_str()
             .is_some_and(|t| t.contains("stopped reading"))),
         "a notice says why it restarted"
+    );
+    assert!(
+        entries.iter().any(|e| e["text"]
+            == "Closing the chat stopped its background task (it stopped reading its input): Start Metro from the main checkout"),
+        "a notice says the restart stopped the background task"
     );
     // The fresh process got the whole image.
     let stdin = std::fs::read_to_string(env.out.join("stdin-1.jsonl")).unwrap();
@@ -1120,4 +1126,128 @@ fn per_turn_runs_reference_attachments_by_path() {
         .find(|e| e["kind"] == "user")
         .unwrap();
     assert_eq!(user["attachments"][0]["name"], "shot.png");
+}
+
+/// Whether the fake's background task (#163) is still running.
+fn bgtask_running(env: &Env) -> bool {
+    let pid = std::fs::read_to_string(env.out.join("bgtask.pid")).unwrap();
+    Command::new("kill")
+        .args(["-0", pid.trim()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn notices(env: &Env) -> Vec<String> {
+    env.entries()
+        .iter()
+        .filter(|e| e["kind"] == "notice")
+        .map(|e| e["text"].as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
+#[test]
+fn background_tasks_show_in_status_and_an_idle_exit_says_it_stopped_them() {
+    let env = Env::new();
+    env.ok(&["chat", "send", "start Metro BGTASK", "--wait"]);
+    let status = env.json(&["chat", "status"]);
+    let tasks = status["background_tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{status}");
+    assert_eq!(tasks[0]["id"], "bgtask1");
+    assert_eq!(
+        tasks[0]["description"],
+        "Start Metro from the main checkout"
+    );
+    assert_eq!(tasks[0]["task_type"], "local_bash");
+    let text = env.ok(&["chat", "status"]);
+    assert!(
+        text.contains("background (1") && text.contains("Start Metro from the main checkout"),
+        "{text}"
+    );
+    assert!(bgtask_running(&env));
+
+    // Idle exit still happens with the task running, and says so.
+    let status = env.wait_until("the idle process to exit", |s| s["live"] == false);
+    assert_eq!(status["background_tasks"], serde_json::json!([]));
+    let notices = notices(&env);
+    assert!(
+        notices.iter().any(|n| n
+            == "4 seconds of silence: shutting down the chat's background service (Start Metro from the main checkout). Your next message picks up the same conversation."),
+        "{notices:?}"
+    );
+    for _ in 0..50 {
+        if !bgtask_running(&env) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!bgtask_running(&env), "closing stops the task");
+}
+
+#[test]
+fn a_finished_background_task_leaves_the_status_and_a_quiet_idle_exit() {
+    let env = Env::new();
+    env.ok(&["chat", "send", "start BGTASK", "--wait"]);
+    assert_eq!(
+        env.json(&["chat", "status"])["background_tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    env.ok(&["chat", "send", "finish BGDONE", "--wait"]);
+    let status = env.json(&["chat", "status"]);
+    assert_eq!(
+        status["background_tasks"],
+        serde_json::json!([]),
+        "{status}"
+    );
+    assert!(!env.ok(&["chat", "status"]).contains("background ("));
+    env.wait_until("the idle process to exit", |s| s["live"] == false);
+    let notices = notices(&env);
+    assert!(
+        !notices.iter().any(|n| n.contains("background")),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn stop_background_stops_the_tasks_with_its_own_notice() {
+    let env = Env::new();
+    env.ok(&["chat", "send", "start BGTASK", "--wait"]);
+    assert!(bgtask_running(&env));
+    let stopped = env.json(&["chat", "stop", "--background"]);
+    assert_eq!(
+        stopped["background_tasks"],
+        serde_json::json!([]),
+        "{stopped}"
+    );
+    env.wait_until("the process to close", |s| s["live"] == false);
+    for _ in 0..50 {
+        if !bgtask_running(&env) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!bgtask_running(&env));
+    let notices = notices(&env);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n == "stopped the chat's background tasks: Start Metro from the main checkout"),
+        "{notices:?}"
+    );
+    assert!(
+        !notices
+            .iter()
+            .any(|n| n.contains("silence") || n.contains("Closing the chat")),
+        "{notices:?}"
+    );
+    // The next message resumes the same session.
+    env.ok(&["chat", "send", "again", "--wait"]);
+    assert_eq!(
+        env.arg_after(1, "--resume"),
+        env.arg_after(0, "--session-id")
+    );
 }

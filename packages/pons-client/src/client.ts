@@ -85,7 +85,8 @@ export interface PonsClient {
   chatOpen(repo: string, opts?: { limit?: number }): Promise<ChatOpened>;
   chatStatus(repo: string): Promise<ChatStatus>;
   chatSend(repo: string, text: string): Promise<ChatSent>;
-  chatStop(repo: string, clearQueue?: boolean): Promise<ChatStatus>;
+  /** `background` also stops the chat's background tasks (#163). */
+  chatStop(repo: string, clearQueue?: boolean, background?: boolean): Promise<ChatStatus>;
   /** Start over without a handoff (forgets the session). */
   chatReset(repo: string): Promise<ChatStatus>;
   /** End the session with a handoff: the chat writes a summary and notes, then a new session starts (#69). */

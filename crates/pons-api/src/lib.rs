@@ -66,6 +66,7 @@ pub use agents::{
 };
 pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
 pub use chat::approvals::{Approval, ApprovalAnswer, ApprovalRequest, ApprovalStatus};
+pub use chat::live::BackgroundTask;
 pub use chat::{
     AttachmentInput, ChatAttachment, ChatBriefing, ChatEnded, ChatEntry, ChatEntryKind, ChatLog,
     ChatOpened, ChatSendOptions, ChatSent, ChatSession, ChatSessionView, ChatStatus, render_entry,
@@ -405,10 +406,13 @@ pub enum Request {
     /// and what it cost so far.
     ChatStatus,
     /// Stop the main chat's running turn; `clear_queue` also drops queued
-    /// messages (otherwise they run next).
+    /// messages (otherwise they run next); `background` also stops the
+    /// chat's background tasks (e.g. a dev server it started).
     ChatStop {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         clear_queue: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        background: bool,
     },
     /// Start a new session for the main chat without settling it; the old
     /// transcript is archived as a session (see `ChatSessions`).
@@ -560,8 +564,11 @@ pub fn execute_chat(
             let _ = ensure_runner(root);
             json(&chat::status(root))
         }
-        Request::ChatStop { clear_queue } => {
-            let status = chat::stop(root, clear_queue)?;
+        Request::ChatStop {
+            clear_queue,
+            background,
+        } => {
+            let status = chat::stop(root, clear_queue, background)?;
             // The runner records the stopped turn (or a new one does, if the
             // old runner went away).
             let _ = ensure_runner(root);

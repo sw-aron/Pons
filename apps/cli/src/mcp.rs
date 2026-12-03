@@ -192,6 +192,9 @@ pub struct ChatEventsArgs {
 pub struct ChatStopArgs {
     /// true also drops queued messages (otherwise they run next).
     pub clear_queue: Option<bool>,
+    /// true also stops the chat's background tasks (e.g. a dev server it
+    /// started; see background_tasks in pons_chat_status).
+    pub background: Option<bool>,
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -2891,7 +2894,8 @@ first message is sent with pons_chat_send (status.agent_started says whether it 
     #[tool(
         description = "Whether the main chat is running a turn, what's queued, its session (number, Claude Code session, lanes it \
 created, whether it's ending), context use (context_tokens of context_limit) and cost_usd, the estimated API-equivalent cost so \
-far (not a charge on a subscription)."
+far (not a charge on a subscription), and background_tasks: the live process's running background tasks (e.g. a dev server it \
+started; they stop when the process idles out or closes)."
     )]
     async fn pons_chat_status(
         &self,
@@ -2901,7 +2905,7 @@ far (not a charge on a subscription)."
     }
 
     #[tool(
-        description = "Stop the main chat's running turn (kills its process). Queued messages run next unless clear_queue."
+        description = "Stop the main chat's running turn (kills its process). Queued messages run next unless clear_queue. background: true also stops the chat's background tasks (pons_chat_status background_tasks)."
     )]
     async fn pons_chat_stop(
         &self,
@@ -2914,6 +2918,7 @@ far (not a charge on a subscription)."
             args.repo,
             Request::ChatStop {
                 clear_queue: args.clear_queue.unwrap_or(false),
+                background: args.background.unwrap_or(false),
             },
         )
         .await
