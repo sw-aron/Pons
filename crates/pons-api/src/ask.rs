@@ -228,6 +228,7 @@ fn run_with_timeout(
     let mut command = Command::new(program);
     command.args(args).current_dir(dir);
     crate::agents::guard_api_billing(&mut command);
+    crate::agent_guard::check_command(&command, std::ffi::OsStr::new(program))?;
     run_command_with_timeout(command, timeout)
 }
 

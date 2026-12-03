@@ -1625,6 +1625,11 @@ pub(crate) fn claude_args(root: &Path, turn: &RunningTurn) -> Vec<String> {
     args
 }
 
+/// `$PONS_CLAUDE`, else `claude`.
+pub(crate) fn claude_program() -> std::ffi::OsString {
+    std::env::var_os("PONS_CLAUDE").unwrap_or_else(|| "claude".into())
+}
+
 /// Start `claude` (or `$PONS_CLAUDE`) for a turn in the background, writing
 /// to the turn's log.
 /// Returns the wrapper's pid (its own process group).
@@ -1645,7 +1650,7 @@ fn spawn_turn(root: &Path, dir: &Path, turn: &RunningTurn, prompt: &str) -> Resu
             "\"$@\" < \"$PONS_CHAT_PROMPT\"; echo $? > \"$PONS_AGENT_EXIT.tmp\" && mv \"$PONS_AGENT_EXIT.tmp\" \"$PONS_AGENT_EXIT\"",
         )
         .arg("sh")
-        .arg(std::env::var_os("PONS_CLAUDE").unwrap_or_else(|| "claude".into()))
+        .arg(claude_program())
         .args(claude_args(root, turn))
         .current_dir(root)
         .env("PONS_CHAT_PROMPT", &prompt_file)
@@ -1661,6 +1666,7 @@ fn spawn_turn(root: &Path, dir: &Path, turn: &RunningTurn, prompt: &str) -> Resu
         .stderr(err);
     approvals::claude_env(&mut command);
     agents::guard_api_billing(&mut command);
+    crate::agent_guard::check_command(&command, &claude_program())?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;

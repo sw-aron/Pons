@@ -984,7 +984,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
             "exec 3<>\"$PONS_CHAT_FIFO\"; \"$@\" < \"$PONS_CHAT_FIFO\" 3<&-; echo $? > \"$PONS_AGENT_EXIT.tmp\" && mv \"$PONS_AGENT_EXIT.tmp\" \"$PONS_AGENT_EXIT\"",
         )
         .arg("sh")
-        .arg(std::env::var_os("PONS_CLAUDE").unwrap_or_else(|| "claude".into()))
+        .arg(super::claude_program())
         .args(claude_args(root, &turn))
         .current_dir(root)
         .env("PONS_CHAT_FIFO", &fifo)
@@ -998,6 +998,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         .stderr(err);
     approvals::claude_env(&mut command);
     agents::guard_api_billing(&mut command);
+    crate::agent_guard::check_command(&command, &super::claude_program())?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;

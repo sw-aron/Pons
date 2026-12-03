@@ -19,7 +19,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn pons_cmd(dir: &Path, home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pons"));
+    let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
     cmd.current_dir(dir)
         .env("PONS_DAEMON", "off")
         .env("PONS_HOME", home)
@@ -180,6 +180,7 @@ async fn watcher_derives_notifications_from_a_repo() {
     let root = tmp.path().join("repo");
     // The watcher runs in this process; it's the only test here that does.
     unsafe {
+        pons_testkit::isolate_process();
         std::env::set_var("PONS_HOME", &home);
         std::env::set_var("PONS_DAEMON", "off");
         std::env::remove_var("PONS_ACTOR");

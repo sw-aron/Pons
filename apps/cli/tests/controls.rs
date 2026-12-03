@@ -47,7 +47,7 @@ impl Repo {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_pons"))
+        pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
             .args(args)
             .current_dir(&self.root)
             .env("PONS_DAEMON", "off")

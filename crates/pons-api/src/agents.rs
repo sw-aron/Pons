@@ -680,6 +680,7 @@ pub(crate) fn spawn_with(
         crate::chat::approvals::claude_env(&mut command);
     }
     guard_api_billing(&mut command);
+    crate::agent_guard::check_command(&command, std::ffi::OsStr::new(&argv[0]))?;
     let child = command
         .spawn()
         .map_err(|e| format!("could not start {}: {e}", spec.agent))?;

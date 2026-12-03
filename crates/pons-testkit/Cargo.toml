@@ -1,0 +1,10 @@
+[package]
+name = "pons-testkit"
+description = "Test support: isolated homes and fake agent CLIs, so no test runs a real claude or codex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

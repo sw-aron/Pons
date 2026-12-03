@@ -24,4 +24,5 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 
 [dev-dependencies]
+pons-testkit.workspace = true
 tempfile.workspace = true

@@ -97,6 +97,8 @@ async fn remote_transport_authenticates_and_enforces_scopes() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     // SAFETY: the only test in this binary, and nothing else runs yet.
+    unsafe { pons_testkit::isolate_process() };
+    // SAFETY: as above.
     unsafe { std::env::set_var("PONS_HOME", &home) };
     let root = fixture(tmp.path(), "repo").await;
     let unregistered = fixture(tmp.path(), "other").await;
@@ -117,17 +119,18 @@ async fn remote_transport_authenticates_and_enforces_scopes() {
     }
 
     let socket = tmp.path().join("ponsd.sock");
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--http")
-        .arg("127.0.0.1:0")
-        .env("PONS_HOME", &home)
-        .env("PONS_NOTIFY_INTERVAL_MS", "100")
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("start ponsd");
+    let mut child =
+        tokio::process::Command::from(pons_testkit::command(env!("CARGO_BIN_EXE_ponsd")))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--http")
+            .arg("127.0.0.1:0")
+            .env("PONS_HOME", &home)
+            .env("PONS_NOTIFY_INTERVAL_MS", "100")
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start ponsd");
     let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
     let addr = tokio::time::timeout(Duration::from_secs(15), async {
         while let Some(line) = log.next_line().await.unwrap() {

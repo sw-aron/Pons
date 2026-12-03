@@ -70,7 +70,7 @@ impl Env {
         let env = Env {
             home: tmp.path().join("home"),
             socket: tmp.path().join("no-daemon.sock"),
-            path: format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            path: format!("{}:{}", bin.display(), pons_testkit::base_path()),
             root,
             out,
             _tmp: tmp,
@@ -80,13 +80,16 @@ impl Env {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pons"));
+        let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
         cmd.current_dir(&self.root)
             .env("PONS_DAEMON", "off")
             .env("PONS_SOCKET", &self.socket)
             .env("PONS_HOME", &self.home)
             .env("PATH", &self.path)
             .env("FAKE_OUT", &self.out)
+            // This test checks what's detected: only the fakes above, since
+            // the testkit's guard refuses any real CLI.
+            .env("PONS_AGENT_DETECT", "on")
             .env_remove("PONS_THREAD")
             .env_remove("PONS_ACTOR");
         cmd

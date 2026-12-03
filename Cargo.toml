@@ -4,6 +4,7 @@ members = [
     "crates/pons-core",
     "crates/pons-engine",
     "crates/pons-api",
+    "crates/pons-testkit",
     "apps/cli",
     "apps/daemon",
     "apps/desktop/src-tauri",
@@ -20,6 +21,7 @@ rust-version = "1.97.1"
 pons-core = { path = "crates/pons-core" }
 pons-engine = { path = "crates/pons-engine" }
 pons-api = { path = "crates/pons-api" }
+pons-testkit = { path = "crates/pons-testkit" }
 
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive", "env"] }

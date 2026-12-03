@@ -4348,6 +4348,7 @@ dependencies = [
  "pons-api",
  "pons-core",
  "pons-engine",
+ "pons-testkit",
  "rmcp",
  "schemars 1.2.3",
  "serde",
@@ -4385,6 +4386,7 @@ dependencies = [
  "pons-api",
  "pons-core",
  "pons-engine",
+ "pons-testkit",
  "ring",
  "serde",
  "serde_json",
@@ -4428,6 +4430,10 @@ dependencies = [
  "tokio",
  "toml",
 ]
+
+[[package]]
+name = "pons-testkit"
+version = "0.2.3"
 
 [[package]]
 name = "portable-atomic"

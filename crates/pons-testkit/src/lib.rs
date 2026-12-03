@@ -1,0 +1,284 @@
+//! Test support shared by every integration test (#111): no test may ever
+//! run a real `claude`, `codex` or `gh`, or touch the developer's home.
+//!
+//! [`isolate`] prepares a `Command` for a `pons`/`ponsd` under test:
+//!
+//! - `PATH` gets [`fake_bin`] (fakes for `claude`, `codex` and `gh` that log
+//!   the call and fail) ahead of the system directories, but behind any
+//!   directory of the test's own fakes (anything under the temp dir), so a
+//!   test that installs its own fake still gets it;
+//! - `HOME` points at an isolated home (with a git identity) unless the test
+//!   set one, and `PONS_HOME` at a scratch one unless the test set one;
+//! - `PONS_AGENT_DETECT=off` unless the test set it (opt in by setting it);
+//! - `PONS_TEST_FORBID_REAL_AGENTS=1`, which makes Pons itself refuse to
+//!   start an agent CLI that isn't under the temp dir (see
+//!   `pons_api::agent_guard`).
+//!
+//! [`isolate_process`] does the same to the test process's own environment,
+//! for the one-test-per-file tests that call `pons-api` in process.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+/// Mirrors `pons_api::agent_guard::FORBID_ENV`.
+pub const FORBID_ENV: &str = "PONS_TEST_FORBID_REAL_AGENTS";
+/// Set by [`isolate_process`]: the process env is already isolated.
+const PROCESS_MARK: &str = "PONS_TESTKIT_PROCESS";
+
+/// The CLIs no test may run for real.
+pub const FAKED: [&str; 3] = ["claude", "codex", "gh"];
+
+fn base() -> &'static Path {
+    static BASE: OnceLock<PathBuf> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".to_owned());
+        let dir = std::env::temp_dir().join(format!("pons-testkit-{user}"));
+        std::fs::create_dir_all(&dir).expect("creating the test kit dir");
+        dir
+    })
+}
+
+/// Write `contents` to `path` atomically (shared by concurrent test
+/// processes), skipping it when it's already there.
+fn install(path: &Path, contents: &str, mode: u32) {
+    if std::fs::read_to_string(path).is_ok_and(|c| c == contents) {
+        return;
+    }
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&tmp, contents).expect("writing a test kit file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+            .expect("chmod a test kit file");
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    std::fs::rename(&tmp, path).expect("installing a test kit file");
+}
+
+/// The log the failing fakes append to (`<name> <args>` per call), unless
+/// `$PONS_TESTKIT_LOG` names another.
+pub fn calls_log() -> PathBuf {
+    base().join("calls.log")
+}
+
+fn fake_script(name: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+# pons-testkit: stands in for a real `{name}`, which no test may run (#111).
+printf '%s\n' "{name} $*" >> "${{PONS_TESTKIT_LOG:-{log}}}" 2>/dev/null
+echo "pons-testkit: a test tried to run {name}; install a fake {name} ahead of $(dirname "$0") on PATH" >&2
+exit 97
+"#,
+        log = calls_log().display()
+    )
+}
+
+/// The directory of failing fakes for [`FAKED`].
+pub fn fake_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let bin = base().join("fake-bin");
+        std::fs::create_dir_all(&bin).expect("creating the fake bin dir");
+        for name in FAKED {
+            install(&bin.join(name), &fake_script(name), 0o755);
+        }
+        bin
+    })
+}
+
+/// An isolated `$HOME` with a git identity, shared by tests that don't set
+/// their own.
+pub fn home() -> &'static Path {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = base().join("home");
+        std::fs::create_dir_all(&home).expect("creating the test home");
+        install(
+            &home.join(".gitconfig"),
+            "[user]\n\tname = Pons Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n",
+            0o644,
+        );
+        home
+    })
+}
+
+/// The scratch `$PONS_HOME` for tests that don't set their own.
+pub fn pons_home() -> PathBuf {
+    let dir = base().join("pons-home");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `path` with [`fake_bin`] inserted before its first directory that isn't
+/// under the temp dir (the test's own fakes stay ahead of it). Unchanged if
+/// the fakes are already on it: whoever put them there chose the order.
+fn with_fakes(path: &OsStr) -> String {
+    let fakes = canonical(fake_bin());
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    if dirs.iter().any(|d| canonical(d) == fakes) {
+        return path.to_string_lossy().into_owned();
+    }
+    let tmp = std::env::temp_dir();
+    let tmp_canonical = canonical(&tmp);
+    // Compare both spellings: a dir that doesn't exist yet can't be
+    // canonicalized, and the temp dir itself often sits behind a symlink
+    // (`/var` -> `/private/var` on macOS).
+    let under_tmp = |d: &PathBuf| d.starts_with(&tmp) || canonical(d).starts_with(&tmp_canonical);
+    let at = dirs
+        .iter()
+        .position(|d| d.as_os_str().is_empty() || !under_tmp(d))
+        .unwrap_or(dirs.len());
+    join(
+        dirs[..at]
+            .iter()
+            .chain([&fake_bin().to_path_buf()])
+            .chain(&dirs[at..]),
+    )
+}
+
+fn join<'a>(dirs: impl IntoIterator<Item = &'a PathBuf>) -> String {
+    std::env::join_paths(dirs)
+        .expect("joining PATH")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `dirs` (the test's own fakes, wherever they are), then [`fake_bin`], then
+/// the inherited PATH.
+pub fn path_with(dirs: &[&Path]) -> String {
+    let fakes = canonical(fake_bin());
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let mut all: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
+    all.push(fake_bin().to_path_buf());
+    all.extend(std::env::split_paths(&inherited).filter(|d| canonical(d) != fakes));
+    join(&all)
+}
+
+/// The PATH for a test that installs no fakes of its own.
+pub fn base_path() -> String {
+    path_with(&[])
+}
+
+fn explicit(cmd: &Command, key: &str) -> Option<Option<OsString>> {
+    cmd.get_envs()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.map(OsStr::to_os_string))
+}
+
+fn process_isolated() -> bool {
+    std::env::var_os(PROCESS_MARK).is_some()
+}
+
+/// Isolate `cmd` (see the crate docs). Settings the test made on `cmd`
+/// win, except that `PATH` always gets the fakes.
+pub fn isolate(cmd: &mut Command) -> &mut Command {
+    let path = match explicit(cmd, "PATH") {
+        Some(Some(p)) => p,
+        _ => std::env::var_os("PATH").unwrap_or_default(),
+    };
+    cmd.env("PATH", with_fakes(&path));
+    if explicit(cmd, "HOME").is_none() {
+        cmd.env("HOME", home());
+    }
+    if explicit(cmd, "PONS_HOME").is_none() && !process_isolated() {
+        cmd.env("PONS_HOME", pons_home());
+    }
+    if explicit(cmd, "PONS_AGENT_DETECT").is_none() && !process_isolated() {
+        cmd.env("PONS_AGENT_DETECT", "off");
+    }
+    if explicit(cmd, FORBID_ENV).is_none() {
+        cmd.env(FORBID_ENV, "1");
+    }
+    cmd
+}
+
+/// A `Command` for `program`, already [`isolate`]d.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    isolate(&mut cmd);
+    cmd
+}
+
+/// Isolate the test process's own environment, for tests that call
+/// `pons-api` in process (and spawn children that inherit it). Call it
+/// first; set your own `PONS_HOME` (and `PONS_AGENT_DETECT`, to opt in to
+/// detection) after it.
+///
+/// # Safety
+///
+/// Like `std::env::set_var`: no other thread may read or write the
+/// environment meanwhile. Call it at the start of a one-test-per-file test.
+pub unsafe fn isolate_process() {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // SAFETY: the caller guarantees no concurrent env access.
+    unsafe {
+        std::env::set_var("PATH", with_fakes(&path));
+        std::env::set_var("HOME", home());
+        std::env::set_var("PONS_HOME", pons_home());
+        std::env::set_var("PONS_AGENT_DETECT", "off");
+        std::env::set_var(FORBID_ENV, "1");
+        std::env::set_var(PROCESS_MARK, "1");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fakes_go_behind_test_dirs_and_ahead_of_the_system() {
+        let tmp = std::env::temp_dir().join("pons-testkit-unit-own-bin");
+        let path = std::env::join_paths([tmp.as_path(), Path::new("/usr/bin")]).unwrap();
+        let got: Vec<PathBuf> = std::env::split_paths(&with_fakes(&path)).collect();
+        assert_eq!(got, vec![tmp, fake_bin().to_path_buf(), "/usr/bin".into()]);
+        // Already there: left alone.
+        let once = with_fakes(&path);
+        assert_eq!(with_fakes(OsStr::new(&once)), once);
+        // path_with keeps the given dirs first, even outside the temp dir.
+        let got: Vec<PathBuf> =
+            std::env::split_paths(&path_with(&[Path::new("/opt/own")])).collect();
+        assert_eq!(
+            got[..2],
+            [PathBuf::from("/opt/own"), fake_bin().to_path_buf()]
+        );
+    }
+
+    #[test]
+    fn a_faked_cli_fails_and_is_logged() {
+        let log =
+            std::env::temp_dir().join(format!("pons-testkit-unit-{}.log", std::process::id()));
+        let out = Command::new(fake_bin().join("codex"))
+            .arg("exec")
+            .env("PONS_TESTKIT_LOG", &log)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(97));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("tried to run codex"));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "codex exec\n");
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[test]
+    fn isolate_keeps_what_the_test_set() {
+        let mut cmd = Command::new("true");
+        cmd.env("HOME", "/somewhere").env("PONS_AGENT_DETECT", "on");
+        isolate(&mut cmd);
+        assert_eq!(explicit(&cmd, "HOME"), Some(Some("/somewhere".into())));
+        assert_eq!(explicit(&cmd, "PONS_AGENT_DETECT"), Some(Some("on".into())));
+        assert_eq!(explicit(&cmd, FORBID_ENV), Some(Some("1".into())));
+        let path = explicit(&cmd, "PATH").unwrap().unwrap();
+        assert!(std::env::split_paths(&path).any(|d| d == fake_bin()));
+    }
+}

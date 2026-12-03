@@ -17,7 +17,7 @@ fn ponsd(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> tokio::process::Child {
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"));
+    let mut cmd = tokio::process::Command::from(pons_testkit::command(env!("CARGO_BIN_EXE_ponsd")));
     cmd.arg("--socket")
         .arg(socket)
         .args(args)

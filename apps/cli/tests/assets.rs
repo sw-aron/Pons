@@ -32,7 +32,7 @@ impl Env {
     }
 
     fn cmd(&self, dir: &Path) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pons"));
+        let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
         cmd.current_dir(dir)
             .env("HOME", &self.home)
             .env("PONS_HOME", &self.pons_home)

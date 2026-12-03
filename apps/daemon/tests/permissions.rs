@@ -126,10 +126,9 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     // SAFETY: the only test in this binary, and nothing else runs yet.
-    unsafe { std::env::set_var("PONS_HOME", &home) };
-    // agent_options must never run the real `claude` or `codex` CLIs.
+    unsafe { pons_testkit::isolate_process() };
     // SAFETY: as above.
-    unsafe { std::env::set_var("PONS_AGENT_DETECT", "off") };
+    unsafe { std::env::set_var("PONS_HOME", &home) };
     let root = fixture(tmp.path(), "repo").await;
     let other = fixture(tmp.path(), "other").await;
     pons_core::registry::add(&root, None).unwrap();
@@ -165,16 +164,17 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
     .unwrap();
 
     let socket = tmp.path().join("ponsd.sock");
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--http")
-        .arg("127.0.0.1:0")
-        .env("PONS_HOME", &home)
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("start ponsd");
+    let mut child =
+        tokio::process::Command::from(pons_testkit::command(env!("CARGO_BIN_EXE_ponsd")))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--http")
+            .arg("127.0.0.1:0")
+            .env("PONS_HOME", &home)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start ponsd");
     let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
     let addr = tokio::time::timeout(Duration::from_secs(15), async {
         while let Some(line) = log.next_line().await.unwrap() {

@@ -151,9 +151,10 @@ async fn pons_events_wake_the_main_chat() {
     std::fs::create_dir_all(&out).unwrap();
     script(&chat_bin, CHAT_CLAUDE);
     script(&agent_bin, AGENT_CLAUDE);
-    let path = std::env::var("PATH").unwrap();
+    let path = pons_testkit::base_path();
     // SAFETY: the only test in this binary, and nothing else runs yet.
     unsafe {
+        pons_testkit::isolate_process();
         std::env::set_var("PONS_HOME", &home);
         std::env::set_var("PONS_SOCKET", &socket);
         std::env::set_var("PONS_DAEMON", "require");
@@ -176,7 +177,8 @@ async fn pons_events_wake_the_main_chat() {
     pons_core::permissions::set_role(&Principal::Token("phone".into()), Role::Contributor, None)
         .unwrap();
 
-    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"));
+    let mut daemon =
+        tokio::process::Command::from(pons_testkit::command(env!("CARGO_BIN_EXE_ponsd")));
     daemon
         .arg("--socket")
         .arg(&socket)
