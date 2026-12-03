@@ -18,7 +18,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn pons_cmd(dir: &Path, socket: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pons"));
+    let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
     cmd.current_dir(dir)
         .env("PONS_DAEMON", "off")
         .env("PONS_HOME", std::env::temp_dir().join("pons-test-home"))

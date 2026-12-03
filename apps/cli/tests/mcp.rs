@@ -22,7 +22,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn pons(dir: &Path, socket: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_pons"))
+    let out = pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
         .args(args)
         .current_dir(dir)
         .env("PONS_DAEMON", "off")
@@ -94,7 +94,7 @@ fn agent_workflow_over_mcp() {
     git(&root, &["commit", "--quiet", "-m", "initial"]);
     pons(&root, &socket, &["init", "--lanes-dir", "../lanes"]);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pons"))
+    let mut child = pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
         .arg("mcp")
         .current_dir(&root)
         .env("PONS_DAEMON", "off")
@@ -425,7 +425,7 @@ fn cli_checks_and_why() {
     pons(&root, &socket, &["init", "--lanes-dir", "../lanes"]);
 
     let run = |dir: &Path, args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_pons"))
+        pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
             .args(args)
             .current_dir(dir)
             .env("PONS_DAEMON", "off")
@@ -518,9 +518,9 @@ fn agents_run_in_their_own_lane() {
     git(&root, &["add", "."]);
     git(&root, &["commit", "--quiet", "-m", "initial"]);
 
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let path = format!("{}:{}", bin.display(), pons_testkit::base_path());
     let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_pons"))
+        let out = pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
             .args(args)
             .current_dir(&root)
             .env("PONS_DAEMON", "off")
@@ -591,7 +591,7 @@ fn lane_previews_over_mcp() {
     git(&root, &["commit", "--quiet", "-m", "initial"]);
     pons(&root, &socket, &["init", "--lanes-dir", "../lanes"]);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pons"))
+    let mut child = pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
         .arg("mcp")
         .current_dir(&root)
         .env("PONS_DAEMON", "off")

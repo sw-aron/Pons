@@ -77,7 +77,7 @@ impl Env {
         git(&root, &["add", "."]);
         git(&root, &["commit", "--quiet", "-m", "initial"]);
         let env = Env {
-            path: format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            path: format!("{}:{}", bin.display(), pons_testkit::base_path()),
             root,
             out,
             tmp,
@@ -95,7 +95,7 @@ impl Env {
     }
 
     fn command(&self, args: &[&str], extra: &[(&str, &str)]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pons"));
+        let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
         cmd.args(args)
             .current_dir(&self.root)
             .env("PONS_DAEMON", "off")

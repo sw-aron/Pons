@@ -72,7 +72,7 @@ impl Env {
         let env = Env {
             socket: tmp.path().join("no-daemon.sock"),
             home: tmp.path().join("home"),
-            path: format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            path: format!("{}:{}", bin.display(), pons_testkit::base_path()),
             root,
             out,
             _tmp: tmp,
@@ -82,7 +82,7 @@ impl Env {
     }
 
     fn run(&self, dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pons"));
+        let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
         cmd.args(args)
             .current_dir(dir)
             .env("PONS_DAEMON", "off")

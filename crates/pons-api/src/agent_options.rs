@@ -138,7 +138,9 @@ pub fn detect() -> Vec<SubscriptionStatus> {
     SUBSCRIPTIONS
         .iter()
         .map(|name| {
-            let path = which(name);
+            // Under the test guard (#111) a real CLI counts as not installed.
+            let path = which(name)
+                .filter(|p| crate::agent_guard::check(p.as_os_str(), None, None).is_ok());
             let mut status = SubscriptionStatus {
                 name: (*name).to_owned(),
                 installed: path.is_some(),

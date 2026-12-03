@@ -36,18 +36,19 @@ impl Daemon {
     }
 
     async fn start_with(socket: &Path, debounce_ms: u64, envs: &[(&str, &str)]) -> Self {
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"))
-            // Never read the user's ~/.pons (registry, remote.toml).
-            .env("PONS_HOME", socket.parent().unwrap().join("pons-home"))
-            .envs(envs.iter().copied())
-            .arg("--socket")
-            .arg(socket)
-            .arg("--debounce-ms")
-            .arg(debounce_ms.to_string())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("start ponsd");
+        let mut child =
+            tokio::process::Command::from(pons_testkit::command(env!("CARGO_BIN_EXE_ponsd")))
+                // Never read the user's ~/.pons (registry, remote.toml).
+                .env("PONS_HOME", socket.parent().unwrap().join("pons-home"))
+                .envs(envs.iter().copied())
+                .arg("--socket")
+                .arg(socket)
+                .arg("--debounce-ms")
+                .arg(debounce_ms.to_string())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("start ponsd");
         let log = BufReader::new(child.stderr.take().unwrap()).lines();
         let mut daemon = Self {
             child,
@@ -186,7 +187,7 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
     assert_eq!(lanes.as_array().unwrap().len(), 1);
 
     // A second daemon refuses to take over the same socket.
-    let second = Command::new(env!("CARGO_BIN_EXE_ponsd"))
+    let second = pons_testkit::command(env!("CARGO_BIN_EXE_ponsd"))
         .env("PONS_HOME", socket.parent().unwrap().join("pons-home"))
         .arg("--socket")
         .arg(&socket)

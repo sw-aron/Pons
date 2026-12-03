@@ -263,13 +263,30 @@ pub fn owner_of(path: &Path, bundled_dir: Option<&Path>) -> Owner {
 
 /// `<binary> --version`, e.g. `0.2.1` (None if it doesn't run).
 pub fn binary_version(binary: &Path) -> Option<String> {
-    let out = Command::new(binary).arg("--version").output().ok()?;
+    let out = output_retrying_busy(Command::new(binary).arg("--version")).ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let (a, b, c) = parse_version(text.trim())?;
     Some(format!("{a}.{b}.{c}"))
+}
+
+/// `command.output()`, retried a few times on ETXTBSY ("text file busy").
+/// A freshly written script can't be executed while any process still holds
+/// a write fd to it, and a thread forking (another test, a daemon spawning
+/// work) briefly copies that fd into its child until the child execs.
+pub fn output_retrying_busy(command: &mut Command) -> std::io::Result<std::process::Output> {
+    let mut tries = 0;
+    loop {
+        match command.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25 * tries));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// The bundled binaries in `dir`, if both are there.

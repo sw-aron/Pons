@@ -66,6 +66,8 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     // SAFETY: the only test in this binary, and nothing else runs yet.
+    unsafe { pons_testkit::isolate_process() };
+    // SAFETY: as above.
     unsafe { std::env::set_var("PONS_HOME", &home) };
     let root = tmp.path().join("repo");
     std::fs::create_dir(&root).unwrap();
@@ -87,7 +89,7 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
         .unwrap();
 
     let socket = tmp.path().join("ponsd.sock");
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"));
+    let mut cmd = tokio::process::Command::from(pons_testkit::command(env!("CARGO_BIN_EXE_ponsd")));
     cmd.arg("--socket")
         .arg(&socket)
         .arg("--http")

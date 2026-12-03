@@ -142,12 +142,8 @@ struct Env {
 
 impl Env {
     fn pons(&self, args: &[&str]) -> Output {
-        let path = format!(
-            "{}:{}",
-            self.bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        Command::new(env!("CARGO_BIN_EXE_pons"))
+        let path = format!("{}:{}", self.bin.display(), pons_testkit::base_path());
+        pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
             .current_dir(&self.root)
             .args(args)
             .env("PATH", path)
@@ -488,7 +484,7 @@ fn pr_mode_closes_through_the_pull_request() {
 #[test]
 fn issue_sync_needs_gh() {
     let env = setup();
-    let out = Command::new(env!("CARGO_BIN_EXE_pons"))
+    let out = pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
         .current_dir(&env.root)
         .args(["issue", "sync"])
         .env("PONS_DAEMON", "off")

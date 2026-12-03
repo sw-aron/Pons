@@ -12,6 +12,7 @@
 
 mod accounts;
 mod agent_chat;
+pub mod agent_guard;
 mod agent_options;
 mod agent_queue;
 mod agents;

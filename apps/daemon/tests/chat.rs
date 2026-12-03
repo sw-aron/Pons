@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
-/// The CLI tests' fake `claude` (live stream-json mode; SLOW waits 30s).
+/// The CLI tests' fake `claude` (live stream-json mode; SLOW waits
+/// `$FAKE_SLOW_SECS`).
 const FAKE_CLAUDE: &str = include_str!("../../cli/tests/fixtures/fake_claude.sh");
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -43,13 +44,19 @@ struct Setup {
 impl Setup {
     /// Start ponsd; returns it and its HTTP address when `http` is set.
     async fn ponsd(&self, http: bool) -> (tokio::process::Child, Option<String>) {
-        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_ponsd"));
+        let mut cmd =
+            tokio::process::Command::from(pons_testkit::command(env!("CARGO_BIN_EXE_ponsd")));
         cmd.arg("--socket")
             .arg(&self.socket)
             .env("PONS_HOME", &self.home)
             .env("PATH", &self.path)
             .env("FAKE_OUT", &self.out)
-            .env("PONS_CHAT_IDLE_SECS", "20")
+            // Generous on purpose: the slow turn must still be running when
+            // the test kills and restarts ponsd and then stops it, and the
+            // live process must not idle out between steps, however loaded
+            // the machine is. The test ends both itself.
+            .env("FAKE_SLOW_SECS", "600")
+            .env("PONS_CHAT_IDLE_SECS", "600")
             .env_remove("PONS_CHAT_LIVE")
             .env_remove("PONS_CLAUDE")
             .stderr(Stdio::piped())
@@ -59,7 +66,7 @@ impl Setup {
         }
         let mut child = cmd.spawn().expect("start ponsd");
         let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-        let addr = tokio::time::timeout(Duration::from_secs(15), async {
+        let addr = tokio::time::timeout(Duration::from_secs(120), async {
             let mut addr = None;
             while let Some(line) = log.next_line().await.unwrap() {
                 if let Some(a) = line.split("remote: listening on http://").nth(1) {
@@ -119,7 +126,7 @@ async fn wait_for_entry(
     what: &str,
     done: impl Fn(&Value) -> bool,
 ) {
-    for _ in 0..150 {
+    for _ in 0..1200 {
         let log = client
             .call(
                 root,
@@ -144,6 +151,8 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     // SAFETY: the only test in this binary, and nothing else runs yet.
+    unsafe { pons_testkit::isolate_process() };
+    // SAFETY: as above.
     unsafe { std::env::set_var("PONS_HOME", &home) };
     let root = tmp.path().join("repo");
     std::fs::create_dir(&root).unwrap();
@@ -175,7 +184,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
         home,
         socket: tmp.path().join("ponsd.sock"),
         out,
-        path: format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        path: format!("{}:{}", bin.display(), pons_testkit::base_path()),
     };
 
     let (mut daemon, addr) = setup.ponsd(true).await;
@@ -223,7 +232,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
     // The turn streams as chat events.
     let mut kinds = Vec::new();
     let mut statuses = 0;
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         while let Some(line) = events.next_line().await.unwrap() {
             let Some(data) = line.strip_prefix("data: ") else {
                 continue;
@@ -309,7 +318,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
     // The new runner adopts the live process and catches up on its output;
     // on a slow machine that can take a moment after startup.
     let mut status = client.call(&root, Request::ChatStatus).await.unwrap();
-    for _ in 0..100 {
+    for _ in 0..1200 {
         if status["running"] == true {
             break;
         }
@@ -377,7 +386,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
     // The turn_end entry can be visible a moment before the runner saves
     // the turn count, so wait for the status to settle.
     let mut status = client.call(&root, Request::ChatStatus).await.unwrap();
-    for _ in 0..100 {
+    for _ in 0..1200 {
         if status["running"] == false && status["turns"] == 3 {
             break;
         }

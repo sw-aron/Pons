@@ -21,7 +21,9 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// Stand-in for Claude Code (the prompt is the last argument). Writes
 /// `args-<n>.txt`, `prompt-<n>.txt` and `cwd-<n>.txt` to `$FAKE_OUT`, and
-/// `done-<n>` when it ends. A prompt containing SLOW takes 3 seconds; FAIL
+/// `done-<n>` when it ends. A prompt containing SLOW waits until the test
+/// calls [`Env::release`] (at most 120 seconds), so a step can't finish before
+/// the test has queued work behind it however loaded the machine is; FAIL
 /// reports an error and exits 1.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 for last; do :; done
@@ -37,7 +39,10 @@ for a; do
   prev="$a"
 done
 echo '{"type":"system","subtype":"init","session_id":"'"$session"'","model":"claude-fake"}'
-case "$last" in *SLOW*) sleep 3;; esac
+case "$last" in *SLOW*)
+  i=0
+  while [ ! -e "$FAKE_OUT/release" ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i+1)); done;;
+esac
 case "$last" in *FAIL*)
   echo '{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":10,"num_turns":1,"result":"it broke","session_id":"'"$session"'","total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1}}'
   touch "$FAKE_OUT/done-$n"
@@ -84,7 +89,7 @@ impl Env {
         let env = Env {
             socket: tmp.path().join("no-daemon.sock"),
             home: tmp.path().join("home"),
-            path: format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            path: format!("{}:{}", bin.display(), pons_testkit::base_path()),
             root,
             out,
             _tmp: tmp,
@@ -94,7 +99,7 @@ impl Env {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pons"));
+        let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
         cmd.current_dir(&self.root)
             .env("PONS_DAEMON", "off")
             .env("PONS_SOCKET", &self.socket)
@@ -144,10 +149,15 @@ impl Env {
             .count()
     }
 
+    /// Let SLOW runs finish.
+    fn release(&self) {
+        std::fs::write(self.out.join("release"), "").unwrap();
+    }
+
     /// Wait (without reading the lane, so only the worker advances it)
     /// until `n` fake runs have ended.
     fn wait_done(&self, n: usize) {
-        for _ in 0..300 {
+        for _ in 0..1200 {
             if self.count("done-") >= n {
                 return;
             }
@@ -158,7 +168,7 @@ impl Env {
 
     /// Poll the lane's queue until `f` holds.
     fn queue_until(&self, lane: &str, f: impl Fn(&Value) -> bool) -> Value {
-        for _ in 0..300 {
+        for _ in 0..1200 {
             let q = self.json(&["agent", "queue", lane]);
             if f(&q) {
                 return q;
@@ -227,6 +237,8 @@ fn queued_agents_run_in_order_after_follow_ups() {
             .success()
     );
 
+    env.release();
+
     // Nobody reads the lane: the worker runs coder, its follow-up, tester,
     // reviewer, in that order, in the same lane.
     env.wait_done(4);
@@ -285,6 +297,7 @@ fn a_failed_step_pauses_the_queue_until_resumed() {
         "agent", "start", "f", "-t", "test it", "--queue", "--role", "tester",
     ]);
     assert_eq!(queued["queued"], true, "{queued}");
+    env.release();
     env.wait_done(1);
     let q = env.queue_until("f", |q| !q["paused"].is_null());
     let reason = q["paused"]["reason"].as_str().unwrap();
@@ -335,6 +348,7 @@ fn continue_on_failure_and_unqueue() {
     assert_eq!(q["items"].as_array().unwrap().len(), 1, "{q}");
     assert_eq!(q["items"][0]["id"], "q2");
     assert!(!env.run(&["agent", "unqueue", "c", "q9"]).status.success());
+    env.release();
     env.wait_done(2);
     assert!(env.file("prompt-1.txt").contains("second"));
     let q = env.queue_until("c", |q| q["current"]["running"] == false);
@@ -444,6 +458,7 @@ fn queue_over_mcp() {
     );
     assert_eq!(q["items"].as_array().unwrap().len(), 1, "{q}");
     assert_eq!(q["items"][0]["role"], "tester");
+    env.release();
     env.wait_done(2);
     let q = env.queue_until("m", |q| q["current"]["running"] == false);
     assert_eq!(q["current"]["role"], "tester");

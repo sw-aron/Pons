@@ -97,12 +97,8 @@ struct Env {
 
 impl Env {
     fn pons(&self, dir: &Path, args: &[&str]) -> Output {
-        let path = format!(
-            "{}:{}",
-            self.bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        Command::new(env!("CARGO_BIN_EXE_pons"))
+        let path = format!("{}:{}", self.bin.display(), pons_testkit::base_path());
+        pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
             .current_dir(dir)
             .args(args)
             .env("PATH", path)
@@ -329,7 +325,7 @@ fn publish_through_pull_requests() {
 fn publish_needs_gh_and_pr_mode() {
     let env = setup();
     env.land("a", "a.txt");
-    let missing = Command::new(env!("CARGO_BIN_EXE_pons"))
+    let missing = pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
         .current_dir(&env.root)
         .args(["publish"])
         .env("PONS_DAEMON", "off")

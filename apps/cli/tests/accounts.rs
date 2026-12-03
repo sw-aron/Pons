@@ -45,7 +45,7 @@ struct Env {
 
 impl Env {
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pons"));
+        let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
         cmd.current_dir(&self.root)
             .env("PONS_DAEMON", "off")
             .env("PONS_SOCKET", self.tmp.path().join("no-daemon.sock"))

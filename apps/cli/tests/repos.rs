@@ -33,7 +33,7 @@ fn repos_list_reports_remote_or_local() {
     let home = tmp.path().join("home");
     let socket = tmp.path().join("no-daemon.sock");
     let pons = |dir: &Path, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_pons"))
+        let out = pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
             .args(args)
             .current_dir(dir)
             .env("PONS_DAEMON", "off")

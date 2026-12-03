@@ -216,7 +216,7 @@ impl World {
         let path = format!(
             "{}:{}",
             base.join("bin").display(),
-            std::env::var("PATH").unwrap()
+            pons_testkit::base_path()
         );
         Self {
             tmp,
@@ -258,7 +258,7 @@ impl World {
     }
 
     fn start_daemon(&mut self) {
-        let mut cmd = Command::new(ponsd_bin());
+        let mut cmd = pons_testkit::command(ponsd_bin());
         self.env(&mut cmd);
         let mut child = cmd
             .arg("--socket")
@@ -302,7 +302,7 @@ impl World {
     }
 
     fn command(&self, dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pons"));
+        let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
         self.env(&mut cmd);
         cmd.args(args)
             .current_dir(dir)
@@ -517,7 +517,7 @@ impl World {
     }
 
     fn mcp(&self, dir: &Path, actor: Option<&str>) -> Mcp {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pons"));
+        let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
         self.env(&mut cmd);
         cmd.arg("mcp")
             .current_dir(dir)
