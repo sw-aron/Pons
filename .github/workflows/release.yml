@@ -27,7 +27,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The same checks as pull requests, on exactly what ships.
+  check:
+    uses: ./.github/workflows/ci.yml
+
   macos:
+    needs: check
     runs-on: macos-latest
     timeout-minutes: 90
     steps:

@@ -1,13 +1,17 @@
 name: CI
 
+# Runs on pull requests (branch protection requires both `check` jobs) and,
+# called from release.yml, on release tags before the build. Not on pushes to
+# main: every change reaches main through a PR whose checks already passed.
+# A PR that only touches docs still reports success but skips the work.
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
+  workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -23,9 +27,27 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Anything besides docs changed?
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          echo "$changed"
+          if echo "$changed" | grep -qvE '^docs/|\.md$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Only docs changed; skipping the build and tests."
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install Linux packages for Tauri
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.code == 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -37,33 +59,41 @@ jobs:
             libjavascriptcoregtk-4.1-dev
 
       - name: Install Rust toolchain (from rust-toolchain.toml)
+        if: steps.changes.outputs.code == 'true'
         run: rustup show active-toolchain || rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.changes.outputs.code == 'true'
 
       - uses: actions/setup-node@v4
+        if: steps.changes.outputs.code == 'true'
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
       - name: Build the desktop frontend (Tauri embeds apps/desktop/dist)
+        if: steps.changes.outputs.code == 'true'
         working-directory: apps/desktop
         run: |
           npm ci
           npm run build
 
       - name: Configure git (the tests create real repos)
+        if: steps.changes.outputs.code == 'true'
         run: |
           git config --global user.name "pons-ci"
           git config --global user.email "ci@example.invalid"
           git config --global init.defaultBranch main
 
       - name: Format
+        if: steps.changes.outputs.code == 'true'
         run: cargo fmt --all --check
 
       - name: Clippy
+        if: steps.changes.outputs.code == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
+        if: steps.changes.outputs.code == 'true'
         run: cargo test --workspace
