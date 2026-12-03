@@ -479,6 +479,28 @@ export interface NotifyKindSetting {
   enabled: boolean;
   description: string;
 }
+/** The host's Pons GitHub App (#135), as the `github_app_status` op shows
+ * it. Read-only on the phone; never carries a secret. */
+export interface GithubAppStatus {
+  configured: boolean;
+  app?: {
+    id: number;
+    slug: string;
+    name: string;
+    owner_login: string;
+    owner_type: string;
+    webhook_url?: string | null;
+  } | null;
+  secrets: { private_key: boolean; webhook_secret: boolean; client_secret: boolean };
+  install_url?: string | null;
+  trusted_sender: boolean;
+  events: string;
+  activity: {
+    last_check_post?: { at: number; ok: boolean; detail: string } | null;
+    last_webhook?: { at: number; ok: boolean; detail: string } | null;
+    last_poll?: { at: number; ok: boolean; detail: string } | null;
+  };
+}
 /** `GET /v1/whoami`. */
 export interface WhoAmI {
   id: string;

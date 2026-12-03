@@ -14,6 +14,7 @@
 mod access;
 mod chat_events;
 mod events;
+mod github;
 mod push;
 mod remote;
 mod repo_actor;
@@ -195,6 +196,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
         .unwrap_or(Duration::from_secs(10));
     push::start();
     tokio::spawn(events::watch_notifications(notify_every, daemon.clone()));
+    tokio::spawn(github::poll());
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing SIGTERM handler")?;

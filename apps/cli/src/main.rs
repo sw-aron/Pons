@@ -373,6 +373,12 @@ enum Command {
     /// global git or gh config.
     #[command(subcommand)]
     Account(AccountCommand),
+    /// The Pons GitHub App: short-lived installation tokens instead of your
+    /// personal token, comments from the Pons bot, Pons checks as GitHub
+    /// check runs, and webhook events. Created in one click from your
+    /// browser; its private key and secrets stay in the OS keychain.
+    #[command(subcommand, name = "github-app")]
+    GithubApp(GithubAppCommand),
     /// Serve Pons to agents over MCP on stdin/stdout.
     Mcp,
     /// Manage ponsd, the background daemon.
@@ -390,6 +396,62 @@ enum Command {
     /// /v1/events follow these settings (~/.pons/notify.toml).
     #[command(subcommand)]
     Notify(NotifyCommand),
+}
+
+#[derive(Subcommand)]
+enum GithubAppCommand {
+    /// Whether the app is set up, its owner, which secrets are in the
+    /// keychain (never their values), events and recent activity.
+    Status,
+    /// The app's installations, the repos each reaches, and which of this
+    /// machine's repos are covered.
+    Installations,
+    /// Create the app with GitHub's manifest flow: opens your browser on a
+    /// prefilled "new GitHub App" page; press "Create GitHub App" there.
+    /// Owner only, on this machine (no MCP tool).
+    Create {
+        /// Create it under this organization instead of your account.
+        #[arg(long)]
+        org: Option<String>,
+        /// The app's name on GitHub (unique there, at most 34 characters).
+        /// Default "Pons <random suffix>"; you can change it on GitHub's page.
+        #[arg(long)]
+        name: Option<String>,
+        /// A public https:// URL that reaches ponsd's /v1/github/webhook
+        /// (cloud host or Tailscale Funnel). Without one Pons polls.
+        #[arg(long)]
+        webhook_url: Option<String>,
+        /// Print the URL instead of opening the browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Open the page that installs the app on your repos (or prints it).
+    Install {
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Forget the app here (config and keychain items). Delete it on
+    /// GitHub afterwards at the printed settings page. Owner only.
+    Remove,
+    /// Set the public webhook URL (`--off` to go back to polling).
+    Webhook {
+        #[arg(conflicts_with = "off", required_unless_present = "off")]
+        url: Option<String>,
+        #[arg(long)]
+        off: bool,
+    },
+    /// Let another GitHub user's events re-run checks (by their stable
+    /// id). Empty by default; the owner of a personal app is always
+    /// trusted. For an organization's app, add your own login. Owner only.
+    Trust { login: String },
+    /// Remove a login (or id) from the trusted list. Owner only.
+    Untrust { login: String },
+    /// Post the check results recorded for a commit (default: the remote's
+    /// trunk) as GitHub check runs. Pons does this after every push.
+    PostChecks {
+        #[arg(long)]
+        commit: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2732,6 +2794,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Issue(cmd) => run_issue(&cwd, &out, cmd).await,
         Command::Secret(cmd) => run_secret(&cwd, &out, cmd),
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
+        Command::GithubApp(cmd) => run_github_app(&cwd, &out, cmd).await,
         Command::Mcp => mcp::serve(cwd).await,
         Command::Daemon(DaemonCommand::Install { ponsd }) => {
             let message = service::install(ponsd.as_deref()).map_err(anyhow::Error::msg)?;
@@ -4139,6 +4202,217 @@ fn render_issue_sync(s: &pons_api::IssueSyncOutcome) -> String {
 async fn call<T: DeserializeOwned>(cwd: &Path, request: Request) -> Result<T> {
     let value = dispatch(cwd, request).await.map_err(|e| anyhow!(e))?;
     serde_json::from_value(value).context("decoding reply")
+}
+
+async fn run_github_app(cwd: &Path, out: &Output, cmd: GithubAppCommand) -> Result<()> {
+    let e = |e: String| anyhow!(e);
+    match cmd {
+        GithubAppCommand::Status => {
+            let st = pons_api::github_app_status().map_err(e)?;
+            out.print(&st, || render_github_app(&st))
+        }
+        GithubAppCommand::Installations => {
+            let list = tokio::task::spawn_blocking(pons_api::github_app_installations)
+                .await?
+                .map_err(e)?;
+            out.print(&list, || {
+                let mut text = String::new();
+                if list.installations.is_empty() {
+                    text.push_str("Not installed anywhere yet: run `pons github-app install`.\n");
+                }
+                for i in &list.installations {
+                    text.push_str(&format!(
+                        "{} ({}, {} repos){}\n",
+                        i.account,
+                        i.account_type,
+                        i.repository_selection,
+                        if i.suspended { ", suspended" } else { "" }
+                    ));
+                    for r in &i.repos {
+                        text.push_str(&format!("  {r}\n"));
+                    }
+                }
+                text.push_str("\nRepos here:\n");
+                for r in &list.repos {
+                    let state = match (&r.github_repo, r.installation) {
+                        (None, _) => "no GitHub remote".to_owned(),
+                        (Some(g), Some(_)) => format!("{g}: covered"),
+                        (Some(g), None) => format!("{g}: not covered (personal token)"),
+                    };
+                    text.push_str(&format!("  {}  {state}\n", r.name));
+                }
+                text.trim_end().to_owned()
+            })
+        }
+        GithubAppCommand::Create {
+            org,
+            name,
+            webhook_url,
+            no_browser,
+        } => {
+            let start = pons_api::github_app_create_start(pons_api::GithubAppSetupOptions {
+                org,
+                name,
+                webhook_url,
+                host: None,
+            })
+            .map_err(e)?;
+            if no_browser || !open_in_browser(&start.url) {
+                eprintln!("Open {} in your browser", start.url);
+            } else {
+                eprintln!("Opened your browser; press \"Create GitHub App\" on GitHub.");
+            }
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let poll = pons_api::github_app_create_poll(&start.setup_id).map_err(e)?;
+                match poll.status.as_str() {
+                    "pending" => continue,
+                    "done" => {
+                        let app = poll.app.ok_or_else(|| anyhow!("no app came back"))?;
+                        return out.print(&app, || {
+                            format!(
+                                "Created {} (app {}). Next: `pons github-app install` to choose its repos.",
+                                app.name, app.id
+                            )
+                        });
+                    }
+                    "expired" => bail!("timed out waiting for GitHub; run it again"),
+                    _ => bail!(
+                        "creating the app failed: {}",
+                        poll.error.unwrap_or_default()
+                    ),
+                }
+            }
+        }
+        GithubAppCommand::Install { no_browser } => {
+            let st = pons_api::github_app_status().map_err(e)?;
+            let url = st
+                .install_url
+                .ok_or_else(|| anyhow!("no GitHub App yet: run `pons github-app create`"))?;
+            if no_browser || !open_in_browser(&url) {
+                eprintln!("Open {url}");
+            }
+            out.print(&serde_json::json!({ "install_url": url }), || {
+                format!("Install the app at {url}, then check `pons github-app installations`.")
+            })
+        }
+        GithubAppCommand::Remove => {
+            let url = pons_api::github_app_remove().map_err(e)?;
+            out.print(&serde_json::json!({ "removed": url.is_some(), "settings_url": url }), || {
+                match &url {
+                    Some(u) => format!(
+                        "Removed the app's keys from this machine. Delete it on GitHub too: {u} › Advanced › Delete GitHub App"
+                    ),
+                    None => "No GitHub App was set up.".into(),
+                }
+            })
+        }
+        GithubAppCommand::Webhook { url, off } => {
+            let url = if off { None } else { url };
+            let app =
+                tokio::task::spawn_blocking(move || pons_api::github_app_webhook(url.as_deref()))
+                    .await?
+                    .map_err(e)?;
+            out.print(&app, || match &app.webhook_url {
+                Some(u) => format!("GitHub now delivers events to {u}"),
+                None => "Webhooks off; Pons polls GitHub for issues.".into(),
+            })
+        }
+        GithubAppCommand::Trust { login } => {
+            let app = tokio::task::spawn_blocking(move || pons_api::github_app_trust(&login))
+                .await?
+                .map_err(e)?;
+            out.print(&app, || render_trusted(&app))
+        }
+        GithubAppCommand::Untrust { login } => {
+            let app = pons_api::github_app_untrust(&login).map_err(e)?;
+            out.print(&app, || render_trusted(&app))
+        }
+        GithubAppCommand::PostChecks { commit } => {
+            let posted = pons_api::github_app_post_checks(cwd, commit)
+                .await
+                .map_err(e)?;
+            out.print(&posted, || {
+                if !posted.covered {
+                    format!(
+                        "The GitHub App doesn't cover this repo; nothing posted for {}",
+                        &posted.commit_id[..posted.commit_id.len().min(8)]
+                    )
+                } else {
+                    format!(
+                        "Posted {} check run(s) for {} ({} results)",
+                        posted.posted,
+                        &posted.commit_id[..posted.commit_id.len().min(8)],
+                        posted.results
+                    )
+                }
+            })
+        }
+    }
+}
+
+fn render_trusted(app: &pons_core::github_app::AppConfig) -> String {
+    let mut text = match app.owner_type.as_str() {
+        "User" => format!("Trusted: {} (owner)", app.owner_login),
+        _ => "Trusted:".to_owned(),
+    };
+    for t in &app.trusted {
+        text.push_str(&format!("\n  {} ({})", t.login, t.id));
+    }
+    text
+}
+
+fn render_github_app(st: &pons_core::github_app::AppStatus) -> String {
+    let Some(app) = &st.app else {
+        return "No Pons GitHub App. Create one with `pons github-app create` (or Settings › GitHub App in the app).".into();
+    };
+    let yes = |b: bool| if b { "in the keychain" } else { "missing" };
+    let mut text = format!(
+        "{} (app {}, @{}) owned by {} ({})\n  private key {}, webhook secret {}, client secret {}\n  events: {}{}\n  install: {}",
+        app.name,
+        app.id,
+        app.slug,
+        app.owner_login,
+        app.owner_type,
+        yes(st.secrets.private_key),
+        yes(st.secrets.webhook_secret),
+        yes(st.secrets.client_secret),
+        st.events,
+        app.webhook_url
+            .as_deref()
+            .map(|u| format!(" ({u})"))
+            .unwrap_or_default(),
+        st.install_url.clone().unwrap_or_default(),
+    );
+    if !st.trusted_sender {
+        text.push_str("\n  nobody's events can re-run checks: add yourself with `pons github-app trust <your login>`");
+    }
+    for (label, entry) in [
+        ("last check runs", &st.activity.last_check_post),
+        ("last webhook", &st.activity.last_webhook),
+        ("last poll", &st.activity.last_poll),
+    ] {
+        if let Some(e) = entry {
+            text.push_str(&format!("\n  {label}: {}", e.detail));
+        }
+    }
+    text
+}
+
+/// Open a URL with the OS's handler; false if that couldn't start.
+fn open_in_browser(url: &str) -> bool {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 struct Output {
@@ -5890,6 +6164,18 @@ mod tests {
             ("account rm", "pons_account_remove"),
             ("account default", "pons_account_default"),
             ("account use", "pons_account_use"),
+            ("github-app status", "pons_github_app_status"),
+            ("github-app installations", "pons_github_app_installations"),
+            ("github-app post-checks", "pons_github_app_post_checks"),
+            // Owner only, on the host: agents can't create, install, remove
+            // or change who's trusted (the browser flow and keychain are the
+            // owner's), so these have no MCP tool.
+            ("github-app create", ""),
+            ("github-app install", ""),
+            ("github-app remove", ""),
+            ("github-app webhook", ""),
+            ("github-app trust", ""),
+            ("github-app untrust", ""),
             ("notify list", "pons_notify_list"),
             ("notify set", "pons_notify_set"),
             ("notify test", "pons_notify_test"),

@@ -28,6 +28,10 @@ test("chat requests go to /v1/rpc with the envelope; ops to /v1/op", async () =>
 
   await c.chatAnswer("/r", 4, true);
   assert.deepEqual(JSON.parse(String(calls[2].init.body)).params, { id: 4, allow: true });
+
+  // The GitHub App's status is a read-only op (#135).
+  await c.githubAppStatus();
+  assert.equal(calls[3].url, "https://h.example/v1/op/github_app_status");
 });
 
 test("chatOpen falls back to chat_log on a host without chat_open", async () => {

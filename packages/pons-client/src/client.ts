@@ -1,5 +1,6 @@
 import type {
   AgentChatLog,
+  GithubAppStatus,
   AgentLog,
   AgentName,
   AgentRun,
@@ -103,6 +104,9 @@ export interface PonsClient {
 
   notifyList(): Promise<NotifyKindSetting[]>;
   notifySet(kind: NotifyKind, enabled: boolean): Promise<NotifyKindSetting[]>;
+
+  /** The host's Pons GitHub App, read-only (#135). */
+  githubAppStatus(): Promise<GithubAppStatus>;
 
   /** Who this device is (token name, scope, role). */
   whoami(): Promise<WhoAmI>;

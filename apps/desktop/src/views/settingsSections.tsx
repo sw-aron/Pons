@@ -7,6 +7,7 @@ import type { ReactNode } from "react";
 export const SETTINGS_SECTIONS = [
   { id: "agents", title: "Agents" },
   { id: "git-accounts", title: "Git accounts" },
+  { id: "github-app", title: "GitHub App" },
   { id: "cloud-host", title: "Cloud host" },
   { id: "notifications", title: "Notifications" },
   { id: "remote-access", title: "Remote access" },

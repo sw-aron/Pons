@@ -10,6 +10,7 @@ pub mod assets;
 pub mod broker;
 pub mod cloud;
 pub mod config;
+pub mod github_app;
 pub mod issues;
 pub mod library;
 pub mod meta;
@@ -35,3 +36,7 @@ pub const PONS_DIR: &str = ".pons";
 /// Inside a lane's `.jj/` directory: a file holding the absolute path of the
 /// repo root, so commands run from inside a lane can find their repo.
 pub const LANE_ROOT_POINTER: &str = "pons-root";
+
+/// Tests that change `$PONS_HOME` or `$PONS_SECRET_BACKEND` hold this.
+#[cfg(test)]
+pub(crate) static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());

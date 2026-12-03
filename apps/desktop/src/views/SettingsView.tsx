@@ -1,5 +1,5 @@
 // Settings: a sticky table of contents beside the sections (settingsSections.tsx), then
-// agents (AgentSettings.tsx), git accounts (GitAccounts.tsx), the cloud host (CloudHost.tsx),
+// agents (AgentSettings.tsx), git accounts (GitAccounts.tsx), the GitHub App (GithubApp.tsx), the cloud host (CloudHost.tsx),
 // which notifications to show, remote access (RemoteAccess.tsx), auto-update status, and the bundled
 // command line tools (cliTools.tsx).
 // Notification switches are Pons's global settings (~/.pons/notify.toml), the
@@ -12,6 +12,7 @@ import { TopBar } from "./LaneView";
 import { CliToolsCard } from "../cliTools";
 import { AgentSettingsCard } from "./AgentSettings";
 import { GitAccountsCard } from "./GitAccounts";
+import { GithubAppCard } from "./GithubApp";
 import { CloudHostCard } from "./CloudHost";
 import { RemoteAccessCard } from "./RemoteAccess";
 import { PairPhoneCard } from "../pairPhone";
@@ -116,6 +117,7 @@ export function SettingsView({ section, at }: { section?: SettingsSectionId; at?
           <div className="settings-sections">
             <AgentSettingsCard />
             <GitAccountsCard />
+            <GithubAppCard />
             <CloudHostCard />
             <NotificationSettings />
             <RemoteAccessCard />

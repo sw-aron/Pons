@@ -340,6 +340,9 @@ pub fn resolve_for_root(root: &Path) -> Result<RepoAccount, String> {
 pub struct Credentials {
     account: Account,
     token: Option<String>,
+    /// The token is a GitHub App installation token (#135), not the
+    /// account's own.
+    app: bool,
 }
 
 impl std::fmt::Debug for Credentials {
@@ -347,6 +350,7 @@ impl std::fmt::Debug for Credentials {
         f.debug_struct("Credentials")
             .field("account", &self.account.id)
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .field("app", &self.app)
             .finish()
     }
 }
@@ -368,16 +372,64 @@ impl Credentials {
         Ok(Self {
             account: account.clone(),
             token,
+            app: false,
         })
     }
 
-    /// The credentials of the account the repo at `root` uses, `None` for
-    /// the global setup.
+    /// The credentials the repo at `root` uses: a GitHub App installation
+    /// token when the app covers its remote, else its account's (`None`
+    /// for the global setup).
     pub fn for_root(root: &Path) -> Result<Option<Self>, String> {
-        match resolve_for_root(root)?.account {
-            Some(account) => Self::load(&account).map(Some),
-            None => Ok(None),
+        let base = match resolve_for_root(root)?.account {
+            Some(account) => Some(Self::load(&account)?),
+            None => None,
+        };
+        Ok(Self::with_app_for_root(base, root))
+    }
+
+    /// `base`, or an installation token for the repo at `root`'s remote
+    /// when the GitHub App is set up and installed there. Any failure
+    /// (offline, not installed) keeps `base`.
+    pub fn with_app_for_root(base: Option<Self>, root: &Path) -> Option<Self> {
+        if !matches!(crate::github_app::load(), Ok(Some(_))) {
+            return base;
         }
+        match crate::github_app::remote_url_for_root(root) {
+            Some(url) => Self::with_app(base, &url),
+            None => base,
+        }
+    }
+
+    /// [`Self::with_app_for_root`] for a known remote URL.
+    pub fn with_app(base: Option<Self>, remote_url: &str) -> Option<Self> {
+        let Some(token) = crate::github_app::token_for_remote(http(), remote_url) else {
+            return base;
+        };
+        let host = remote_repo(remote_url)
+            .map(|(h, _, _)| h)
+            .unwrap_or_else(default_host);
+        let mut account = base.map(|b| b.account).unwrap_or_else(|| Account {
+            id: "github-app".into(),
+            label: Some("Pons GitHub App".into()),
+            name: String::new(),
+            email: String::new(),
+            login: None,
+            host: host.clone(),
+            ssh_key: None,
+            has_token: true,
+            created_at: 0,
+        });
+        account.host = host;
+        Some(Self {
+            account,
+            token: Some(token.token),
+            app: true,
+        })
+    }
+
+    /// Whether the token is a GitHub App installation token.
+    pub fn is_app(&self) -> bool {
+        self.app
     }
 
     #[cfg(test)]
@@ -385,6 +437,7 @@ impl Credentials {
         Self {
             account,
             token: token.map(str::to_owned),
+            app: false,
         }
     }
 
@@ -415,13 +468,12 @@ impl Credentials {
         let mut env = vec![("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())];
         if let Some(token) = &self.token {
             env.push(("PONS_GIT_HOST".into(), self.account.host.clone()));
-            env.push((
-                "PONS_GIT_USERNAME".into(),
-                self.account
-                    .login
-                    .clone()
-                    .unwrap_or_else(|| "x-access-token".into()),
-            ));
+            let username = match &self.account.login {
+                // Installation tokens authenticate as `x-access-token`.
+                Some(login) if !self.app => login.clone(),
+                _ => "x-access-token".into(),
+            };
+            env.push(("PONS_GIT_USERNAME".into(), username));
             env.push(("PONS_GIT_TOKEN".into(), token.clone()));
         }
         if let Some(key) = &self.account.ssh_key {
@@ -503,6 +555,18 @@ pub struct HttpReply {
 pub trait Http: Send + Sync {
     fn get(&self, url: &str, token: Option<&str>) -> Result<HttpReply, String>;
     fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<HttpReply, String>;
+    /// Any method with an optional JSON body and bearer token (the GitHub
+    /// App's JWT or an installation token).
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        json_body: Option<&str>,
+    ) -> Result<HttpReply, String> {
+        let _ = (token, json_body);
+        Err(format!("{method} {url}: not supported by this client"))
+    }
 }
 
 /// The real client (ureq, rustls).
@@ -523,6 +587,7 @@ impl Default for UreqHttp {
 
 impl Http for UreqHttp {
     fn get(&self, url: &str, token: Option<&str>) -> Result<HttpReply, String> {
+        forbid_in_tests(url)?;
         let mut req = self
             .agent
             .get(url)
@@ -541,6 +606,7 @@ impl Http for UreqHttp {
     }
 
     fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<HttpReply, String> {
+        forbid_in_tests(url)?;
         let mut res = self
             .agent
             .post(url)
@@ -555,6 +621,65 @@ impl Http for UreqHttp {
             .map_err(|e| format!("POST {url}: {e}"))?;
         Ok(HttpReply { status, body })
     }
+
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        json_body: Option<&str>,
+    ) -> Result<HttpReply, String> {
+        forbid_in_tests(url)?;
+        let auth = token.map(|t| format!("Bearer {t}"));
+        let body = json_body.unwrap_or("");
+        let fail = |e: ureq::Error| format!("{method} {url}: {e}");
+        macro_rules! headers {
+            ($req:expr) => {{
+                let mut req = $req
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .header("User-Agent", "pons");
+                if let Some(auth) = &auth {
+                    req = req.header("Authorization", auth);
+                }
+                req
+            }};
+        }
+        let mut res = match method {
+            "GET" => headers!(self.agent.get(url)).call(),
+            "DELETE" => headers!(self.agent.delete(url)).call(),
+            "POST" => headers!(self.agent.post(url))
+                .header("Content-Type", "application/json")
+                .send(body),
+            "PATCH" => headers!(self.agent.patch(url))
+                .header("Content-Type", "application/json")
+                .send(body),
+            "PUT" => headers!(self.agent.put(url))
+                .header("Content-Type", "application/json")
+                .send(body),
+            other => return Err(format!("unsupported method {other}")),
+        }
+        .map_err(fail)?;
+        let status = res.status().as_u16();
+        let body = res.body_mut().read_to_string().map_err(fail)?;
+        Ok(HttpReply { status, body })
+    }
+}
+
+/// Under the test kit (`PONS_TEST_FORBID_REAL_AGENTS`), the real client
+/// refuses anything but loopback, so a test that forgets its fake fails
+/// instead of reaching GitHub.
+fn forbid_in_tests(url: &str) -> Result<(), String> {
+    if std::env::var_os("PONS_TEST_FORBID_REAL_AGENTS").is_none() {
+        return Ok(());
+    }
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', ':']).next().unwrap_or_default();
+    if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        Ok(())
+    } else {
+        Err(format!("tests never reach the network ({url})"))
+    }
 }
 
 /// The process-wide real client.
@@ -563,7 +688,7 @@ pub fn http() -> &'static UreqHttp {
     HTTP.get_or_init(UreqHttp::default)
 }
 
-fn api_base(host: &str) -> String {
+pub(crate) fn api_base(host: &str) -> String {
     if host == DEFAULT_HOST {
         "https://api.github.com".into()
     } else {
@@ -718,6 +843,17 @@ fn random_id() -> String {
         .take(12)
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// 32 random hex characters from the OS's secure random source (for
+/// one-time states and nonces).
+pub(crate) fn random_token() -> String {
+    use ring::rand::SecureRandom as _;
+    let mut bytes = [0u8; 16];
+    if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
+        return random_id();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Start GitHub's device flow. `client_id` falls back to [`client_id`].
@@ -994,6 +1130,11 @@ pub fn check_push(http: &dyn Http, creds: &Credentials, remote_url: &str) -> Res
         return Ok(());
     };
     let account = creds.account();
+    // An installation token exists only for repos the app is installed on,
+    // with contents: write.
+    if creds.app {
+        return Ok(());
+    }
     let Some(token) = creds.token.as_deref() else {
         return Ok(());
     };
@@ -1058,7 +1199,7 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     /// Tests share `$PONS_HOME` and `$PONS_SECRET_BACKEND`; one at a time.
-    pub(crate) static ENV: StdMutex<()> = StdMutex::new(());
+    pub(crate) use crate::TEST_ENV as ENV;
 
     struct Home {
         _dir: tempfile::TempDir,

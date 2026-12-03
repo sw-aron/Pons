@@ -4362,6 +4362,7 @@ name = "pons-core"
 version = "0.2.5"
 dependencies = [
  "libc",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

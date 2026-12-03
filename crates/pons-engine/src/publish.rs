@@ -336,6 +336,7 @@ impl PonsRepo {
                 stderr.trim()
             )));
         }
+        self.post_check_runs_after_push(&first.commit_id);
         Ok(BranchPush {
             remote,
             branch,

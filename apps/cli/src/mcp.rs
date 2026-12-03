@@ -30,6 +30,16 @@ pub struct PonsMcp {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct GithubAppPostChecksArgs {
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Commit (sha or ref) to post for; default the remote's trunk.
+    #[serde(default)]
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct RepoArg {
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
@@ -2052,6 +2062,40 @@ Setting an existing secret rotates it. No tool ever returns a value; processes g
             },
             args.description.as_deref(),
         ))
+    }
+
+    #[tool(
+        description = "The Pons GitHub App: whether it's set up, its id, slug and owner, which secrets are in the keychain \
+(booleans only, never values), the install URL, whether events arrive by webhook or polling, who may re-run checks, and \
+recent activity (last check runs posted, last webhook, last poll). Creating or removing the app is for the owner, not agents."
+    )]
+    async fn pons_github_app_status(&self) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::github_app_status())
+    }
+
+    #[tool(
+        description = "The Pons GitHub App's installations (account, all or selected repos, the repos each reaches) and \
+which repos registered on this machine are covered (their pushes, issue sync and PRs use short-lived installation tokens; \
+others use the personal git account). Never returns tokens."
+    )]
+    async fn pons_github_app_installations(&self) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            tokio::task::spawn_blocking(pons_api::github_app_installations)
+                .await
+                .unwrap_or_else(|e| Err(e.to_string())),
+        )
+    }
+
+    #[tool(
+        description = "Post the check results Pons recorded for a commit (default: the remote's trunk) to GitHub as check \
+runs named `pons test (<device>)`, when the Pons GitHub App covers the repo. Pons already does this after every push; use \
+it to repost. The commit must be on GitHub."
+    )]
+    async fn pons_github_app_post_checks(
+        &self,
+        Parameters(args): Parameters<GithubAppPostChecksArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::github_app_post_checks(&self.repo(args.repo), args.commit).await)
     }
 
     #[tool(

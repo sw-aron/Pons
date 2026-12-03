@@ -698,8 +698,9 @@ for owners who'd rather not run a tunnel or own a domain.
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `github_app_status`, `github_app_installations` (read; no secrets, see [Pons GitHub App](#pons-github-app-135)); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
+| `POST /v1/github/webhook` | `X-Hub-Signature-256` (no device token) | GitHub App deliveries; see [Pons GitHub App](#pons-github-app-135) |
 | `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"; `{"type":"chat","event":"entry","repo","entry","ts"}` per main-chat transcript entry and `{"type":"chat","event":"status","repo","status","ts"}` when a turn starts or ends, for turns ponsd runs; see "Pons chat"), and a keep-alive comment every 15 s |
 
 HTTP status codes are for the transport (401 unauthenticated, 403 not
@@ -2220,6 +2221,9 @@ so the daemon's open repo picks it up at once.
   `GH_ENTERPRISE_TOKEN` on other hosts) in the child's environment.
 - Token text is redacted (`[redacted]`) from every git and gh error Pons
   passes on.
+- When the Pons GitHub App covers the repo, a short-lived installation
+  token replaces the account's token for git and gh (see [Pons GitHub
+  App](#pons-github-app-135)); the account still signs commits.
 
 **Sign-in.** GitHub's device flow (`POST /login/device/code`, then
 `/login/oauth/access_token` every `interval` s; scopes `repo workflow
@@ -2261,6 +2265,150 @@ GitHub" (the device code in a dialog, polled until done), "Import from gh"
 account or the global setup; the sidebar's "remote" tag shows `· @login`,
 and the repo view has an account chip next to the remote chip that opens
 the same picker.
+
+## Pons GitHub App (#135)
+
+An app of the owner's own, created from Pons in one click, so Pons works on
+GitHub with short-lived tokens limited to chosen repos instead of a personal
+token: comments and PRs come from the Pons bot, and Pons check results land
+on commits as check runs branch protection can require. Optional: without
+it, everything uses git accounts as before.
+
+**Creation (manifest flow).** `pons github-app create [--org <org>]
+[--name] [--webhook-url]` or Settings › GitHub App › Create app.
+`pons_core::github_app::setup_start` binds a loopback listener on a random
+port (15 minutes, one setup) and returns `http://127.0.0.1:<port>/start?k=<nonce>`,
+which Pons opens in the browser. That page auto-submits a form POSTing the
+manifest to `https://github.com/settings/apps/new?state=<random>` (or
+`/organizations/<org>/settings/apps/new`): name `Pons <6 random hex>`
+(unique on GitHub, nothing about the machine; editable there), private, `redirect_url` = the listener's `/callback`, permissions contents,
+issues, pull requests and checks read/write, metadata and actions read,
+events `issues`, `issue_comment`, `pull_request`, `check_run`,
+`check_suite`, `push`, and a webhook URL (the one given, else the
+placeholder `https://pons.invalid/v1/github/webhook`, whose deliveries
+just fail until a real one is set). The owner presses **Create GitHub
+App**; GitHub redirects to `/callback?code&state`; a wrong `state` is
+refused; the code is traded at `POST /app-manifests/{code}/conversions`.
+Callers poll `setup_poll(setup_id)` (`pending|done|failed|expired`) in
+the same process.
+
+**Storage.** `~/.pons/github-app.toml`: id, slug, name, host, `owner_login`,
+`owner_id`, `owner_type` (`User`/`Organization`, from the conversion reply,
+never from events), html URL, client id, `webhook_url`, `trusted`
+(`[{id, login}]`), `poll_secs`. The private key, webhook secret and client
+secret go to the keychain through the broker's backend as
+`pons-github-app.private-key` (split into `.0`, `.1`… parts of 1000 bytes
+for `security -i`), `.webhook-secret`, `.client-secret`: outside the
+broker's metadata, so never listed, granted or injected. No command, Tauri
+command, op or MCP tool returns them; status shows booleans. Removing
+(`pons github-app remove`, the card's Remove after a confirmation) deletes
+the file and the keychain items and returns the app's GitHub settings page,
+where the owner deletes the app itself (GitHub has no API for that).
+
+**Install and detect.** The install page is
+`https://github.com/apps/<slug>/installations/new`. `pons github-app
+installations` signs an app JWT (RS256 with `ring`, `iat` now−60 s, `exp`
++9 min, `iss` the app id; PKCS#1 or PKCS#8 keys) for `GET
+/app/installations`, mints a token per installation for `GET
+/installation/repositories`, and maps registered repos to installations by
+their GitHub remote (`owner/name` on the app's host). An existing
+installation shows up the same way (the organization path later).
+
+**Tokens.** `Credentials::for_root` and the engine's `credentials()` (so
+every fetch, push, PR push, branch delete and `gh` call: publish, issue
+sync, comments) first ask `github_app::token_for_remote`: when the app is
+set up and `GET /repos/{owner}/{repo}/installation` (app JWT, cached 5
+minutes, negative answers too) finds an installation, Pons mints `POST
+/app/installations/{id}/access_tokens` with `repositories: [<repo>]` (one
+repo per token) and caches it per process until 5 minutes before
+`expires_at`. Git then authenticates as `x-access-token` with it through
+the same per-invocation credential helper; `gh` gets it as `GH_TOKEN`.
+The account still sets commit author and committer; the push-permission
+check is skipped (the installation has contents: write). Any failure
+(offline, not installed, another host) falls back to the account's token.
+Tokens never reach agents, MCP replies, logs or the phone: they live only
+in the child process's environment and are redacted from errors. Under the
+test kit the real HTTP client refuses anything but loopback, so no test
+reaches GitHub.
+
+**Check runs.** After a trunk push or a PR-branch push, when the app covers
+the remote, Pons posts the results recorded for the pushed commit (same
+tree and parent as the tested lane change) as check runs: one per device,
+named `pons test (<device>)` (`$PONS_DEVICE_NAME`, else the macOS computer
+name, else the host name), `success` if every check passed, the checks as
+the summary and their output tails as the text, `external_id`
+`pons:<lane>`. Only pushed commits can carry a check run, so unpushed lane
+checks aren't posted. `CheckReport {name, status, summary, output, device,
+lane}` is the poster's input; checks run on other devices (#134) map their
+results to it with their device name and get their own check run.
+`pons github-app post-checks [--commit]` (MCP `pons_github_app_post_checks`,
+request `CheckRunsPost`, publish permission) reposts. The outcome of the
+last post is kept in `~/.pons/github-app-state.json` with the last webhook
+and poll, shown by status.
+
+**Events.** `POST /v1/github/webhook` on ponsd's remote listener needs no
+device token: it answers 404 without an app, 401 unless
+`X-Hub-Signature-256` is the body's HMAC-SHA256 with the webhook secret
+(constant-time), then 202 with what it did. `classify_event` decides:
+- `issues`, `issue_comment` (anyone's): sync that repo's issues, as data
+  only; at most one sync per repo per 30 s, one more after a burst.
+- `check_run` `rerequested`: re-run only when the sender's numeric id is the
+  owner (a `User` app) or on `trusted`, the check run is this app's, no PR
+  it belongs to has its head in another repo, and `external_id` names a
+  lane. ponsd then re-tests that local lane only if its current change has
+  exactly the commit's tree (it never runs code fetched from GitHub), and
+  posts the results on the commit.
+- pull requests (forks named as such), pushes, check suites and anything
+  else: ignored.
+
+When no verified delivery has come in 30 minutes, ponsd polls instead:
+every `poll_secs` (default 300) it syncs issues of registered repos the app
+covers. Nothing runs without an app.
+
+**Only the owner drives Pons** (the repo is public). Signature first, then
+the sender's numeric id against the stored owner id and the allowlist
+(empty by default; never by login, which can be renamed and reused). Anyone
+else's events never start agents, run checks or post check runs; they are
+at most synced as data, and issue sync doesn't wake the main chat. Fork PRs
+never run checks. An organization-owned app trusts nobody until the owner
+adds their own login (`pons github-app trust <login>`, which stores the
+user's id from `GET /users/<login>`; `untrust` removes it).
+
+**Exposing the webhook (optional).** Polling needs nothing. For instant
+events give GitHub a public `https://…/v1/github/webhook` that reaches
+ponsd, then `pons github-app webhook <url>` (or the card's Events row),
+which sets it with `PATCH /app/hook/config` (`--off` goes back to the
+placeholder):
+- *Tailscale Funnel*, publishing only that path: `tailscale funnel --bg
+  --set-path /v1/github/webhook http://<ponsd's address>/v1/github/webhook`
+  (the address `pons remote status` shows, e.g. `127.0.0.1:7878` in listen
+  mode); the URL is `https://<mac>.<tailnet>.ts.net/v1/github/webhook`.
+- *Cloud host*: its public URL, with the webhook path exempt from
+  Cloudflare Access (an Access bypass policy for `/v1/github/webhook`;
+  ponsd checks the signature instead).
+
+**Surfaces.** CLI `pons github-app status|installations|create|install|
+remove|webhook|trust|untrust|post-checks`. MCP (no secrets, nothing that
+creates or removes): `pons_github_app_status`,
+`pons_github_app_installations`, `pons_github_app_post_checks`; create,
+install, remove, webhook and trust are owner actions on the host with no
+tool. Remote ops `github_app_status`, `github_app_installations` (read);
+the phone shows status read-only in Settings. Desktop: Settings › GitHub App
+(Create app / Install on repos / Remove, installations and covered repos
+with Re-check, Events, who can re-run checks, recent activity, and the
+setup steps). Browser preview: `?githubapp=none|installed|org`.
+
+**Owner setup** (the exact clicks):
+1. Pons › Settings › GitHub App › **Create app** › **Open GitHub** (sign in
+   to GitHub if asked; for an organization, type its name first).
+2. On GitHub: keep or edit the name, press **Create GitHub App**. The tab
+   says "Created …"; go back to Pons.
+3. Pons: **Install on repos** › on GitHub choose **Only select
+   repositories**, pick the repos, press **Install**.
+4. Pons: **Re-check**; the repos say "covered". For an organization's app,
+   also add your GitHub login under "Who can re-run checks".
+5. Optional: expose the webhook (above) and paste the URL under Events;
+   otherwise Pons polls.
 
 ## Semantic why (M5)
 
@@ -3276,3 +3424,4 @@ because it needs the Rust engine in-process; the phone never runs it.
 | 2026-12-02 | Tests never start real agent CLIs (#111): the guard lives in Pons itself, not only in test helpers. With `PONS_TEST_FORBID_REAL_AGENTS` set, every agent spawn (lane agents, the main chat, live chat, `ask`) and detection refuse a resolved `claude`/`codex` whose real path isn't under the temp dir or a `PONS_TEST_AGENT_ROOTS` directory, so a test that forgets its own fake fails loudly instead of spending a real run. A dev-only `pons-testkit` crate gives every spawned `pons`/`ponsd` that flag, an isolated `HOME` and `PONS_HOME`, detection off by default (tests opt in), and failing, logging fakes for `claude`, `codex` and `gh` behind the test's own fakes and ahead of the system PATH. Unset outside tests, the guard costs nothing. |
 | 2026-12-03 | Settings layout (#124): sections are listed once (`apps/desktop/src/views/settingsSections.tsx`) and drive both the sidebar Settings menu (a popover beside the button, shown on hover so it is there before the click; clicking Settings still just opens the page, picking a section opens it scrolled there) and a sticky table of contents on the page that highlights the section in view. Each section is a large title, with its buttons (Save, Test, …) on the right of the title, above a card drawn on the sidebar shade with the stronger border, so cards stand apart from the page in both themes without a third colour. |
 | 2026-12-03 | Opening the main chat opens a session; the agent waits for the first message (#128). A new `chat_open` op (`pons chat open`, `pons_chat_open`) creates the chat's storage and current session if there are none and returns the session's last entries; desktop and phone load the main chat with it, so it's always ready to type into (the phone focuses the composer). The rule "no agent until the first message" lives in the daemon: opening never queues or spawns anything, only `chat_send` does, so opening costs nothing for every client. `ChatStatus.agent_started` says whether the agent has run this session. `chat_open` is a `read` action: it only materializes an empty session, so read-only tokens can still open the chat. Clients fall back to `chat_log` on a host without `chat_open` (the chat was already lazy there). Phone header actions on iOS are native bar button items (`unstable_headerRightItems`) instead of React views, which iOS 26's glass header put in a grey pill with clipped text; the screen's main action (Start agent, New issue) is the filled accent (`prominent`) button, others accent text. |
+| 2026-12-03 | Pons GitHub App (#135): created by the manifest flow through a short-lived loopback listener (no Pons-hosted service, no shared app); secrets only in the keychain (the key split into parts for `security -i`), non-secret fields in `~/.pons/github-app.toml`. JWTs signed with `ring` (already used for Access JWTs) rather than `jsonwebtoken`; one-repo installation tokens cached per process until 5 minutes before expiry, injected through the existing `Credentials` so every git and gh path gets them, falling back to the account on any failure. Check runs are posted only for pushed commits, one per device (`pons test (<device>)`, a `CheckReport` struct #134 can feed). Webhooks are optional (signature instead of a device token, Funnel or the cloud host to expose only that path); otherwise ponsd polls issue sync. Only the owner drives Pons: events are classified after the signature by sender id against the owner id stored at setup plus an allowlist (empty by default); outsiders' events are at most synced as data, re-runs need a trusted sender, our own check run, no fork, and a local lane whose tree is the commit's. Create/remove/trust are host-only owner actions with no MCP tool. |

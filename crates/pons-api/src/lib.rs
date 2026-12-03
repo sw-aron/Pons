@@ -22,6 +22,7 @@ pub mod cli_tools;
 pub mod cloud;
 mod cost;
 mod fix;
+mod github_app;
 mod issues;
 mod new_repo;
 mod notify;
@@ -69,11 +70,17 @@ pub use chat::{
 };
 pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
 pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
+pub use github_app::{
+    GithubAppInstallations, GithubAppRepo, github_app_create_poll, github_app_create_start,
+    github_app_installations, github_app_post_checks, github_app_remove, github_app_status,
+    github_app_trust, github_app_untrust, github_app_webhook,
+};
 pub use issues::{IssueCreated, IssueSyncOutcome, github_repo, issue_sync, sync_landed_issue};
 pub use notify::{
     NotifyTest, NotifyWatcher, notify_list, notify_set, notify_test, show_os,
     snapshot as notify_snapshot,
 };
+pub use pons_core::github_app::SetupOptions as GithubAppSetupOptions;
 pub use preview::{
     Preview, PreviewLog, PreviewOptions, PreviewPlan, PreviewStatus, preview_list, preview_logs,
     preview_plan, preview_start, preview_status, preview_stop,
@@ -255,6 +262,13 @@ pub enum Request {
     PublishRecord {
         change_id: String,
         pr: Option<pons_engine::PrRecord>,
+    },
+    /// Post the check results recorded for a commit (default: the remote's
+    /// trunk) to GitHub as check runs, when the Pons GitHub App covers the
+    /// repo (#135). Pons also does this after every push.
+    CheckRunsPost {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
     },
     /// Show or change copy-on-write lanes: whether new lanes are clones of
     /// the main checkout, and which top-level folders to leave out.
@@ -668,6 +682,7 @@ impl Request {
             | Request::PublishStatus { .. }
             | Request::PublishBranch { .. }
             | Request::PublishRecord { .. }
+            | Request::CheckRunsPost { .. }
             | Request::IssueSyncApply { .. } => Action::Publish,
             // The chat starts agents and lands; ponsd also requires
             // maintainer to send (see `agent_start_allowed`).
@@ -972,6 +987,9 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::PublishRecord { change_id, pr } => {
             repo.record_pr(&change_id, pr).map_err(err)?;
             json(serde_json::json!({ "recorded": change_id }))
+        }
+        Request::CheckRunsPost { commit } => {
+            json(repo.post_check_runs(commit.as_deref()).map_err(err)?)
         }
         Request::LaneClone { set, skip } => {
             let config = repo.set_lane_clone(set, skip).map_err(err)?;
