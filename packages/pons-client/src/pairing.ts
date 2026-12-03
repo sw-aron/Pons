@@ -42,7 +42,38 @@ export function normalizeHostUrl(input: string): string {
   if (!m) throw new PairingError("The address must look like https://pons.example.com.");
   const [, scheme, host, path = ""] = m;
   if (host.includes("@")) throw new PairingError("The address can't contain a user name or password.");
+  if (scheme.toLowerCase() === "http" && !isPrivateHost(host)) {
+    throw new PairingError("Plain http:// only works for a tailnet or local address; use https://.");
+  }
   return `${scheme.toLowerCase()}://${host}${path}`.replace(/\/+$/, "");
+}
+
+/**
+ * Whether `host` (with an optional port) is a loopback, LAN or tailnet
+ * address, the only places plain `http://` is allowed: `localhost`, `*.local`,
+ * `*.ts.net`, 127/8, 10/8, 172.16/12, 192.168/16, 169.254/16, Tailscale's
+ * 100.64/10, and IPv6 loopback or Tailscale's fd7a:115c:a1e0::/48.
+ */
+export function isPrivateHost(host: string): boolean {
+  let name = host.toLowerCase();
+  const v6 = /^\[([^\]]+)\](:\d+)?$/.exec(name);
+  if (v6) {
+    const a = v6[1];
+    return a === "::1" || a.startsWith("fd7a:115c:a1e0:");
+  }
+  name = name.replace(/:\d+$/, "").replace(/\.$/, "");
+  if (name === "localhost" || name.endsWith(".local") || name.endsWith(".ts.net")) return true;
+  const ip = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(name);
+  if (!ip) return false;
+  const [a, b] = [Number(ip[1]), Number(ip[2])];
+  return (
+    a === 127 ||
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
 }
 
 function decode(value: string): string {

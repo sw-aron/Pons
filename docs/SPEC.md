@@ -3157,8 +3157,10 @@ prefilled from what the host reports (remote access's `magicdns_url` or
 the same three fields typed in; it checks them with `/v1/whoami` before
 saving. Tokens live in the OS keychain (expo-secure-store), one entry per
 host; several hosts can be paired and switched between. Plain `http://` works
-for tailnet addresses: iOS allows local networking and `ts.net`, Android
-allows cleartext.
+for tailnet addresses: iOS ATS allows arbitrary loads (raw Tailscale IPs
+like `100.x` can't be named in ATS exceptions) and the client itself only
+sends plain `http://` to loopback, `ts.net` and Tailscale addresses;
+Android allows cleartext.
 
 **Screens.** Projects; a project (main chat, waiting approvals, running
 agents, lanes, recently landed, issues, history and cost, chat sessions);
