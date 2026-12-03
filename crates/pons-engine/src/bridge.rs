@@ -411,6 +411,55 @@ impl PonsRepo {
             .then(|| "origin".to_owned())
     }
 
+    // ---------- git account ----------
+
+    /// Which git account this repo uses (`pons account use`), and why.
+    pub fn account(&self) -> Result<pons_core::accounts::RepoAccount> {
+        pons_core::accounts::resolve(self.config.borrow().account.as_deref())
+            .map_err(Error::Invalid)
+    }
+
+    /// Assign a git account to this repo (`Some("system")`: the global git
+    /// setup; `None`: back to the default account). New commits use its
+    /// name and email from now on.
+    pub fn set_account(&self, account: Option<String>) -> Result<pons_core::accounts::RepoAccount> {
+        let account = account
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty());
+        let resolved = pons_core::accounts::resolve(account.as_deref()).map_err(Error::Invalid)?;
+        self.update_config(|c| c.account = account)?;
+        *self.settings.borrow_mut() =
+            crate::settings::user_settings_for(self.config.borrow().account.as_deref())?;
+        Ok(resolved)
+    }
+
+    /// The repo's account's credentials, `None` for the global setup.
+    pub(crate) fn credentials(&self) -> Result<Option<pons_core::accounts::Credentials>> {
+        match self.account()?.account {
+            Some(account) => pons_core::accounts::Credentials::load(&account)
+                .map(Some)
+                .map_err(Error::Invalid),
+            None => Ok(None),
+        }
+    }
+
+    /// Before pushing to `remote` as the repo's account: refuse if GitHub
+    /// says the account can't push there.
+    pub(crate) fn check_push(
+        &self,
+        creds: Option<&pons_core::accounts::Credentials>,
+        remote: &str,
+    ) -> Result<()> {
+        let Some(creds) = creds else {
+            return Ok(());
+        };
+        let Ok(url) = git_output(&self.root, &["remote", "get-url", remote]) else {
+            return Ok(());
+        };
+        pons_core::accounts::check_push(pons_core::accounts::http(), creds, url.trim())
+            .map_err(Error::Invalid)
+    }
+
     fn require_remote(&self) -> Result<String> {
         self.remote().ok_or_else(|| {
             Error::Invalid(
@@ -478,12 +527,23 @@ impl PonsRepo {
     pub async fn fetch(&self) -> Result<FetchOutcome> {
         let remote = self.require_remote()?;
         self.adopt().await?;
-        git_output(&self.root, &["fetch", "--quiet", &remote]).map_err(|e| match e {
-            Error::Backend { message, .. } => {
-                Error::Invalid(format!("fetching from {remote} failed: {message}"))
-            }
-            other => other,
-        })?;
+        let creds = self.credentials()?;
+        let out = pons_core::accounts::git_command(creds.as_ref())
+            .args(["fetch", "--quiet", &remote])
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(crate::error::io_err("running git fetch"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr = creds
+                .as_ref()
+                .map_or(stderr.to_string(), |c| c.redact(&stderr));
+            return Err(Error::Invalid(format!(
+                "fetching from {remote} failed: `git fetch --quiet {remote}` failed: {}",
+                stderr.trim()
+            )));
+        }
         let repo = self.load_repo().await?;
         let mut tx = repo.start_transaction();
         git::import_refs(tx.repo_mut(), &import_options())
@@ -763,7 +823,9 @@ impl PonsRepo {
             });
         }
         let refspec = format!("{}:refs/heads/{}", status.trunk_commit_id, status.trunk);
-        let out = Command::new("git")
+        let creds = self.credentials()?;
+        self.check_push(creds.as_ref(), &remote)?;
+        let out = pons_core::accounts::git_command(creds.as_ref())
             .args(["push", "--quiet", &remote, &refspec])
             .current_dir(&self.root)
             .stdin(Stdio::null())
@@ -771,6 +833,9 @@ impl PonsRepo {
             .map_err(crate::error::io_err("running git push"))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr = creds
+                .as_ref()
+                .map_or(stderr.to_string(), |c| c.redact(&stderr));
             if stderr.contains("rejected")
                 || stderr.contains("non-fast-forward")
                 || stderr.contains("fetch first")

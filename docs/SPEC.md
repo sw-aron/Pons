@@ -433,6 +433,10 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Rotate a secret | `pons secret rotate <NAME> [--from-env VAR]` | `pons_secret_rotate` |
 | Import a `.env` | `pons secret import-env <path> [--repo\|--global] [--replace]` | `pons_secret_import_env` |
 | Run with secrets | `pons secret run [--lane L] -- <cmd...>` | `pons_secret_run` (output redacted) |
+| Git accounts (never tokens) | `pons account list`, `pons account show` (this repo's) | `pons_account_list`, `pons_account_show` |
+| Add a git account | `pons account add [<id>] [--name] [--email] [--login] [--host] [--ssh-key] [--label] [--token-stdin\|--token-env VAR]`, `pons account import-gh [<user>] [--list]`, `pons account login [--client-id [--save-client-id]]` | `pons_account_add` (`token_from_env` only), `pons_account_import_gh`, `pons_account_gh_logins`, `pons_account_login_start` + `pons_account_login_poll` |
+| Remove / default git account | `pons account rm <id>`, `pons account default [<id>\|--clear]` | `pons_account_remove`, `pons_account_default` |
+| A repo's git account | `pons account use <id\|system>`, `pons account use --clear` | `pons_account_use` |
 | Shared-assets inventory | `pons assets [list]` | `pons_assets` |
 | Assets library | `pons library list [--kind]`, `pons library add <kind> <name> --from <path> [--entry] [--force]`, `pons library show <kind:name>`, `pons library rm <kind:name>` | `pons_library_list`, `pons_library_add`, `pons_library_show`, `pons_library_remove` |
 | Library profiles | `pons library profile new <name> -i <ref>... [-d] [--force]`, `pons library profile edit <name> [--add <ref>]... [--remove <ref>]... [-d]`, `pons library profile list` | `pons_library_profile_new`, `pons_library_profile_edit`, `pons_library_profile_list` |
@@ -609,7 +613,7 @@ is an action (`Request::action`), and each action needs a role:
 | `viewer` | `read`: anything with `is_write() == false` (lanes, status, review, log, why, files, cost, issues, reading settings), the read ops, `/v1/events`, `/v1/whoami` |
 | `contributor` | also `write` (create, describe, remove, sync, snapshot and scope lanes; undo; notes; issue new/edit/comment; stopping lane previews) and `agent-start` (start/stop agents), but only Claude Code in a scoped lane (`agent_start` op with `scope`), whose permission rules confine its edits and give it no shell |
 | `maintainer` | also `land` (land, `test`/`land_tested`, check steps, the landing queue, starting lane previews), `publish` (fetch, push, adopt, PR publishing, issue-sync apply) and any agent |
-| `owner` | also `approve` (protected paths), `settings` (authority, lane clones, init), `secrets` and `tokens` |
+| `owner` | also `approve` (protected paths), `settings` (authority, lane clones, init, a repo's git account), `secrets` (including managing git accounts: `account_default`, `account_remove`) and `tokens` |
 
 Principals: a device token by name (`phone`; `token:<name>` also works), a
 Cloudflare Access identity (`email:alice@example.com`, the lowercased
@@ -1679,6 +1683,88 @@ is still going may hold a value the agent printed until the run is
 scrubbed, and a value printed after a rotation in its old form is redacted
 only by the scrub at rotation time.
 
+## Git accounts (#97)
+
+Several GitHub identities at once, one per repo, without touching the
+person's global git or gh config: e.g. Pons as `sw-aron` and work repos as
+a work login, from one Pons.
+
+**Store.** `~/.pons/accounts.toml` (`$PONS_HOME`) holds the non-secret
+fields, one `[[account]]` per id: `id` (`[a-z0-9._-]`, `system` reserved),
+`label`, commit `name` and `email`, GitHub `login` and `host` (default
+`github.com`), optional `ssh_key`, `has_token`, `created_at`; plus
+`default` (an account id) and `oauth_client_id`. The token lives in the OS
+keychain through the secrets broker's backend (keychain account
+`pons-account.<id>`, so it never shows up as a brokered secret), never in a
+file or a reply. The first account added becomes the default; removing an
+account deletes its token.
+
+**Per-repo assignment.** `account = "<id>"` in the repo's
+`.pons/config.toml`, which is per checkout and never committed (the
+registry would also work, but the engine already reads this file, and
+`.pons/` moves with the checkout). Unset means the default account;
+`account = "system"`, or no default, means the global git/gh setup exactly
+as before accounts existed. `pons account use` goes through `Request::Account`
+so the daemon's open repo picks it up at once.
+
+**What uses it.**
+- Commits: the engine builds jj's user settings from the account's name and
+  email, so lane commits and landings are authored and committed as the
+  account (switching reloads them). Pons provenance trailers still say
+  which agent and model made a change.
+- `git fetch`/`git push` (trunk push, PR branch push, branch delete):
+  `git -c credential.helper= -c credential.helper='!f() {…}; f' …`, the
+  first clearing helpers from global/system config, the second answering
+  `get` for the account's host only from `PONS_GIT_HOST`,
+  `PONS_GIT_USERNAME`, `PONS_GIT_TOKEN` in the child's environment, with
+  `GIT_TERMINAL_PROMPT=0`. With `ssh_key`, `GIT_SSH_COMMAND="ssh -i <key>
+  -o IdentitiesOnly=yes"`. Nothing is written to any git config.
+- `gh` (publish, issue sync): `GH_TOKEN` (or `GH_HOST` +
+  `GH_ENTERPRISE_TOKEN` on other hosts) in the child's environment.
+- Token text is redacted (`[redacted]`) from every git and gh error Pons
+  passes on.
+
+**Sign-in.** GitHub's device flow (`POST /login/device/code`, then
+`/login/oauth/access_token` every `interval` s; scopes `repo workflow
+read:org user:email`), then `GET /user` (and `/user/emails`, else the
+noreply address) for login, name and email. GitHub's device code stays in
+the signing-in process; callers get a `login_id`, so an agent never holds
+anything it could exchange for a token. Pons ships **no OAuth client id**
+yet: borrowing the GitHub CLI's public one would show "GitHub CLI" on the
+consent screen and impersonate another app. Until an owner registers a
+Pons OAuth app (then `DEFAULT_CLIENT_ID` in `pons_core::accounts`), device
+sign-in needs `--client-id` (saved with `--save-client-id`),
+`oauth_client_id`, or `$PONS_GITHUB_CLIENT_ID`. The other ways in:
+`pons account import-gh [<user>]` copies a login gh already has (`gh auth
+token --hostname <host> --user <user>`; `--list` reads `gh auth status`),
+and `pons account add --token-stdin` takes a classic or fine-grained token.
+All GitHub HTTP goes through a small `Http` trait (ureq in production), so
+tests fake it and never touch the network.
+
+**Safety.** Before a push (trunk or PR branch) to a GitHub remote on the
+account's host, Pons asks `GET /repos/<owner>/<repo>` with the account's
+token: `permissions.push == false`, a 404/403 (can't see it) or a 401
+(token rejected) is an error naming the account and what to do, instead of
+git's 403. Answers are cached for 5 minutes per account and repo; network
+trouble lets git try. Agents and MCP see which account a repo uses
+(`pons_account_show`, `account` and `account_login` on repo listings) but
+no command or tool returns a token, and `pons_account_add` takes a token
+only from the server's environment.
+
+**Remote access.** Ops `accounts` (read), `account_default` and
+`account_remove` (`secrets`, owner); assigning a repo's account is the
+`Account` request (`settings`, owner) and reading it is a read. Adding or
+signing in accounts is host-only.
+
+**Desktop.** Settings › Git accounts lists accounts (default chip, "Make
+default", Remove with a confirmation), and adds them by "Sign in with
+GitHub" (the device code in a dialog, polled until done), "Import from gh"
+(gh's logins as buttons) or "Paste a token". The repo's right-click menu
+(sidebar and header) has "Git account ▸", a picker for the default, each
+account or the global setup; the sidebar's "remote" tag shows `· @login`,
+and the repo view has an account chip next to the remote chip that opens
+the same picker.
+
 ## Semantic why (M5)
 
 `pons ask "<question>" [--lane L] [--agent claude|codex] [--model M]`
@@ -2509,3 +2595,4 @@ browser.
 | 2026-12-02 | Repo listings (`pons repos list`, `pons_repos`, the app's sidebar) carry `remote` and `remote_url` (#84): the remote `.pons/config.toml` names, else `origin`, else the first git remote; both absent means the repo is local only. Computed per listing from git config (one `git config --get-regexp`, no network), never stored in `repos.toml`. The sidebar tags each project "remote" or "local" in faint gray, with the URL as the tooltip. |
 | 2026-12-02 | Clone and create (#85): `pons clone` and `pons create` are plain pons-api functions like `repo_add` (no repo exists yet for a `Request` envelope or the daemon), ending in the same in-process init and registration as `pons init`. Clones shell out to `git clone` (credentials, ssh config and protocols as the person's git has them) with prompts disabled, rather than cloning through jj-lib or gix. The CLI's default destination is `./<name>` like git; MCP's is beside the server's directory. |
 | 2026-12-02 | Agent settings (#90): settings list what's available (subscriptions claude/codex, roles, models, defaults, limits) and the orchestrator and coordinators choose model and effort per agent; tiers were dropped for optional presets. One resolver (`pons_api::resolve_agent`) behind every agent start validates and fills defaults, and balances unnamed starts (missing CLI, recent usage-limit failure, `max_concurrent`, then least busy). The soft cap and per-subscription limits never refuse a start. `~/.pons/agents.toml` with a per-repo `.pons/agents.toml` layered over built-in defaults; changes are maintainer-only remotely. Effort maps to Claude Code's `--effort` and Codex's `model_reasoning_effort`. |
+| 2026-12-02 | Git accounts (#97): non-secret fields in `~/.pons/accounts.toml`, tokens in the keychain via the broker's backend, a repo's account as `account` in its `.pons/config.toml` (unset: the default; `system`: global setup). Credentials are per invocation only: a `-c credential.helper` that reads the token from the child's env, `GIT_SSH_COMMAND` for SSH keys, `GH_TOKEN` for gh; never git config. Push permission is checked through the GitHub API before pushing (5-minute cache). Device-flow sign-in needs a configured OAuth client id: Pons doesn't borrow the GitHub CLI's, and offers `import-gh` and token paste meanwhile. `ureq` moves into `pons-core` (already in the lockfile for ponsd). |

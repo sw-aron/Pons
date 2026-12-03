@@ -462,6 +462,82 @@ pub struct SecretSetArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AccountAddArgs {
+    /// Account id (default: the GitHub login, lowercased).
+    pub id: Option<String>,
+    /// Commit author and committer name.
+    pub name: Option<String>,
+    /// Commit author and committer email.
+    pub email: Option<String>,
+    /// GitHub login.
+    pub login: Option<String>,
+    /// GitHub host (default github.com).
+    pub host: Option<String>,
+    /// Private key path for SSH remotes.
+    pub ssh_key: Option<String>,
+    pub label: Option<String>,
+    /// Read the token from this environment variable of the Pons MCP server. Tokens are never
+    /// accepted as tool arguments (transcripts keep them); ask the person to run
+    /// `pons account add --token-stdin`, `pons account import-gh` or `pons account login`.
+    pub token_from_env: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AccountImportGhArgs {
+    /// The gh login to import (default: gh's active login).
+    pub user: Option<String>,
+    pub id: Option<String>,
+    pub host: Option<String>,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AccountHostArg {
+    /// GitHub host (default github.com).
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AccountLoginStartArgs {
+    pub id: Option<String>,
+    pub host: Option<String>,
+    pub label: Option<String>,
+    /// A GitHub OAuth app's client id (default: the configured one).
+    pub client_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AccountLoginPollArgs {
+    /// From pons_account_login_start.
+    pub login_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AccountIdArg {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AccountDefaultArgs {
+    /// Make this account the default. Omit both fields to show the default.
+    pub id: Option<String>,
+    /// Remove the default (unassigned repos use the global git setup).
+    #[serde(default)]
+    pub clear: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AccountUseArgs {
+    /// Account id, or `system` for the global git and gh setup.
+    pub account: Option<String>,
+    /// Go back to the default account.
+    #[serde(default)]
+    pub clear: bool,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SecretRotateArgs {
     pub name: String,
     /// Read the new value from this environment variable of the Pons MCP server.
@@ -1589,6 +1665,167 @@ Setting an existing secret rotates it. No tool ever returns a value; processes g
             },
             args.description.as_deref(),
         ))
+    }
+
+    #[tool(
+        description = "List git accounts (id, commit name and email, GitHub login and host, SSH key path, whether a token \
+is stored) and the default. Never returns tokens. device_flow says whether pons_account_login_start can work."
+    )]
+    async fn pons_account_list(&self) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::account_list())
+    }
+
+    #[tool(
+        description = "Which git account a repo pushes, fetches, publishes and commits as: source is repo (assigned), \
+default, or system (the global git/gh setup). Never returns the token."
+    )]
+    async fn pons_account_show(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::account_show(&self.repo(args.repo)).await)
+    }
+
+    #[tool(
+        description = "Add or update a git account. With token_from_env (a variable of the Pons MCP server), login, name \
+and email come from GitHub unless all are given; tokens are never accepted as arguments. Without a token give id, name and email."
+    )]
+    async fn pons_account_add(
+        &self,
+        Parameters(args): Parameters<AccountAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let token = match args.token_from_env.as_deref() {
+            Some(var) => match std::env::var(var) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    return Self::reply::<()>(Err(format!(
+                        "environment variable {var} is not set in the Pons MCP server"
+                    )));
+                }
+            },
+            None => None,
+        };
+        Self::reply(
+            pons_api::account_add(
+                pons_api::AccountAdd {
+                    id: args.id,
+                    label: args.label,
+                    name: args.name,
+                    email: args.email,
+                    login: args.login,
+                    host: args.host,
+                    ssh_key: args.ssh_key,
+                },
+                token,
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Copy a login the GitHub CLI already has (gh auth token --user <user>) into a Pons git account. \
+The token goes from gh to the keychain without appearing in the reply."
+    )]
+    async fn pons_account_import_gh(
+        &self,
+        Parameters(args): Parameters<AccountImportGhArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            pons_api::account_import_gh(
+                args.user,
+                pons_api::AccountAdd {
+                    id: args.id,
+                    label: args.label,
+                    host: args.host,
+                    ..Default::default()
+                },
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "The GitHub logins the GitHub CLI (gh) has, to pick one for pons_account_import_gh."
+    )]
+    async fn pons_account_gh_logins(
+        &self,
+        Parameters(args): Parameters<AccountHostArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::account_gh_logins(args.host).await)
+    }
+
+    #[tool(
+        description = "Start signing in to GitHub by device flow: show the person user_code and verification_uri, then \
+call pons_account_login_poll with login_id every interval seconds until status is done (or expired/denied)."
+    )]
+    async fn pons_account_login_start(
+        &self,
+        Parameters(args): Parameters<AccountLoginStartArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            pons_api::account_login_start(
+                args.client_id,
+                pons_api::AccountAdd {
+                    id: args.id,
+                    label: args.label,
+                    host: args.host,
+                    ..Default::default()
+                },
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Check a device-flow sign-in once: pending, done (with the stored account, never its token), \
+expired or denied."
+    )]
+    async fn pons_account_login_poll(
+        &self,
+        Parameters(args): Parameters<AccountLoginPollArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::account_login_poll(args.login_id).await)
+    }
+
+    #[tool(description = "Remove a git account and its token from the keychain.")]
+    async fn pons_account_remove(
+        &self,
+        Parameters(args): Parameters<AccountIdArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            pons_api::account_remove(&args.id)
+                .map(|removed| serde_json::json!({ "removed": removed })),
+        )
+    }
+
+    #[tool(
+        description = "Show, set or clear the default git account (used by repos with none assigned)."
+    )]
+    async fn pons_account_default(
+        &self,
+        Parameters(args): Parameters<AccountDefaultArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = if args.clear || args.id.is_some() {
+            pons_api::account_default(args.id.as_deref())
+        } else {
+            pons_api::account_list().map(|l| l.default)
+        };
+        Self::reply(result.map(|default| serde_json::json!({ "default": default })))
+    }
+
+    #[tool(
+        description = "Assign a git account to a repo (account=system: the global git/gh setup; clear=true: back to the \
+default). Its name and email author new commits; its credentials are used for push, fetch, pull requests and issue sync."
+    )]
+    async fn pons_account_use(
+        &self,
+        Parameters(args): Parameters<AccountUseArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.account.is_none() && !args.clear {
+            return Self::reply::<()>(Err("give an account (or system), or clear=true".into()));
+        }
+        let account = if args.clear { None } else { args.account };
+        Self::reply(pons_api::account_use(&self.repo(args.repo), account).await)
     }
 
     #[tool(

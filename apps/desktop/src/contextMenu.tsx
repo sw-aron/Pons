@@ -26,6 +26,11 @@ export function openContextMenu(e: ReactMouseEvent | MouseEvent, items: MenuItem
   showMenu?.({ x: e.clientX, y: e.clientY, items });
 }
 
+/** A menu at a point, e.g. a follow-up menu where the last one was. */
+export function openMenuAt(x: number, y: number, items: MenuItem[]) {
+  showMenu?.({ x, y, items });
+}
+
 /** A dropdown: the same menu, under a button (right edges lined up). */
 export function openMenuBelow(anchor: HTMLElement, items: MenuItem[]) {
   const r = anchor.getBoundingClientRect();

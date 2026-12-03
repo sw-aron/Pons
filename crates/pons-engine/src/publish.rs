@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use pons_core::config::{Authority, LandVia};
 use pons_core::{Landing, PONS_DIR};
@@ -318,16 +318,22 @@ impl PonsRepo {
         }
         let branch = pr_branch(&first.lane, &first.change_id);
         let refspec = format!("{}:refs/heads/{branch}", first.commit_id);
-        let out = Command::new("git")
+        let creds = self.credentials()?;
+        self.check_push(creds.as_ref(), &remote)?;
+        let out = pons_core::accounts::git_command(creds.as_ref())
             .args(["push", "--quiet", "--force", &remote, &refspec])
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .output()
             .map_err(io_err("running git push"))?;
         if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr = creds
+                .as_ref()
+                .map_or(stderr.to_string(), |c| c.redact(&stderr));
             return Err(Error::Invalid(format!(
                 "pushing {branch} to {remote} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                stderr.trim()
             )));
         }
         Ok(BranchPush {

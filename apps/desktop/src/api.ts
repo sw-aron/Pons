@@ -416,6 +416,47 @@ export interface RepoEntry {
   /** The git remote trunk syncs with; absent when the repo is local only. */
   remote?: string;
   remote_url?: string;
+  /** The git account the repo pushes as (`pons account use`), if any. */
+  account?: string;
+  account_login?: string;
+}
+/** A git account (#97). Never carries the token. */
+export interface GitAccount {
+  id: string;
+  label?: string | null;
+  name: string;
+  email: string;
+  login?: string | null;
+  host: string;
+  ssh_key?: string | null;
+  has_token: boolean;
+  created_at: number;
+}
+export interface GitAccountView extends GitAccount {
+  default: boolean;
+}
+export interface GitAccountList {
+  accounts: GitAccountView[];
+  default: string | null;
+  /** Whether a GitHub OAuth client id is configured for device sign-in. */
+  device_flow: boolean;
+}
+export interface RepoAccount {
+  assigned: string | null;
+  account: GitAccount | null;
+  source: "repo" | "default" | "system";
+}
+export interface LoginStart {
+  login_id: string;
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+}
+export interface LoginPoll {
+  status: "pending" | "done" | "expired" | "denied";
+  account?: GitAccount | null;
+  interval: number;
 }
 export interface AgentRun {
   repo: string;
@@ -763,6 +804,20 @@ export const api = {
   updateCheck: () => call<UpdateInfo | null>("update_check"),
   /** Installs the downloaded update and relaunches the app. */
   updateRestart: () => call<void>("update_restart"),
+
+  accounts: () => call<GitAccountList>("account_list"),
+  accountAddToken: (token: string, id: string | null = null) => call<GitAccount>("account_add_token", { token, id, label: null }),
+  accountGhLogins: () => call<string[]>("account_gh_logins"),
+  accountImportGh: (user: string | null) => call<GitAccount>("account_import_gh", { user }),
+  accountLoginStart: (clientId: string | null) => call<LoginStart>("account_login_start", { client_id: clientId }),
+  accountLoginPoll: (loginId: string) => call<LoginPoll>("account_login_poll", { login_id: loginId }),
+  accountRemove: (id: string) => call<boolean>("account_remove", { id }),
+  accountDefault: (id: string | null) => call<string | null>("account_default", { id }),
+  /** Which account a repo uses. */
+  repoAccount: (repo: string) => request<RepoAccount>(repo, "account", {}),
+  /** Assign an account (`"system"`: global git setup; null: the default). */
+  repoAccountUse: (repo: string, account: string | null) =>
+    request<RepoAccount>(repo, "account", account === null ? { clear: true } : { set: account }),
 
   repos: () => call<RepoEntry[]>("repos"),
   repoAdd: (path: string) => call<RepoEntry>("repo_add", { path }),

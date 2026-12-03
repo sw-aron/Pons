@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, inTauri, isAgent, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
-import { ConfirmHost, Logo, overlayTitleBar, repoLabels, usePoll } from "./ui";
+import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
 import { RepoView, type RepoTab } from "./views/RepoView";
@@ -11,8 +11,8 @@ import { HelpMenu } from "./tour/HelpMenu";
 import { SettingsView } from "./views/SettingsView";
 import { UpdateToast } from "./updates";
 import { useNotificationClicks } from "./notifications";
-import { ContextMenuHost, openContextMenu } from "./contextMenu";
-import { collapse, confirmForgetRepo, confirmRemoveLane, laneMenu, repoMenu, useCollapsed } from "./menus";
+import { ContextMenuHost, openContextMenu, openMenuAt } from "./contextMenu";
+import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, laneMenu, repoMenu, useCollapsed } from "./menus";
 import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
 
 export type Route =
@@ -101,6 +101,7 @@ export function App() {
               running={runningLanes}
               query={query.trim()}
               onRemoved={() => void repos.reload()}
+              onChanged={() => void repos.reload()}
             />
           ))}
           </div>
@@ -170,6 +171,8 @@ function RepoGroup(props: {
   repos: string[];
   running: Set<string>;
   onRemoved: () => void;
+  /** The repo's listing changed (e.g. its git account). */
+  onChanged: () => void;
   first?: boolean;
   /** Sidebar search: show the repo if its name matches, else only its matching lanes. */
   query: string;
@@ -197,14 +200,34 @@ function RepoGroup(props: {
       fail(e);
     }
   };
-  const onRepoMenu = (e: React.MouseEvent) =>
+  const pickAccount = async (x: number, y: number) => {
+    try {
+      const [list, current] = await Promise.all([api.accounts(), api.repoAccount(repo.path)]);
+      openMenuAt(x, y, accountMenu({
+        list,
+        current,
+        pick: (account) => {
+          api.repoAccountUse(repo.path, account).then(() => {
+            props.onChanged();
+            remoteChanged(repo.path);
+          }, fail);
+        },
+      }));
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const onRepoMenu = (e: React.MouseEvent) => {
+    const { clientX: x, clientY: y } = e;
     openContextMenu(e, repoMenu({
       repo: repo.path,
       repos: props.repos,
       state: props.collapsed,
       newLane: () => go({ kind: "new", repo: repo.path }),
       forget: () => void forget(),
+      gitAccount: () => void pickAccount(x, y),
     }));
+  };
   const lanes = usePoll(() => api.lanes(repo.path), [repo.path], 4000);
   const chat = usePoll(() => api.chatStatus(repo.path), [repo.path], 5000);
   const chatHere = route?.kind === "repo" && route.repo === repo.path && route.tab === "chat";
@@ -229,8 +252,9 @@ function RepoGroup(props: {
           {repo.name}
           <span className="faint" style={{ fontWeight: 400 }}>
             {label.slice(repo.name.length)}
-            <span title={repo.remote ? `${repo.remote}: ${repo.remote_url ?? ""}` : "No git remote: changes stay on this Mac"}>
+            <span title={repo.remote ? `${repo.remote}: ${repo.remote_url ?? ""}${repo.account ? `\nas git account ${repo.account}` : ""}` : "No git remote: changes stay on this Mac"}>
               {" "}{repo.remote ? "remote" : "local"}
+              {repo.remote && repo.account_login ? ` · @${repo.account_login}` : ""}
             </span>
           </span>
         </span>

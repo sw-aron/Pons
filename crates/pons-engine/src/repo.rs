@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Context, Error, Result, io_err};
 use crate::fsmonitor::{FsMonitor, fsmonitor_paths, tree_key};
-use crate::settings::user_settings;
+use crate::settings::user_settings_for;
 
 /// New untracked files larger than this are left untracked (jj's default).
 const MAX_NEW_FILE_SIZE: u64 = 1 << 20;
@@ -46,7 +46,9 @@ pub struct PonsRepo {
     /// daemon has the repo open.
     pub(crate) config: std::cell::RefCell<RepoConfig>,
     pub(crate) meta: MetaStore,
-    pub(crate) settings: UserSettings,
+    /// Behind a RefCell so switching the repo's git account takes effect
+    /// while the daemon has the repo open.
+    pub(crate) settings: std::cell::RefCell<UserSettings>,
     /// The daemon's file watcher, when there is one: it lets snapshots look
     /// only at changed paths. See [`crate::fsmonitor`].
     pub(crate) fsmonitor: Option<Arc<dyn FsMonitor>>,
@@ -163,7 +165,7 @@ impl PonsRepo {
             )));
         }
 
-        let settings = user_settings()?;
+        let settings = user_settings_for(None)?;
         let (mut workspace, repo) =
             Workspace::init_external_git(&settings, &root, WorkspaceName::DEFAULT, &git_dir)
                 .await
@@ -244,7 +246,7 @@ impl PonsRepo {
             root,
             config: config.into(),
             meta,
-            settings,
+            settings: settings.into(),
             fsmonitor: None,
         };
         // `reset` above records the files without stat data, so the first
@@ -265,12 +267,12 @@ impl PonsRepo {
         let pons_dir = root.join(PONS_DIR);
         let config = RepoConfig::load(&pons_dir.join("config.toml"))?;
         let meta = MetaStore::open(&pons_dir.join("pons.db"))?;
-        let settings = user_settings()?;
+        let settings = user_settings_for(config.account.as_deref())?;
         Ok(Self {
             root,
             config: config.into(),
             meta,
-            settings,
+            settings: settings.into(),
             fsmonitor: None,
         })
     }
@@ -1081,7 +1083,7 @@ impl PonsRepo {
     // ---- internals ----
 
     fn git_subprocess_options(&self) -> Result<GitSubprocessOptions> {
-        GitSubprocessOptions::from_settings(&self.settings).ctx("reading git settings")
+        GitSubprocessOptions::from_settings(&self.settings.borrow()).ctx("reading git settings")
     }
 
     /// Snapshot a lane, then return the repo and the lane's current commit.
@@ -1154,7 +1156,7 @@ impl PonsRepo {
             .ctx("finding workspace")?;
         loader
             .load(
-                &self.settings,
+                &self.settings.borrow(),
                 &default_backend_factories(),
                 &default_working_copy_factories(),
             )

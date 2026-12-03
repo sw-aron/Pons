@@ -2,7 +2,7 @@
 // why), history of landings, and the agents Pons has started here.
 
 import { forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentRun, type HandoffNote, type LaneView, type WhyHunk } from "../api";
+import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentRun, type HandoffNote, type LaneView, type RepoAccount, type WhyHunk } from "../api";
 import type { Go } from "../App";
 import { confirmDialog, Empty, ErrorBox, PublishChip, remoteChanged, Spinner, StatusMark, useAction, usePoll, useRemoteChanged } from "../ui";
 import { TopBar } from "./LaneView";
@@ -11,8 +11,8 @@ import { IssuesTab } from "./IssuesTab";
 import { CostTab } from "./CostTab";
 import { RunningPreviews } from "./PreviewPanel";
 import { ChatTab } from "./ChatTab";
-import { openContextMenu } from "../contextMenu";
-import { confirmForgetRepo, repoMenu, useCollapsed } from "../menus";
+import { openContextMenu, openMenuAt, openMenuBelow } from "../contextMenu";
+import { accountMenu, confirmForgetRepo, repoMenu, useCollapsed } from "../menus";
 
 export type RepoTab = "chat" | "code" | "history" | "landing" | "issues" | "agents" | "cost";
 
@@ -50,13 +50,22 @@ export function RepoView(props: {
   };
   return (
     <>
-      <TopBar title={name} tip={repo} onContextMenu={(e) => openContextMenu(e, repoMenu({
-        repo,
-        repos: props.repos,
-        state: collapsed,
-        newLane: () => go({ kind: "new", repo }),
-        forget: () => void forget(),
-      }))}>
+      <TopBar title={name} tip={repo} onContextMenu={(e) => {
+        const { clientX: x, clientY: y } = e;
+        openContextMenu(e, repoMenu({
+          repo,
+          repos: props.repos,
+          state: collapsed,
+          newLane: () => go({ kind: "new", repo }),
+          forget: () => void forget(),
+          gitAccount: () => void Promise.all([api.accounts(), api.repoAccount(repo)]).then(([list, current]) =>
+            openMenuAt(x, y, accountMenu({
+              list,
+              current,
+              pick: (account) => void api.repoAccountUse(repo, account).then(() => remoteChanged(repo)),
+            }))),
+        }));
+      }}>
         <div className="tabs">
           {(Object.keys(TAB_LABEL) as RepoTab[]).map((t) => (
             <button key={t} data-tour={`tab-${t}`} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
@@ -87,7 +96,8 @@ export function RepoView(props: {
 
 function RemoteControls({ repo }: { repo: string }) {
   const status = usePoll(() => api.remote(repo), [repo], 15000);
-  useRemoteChanged(repo, () => void status.reload());
+  const account = usePoll(() => api.repoAccount(repo), [repo], 0);
+  useRemoteChanged(repo, () => { void status.reload(); void account.reload(); });
   const action = useAction();
   const s = status.data;
   if (!s) return null;
@@ -112,6 +122,7 @@ function RemoteControls({ repo }: { repo: string }) {
         title={action.error ?? `Authority: ${s.authority === "git" ? `${s.remote} is the source of truth` : "Pons is the source of truth"}. Click to switch.`}>
         {s.authority === "git" ? `${s.remote} owns trunk` : "Pons owns trunk"} · {state}
       </button>
+      <AccountChip repo={repo} current={account.data} onPicked={() => { void account.reload(); remoteChanged(repo); }} />
       <button className="btn ghost small" data-tour="remote" disabled={!!action.busy}
         onClick={() => void action.run("fetch", async () => { await api.fetch(repo); await status.reload(); })}>
         {action.busy === "fetch" ? <Spinner /> : null} Fetch
@@ -124,6 +135,31 @@ function RemoteControls({ repo }: { repo: string }) {
         </button>
       )}
     </>
+  );
+}
+
+/** The git account this repo pushes as (#97); click to pick another. */
+function AccountChip({ repo, current, onPicked }: { repo: string; current: RepoAccount | null; onPicked: () => void }) {
+  const action = useAction();
+  if (!current) return null;
+  const a = current.account;
+  const label = a ? `@${a.login ?? a.id}` : "global git";
+  const open = (el: HTMLElement) =>
+    void action.run("accounts", async () => {
+      const list = await api.accounts();
+      openMenuBelow(el, accountMenu({
+        list,
+        current,
+        pick: (account) => void action.run("use", async () => { await api.repoAccountUse(repo, account); onPicked(); }),
+      }));
+    });
+  return (
+    <button className="chip" style={{ cursor: "pointer" }} onClick={(e) => open(e.currentTarget)}
+      title={action.error ?? (a
+        ? `Commits, pushes and pull requests as ${a.name} <${a.email}> (${current.source === "repo" ? "this repo's account" : "the default account"}). Click to change.`
+        : "Uses your global git and gh setup. Click to pick a git account.")}>
+      {label}
+    </button>
   );
 }
 

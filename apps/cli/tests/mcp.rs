@@ -133,6 +133,16 @@ fn agent_workflow_over_mcp() {
     assert_eq!(
         names,
         [
+            "pons_account_add",
+            "pons_account_default",
+            "pons_account_gh_logins",
+            "pons_account_import_gh",
+            "pons_account_list",
+            "pons_account_login_poll",
+            "pons_account_login_start",
+            "pons_account_remove",
+            "pons_account_show",
+            "pons_account_use",
             "pons_add_remote",
             "pons_adopt",
             "pons_agent_chat_log",

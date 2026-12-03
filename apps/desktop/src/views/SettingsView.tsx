@@ -1,4 +1,4 @@
-// Settings: agents (AgentSettings.tsx), which notifications to show, auto-update status, and the
+// Settings: agents (AgentSettings.tsx), git accounts (GitAccounts.tsx), which notifications to show, auto-update status, and the
 // bundled command line tools (cliTools.tsx).
 // Notification switches are Pons's global settings (~/.pons/notify.toml), the
 // same ones `pons notify` and the MCP tools change.
@@ -9,6 +9,7 @@ import { ErrorBox, Spinner, useAction, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
 import { CliToolsCard } from "../cliTools";
 import { AgentSettingsCard } from "./AgentSettings";
+import { GitAccountsCard } from "./GitAccounts";
 import "../notify.css";
 
 const LABEL: Record<NotifyKind, string> = {
@@ -27,6 +28,7 @@ export function SettingsView() {
       <div className="content">
         <div className="page">
           <AgentSettingsCard />
+          <GitAccountsCard />
           <NotificationSettings />
           <UpdateSettings />
           <CliToolsCard />

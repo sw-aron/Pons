@@ -3,7 +3,7 @@
 
 import type {
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  AgentOptions, AgentSettings, NotifyKindSetting, PublishStatus, QueueEntry, RemoteStatus, Review, RunTotals, SecretInfo, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteStatus, Review, RunTotals, SecretInfo, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -452,6 +452,33 @@ const files = [
 
 // Repos added in the preview (clone, create, add existing), until reload.
 const addedRepos: { path: string; name: string; added_at: number }[] = [];
+
+// Git accounts (#97): two, like the owner's personal and work logins. The
+// device flow "completes" on the second poll.
+const gitAccounts: GitAccount[] = [
+  { id: "you", name: "You", email: "you@example.com", login: "you", host: "github.com", has_token: true, created_at: now - 86400 },
+  { id: "work", label: "Acme", name: "You at Acme", email: "you@acme.test", login: "you-acme", host: "github.com", has_token: true, created_at: now - 3600 },
+];
+let defaultAccount: string | null = "you";
+const repoAccounts: Record<string, string | null> = { [FORK]: "work" };
+let loginPolls = 0;
+function accountView() {
+  return {
+    accounts: gitAccounts.map((a) => ({ ...a, default: a.id === defaultAccount })),
+    default: defaultAccount,
+    device_flow: true,
+  };
+}
+function repoAccount(repo: unknown) {
+  const assigned = repoAccounts[String(repo)] ?? null;
+  const id = assigned === "system" ? null : (assigned ?? defaultAccount);
+  const account = gitAccounts.find((a) => a.id === id) ?? null;
+  return { assigned, account, source: assigned === "system" || !account ? "system" : assigned ? "repo" : "default" };
+}
+function withAccount<T extends { path: string }>(r: T) {
+  const a = repoAccount(r.path).account;
+  return a ? { ...r, account: a.id, account_login: a.login ?? undefined } : r;
+}
 const takenPaths = [REPO, NO_REMOTE, FORK, "/Users/you/Developer/demo"];
 
 function mockAddRepo(path: string, how: "add" | "new") {
@@ -538,9 +565,41 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return [
         { path: REPO, name: "demo", added_at: now, remote: "origin", remote_url: "git@github.com:you/demo.git" },
         { path: NO_REMOTE, name: "flowform", added_at: now },
-        { path: FORK, name: "demo", added_at: now, remote: "origin", remote_url: "git@github.com:you/demo.git" },
+        { path: FORK, name: "demo", added_at: now, remote: "origin", remote_url: "git@github.com:acme/demo.git" },
         ...addedRepos,
-      ];
+      ].map(withAccount);
+    case "account_list":
+      return accountView();
+    case "account_gh_logins":
+      return ["you", "you-acme"];
+    case "account_import_gh":
+    case "account_add_token": {
+      const login = String(args.user ?? args.id ?? "new-login");
+      const a: GitAccount = { id: login.toLowerCase(), name: login, email: `${login}@example.com`, login, host: "github.com", has_token: true, created_at: now };
+      const i = gitAccounts.findIndex((x) => x.id === a.id);
+      if (i >= 0) gitAccounts[i] = a; else gitAccounts.push(a);
+      defaultAccount ??= a.id;
+      return a;
+    }
+    case "account_login_start":
+      loginPolls = 0;
+      return { login_id: "mock", user_code: "WDJB-MJHT", verification_uri: "https://github.com/login/device", expires_in: 900, interval: 2 };
+    case "account_login_poll": {
+      loginPolls++;
+      if (loginPolls < 2) return { status: "pending", interval: 2 };
+      const a: GitAccount = { id: "octo", name: "Octo Cat", email: "octo@example.com", login: "octo", host: "github.com", has_token: true, created_at: now };
+      if (!gitAccounts.some((x) => x.id === a.id)) gitAccounts.push(a);
+      return { status: "done", account: a, interval: 2 };
+    }
+    case "account_remove": {
+      const i = gitAccounts.findIndex((x) => x.id === args.id);
+      if (i >= 0) gitAccounts.splice(i, 1);
+      if (defaultAccount === args.id) defaultAccount = null;
+      return i >= 0;
+    }
+    case "account_default":
+      defaultAccount = (args.id as string | null) ?? null;
+      return defaultAccount;
     case "default_repo_dir":
       return "/Users/you/Developer";
     case "pick_folder":
@@ -691,6 +750,14 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
           });
         case "why":
           return { ...why, path: String(req.params?.path) };
+        case "account": {
+          if (p.clear) repoAccounts[String(args.repo)] = null;
+          else if (typeof p.set === "string") {
+            if (p.set !== "system" && !gitAccounts.some((a) => a.id === p.set)) throw `no git account "${p.set}"`;
+            repoAccounts[String(args.repo)] = p.set;
+          }
+          return repoAccount(args.repo);
+        }
         case "authority": {
           const r = remoteOf(args.repo);
           if (p.set === "git" || p.set === "local") r.authority = p.set;
