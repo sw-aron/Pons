@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 import { api, inTauri, type DaemonStatus, type PhonePairing } from "./api";
 import { confirmDialog, ErrorBox, useAction } from "./ui";
 import "./pairPhone.css";
+import { SettingsSection } from "./views/settingsSections";
 
 type DaemonInfo = DaemonStatus["info"];
 
@@ -46,12 +47,9 @@ const SCOPES: { scope: "read" | "write" | "admin"; label: string; hint: string }
 
 export function PairPhoneCard() {
   return (
-    <div className="card">
-      <div className="card-head">
-        <span>Pair a phone</span>
-      </div>
+    <SettingsSection id="pair-phone">
       <PairPhone />
-    </div>
+    </SettingsSection>
   );
 }
 

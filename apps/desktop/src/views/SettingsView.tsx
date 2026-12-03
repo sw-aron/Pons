@@ -1,10 +1,11 @@
-// Settings: agents (AgentSettings.tsx), git accounts (GitAccounts.tsx), the cloud host (CloudHost.tsx),
+// Settings: a sticky table of contents beside the sections (settingsSections.tsx), then
+// agents (AgentSettings.tsx), git accounts (GitAccounts.tsx), the cloud host (CloudHost.tsx),
 // which notifications to show, remote access (RemoteAccess.tsx), auto-update status, and the bundled
 // command line tools (cliTools.tsx).
 // Notification switches are Pons's global settings (~/.pons/notify.toml), the
 // same ones `pons notify` and the MCP tools change.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, inTauri, type NotifyKind, type NotifyKindSetting } from "../api";
 import { ErrorBox, Spinner, useAction, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
@@ -14,6 +15,7 @@ import { GitAccountsCard } from "./GitAccounts";
 import { CloudHostCard } from "./CloudHost";
 import { RemoteAccessCard } from "./RemoteAccess";
 import { PairPhoneCard } from "../pairPhone";
+import { SETTINGS_SECTIONS, SettingsSection, sectionElementId, type SettingsSectionId } from "./settingsSections";
 import "../notify.css";
 
 const LABEL: Record<NotifyKind, string> = {
@@ -28,20 +30,99 @@ const LABEL: Record<NotifyKind, string> = {
   chat_approval: "Chat asks to allow something",
 };
 
-export function SettingsView() {
+/**
+ * `section` scrolls to that section; `at` changes each time the sidebar menu
+ * picks one, so picking the same section again scrolls back to it.
+ */
+export function SettingsView({ section, at }: { section?: SettingsSectionId; at?: number }) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const [current, setCurrent] = useState<SettingsSectionId>(section ?? SETTINGS_SECTIONS[0].id);
+
+  // A jump owns the highlight until its scroll settles, so a section near the
+  // end (whose title can't reach the top) still shows as the one picked.
+  const jumpedAt = useRef(0);
+  const jump = (id: SettingsSectionId, smooth: boolean) => {
+    setCurrent(id);
+    jumpedAt.current = Date.now();
+    document.getElementById(sectionElementId(id))?.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+  };
+
+  // Opened on a section: the cards above it load after the first render and
+  // push it down, so keep it in place while they do, until the user scrolls.
+  useEffect(() => {
+    if (!section) return;
+    jump(section, false);
+    const box = scroller.current?.firstElementChild;
+    if (!box || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => jump(section, false));
+    observer.observe(box);
+    const stop = () => observer.disconnect();
+    const timer = window.setTimeout(stop, 3000);
+    const el = scroller.current!;
+    el.addEventListener("wheel", stop, { once: true, passive: true });
+    el.addEventListener("touchstart", stop, { once: true, passive: true });
+    el.addEventListener("keydown", stop, { once: true });
+    el.addEventListener("mousedown", stop, { once: true });
+    return () => {
+      stop();
+      window.clearTimeout(timer);
+      el.removeEventListener("wheel", stop);
+      el.removeEventListener("touchstart", stop);
+      el.removeEventListener("keydown", stop);
+      el.removeEventListener("mousedown", stop);
+    };
+  }, [section, at]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // The current section is the last one whose title has scrolled to the top
+  // of the page (or the last section once the page is scrolled to the end).
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const onScroll = () => {
+      if (Date.now() - jumpedAt.current < 900) return;
+      const top = el.getBoundingClientRect().top + 48;
+      let found: SettingsSectionId = SETTINGS_SECTIONS[0].id;
+      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 4) {
+        found = SETTINGS_SECTIONS[SETTINGS_SECTIONS.length - 1].id;
+      } else {
+        for (const s of SETTINGS_SECTIONS) {
+          const node = document.getElementById(sectionElementId(s.id));
+          if (node && node.getBoundingClientRect().top <= top) found = s.id;
+        }
+      }
+      setCurrent(found);
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, []);
+
   return (
     <>
       <TopBar title="Settings" />
-      <div className="content">
-        <div className="page">
-          <AgentSettingsCard />
-          <GitAccountsCard />
-          <CloudHostCard />
-          <NotificationSettings />
-          <RemoteAccessCard />
-          <PairPhoneCard />
-          <UpdateSettings />
-          <CliToolsCard />
+      <div className="content" ref={scroller}>
+        <div className="settings-layout">
+          <nav className="settings-toc" aria-label="Settings sections">
+            {SETTINGS_SECTIONS.map((s) => (
+              <button
+                key={s.id}
+                className={`settings-toc-item ${current === s.id ? "active" : ""}`}
+                aria-current={current === s.id ? "location" : undefined}
+                onClick={() => jump(s.id, true)}
+              >
+                {s.title}
+              </button>
+            ))}
+          </nav>
+          <div className="settings-sections">
+            <AgentSettingsCard />
+            <GitAccountsCard />
+            <CloudHostCard />
+            <NotificationSettings />
+            <RemoteAccessCard />
+            <PairPhoneCard />
+            <UpdateSettings />
+            <CliToolsCard />
+          </div>
         </div>
       </div>
     </>
@@ -58,14 +139,14 @@ function NotificationSettings() {
     void action.run(row.kind, async () => setRows(await api.notifySet(row.kind, !row.enabled)));
 
   return (
-    <div className="card">
-      <div className="card-head">
-        <span>Notifications</span>
-        <span className="spacer" />
+    <SettingsSection
+      id="notifications"
+      actions={
         <button className="btn ghost small" disabled={!!action.busy} onClick={() => void action.run("test", () => api.notifyTest())}>
           Send a test
         </button>
-      </div>
+      }
+    >
       {list.loading && !shown && <div className="card-body"><Spinner /></div>}
       <ErrorBox error={list.error ?? action.error} />
       {(shown ?? []).map((row) => (
@@ -90,7 +171,7 @@ function NotificationSettings() {
         apply to <code>pons notify</code> and to ponsd's <code>/v1/events</code> for remote clients.
         {!inTauri && " (Browser preview: no system notifications are shown.)"}
       </div>
-    </div>
+    </SettingsSection>
   );
 }
 
@@ -99,24 +180,22 @@ function UpdateSettings() {
   const action = useAction();
   const s = status.data;
   return (
-    <div className="card">
-      <div className="card-head">
-        <span>Updates</span>
-        <span className="spacer" />
-        {s?.ready ? (
-          <button className="btn primary small" disabled={!!action.busy} onClick={() => void action.run("restart", () => api.updateRestart())}>
-            Restart to update to {s.ready.version}
-          </button>
-        ) : (
-          <button
-            className="btn ghost small"
-            disabled={!!action.busy || (s ? !s.enabled && inTauri : true)}
-            onClick={() => void action.run("check", async () => { await api.updateCheck(); await status.reload(); })}
-          >
-            {action.busy === "check" ? "Checking…" : "Check now"}
-          </button>
-        )}
-      </div>
+    <SettingsSection
+      id="updates"
+      actions={s?.ready ? (
+        <button className="btn primary small" disabled={!!action.busy} onClick={() => void action.run("restart", () => api.updateRestart())}>
+          Restart to update to {s.ready.version}
+        </button>
+      ) : (
+        <button
+          className="btn ghost small"
+          disabled={!!action.busy || (s ? !s.enabled && inTauri : true)}
+          onClick={() => void action.run("check", async () => { await api.updateCheck(); await status.reload(); })}
+        >
+          {action.busy === "check" ? "Checking…" : "Check now"}
+        </button>
+      )}
+    >
       <div className="card-body small-text">
         {s && (
           <>
@@ -131,6 +210,6 @@ function UpdateSettings() {
         )}
         <ErrorBox error={status.error ?? action.error} />
       </div>
-    </div>
+    </SettingsSection>
   );
 }

@@ -608,6 +608,68 @@ table.plain tr:last-child td { border-bottom: 0; }
 }
 .menu-item:hover, .menu-item:focus-visible { background: var(--bg-hover); outline: none; }
 .menu-item:disabled { color: var(--text-3); }
+.menu-label { padding: 4px 8px 2px; font-size: 11px; font-weight: 600; color: var(--text-3); }
+
+/* Settings (#124): a sticky table of contents beside the sections; each
+   section is a large title above a card that stands out from the page. */
+.settings-layout {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr);
+  gap: 32px;
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 22px 24px 48px;
+}
+.settings-toc {
+  position: sticky;
+  top: 22px;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.settings-toc-item {
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-2);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.settings-toc-item:hover { background: var(--bg-hover); color: var(--text); }
+.settings-toc-item.active { background: var(--bg-active); color: var(--text); font-weight: 600; }
+.settings-toc-item:focus-visible { outline: 2px solid var(--acc-border); outline-offset: -2px; }
+.settings-sections { min-width: 0; }
+.settings-section { scroll-margin-top: 16px; }
+.settings-section + .settings-section { margin-top: 36px; }
+.settings-section-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 28px;
+  margin: 0 0 10px 2px;
+}
+.settings-section-head h2 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
+.settings-section-head .spacer { flex: 1; }
+.settings-card { background: var(--bg-side); border-color: var(--border-strong); }
+.settings-card > :first-child { border-top: 0; }
+@media (max-width: 760px) {
+  .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 0 16px 48px; }
+  .settings-toc {
+    top: 0;
+    z-index: 5;
+    flex-direction: row;
+    overflow-x: auto;
+    padding: 10px 0;
+    background: var(--bg);
+  }
+  .settings-toc-item { flex: none; }
+  .settings-section { scroll-margin-top: 60px; }
+}
 
 /* Right-click menu (contextMenu.tsx): placed at the pointer, kept inside the window. */
 .context-menu {

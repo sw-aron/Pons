@@ -9,6 +9,7 @@ import { useState } from "react";
 import { api, inTauri, type RemoteAccessStatus, type RemoteMode } from "../api";
 import { ErrorBox, Spinner, confirmDialog, useAction, usePoll } from "../ui";
 import { openTour } from "../tour/Tours";
+import { SettingsSection } from "./settingsSections";
 
 type Choice = Exclude<RemoteMode, "listen">;
 
@@ -53,11 +54,10 @@ export function RemoteAccessCard() {
   };
 
   return (
-    <div className="card">
-      <div className="card-head">
-        <span className="grow">Remote access</span>
-        <button className="btn ghost small" onClick={() => openTour("phone")}>Set up a phone step by step</button>
-      </div>
+    <SettingsSection
+      id="remote-access"
+      actions={<button className="btn ghost small" onClick={() => openTour("phone")}>Set up a phone step by step</button>}
+    >
       {status.loading && !s && <div className="card-body"><Spinner /></div>}
       {s && (
         <>
@@ -106,7 +106,7 @@ export function RemoteAccessCard() {
         {s ? ` (${s.tokens.length} so far)` : ""}.
         {!inTauri && " (Browser preview: sample data; try ?remote=tailscale, waiting, retrying, cloudflare or stopped.)"}
       </div>
-    </div>
+    </SettingsSection>
   );
 }
 

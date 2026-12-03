@@ -7,6 +7,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type GitAccountView, type LoginStart } from "../api";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner, useAction, usePoll } from "../ui";
+import { SettingsSection } from "./settingsSections";
 
 export function GitAccountsCard() {
   const list = usePoll(() => api.accounts(), [], 0);
@@ -16,14 +17,16 @@ export function GitAccountsCard() {
   const reload = () => void list.reload();
 
   return (
-    <div className="card">
-      <div className="card-head">
-        <span>Git accounts</span>
-        <span className="spacer" />
-        <button className="btn ghost small" onClick={() => setMode(mode === "import" ? null : "import")}>Import from gh</button>
-        <button className="btn ghost small" onClick={() => setMode(mode === "token" ? null : "token")}>Paste a token</button>
-        <button className="btn small" onClick={() => setMode("signin")}>Sign in with GitHub</button>
-      </div>
+    <SettingsSection
+      id="git-accounts"
+      actions={
+        <>
+          <button className="btn ghost small" onClick={() => setMode(mode === "import" ? null : "import")}>Import from gh</button>
+          <button className="btn ghost small" onClick={() => setMode(mode === "token" ? null : "token")}>Paste a token</button>
+          <button className="btn small" onClick={() => setMode("signin")}>Sign in with GitHub</button>
+        </>
+      }
+    >
       {list.loading && !list.data && <div className="card-body"><Spinner /></div>}
       <ErrorBox error={list.error ?? action.error} />
       {mode === "import" && <ImportGh onDone={() => { setMode(null); reload(); }} />}
@@ -43,7 +46,7 @@ export function GitAccountsCard() {
         the token to each git or gh command it runs and never writes it to git config. Pick a repo's account from its
         right-click menu; <code>pons account</code> and the MCP tools change the same settings.
       </div>
-    </div>
+    </SettingsSection>
   );
 }
 

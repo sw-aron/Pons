@@ -10,6 +10,7 @@ import {
   type AgentOptions, type AgentPreset, type AgentRole, type AgentSettings, type AgentSubscription, type SubscriptionStatus,
 } from "../api";
 import { ErrorBox, Spinner, confirmDialog, useAction, usePoll } from "../ui";
+import { SettingsSection } from "./settingsSections";
 
 const SUB_LABEL: Record<string, string> = { claude: "Claude (claude.ai)", codex: "Codex (ChatGPT)" };
 const ROLE_LABEL: Record<AgentRole, string> = { orchestrator: "Orchestrator", coordinator: "Coordinator", worker: "Worker" };
@@ -55,19 +56,21 @@ export function AgentSettingsCard() {
     });
 
   return (
-    <div className="card">
-      <div className="card-head">
-        <span>Agents</span>
-        <span className="spacer" />
-        {dirty && (
-          <button className="btn ghost small" disabled={!!action.busy} onClick={() => o && setDraft(structuredClone(o.settings))}>
-            Discard
+    <SettingsSection
+      id="agents"
+      actions={
+        <>
+          {dirty && (
+            <button className="btn ghost small" disabled={!!action.busy} onClick={() => o && setDraft(structuredClone(o.settings))}>
+              Discard
+            </button>
+          )}
+          <button className="btn primary small" disabled={!dirty || !!action.busy} onClick={save}>
+            {action.busy === "save" ? "Saving…" : "Save"}
           </button>
-        )}
-        <button className="btn primary small" disabled={!dirty || !!action.busy} onClick={save}>
-          {action.busy === "save" ? "Saving…" : "Save"}
-        </button>
-      </div>
+        </>
+      }
+    >
       {options.loading && !draft && <div className="card-body"><Spinner /></div>}
       <ErrorBox error={options.error ?? action.error} />
       {draft && o && (
@@ -94,7 +97,7 @@ export function AgentSettingsCard() {
           </div>
         </>
       )}
-    </div>
+    </SettingsSection>
   );
 }
 
