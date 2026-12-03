@@ -3,6 +3,8 @@
 // The token is made on this machine (`pons remote token create`, host-only);
 // the secret is shown once here and only its hash is kept. The public address
 // is the Cloudflare hostname (or tailnet address) that reaches this ponsd.
+// The same form (`PairPhone`) is the last step of "Use Pons from your
+// phone" (tour/PhoneSetup.tsx), with the tailnet address filled in.
 
 import { useEffect, useState } from "react";
 import { api, inTauri, type DaemonStatus, type PhonePairing } from "./api";
@@ -43,14 +45,37 @@ const SCOPES: { scope: "read" | "write" | "admin"; label: string; hint: string }
 ];
 
 export function PairPhoneCard() {
+  return (
+    <div className="card">
+      <div className="card-head">
+        <span>Pair a phone</span>
+      </div>
+      <PairPhone />
+    </div>
+  );
+}
+
+/**
+ * The pairing form and, once made, the QR code. `url` (the guided setup's
+ * tailnet address) replaces the remembered/reported address; `guided` hides
+ * the Cloudflare option and explains the access choice for the owner's own
+ * phone. `onPaired` / `onDone` let the setup move on.
+ */
+export function PairPhone(props: { url?: string; guided?: boolean; onPaired?: (p: PhonePairing) => void; onDone?: () => void } = {}) {
   const [name, setName] = useState("phone");
+  // Admin by default: it's the owner's own phone, and answering approvals
+  // (the main reason to have Pons on a phone) needs Admin.
   const [scope, setScope] = useState<"read" | "write" | "admin">("admin");
-  const [url, setUrl] = useState(storedUrl);
+  const [url, setUrl] = useState(() => props.url || storedUrl());
   const [cfId, setCfId] = useState("");
   const [cfSecret, setCfSecret] = useState("");
   const [showCf, setShowCf] = useState(false);
   const [pairing, setPairing] = useState<PhonePairing | null>(null);
   const action = useAction();
+
+  useEffect(() => {
+    if (props.url) setUrl(props.url);
+  }, [props.url]);
 
   // Nothing remembered yet: start from what the host reports.
   useEffect(() => {
@@ -77,7 +102,9 @@ export function PairPhoneCard() {
       } catch {
         /* private mode: just don't remember it */
       }
-      setPairing(await api.pairPhone(name.trim(), scope, url.trim(), cfId.trim() || null, cfSecret.trim() || null));
+      const made = await api.pairPhone(name.trim(), scope, url.trim(), cfId.trim() || null, cfSecret.trim() || null);
+      setPairing(made);
+      props.onPaired?.(made);
     });
 
   const cancel = () =>
@@ -92,25 +119,27 @@ export function PairPhoneCard() {
       setPairing(null);
     });
 
+  const done = () => {
+    setPairing(null);
+    props.onDone?.();
+  };
+
   return (
-    <div className="card">
-      <div className="card-head">
-        <span>Pair a phone</span>
-      </div>
+    <>
       {pairing ? (
         <div className="card-body pair-body">
           <div className="pair-qr" dangerouslySetInnerHTML={{ __html: pairing.qr_svg }} />
           <div className="pair-text">
             <div>
-              Scan this with the Pons phone app (Hosts → Add host → Scan QR code), or with the camera. It holds a{" "}
+              Scan this with the Pons phone app (Hosts → Add host → Scan QR code), or with the camera. It holds {pairing.record.scope === "admin" ? "an" : "a"}{" "}
               <b>{pairing.record.scope}</b> token for <b>{pairing.record.name}</b>, shown only now.
             </div>
             <div className="small-text faint">
               Token id {pairing.record.id}. Revoke it any time with <code>pons remote token revoke {pairing.record.id}</code>.
             </div>
             <div className="row-gap">
-              <button className="btn primary small" onClick={() => setPairing(null)}>
-                Done
+              <button className="btn primary small" onClick={done}>
+                {props.guided ? "I've scanned it" : "Done"}
               </button>
               <button className="btn ghost small" disabled={!!action.busy} onClick={cancel}>
                 Revoke this token
@@ -149,9 +178,13 @@ export function PairPhoneCard() {
                 </button>
               ))}
             </div>
-            <span className="small-text faint">{SCOPES.find((s) => s.scope === scope)?.hint}</span>
+            <span className="small-text faint">
+              {SCOPES.find((s) => s.scope === scope)?.hint}
+              {props.guided && scope === "admin" && " Admin is the right choice for your own phone: approving an agent's request from the phone needs it."}
+              {props.guided && scope !== "admin" && " This phone won't be able to answer approvals."}
+            </span>
           </div>
-          {showCf ? (
+          {props.guided ? null : showCf ? (
             <>
               <label className="field">
                 <span>Cloudflare Access service token: client id (optional)</span>
@@ -173,13 +206,14 @@ export function PairPhoneCard() {
             </button>
           </div>
           <div className="small-text faint">
-            The phone talks to ponsd's remote transport (<code>pons daemon serve-remote</code>), usually through Cloudflare
-            Tunnel. Approvals from the phone need an Admin token.
+            {props.guided
+              ? "The code holds a device token for this phone, shown once. You can revoke it any time."
+              : <>The phone talks to ponsd's remote transport (<code>pons daemon serve-remote</code>), over Tailscale or Cloudflare Tunnel. Approvals from the phone need an Admin token.</>}
             {!inTauri && " (Browser preview: the code below is a sample.)"}
           </div>
         </div>
       )}
       <ErrorBox error={action.error} />
-    </div>
+    </>
   );
 }

@@ -229,6 +229,101 @@ pub fn discover() -> Option<TailscaleInfo> {
     from_interfaces(&interface_addrs())
 }
 
+/// Where Tailscale stands on this machine, for the app's guided setup
+/// ("Use Pons from your phone"): whether it's installed, signed in and
+/// running, and which device and tailnet it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MachineState {
+    /// `not_installed`, `stopped` (installed, not running or not reachable),
+    /// `signed_out` (needs a login) or `running`.
+    pub state: String,
+    /// The Mac app bundle, when present.
+    pub app: Option<String>,
+    /// The CLI that answered (or the first one found).
+    pub cli: Option<String>,
+    /// `BackendState` as Tailscale reported it.
+    pub backend_state: Option<String>,
+    /// This device's name on the tailnet (`Self.HostName`).
+    pub device: Option<String>,
+    /// MagicDNS name without the trailing dot.
+    pub dns_name: Option<String>,
+    /// The tailnet's name (`CurrentTailnet.Name`): an email for personal
+    /// tailnets, an organization's domain for company ones.
+    pub tailnet: Option<String>,
+    pub magicdns_suffix: Option<String>,
+    pub ipv4: Option<Ipv4Addr>,
+}
+
+/// The Mac App Store / standalone app bundle.
+pub const MAC_APP: &str = "/Applications/Tailscale.app";
+
+/// Read a `tailscale status --json` into a [`MachineState`] (installed is a
+/// given: a CLI answered).
+pub fn parse_machine(json: &Value, cli: &str) -> MachineState {
+    let backend = json["BackendState"].as_str().map(str::to_owned);
+    let state = match backend.as_deref() {
+        Some("Running") | None => "running",
+        Some("NeedsLogin") | Some("NeedsMachineAuth") => "signed_out",
+        _ => "stopped",
+    };
+    let me = &json["Self"];
+    let tailnet = &json["CurrentTailnet"];
+    let running = state == "running";
+    let text = |v: &Value| {
+        v.as_str()
+            .map(|n| n.trim_end_matches('.').to_owned())
+            .filter(|n| !n.is_empty())
+    };
+    let info = parse_status(json, cli);
+    MachineState {
+        state: if running && info.is_none() && backend.is_none() {
+            "stopped".to_owned()
+        } else {
+            state.to_owned()
+        },
+        app: None,
+        cli: Some(cli.to_owned()),
+        backend_state: backend,
+        device: running.then(|| text(&me["HostName"])).flatten(),
+        dns_name: running.then(|| text(&me["DNSName"])).flatten(),
+        tailnet: running.then(|| text(&tailnet["Name"])).flatten(),
+        magicdns_suffix: running
+            .then(|| text(&tailnet["MagicDNSSuffix"]).or_else(|| text(&json["MagicDNSSuffix"])))
+            .flatten(),
+        ipv4: info.and_then(|i| i.ipv4),
+    }
+}
+
+/// Where Tailscale stands on this machine. Runs `tailscale status --json`
+/// (a few seconds at most per CLI tried); never starts or changes anything.
+pub fn machine_state() -> MachineState {
+    let app = Path::new(MAC_APP)
+        .is_dir()
+        .then(|| MAC_APP.to_owned())
+        .filter(|_| std::env::var_os(CLI_ENV).is_none());
+    let clis = cli_candidates();
+    for cli in &clis {
+        if let Ok(json) = run_status(cli) {
+            return MachineState {
+                app,
+                ..parse_machine(&json, &cli.display().to_string())
+            };
+        }
+    }
+    let installed = app.is_some() || !clis.is_empty();
+    MachineState {
+        state: if installed {
+            "stopped"
+        } else {
+            "not_installed"
+        }
+        .to_owned(),
+        app,
+        cli: clis.first().map(|c| c.display().to_string()),
+        ..Default::default()
+    }
+}
+
 /// Every address on a local interface that is up.
 pub fn interface_addrs() -> Vec<IpAddr> {
     let mut out = Vec::new();
@@ -386,6 +481,35 @@ mod tests {
             info.ip_url(80).as_deref(),
             Some("http://[fd7a:115c:a1e0::1]:80")
         );
+    }
+
+    #[test]
+    fn machine_states() {
+        let m = parse_machine(&sample(), "tailscale");
+        assert_eq!(m.state, "running");
+        assert_eq!(m.device.as_deref(), Some("Arons-MacBook-Pro"));
+        assert_eq!(m.tailnet.as_deref(), Some("someone@example.com"));
+        assert_eq!(
+            m.dns_name.as_deref(),
+            Some("arons-macbook-pro.tail1a2b3.ts.net")
+        );
+        assert_eq!(m.magicdns_suffix.as_deref(), Some("tail1a2b3.ts.net"));
+        assert_eq!(m.ipv4, Some("100.83.123.19".parse().unwrap()));
+
+        let mut login = sample();
+        login["BackendState"] = json!("NeedsLogin");
+        let m = parse_machine(&login, "tailscale");
+        assert_eq!(m.state, "signed_out");
+        assert_eq!(m.device, None);
+        assert_eq!(m.tailnet, None);
+
+        for s in ["Stopped", "NoState", "Starting"] {
+            let mut stopped = sample();
+            stopped["BackendState"] = json!(s);
+            assert_eq!(parse_machine(&stopped, "tailscale").state, "stopped", "{s}");
+        }
+        // An old CLI that says nothing useful at all.
+        assert_eq!(parse_machine(&json!({}), "tailscale").state, "stopped");
     }
 
     #[test]

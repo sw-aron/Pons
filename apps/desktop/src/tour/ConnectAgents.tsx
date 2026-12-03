@@ -1,6 +1,7 @@
 // "Connect your agents": register `pons mcp` with Claude Code, Codex and
-// other MCP clients, and how to run agents headless. The last (skippable)
-// step of the first-run tour, and reachable from Help any time.
+// other MCP clients, and how to run agents headless. A skippable step of the
+// first-run tour (before "Use Pons from your phone"), and reachable from
+// Help any time.
 //
 // "Add for me" runs the agent's own CLI on a click, shows the exact command
 // first and its output after; nothing runs on its own.
@@ -144,7 +145,7 @@ function HeadlessTab() {
   );
 }
 
-export function ConnectAgents(props: { inTour: boolean; onClose: () => void; onBack?: () => void }) {
+export function ConnectAgents(props: { inTour: boolean; onClose: () => void; onBack?: () => void; onNext?: () => void }) {
   const [tab, setTab] = useState<Tab>("claude");
   const status = usePoll(() => api.mcpStatus(), []);
   useEffect(() => {
@@ -159,7 +160,7 @@ export function ConnectAgents(props: { inTour: boolean; onClose: () => void; onB
       <div className="tour-panel" role="dialog" aria-modal="true" aria-labelledby="connect-title">
         <div className="row" style={{ marginBottom: 4 }}>
           <h3 id="connect-title" className="tour-title grow">Connect your agents</h3>
-          {props.inTour && <span className="faint small-text">Last step · optional</span>}
+          {props.inTour && <span className="faint small-text">Optional</span>}
         </div>
         <p className="muted" style={{ margin: "0 0 12px" }}>
           Agents use Pons through its MCP server, <code>pons mcp</code>. Register it once and every session can open lanes,
@@ -189,7 +190,9 @@ export function ConnectAgents(props: { inTour: boolean; onClose: () => void; onB
           {props.inTour && <button className="btn ghost small" onClick={props.onClose}>Skip</button>}
           <span className="grow" />
           {props.onBack && <button className="btn small" onClick={props.onBack}>Back</button>}
-          <button className="btn primary small" autoFocus onClick={props.onClose}>Done</button>
+          {props.onNext
+            ? <button className="btn primary small" autoFocus onClick={props.onNext}>Next: your phone</button>
+            : <button className="btn primary small" autoFocus onClick={props.onClose}>Done</button>}
         </div>
       </div>
     </div>

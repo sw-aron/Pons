@@ -132,6 +132,14 @@ pub async fn status() -> Result<RemoteStatus, String> {
     })
 }
 
+/// Where Tailscale stands on this machine (installed, signed in, running;
+/// device and tailnet), for the app's guided phone setup. Read-only.
+pub async fn tailscale_state() -> Result<tailscale::MachineState, String> {
+    tokio::task::spawn_blocking(tailscale::machine_state)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// One line about the running daemon's listener, for `pons remote status`
 /// and `pons daemon status`.
 pub fn render_listener(listener: Option<&Value>, serving: Option<&str>) -> Option<String> {

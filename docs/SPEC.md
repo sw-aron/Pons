@@ -660,6 +660,37 @@ for owners who'd rather not run a tunnel or own a domain.
   (localhost) after a confirmation (it rewrites remote.toml and restarts
   the service), and shows the listener's state and URLs
   (`pons_api::remote_access`, shared with the CLI and MCP).
+- *Guided phone setup* (#110). "Use Pons from your phone" follows
+  "Connect your agents" in the first-run setup and opens from Help and
+  Settings → Remote access ("Set up a phone step by step"). Every screen
+  has "Not now". Steps: a one-sentence explanation; get the Mac onto the
+  network; turn on phone access (remote access in Tailscale mode, the same
+  `set_mode` as the card; switching away from Cloudflare or a custom
+  address asks first); pair (the Pair a phone form with the tailnet URL
+  filled in, Admin by default since approvals from the phone need it);
+  done. Steps already done are skipped: a Mac already on its tailnet goes
+  to phone access, one already serving it straight to pairing.
+  *Network providers.* How the Mac joins the network is a pluggable
+  provider (`apps/desktop/src/tour/network.tsx`: `detect()` → missing,
+  stopped, signed out or ready with device and network name; a `Join` and
+  a `Phone` view; the remote mode it needs). Only `personal-tailscale`
+  exists: get Tailscale (tailscale.com/download), sign in with Google,
+  Apple, GitHub or Microsoft (free), Open Tailscale and re-check, then
+  install Tailscale on the phone (App Store / Google Play) with the same
+  account. A later `org` provider will be chosen when an enterprise
+  sign-in supplies network settings: it detects the company tailnet
+  (`CurrentTailnet` matches), joins with an org auth key, or sees
+  MDM-managed Tailscale, with no steps beyond signing in.
+  *Detection* is `pons_core::tailscale::machine_state` (app commands
+  `tailscale_state`, read-only `status --json`: `not_installed` when no
+  CLI and no `/Applications/Tailscale.app`, `stopped`, `signed_out` for
+  `NeedsLogin`/`NeedsMachineAuth`, `running` with `Self.HostName`,
+  `DNSName`, `CurrentTailnet.Name`) and `tailscale_open` (`open -a
+  Tailscale`). Both are app-only UI helpers, so no new MCP tool; turning
+  access on and pairing use the existing remote access and token
+  operations. Browser preview: `?tailscale=missing|stopped|signedout|running`
+  with `?remote=…`; turning access on waits for a couple of polls, then
+  listens.
 
 | Endpoint | Auth | What |
 |---|---|---|

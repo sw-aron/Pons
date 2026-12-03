@@ -3,10 +3,12 @@
 // Tunnel (127.0.0.1). The same settings as `pons daemon serve-remote` and
 // `pons remote status` (pons_api::remote_access). Device tokens are still
 // made with `pons remote token create`; pairing a phone lives elsewhere.
+// "Set up a phone step by step" opens the guided setup (tour/PhoneSetup.tsx).
 
 import { useState } from "react";
 import { api, inTauri, type RemoteAccessStatus, type RemoteMode } from "../api";
 import { ErrorBox, Spinner, confirmDialog, useAction, usePoll } from "../ui";
+import { openTour } from "../tour/Tours";
 
 type Choice = Exclude<RemoteMode, "listen">;
 
@@ -53,7 +55,8 @@ export function RemoteAccessCard() {
   return (
     <div className="card">
       <div className="card-head">
-        <span>Remote access</span>
+        <span className="grow">Remote access</span>
+        <button className="btn ghost small" onClick={() => openTour("phone")}>Set up a phone step by step</button>
       </div>
       {status.loading && !s && <div className="card-body"><Spinner /></div>}
       {s && (

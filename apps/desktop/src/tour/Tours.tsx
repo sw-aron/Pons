@@ -1,6 +1,6 @@
 // Which tour is showing, and when. On launch: a fresh install gets the
 // first-run tour (then "Install the command line tools" if needed, then
-// "Connect your agents"); an update gets every
+// "Connect your agents", then "Use Pons from your phone"); an update gets every
 // what's-new entry it missed, newest first, stacked into one tour grouped by
 // version. Finishing or skipping either marks the current version seen.
 // Help (in the sidebar) replays any of them via `openTour`.
@@ -11,6 +11,7 @@ import type { Route } from "../App";
 import { cliNeedsAttention, CliToolsStep } from "../cliTools";
 import { ConnectAgents } from "./ConnectAgents";
 import { FIRST_RUN_STEPS } from "./firstRun";
+import { PhoneSetup } from "./PhoneSetup";
 import { Spotlight, TourText } from "./Spotlight";
 import type { TourStep } from "./types";
 import { formatDate, missedEntries, WHATS_NEW, whatsNewSteps, type WhatsNewEntry } from "../whatsnew";
@@ -19,10 +20,11 @@ type Active =
   | { kind: "first-run"; startAt?: number }
   | { kind: "cli"; inTour: boolean }
   | { kind: "connect"; inTour: boolean; afterCli?: boolean }
+  | { kind: "phone"; inTour: boolean; afterCli?: boolean }
   | { kind: "whats-new"; entries: WhatsNewEntry[]; markSeen: boolean }
   | { kind: "whats-new-list" };
 
-export type TourRequest = "first-run" | "whats-new" | "connect";
+export type TourRequest = "first-run" | "whats-new" | "connect" | "phone";
 
 let open: ((req: TourRequest) => void) | null = null;
 /** Start a tour from anywhere (the Help menu). */
@@ -46,6 +48,7 @@ export function TourHost(props: { repos: RepoEntry[] | null; reposFailed: boolea
     open = (req) => {
       if (req === "first-run") start({ kind: "first-run" });
       else if (req === "whats-new") setActive({ kind: "whats-new-list" });
+      else if (req === "phone") setActive({ kind: "phone", inTour: false });
       else setActive({ kind: "connect", inTour: false });
     };
     return () => {
@@ -196,6 +199,17 @@ export function TourHost(props: { repos: RepoEntry[] | null; reposFailed: boolea
             : active.afterCli ? () => setActive({ kind: "cli", inTour: true })
             : () => start({ kind: "first-run", startAt: FIRST_RUN_STEPS.length - 1 })
         }
+        onNext={active.inTour ? () => setActive({ kind: "phone", inTour: true, afterCli: active.afterCli }) : undefined}
+        onClose={() => end(active.inTour)}
+      />
+    );
+  }
+
+  if (active.kind === "phone") {
+    return (
+      <PhoneSetup
+        inTour={active.inTour}
+        onBack={active.inTour ? () => setActive({ kind: "connect", inTour: true, afterCli: active.afterCli }) : undefined}
         onClose={() => end(active.inTour)}
       />
     );

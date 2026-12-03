@@ -1,5 +1,5 @@
 // Help, at the bottom of the sidebar: replay the tour, see what's new, or
-// connect agents.
+// connect agents, or set up the phone.
 
 import { useEffect, useRef, useState } from "react";
 import { openTour, type TourRequest } from "./Tours";
@@ -8,6 +8,7 @@ const ITEMS: { req: TourRequest; label: string }[] = [
   { req: "first-run", label: "Take the tour" },
   { req: "whats-new", label: "What's new" },
   { req: "connect", label: "Connect your agents" },
+  { req: "phone", label: "Use Pons from your phone" },
 ];
 
 export function HelpMenu() {
