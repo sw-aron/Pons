@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { FoldIcon, PlusIcon } from "./icons";
 import { api, inTauri, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
@@ -266,8 +267,8 @@ function RepoGroup(props: {
         title={`${repo.path}\nOpens the project's main chat`}
         onContextMenu={onRepoMenu}
       >
-        <span className="faint" onClick={(e) => { e.stopPropagation(); toggle(); }} style={{ width: 10 }}>
-          {collapsed ? "▸" : "▾"}
+        <span className="fold-btn faint" title={collapsed ? "Expand" : "Collapse"} onClick={(e) => { e.stopPropagation(); toggle(); }}>
+          <FoldIcon folded={collapsed} />
         </span>
         <span className="grow">
           {repo.name}
@@ -291,7 +292,7 @@ function RepoGroup(props: {
           data-tour={first ? "new-lane" : undefined}
           onClick={(e) => { e.stopPropagation(); go({ kind: "new", repo: repo.path }); }}
         >
-          ＋
+          <PlusIcon />
         </span>
       </button>
       {error && (
@@ -307,8 +308,9 @@ function RepoGroup(props: {
               remove={() => void removeLane(lane.name)} />
           ))}
           {nothing && (
-            <button className="side-item lane-row faint" onClick={() => go({ kind: "new", repo: repo.path })}>
-              <span className="grow">Nothing running yet. Start a lane</span>
+            <button className="side-item lane-row side-empty faint" title="Opens the project's main chat"
+              onClick={() => go({ kind: "repo", repo: repo.path, tab: "chat" })}>
+              <span className="grow">Nothing running yet. Ask the main chat to start something</span>
             </button>
           )}
         </div>

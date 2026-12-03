@@ -1,0 +1,66 @@
+// Small line icons drawn on one 16-unit grid so they share a size and
+// center the same way. Default 14px; they take the text color.
+
+interface IconProps {
+  size?: number;
+}
+
+function Svg({ size = 14, children }: IconProps & { children: React.ReactNode }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      style={{ display: "block", flex: "none" }}
+    >
+      {children}
+    </svg>
+  );
+}
+
+/** A fold triangle: points right when folded, down when open. */
+export function FoldIcon({ folded, size = 14 }: IconProps & { folded: boolean }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden style={{ display: "block", flex: "none" }}>
+      <path
+        d="M5.5 4 L11 8 L5.5 12 Z"
+        fill="currentColor"
+        style={{ transform: folded ? undefined : "rotate(90deg)", transformOrigin: "8px 8px", transition: "transform 120ms ease" }}
+      />
+    </svg>
+  );
+}
+
+export function PlusIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 3v10M3 8h10" />
+    </Svg>
+  );
+}
+
+/** Collapse all: a box with a minus. */
+export function CollapseAllIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.5" y="2.5" width="11" height="11" rx="2" />
+      <path d="M5.5 8h5" />
+    </Svg>
+  );
+}
+
+/** Expand all: a box with a plus. */
+export function ExpandAllIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.5" y="2.5" width="11" height="11" rx="2" />
+      <path d="M5.5 8h5M8 5.5v5" />
+    </Svg>
+  );
+}
