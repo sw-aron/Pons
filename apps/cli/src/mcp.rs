@@ -271,7 +271,8 @@ pub struct TokenImportArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CloudConnectArgs {
-    /// The host's base URL, e.g. https://pons.example.com.
+    /// The host's base URL: http://pons-cloud.<tailnet>.ts.net:7878 on Tailscale, or
+    /// https://pons.example.com behind Cloudflare.
     pub url: String,
     /// A name for the host (default "cloud").
     pub host: Option<String>,

@@ -3,9 +3,13 @@
 #
 #   fly deploy . --config infra/cloud/fly.toml --dockerfile apps/cloud/Dockerfile --app <your app>
 #
-# No public services: ponsd listens on localhost and cloudflared (inside the
-# same machine) dials out to Cloudflare, so the machine opens no ports.
-# Secrets (PONS_OWNER_TOKEN, TUNNEL_TOKEN, GITHUB_TOKEN, ...) are set with
+# No public services in either network mode, so the machine opens no ports:
+# ponsd listens on localhost, and either tailscaled (Tailscale mode, the
+# default when the TS_AUTHKEY secret is set: it dials out to the tailnet and
+# forwards the tailnet port to ponsd) or cloudflared (Cloudflare mode, with
+# TUNNEL_TOKEN) inside the same machine dials out. Tailscale's identity is
+# kept on the volume (/data/tailscale). Secrets (PONS_OWNER_TOKEN,
+# TS_AUTHKEY, TUNNEL_TOKEN, GITHUB_TOKEN, ...) are set with
 # `fly secrets set`, never here.
 
 app = "pons-cloud"
@@ -21,6 +25,8 @@ kill_timeout = 30
 
 [env]
   PONS_LISTEN = "127.0.0.1:7878"
+  # The host's name on the tailnet: http://pons-cloud.<tailnet>.ts.net:7878
+  TS_HOSTNAME = "pons-cloud"
 
 [mounts]
   source = "pons_data"

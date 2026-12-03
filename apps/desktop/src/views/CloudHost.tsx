@@ -52,11 +52,13 @@ function ConnectForm({ onDone }: { onDone: () => void }) {
     <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <div className="small-text faint">
         An always-on Pons host keeps your repos and runs agents while this machine sleeps. Set one up with{" "}
-        <code>apps/cloud</code>, then connect with its URL and the device token you made for it.
+        <code>apps/cloud</code>, then connect with its URL and the device token you made for it. On Tailscale the URL
+        is <code>http://pons-cloud.&lt;tailnet&gt;.ts.net:7878</code> (plain http is fine there: the tailnet encrypts it, and
+        no Cloudflare Access is needed); behind Cloudflare it is your <code>https://</code> hostname.
       </div>
       <label className="field">
         <span>Host URL</span>
-        <input className="input mono" value={url} placeholder="https://pons.example.com" onChange={(e) => setUrl(e.target.value)} />
+        <input className="input mono" value={url} placeholder="http://pons-cloud.tailnet.ts.net:7878 or https://pons.example.com" onChange={(e) => setUrl(e.target.value)} />
       </label>
       <label className="field">
         <span>Device token</span>
@@ -126,6 +128,7 @@ function Connected({ host, onChange }: { host: CloudHostStatus; onChange: () => 
             {host.reachable ? `Reachable, ponsd ${host.version ?? "?"}` : "Not reachable"}
             {host.whoami && ` · token ${host.whoami.name} (${host.whoami.scope}), role ${host.whoami.effective}`}
             {host.cf_access && " · through Cloudflare Access"}
+            {/^http:\/\/[^/]*\.ts\.net(:|$)/i.test(host.url) && " · over Tailscale"}
           </div>
         </div>
         <button className="btn ghost small" disabled={!!action.busy} onClick={() => void disconnect()}>Disconnect</button>

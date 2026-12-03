@@ -483,6 +483,39 @@ mod tests {
         );
     }
 
+    /// A tagged node in a container with `tailscaled
+    /// --tun=userspace-networking` (the cloud host, #109): same shape, the
+    /// addresses come from the CLI since there's no tun interface.
+    #[test]
+    fn status_json_userspace_tagged_node() {
+        let json = json!({
+            "Version": "1.104.7",
+            "TUN": false,
+            "BackendState": "Running",
+            "TailscaleIPs": ["100.88.1.20", "fd7a:115c:a1e0::5d01:114"],
+            "Self": {
+                "HostName": "pons-cloud",
+                "DNSName": "pons-cloud.tail1a2b3.ts.net.",
+                "OS": "linux",
+                "UserID": 1,
+                "Tags": ["tag:pons"],
+                "TailscaleIPs": ["100.88.1.20", "fd7a:115c:a1e0::5d01:114"],
+                "Online": true
+            },
+            "CurrentTailnet": {
+                "Name": "someone@example.com",
+                "MagicDNSSuffix": "tail1a2b3.ts.net",
+                "MagicDNSEnabled": true
+            }
+        });
+        let info = parse_status(&json, "/usr/local/bin/tailscale").unwrap();
+        assert_eq!(
+            info.magicdns_url(7878).as_deref(),
+            Some("http://pons-cloud.tail1a2b3.ts.net:7878")
+        );
+        assert_eq!(info.ipv4, Some("100.88.1.20".parse().unwrap()));
+    }
+
     #[test]
     fn machine_states() {
         let m = parse_machine(&sample(), "tailscale");
