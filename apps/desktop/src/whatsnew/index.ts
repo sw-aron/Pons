@@ -98,8 +98,8 @@ export const WHATS_NEW: WhatsNewEntry[] = [
       {
         title: "Landing queue and pull requests",
         text: "Queue lanes to land one at a time (sync, test, land, next). In PR mode, landings go out as pull requests and are squash-merged once CI passes; Publish lives here too.",
-        anchor: "tab-landing",
-        place: { kind: "repo", tab: "landing" },
+        anchor: "tab-activity",
+        place: { kind: "repo", tab: "activity", section: "landed" },
       },
       {
         title: "Scopes and protected paths",
@@ -122,8 +122,8 @@ export const WHATS_NEW: WhatsNewEntry[] = [
       {
         title: "Cost per lane",
         text: "Tokens, dollars and time for every agent run Pons starts, per lane, agent and model.",
-        anchor: "tab-cost",
-        place: { kind: "repo", tab: "cost" },
+        anchor: "tab-activity",
+        place: { kind: "repo", tab: "activity", section: "usage" },
       },
       {
         title: "Shared assets and secrets",
@@ -164,8 +164,8 @@ export const WHATS_NEW: WhatsNewEntry[] = [
       {
         title: "Code and history",
         text: "Browse code with who wrote each line, which model and why, and every landing with its provenance.",
-        anchor: "tab-history",
-        place: { kind: "repo", tab: "history" },
+        anchor: "tab-activity",
+        place: { kind: "repo", tab: "activity", section: "landed" },
       },
       {
         title: "Git bridge",

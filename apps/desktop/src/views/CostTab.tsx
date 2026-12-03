@@ -1,7 +1,10 @@
-// Cost: what agent runs Pons started cost here, per lane and per agent.
+// Usage (Activity › Usage, #91): what agent runs Pons started cost here, per
+// subscription and model, per task (#79) and per lane. Costs are estimates
+// at API prices, not subscription charges.
 
 import { useState } from "react";
-import { api, costLine, duration, timeAgo, tokens, type CostGroup } from "../api";
+import { api, costLine, duration, timeAgo, tokens, type CostGroup, type CostReport, type RunTotals, type TaskView } from "../api";
+import { taskLanes } from "../sidebarTasks";
 import type { Go } from "../App";
 import { Empty, ErrorBox, Spinner, usePoll } from "../ui";
 
@@ -15,12 +18,14 @@ const RANGES: { days: number | null; label: string }[] = [
 export function CostTab({ repo, go }: { repo: string; go: Go }) {
   const [days, setDays] = useState<number | null>(30);
   const cost = usePoll(() => api.cost(repo, null, days), [repo, days], 30000);
+  const tasks = usePoll(() => api.taskTree(repo), [repo], 30000);
   const c = cost.data;
+  const byTask = c ? taskGroups(c, tasks.data ?? []) : [];
 
   return (
-    <div className="page">
+    <div>
       <div className="row" style={{ marginBottom: 14 }}>
-        <h3 className="section-title grow" style={{ margin: 0 }}>Agent cost</h3>
+        <h3 className="section-title grow" style={{ margin: 0 }}>Usage (estimates)</h3>
         <div className="tabs">
           {RANGES.map((r) => (
             <button key={r.label} className={`tab ${days === r.days ? "active" : ""}`} onClick={() => setDays(r.days)}>{r.label}</button>
@@ -46,8 +51,9 @@ export function CostTab({ repo, go }: { repo: string; go: Go }) {
           </div>
 
           <div className="section" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+            <Groups title="By subscription and model" groups={c.by_agent} max={maxCost(c.by_agent)} />
+            {byTask.length > 0 && <Groups title="By task" groups={byTask} max={maxCost(byTask)} />}
             <Groups title="By lane" groups={c.by_lane} onClick={(key) => go({ kind: "lane", repo, lane: key })} max={maxCost(c.by_lane)} />
-            <Groups title="By agent and model" groups={c.by_agent} max={maxCost(c.by_agent)} />
           </div>
 
           <div className="section">
@@ -76,6 +82,30 @@ export function CostTab({ repo, go }: { repo: string; go: Go }) {
       )}
     </div>
   );
+}
+
+/** Per root task: the sum of the lanes its tree used (#79). */
+function taskGroups(c: CostReport, tasks: TaskView[]): CostGroup[] {
+  return tasks.flatMap((t) => {
+    const lanes = taskLanes([t]);
+    const groups = c.by_lane.filter((g) => lanes.has(g.key));
+    if (!groups.length) return [];
+    const sum: RunTotals = { ...groups[0], agents: [...groups[0].agents] };
+    for (const g of groups.slice(1)) {
+      sum.runs += g.runs;
+      sum.fix_runs += g.fix_runs;
+      sum.input_tokens += g.input_tokens;
+      sum.output_tokens += g.output_tokens;
+      sum.cache_read_tokens += g.cache_read_tokens;
+      sum.cache_write_tokens += g.cache_write_tokens;
+      sum.total_tokens += g.total_tokens;
+      sum.cost_usd = g.cost_usd === null ? sum.cost_usd : (sum.cost_usd ?? 0) + g.cost_usd;
+      sum.runs_without_cost += g.runs_without_cost;
+      sum.duration_ms += g.duration_ms;
+      for (const a of g.agents) if (!sum.agents.includes(a)) sum.agents.push(a);
+    }
+    return [{ ...sum, key: t.goal }];
+  });
 }
 
 const maxCost = (groups: CostGroup[]) => Math.max(0.0001, ...groups.map((g) => g.cost_usd ?? 0));

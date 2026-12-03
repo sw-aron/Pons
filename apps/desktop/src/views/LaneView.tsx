@@ -108,13 +108,13 @@ export function LaneView(props: {
     action.run("queue", async () => {
       await api.queueAdd(repo, [lane]);
       await queue.reload();
-      setNotice("Added to the landing queue. Run it from the repo's Landing tab.");
+      setNotice("Added to the landing queue. Run it from the project's Activity tab.");
     });
   const doRemove = async () => {
     if (!(await confirmRemoveLane(lane))) return;
     void action.run("remove", async () => {
       await api.laneRemove(repo, lane);
-      go({ kind: "repo", repo, tab: "code" });
+      go({ kind: "repo", repo, tab: "chat" });
     });
   };
   const saveIntent = () =>
@@ -151,7 +151,7 @@ export function LaneView(props: {
   ) : r.has_conflict ? (
     <>Can't land with conflicts: resolve them in the lane's files (right-click the lane to show them in Finder), then land.</>
   ) : null;
-  const queueBlocked = !landBlocked && queued?.status === "queued" ? "Already in the landing queue: run it from the repo's Landing tab." : null;
+  const queueBlocked = !landBlocked && queued?.status === "queued" ? "Already in the landing queue: run it from the project's Activity tab." : null;
   const panelBlocker = (b: string) =>
     (b.startsWith("out of scope") && (r.out_of_scope ?? []).length > 0) ||
     (b.startsWith("needs human approval") && (r.protected_files ?? []).length > 0) ||
@@ -249,7 +249,7 @@ export function LaneView(props: {
               {busy === "sync" && <Spinner />} Sync with trunk
             </button>
             <button className="btn" disabled={!!busy || !canLand || queued?.status === "queued"} onClick={() => void doQueue()}
-              title={queueBlocked ?? (landBlocked ? "Nothing to queue until the lane can land" : "Land it in order with other lanes, from the repo's Landing tab")}>
+              title={queueBlocked ?? (landBlocked ? "Nothing to queue until the lane can land" : "Land it in order with other lanes, from the project's Activity tab")}>
               {busy === "queue" && <Spinner />} {queued?.status === "failed" ? "Retry in queue" : queued ? "In queue" : "Add to queue"}
             </button>
           </div>

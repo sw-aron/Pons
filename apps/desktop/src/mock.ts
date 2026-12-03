@@ -821,6 +821,13 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
           return args.repo === REPO ? lanes : lanes.filter((l) => !TASK_LANES.has(l.name));
         case "review":
           return review(String(req.params?.lane));
+        case "unland": {
+          const i = landings.findIndex((l) => l.change_id === p.change_id);
+          if (i < 0) throw "no such landing";
+          if (i > 0) throw "trunk has moved past this landing; undo the newer landings first";
+          landings.splice(i, 1);
+          return { lane: p.lane, change_id: p.change_id };
+        }
         case "log":
           return landings.map((l) => {
             const rs = runs.filter((r) => r.change_id === l.change_id);

@@ -1,36 +1,48 @@
-// A repo: browse code (hover a line to see which change wrote it, who and
-// why), history of landings, and the agents Pons has started here.
+// A project (#91): Chat (the main orchestrator; the sidebar's project row
+// opens it), Issues, Files (browse code; hover a line to see which change
+// wrote it, who and why) and Activity (landed with undo, and usage). Live
+// work (tasks, workers, their lanes) is in the sidebar (#81).
 
 import { forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, actorLabel, costLine, isAgent, short, stepLabel, timeAgo, type AgentRun, type HandoffNote, type LaneView, type RepoAccount, type WhyHunk } from "../api";
+import { api, isAgent, short, timeAgo, type AgentRun, type HandoffNote, type LaneView, type WhyHunk } from "../api";
 import type { Go } from "../App";
-import { confirmDialog, Empty, ErrorBox, PublishChip, remoteChanged, Spinner, StatusMark, useAction, usePoll, useRemoteChanged } from "../ui";
+import { confirmDialog, Empty, ErrorBox, remoteChanged, Spinner, useAction, usePoll, useRemoteChanged } from "../ui";
 import { TopBar } from "./LaneView";
-import { LandingTab } from "./LandingTab";
 import { IssuesTab } from "./IssuesTab";
-import { CostTab } from "./CostTab";
+import { ActivityTab, type ActivitySection } from "./ActivityTab";
 import { RunningPreviews } from "./PreviewPanel";
 import { ChatTab } from "./ChatTab";
 import { openContextMenu, openMenuAt, openMenuBelow } from "../contextMenu";
 import { accountMenu, confirmForgetRepo, repoMenu, useCollapsed } from "../menus";
 
-export type RepoTab = "chat" | "code" | "history" | "landing" | "issues" | "agents" | "cost";
+export type RepoTab = "chat" | "issues" | "files" | "activity";
 
 const TAB_LABEL: Record<RepoTab, string> = {
   chat: "Chat",
-  code: "Code",
-  history: "History",
-  landing: "Landing",
   issues: "Issues",
-  agents: "Agents",
-  cost: "Cost",
+  files: "Files",
+  activity: "Activity",
 };
+
+/** Tabs from before #91 (a remembered route, a notification) map onto the
+ * new ones: Code is Files; History, Landing, Agents and Cost are Activity. */
+export function normalizeTab(tab: string): { tab: RepoTab; section?: ActivitySection } {
+  switch (tab) {
+    case "chat": case "issues": case "files": case "activity": return { tab };
+    case "code": return { tab: "files" };
+    case "cost": case "agents": return { tab: "activity", section: "usage" };
+    case "history": case "landing": return { tab: "activity", section: "landed" };
+    default: return { tab: "chat" };
+  }
+}
 
 export function RepoView(props: {
   repo: string;
   name: string;
   tab: RepoTab;
-  /** History: the commit to scroll to. */
+  /** Activity: which section. */
+  section?: ActivitySection;
+  /** Activity › Landed: the commit to scroll to. */
   focus?: string;
   go: Go;
   agents: AgentRun[];
@@ -69,7 +81,7 @@ export function RepoView(props: {
         <div className="tabs">
           {(Object.keys(TAB_LABEL) as RepoTab[]).map((t) => (
             <button key={t} data-tour={`tab-${t}`} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
-              {TAB_LABEL[t]}{t === "agents" && agents.some((a) => a.running) ? " ●" : ""}
+              {TAB_LABEL[t]}
             </button>
           ))}
         </div>
@@ -78,14 +90,11 @@ export function RepoView(props: {
       </TopBar>
       <ErrorBox error={action.error} />
       <RunningPreviews repo={repo} go={go} />
-      <div className="content" style={{ overflow: tab === "code" || tab === "chat" ? "hidden" : "auto" }}>
+      <div className="content" style={{ overflow: tab === "files" || tab === "chat" ? "hidden" : "auto" }}>
         {tab === "chat" && <ChatTab repo={repo} go={go} />}
-        {tab === "code" && <CodeTab repo={repo} go={go} />}
-        {tab === "history" && <HistoryTab repo={repo} focus={props.focus} />}
-        {tab === "agents" && <AgentsTab repo={repo} agents={agents} go={go} />}
-        {tab === "landing" && <LandingTab repo={repo} go={go} />}
         {tab === "issues" && <IssuesTab repo={repo} go={go} />}
-        {tab === "cost" && <CostTab repo={repo} go={go} />}
+        {tab === "files" && <CodeTab repo={repo} go={go} />}
+        {tab === "activity" && <ActivityTab repo={repo} section={props.section} focus={props.focus} go={go} agents={agents} />}
       </div>
     </>
   );
@@ -115,50 +124,54 @@ function RemoteControls({ repo }: { repo: string }) {
     if (!(await confirmDialog(explain, next === "git" ? `Let ${s.remote} own trunk` : "Let Pons own trunk"))) return;
     void action.run("authority", async () => { await api.setAuthority(repo, next); await status.reload(); });
   };
+  const canPush = s.ahead > 0 || s.remote_commit_id === null;
+  const fetch = () => void action.run("fetch", async () => { await api.fetch(repo); await status.reload(); });
+  const push = () => void action.run("push", async () => { await api.push(repo); await status.reload(); remoteChanged(repo); });
+  const a = account.data?.account;
+  const who = account.data ? (a ? `@${a.login ?? a.id}` : "global git setup") : null;
+  // One chip (#91): who owns trunk and the sync state; its menu has Fetch,
+  // Push, the authority switch and the git account. Push stays out as a
+  // button while there is something to push.
+  const openMenu = (el: HTMLElement) =>
+    openMenuBelow(el, [
+      { label: "Fetch", onSelect: fetch, title: `Bring ${s.trunk} up to date from ${s.remote}` },
+      { label: "Push", onSelect: push, disabled: !canPush, title: canPush ? `Push ${s.trunk} to ${s.remote}` : "Nothing to push" },
+      "divider",
+      s.authority === "git"
+        ? { label: "Let Pons own trunk…", onSelect: () => void flip(), title: `Now ${s.remote} is the source of truth` }
+        : { label: `Let ${s.remote} own trunk…`, onSelect: () => void flip(), title: "Now Pons is the source of truth" },
+      ...(account.data ? [{
+        label: `Git account: ${who} ▸`,
+        title: "Which account commits, pushes and opens pull requests here",
+        onSelect: () => void action.run("accounts", async () => {
+          const list = await api.accounts();
+          openMenuBelow(el, accountMenu({
+            list,
+            current: account.data!,
+            pick: (picked) => void action.run("use", async () => {
+              await api.repoAccountUse(repo, picked);
+              void account.reload();
+              remoteChanged(repo);
+            }),
+          }));
+        }),
+      }] : []),
+    ]);
   return (
     <>
-      <button className="chip" data-tour="remote" style={{ cursor: "pointer" }} onClick={() => void flip()}
-        title={action.error ?? `Authority: ${s.authority === "git" ? `${s.remote} is the source of truth` : "Pons is the source of truth"}. Click to switch.`}>
-        {s.authority === "git" ? `${s.remote} owns trunk` : "Pons owns trunk"} · {state}
+      <button className="chip" data-tour="remote" style={{ cursor: "pointer" }} onClick={(e) => openMenu(e.currentTarget)}
+        title={action.error ?? `${s.authority === "git" ? `${s.remote} is the source of truth` : "Pons is the source of truth"}${who ? `; pushes as ${who}` : ""}. Click for Fetch, Push and settings.`}>
+        {action.busy === "fetch" || action.busy === "push" ? <Spinner /> : null}
+        {s.authority === "git" ? `${s.remote} owns trunk` : "Pons owns trunk"} · {state} ▾
       </button>
-      <AccountChip repo={repo} current={account.data} onPicked={() => { void account.reload(); remoteChanged(repo); }} />
-      <button className="btn ghost small" data-tour="remote" disabled={!!action.busy}
-        onClick={() => void action.run("fetch", async () => { await api.fetch(repo); await status.reload(); })}>
-        {action.busy === "fetch" ? <Spinner /> : null} Fetch
-      </button>
-      {(s.ahead > 0 || s.remote_commit_id === null) && (
+      {canPush && (
         <button className="btn ghost small" data-tour="remote" disabled={!!action.busy}
           title={action.error ?? (s.remote_commit_id === null ? `${s.remote} has no ${s.trunk} yet` : `${s.ahead} to push`)}
-          onClick={() => void action.run("push", async () => { await api.push(repo); await status.reload(); remoteChanged(repo); })}>
-          {action.busy === "push" ? <Spinner /> : null} Push
+          onClick={push}>
+          Push
         </button>
       )}
     </>
-  );
-}
-
-/** The git account this repo pushes as (#97); click to pick another. */
-function AccountChip({ repo, current, onPicked }: { repo: string; current: RepoAccount | null; onPicked: () => void }) {
-  const action = useAction();
-  if (!current) return null;
-  const a = current.account;
-  const label = a ? `@${a.login ?? a.id}` : "global git";
-  const open = (el: HTMLElement) =>
-    void action.run("accounts", async () => {
-      const list = await api.accounts();
-      openMenuBelow(el, accountMenu({
-        list,
-        current,
-        pick: (account) => void action.run("use", async () => { await api.repoAccountUse(repo, account); onPicked(); }),
-      }));
-    });
-  return (
-    <button className="chip" style={{ cursor: "pointer" }} onClick={(e) => open(e.currentTarget)}
-      title={action.error ?? (a
-        ? `Commits, pushes and pull requests as ${a.name} <${a.email}> (${current.source === "repo" ? "this repo's account" : "the default account"}). Click to change.`
-        : "Uses your global git and gh setup. Click to pick a git account.")}>
-      {label}
-    </button>
   );
 }
 
@@ -213,7 +226,7 @@ function AddRemote({ repo, onAdded }: { repo: string; onAdded: () => void }) {
   );
 }
 
-// ---------- code ----------
+// ---------- files ----------
 
 interface TreeNode {
   name: string;
@@ -491,7 +504,7 @@ function FileWhy({ repo, path, lane, lanes, go }: { repo: string; path: string; 
           laneView={lanes.find((l) => l.name === hover.hunk.lane) ?? null}
           onEnter={() => window.clearTimeout(closeTimer.current)}
           onLeave={scheduleClose}
-          openHistory={() => go({ kind: "repo", repo, tab: "history", focus: hover.hunk.change_id ?? hover.hunk.commit_id })}
+          openHistory={() => go({ kind: "repo", repo, tab: "activity", section: "landed", focus: hover.hunk.change_id ?? hover.hunk.commit_id })}
           openLane={(name) => go({ kind: "lane", repo, lane: name })}
         />
       )}
@@ -560,7 +573,7 @@ const OriginCard = forwardRef(function OriginCard(
       </div>
       {showNote && note && <div className="origin-note">{note.text}</div>}
       <div className="origin-links">
-        {h.source !== "unlanded" && <button className="btn ghost small" onClick={props.openHistory}>Open in History</button>}
+        {h.source !== "unlanded" && <button className="btn ghost small" onClick={props.openHistory}>Open in Activity</button>}
         {laneView && <button className="btn ghost small" onClick={() => props.openLane(laneView.name)}>Open lane</button>}
         {note && (
           <button className="btn ghost small" onClick={() => setShowNote(!showNote)} aria-expanded={showNote}>
@@ -571,102 +584,3 @@ const OriginCard = forwardRef(function OriginCard(
     </div>
   );
 });
-
-// ---------- history ----------
-
-function HistoryTab({ repo, focus }: { repo: string; focus?: string }) {
-  const log = usePoll(() => api.log(repo, 200), [repo], 10000);
-  const focused = useRef<HTMLDivElement>(null);
-  const hasLog = !!log.data;
-  useEffect(() => { focused.current?.scrollIntoView({ block: "center" }); }, [focus, hasLog]);
-  if (log.error) return <div className="page"><ErrorBox error={log.error} /></div>;
-  if (!log.data) return <Empty title=""><Spinner /></Empty>;
-  if (!log.data.length) return <Empty title="Nothing landed yet"><p>Landed changes show up here with who made them and why.</p></Empty>;
-  return (
-    <div className="page">
-      <div className="list">
-        {log.data.map((l) => (
-          <div className={`list-row ${focus && (l.commit_id === focus || l.change_id === focus) ? "focused" : ""}`} key={l.commit_id}
-            ref={focus && (l.commit_id === focus || l.change_id === focus) ? focused : undefined} style={{ alignItems: "flex-start" }}>
-            <span className={`dot ${isAgent(l.provenance.actor) ? "acc" : ""}`} style={{ marginTop: 6 }} />
-            <div className="grow">
-              <div style={{ fontWeight: 500 }}>{l.intent || "(no intent)"}</div>
-              <div className="row wrap small-text faint" style={{ marginTop: 3, gap: 10 }}>
-                <span>{actorLabel(l.provenance.actor)}</span>
-                <span>lane {l.lane}</span>
-                {l.provenance.thread && <span className="mono">{l.provenance.thread}</span>}
-                {l.runs?.runs ? <span title={l.runs.agents.join(", ")}>cost {costLine(l.runs)}</span> : null}
-              </div>
-            </div>
-            {l.publish_state ? (
-              <PublishChip state={l.publish_state} url={l.pr_url} number={l.pr_number} detail={l.publish_detail} />
-            ) : l.published === true ? (
-              <span className="chip">published</span>
-            ) : null}
-            <span className="mono faint small-text">{short(l.commit_id, 10)}</span>
-            <span className="faint small-text" style={{ width: 64, textAlign: "right" }}>{timeAgo(l.landed_at)}</span>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-// ---------- agents ----------
-
-function AgentsTab({ repo, agents, go }: { repo: string; agents: AgentRun[]; go: Go }) {
-  const lanes = usePoll(() => api.lanes(repo), [repo], 5000);
-  const viaMcp = (lanes.data ?? []).filter(
-    (l) => isAgent(l.provenance.actor) && !agents.some((a) => a.lane === l.name),
-  );
-  return (
-    <div className="page">
-      <div className="row" style={{ marginBottom: 12 }}>
-        <h3 className="section-title grow" style={{ margin: 0 }}>Started from Pons</h3>
-        <button className="btn primary small" onClick={() => go({ kind: "new", repo })}>Start an agent</button>
-      </div>
-      {agents.length === 0 ? (
-        <div className="faint">No agents started here yet.</div>
-      ) : (
-        <div className="list">
-          {agents.map((a) => (
-            <div className="list-row clickable" key={a.lane} onClick={() => go({ kind: "lane", repo, lane: a.lane })}>
-              {a.running ? <span className="dot pulse" /> : <StatusMark status={a.exit_code === 0 ? "pass" : "fail"} />}
-              <div className="grow">
-                <div className="ellipsis" style={{ fontWeight: 500 }}>{a.task}</div>
-                <div className="faint small-text">
-                  {a.agent}{a.model ? ` · ${a.model}` : ""}{stepLabel(a) ? ` · ${stepLabel(a)}` : ""} · lane {a.lane} ·{" "}
-                  {a.running ? "working" : a.exit_code === 0 ? "finished, ready for review" : a.exit_code === null ? "stopped" : `exited with ${a.exit_code}`}
-                </div>
-              </div>
-              <span className="faint small-text">{timeAgo(a.started_at)}</span>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <h3 className="section-title section">Agents working through MCP</h3>
-      {viaMcp.length === 0 ? (
-        <div className="faint">
-          None right now. Agents in Claude Code, Codex or T3 Code that use the <span className="mono">pons</span> MCP server show up here.
-        </div>
-      ) : (
-        <div className="list">
-          {viaMcp.map((l) => (
-            <div className="list-row clickable" key={l.name} onClick={() => go({ kind: "lane", repo, lane: l.name })}>
-              <span className="dot acc" />
-              <div className="grow">
-                <div className="ellipsis" style={{ fontWeight: 500 }}>{l.intent || l.name}</div>
-                <div className="faint small-text">
-                  {actorLabel(l.provenance.actor)} · lane {l.name} · {l.files.length} files
-                  {l.provenance.thread ? ` · ${l.provenance.thread}` : ""}
-                </div>
-              </div>
-              <span className="faint small-text">{timeAgo(l.created_at)}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}

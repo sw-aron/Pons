@@ -13,7 +13,7 @@ export function useNotificationClicks(go: (r: Route) => void) {
     () =>
       onEvent<NotifyTarget>("pons://open-lane", (t) => {
         if (!t.repo) return;
-        goRef.current(t.lane ? { kind: "lane", repo: t.repo, lane: t.lane } : { kind: "repo", repo: t.repo, tab: "code" });
+        goRef.current(t.lane ? { kind: "lane", repo: t.repo, lane: t.lane } : { kind: "repo", repo: t.repo, tab: "chat" });
       }),
     [],
   );
