@@ -217,6 +217,10 @@ fn effects(root: &Path, name: &str, input: &Value) -> (Vec<NotifyKind>, Option<V
         "pons_sync" => (vec![ChecksFailed, LaneReady, ApprovalNeeded], lane()),
         "pons_snapshot" | "pons_undo" => (vec![LaneReady, ApprovalNeeded], lane()),
         "pons_agent_stop" => (vec![AgentFinished], lane()),
+        // Task changes the chat makes itself (#79); a worker finishing later
+        // is not its doing.
+        "pons_task_new" | "pons_task_split" | "pons_task_step" | "pons_task_retry"
+        | "pons_task_land" | "pons_task_remove" => (vec![TaskStatus, Landed, AgentFinished], None),
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
             let path = input["file_path"]
                 .as_str()
@@ -511,6 +515,9 @@ mod tests {
         file.enabled = false;
         assert!(!view(&file).wakes(NotifyKind::AgentFinished));
         assert!(parse_kinds(&["bogus".into()]).is_err());
-        assert_eq!(parse_kinds(&["all".into()]).unwrap().len(), 6);
+        assert_eq!(
+            parse_kinds(&["all".into()]).unwrap().len(),
+            NotifyKind::ALL.len()
+        );
     }
 }

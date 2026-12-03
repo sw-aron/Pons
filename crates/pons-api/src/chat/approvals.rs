@@ -520,6 +520,8 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_chat_show",
     "pons_chat_briefing",
     "pons_chat_approvals",
+    "pons_tasks",
+    "pons_task_status",
 ];
 
 /// Pons MCP tools that only change lanes (their files, notes, scope,

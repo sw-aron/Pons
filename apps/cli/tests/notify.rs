@@ -103,7 +103,7 @@ fn notify_settings_from_cli_and_mcp() {
     let dir = tmp.path();
 
     let list = ok_json(dir, &home, &["--json", "notify", "list"]);
-    assert_eq!(list.as_array().unwrap().len(), 6);
+    assert_eq!(list.as_array().unwrap().len(), 7);
     assert!(
         list.as_array()
             .unwrap()

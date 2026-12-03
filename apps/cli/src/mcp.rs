@@ -160,7 +160,7 @@ pub struct ChatLogArgs {
 pub struct ChatEventsArgs {
     /// The master switch: true lets Pons events wake the chat, false turns them all off.
     pub on: Option<bool>,
-    /// Kinds to switch on: agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, or all.
+    /// Kinds to switch on: agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, task_status, or all.
     pub enable: Option<Vec<String>>,
     /// Kinds to switch off (same names, or all).
     pub disable: Option<Vec<String>>,
@@ -304,7 +304,7 @@ pub struct AgentConfigUnsetArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NotifySetArgs {
-    /// agent_finished, checks_failed, lane_ready, approval_needed, landed or queue_failed.
+    /// agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed or task_status.
     pub kind: String,
     /// true switches it on, false off.
     pub enabled: bool,
@@ -905,6 +905,112 @@ pub struct SetLandArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskNewArgs {
+    /// What the task is for.
+    pub goal: String,
+    /// The root's own lane (attached if it exists, else created), for work the caller does itself.
+    pub lane: Option<String>,
+    /// Task-level steps once the sub-tasks are done, in order: "tester", "reviewer". Omit for a small task.
+    pub steps: Option<Vec<String>>,
+    /// Attempts per problem in this tree (default 2).
+    pub max_attempts: Option<u32>,
+    /// Soft cap on concurrent agents while this tree runs (warns, never refuses).
+    pub max_agents: Option<u32>,
+    /// Path globs the tree's lanes may change.
+    pub scope: Option<Vec<String>>,
+    /// Who is creating it: kind:name[@model]. Defaults to $PONS_ACTOR.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SubTaskArg {
+    /// The sub-task's goal.
+    pub goal: String,
+    /// A coordinator (splits its sub-task across its own workers) instead of a worker. Only under a root task.
+    pub coordinator: Option<bool>,
+    /// Lane name (default: the sub-task's id).
+    pub lane: Option<String>,
+    /// Path globs its lane may change (default: the parent's scope).
+    pub scope: Option<Vec<String>>,
+    /// A coordinator's task-level steps: "tester", "reviewer".
+    pub steps: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskSplitArgs {
+    /// The task to split, e.g. "t1".
+    pub task: String,
+    /// The sub-tasks: one agent and lane each.
+    pub tasks: Vec<SubTaskArg>,
+    /// "claude" or "codex"; omitted: the agent settings pick one per sub-task (with model and effort for its role).
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    /// A tier label, recorded on the sub-tasks and their runs (agent settings presets pick models).
+    pub tier: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskArg {
+    /// Task id, e.g. "t3".
+    pub task: String,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskStepArgs {
+    /// Task id, e.g. "t1".
+    pub task: String,
+    /// The step to start: "tester" or "reviewer" (default: the next one).
+    pub role: Option<String>,
+    /// Instead of starting a step, mark the task "done" or "failed" (e.g. work you did yourself, or a step's verdict).
+    pub mark: Option<String>,
+    /// Why (with mark), or extra instructions for the step agent.
+    pub note: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub tier: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskRetryArgs {
+    /// Task id of the failed worker, e.g. "t3".
+    pub task: String,
+    /// What failed, for the fresh agent (default: the recorded failure, its last answer and handoff note).
+    pub reason: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskLandArgs {
+    /// Task id, e.g. "t1".
+    pub task: String,
+    /// PR mode: open the pull request now (default true).
+    pub publish: Option<bool>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskRemoveArgs {
+    /// Task id, e.g. "t1".
+    pub task: String,
+    /// Also stop the subtree's running agents.
+    pub stop: Option<bool>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueueAddArgs {
     /// Lanes to queue, in landing order.
     pub lanes: Vec<String>,
@@ -1437,6 +1543,164 @@ Can take minutes. Returns a result per repo."
             publish: args.publish.unwrap_or(true),
         };
         Self::reply(pons_api::set_land(&args.set, &options).await)
+    }
+
+    #[tool(
+        description = "Create a root task (layer 1) that you own: a goal you split into workers with pons_task_split, \
+or do yourself in its own lane (then mark it done with pons_task_step mark=done). Tasks are at most 3 agent layers deep: \
+root → workers, or root → coordinators → workers. Give steps [\"tester\",\"reviewer\"] for a big task."
+    )]
+    async fn pons_task_new(
+        &self,
+        Parameters(args): Parameters<TaskNewArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let caller = task_caller(args.actor)?;
+        let options = pons_api::TaskNewOptions {
+            goal: args.goal,
+            lane: args.lane,
+            steps: args.steps.unwrap_or_default(),
+            max_attempts: args.max_attempts,
+            max_agents: args.max_agents,
+            scope: args.scope.unwrap_or_default(),
+            caller,
+        };
+        Self::reply(pons_api::task_new(&repo, &options).await)
+    }
+
+    #[tool(
+        description = "Split a task into sub-tasks and start an agent on each in its own lane: workers, or (only under a \
+root task) coordinators that split their sub-task across their own workers. Workers can't split; coordinators may only \
+split their own task into workers. Returns the task with its sub-tasks and the agents started."
+    )]
+    async fn pons_task_split(
+        &self,
+        Parameters(args): Parameters<TaskSplitArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let options = pons_api::TaskSplitOptions {
+            tasks: args
+                .tasks
+                .into_iter()
+                .map(|t| pons_api::SubTaskSpec {
+                    goal: t.goal,
+                    coordinator: t.coordinator.unwrap_or(false),
+                    lane: t.lane,
+                    scope: t.scope.unwrap_or_default(),
+                    exclusive: false,
+                    steps: t.steps.unwrap_or_default(),
+                })
+                .collect(),
+            agent: args.agent,
+            model: args.model,
+            tier: args.tier,
+            caller: task_caller(None)?,
+        };
+        Self::reply(pons_api::task_split(&repo, &args.task, &options).await)
+    }
+
+    #[tool(
+        description = "One task with its sub-tasks: status (planning, running, ready, done, failed, landed), the step running \
+or next (coder, tester, reviewer, subtasks), attempts, whether it can be retried or landed, and why it failed."
+    )]
+    async fn pons_task_status(
+        &self,
+        Parameters(args): Parameters<TaskArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::task_status(&repo, &args.task).await)
+    }
+
+    #[tool(
+        description = "Every task in the repo as a tree (root tasks newest first), with statuses that update themselves."
+    )]
+    async fn pons_tasks(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::task_tree(&repo).await)
+    }
+
+    #[tool(
+        description = "Start a task's next task-level step (tester, then reviewer) once every sub-task is done: the sub-task \
+lanes are combined into one lane and a step agent works there. Or mark the task done or failed (mark=\"done\"|\"failed\")."
+    )]
+    async fn pons_task_step(
+        &self,
+        Parameters(args): Parameters<TaskStepArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let mark = match args.mark.as_deref() {
+            None => None,
+            Some("done") => Some(pons_api::TaskStatus::Done),
+            Some("failed") => Some(pons_api::TaskStatus::Failed),
+            Some(other) => {
+                return Err(McpError::invalid_params(
+                    format!("mark must be \"done\" or \"failed\", not {other:?}"),
+                    None,
+                ));
+            }
+        };
+        let options = pons_api::TaskStepOptions {
+            role: args.role,
+            mark,
+            reason: args.note,
+            agent: args.agent,
+            model: args.model,
+            tier: args.tier,
+            caller: task_caller(None)?,
+        };
+        Self::reply(pons_api::task_step(&repo, &args.task, &options).await)
+    }
+
+    #[tool(
+        description = "Retry a failed worker: attempt B is a fresh lane like the failed one with a fresh agent told what \
+failed. Refused past the task's max attempts (default 2). The failed lane is kept."
+    )]
+    async fn pons_task_retry(
+        &self,
+        Parameters(args): Parameters<TaskRetryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let options = pons_api::TaskRetryOptions {
+            reason: args.reason,
+            agent: args.agent,
+            model: args.model,
+            caller: task_caller(None)?,
+        };
+        Self::reply(pons_api::task_retry(&repo, &args.task, &options).await)
+    }
+
+    #[tool(
+        description = "Land a done task as one unit through a change set: its combined lane, or all its sub-task lanes \
+together (synced and checked first; all or nothing). Can take minutes."
+    )]
+    async fn pons_task_land(
+        &self,
+        Parameters(args): Parameters<TaskLandArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let options = pons_api::TaskLandOptions {
+            publish: args.publish.unwrap_or(true),
+            caller: task_caller(None)?,
+        };
+        Self::reply(pons_api::task_land(&repo, &args.task, &options).await)
+    }
+
+    #[tool(
+        description = "Forget a task and its sub-tasks (stop=true also stops their agents). Lanes and landings are kept."
+    )]
+    async fn pons_task_remove(
+        &self,
+        Parameters(args): Parameters<TaskRemoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        let options = pons_api::TaskRemoveOptions {
+            stop: args.stop.unwrap_or(false),
+            caller: task_caller(None)?,
+        };
+        Self::reply(pons_api::task_rm(&repo, &args.task, &options).await)
     }
 
     #[tool(description = "Forget a change set. Its lanes and landings are kept.")]
@@ -2127,6 +2391,12 @@ with role=...), starting when the lane is idle; a failed step pauses the queue u
         Parameters(args): Parameters<AgentStartArgs>,
     ) -> Result<CallToolResult, McpError> {
         let repo = self.repo(args.repo);
+        // Workers can't start agents; coordinators start workers through tasks.
+        if let Err(e) =
+            pons_api::check_agent_start(&repo, std::env::var("PONS_LANE").ok().as_deref())
+        {
+            return Self::reply::<()>(Err(e));
+        }
         let queue = args.queue.unwrap_or(false);
         let options = pons_api::AgentStartOptions {
             lane: args.lane,
@@ -2918,7 +3188,7 @@ settings, secrets, tokens), optionally in a repo and capped by a token scope; ex
     }
 
     #[tool(
-        description = "List notification kinds (agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed) and whether each is on. \
+        description = "List notification kinds (agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, task_status) and whether each is on. \
 The Pons app and ponsd's /v1/events follow these settings."
     )]
     async fn pons_notify_list(
@@ -3226,6 +3496,23 @@ pons_lane_new issue=<key> (its title becomes the intent); landing comments on an
 impl ServerHandler for PonsMcp {}
 
 /// The actor for issue writes: the argument, else $PONS_ACTOR, else agent:unknown.
+/// Who is calling a task tool: the actor and, for a lane agent, its lane
+/// (`$PONS_LANE` in its tools' environment), which the task rules check.
+fn task_caller(actor: Option<String>) -> Result<pons_api::TaskCaller, McpError> {
+    let actor = match actor.or_else(|| std::env::var("PONS_ACTOR").ok()) {
+        Some(a) if !a.trim().is_empty() => Some(
+            a.parse::<Actor>()
+                .map_err(|e| McpError::invalid_params(e.0, None))?
+                .to_string(),
+        ),
+        _ => None,
+    };
+    Ok(pons_api::TaskCaller {
+        actor,
+        from_lane: std::env::var("PONS_LANE").ok(),
+    })
+}
+
 fn agent_actor(actor: Option<String>) -> Result<String, McpError> {
     let actor = actor
         .or_else(|| std::env::var("PONS_ACTOR").ok())

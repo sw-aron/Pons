@@ -19,6 +19,7 @@ const LABEL: Record<NotifyKind, string> = {
   approval_needed: "Approval needed",
   landed: "Landed",
   queue_failed: "Queue failed",
+  task_status: "Task status changed",
 };
 
 export function SettingsView() {

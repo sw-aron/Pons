@@ -137,6 +137,7 @@ pub async fn snapshot(repo: &Path) -> Result<RepoSnapshot, String> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| root.clone())
         });
+    let tasks = crate::tasks::states(repo).await;
     Ok(RepoSnapshot {
         repo: root,
         name,
@@ -144,6 +145,7 @@ pub async fn snapshot(repo: &Path) -> Result<RepoSnapshot, String> {
         agents,
         queue_failures,
         landings,
+        tasks,
     })
 }
 

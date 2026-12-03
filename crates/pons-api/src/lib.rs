@@ -29,6 +29,7 @@ mod queue;
 mod secrets;
 pub mod service;
 mod sets;
+mod tasks;
 
 use std::path::{Path, PathBuf};
 
@@ -84,6 +85,14 @@ pub use sets::{
     SetCreated, SetLandOptions, SetLandOutcome, SetLane, SetMemberLanding, SetMemberStatus,
     SetNewOptions, SetStatusView, set_attach, set_detach, set_land, set_list, set_new, set_remove,
     set_status,
+};
+
+pub use tasks::{
+    Attempt, MAX_LAYER, STEP_ROLES, StepRun, SubTaskSpec, TASK_STEP_ROLES, Task, TaskCaller,
+    TaskKind, TaskLandOptions, TaskLanded, TaskMark, TaskNewOptions, TaskRemoveOptions,
+    TaskRemoved, TaskRetried, TaskRetryOptions, TaskSplit, TaskSplitOptions, TaskStatus,
+    TaskStepOptions, TaskStepped, TaskView, check_agent_start, task_get, task_land, task_new,
+    task_retry, task_rm, task_split, task_status, task_step, task_tree,
 };
 
 pub use publish::{
