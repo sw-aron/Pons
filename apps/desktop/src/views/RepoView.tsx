@@ -75,7 +75,6 @@ export function RepoView(props: {
         </div>
         <span style={{ width: 8 }} />
         <RemoteControls repo={repo} />
-        <button className="btn small" data-tour="new-lane" onClick={() => go({ kind: "new", repo })}>New lane</button>
       </TopBar>
       <ErrorBox error={action.error} />
       <RunningPreviews repo={repo} go={go} />

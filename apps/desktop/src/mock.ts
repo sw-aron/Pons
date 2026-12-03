@@ -3,7 +3,7 @@
 
 import type {
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  AgentOptions, AgentSettings, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteStatus, Review, RunTotals, SecretInfo, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteStatus, Review, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -154,6 +154,76 @@ const lanes: LaneView[] = [
     note: null,
     issue: null,
   },
+];
+
+// Tasks (#79) in the sample repo, one tree of each shape so the sidebar
+// (#81) shows them all: a root's own small task (1 layer), root -> workers
+// (2 layers, with an attempt B), and root -> coordinators -> workers (3).
+function taskLane(name: string, intent: string, actor: typeof claude, ago: number, files: string[]): LaneView {
+  return {
+    name, path: `/Users/you/.pons/lanes/demo/${name}`, change_id: `${name.replace(/[^a-z]/g, "")}zzzzzzzzzzzzzzzz`.slice(0, 16),
+    intent, provenance: { actor, thread: `pons:agent/${name}` }, status: "open", created_at: now - ago,
+    commit_id: "c0ffee0000000000", files: files.map((path) => ({ path, kind: "modified" as const })),
+    has_conflict: false, on_trunk_tip: true, scope: null, note: null, issue: null,
+  };
+}
+const TASK_LANES = new Set<string>();
+lanes.push(
+  taskLane("logout-race", "Close the logout race in session.ts", claude, 1500, ["src/auth/session.ts"]),
+  taskLane("logout-race-b", "Close the logout race in session.ts", codex, 400, ["src/auth/session.ts"]),
+  taskLane("refund-api", "Refund API", claude, 3600, []),
+  taskLane("refund-endpoint", "Refund endpoint", claude, 3400, ["src/pay/refund.ts", "src/pay/refund.test.ts"]),
+  taskLane("refund-webhooks", "Refund webhooks", codex, 180, ["src/pay/webhooks.ts"]),
+  taskLane("checkout-ui", "Checkout UI", claude, 3500, []),
+  taskLane("checkout-cart", "Cart summary", claude, 3300, ["web/cart.tsx"]),
+  taskLane("checkout-form", "Address form", codex, 3200, ["web/address.tsx"]),
+  taskLane("checkout-pay", "Pay button states", claude, 3100, ["web/pay.tsx"]),
+);
+lanes.forEach((l) => { if (l.provenance.thread?.startsWith("pons:agent/") && l.name !== "parser-edge") TASK_LANES.add(l.name); });
+type MockTask = Omit<TaskView, "attempt" | "can_retry" | "can_land" | "max_attempts" | "layer" | "created_at" | "updated_at" | "tasks"> &
+  { attempt?: number; tasks?: MockTask[]; ago?: number };
+function mockTask(t: MockTask, layer = 1, parent: string | null = null): TaskView {
+  const attempt = t.attempt ?? (t.lane ? 1 : 0);
+  const lane = t.lane ?? null;
+  const at = now - (t.ago ?? 600);
+  return {
+    ...t, layer, parent, max_attempts: 2, created_at: at, updated_at: at, attempt,
+    attempts: t.attempts ?? (lane && t.kind !== "root" ? [{ n: 1, lane, started_at: at }] : []),
+    can_retry: t.status === "failed" && t.kind === "worker" && attempt < 2,
+    can_land: t.status === "done" || t.status === "ready",
+    tasks: (t.tasks ?? []).map((c) => mockTask(c, layer + 1, t.id)),
+  };
+}
+const tasks: TaskView[] = [
+  mockTask({
+    id: "t7", goal: "Payments v2", kind: "root", status: "running", step: "subtasks", steps: ["tester"], ago: 3700,
+    tasks: [
+      { id: "t8", goal: "Refund API", kind: "coordinator", lane: "refund-api", status: "running", step: "subtasks", steps: ["reviewer"], ago: 3600,
+        tasks: [
+          { id: "t10", goal: "Refund endpoint", kind: "worker", lane: "refund-endpoint", status: "done", ago: 3400 },
+          { id: "t11", goal: "Refund webhooks", kind: "worker", lane: "refund-webhooks", status: "running", step: "coder", ago: 180 },
+        ] },
+      { id: "t9", goal: "Checkout UI", kind: "coordinator", lane: "checkout-ui", status: "failed", reason: "sub-task t14 failed", ago: 3500,
+        tasks: [
+          { id: "t12", goal: "Cart summary", kind: "worker", lane: "checkout-cart", status: "done", ago: 3300 },
+          { id: "t13", goal: "Address form", kind: "worker", lane: "checkout-form", status: "done", ago: 3200 },
+          { id: "t14", goal: "Pay button states", kind: "worker", lane: "checkout-pay", status: "failed", reason: "tests failed: pay.test.tsx", ago: 3100 },
+        ] },
+    ],
+  }),
+  mockTask({
+    id: "t4", goal: "Token refresh across tabs", kind: "root", status: "running", step: "subtasks", steps: ["tester", "reviewer"], ago: 2000,
+    tasks: [
+      { id: "t5", goal: "Share one in-flight refresh", kind: "worker", lane: "auth-refresh", status: "done", ago: 1800 },
+      { id: "t6", goal: "Close the logout race", kind: "worker", lane: "logout-race-b", status: "running", step: "tester", attempt: 2, ago: 400,
+        attempts: [
+          { n: 1, lane: "logout-race", started_at: now - 1500 },
+          { n: 2, lane: "logout-race-b", started_at: now - 400, previous_failure: "the agent exited 1" },
+        ] },
+    ],
+  }),
+  mockTask({ id: "t2", goal: "Handle empty input in the config parser", kind: "root", lane: "parser-edge", status: "running", step: "coder", ago: 300 }),
+  mockTask({ id: "t1", goal: "Fix typo in README", kind: "root", status: "landed", ago: 90000, landed_at: now - 86000 }),
 ];
 
 const diff = `diff --git a/src/auth/refresh.ts b/src/auth/refresh.ts
@@ -633,6 +703,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return assets;
     case "agents":
       return agents;
+    case "task_tree":
+      return args.repo === REPO ? tasks : [];
     case "agent_log": {
       // Claude Code's settings warnings arrive on stderr, mixed into the log.
       const stderr = "Warning: ignoring invalid permission rule \"Bash(npm:*)\" in ~/.claude/settings.json\nWarning: 2 permission rules in ~/.claude/settings.json were skipped\n";
@@ -745,7 +817,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
         case "lane_remove":
           return null; // The sample lanes are fixed; the lane comes back on the next poll.
         case "lanes":
-          return lanes;
+          // The task trees' lanes only exist in the sample repo.
+          return args.repo === REPO ? lanes : lanes.filter((l) => !TASK_LANES.has(l.name));
         case "review":
           return review(String(req.params?.lane));
         case "log":

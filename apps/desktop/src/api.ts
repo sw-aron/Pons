@@ -495,6 +495,49 @@ export interface AgentRun {
   queue_id?: string | null;
 }
 
+// Tasks (#79): a per-repo tree of goals; `pons task tree --json`. Every node
+// is a task labelled by its goal. Statuses are derived on every read.
+export type TaskKind = "root" | "coordinator" | "worker";
+export type TaskStatus = "planning" | "running" | "ready" | "done" | "failed" | "landed";
+export interface TaskAttempt {
+  n: number;
+  lane: string;
+  run_id?: string | null;
+  started_at: number;
+  previous_failure?: string | null;
+}
+export interface TaskStepRun {
+  role: string;
+  lane: string;
+  run_id: string;
+  started_at: number;
+}
+export interface TaskView {
+  id: string;
+  goal: string;
+  parent?: string | null;
+  layer: number;
+  kind: TaskKind;
+  lane?: string | null;
+  steps?: string[];
+  step_runs?: TaskStepRun[];
+  combined_lane?: string | null;
+  attempts?: TaskAttempt[];
+  max_attempts: number;
+  status: TaskStatus;
+  /** Running: coder, tester, reviewer or "subtasks"; ready: the next step. */
+  step?: string | null;
+  reason?: string | null;
+  landed_at?: number | null;
+  created_at: number;
+  updated_at: number;
+  attempt: number;
+  can_retry: boolean;
+  next_step?: string | null;
+  can_land: boolean;
+  tasks?: TaskView[];
+}
+
 // Agent settings (#90): ~/.pons/agents.toml; also `pons agent config` and
 // the pons_agent_options / pons_agent_config_* MCP tools.
 export type SubscriptionName = "claude" | "codex";
@@ -1006,6 +1049,8 @@ export const api = {
   // A lane's agent queue (#80); also MCP tools (pons_agent_queue, pons_agent_unqueue).
   agentQueue: (repo: string, lane: string, resume = false) => call<AgentQueue>("agent_queue", { repo, lane, resume }),
   agentUnqueue: (repo: string, lane: string, id: string) => call<AgentQueue>("agent_unqueue", { repo, lane, id }),
+  /** The repo's task tree (#79), newest root first; `pons task tree`. */
+  taskTree: (repo: string) => call<TaskView[]>("task_tree", { repo }),
   agentLog: (repo: string, lane: string) => call<AgentLog>("agent_log", { repo, lane }),
   agentOptions: () => call<AgentOptions>("agent_options"),
   /** Saves the whole Settings › Agents form (validated by the backend). */
