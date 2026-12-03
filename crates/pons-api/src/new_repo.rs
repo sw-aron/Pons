@@ -43,6 +43,22 @@ fn ensure_free(dest: &Path) -> Result<(), String> {
 /// `dest` must not exist yet (or be an empty folder); missing parents are
 /// made. Never prompts: a URL that needs a password fails with git's message.
 pub async fn repo_clone(url: &str, dest: &Path) -> Result<Value, String> {
+    repo_clone_with(url, dest, &[], Vec::new(), None).await
+}
+
+/// A step run in a fresh clone before Pons starts there.
+pub(crate) type AfterClone = fn(&Path) -> Result<(), String>;
+
+/// [`repo_clone`] with extra `git clone` flags, extra environment for git
+/// (a cloud host's headers, see `pons_core::cloud`), and an optional branch
+/// to check out before Pons starts (so it becomes trunk).
+pub(crate) async fn repo_clone_with(
+    url: &str,
+    dest: &Path,
+    extra_args: &[&str],
+    env: Vec<(String, String)>,
+    checkout: Option<AfterClone>,
+) -> Result<Value, String> {
     let url = url.trim();
     if url.is_empty() {
         return Err("give the URL of a git repository to clone".into());
@@ -53,10 +69,13 @@ pub async fn repo_clone(url: &str, dest: &Path) -> Result<Value, String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("making {}: {e}", parent.display()))?;
     }
     let (url_owned, dest_owned) = (url.to_owned(), dest.to_owned());
+    let extra: Vec<String> = extra_args.iter().map(|a| (*a).to_owned()).collect();
     let output = tokio::task::spawn_blocking(move || {
         let mut git = Command::new("git");
         git.arg("clone")
             .arg("--quiet")
+            .args(&extra)
+            .envs(env)
             .arg("--")
             .arg(&url_owned)
             .arg(&dest_owned)
@@ -75,6 +94,14 @@ pub async fn repo_clone(url: &str, dest: &Path) -> Result<Value, String> {
             let _ = std::fs::remove_dir_all(dest);
         }
         return Err(clone_error(url, &String::from_utf8_lossy(&output.stderr)));
+    }
+    if let Some(checkout) = checkout
+        && let Err(e) = checkout(dest)
+    {
+        if !existed {
+            let _ = std::fs::remove_dir_all(dest);
+        }
+        return Err(e);
     }
     let mut info = run_local(dest.to_owned(), Request::Init { lanes_dir: None })
         .await

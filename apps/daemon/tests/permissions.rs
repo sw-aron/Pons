@@ -127,6 +127,9 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
     let home = tmp.path().join("home");
     // SAFETY: the only test in this binary, and nothing else runs yet.
     unsafe { std::env::set_var("PONS_HOME", &home) };
+    // agent_options must never run the real `claude` or `codex` CLIs.
+    // SAFETY: as above.
+    unsafe { std::env::set_var("PONS_AGENT_DETECT", "off") };
     let root = fixture(tmp.path(), "repo").await;
     let other = fixture(tmp.path(), "other").await;
     pons_core::registry::add(&root, None).unwrap();
@@ -156,6 +159,7 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
     pons_core::remote::write_config(&RemoteConfig {
         listen: None,
         cf_access: Some(cf),
+        repos_dir: None,
     })
     .unwrap();
 

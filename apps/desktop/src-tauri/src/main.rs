@@ -141,6 +141,56 @@ async fn secret_set(
     .await
 }
 
+/// Cloud hosts (#15), tested now. Never returns a token.
+#[tauri::command]
+async fn cloud_status() -> Reply {
+    blocking(|| pons_api::cloud::cloud_status(None)).await
+}
+
+/// Test a host with the token, then keep the URL in ~/.pons/cloud.toml and
+/// the secrets in the keychain. The token is sent once and never returned.
+#[tauri::command]
+async fn cloud_connect(
+    url: String,
+    token: String,
+    host: Option<String>,
+    cf_client_id: Option<String>,
+    cf_secret: Option<String>,
+) -> Reply {
+    blocking(move || {
+        pons_api::cloud::cloud_connect(pons_api::cloud::ConnectOptions {
+            name: host,
+            url,
+            token,
+            cf_client_id,
+            cf_secret,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cloud_disconnect(host: Option<String>) -> Reply {
+    blocking(move || pons_api::cloud::cloud_disconnect(host.as_deref())).await
+}
+
+#[tauri::command]
+async fn cloud_repos(host: Option<String>) -> Reply {
+    blocking(move || pons_api::cloud::cloud_repos(host.as_deref())).await
+}
+
+#[tauri::command]
+async fn cloud_host_clone(host: Option<String>, url: String, name: Option<String>) -> Reply {
+    blocking(move || pons_api::cloud::cloud_host_clone(host.as_deref(), &url, name.as_deref()))
+        .await
+}
+
+/// Clone a repo from the cloud host to this machine (`pons cloud clone`).
+#[tauri::command]
+async fn cloud_clone(host: Option<String>, repo: String, dest: String) -> Reply {
+    pons_api::cloud::cloud_clone(host.as_deref(), &repo, &expand(&dest)).await
+}
+
 #[tauri::command]
 async fn secret_rotate(name: String, value: String) -> Reply {
     blocking(move || pons_api::secret_rotate(&name, &value)).await
@@ -699,6 +749,12 @@ fn main() {
             secret_list,
             secret_set,
             secret_rotate,
+            cloud_status,
+            cloud_connect,
+            cloud_disconnect,
+            cloud_repos,
+            cloud_host_clone,
+            cloud_clone,
             secret_remove,
             secret_grant,
             secret_revoke,

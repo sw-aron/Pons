@@ -1,8 +1,9 @@
 # infra/terraform
 
-Reserved for infrastructure-as-code for the cloud tier (servers, storage,
-DNS). Nothing is provisioned yet. See [docs/SPEC.md](../../docs/SPEC.md),
-milestone 5.
+Reserved. The cloud tier's infrastructure lives in
+[`../cloudflare`](../cloudflare) (Terraform: tunnel, DNS, Access) and
+[`../cloud`](../cloud) (the Fly.io machine for `apps/cloud`). See
+[apps/cloud/README.md](../../apps/cloud/README.md).
 
 Never commit state or variable files; the repo's `.gitignore` excludes
 `*.tfstate*`, `*.tfvars` and `.terraform/`.

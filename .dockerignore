@@ -1,0 +1,11 @@
+target
+.git
+**/node_modules
+apps/desktop/dist
+apps/desktop/src-tauri/target
+apps/mobile
+infra/**/.terraform
+*.tfstate*
+*.tfvars
+.env
+**/.env

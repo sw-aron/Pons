@@ -1007,6 +1007,15 @@ export const api = {
   secretSet: (name: string, value: string, repo: string | null, global: boolean, description: string | null) =>
     call<SecretInfo>("secret_set", { name, value, repo, global, description }),
   secretRotate: (name: string, value: string) => call<SecretInfo>("secret_rotate", { name, value }),
+  /** Cloud hosts (#15), tested now. Never returns a token. */
+  cloudStatus: () => call<CloudHostStatus[]>("cloud_status"),
+  /** The token goes to the keychain once and is never returned. */
+  cloudConnect: (url: string, token: string, cfClientId: string | null, cfSecret: string | null) =>
+    call<CloudHostStatus>("cloud_connect", { url, token, host: null, cfClientId, cfSecret }),
+  cloudDisconnect: (host: string) => call<unknown>("cloud_disconnect", { host }),
+  cloudRepos: (host: string) => call<CloudRepo[]>("cloud_repos", { host }),
+  cloudHostClone: (host: string, url: string) => call<unknown>("cloud_host_clone", { host, url, name: null }),
+  cloudClone: (host: string, repo: string, dest: string) => call<InitInfo>("cloud_clone", { host, repo, dest }),
   secretRemove: (name: string) => call<boolean>("secret_remove", { name }),
   /** Human-only: call only from a click, after a confirmation. */
   secretGrant: (name: string, to: string) => call<SecretInfo>("secret_grant", { name, to, confirm_human: true }),
@@ -1182,4 +1191,26 @@ export function slug(text: string): string {
       .slice(0, 4)
       .join("-") || "task"
   ).slice(0, 40);
+}
+
+/** A connected cloud host (`pons cloud status`). */
+export interface CloudHostStatus {
+  name: string;
+  url: string;
+  cf_access: boolean;
+  added_at: number;
+  reachable: boolean;
+  version?: string;
+  protocol?: number;
+  whoami?: { id: string; name: string; scope: string; principal: unknown; role: string; effective: string };
+  error?: string;
+}
+
+/** A repo on a cloud host (its `pons repos list`). */
+export interface CloudRepo {
+  name: string;
+  path: string;
+  added_at: number;
+  remote?: string;
+  remote_url?: string;
 }

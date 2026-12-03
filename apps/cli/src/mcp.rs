@@ -254,6 +254,57 @@ pub struct TokenCreateArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct TokenImportArgs {
+    /// Device name for the token, e.g. "owner".
+    pub name: String,
+    /// "read" (default), "write" or "admin".
+    pub scope: Option<String>,
+    /// Environment variable of the Pons MCP server holding the token (pons_ + 64 hex). Values are
+    /// never accepted as tool arguments.
+    pub from_env: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CloudConnectArgs {
+    /// The host's base URL, e.g. https://pons.example.com.
+    pub url: String,
+    /// A name for the host (default "cloud").
+    pub host: Option<String>,
+    /// Environment variable of the Pons MCP server holding the device token. The token itself is
+    /// never accepted as a tool argument; if it isn't in the environment, ask the person to run
+    /// `pons cloud connect <url>` or use the app's Settings.
+    pub token_env: String,
+    /// Cloudflare Access service token client id, when the host is behind Access.
+    pub cf_client_id: Option<String>,
+    /// Environment variable holding the Access service token's client secret.
+    pub cf_secret_env: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CloudHostArg {
+    /// Which connected host (default: the only one, or "cloud").
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CloudHostCloneArgs {
+    /// The git URL for the host to clone (https, ssh or git@).
+    pub url: String,
+    /// Its name on the host (default: from the URL).
+    pub name: Option<String>,
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CloudCloneArgs {
+    /// The repo's name on the host (see pons_cloud_repos).
+    pub repo: String,
+    /// Destination folder (default: a folder named after the repo beside the server's directory).
+    pub dest: Option<String>,
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct UserSetArgs {
     /// A token name, "email:<address>" (a Cloudflare Access identity) or "*" (everyone without an entry).
     pub principal: String,
@@ -3136,6 +3187,129 @@ The secret is returned once; only its hash is stored. Scopes: read, write, admin
         Parameters(args): Parameters<TokenRevokeArgs>,
     ) -> Result<CallToolResult, McpError> {
         Self::reply(crate::remote::token_revoke(&args.id))
+    }
+
+    #[tool(
+        description = "Store a remote-access token made elsewhere (e.g. a cloud host's deploy secret) from an environment \
+variable of the Pons MCP server, replacing any token with the same name. Only its hash is kept."
+    )]
+    async fn pons_remote_token_import(
+        &self,
+        Parameters(args): Parameters<TokenImportArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let scope = match args.scope.as_deref().unwrap_or("read").parse() {
+            Ok(scope) => scope,
+            Err(e) => return Err(McpError::invalid_params(format!("{e}"), None)),
+        };
+        let token = match std::env::var(&args.from_env) {
+            Ok(t) => t,
+            Err(_) => {
+                return Self::reply::<()>(Err(format!(
+                    "environment variable {} is not set in the Pons MCP server",
+                    args.from_env
+                )));
+            }
+        };
+        Self::reply(
+            pons_core::remote::import_token(&args.name, scope, &token).map_err(|e| e.to_string()),
+        )
+    }
+
+    #[tool(
+        description = "Connect this machine to a Pons cloud host. The device token comes from an environment variable \
+of the Pons MCP server (token_env), never a tool argument; the connection is tested first, then the URL is saved and \
+the token kept in the OS keychain. No tool ever returns the token. If the token isn't in the environment, ask the \
+person to connect in the app's Settings or with `pons cloud connect <url>`."
+    )]
+    async fn pons_cloud_connect(
+        &self,
+        Parameters(args): Parameters<CloudConnectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let env = |var: &str| {
+            std::env::var(var).map_err(|_| {
+                format!("environment variable {var} is not set in the Pons MCP server")
+            })
+        };
+        let token = match env(&args.token_env) {
+            Ok(t) => t,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
+        let cf_secret = match args.cf_secret_env.as_deref().map(env).transpose() {
+            Ok(s) => s,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
+        Self::reply(pons_api::cloud::cloud_connect(
+            pons_api::cloud::ConnectOptions {
+                name: args.host,
+                url: args.url,
+                token,
+                cf_client_id: args.cf_client_id,
+                cf_secret,
+            },
+        ))
+    }
+
+    #[tool(
+        description = "Connected Pons cloud hosts, tested now: URL, reachable, ponsd version, and who the device token \
+is (name, scope, role). Never returns secrets."
+    )]
+    async fn pons_cloud_status(
+        &self,
+        Parameters(args): Parameters<CloudHostArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::cloud::cloud_status(args.host.as_deref()))
+    }
+
+    #[tool(
+        description = "Disconnect from a Pons cloud host: forget it and delete its secrets from the keychain. Only when the person asks."
+    )]
+    async fn pons_cloud_disconnect(
+        &self,
+        Parameters(args): Parameters<CloudHostArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::cloud::cloud_disconnect(args.host.as_deref()))
+    }
+
+    #[tool(description = "List the repos on a Pons cloud host (name, path there, its git remote).")]
+    async fn pons_cloud_repos(
+        &self,
+        Parameters(args): Parameters<CloudHostArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::cloud::cloud_repos(args.host.as_deref()))
+    }
+
+    #[tool(
+        description = "Have a Pons cloud host clone a git URL with its own credentials, start Pons there and serve it \
+(needs the owner role on the host)."
+    )]
+    async fn pons_cloud_host_clone(
+        &self,
+        Parameters(args): Parameters<CloudHostCloneArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::cloud::cloud_host_clone(
+            args.host.as_deref(),
+            &args.url,
+            args.name.as_deref(),
+        ))
+    }
+
+    #[tool(
+        description = "Clone a repo from a Pons cloud host to this machine and start Pons there. Its remote is `cloud` and \
+the host owns trunk: landing here pushes there (owner role on the host), pons_fetch brings in what landed there."
+    )]
+    async fn pons_cloud_clone(
+        &self,
+        Parameters(args): Parameters<CloudCloneArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let dest = match args.dest {
+            Some(d) => self.default_repo.join(d),
+            None => self
+                .default_repo
+                .parent()
+                .unwrap_or(&self.default_repo)
+                .join(&args.repo),
+        };
+        Self::reply(pons_api::cloud::cloud_clone(args.host.as_deref(), &args.repo, &dest).await)
     }
 
     #[tool(

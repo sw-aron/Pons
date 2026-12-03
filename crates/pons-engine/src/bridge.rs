@@ -528,8 +528,10 @@ impl PonsRepo {
         let remote = self.require_remote()?;
         self.adopt().await?;
         let creds = self.credentials()?;
+        let env = cloud_env(&self.root, &remote)?;
         let out = pons_core::accounts::git_command(creds.as_ref())
             .args(["fetch", "--quiet", &remote])
+            .envs(env)
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .output()
@@ -825,8 +827,10 @@ impl PonsRepo {
         let refspec = format!("{}:refs/heads/{}", status.trunk_commit_id, status.trunk);
         let creds = self.credentials()?;
         self.check_push(creds.as_ref(), &remote)?;
+        let env = cloud_env(&self.root, &remote)?;
         let out = pons_core::accounts::git_command(creds.as_ref())
             .args(["push", "--quiet", &remote, &refspec])
+            .envs(env)
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .output()
@@ -999,6 +1003,12 @@ fn export(tx: &mut Transaction) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// The cloud host's headers for network git commands against `remote`, when
+/// it is a connected Pons cloud host (see `pons_core::cloud`).
+fn cloud_env(root: &Path, remote: &str) -> Result<Vec<(String, String)>> {
+    pons_core::cloud::git_env(root, remote).map_err(|e| Error::Invalid(e.to_string()))
 }
 
 fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {

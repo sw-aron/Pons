@@ -5,3 +5,6 @@
 *.tfstate
 *.tfstate.*
 *.tfvars
+
+# Cloud host secrets
+apps/cloud/.env

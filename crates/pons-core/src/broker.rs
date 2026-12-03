@@ -661,6 +661,23 @@ impl Backend {
     }
 }
 
+/// Store a raw keychain item under Pons's service, outside the broker's
+/// metadata (so it is never listed, granted or injected). For credentials
+/// Pons itself uses, such as cloud host tokens (`crate::cloud`).
+pub(crate) fn raw_store(account: &str, value: &str) -> Result<(), String> {
+    Backend::from_env()?.store(account, value)
+}
+
+/// Read a raw keychain item stored by [`raw_store`].
+pub(crate) fn raw_fetch(account: &str) -> Result<Option<String>, String> {
+    Backend::from_env()?.fetch(account)
+}
+
+/// Delete a raw keychain item (missing is fine).
+pub(crate) fn raw_delete(account: &str) -> Result<(), String> {
+    Backend::from_env()?.delete(account)
+}
+
 /// `password: "text"` or `password: 0x<HEX>  "escaped"` from `security -g`.
 fn parse_security_password(stderr: &str) -> Option<String> {
     let line = stderr.lines().find(|l| l.starts_with("password:"))?;

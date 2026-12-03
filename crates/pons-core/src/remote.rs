@@ -150,6 +150,26 @@ pub struct RemoteConfig {
     pub listen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cf_access: Option<CfAccess>,
+    /// Where remote callers' `repo_clone` op puts new clones (the cloud
+    /// tier, #15). Default: `$PONS_REPOS_DIR`, else `~/repos`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repos_dir: Option<String>,
+}
+
+impl RemoteConfig {
+    /// Where remote callers' clones go.
+    pub fn repos_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.repos_dir {
+            return PathBuf::from(dir);
+        }
+        if let Some(dir) = std::env::var_os("PONS_REPOS_DIR") {
+            return PathBuf::from(dir);
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        home.join("repos")
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -298,6 +318,43 @@ pub fn create_token(name: &str, scope: Scope) -> Result<CreatedToken, RemoteErro
     tokens.push(record.clone());
     write_tokens(tokens)?;
     Ok(CreatedToken { record, token })
+}
+
+/// Store an existing token's hash (one made elsewhere, e.g. a deploy secret
+/// for a cloud host), replacing any token with the same name. The token must
+/// look like one Pons makes: `pons_` and 64 hex digits.
+pub fn import_token(name: &str, scope: Scope, token: &str) -> Result<TokenRecord, RemoteError> {
+    validate_name(name)?;
+    let token = token.trim();
+    let well_formed = token
+        .strip_prefix(TOKEN_PREFIX)
+        .is_some_and(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()));
+    if !well_formed {
+        return Err(RemoteError::Invalid(format!(
+            "a token is {TOKEN_PREFIX} followed by 64 hex digits (make one with: echo {TOKEN_PREFIX}$(openssl rand -hex 32))"
+        )));
+    }
+    let mut tokens = list_tokens()?;
+    tokens.retain(|t| t.name != name);
+    let id = loop {
+        let id = hex(&random_bytes(4)?);
+        if !tokens.iter().any(|t| t.id == id) {
+            break id;
+        }
+    };
+    let record = TokenRecord {
+        id,
+        name: name.to_owned(),
+        scope,
+        hash: hash_token(token),
+        created_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    };
+    tokens.push(record.clone());
+    write_tokens(tokens)?;
+    Ok(record)
 }
 
 /// Revoke by id (or by name, when exactly one token has it). Returns the
