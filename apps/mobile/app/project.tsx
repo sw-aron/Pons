@@ -66,7 +66,7 @@ export default function Project() {
               <Dot live={!!chatStatus?.running} />
               <View style={{ flex: 1, gap: 3 }}>
                 <Text style={{ color: t.text, fontSize: 16, fontWeight: "500" }}>
-                  {chatStatus?.running ? (asks.length ? "Waiting for your approval" : "Working…") : "Main chat"}
+                  {chatStatus?.running ? (asks.length ? (asks.some((a) => a.category === "question") ? "Waiting for your answer" : "Waiting for your approval") : "Working…") : "Main chat"}
                 </Text>
                 <Text numberOfLines={2} style={{ color: t.text2, fontSize: 13, lineHeight: 18 }}>
                   {lastReply && lastReply.kind === "assistant" ? lastReply.text.replace(/[*`#]/g, "") : "Ask it to do something here; it works through lanes."}

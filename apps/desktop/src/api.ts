@@ -852,7 +852,7 @@ export interface ChatQueued {
 /** A permission request waiting for (or given) a person's answer. */
 export interface ChatApproval {
   id: number;
-  /** "tool", "protected_paths" or "secrets". */
+  /** "tool", "protected_paths", "secrets" or "question" (AskUserQuestion, #157). */
   category: string;
   tool: string;
   input: unknown;
@@ -869,6 +869,8 @@ export interface ChatApproval {
   answered_by?: string | null;
   answered_at?: number | null;
   message?: string | null;
+  /** A question's answers: question text -> answer (#157). */
+  answers?: Record<string, string> | null;
 }
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
 export interface ChatStatus {
@@ -921,7 +923,11 @@ export type ChatEntry = ChatEntryBase & (
     kind: "approval_request"; id: number; category: string; tool: string; input: unknown; summary: string;
     requester: string; lane?: string | null;
   }
-  | { kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null }
+  | {
+    kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null;
+    /** A question's answers: question text -> answer (#157). */
+    answers?: Record<string, string> | null;
+  }
 );
 export interface ChatLog {
   entries: ChatEntry[];
@@ -1197,6 +1203,9 @@ export const api = {
   /** A person's answer to an approval (only on their click). */
   chatAnswer: (repo: string, id: number, allow: boolean, always = false) =>
     request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}) }),
+  /** The owner's answers to a question (AskUserQuestion, #157), only on their Submit; null dismisses it. */
+  chatReply: (repo: string, id: number, answers: Record<string, string> | null) =>
+    request<ChatApproval>(repo, "chat_answer", answers ? { id, allow: true, answers } : { id, allow: false }),
 
   // App-only UI state and agent setup (not repository actions, so no MCP tools).
   tourState: () => call<{ version: string; state: TourState | null }>("tour_state_get"),

@@ -325,7 +325,7 @@ export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "can
 /** A permission request from the chat or a lane agent, waiting for a person. */
 export interface ChatApproval {
   id: number;
-  /** "tool", "protected_paths" or "secrets". */
+  /** "tool", "protected_paths", "secrets" or "question" (AskUserQuestion, #157). */
   category: string;
   tool: string;
   input: unknown;
@@ -342,6 +342,8 @@ export interface ChatApproval {
   answered_by?: string | null;
   answered_at?: number | null;
   message?: string | null;
+  /** A question's answers: question text -> answer (#157). */
+  answers?: Record<string, string> | null;
 }
 export interface ChatStatus {
   repo: string;
@@ -405,7 +407,16 @@ export type ChatEntry = ChatEntryBase &
         requester: string;
         lane?: string | null;
       }
-    | { kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null }
+    | {
+        kind: "approval_answer";
+        id: number;
+        status: ApprovalStatus;
+        always?: boolean;
+        by?: string | null;
+        message?: string | null;
+        /** A question's answers: question text -> answer (#157). */
+        answers?: Record<string, string> | null;
+      }
   );
 export interface ChatLog {
   entries: ChatEntry[];

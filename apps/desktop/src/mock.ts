@@ -1134,6 +1134,20 @@ async function mockCliTools(command: string): Promise<unknown> {
 // it "creates a lane", "lands" it and answers, a step every ~0.7 s.
 
 type MockChatEntry = Record<string, unknown> & { seq: number; ts: number; kind: string; turn?: number };
+const mockQuestion = {
+  id: 1, category: "question", tool: "AskUserQuestion", requester: "chat", lane: null,
+  summary: "ask: Where should the greeting live? (and 1 more)",
+  input: {
+    questions: [
+      { question: "Where should the greeting live?", header: "Location", multiSelect: false,
+        options: [{ label: "Repo root", description: "hello.txt next to README" }, { label: "docs/", description: "With the other docs" }] },
+      { question: "Which languages?", header: "Languages", multiSelect: true,
+        options: [{ label: "English", description: "" }, { label: "Spanish", description: "" }, { label: "Japanese", description: "" }] },
+    ],
+  },
+  created_at: Date.now(), expires_at: Date.now() + 1800_000, status: "pending" as string,
+  answered_by: null as string | null, answers: null as Record<string, string> | null,
+};
 const chatMock = {
   entries: [] as MockChatEntry[],
   queue: [] as { id: number; text: string; from: string; source: string; at: number }[],
@@ -1198,6 +1212,11 @@ function sampleTurn(turn: number, messages: number[], t0: number, slug: string, 
   chatMock.cost = 0.07;
   sampleTurn(1, [id], t0, "hello-txt", false).forEach((e, i) => chatPush(e, t0 + 1000 + i * 3000));
   chatPush({ kind: "event", text: "Checks failed on lane rate-limit: tests (2 failing).", source: "checks_failed" }, t0 + 60_000);
+  // ?question shows a pending AskUserQuestion card (#157).
+  if (typeof location !== "undefined" && new URLSearchParams(location.search).has("question")) {
+    const q = mockQuestion;
+    chatPush({ kind: "approval_request", id: q.id, category: q.category, tool: q.tool, input: q.input, summary: q.summary, requester: q.requester, lane: null });
+  }
 })();
 function chatRun() {
   if (chatMock.running || !chatMock.queue.length) return;
@@ -1282,9 +1301,18 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
       return chatStatusMock();
     }
     case "chat_approvals":
-      return [];
-    case "chat_answer":
-      throw `no approval #${String(p.id)} is waiting`;
+      return mockQuestion.status === "pending" && chatMock.entries.some((e) => e.kind === "approval_request") ? [mockQuestion] : [];
+    case "chat_answer": {
+      const q = mockQuestion;
+      if (p.id !== q.id || q.status !== "pending" || !chatMock.entries.some((e) => e.kind === "approval_request"))
+        throw `no approval #${String(p.id)} is waiting`;
+      if (p.allow && !p.answers) throw "answer every question";
+      q.status = p.allow ? "allowed" : "denied";
+      q.answered_by = "human:you";
+      q.answers = (p.answers as Record<string, string> | undefined) ?? null;
+      chatPush({ kind: "approval_answer", id: q.id, status: q.status, always: false, by: q.answered_by, message: null, answers: q.answers });
+      return { ...q };
+    }
     case "chat_reset": {
       if (chatMock.running) throw "a turn is running; stop it first (`pons chat stop`)";
       chatMock.session = null;

@@ -94,6 +94,8 @@ export interface PonsClient {
   chatApprovals(repo: string, all?: boolean): Promise<ChatApproval[]>;
   /** A person's answer. Recorded as `human:<device>` by the host, whatever the client says. */
   chatAnswer(repo: string, id: number, allow: boolean, always?: boolean): Promise<ChatApproval>;
+  /** Answer a question (AskUserQuestion, #157): question text -> answer; null dismisses it unanswered. */
+  chatReply(repo: string, id: number, answers: Record<string, string> | null): Promise<ChatApproval>;
 
   issues(repo: string, state: IssueState | null): Promise<Issue[]>;
   issue(repo: string, key: string): Promise<Issue>;

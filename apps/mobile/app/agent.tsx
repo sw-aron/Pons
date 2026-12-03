@@ -96,6 +96,10 @@ export default function AgentChat() {
             await client.chatAnswer(repo, id, allow, always);
             await chat.refresh();
           }}
+          onReply={async (id, answers) => {
+            await client.chatReply(repo, id, answers);
+            await chat.refresh();
+          }}
           placeholder={st?.running ? "Queued until it's done with this step" : "Follow up"}
         />
       )}

@@ -1,12 +1,25 @@
 // A chat transcript and composer, shared by the main chat (orchestrator) and
 // lane agent chats. Mirrors the desktop's ChatPanel at phone size: replies as
 // text, tool calls folded into one line per run, approval cards inline with
-// Allow (filled) and Always allow / Deny (text), a working line, the queue,
-// and Stop.
-import type { ApprovalStatus, ChatApproval, ChatEntry, ChatStatus } from "@pons/client";
+// Allow (filled) and Always allow / Deny (text), question cards for
+// AskUserQuestion (options, Other, Submit), a working line, the queue, and
+// Stop.
+import {
+  askQuestions,
+  emptyPick,
+  questionAnswers,
+  togglePick,
+  typeOther,
+  type ApprovalStatus,
+  type ChatApproval,
+  type ChatEntry,
+  type ChatStatus,
+  type QuestionPick,
+} from "@pons/client";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { FlatList, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { confirm } from "../lib/confirm";
 import { mono, space, useTheme } from "../lib/theme";
 import { Markdown } from "./Markdown";
 import { Button, ErrorBox } from "./ui";
@@ -37,10 +50,10 @@ const secs = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Ma
 
 /** Turn entries into display items. Approvals take their latest status. */
 export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[] {
-  const answers = new Map<number, { status: ApprovalStatus; by?: string | null; always?: boolean }>();
+  const answers = new Map<number, { status: ApprovalStatus; by?: string | null; always?: boolean; answers?: Record<string, string> | null; message?: string | null }>();
   const results = new Map<string, boolean>();
   for (const e of entries) {
-    if (e.kind === "approval_answer") answers.set(e.id, { status: e.status, by: e.by, always: e.always });
+    if (e.kind === "approval_answer") answers.set(e.id, { status: e.status, by: e.by, always: e.always, answers: e.answers, message: e.message });
     if (e.kind === "tool_result") results.set(e.id, e.is_error);
   }
   const out: Item[] = [];
@@ -93,6 +106,8 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
           status: answer?.status ?? "expired",
           answered_by: answer?.by,
           always: answer?.always,
+          answers: answer?.answers,
+          message: answer?.message,
         };
         out.push({ key, kind: "approval", approval });
         break;
@@ -108,10 +123,24 @@ export function approvalTitle(a: Pick<ChatApproval, "category" | "tool" | "reque
   const who = a.requester === "agent" ? `The agent in ${a.lane ?? "a lane"}` : "The chat";
   if (a.category === "protected_paths") return `${who} wants to land changes to protected files`;
   if (a.category === "secrets") return `${who} wants to land what look like secrets`;
+  if (a.category === "question") return `${who} has a question`;
   return `${who} wants to use ${toolLabel(a.tool)}`;
 }
 
-export function ApprovalCard({
+export function ApprovalCard(props: {
+  approval: ChatApproval;
+  onAnswer: (allow: boolean, always: boolean) => Promise<void>;
+  /** Answer a question (null dismisses it); without it, questions can't be answered here. */
+  onReply?: (answers: Record<string, string> | null) => Promise<void>;
+  canAnswer: boolean;
+  cantWhy?: string;
+  showRepo?: string;
+}) {
+  if (props.approval.category === "question") return <QuestionCard {...props} />;
+  return <PermissionCard {...props} />;
+}
+
+function PermissionCard({
   approval,
   onAnswer,
   canAnswer,
@@ -171,6 +200,113 @@ export function ApprovalCard({
   );
 }
 
+// A question from AskUserQuestion: each question's options (one, or any for
+// multi-select), an Other field, then Submit. Never answered for the owner;
+// Dismiss tells the run they didn't answer.
+function QuestionCard({
+  approval,
+  onReply,
+  canAnswer,
+  cantWhy,
+  showRepo,
+}: {
+  approval: ChatApproval;
+  onReply?: (answers: Record<string, string> | null) => Promise<void>;
+  canAnswer: boolean;
+  cantWhy?: string;
+  showRepo?: string;
+}) {
+  const t = useTheme();
+  const questions = useMemo(() => askQuestions(approval.input), [approval.input]);
+  const [picks, setPicks] = useState<QuestionPick[]>(() => questions.map(emptyPick));
+  const [busy, setBusy] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const pending = approval.status === "pending";
+  const answers = questionAnswers(questions, picks);
+  const setPick = (i: number, p: QuestionPick) => setPicks((all) => all.map((x, j) => (j === i ? p : x)));
+  const send = async (name: string, value: Record<string, string> | null) => {
+    if (!onReply) return;
+    if (!value && !(await confirm("Dismiss the question?", "The chat hears you didn't answer.", "Dismiss", true))) return;
+    setBusy(name);
+    setErr(null);
+    try {
+      await onReply(value);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const done = approval.answers ?? null;
+  return (
+    <View style={[s.card, { backgroundColor: pending ? t.accSoft : t.raised, borderColor: pending ? t.accBorder : t.border }]}>
+      {showRepo && <Text style={[s.meta, { color: t.text3 }]}>{showRepo}</Text>}
+      <Text style={[s.cardTitle, { color: t.text }]}>{approvalTitle(approval)}</Text>
+      {questions.map((q, i) => {
+        const pick = picks[i] ?? emptyPick();
+        const answered = done?.[q.question];
+        return (
+          <View key={i} style={s.question}>
+            {!!q.header && <Text style={[s.qHeader, { color: t.text3 }]}>{q.header.toUpperCase()}{q.multiSelect ? " · pick any" : ""}</Text>}
+            <Text selectable style={[s.qText, { color: t.text }]}>{q.question}</Text>
+            {pending && canAnswer && onReply ? (
+              <>
+                {q.options.map((o) => {
+                  const on = pick.labels.includes(o.label);
+                  return (
+                    <Pressable
+                      key={o.label}
+                      accessibilityRole={q.multiSelect ? "checkbox" : "radio"}
+                      accessibilityState={{ checked: on }}
+                      disabled={!!busy}
+                      onPress={() => setPick(i, togglePick(q, pick, o.label))}
+                      style={[s.option, { borderColor: on ? t.acc : t.border }]}
+                    >
+                      <Text style={[s.optionMark, { color: on ? t.acc : t.text3 }]}>{q.multiSelect ? (on ? "☑" : "☐") : on ? "◉" : "○"}</Text>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ color: t.text, fontSize: 15 }}>{o.label}</Text>
+                        {!!o.description && <Text style={[s.meta, { color: t.text2 }]}>{o.description}</Text>}
+                      </View>
+                    </Pressable>
+                  );
+                })}
+                <TextInput
+                  value={pick.other}
+                  onChangeText={(v) => setPick(i, typeOther(q, pick, v))}
+                  placeholder="Other…"
+                  placeholderTextColor={t.text3}
+                  editable={!busy}
+                  style={[s.other, { color: t.text, borderColor: pick.other.trim() ? t.acc : t.border }]}
+                />
+              </>
+            ) : (
+              <Text selectable style={[s.meta, { color: t.text2 }]}>
+                {answered ? `→ ${answered}` : q.options.map((o) => o.label).join(" · ")}
+              </Text>
+            )}
+          </View>
+        );
+      })}
+      {pending ? (
+        canAnswer && onReply ? (
+          <View style={s.answerRow}>
+            <Button title="Submit" kind="primary" busy={busy === "submit"} disabled={!!busy || !answers} onPress={() => void send("submit", answers)} />
+            <Button title="Dismiss" kind="ghost" busy={busy === "dismiss"} disabled={!!busy} onPress={() => void send("dismiss", null)} />
+          </View>
+        ) : (
+          <Text style={[s.meta, { color: t.text2 }]}>{onReply ? cantWhy ?? "Answering needs an admin token." : "Answer it in the chat."}</Text>
+        )
+      ) : (
+        <Text style={[s.meta, { color: t.text2 }]}>
+          {approval.status === "allowed" ? "✓ Answered" : approval.status === "denied" ? "Dismissed" : approval.status === "cancelled" ? "Cancelled" : "Expired, not answered"}
+          {approval.answered_by ? ` by ${approval.answered_by.replace(/^human:/, "")}` : ""}
+        </Text>
+      )}
+      {err && <ErrorBox message={err} />}
+    </View>
+  );
+}
+
 function ToolLine({ calls }: { calls: { name: string; error: boolean; detail: string }[] }) {
   const t = useTheme();
   const [open, setOpen] = useState(false);
@@ -204,6 +340,8 @@ export interface ChatViewProps {
   onSend(text: string): Promise<void>;
   onStop?(): Promise<void>;
   onAnswer(id: number, allow: boolean, always: boolean): Promise<void>;
+  /** Answer a question (AskUserQuestion); null dismisses it. */
+  onReply?(id: number, answers: Record<string, string> | null): Promise<void>;
   /** Above the transcript (session line, links). */
   header?: ReactNode;
   placeholder?: string;
@@ -275,7 +413,9 @@ export function ChatView(p: ChatViewProps) {
   const started = p.status?.turn_started_at ?? null;
   const working = running
     ? pending.length > 0
-      ? "Waiting for your approval"
+      ? pending.some((a) => a.category === "question")
+        ? "Waiting for your answer"
+        : "Waiting for your approval"
       : `Working${started ? ` · ${secs(Math.max(0, now - started))}` : "…"}`
     : null;
 
@@ -319,6 +459,7 @@ export function ChatView(p: ChatViewProps) {
             approval={item.approval}
             canAnswer={p.canAnswer}
             onAnswer={(allow, always) => p.onAnswer(item.approval.id, allow, always)}
+            onReply={p.onReply ? (answers) => p.onReply!(item.approval.id, answers) : undefined}
           />
         );
     }
@@ -400,6 +541,12 @@ const s = StyleSheet.create({
   cardTitle: { fontSize: 15, fontWeight: "600", lineHeight: 21 },
   summary: { fontFamily: mono, fontSize: 12, lineHeight: 18 },
   answerRow: { flexDirection: "row", flexWrap: "wrap", gap: space.sm },
+  question: { gap: space.xs },
+  qHeader: { fontSize: 11, fontWeight: "600", letterSpacing: 0.5 },
+  qText: { fontSize: 15, lineHeight: 21 },
+  option: { flexDirection: "row", alignItems: "flex-start", gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderRadius: 10, paddingHorizontal: space.md, paddingVertical: space.sm },
+  optionMark: { fontSize: 16, lineHeight: 21 },
+  other: { minHeight: 40, borderWidth: StyleSheet.hairlineWidth, borderRadius: 10, paddingHorizontal: space.md, fontSize: 15 },
   composer: { borderTopWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: space.sm, gap: space.xs },
   inputRow: { flexDirection: "row", alignItems: "flex-end", gap: space.sm },
   input: { flex: 1, minHeight: 42, maxHeight: 140, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: 11, paddingBottom: 11, fontSize: 15 },

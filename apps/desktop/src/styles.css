@@ -762,6 +762,15 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-approval { padding: 9px 12px; border-radius: 10px; border: 1px solid var(--acc); background: var(--acc-softer); line-height: 1.5; margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .chat-approval.answered { border-color: var(--border); background: none; }
 .chat-approval-actions { display: flex; gap: 12px; align-items: center; }
+.chat-question-item { display: flex; flex-direction: column; gap: 4px; }
+.chat-question-item + .chat-question-item { border-top: 1px solid var(--border); padding-top: 8px; }
+.chat-question-header { text-transform: uppercase; letter-spacing: 0.04em; }
+.chat-question-options { display: flex; flex-direction: column; gap: 4px; }
+.chat-question-option { display: flex; gap: 8px; align-items: baseline; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
+.chat-question-option.on { border-color: var(--acc); }
+.chat-question-option input { accent-color: var(--acc); margin: 0; }
+.chat-question-other { padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: none; color: inherit; font: inherit; }
+.chat-question-other:focus { outline: none; border-color: var(--acc); }
 
 .chat-notice { align-self: center; text-align: center; font-size: 12px; color: var(--text-3); padding: 2px 0; max-width: 90%; }
 .chat-turn-end { display: flex; gap: 5px; align-items: baseline; color: var(--text-2); min-width: 0; }

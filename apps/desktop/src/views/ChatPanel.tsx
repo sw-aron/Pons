@@ -10,6 +10,7 @@ import { Markdown } from "../markdown";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner } from "../ui";
 import { describeTool, toolName, type ActionLink } from "./chatActions";
 import { Composer, PaperclipIcon, size } from "./ChatComposer";
+import { askQuestions, emptyPick, questionAnswers, togglePick, typeOther, type QuestionPick } from "../questions";
 import { useAgentOptions } from "./ModelPicker";
 
 const HISTORY = 200;
@@ -242,7 +243,9 @@ function Transcript(props: {
     if (e.kind === "turn_input") continue;
     if (e.kind === "approval_answer" && entries.some((x) => x.kind === "approval_request" && x.id === e.id)) continue;
     if (e.kind === "approval_request") {
-      rows.push(<ApprovalCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} />);
+      rows.push(e.category === "question"
+        ? <QuestionCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} />
+        : <ApprovalCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} />);
       continue;
     }
     if (e.kind === "stderr") {
@@ -283,10 +286,13 @@ function Working({ status }: { status: ChatStatus }) {
     return () => clearInterval(id);
   }, []);
   const since = status.turn_started_at ? duration(Math.max(0, now - status.turn_started_at)) : null;
-  const asking = (status.approvals ?? []).filter((a) => a.status === "pending").length;
+  const pending = (status.approvals ?? []).filter((a) => a.status === "pending");
+  const asking = pending.length
+    ? pending.some((a) => a.category === "question") ? "Waiting for your answer" : "Waiting for your approval"
+    : "Working";
   return (
     <div className="chat-working faint small-text row">
-      <span className="dot pulse" /> {asking ? `Waiting for your approval` : "Working"}{since ? ` · ${since}` : ""}
+      <span className="dot pulse" /> {asking}{since ? ` · ${since}` : ""}
     </div>
   );
 }
@@ -344,6 +350,99 @@ function ApprovalCard({ repo, entry: e, answer }: { repo: string; entry: Request
               onClick={() => void reply(true, true)}>Always allow</button>
           )}
           <button className="btn ghost small" disabled={busy} onClick={() => void reply(false)}>Deny</button>
+        </div>
+      )}
+      {error && <ErrorBox error={error} />}
+    </div>
+  );
+}
+
+const QUESTION_OUTCOME: Record<ApprovalStatus, string> = {
+  pending: "Waiting",
+  allowed: "Answered",
+  denied: "Dismissed",
+  expired: "Expired, not answered",
+  cancelled: "Cancelled",
+};
+
+// A question the chat or one of its agents asked (AskUserQuestion, #157):
+// options (one, or any for multi-select), an Other field, then Submit. Only
+// the person answers; Dismiss tells the run they didn't.
+function QuestionCard({ repo, entry: e, answer }: { repo: string; entry: RequestEntry; answer?: AnswerEntry }) {
+  const questions = useMemo(() => askQuestions(e.input), [e.input]);
+  const [picks, setPicks] = useState<QuestionPick[]>(() => questions.map(emptyPick));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [mine, setMine] = useState<AnswerEntry | null>(null);
+  const done = answer ?? mine;
+  const who = e.requester === "agent" ? `The agent${e.lane ? ` in ${e.lane}` : ""}` : "The chat";
+  const answers = questionAnswers(questions, picks);
+  const setPick = (i: number, p: QuestionPick) => setPicks((all) => all.map((x, j) => (j === i ? p : x)));
+  const send = async (value: Record<string, string> | null) => {
+    if (!value && !(await confirmDialog(`Dismiss the question? ${who} hears you didn't answer.`, "Dismiss"))) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const a = await api.chatReply(repo, e.id, value);
+      setMine({ kind: "approval_answer", id: e.id, status: a.status, by: a.answered_by, message: a.message, answers: a.answers, seq: e.seq, ts: Date.now() } as AnswerEntry);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className={`chat-approval chat-question ${done ? "answered" : ""}`}>
+      <div className="chat-event-head small-text">
+        <span>{done ? QUESTION_OUTCOME[done.status] ?? done.status : `${who} has a question`}</span>
+        <span className="faint">#{e.id}</span>
+      </div>
+      {questions.map((q, i) => {
+        const pick = picks[i] ?? emptyPick();
+        const given = done?.answers?.[q.question];
+        return (
+          <div key={i} className="chat-question-item">
+            {q.header && <div className="chat-question-header faint small-text">{q.header}{q.multiSelect ? " · pick any" : ""}</div>}
+            <div className="selectable">{q.question}</div>
+            {done ? (
+              <div className="small-text selectable">{given ? `→ ${given}` : <span className="faint">{q.options.map((o) => o.label).join(" · ")}</span>}</div>
+            ) : (
+              <div className="chat-question-options" role={q.multiSelect ? "group" : "radiogroup"}>
+                {q.options.map((o) => {
+                  const on = pick.labels.includes(o.label);
+                  return (
+                    <label key={o.label} className={`chat-question-option ${on ? "on" : ""}`}>
+                      <input type={q.multiSelect ? "checkbox" : "radio"} name={`q${e.id}-${i}`} checked={on} disabled={busy}
+                        onChange={() => setPick(i, togglePick(q, pick, o.label))}
+                        onClick={() => { if (!q.multiSelect && on) setPick(i, togglePick(q, pick, o.label)); }} />
+                      <span>
+                        <span>{o.label}</span>
+                        {o.description && <span className="faint small-text"> · {o.description}</span>}
+                      </span>
+                    </label>
+                  );
+                })}
+                <input className="chat-question-other" placeholder="Other…" value={pick.other} disabled={busy}
+                  onChange={(ev) => setPick(i, typeOther(q, pick, ev.target.value))}
+                  onKeyDown={(ev) => { if (ev.key === "Enter" && answers) void send(answers); }} />
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {done ? (
+        (done.by || done.message) && (
+          <div className="faint small-text">
+            {done.by ? `by ${done.by.replace(/^human:/, "")}` : null}
+            {done.by && done.message ? " · " : null}
+            {done.message}
+          </div>
+        )
+      ) : (
+        <div className="chat-approval-actions">
+          <button className="btn small" disabled={busy || !answers} title={answers ? undefined : "Answer every question first"}
+            onClick={() => answers && void send(answers)}>{busy ? <Spinner /> : null} Submit</button>
+          <button className="btn ghost small" disabled={busy} onClick={() => void send(null)}>Dismiss</button>
         </div>
       )}
       {error && <ErrorBox error={error} />}

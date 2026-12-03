@@ -1,5 +1,6 @@
 export * from "./types";
 export * from "./format";
+export * from "./questions";
 export type { PonsClient } from "./client";
 export { createMockClient, mockClient } from "./mock";
 export { remoteClient, remoteHealth, RemoteError, type RemoteOptions } from "./remote";
