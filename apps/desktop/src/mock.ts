@@ -562,6 +562,45 @@ function mockAddRepo(path: string, how: "add" | "new") {
   return entry;
 }
 
+// Devices (#134): the Mac mini's other machines, for the browser preview.
+// `?devices=none` starts empty.
+const GB = 1024 ** 3;
+let mockDevices: import("./api").DeviceView[] =
+  new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("devices") === "none"
+    ? []
+    : [
+        {
+          name: "studio", connection: "ssh", url: "", ssh: "flowform-lab-server-agent",
+          labels: ["macos", "arm64", "cpus:14", "mem:36g", "node", "git", "xcode", "fast"], owner_labels: ["fast"],
+          info: { hostname: "studio", os: "macos", arch: "arm64", cpus: 14, memory_bytes: 36 * GB, tools: ["node", "git", "xcode"], version: "" },
+          added_at: Date.now() / 1000 - 86400 * 3, online: true, last_seen: Date.now() / 1000 - 20,
+          last_run: { id: "r1", device: "studio", repo: REPO, lane: "feat-login", commit_id: "a1b2c3d4e5f6", state: "running", summary: "1 check(s)", started_at: Date.now() / 1000 - 40 },
+        },
+        {
+          name: "laptop", connection: "ssh", url: "", ssh: "aronmiguel@172.16.0.74",
+          labels: ["windows", "x86_64", "cpus:22", "mem:63g", "cargo", "node", "git"], owner_labels: [],
+          info: { hostname: "LAPTOP", os: "windows", arch: "x86_64", cpus: 22, memory_bytes: 63 * GB, tools: ["cargo", "node", "git"], version: "" },
+          added_at: Date.now() / 1000 - 86400, online: false, last_seen: Date.now() / 1000 - 7200, error: "ssh: connect to host 172.16.0.74 port 22: Operation timed out",
+          last_run: { id: "r0", device: "laptop", repo: REPO, lane: "fix-paths", commit_id: "0f9e8d7c6b5a", state: "pass", summary: "tests pass", started_at: Date.now() / 1000 - 9000, finished_at: Date.now() / 1000 - 8700 },
+        },
+      ];
+const mockRoutes: Record<string, { checks?: string[] }> = { [REPO]: { checks: ["studio", "label:macos"] } };
+
+function mockDeviceList(): import("./api").DeviceList {
+  return {
+    devices: mockDevices,
+    routes: mockRoutes,
+    joined: [],
+    runs: mockDevices.flatMap((d) => (d.last_run ? [d.last_run] : [])),
+  };
+}
+
+function mockDevice(name: unknown) {
+  const d = mockDevices.find((x) => x.name === name);
+  if (!d) throw `no device named "${String(name)}"`;
+  return d;
+}
+
 let mockCloud: Record<string, unknown> | null = null;
 
 export async function mock(command: string, args: Record<string, unknown>): Promise<unknown> {
@@ -619,6 +658,61 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     }
     case "notify_test":
       return null;
+    case "devices_list":
+      await sleep(args.probe ? 600 : 100);
+      return mockDeviceList();
+    case "device_code": {
+      const cells = Array.from({ length: 25 * 25 }, (_, i) => ((i * 7919) % 5 < 2 ? 1 : 0));
+      const d = cells.map((on, i) => (on ? `M${(i % 25) + 4},${Math.floor(i / 25) + 4}h1v1h-1z` : "")).join("");
+      const code = `pons://device?url=${encodeURIComponent(String(args.url ?? "http://mac-mini.tail1234.ts.net:7878"))}&token=ponsjoin_sample&host=mac-mini`;
+      return {
+        code, url: String(args.url ?? "http://mac-mini.tail1234.ts.net:7878"), host: "mac-mini",
+        expires_at: Date.now() / 1000 + 600, command: `pons device join '${code}'`,
+        qr_svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 33 33"><rect width="100%" height="100%" fill="#fff"/><path d="${d}" fill="#000"/></svg>`,
+      };
+    }
+    case "device_add_ssh": {
+      await sleep(900);
+      const target = String(args.target ?? "").trim();
+      if (!target || target.startsWith("-") || /\s/.test(target)) throw `"${target}" isn't an ssh target: use an alias from ~/.ssh/config or user@host[:port]`;
+      if (target.includes("offline")) throw `ssh ${target} failed: Connection refused (Pons uses your ssh keys and config with BatchMode)`;
+      const name = String(args.name ?? "") || target.replace(/^.*@/, "").replace(/[^a-z0-9-]/gi, "-").toLowerCase();
+      const device: import("./api").DeviceView = {
+        name, connection: "ssh", url: "", ssh: target, labels: ["linux", "x86_64", "cpus:8", "mem:32g", "git"], owner_labels: [],
+        info: { hostname: name, os: "linux", arch: "x86_64", cpus: 8, memory_bytes: 32 * GB, tools: ["git"], version: "" },
+        added_at: Date.now() / 1000, online: true, last_seen: Date.now() / 1000,
+      };
+      mockDevices = [...mockDevices, device];
+      return device;
+    }
+    case "device_remove": {
+      const d = mockDevice(args.name);
+      mockDevices = mockDevices.filter((x) => x !== d);
+      return { removed: d.name, device_revoked_token: d.connection === "ponsd" && d.online };
+    }
+    case "device_rename": {
+      const d = mockDevice(args.name);
+      const to = String(args.newName ?? "");
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(to)) throw `device name "${to}" must be 1-64 letters, digits, '-', '_' or '.'`;
+      for (const r of Object.values(mockRoutes)) r.checks = r.checks?.map((t) => (t === d.name ? to : t));
+      d.name = to;
+      return d;
+    }
+    case "device_label": {
+      const d = mockDevice(args.name);
+      const add = (args.add as string[]) ?? [];
+      const remove = (args.remove as string[]) ?? [];
+      d.owner_labels = [...d.owner_labels.filter((l) => !remove.includes(l)), ...add.filter((l) => !d.owner_labels.includes(l))];
+      const auto = d.labels.filter((l) => !remove.includes(l) || !d.owner_labels.includes(l));
+      d.labels = [...new Set([...auto.filter((l) => !remove.includes(l)), ...d.owner_labels])];
+      return d;
+    }
+    case "device_route": {
+      const repo = String(args.repo);
+      if (args.clear) delete mockRoutes[repo];
+      else if (args.checks) mockRoutes[repo] = { checks: args.checks as string[] };
+      return { repo, routes: mockRoutes[repo] ?? {} };
+    }
     case "cloud_status":
       return mockCloud ? [mockCloud] : [];
     case "cloud_connect": {

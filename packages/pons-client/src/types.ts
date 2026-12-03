@@ -515,6 +515,52 @@ export interface NotifyKindSetting {
   enabled: boolean;
   description: string;
 }
+// ---------- devices (#134) ----------
+/** What a machine reported about itself; its automatic labels come from this. */
+export interface DeviceInfo {
+  hostname: string;
+  os: string;
+  arch: string;
+  cpus: number;
+  memory_bytes: number;
+  tools: string[];
+  version: string;
+}
+/** One check run on a machine. */
+export interface DeviceRun {
+  id: string;
+  device: string;
+  repo: string;
+  lane: string;
+  commit_id: string;
+  state: "running" | "pass" | "fail" | "error";
+  summary: string;
+  started_at: number;
+  finished_at?: number;
+}
+/** One of the owner's machines: paired over Tailscale (`ponsd`) or reached with `ssh`. */
+export interface DeviceView {
+  name: string;
+  connection: "ponsd" | "ssh";
+  url: string;
+  ssh?: string;
+  labels: string[];
+  owner_labels: string[];
+  info: DeviceInfo;
+  added_at: number;
+  online: boolean;
+  last_seen?: number;
+  error?: string;
+  last_run?: DeviceRun;
+}
+/** The `devices` op: machines, routing rules by repo root, recent runs. Read only. */
+export interface DeviceList {
+  devices: DeviceView[];
+  routes: Record<string, { checks?: string[] }>;
+  joined: { host: string; url: string; token_id: string; joined_at: number }[];
+  runs: DeviceRun[];
+}
+
 /** `GET /v1/whoami`. */
 export interface WhoAmI {
   id: string;
@@ -543,7 +589,21 @@ export type PonsEvent =
   | { type: "chat"; event: "entry"; repo: string; entry: ChatEntry; ts: number }
   | { type: "chat"; event: "status"; repo: string; status: ChatStatus; ts: number }
   | { type: "chat"; event: "approval_request" | "approval_answer"; repo: string; approval: ChatApproval; ts: number }
+  | { type: "device"; device: string; online: boolean; ts: number }
+  | { type: "check"; repo: string; run: CheckRun; ts: number }
   | { type: string; [key: string]: unknown };
+/** Check results as recorded, with the machine they ran on (`null`: the host itself). */
+export interface CheckRun {
+  repo: string;
+  lane: string;
+  change_id: string;
+  commit_id: string;
+  tree_id: string;
+  parent_id: string;
+  device: string | null;
+  passed: boolean;
+  results: CheckResult[];
+}
 /** A phone registered for pushes (`push_register`); the Expo token is masked. */
 export interface PushDevice {
   id: string;

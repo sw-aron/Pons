@@ -1,12 +1,14 @@
 // Shared assets: every MCP server, skill, agent, instruction file and .env
 // key list across your config and your repos, so you can see what each
 // project has and what's duplicated. Sharing them comes in milestone 6.
+// Machines (#134) live here too: the owner's computers and where checks run.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, type Asset, type AssetKind } from "../api";
 import { Empty, ErrorBox, Spinner, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
 import { SecretsSection } from "./Secrets";
+import { MachinesSection } from "./Machines";
 
 const KINDS: { kind: AssetKind | "all"; label: string }[] = [
   { kind: "all", label: "All" },
@@ -17,7 +19,7 @@ const KINDS: { kind: AssetKind | "all"; label: string }[] = [
   { kind: "env_keys", label: "Env keys" },
 ];
 
-export function AssetsView() {
+export function AssetsView({ section, at }: { section?: "machines"; at?: number } = {}) {
   const assets = usePoll(() => api.assets(), [], 0);
   const [kind, setKind] = useState<AssetKind | "all">("all");
   const [query, setQuery] = useState("");
@@ -42,6 +44,10 @@ export function AssetsView() {
     return places;
   }, [assets.data]);
 
+  useEffect(() => {
+    if (section === "machines") document.getElementById("assets-machines")?.scrollIntoView({ block: "start" });
+  }, [section, at]);
+
   const groups = useMemo(() => {
     const byScope = new Map<string, Asset[]>();
     for (const a of shown) {
@@ -63,6 +69,7 @@ export function AssetsView() {
             only names. Sharing these between projects is coming next.
           </p>
           <SecretsSection />
+          <MachinesSection />
           <div className="row wrap" style={{ margin: "14px 0" }}>
             <div className="tabs">
               {KINDS.map((k) => (

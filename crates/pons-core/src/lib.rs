@@ -10,6 +10,7 @@ pub mod assets;
 pub mod broker;
 pub mod cloud;
 pub mod config;
+pub mod devices;
 pub mod issues;
 pub mod library;
 pub mod meta;

@@ -25,7 +25,7 @@ export type Route =
   | { kind: "lane"; repo: string; lane: string }
   | { kind: "new"; repo: string; issue?: string }
   | { kind: "repo"; repo: string; tab: RepoTab; section?: ActivitySection; /** Activity › Landed: the commit to scroll to. */ focus?: string }
-  | { kind: "assets" }
+  | { kind: "assets"; section?: "machines"; at?: number }
   | { kind: "settings"; section?: SettingsSectionId; /** Changes on each pick, so the same section scrolls again. */ at?: number }
   | { kind: "add" };
 
@@ -153,8 +153,11 @@ export function App() {
             agents={(agents.data ?? []).filter((a) => a.repo === route.repo)}
             onRemoved={() => { void repos.reload(); setRoute(null); }} />
         )}
-        {route?.kind === "assets" && <AssetsView />}
-        {route?.kind === "settings" && <SettingsView section={route.section} at={route.at} />}
+        {route?.kind === "assets" && <AssetsView section={route.section} at={route.at} />}
+        {route?.kind === "settings" && (
+          <SettingsView section={route.section} at={route.at}
+            openMachines={() => go({ kind: "assets", section: "machines", at: Date.now() })} />
+        )}
         {route?.kind === "add" && (
           <AddRepo onAdded={async (repo) => { await repos.reload(); go({ kind: "repo", repo, tab: "chat" }); }} />
         )}

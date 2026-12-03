@@ -28,6 +28,9 @@ test("chat requests go to /v1/rpc with the envelope; ops to /v1/op", async () =>
 
   await c.chatAnswer("/r", 4, true);
   assert.deepEqual(JSON.parse(String(calls[2].init.body)).params, { id: 4, allow: true });
+
+  await c.devices();
+  assert.equal(calls[3].url, "https://h.example/v1/op/devices");
 });
 
 test("chatOpen falls back to chat_log on a host without chat_open", async () => {

@@ -196,6 +196,7 @@ a { color: var(--acc-text); text-decoration: none; }
 .btn.primary { background: var(--acc); border-color: var(--acc); color: var(--on-acc); }
 .btn.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--acc); }
 .btn.small { height: 24px; padding: 0 8px; font-size: 12px; }
+.input.small { height: 24px; padding: 0 6px; font-size: 12px; }
 /* The second button style: text only, no box. Underlines on hover. */
 .btn.ghost,
 .btn.ghost.small { border-color: transparent; background: none; padding: 0; color: var(--text-2); border-radius: 0; }

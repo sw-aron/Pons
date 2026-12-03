@@ -475,6 +475,10 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Serve remote clients over HTTP | `pons daemon serve-remote [--listen <addr> \| --tailscale [--port <n>] \| --off] [--cf-team-domain --cf-aud] [--no-cf-access]` | `pons_daemon_serve_remote` (`tailscale`, `port`) |
 | Remote device tokens | `pons remote token create --name <device> [--scope read\|write\|admin]`, `pons remote token list`, `pons remote token revoke <id>` | `pons_remote_token_create`, `pons_remote_token_list`, `pons_remote_token_revoke` |
 | Remote access status | `pons remote status` | `pons_remote_status` |
+| Devices: pair over Tailscale | `pons device code [--url]` (host), `pons device join <code> [--name] [--url]` (new machine) | `pons_device_code`, `pons_device_join` (`code_env`; both owner only, `confirm_human`) |
+| Devices: add over SSH | `pons device add-ssh <target> [--name]` | `pons_device_add_ssh` (owner only) |
+| Devices: list, edit | `pons device list [--probe]`, `pons device rm\|rename\|label ...` | `pons_devices`, `pons_device_remove`, `pons_device_rename`, `pons_device_label` (owner only) |
+| Where a repo's checks run | `pons device route [--checks <target>]... [--clear]` | `pons_device_route` (changes owner only) |
 | Store a token made elsewhere (a cloud host's deploy secret) | `pons remote token import --name <n> [--scope] [--from-env VAR]` (token on stdin) | `pons_remote_token_import` (`from_env` only) |
 | Connect to a cloud host | `pons cloud connect <url> [--host] [--token-env VAR] [--cf-client-id ID --cf-secret-env VAR]` (token on stdin) | `pons_cloud_connect` (`token_env`, never a value) |
 | Cloud hosts: status, disconnect | `pons cloud status\|disconnect [--host]` | `pons_cloud_status`, `pons_cloud_disconnect` |
@@ -698,8 +702,10 @@ for owners who'd rather not run a tunnel or own a domain.
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `devices` (read: the machines, routing rules and recent runs, never tokens; #134); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
+| `POST /v1/devices/join` | a one-time join code (tailnet or loopback only) | a machine joining this host as a device; see [Devices](#devices-134) |
+| `/v1/device/info`, `/v1/device/run`, `/v1/device/jobs/<id>`, `/v1/device/leave`, `/v1/device/git/<key>/…` | the host's `device-runner` token (admin, owner; tailnet or loopback only) | a paired host running checks on this machine; see [Devices](#devices-134) |
 | `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"; `{"type":"chat","event":"entry","repo","entry","ts"}` per main-chat transcript entry and `{"type":"chat","event":"status","repo","status","ts"}` when a turn starts or ends, for turns ponsd runs; see "Pons chat"), and a keep-alive comment every 15 s |
 
 HTTP status codes are for the transport (401 unauthenticated, 403 not
@@ -3303,6 +3309,187 @@ Why not Tauri's mobile target: a desk-sized UI isn't what a phone needs,
 and push notifications are easier in Expo. The desktop stays on Tauri
 because it needs the Rust engine in-process; the phone never runs it.
 
+## Devices (#134)
+
+The owner's other machines (a Mac Studio, a Windows laptop, ...) join the
+host that has the repos (an always-on Mac mini running ponsd) so work can
+run on them. Lane checks come first; agents, builds, previews and deploys
+use the same routing later. Machines live in the app under **Shared assets ›
+Machines** (Settings › Machines links there), on the phone under Settings ›
+Machines (read only), in `pons device ...` and in the `pons_device*` MCP
+tools.
+
+**Two ways to connect.**
+
+- *Over SSH* (`pons device add-ssh <target> [--name]`): any machine the
+  owner can `ssh` to, whether or not it is on the tailnet. The target is an
+  alias from `~/.ssh/config` (`flowform-lab-server-agent`) or
+  `user@host[:port]`; it is checked so `ssh` can't read it as an option.
+  Pons runs the system `ssh` with `BatchMode=yes` (and `-T`,
+  `ConnectTimeout`, `ServerAliveInterval`): it uses the owner's agent, keys
+  and config, never prompts, and stores no password or private key. A host
+  key the owner hasn't accepted fails until they `ssh` in once. Adding
+  connects and detects the machine: a POSIX script first (`uname`, cores,
+  memory, tools on PATH plus `~/.cargo/bin`, Homebrew; Git Bash counts as
+  `windows` with `sh`), else PowerShell (Windows' OpenSSH server with cmd
+  or PowerShell as its default shell): scripts go as `powershell -NoProfile
+  -NonInteractive -EncodedCommand <UTF-16LE base64>`, so neither shell's
+  quoting applies, with `%USERPROFILE%\.cargo\bin` put on Path. The shell
+  (`sh` or `powershell`) is saved with the machine. The machine needs `git`.
+- *Paired over Tailscale* (ponsd on both): on the host, `pons device code`
+  (or *Pair over Tailscale* in the app, with a QR code) makes a join code
+  `pons://device?url=<host>&token=ponsjoin_…&host=<name>`. On the new
+  machine, with Tailscale signed in and `pons daemon serve-remote
+  --tailscale`, `pons device join '<code>'` makes the token the host will
+  use there (scope `admin`, purpose `device-runner`), and posts its name,
+  tailnet URL, that token and what it is to `POST /v1/devices/join` with the
+  join token as the bearer. The host uses up the join token, calls the
+  device back at `/v1/device/info` with the token it sent (so a join only
+  succeeds for a URL that answers with it), and saves it. A refused join
+  revokes the token it made.
+
+**The registry** is `~/.pons/devices.toml` (0600, on the host): name,
+connection (`ponsd` or `ssh`), URL or ssh target and shell, the owner's
+labels, and what the machine reported. A ponsd device's token is a raw
+keychain item (`device:<id>:token`) outside the secrets broker, like cloud
+host tokens: never listed, granted, injected or returned. Names are unique
+(`studio`, else `studio-2`); `local` and `label…` are reserved.
+`pons device rename` (routing rules follow), `pons device label <name>
+--add fast --remove x` and `pons device rm` (a ponsd device is also asked to
+revoke the host's token through `POST /v1/device/leave`; an unreachable one
+keeps a token nobody holds) edit it.
+
+**Labels.** Automatic ones come from the machine: os (`macos`, `linux`,
+`windows`), arch (`arm64`, `x86_64`), `cpus:N`, `mem:NG` and each tool
+found (`cargo`, `node`, `npm`, `pnpm`, `bun`, `deno`, `go`, `python3`,
+`docker`, `swift`, `java`, `git`, `xcode`); the owner adds their own.
+
+**Online or not.** ponsd polls every machine every 30 s
+(`$PONS_DEVICE_POLL_MS`), in parallel: a ponsd device's `/v1/device/info`
+with its token (which also refreshes its labels), an SSH machine's `ssh
+<target> echo pons-ok` (5 s connect timeout). Results go to
+`~/.pons/devices-state.json` (online, checked, last seen, error); a change
+goes out on `/v1/events` as `{"type": "device", "device", "online"}`.
+Lists use the saved poll when it is under 90 s old, else probe; `--probe`
+always does.
+
+**Routing.** Per repo and kind of work (`checks` for now), an ordered list
+of targets: a device name, `label:<label>` (any machine with it) or
+`local`. `pons device route --checks studio --checks label:macos` means
+"the Studio, else any macOS machine, else here". The first target with an
+online match wins; `local`, no match, or every match offline runs locally,
+and the outcome says why (`routing`: `on studio (rule studio)`, `fell back
+to local: studio is offline`). Rules live in `devices.toml` keyed by repo
+root, not in the tracked `pons.toml`, so a lane can't change where it is
+tested. Choosing a device decides only where a run happens: an online
+machine that was just polled is used as is, anything else is probed first.
+
+**Running checks on a machine.** `pons_api::test` (so `pons test`, `pons
+land --test`, the landing queue, the queue-exit flow and the phone's
+`test` op) prepares the plan as before, then applies the repo's rule:
+
+- Only command checks (`run = "..."`) go to machines; testing agents still
+  run on the host. Checks that need secrets (`[secrets] needs`) run on the
+  host: machines never receive secret values.
+- *ponsd*: the host `git push`es the lane's exact commit to
+  `<device>/v1/device/git/<repo key>` (ref `refs/pons/check`; the token goes
+  to git as an `http.<url>.extraHeader` through `GIT_CONFIG_*`, never on a
+  command line or in `.git/config`), starts a job with `POST
+  /v1/device/run` (`{repo_key, commit_id, lane, change_id, intent,
+  checks}`), and polls `GET /v1/device/jobs/<id>?since=<offset>` every
+  400 ms for log text and, at the end, results. The device checks out the
+  commit in its scratch repo and runs each check with `sh -c` and the same
+  timeouts as local runs.
+- *SSH*: the host asks what the machine has (`refs/pons/check`), bundles
+  only what's new (`git bundle create <ref> ^<base>`, all of it the first
+  time) and streams it on ssh's stdin into the scratch repo there (`git
+  fetch` from the bundle). Then one ssh session checks out the commit and
+  one per check runs it (`sh -c` on POSIX; on Windows a `check.cmd` run with
+  `cmd /d /c`), with output streamed back as it's printed. An ssh exit of
+  255 is an error, not a failure; closing the session stops the command at
+  the timeout.
+- *The scratch repo* is `~/.pons/device-work/<repo key>/checkout` on the
+  machine (`%USERPROFILE%\.pons\device-work\…` on Windows), key
+  `<host>-<repo folder>-<hash of the root>`. It has no remotes and is only
+  ever pushed or bundled into by the host. The same path is reused, cleaned
+  with `git clean -ffd` (not `-x`) after the checkout, so ignored build
+  output (`target/`, `node_modules/`) stays as a per-repo cache, and
+  `$PONS_DEVICE_CACHE` (`…/<repo key>/cache`) is there for anything else.
+  Checks also see `PONS_DEVICE=1` besides the usual `PONS_CHECK`,
+  `PONS_LANE`, `PONS_CHANGE`, `PONS_INTENT`. A ponsd device runs one job per
+  repo at a time.
+- *Logs* stream to the caller as they arrive (`pons test` writes them to
+  stderr; `pons_api::test_with_log` takes a sink).
+- *Results* are the lane's check results, recorded through `CheckRecord`
+  exactly like local ones (keyed on tree and parent, so land checks and the
+  queue use them unchanged), with tester `device:<name>` and the summary
+  ending `on <name>`. `TestOutcome` gains `device` and `routing`.
+  `~/.pons/device-runs.json` keeps the last 50 runs per host (running, pass,
+  fail, error) for the lists. If a machine can't start the run (push or
+  bundle refused, unreachable), the checks run locally and `routing` says
+  why; if it goes away mid-run (60 s without an answer), the checks are
+  recorded as `error` on it.
+- *Hook for GitHub check runs (#135):* every `CheckRecord` emits
+  `{"type": "check", "repo", "run": CheckRun}` on `/v1/events`, where
+  `pons_api::devices::CheckRun` is `{repo, lane, change_id, commit_id,
+  tree_id, parent_id, device, passed, results}` (`device: null` for the
+  host).
+
+**Security: only the owner drives this.**
+
+- Only the owner adds machines or changes routing: the CLI (the local OS
+  user), the app, and MCP tools that need `confirm_human: true` and refuse
+  a server whose `$PONS_ACTOR` is an agent (`pons_device_code`,
+  `pons_device_join` (code from an environment variable, never an
+  argument), `pons_device_add_ssh`, `pons_device_remove`,
+  `pons_device_rename`, `pons_device_label`, and `pons_device_route` when
+  it changes something). Agents and the main chat can list (`pons_devices`,
+  `pons_device_route` without changes) but can't add machines, change
+  rules, or pick a machine any other way: `pons_test` has no device
+  argument. Over the remote transport the only device operation is the
+  read-only `devices` op; pairing, removal and routing are host-only like
+  tokens.
+- Join codes are made by the owner on the host, work once and expire after
+  ten minutes (`~/.pons/device-joins.toml` keeps only a hash and the
+  expiry). Expired and used codes are refused with the same message, and
+  failed joins count toward the per-client rate limit.
+- A device runs work only for the owner's own host: `/v1/device/*` accepts
+  only a token with purpose `device-runner` and scope `admin` whose
+  principal is an owner in `permissions.toml`; a phone's or any other
+  token, even admin, gets 403, and a `device-runner` token gets 403
+  everywhere else.
+- Devices answer `/v1/device/*` and `/v1/devices/join` only from tailnet
+  peers and loopback, whatever the listener's mode, and never through a
+  proxy (a `Cf-Connecting-IP`, `X-Forwarded-For` or `Forwarded` header is
+  refused). Device URLs must be a `.ts.net` name, a Tailscale address or
+  loopback. SSH machines may be anywhere `ssh` reaches: ssh authenticates
+  and encrypts them.
+- Machines run only trees from the owner's repos: the commit comes from a
+  lane of a repo on the host, pushed or bundled by the host into a scratch
+  repo with no remotes; the runner refuses a commit that isn't already
+  there and never fetches.
+
+**Windows as a ponsd host (not yet, #150).** A Windows machine joins over SSH
+today. Running ponsd itself on Windows (so it can pair, or be a host) needs:
+the daemon's Unix socket (`~/.pons/ponsd.sock`, tokio `UnixListener`, the
+CLI's `UnixStream` client) replaced by a named pipe
+(`\\.\pipe\pons-<user>`, tokio's `named_pipe`) behind one transport
+trait; `std::os::unix` uses (0600 permissions in `pons-core::remote`,
+`broker`, `registry`; `PermissionsExt` in ponsd; process groups and `kill
+-KILL -<pgid>` in checks, previews and agents) replaced by Windows ACLs and
+job objects; `/dev/urandom` replaced by `getrandom`; SIGTERM handling by
+`ctrl_c`/service control; `sh -c` for checks and previews by a configurable
+shell (cmd or PowerShell); the keychain backend (Windows Credential
+Manager); the service manager (`pons daemon install` uses launchd/systemd:
+a Windows service or a scheduled task); and path handling (`HOME` →
+`USERPROFILE`, drive letters in lane paths and repo keys). The device
+protocol is already OS-neutral (JSON over HTTP, git smart HTTP).
+
+**Not yet.** Routing for agents, builds, previews and deploys; several
+checks in parallel across machines; cancelling a remote run from the
+caller; streaming a ponsd device's log by SSE instead of polling; removing
+old scratch repos; an `org` network provider.
+
 ## Decisions log
 
 | Date | Decision |
@@ -3379,3 +3566,4 @@ because it needs the Rust engine in-process; the phone never runs it.
 | 2026-12-03 | Settings layout (#124): sections are listed once (`apps/desktop/src/views/settingsSections.tsx`) and drive both the sidebar Settings menu (a popover beside the button, shown on hover so it is there before the click; clicking Settings still just opens the page, picking a section opens it scrolled there) and a sticky table of contents on the page that highlights the section in view. Each section is a large title, with its buttons (Save, Test, …) on the right of the title, above a card drawn on the sidebar shade with the stronger border, so cards stand apart from the page in both themes without a third colour. |
 | 2026-12-03 | Opening the main chat opens a session; the agent waits for the first message (#128). A new `chat_open` op (`pons chat open`, `pons_chat_open`) creates the chat's storage and current session if there are none and returns the session's last entries; desktop and phone load the main chat with it, so it's always ready to type into (the phone focuses the composer). The rule "no agent until the first message" lives in the daemon: opening never queues or spawns anything, only `chat_send` does, so opening costs nothing for every client. `ChatStatus.agent_started` says whether the agent has run this session. `chat_open` is a `read` action: it only materializes an empty session, so read-only tokens can still open the chat. Clients fall back to `chat_log` on a host without `chat_open` (the chat was already lazy there). Phone header actions on iOS are native bar button items (`unstable_headerRightItems`) instead of React views, which iOS 26's glass header put in a grey pill with clipped text; the screen's main action (Start agent, New issue) is the filled accent (`prominent`) button, others accent text. |
 | 2026-12-03 | Queued exit (#129): `ponsd` owns the state machine (`queued` → `waiting` → `finishing`/`pausing` → `done`/`failed`, cancellable until it starts), stored as `exit.json` in the chat's directory and surfaced in `ChatStatus.exit` and `exit` events, so clients need no new polling. Finish or pause is decided by Pons from facts (latest agent run failed, agent queue paused, lane conflict, checks failing when Pons tests the lane) rather than by the chat, and the mechanical steps (test and land, remove landed lanes, push trunk, save unfinished lanes, run the deploy command) run in Pons; the chat gets exactly one wrap-up turn for docs, issues, handoff notes and the report, from a prompt file next to the orchestrator's. Unfinished lanes go to `pons/wip/<lane>`, never forced: a checkpoint commit on top of the existing branch when the lane's rewritten commit doesn't descend from it. A person's lane with no agent run is never landed or saved by an exit. The deploy command is a per-checkout `.pons/config.toml` setting (owner-only remotely, never settable by the chat or agents) run by `sh -c` in the main checkout with a timeout. During the wrap-up turn the chat may comment on and close issues and remove lanes without asking, since the person queued the exit to run unattended; approvals otherwise still go to the person, and the exit waits for them. Exits are `Request`s handled with the chat requests (the phone uses `/v1/rpc` like `chat_end`), not `/v1/op` ops: they are per-repo state like the chat's, and `Request::action` gives the same scope rules (`land`, plus the chat's maintainer check for queueing). |
+| 2026-12-03 | Devices (#134): the owner's machines join the host two ways, over SSH (system `ssh`, BatchMode, the owner's keys and config; POSIX `sh` or PowerShell via `-EncodedCommand`; trees as incremental `git bundle`s on stdin) or paired over Tailscale (one-time, ten-minute join codes; the device mints an admin-scoped `device-runner` token that only `/v1/device/*` accepts, from tailnet peers and loopback, never through a proxy; trees by `git push` to a per-repo scratch repo with no remotes). Lane command checks route per repo by ordered targets (device, `label:<l>`, `local`) kept in `~/.pons/devices.toml`, not the tracked `pons.toml`; offline or failing-to-start machines fall back to local; results are recorded like local ones (tester `device:<name>`) and announced as `check` events for #135. Testing agents and checks needing secrets stay on the host. Machines live in Shared assets › Machines (Settings links there). Only the owner adds machines or changes routing; agents can list. ponsd on Windows is a follow-up (#150); Windows machines join over SSH. |

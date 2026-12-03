@@ -259,6 +259,89 @@ pub struct ServeRemoteArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeviceListArgs {
+    /// Poll every device now instead of using the last poll.
+    #[serde(default)]
+    pub probe: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeviceCodeArgs {
+    /// This host's URL as devices reach it (default: its tailnet URL).
+    pub url: Option<String>,
+    /// Pairing a machine is the owner's decision: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeviceJoinArgs {
+    /// Environment variable of the Pons MCP server holding the join code (never the code itself).
+    pub code_env: String,
+    /// A name for this machine (default: its hostname).
+    pub name: Option<String>,
+    /// This machine's ponsd URL as the host reaches it (default: its tailnet URL).
+    pub url: Option<String>,
+    /// Joining a host is the owner's decision: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeviceAddSshArgs {
+    /// An alias from ~/.ssh/config or user@host[:port]. Key auth through the owner's ssh agent only.
+    pub target: String,
+    /// A name for it (default: its hostname).
+    pub name: Option<String>,
+    /// Adding a machine is the owner's decision: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeviceNameArgs {
+    pub name: String,
+    /// The owner's decision: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeviceRenameArgs {
+    pub name: String,
+    pub new_name: String,
+    /// The owner's decision: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeviceLabelArgs {
+    pub name: String,
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+    /// The owner's decision: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeviceRouteArgs {
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+    /// New preferred targets for checks (device names, label:<label> or local). Omit to only read.
+    pub checks: Option<Vec<String>>,
+    /// Remove the rule (checks run on this machine).
+    #[serde(default)]
+    pub clear: bool,
+    /// Changing routing is the owner's decision: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct TokenCreateArgs {
     /// Device name, e.g. "phone". Approvals over remote are recorded as human:<name>.
     pub name: String,
@@ -3295,6 +3378,172 @@ Saved in ~/.pons/remote.toml; restarts the background service if installed."
                 cf_access,
                 no_cf_access: args.no_cf_access.unwrap_or(false),
             },
+        ))
+    }
+
+    /// Owner-only device actions: a person's click (confirm_human) and a
+    /// server whose $PONS_ACTOR isn't an agent.
+    fn owner_only(tool: &str, confirm_human: bool) -> Result<(), String> {
+        if !confirm_human {
+            return Err(format!(
+                "{tool} is the owner's decision; it needs confirm_human=true, set only on a human's click"
+            ));
+        }
+        let actor = std::env::var("PONS_ACTOR").unwrap_or_default();
+        if actor.trim().starts_with("agent:") {
+            return Err(format!(
+                "{tool} is refused for agents ($PONS_ACTOR is {actor}); ask the owner to do it in the app or with `pons device`"
+            ));
+        }
+        Ok(())
+    }
+
+    #[tool(
+        description = "The owner's paired devices (other machines on the tailnet): online or not, labels (os, arch, cpus, \
+memory, tools, owner labels), the latest check run, routing rules per repo. Read only; never returns tokens."
+    )]
+    async fn pons_devices(
+        &self,
+        Parameters(args): Parameters<DeviceListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let probe = args.probe;
+        Self::reply(
+            tokio::task::spawn_blocking(move || pons_api::devices::device_list(probe))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r),
+        )
+    }
+
+    #[tool(
+        description = "Make a one-time join code for pairing a new machine (works once, ten minutes). Owner only: needs \
+confirm_human=true and is refused when $PONS_ACTOR is an agent. Agents must not pair devices."
+    )]
+    async fn pons_device_code(
+        &self,
+        Parameters(args): Parameters<DeviceCodeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = Self::owner_only("pons_device_code", args.confirm_human) {
+            return Self::reply::<()>(Err(e));
+        }
+        Self::reply(pons_api::devices::device_code(args.url).await)
+    }
+
+    #[tool(
+        description = "Join a host as a device, with a join code from an environment variable of the MCP server \
+(code_env). Owner only: needs confirm_human=true and is refused when $PONS_ACTOR is an agent."
+    )]
+    async fn pons_device_join(
+        &self,
+        Parameters(args): Parameters<DeviceJoinArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = Self::owner_only("pons_device_join", args.confirm_human) {
+            return Self::reply::<()>(Err(e));
+        }
+        let code = match std::env::var(&args.code_env) {
+            Ok(c) => c,
+            Err(_) => {
+                return Self::reply::<()>(Err(format!(
+                    "environment variable {} is not set in the Pons MCP server",
+                    args.code_env
+                )));
+            }
+        };
+        Self::reply(pons_api::devices::device_join(&code, args.name, args.url).await)
+    }
+
+    #[tool(
+        description = "Add a machine reached with the system ssh (alias from ~/.ssh/config or user@host[:port]; key \
+auth via the owner's ssh agent with BatchMode, no passwords stored). Detects sh or PowerShell, os, arch, cpus, memory \
+and tools. Owner only: needs confirm_human=true and is refused when $PONS_ACTOR is an agent."
+    )]
+    async fn pons_device_add_ssh(
+        &self,
+        Parameters(args): Parameters<DeviceAddSshArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = Self::owner_only("pons_device_add_ssh", args.confirm_human) {
+            return Self::reply::<()>(Err(e));
+        }
+        Self::reply(
+            tokio::task::spawn_blocking(move || {
+                pons_api::devices::device_add_ssh(&args.target, args.name)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r),
+        )
+    }
+
+    #[tool(
+        description = "Forget a paired device (it is also told to revoke the host's token). Owner only: needs \
+confirm_human=true and is refused when $PONS_ACTOR is an agent."
+    )]
+    async fn pons_device_remove(
+        &self,
+        Parameters(args): Parameters<DeviceNameArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = Self::owner_only("pons_device_remove", args.confirm_human) {
+            return Self::reply::<()>(Err(e));
+        }
+        let name = args.name;
+        Self::reply(
+            tokio::task::spawn_blocking(move || pons_api::devices::device_remove(&name))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r),
+        )
+    }
+
+    #[tool(
+        description = "Rename a paired device; routing rules follow it. Owner only: needs confirm_human=true and is \
+refused when $PONS_ACTOR is an agent."
+    )]
+    async fn pons_device_rename(
+        &self,
+        Parameters(args): Parameters<DeviceRenameArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = Self::owner_only("pons_device_rename", args.confirm_human) {
+            return Self::reply::<()>(Err(e));
+        }
+        Self::reply(pons_api::devices::device_rename(&args.name, &args.new_name))
+    }
+
+    #[tool(
+        description = "Add or remove the owner's labels on a device (e.g. fast, builds); routing rules can pick devices \
+by label. Owner only: needs confirm_human=true and is refused when $PONS_ACTOR is an agent."
+    )]
+    async fn pons_device_label(
+        &self,
+        Parameters(args): Parameters<DeviceLabelArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = Self::owner_only("pons_device_label", args.confirm_human) {
+            return Self::reply::<()>(Err(e));
+        }
+        Self::reply(pons_api::devices::device_label(
+            &args.name,
+            &args.add,
+            &args.remove,
+        ))
+    }
+
+    #[tool(
+        description = "Where a repo's checks run: ordered targets (device names, label:<label>, local); the first online \
+match runs pons_test and land checks, else this machine. Without checks/clear it only reads. Changing it is owner only: \
+needs confirm_human=true and is refused when $PONS_ACTOR is an agent. Agents can't pick a device any other way."
+    )]
+    async fn pons_device_route(
+        &self,
+        Parameters(args): Parameters<DeviceRouteArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let changing = args.checks.is_some() || args.clear;
+        if changing && let Err(e) = Self::owner_only("pons_device_route", args.confirm_human) {
+            return Self::reply::<()>(Err(e));
+        }
+        Self::reply(pons_api::devices::device_route(
+            &self.repo(args.repo),
+            "checks",
+            args.checks,
+            args.clear,
         ))
     }
 

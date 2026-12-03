@@ -142,6 +142,55 @@ async fn secret_set(
     .await
 }
 
+/// Devices (#134): the owner's machines, their health and recent runs, and
+/// every repo's routing rules. Never returns a token.
+#[tauri::command]
+async fn devices_list(probe: bool) -> Reply {
+    blocking(move || pons_api::devices::device_list(probe)).await
+}
+
+/// A one-time join code for pairing a machine over Tailscale, with its QR
+/// code. Shown once; it works once, for ten minutes.
+#[tauri::command]
+async fn device_code(url: Option<String>) -> Reply {
+    let code = pons_api::devices::device_code(url.filter(|u| !u.trim().is_empty())).await?;
+    let qr = pairing::qr_svg(&code.code)?;
+    let mut value = json(code)?;
+    value["qr_svg"] = Value::String(qr);
+    Ok(value)
+}
+
+/// Add a machine reached with ssh (the owner's keys and config, BatchMode).
+#[tauri::command]
+async fn device_add_ssh(target: String, name: Option<String>) -> Reply {
+    blocking(move || {
+        pons_api::devices::device_add_ssh(&target, name.filter(|n| !n.trim().is_empty()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn device_remove(name: String) -> Reply {
+    blocking(move || pons_api::devices::device_remove(&name)).await
+}
+
+#[tauri::command]
+async fn device_rename(name: String, new_name: String) -> Reply {
+    blocking(move || pons_api::devices::device_rename(&name, &new_name)).await
+}
+
+#[tauri::command]
+async fn device_label(name: String, add: Vec<String>, remove: Vec<String>) -> Reply {
+    blocking(move || pons_api::devices::device_label(&name, &add, &remove)).await
+}
+
+/// A repo's checks rule: with `checks`, replace it; with `clear`, remove it.
+#[tauri::command]
+async fn device_route(repo: String, checks: Option<Vec<String>>, clear: bool) -> Reply {
+    blocking(move || pons_api::devices::device_route(Path::new(&repo), "checks", checks, clear))
+        .await
+}
+
 /// Cloud hosts (#15), tested now. Never returns a token.
 #[tauri::command]
 async fn cloud_status() -> Reply {
@@ -795,6 +844,13 @@ fn main() {
             secret_list,
             secret_set,
             secret_rotate,
+            devices_list,
+            device_code,
+            device_add_ssh,
+            device_remove,
+            device_rename,
+            device_label,
+            device_route,
             cloud_status,
             cloud_connect,
             cloud_disconnect,

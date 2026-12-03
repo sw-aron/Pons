@@ -8,6 +8,7 @@ export const SETTINGS_SECTIONS = [
   { id: "agents", title: "Agents" },
   { id: "git-accounts", title: "Git accounts" },
   { id: "cloud-host", title: "Cloud host" },
+  { id: "machines", title: "Machines" },
   { id: "notifications", title: "Notifications" },
   { id: "remote-access", title: "Remote access" },
   { id: "pair-phone", title: "Pair a phone" },

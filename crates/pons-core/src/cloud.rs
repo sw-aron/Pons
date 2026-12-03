@@ -128,7 +128,7 @@ pub fn normalize_url(url: &str) -> Result<String, RemoteError> {
 }
 
 /// The host part of `host[:port][/...]`, without IPv6 brackets.
-fn url_host(rest: &str) -> &str {
+pub(crate) fn url_host(rest: &str) -> &str {
     if let Some(v6) = rest.strip_prefix('[') {
         return v6.split(']').next().unwrap_or("");
     }
@@ -136,7 +136,7 @@ fn url_host(rest: &str) -> &str {
 }
 
 /// Whether plain http is fine for this host: loopback, or on the tailnet.
-fn plain_http_ok(host: &str) -> bool {
+pub(crate) fn plain_http_ok(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     if host == "localhost" {
         return true;

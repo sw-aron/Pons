@@ -66,6 +66,13 @@ pub struct TestOutcome {
     pub config_source: String,
     pub results: Vec<CheckResult>,
     pub passed: bool,
+    /// The device the command checks ran on (#134); absent when they ran here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// How the checks were routed: the rule that picked the device, or why
+    /// they ran here instead (absent with no rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<String>,
 }
 
 impl PonsRepo {
@@ -175,6 +182,8 @@ impl PonsRepo {
             config_source: plan.config_source.clone(),
             passed: !results.is_empty() && results.iter().all(|r| r.status == CheckStatus::Pass),
             results: results.to_vec(),
+            device: None,
+            routing: None,
         })
     }
 
@@ -484,20 +493,88 @@ fn run_captured(
     let log_path = plan
         .workdir
         .with_extension(format!("{}.log", sanitize(&spec.name)));
-    let log = File::create(&log_path).map_err(|e| format!("creating log file: {e}"))?;
-    broker::restrict(&log_path);
+    let env = [
+        ("PONS_CHECK".to_owned(), spec.name.clone()),
+        ("PONS_LANE".to_owned(), plan.lane.clone()),
+        ("PONS_CHANGE".to_owned(), plan.change_id.clone()),
+        ("PONS_INTENT".to_owned(), plan.intent.clone()),
+    ];
+    let finished = run_logged(&plan.workdir, spec, command, &env, &log_path, false);
+    let _ = std::fs::remove_file(&log_path);
+    finished
+}
+
+/// Run one command check (`sh -c <run>`) in `workdir` with `env`, writing
+/// its output to `log_path` as it goes (appended, and left there, so a
+/// caller can stream it). Used by devices (#134), which run a host's
+/// command checks in their own checkout. Returns the status, a summary and
+/// the output's tail.
+pub fn run_command_check(
+    workdir: &Path,
+    spec: &CheckSpec,
+    env: &[(String, String)],
+    log_path: &Path,
+) -> (CheckStatus, String, String) {
+    let Some(cmd) = &spec.run else {
+        return (
+            CheckStatus::Error,
+            "only command checks run on devices".into(),
+            String::new(),
+        );
+    };
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(cmd);
+    match run_logged(workdir, spec, command, env, log_path, true) {
+        Ok(Finished::Exited(Some(0), output)) => (CheckStatus::Pass, "exit 0".to_owned(), output),
+        Ok(Finished::Exited(code, output)) => (
+            CheckStatus::Fail,
+            match code {
+                Some(code) => format!("exit {code}"),
+                None => "killed by a signal".to_owned(),
+            },
+            output,
+        ),
+        Ok(Finished::TimedOut(output)) => (
+            CheckStatus::Error,
+            format!("timed out after {}s", spec.timeout().as_secs()),
+            output,
+        ),
+        Err(err) => (CheckStatus::Error, err, String::new()),
+    }
+}
+
+fn run_logged(
+    workdir: &Path,
+    spec: &CheckSpec,
+    mut command: Command,
+    env: &[(String, String)],
+    log_path: &Path,
+    append: bool,
+) -> Result<Finished, String> {
+    let start = if append {
+        std::fs::metadata(log_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(log_path)
+        .map_err(|e| format!("creating log file: {e}"))?;
+    broker::restrict(log_path);
     let log_err = log
         .try_clone()
         .map_err(|e| format!("creating log file: {e}"))?;
     command
-        .current_dir(&plan.workdir)
+        .current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(log)
-        .stderr(log_err)
-        .env("PONS_CHECK", &spec.name)
-        .env("PONS_LANE", &plan.lane)
-        .env("PONS_CHANGE", &plan.change_id)
-        .env("PONS_INTENT", &plan.intent);
+        .stderr(log_err);
+    for (k, v) in env {
+        command.env(k, v);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -522,8 +599,7 @@ fn run_captured(
             }
         }
     };
-    let output = read_tail(&log_path);
-    let _ = std::fs::remove_file(&log_path);
+    let output = read_tail(log_path, start);
     Ok(match finished {
         Some(code) => Finished::Exited(code, output),
         None => Finished::TimedOut(output),
@@ -542,17 +618,18 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-fn read_tail(path: &Path) -> String {
+/// The last [`OUTPUT_TAIL`] bytes of a file, from `from` on.
+fn read_tail(path: &Path, from: u64) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = len.saturating_sub(OUTPUT_TAIL as u64);
+    let start = len.saturating_sub(OUTPUT_TAIL as u64).max(from);
     let _ = file.seek(SeekFrom::Start(start));
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    if start > 0 {
+    if start > from {
         format!("[... earlier output cut ...]\n{text}")
     } else {
         text

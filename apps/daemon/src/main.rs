@@ -205,6 +205,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     push::start();
     tokio::spawn(events::watch_notifications(notify_every, daemon.clone()));
     tokio::spawn(exit::watch(daemon.clone()));
+    tokio::spawn(poll_devices());
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing SIGTERM handler")?;
@@ -230,6 +231,48 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     log("shutting down");
     let _ = std::fs::remove_file(&socket);
     Ok(())
+}
+
+/// Poll the paired devices' health (#134) every 30 seconds (or
+/// `$PONS_DEVICE_POLL_MS`), so lists and routing know who's online without
+/// waiting on a probe. Nothing happens with no devices.
+async fn poll_devices() {
+    let every = std::env::var("PONS_DEVICE_POLL_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(30));
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut was_online: HashMap<String, bool> = HashMap::new();
+    loop {
+        tick.tick().await;
+        if pons_core::devices::devices().map_or(true, |d| d.is_empty()) {
+            continue;
+        }
+        let Ok(Ok(state)) = tokio::task::spawn_blocking(pons_api::devices::poll_all).await else {
+            continue;
+        };
+        let names: HashMap<String, String> = pons_core::devices::devices()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.id, d.name))
+            .collect();
+        for (id, s) in state {
+            if was_online.insert(id.clone(), s.online) != Some(s.online) {
+                let name = names.get(&id).cloned().unwrap_or(id);
+                log(&format!(
+                    "devices: {name} is {}",
+                    if s.online { "online" } else { "offline" }
+                ));
+                events::emit(serde_json::json!({
+                    "type": "device",
+                    "device": name,
+                    "online": s.online,
+                }));
+            }
+        }
+    }
 }
 
 /// Bind the socket, refusing to start if another daemon is already serving it

@@ -121,6 +121,17 @@ export default function Settings() {
             </Row>
           </Card>
 
+          <Label>Machines</Label>
+          <Card>
+            <Row last onPress={() => router.push("/machines")}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ color: t.text, fontSize: 16 }}>Machines on {host?.label}</Text>
+                <Text style={{ color: t.text2, fontSize: 13 }}>Which computers run checks, and what they're running.</Text>
+              </View>
+              <Text style={{ color: t.text3, fontSize: 18 }}>›</Text>
+            </Row>
+          </Card>
+
           <Label>Push notifications</Label>
           <Card>
             <Row>

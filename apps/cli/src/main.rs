@@ -413,11 +413,79 @@ enum Command {
     /// clone one, clone one from it (the host stays the source of truth).
     #[command(subcommand)]
     Cloud(CloudCommand),
+    /// Your other machines (#134): pair them over Tailscale and choose
+    /// which repos' checks run on them. Owner actions; agents can only list.
+    #[command(subcommand)]
+    Device(DeviceCommand),
     /// Notifications (agent finished, checks failed, lane ready, approval
     /// needed, landed, queue failed): which kinds are on. The app and ponsd's
     /// /v1/events follow these settings (~/.pons/notify.toml).
     #[command(subcommand)]
     Notify(NotifyCommand),
+}
+
+#[derive(Subcommand)]
+enum DeviceCommand {
+    /// On the host: make a one-time join code for a new machine (works
+    /// once, for ten minutes). Run what it prints on the new machine.
+    Code {
+        /// This host's URL as devices reach it (default: the tailnet URL
+        /// from `pons remote status`).
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// On the new machine: join the host that made the code. This machine's
+    /// ponsd must serve the tailnet (`pons daemon serve-remote --tailscale`).
+    Join {
+        /// The code from `pons device code` (pons://device?...).
+        code: String,
+        /// A name for this machine (default: its hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// This machine's ponsd URL as the host reaches it (default: its
+        /// tailnet URL).
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Add a machine you reach with ssh (not everything is on the
+    /// tailnet): an alias from ~/.ssh/config or user@host[:port]. Uses your
+    /// ssh keys, agent and config with BatchMode (no prompts; Pons stores no
+    /// passwords or keys). Works with macOS, Linux and Windows (OpenSSH).
+    AddSsh {
+        target: String,
+        /// A name for it (default: its hostname).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Paired devices: online or not, labels, the latest check run.
+    List {
+        /// Poll every device now instead of using the last poll.
+        #[arg(long)]
+        probe: bool,
+    },
+    /// Forget a device (it is also told to revoke the host's token).
+    Rm { name: String },
+    /// Rename a device (routing rules follow it).
+    Rename { name: String, new_name: String },
+    /// Add or remove your own labels (e.g. fast, builds).
+    Label {
+        name: String,
+        #[arg(long = "add", value_name = "LABEL")]
+        add: Vec<String>,
+        #[arg(long = "remove", value_name = "LABEL")]
+        remove: Vec<String>,
+    },
+    /// Show or set where this repo's checks run: device names,
+    /// label:<label> or local, in order of preference. The first online
+    /// match runs them; with none, they run here.
+    Route {
+        /// Preferred targets, e.g. --checks studio --checks label:macos.
+        #[arg(long = "checks", value_name = "TARGET")]
+        checks: Vec<String>,
+        /// Remove the rule (checks run here).
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1939,7 +2007,16 @@ async fn run(cli: Cli) -> Result<()> {
             lane, fix: false, ..
         } => {
             let lane = resolve_lane(&cwd, lane)?;
-            let outcome = pons_api::test(&cwd, &lane).await.map_err(|e| anyhow!(e))?;
+            // A device run's log streams to stderr as it arrives.
+            let sink: pons_api::devices::LogSink = std::sync::Arc::new(|text: &str| {
+                use std::io::Write as _;
+                let mut err = std::io::stderr();
+                let _ = err.write_all(text.as_bytes());
+                let _ = err.flush();
+            });
+            let outcome = pons_api::test_with_log(&cwd, &lane, Some(sink))
+                .await
+                .map_err(|e| anyhow!(e))?;
             out.print(&outcome, || render_test(&outcome))?;
             if !outcome.passed {
                 std::process::exit(1);
@@ -2876,6 +2953,7 @@ async fn run(cli: Cli) -> Result<()> {
             })
         }
         Command::Cloud(cmd) => run_cloud(cmd, &cwd, &out).await,
+        Command::Device(cmd) => run_device(cmd, &cwd, &out).await,
         Command::Remote(RemoteCommand::Status) => {
             let status = remote::status().await.map_err(|e| anyhow!(e))?;
             out.print(&status, || remote::render_status(&status))
@@ -3162,6 +3240,146 @@ async fn run_account(cwd: &Path, out: &Output, cmd: AccountCommand) -> Result<()
             out.print(&r, || render_repo_account(&r))
         }
     }
+}
+
+async fn run_device(cmd: DeviceCommand, cwd: &Path, out: &Output) -> Result<()> {
+    use pons_api::devices;
+    match cmd {
+        DeviceCommand::Code { url } => {
+            let code = devices::device_code(url).await.map_err(|e| anyhow!(e))?;
+            out.print(&code, || {
+                format!(
+                    "On the new machine (Tailscale signed in, ponsd serving the tailnet), run:\n\n  {}\n\nThe code works once, for ten minutes. The app shows it as a QR code under Settings > Devices.",
+                    code.command
+                )
+            })
+        }
+        DeviceCommand::Join { code, name, url } => {
+            let joined = devices::device_join(&code, name, url)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&joined, || {
+                format!(
+                    "Joined {} ({}) as {:?}. The host runs checks here at {} when its routing rules pick this machine.",
+                    joined.host, joined.host_url, joined.name, joined.url
+                )
+            })
+        }
+        DeviceCommand::AddSsh { target, name } => {
+            let device =
+                tokio::task::spawn_blocking(move || devices::device_add_ssh(&target, name))
+                    .await?
+                    .map_err(|e| anyhow!(e))?;
+            out.print(&device, || {
+                format!(
+                    "Added {} over ssh ({}, {}): {}",
+                    device.name,
+                    device.ssh.as_deref().unwrap_or(""),
+                    device.shell.as_deref().unwrap_or("sh"),
+                    device.all_labels().join(", ")
+                )
+            })
+        }
+        DeviceCommand::List { probe } => {
+            let list = tokio::task::spawn_blocking(move || devices::device_list(probe))
+                .await?
+                .map_err(|e| anyhow!(e))?;
+            out.print(&list, || render_devices(&list))
+        }
+        DeviceCommand::Rm { name } => {
+            let result = tokio::task::spawn_blocking(move || devices::device_remove(&name))
+                .await?
+                .map_err(|e| anyhow!(e))?;
+            out.print(&result, || {
+                format!(
+                    "Removed {}{}",
+                    result["removed"].as_str().unwrap_or(""),
+                    if result["device_revoked_token"] == true {
+                        "; it revoked the host's token"
+                    } else {
+                        " (it was unreachable: revoke the host- token on it with `pons remote token list`/`revoke`)"
+                    }
+                )
+            })
+        }
+        DeviceCommand::Rename { name, new_name } => {
+            let device = devices::device_rename(&name, &new_name).map_err(|e| anyhow!(e))?;
+            out.print(&device, || format!("Renamed {name} to {}", device.name))
+        }
+        DeviceCommand::Label { name, add, remove } => {
+            let device = devices::device_label(&name, &add, &remove).map_err(|e| anyhow!(e))?;
+            out.print(&device, || {
+                format!("{}: {}", device.name, device.all_labels().join(", "))
+            })
+        }
+        DeviceCommand::Route { checks, clear } => {
+            let set = (!checks.is_empty()).then_some(checks);
+            let result =
+                devices::device_route(cwd, "checks", set, clear).map_err(|e| anyhow!(e))?;
+            out.print(&result, || {
+                let targets: Vec<String> = result["routes"]["checks"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|t| t.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if targets.is_empty() {
+                    "Checks run here (no device rule).".to_owned()
+                } else {
+                    format!(
+                        "Checks run on the first online of: {} (else here).",
+                        targets.join(", ")
+                    )
+                }
+            })
+        }
+    }
+}
+
+fn render_devices(list: &pons_api::devices::DeviceList) -> String {
+    let mut out = String::new();
+    if list.devices.is_empty() {
+        out.push_str("No devices yet. On this machine run `pons device code`, then `pons device join <code>` on the other one.\n");
+    }
+    for d in &list.devices {
+        let state = if d.online {
+            "online".to_owned()
+        } else {
+            match d.last_seen {
+                Some(ts) => format!("offline (seen {})", ago(ts)),
+                None => "offline".to_owned(),
+            }
+        };
+        let address = match &d.ssh {
+            Some(target) => format!("ssh {target}"),
+            None => d.url.clone(),
+        };
+        out.push_str(&format!("{:<16} {:<22} {}\n", d.name, state, address));
+        out.push_str(&format!("  labels: {}\n", d.labels.join(", ")));
+        if let Some(run) = &d.last_run {
+            out.push_str(&format!(
+                "  last run: {} {} ({}, {})\n",
+                run.lane,
+                run.state,
+                run.summary,
+                ago(run.started_at)
+            ));
+        }
+    }
+    for (repo, routes) in &list.routes {
+        if !routes.checks.is_empty() {
+            out.push_str(&format!(
+                "checks for {repo}: {}\n",
+                routes.checks.join(" > ")
+            ));
+        }
+    }
+    for h in &list.joined {
+        out.push_str(&format!("joined host {} ({})\n", h.host, h.url));
+    }
+    out.trim_end().to_owned()
 }
 
 async fn run_cloud(cmd: CloudCommand, cwd: &Path, out: &Output) -> Result<()> {
@@ -4661,6 +4879,9 @@ fn render_test(t: &TestOutcome) -> String {
             }
         }
     }
+    if let Some(routing) = &t.routing {
+        out.push_str(&format!("  ({routing})\n"));
+    }
     out.push_str(if t.passed {
         "All checks passed."
     } else {
@@ -5995,6 +6216,14 @@ mod tests {
             ("cloud repos", "pons_cloud_repos"),
             ("cloud host-clone", "pons_cloud_host_clone"),
             ("cloud clone", "pons_cloud_clone"),
+            ("device code", "pons_device_code"),
+            ("device join", "pons_device_join"),
+            ("device add-ssh", "pons_device_add_ssh"),
+            ("device list", "pons_devices"),
+            ("device rm", "pons_device_remove"),
+            ("device rename", "pons_device_rename"),
+            ("device label", "pons_device_label"),
+            ("device route", "pons_device_route"),
             ("remote status", "pons_remote_status"),
             ("remote user list", "pons_remote_user_list"),
             ("remote user set", "pons_remote_user_set"),

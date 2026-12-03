@@ -193,6 +193,14 @@ fn agent_workflow_over_mcp() {
             "pons_daemon_status",
             "pons_daemon_uninstall",
             "pons_deploy",
+            "pons_device_add_ssh",
+            "pons_device_code",
+            "pons_device_join",
+            "pons_device_label",
+            "pons_device_remove",
+            "pons_device_rename",
+            "pons_device_route",
+            "pons_devices",
             "pons_exit_cancel",
             "pons_exit_queue",
             "pons_exit_status",
@@ -286,6 +294,23 @@ fn agent_workflow_over_mcp() {
             "pons_why",
         ]
     );
+
+    // Machines are the owner's: agents can list them but not add, route or pair.
+    let (is_error, text) = mcp.call_tool("pons_devices", json!({}));
+    assert!(!is_error, "{text}");
+    for (tool, args) in [
+        ("pons_device_add_ssh", json!({ "target": "me@laptop" })),
+        (
+            "pons_device_route",
+            json!({ "repo": root.to_str().unwrap(), "checks": ["local"] }),
+        ),
+        ("pons_device_code", json!({})),
+        ("pons_device_remove", json!({ "name": "studio" })),
+    ] {
+        let (is_error, text) = mcp.call_tool(tool, args);
+        assert!(is_error, "{tool}: {text}");
+        assert!(text.contains("confirm_human"), "{tool}: {text}");
+    }
 
     let (is_error, text) = mcp.call_tool(
         "pons_lane_new",
