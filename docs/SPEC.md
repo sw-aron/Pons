@@ -2084,7 +2084,7 @@ per-turn runs.
   notice ("15 minutes of silence: shutting down the chat's background
   services (…). Your next message picks up the same conversation."), and so
   does any other close that stops one (archive, model change, a stuck or
-  crashed process), except the owner's explicit `chat_stop --background`,
+  crashed process, a restart because it stopped reading its input), except the owner's explicit `chat_stop --background`,
   which closes the process to stop them.
 - **Stop.** `chat_stop` writes a stream-json `control_request` `interrupt`;
   the turn ends with `stopped: true` and the process stays up. If the turn

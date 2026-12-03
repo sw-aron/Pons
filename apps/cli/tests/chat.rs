@@ -1024,7 +1024,8 @@ fn a_process_that_stops_reading_is_restarted_and_gets_the_message() {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    run(&["chat", "send", "first", "--wait"]);
+    // It starts a background task (#163), which the restart stops.
+    run(&["chat", "send", "first BGTASK", "--wait"]);
     let session = env.arg_after(0, "--session-id").unwrap();
 
     // The process takes in the next line, then stops reading.
@@ -1071,6 +1072,11 @@ fn a_process_that_stops_reading_is_restarted_and_gets_the_message() {
             .as_str()
             .is_some_and(|t| t.contains("stopped reading"))),
         "a notice says why it restarted"
+    );
+    assert!(
+        entries.iter().any(|e| e["text"]
+            == "Closing the chat stopped its background task (it stopped reading its input): Start Metro from the main checkout"),
+        "a notice says the restart stopped the background task"
     );
     // The fresh process got the whole image.
     let stdin = std::fs::read_to_string(env.out.join("stdin-1.jsonl")).unwrap();
