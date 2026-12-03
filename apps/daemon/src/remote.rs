@@ -422,17 +422,49 @@ impl Remote {
                 return error(StatusCode::FORBIDDEN, &why);
             }
         }
+        let mut args = args;
         if name == "agent_start" {
-            let agent = args
-                .get("agent")
-                .and_then(Value::as_str)
-                .unwrap_or("claude");
+            // Resolve the subscription first (agent settings may pick it),
+            // so the permission check sees the agent that will really run.
+            let named = ["agent", "subscription"]
+                .iter()
+                .find_map(|k| args.get(*k).and_then(Value::as_str))
+                .filter(|a| !a.is_empty())
+                .map(str::to_owned);
+            let agent = match named {
+                Some(a) => a,
+                None => {
+                    let request = pons_api::AgentRequest {
+                        subscription: None,
+                        model: args.get("model").and_then(Value::as_str).map(str::to_owned),
+                        effort: None,
+                        preset: args
+                            .get("preset")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        role: args.get("role").and_then(Value::as_str).map(str::to_owned),
+                    };
+                    let picked = blocking({
+                        let root = root.clone();
+                        move || pons_api::resolve_agent(root.as_deref(), &request)
+                    })
+                    .await
+                    .and_then(|r| r);
+                    match picked {
+                        Ok(choice) => choice.subscription,
+                        Err(e) => {
+                            return json_response(StatusCode::OK, &json!({ "error": e }));
+                        }
+                    }
+                }
+            };
+            args["agent"] = agent.clone().into();
             let scope: Vec<String> = args
                 .get("scope")
                 .and_then(|s| serde_json::from_value(s.clone()).ok())
                 .unwrap_or_default();
             if let Err(why) =
-                pons_core::permissions::agent_start_allowed(decision.effective, agent, &scope)
+                pons_core::permissions::agent_start_allowed(decision.effective, &agent, &scope)
             {
                 return error(StatusCode::FORBIDDEN, &why);
             }
@@ -510,13 +542,15 @@ fn registered(path: &Path) -> Result<PathBuf, HttpResponse> {
 fn op_action(name: &str) -> Option<Action> {
     match name {
         "repos" | "agents" | "agent_log" | "agent_chat_log" | "sets" | "set_status"
-        | "previews" | "preview_status" | "preview_logs" => Some(Action::Read),
+        | "previews" | "preview_status" | "preview_logs" | "agent_options" => Some(Action::Read),
         "agent_start" | "agent_stop" | "agent_send" => Some(Action::AgentStart),
         // A preview runs the lane's code (and any command) in a shell, so
         // starting one is a maintainer action like running checks; stopping
         // one only ends a process.
         "test" | "land_tested" | "set_land" | "preview_start" => Some(Action::Land),
         "preview_stop" => Some(Action::Write),
+        // Agent settings decide what agents run on and cost: maintainer.
+        "agent_config_set" | "agent_config_unset" => Some(Action::Land),
         _ => None,
     }
 }
@@ -616,11 +650,31 @@ struct AgentStartArgs {
     agent: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    subscription: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
     /// Path globs the agent's lane may change (empty: anything).
     #[serde(default)]
     scope: Vec<String>,
     #[serde(default)]
     exclusive: bool,
+}
+
+#[derive(Deserialize)]
+struct AgentConfigArgs {
+    key: String,
+    #[serde(default)]
+    value: Option<String>,
+    /// With `here`: change this repo's override instead of the global file.
+    #[serde(default)]
+    repo: Option<PathBuf>,
+    #[serde(default)]
+    here: bool,
 }
 
 #[derive(Deserialize)]
@@ -765,19 +819,51 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
         "agent_start" => {
             let a: AgentStartArgs = args(value)?;
             let root = registered(&a.repo)?;
-            let agent = a.agent.unwrap_or_else(|| "claude".to_owned());
-            to_json(
-                pons_api::agent_start_scoped(
-                    &root,
-                    &a.lane,
-                    &a.task,
-                    &agent,
-                    a.model.as_deref(),
-                    &a.scope,
-                    a.exclusive,
-                )
-                .await,
-            )
+            let options = pons_api::AgentStartOptions {
+                lane: a.lane,
+                task: a.task,
+                agent: a.agent.unwrap_or_default(),
+                model: a.model,
+                scope: a.scope,
+                exclusive: a.exclusive,
+                issue: None,
+                subscription: a.subscription,
+                effort: a.effort,
+                preset: a.preset,
+                role: a.role,
+            };
+            to_json(pons_api::agent_start_with(&root, &options).await)
+        }
+        "agent_options" => {
+            let a: AgentsArgs = args(value)?;
+            let root = a.repo.as_deref().map(registered).transpose()?;
+            blocking(move || to_json(pons_api::agent_options(root.as_deref())))
+                .await
+                .and_then(|r| r)
+        }
+        "agent_config_set" | "agent_config_unset" => {
+            let a: AgentConfigArgs = args(value)?;
+            let root = match (&a.repo, a.here) {
+                (Some(repo), true) => Some(registered(repo)?),
+                (None, true) => {
+                    return Err(error(StatusCode::BAD_REQUEST, "`here` needs `repo`"));
+                }
+                _ => None,
+            };
+            let unset = name == "agent_config_unset";
+            blocking(move || {
+                to_json(if unset {
+                    pons_api::agent_config_unset(root.as_deref(), &a.key)
+                } else {
+                    pons_api::agent_config_set(
+                        root.as_deref(),
+                        &a.key,
+                        a.value.as_deref().unwrap_or_default(),
+                    )
+                })
+            })
+            .await
+            .and_then(|r| r)
         }
         _ => {
             return Err(error(
@@ -833,6 +919,9 @@ mod tests {
         assert_eq!(op_action("preview_logs"), Some(Action::Read));
         assert_eq!(op_action("preview_start"), Some(Action::Land));
         assert_eq!(op_action("preview_stop"), Some(Action::Write));
+        assert_eq!(op_action("agent_options"), Some(Action::Read));
+        assert_eq!(op_action("agent_config_set"), Some(Action::Land));
+        assert_eq!(op_action("agent_config_unset"), Some(Action::Land));
         assert_eq!(op_action("rm_rf"), None);
     }
 }

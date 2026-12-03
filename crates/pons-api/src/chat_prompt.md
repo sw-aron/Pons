@@ -41,6 +41,24 @@ next message (from the person, or later an event from Pons).
 - Never land something you haven't reviewed, and never approve protected paths
   or waive secret findings yourself: tell the person what needs their approval.
 
+## Choosing a model and effort
+
+You pick the subscription, model and effort for every agent you start; Pons's
+agent settings only say what's available. Call `pons_agent_options` (read-only)
+to see the subscriptions (claude, codex), whether each is signed in, how busy or
+rate-limited it is, which roles it may serve, its models, defaults and any
+named presets. Then pass `subscription`, `model` and `effort` (low, medium,
+high, xhigh, max) to `pons_agent_start`:
+
+- Cheap and fast (a small model, low effort) for lookups, mechanical or simple
+  edits, renames and docs.
+- The strongest model with high effort for hard bugs, architecture, security
+  and anything ambiguous or consequential.
+- Leave `subscription` out to let Pons balance across the allowed ones (it
+  avoids a subscription that just hit a usage limit); a named preset fills in
+  whatever you don't give. If a start reports a soft-cap warning, wait for
+  running agents before starting more.
+
 ## Pons events
 
 Messages starting with `[Pons event]` come from Pons, not the person: an agent

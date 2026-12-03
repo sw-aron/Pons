@@ -272,6 +272,37 @@ pub struct CanArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentOptionsArgs {
+    /// Path inside a repo: include its override (.pons/agents.toml). Defaults to the
+    /// directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentConfigSetArgs {
+    /// Dotted key: soft_cap, soft_cap_mode, orchestrator.{subscription,model,effort},
+    /// subscriptions.<claude|codex>.{enabled,roles,models,default_model,default_effort,max_concurrent},
+    /// presets.<name>.{subscription,model,effort,description}.
+    pub key: String,
+    /// The value. Lists (roles, models) are comma-separated; empty clears a model or effort.
+    pub value: String,
+    /// Change only this repo's override (<repo>/.pons/agents.toml), not ~/.pons/agents.toml.
+    pub here: Option<bool>,
+    /// Path inside the repo (with `here`). Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentConfigUnsetArgs {
+    /// Dotted key to remove (back to the default); presets.<name> removes a preset.
+    pub key: String,
+    /// Change only this repo's override, not ~/.pons/agents.toml.
+    pub here: Option<bool>,
+    /// Path inside the repo (with `here`). Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct NotifySetArgs {
     /// agent_finished, checks_failed, lane_ready, approval_needed, landed or queue_failed.
     pub kind: String,
@@ -496,9 +527,20 @@ pub struct AgentStartArgs {
     /// Work on this issue ("42", "#42" or "L3"): the agent's prompt gets its title and body,
     /// and the lane is linked to it.
     pub issue: Option<String>,
-    /// "claude" (default) or "codex".
+    /// The subscription: "claude" or "codex". Omit to let Pons balance across the
+    /// allowed ones (see pons_agent_options).
     pub agent: Option<String>,
+    /// Same as `agent`; give one or the other.
+    pub subscription: Option<String>,
+    /// Model, from the subscription's models in pons_agent_options. Omit for its default.
     pub model: Option<String>,
+    /// low, medium, high, xhigh or max. Pick per job: low for lookups and simple edits,
+    /// high or max for hard bugs and architecture. Omit for the subscription's default.
+    pub effort: Option<String>,
+    /// A named preset from the agent settings; fills in what you don't give.
+    pub preset: Option<String>,
+    /// orchestrator, coordinator or worker (default worker).
+    pub role: Option<String>,
     /// Path globs the agent's lane may change. Omit for no limit.
     pub scope: Option<Vec<String>>,
     /// Make the scope a lock between lanes.
@@ -1808,25 +1850,30 @@ rule (a markdown file or one section of AGENTS.md)."
 
     #[tool(
         description = "Start a coding agent (Claude Code or Codex, non-interactive) in a new lane on a task, in the background. \
-Use it to delegate work in parallel; check on it with pons_agents / pons_agent_log, then pons_review and pons_land."
+Use it to delegate work in parallel; check on it with pons_agents / pons_agent_log, then pons_review and pons_land. \
+Choose subscription, model and effort per job from pons_agent_options (cheap and fast for simple work, strongest for hard problems); \
+omitted ones come from the agent settings, and without a subscription Pons balances across the allowed ones."
     )]
     async fn pons_agent_start(
         &self,
         Parameters(args): Parameters<AgentStartArgs>,
     ) -> Result<CallToolResult, McpError> {
         let repo = self.repo(args.repo);
-        let agent = args.agent.unwrap_or_else(|| "claude".to_owned());
         Self::reply(
             pons_api::agent_start_with(
                 &repo,
                 &pons_api::AgentStartOptions {
                     lane: args.lane,
                     task: args.task.unwrap_or_default(),
-                    agent,
+                    agent: args.agent.unwrap_or_default(),
                     model: args.model,
                     scope: args.scope.unwrap_or_default(),
                     exclusive: args.exclusive.unwrap_or(false),
                     issue: args.issue,
+                    subscription: args.subscription,
+                    effort: args.effort,
+                    preset: args.preset,
+                    role: args.role,
                 },
             )
             .await,
@@ -2611,6 +2658,48 @@ The Pons app and ponsd's /v1/events follow these settings."
             args.kind.as_deref(),
             args.dry_run.unwrap_or(false),
         ))
+    }
+
+    #[tool(
+        description = "Read-only: the agent settings in effect (subscriptions claude/codex with enabled, roles, models, \
+default model and effort, max_concurrent; the orchestrator default; presets; soft cap) plus each subscription's state \
+(installed, signed in, plan, running agents, recently rate-limited). Use it to choose subscription, model and effort for pons_agent_start."
+    )]
+    async fn pons_agent_options(
+        &self,
+        Parameters(args): Parameters<AgentOptionsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::agent_options(Some(&repo)))
+    }
+
+    #[tool(
+        description = "Change one agent setting (a person's preference: only when asked), e.g. subscriptions.codex.enabled=false, \
+subscriptions.claude.models=opus,sonnet,haiku, orchestrator.model=opus, presets.quick.model=haiku, soft_cap=8. \
+Validated before it's written; returns the settings in effect."
+    )]
+    async fn pons_agent_config_set(
+        &self,
+        Parameters(args): Parameters<AgentConfigSetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = args.here.unwrap_or(false).then(|| self.repo(args.repo));
+        Self::reply(pons_api::agent_config_set(
+            repo.as_deref(),
+            &args.key,
+            &args.value,
+        ))
+    }
+
+    #[tool(
+        description = "Remove one agent setting, back to the default (a person's preference: only when asked); \
+presets.<name> removes a preset."
+    )]
+    async fn pons_agent_config_unset(
+        &self,
+        Parameters(args): Parameters<AgentConfigUnsetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = args.here.unwrap_or(false).then(|| self.repo(args.repo));
+        Self::reply(pons_api::agent_config_unset(repo.as_deref(), &args.key))
     }
 
     #[tool(description = "Stop ponsd and remove its background service.")]

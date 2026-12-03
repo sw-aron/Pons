@@ -250,22 +250,43 @@ async fn agent_start(
     repo: String,
     lane: String,
     task: String,
-    agent: String,
+    agent: Option<String>,
     model: Option<String>,
     scope: Option<Vec<String>>,
     exclusive: Option<bool>,
     issue: Option<String>,
+    effort: Option<String>,
+    preset: Option<String>,
 ) -> Reply {
     let options = pons_api::AgentStartOptions {
         lane,
         task,
-        agent,
+        agent: agent.unwrap_or_default(),
         model,
         scope: scope.unwrap_or_default(),
         exclusive: exclusive.unwrap_or(false),
         issue,
+        effort,
+        preset,
+        ..Default::default()
     };
     json(pons_api::agent_start_with(Path::new(&repo), &options).await?)
+}
+
+/// Settings › Agents: the settings in effect and each subscription's state.
+/// Detection runs CLIs (`claude auth status`), so off the main thread.
+#[tauri::command]
+async fn agent_options() -> Reply {
+    let options = tauri::async_runtime::spawn_blocking(|| pons_api::agent_options(None))
+        .await
+        .map_err(|e| e.to_string())??;
+    json(options)
+}
+
+/// Settings › Agents saves the whole form to ~/.pons/agents.toml.
+#[tauri::command]
+fn agent_config_save(settings: pons_api::AgentSettings) -> Reply {
+    json(pons_api::agent_config_save(&settings)?)
 }
 
 #[tauri::command]
@@ -578,6 +599,8 @@ fn main() {
             agents,
             agent_start,
             agent_log,
+            agent_options,
+            agent_config_save,
             agent_stop,
             agent_send,
             agent_chat_log,

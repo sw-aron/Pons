@@ -3,7 +3,7 @@
 
 import type {
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  NotifyKindSetting, PublishStatus, QueueEntry, RemoteStatus, Review, RunTotals, SecretInfo, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, NotifyKindSetting, PublishStatus, QueueEntry, RemoteStatus, Review, RunTotals, SecretInfo, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -502,6 +502,19 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     }
     case "notify_test":
       return null;
+    case "agent_options":
+      await sleep(200);
+      return { ...mockAgentOptions, settings: structuredClone(mockAgentSettings) };
+    case "agent_config_save": {
+      const next = args.settings as AgentSettings;
+      if (next.orchestrator.subscription !== "claude") throw "orchestrator.subscription: the main chat runs Claude Code, so it must be \"claude\"";
+      for (const [name, sub] of Object.entries(next.subscriptions)) {
+        if (sub.default_model && sub.models.length && !sub.models.includes(sub.default_model))
+          throw `subscriptions.${name}.default_model: unknown model "${sub.default_model}" for ${name}`;
+      }
+      mockAgentSettings = structuredClone(next);
+      return mockAgentSettings;
+    }
     case "update_status":
       return {
         enabled: false,
@@ -630,7 +643,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       for (const i of issues) if (i.pending_sync) { i.pending_sync = false; i.number = 60; i.key = "#60"; i.url = "https://github.com/you/demo/issues/60"; }
       return { github_repo: "you/demo", pulled_new: 0, pulled_updated: 1, created: [{ id: 5, number: 60, url: "https://github.com/you/demo/issues/60" }], pushed_updated: 0, pushed_comments: 1, errors: [], cursor: null };
     case "agent_start":
-      return { ...agents[0], lane: args.lane, task: args.task, agent: args.agent, running: true };
+      return { ...agents[0], lane: args.lane, task: args.task, agent: args.agent ?? "claude", effort: args.effort ?? null, running: true };
     case "secret_list":
       return secrets.map((s) => ({ ...s, in_scope: args.repo ? s.global || (s.repos ?? []).includes(String(args.repo)) : null }));
     case "secret_set": {
@@ -789,6 +802,29 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
 // Notifications and updates in the browser preview. There's no OS
 // notification here; the update toast can be simulated with
 // `?simulate-update` in the URL or `window.ponsSimulateUpdate("0.2.0")`.
+let mockAgentSettings: AgentSettings = {
+  soft_cap: 0,
+  soft_cap_mode: "warn",
+  orchestrator: { subscription: "claude", model: null, effort: null },
+  subscriptions: {
+    claude: { enabled: true, roles: ["orchestrator", "coordinator", "worker"], models: ["opus", "sonnet", "haiku"], default_model: null, default_effort: null, max_concurrent: 0 },
+    codex: { enabled: true, roles: ["coordinator", "worker"], models: ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"], default_model: null, default_effort: null, max_concurrent: 0 },
+  },
+  presets: {},
+};
+const mockAgentOptions: Omit<AgentOptions, "settings"> = {
+  status: [
+    { name: "claude", installed: true, path: "/usr/local/bin/claude", signed_in: true, auth: "claude.ai", plan: "max", detected_models: [], running: 1, limited: false, limited_at: null },
+    { name: "codex", installed: true, path: "/usr/local/bin/codex", signed_in: true, auth: "ChatGPT", plan: null, detected_models: ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"], running: 0, limited: false, limited_at: null },
+  ],
+  running: 1,
+  global_file: "~/.pons/agents.toml",
+  repo_file: null,
+  efforts: ["low", "medium", "high", "xhigh", "max"],
+  roles: ["orchestrator", "coordinator", "worker"],
+  effort_flags: ["claude: --effort <level>", "codex: -c model_reasoning_effort=\"<level>\""],
+};
+
 const notifySettings: NotifyKindSetting[] = [
   { kind: "agent_finished", enabled: true, description: "An agent finished (exit code and cost)" },
   { kind: "checks_failed", enabled: true, description: "A check failed on a lane" },

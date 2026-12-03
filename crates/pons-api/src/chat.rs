@@ -1486,9 +1486,16 @@ pub(crate) fn claude_args(root: &Path, turn: &RunningTurn) -> Vec<String> {
     args.push(claude_settings(root, &lanes).to_string());
     args.push("--append-system-prompt".into());
     args.push(prompt);
-    if let Some(model) = &turn.model {
+    // The chat's own model wins; otherwise the orchestrator default from the
+    // agent settings (#90), and its effort.
+    let (default_model, effort) = crate::agent_options::orchestrator_default(root);
+    if let Some(model) = turn.model.clone().or(default_model) {
         args.push("--model".into());
-        args.push(model.clone());
+        args.push(model);
+    }
+    if let Some(effort) = effort {
+        args.push("--effort".into());
+        args.push(effort);
     }
     args.push(if turn.resumed {
         "--resume".into()

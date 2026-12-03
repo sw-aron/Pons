@@ -1083,6 +1083,72 @@ granted secret of that name doesn't get through either), unless
 Pons process that starts them (`ponsd`'s for daemon-run turns). `pons secret
 run` and checks are unaffected.
 
+### Agent settings (#90)
+
+The settings say what's **available**; whoever starts an agent (the main
+chat, a coordinator, a person) picks the subscription, model and effort for
+each job. There are no fixed tiers; named presets are optional.
+
+- **File.** `~/.pons/agents.toml` (`$PONS_HOME`), with an optional per-repo
+  override in `<repo>/.pons/agents.toml`. Each layer is merged table by table
+  over the built-in defaults, so a file holds only what it changes. Model and
+  pure logic: `pons_core::agent_settings`; runtime (detection, load,
+  resolver): `pons_api::agent_options`.
+- **Subscriptions.** `claude` (Claude Code, claude.ai login) and `codex`
+  (Codex CLI, ChatGPT login). Each has `enabled`, `roles` (any of
+  `orchestrator`, `coordinator`, `worker`), `models` (empty = any),
+  `default_model`, `default_effort` (unset = the CLI's default) and
+  `max_concurrent` (0 = no limit). Defaults: both enabled; claude may serve
+  every role with `opus`, `sonnet`, `haiku` (Claude Code's aliases, always
+  the latest of each family); codex serves coordinator and worker with
+  `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`.
+- **Orchestrator.** `[orchestrator] subscription/model/effort` is the main
+  chat's default: a turn passes `--model` (unless the chat picked one with
+  `chat send --model`) and `--effort`. The main chat runs Claude Code, so the
+  subscription must be `claude` and allowed the orchestrator role.
+- **Presets.** `[presets.<name>]` with optional `subscription`, `model`,
+  `effort`, `description`; a start naming a preset gets what it doesn't give
+  itself from it.
+- **Effort.** `low`, `medium`, `high`, `xhigh`, `max`. Claude Code takes
+  `--effort <level>`; Codex takes `-c model_reasoning_effort="<level>"` (both
+  accept all five as of Dec 2026). Fix runs and follow-up messages don't pass
+  one.
+- **Resolution.** Every `pons agent start` (CLI, MCP `pons_agent_start`, the
+  app, remote `agent_start`) goes through `resolve_agent(repo, request)`
+  with `subscription` (or the older `agent`), `model`, `effort`, `preset`,
+  `role` (default `worker`). Refused with a clear error: an unknown or
+  disabled subscription, a role it may not serve, a model not in its list,
+  an unknown effort or preset. Omitted model/effort come from the
+  subscription's defaults. Coordinators (#79) and the per-lane queue (#80)
+  call the same resolver with their role.
+- **Balancing.** Without a subscription, Pons picks among the enabled ones
+  allowed the role (and listing the model, if one was given), skipping CLIs
+  not on `PATH`, preferring one that hasn't hit a usage or rate limit in the
+  last 15 minutes (a finished run whose log tail mentions a usage/rate limit
+  or 429), then one under its `max_concurrent`, then the least busy; ties go
+  to claude. The run records `role`, `effort`, `picked` (why) and `warnings`.
+- **Soft cap.** `soft_cap` (0 = off, the default) running agents across Pons;
+  above it a start warns (`soft_cap_mode = "warn"`) or waits 5 s per agent
+  over, up to 30 s (`"slow"`). It never refuses. `max_concurrent` likewise
+  only steers balancing and warns.
+- **Availability.** `pons agent config show` / MCP `pons_agent_options` /
+  remote op `agent_options` return the settings plus, per subscription,
+  whether the CLI is installed, signed in (`claude auth status` JSON;
+  `codex login status`; both local, skipped with `PONS_AGENT_DETECT=off`),
+  the auth method and plan (never the account email), Codex's cached model
+  list, running agents and whether it's rate-limited. The main chat's
+  prompt tells it to read this and choose cheap/fast for lookups and simple
+  edits, the strongest with high effort for hard bugs and architecture.
+- **Changing.** `pons agent config set <key> <value> [--here]` and `unset
+  <key> [--here]` (MCP `pons_agent_config_set` / `_unset`; remote ops
+  `agent_config_set` / `_unset`), dotted keys such as
+  `subscriptions.codex.enabled`, `subscriptions.claude.models`
+  (comma-separated), `orchestrator.effort`, `presets.quick.model`,
+  `soft_cap`; `unset presets.<name>` removes a preset. The merged result is
+  validated before anything is written. Remotely, reading needs `read` and
+  changing needs maintainer (the `land` action). Settings › Agents in the app
+  edits the global file as a whole form.
+
 ## Pons chat (M8)
 
 Each registered repo has one **main chat**: a Claude Code conversation that
@@ -2442,3 +2508,4 @@ browser.
 | 2026-12-02 | Lane agent chats (#67): a follow-up message to a lane agent is a new agent run (kind `followup`) through the normal spawn path with `--resume <session>`, so cost, `agent log/stop`, notifications and main-chat events need nothing new; new Claude Code runs get `--session-id` so the session is known up front. The transcript is a separate store (`~/.pons/agents/chats/`) using the main chat's entry kinds and stream parser rather than generalizing `chat.rs` (kept additive while #68 reworks the main chat's process model), and it's brought up to date by whoever reads it plus a detached worker while messages queue, instead of a daemon runner. The chat is archived when its lane lands or is removed. Lane agents can't message agents at all, which rules out loops. |
 | 2026-12-02 | Repo listings (`pons repos list`, `pons_repos`, the app's sidebar) carry `remote` and `remote_url` (#84): the remote `.pons/config.toml` names, else `origin`, else the first git remote; both absent means the repo is local only. Computed per listing from git config (one `git config --get-regexp`, no network), never stored in `repos.toml`. The sidebar tags each project "remote" or "local" in faint gray, with the URL as the tooltip. |
 | 2026-12-02 | Clone and create (#85): `pons clone` and `pons create` are plain pons-api functions like `repo_add` (no repo exists yet for a `Request` envelope or the daemon), ending in the same in-process init and registration as `pons init`. Clones shell out to `git clone` (credentials, ssh config and protocols as the person's git has them) with prompts disabled, rather than cloning through jj-lib or gix. The CLI's default destination is `./<name>` like git; MCP's is beside the server's directory. |
+| 2026-12-02 | Agent settings (#90): settings list what's available (subscriptions claude/codex, roles, models, defaults, limits) and the orchestrator and coordinators choose model and effort per agent; tiers were dropped for optional presets. One resolver (`pons_api::resolve_agent`) behind every agent start validates and fills defaults, and balances unnamed starts (missing CLI, recent usage-limit failure, `max_concurrent`, then least busy). The soft cap and per-subscription limits never refuse a start. `~/.pons/agents.toml` with a per-repo `.pons/agents.toml` layered over built-in defaults; changes are maintainer-only remotely. Effort maps to Claude Code's `--effort` and Codex's `model_reasoning_effort`. |

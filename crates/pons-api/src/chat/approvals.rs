@@ -509,6 +509,7 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_assets",
     "pons_assets_drift",
     "pons_notify_list",
+    "pons_agent_options",
     "pons_secret_list",
     "pons_daemon_status",
     "pons_remote_status",

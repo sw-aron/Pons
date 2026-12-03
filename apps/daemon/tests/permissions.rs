@@ -324,6 +324,71 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
     assert_eq!(status, 200, "{stopped}");
     assert_eq!(stopped["result"]["running"], false, "{stopped}");
 
+    // Agent settings (#90): anyone with read sees them; changing them needs
+    // maintainer.
+    let (status, options) = c
+        .http(
+            "POST",
+            "/v1/op/agent_options",
+            &viewer,
+            Some(&jwt),
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(status, 200, "{options}");
+    assert_eq!(
+        options["result"]["settings"]["subscriptions"]["claude"]["enabled"], true,
+        "{options}"
+    );
+    let set = json!({ "key": "soft_cap", "value": "4" });
+    for (who, token) in [("viewer", &viewer), ("contrib", &contrib)] {
+        let (status, body) = c
+            .http(
+                "POST",
+                "/v1/op/agent_config_set",
+                token,
+                Some(&jwt),
+                Some(&set),
+            )
+            .await;
+        assert_eq!(status, 403, "{who}: {body}");
+    }
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/agent_config_unset",
+            &contrib,
+            Some(&jwt),
+            Some(&json!({ "key": "soft_cap" })),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/agent_config_set",
+            &maint,
+            Some(&jwt),
+            Some(&set),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["soft_cap"], 4, "{body}");
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/agent_config_set",
+            &maint,
+            Some(&jwt),
+            Some(&json!({ "key": "subscriptions.claude.default_model", "value": "nope" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("unknown model"),
+        "{body}"
+    );
+
     // Maintainer: lands, but can't approve.
     let (status, body) = c
         .rpc(

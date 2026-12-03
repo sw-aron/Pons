@@ -73,3 +73,5 @@
 .switch.on::after { transform: translateX(12px); background: var(--on-acc); }
 .switch:disabled { opacity: 0.5; cursor: default; }
 .card-head .spacer { flex: 1; }
+button.chip { cursor: pointer; }
+button.chip:hover:not(.acc) { color: var(--text); }
