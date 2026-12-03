@@ -143,9 +143,12 @@ a { color: var(--acc-text); text-decoration: none; }
 .repo-row { font-weight: 500; color: var(--text); }
 .lane-row { padding-left: 26px; }
 .side-sub { padding-left: 26px; font-size: 12px; }
+.side-empty { font-size: 12px; min-height: 0; padding-top: 2px; padding-bottom: 2px; }
 /* Tasks and problems (#81): a goal with its status line underneath. */
 .task-row { align-items: flex-start; padding-top: 4px; padding-bottom: 4px; }
-.task-mark { flex: none; width: 10px; height: 18px; display: flex; align-items: center; justify-content: center; font-size: 11px; }
+.task-mark { flex: none; width: 16px; height: 18px; display: flex; align-items: center; justify-content: center; font-size: 11px; }
+.fold-btn { flex: none; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; }
+.fold-btn:hover, .task-mark[title]:hover { color: var(--text); }
 .task-text > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-goal { line-height: 18px; }
 .task-status { font-size: 11px; line-height: 15px; color: var(--text-3); }

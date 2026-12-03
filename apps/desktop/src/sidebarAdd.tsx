@@ -5,6 +5,7 @@
 // pons_create); adding is `pons repos add` (pons_repo_add), or `pons init`
 // when the folder isn't a Pons repo yet.
 
+import { CollapseAllIcon, ExpandAllIcon, PlusIcon } from "./icons";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, cloneDirName, errorText, joinPath } from "./api";
 import { openMenuBelow } from "./contextMenu";
@@ -135,7 +136,7 @@ export function SidebarTopRow(props: {
           aria-label={everyCollapsed ? "Expand all projects" : "Collapse all projects"}
           onClick={() => (everyCollapsed ? collapse.none(repos) : collapse.all(repos))}
         >
-          {everyCollapsed ? "⊞" : "⊟"}
+          {everyCollapsed ? <ExpandAllIcon /> : <CollapseAllIcon />}
         </button>
       )}
       <button
@@ -145,9 +146,7 @@ export function SidebarTopRow(props: {
         aria-haspopup="menu"
         onClick={(e) => openAddMenu(e.currentTarget)}
       >
-        <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden>
-          <path d="M8 2.5v11M2.5 8h11" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-        </svg>
+        <PlusIcon />
       </button>
       {dialog?.kind === "clone" && <CloneDialog onClose={() => setDialog(null)} onDone={added} />}
       {dialog?.kind === "create" && <CreateDialog onClose={() => setDialog(null)} onDone={added} />}

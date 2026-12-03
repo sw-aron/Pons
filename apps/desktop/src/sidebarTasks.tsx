@@ -3,6 +3,7 @@
 // with their current status line underneath. Every row is labelled by its
 // goal; roles only appear in the status line ("coder · running 3m").
 
+import { FoldIcon } from "./icons";
 import type { AgentRun, LaneView, TaskView } from "./api";
 import type { Route } from "./App";
 import { openContextMenu } from "./contextMenu";
@@ -106,7 +107,7 @@ function Mark({ folder, folded, status, onToggle }: { folder: boolean; folded: b
     return (
       <span className="task-mark faint" title={folded ? "Expand" : "Collapse"}
         onClick={(e) => { e.stopPropagation(); onToggle(); }}>
-        {folded ? "▸" : "▾"}
+        <FoldIcon folded={folded} />
       </span>
     );
   }
