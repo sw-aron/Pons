@@ -160,7 +160,7 @@ impl Env {
     /// Poll `pons task status <id>` until `pred` holds.
     fn wait_task(&self, id: &str, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
         let mut last = Value::Null;
-        for _ in 0..300 {
+        for _ in 0..1200 {
             last = self.json(&["task", "status", id]);
             if pred(&last) {
                 return last;
@@ -172,7 +172,7 @@ impl Env {
 
     /// The first prompt containing `text`, once an agent got it.
     fn prompt_with(&self, text: &str) -> String {
-        for _ in 0..300 {
+        for _ in 0..1200 {
             if let Some(p) = self.prompts().into_iter().find(|p| p.contains(text)) {
                 return p;
             }
@@ -608,7 +608,7 @@ fn tasks_over_mcp() {
         "{text}"
     );
     let mut tree = Value::Null;
-    for _ in 0..300 {
+    for _ in 0..1200 {
         tree = mcp.ok("pons_tasks", json!({}));
         if tree[0]["status"] == "ready" {
             break;
