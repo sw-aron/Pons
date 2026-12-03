@@ -1,5 +1,7 @@
 // The repo's main chat (M8, #66): a Claude Code conversation that works only
-// through Pons. History loads with `chat_log {limit}`, then follows with
+// through Pons. Opening it runs `chat_open`, which makes the session if
+// there's none (the agent only starts with the first message, #128) and
+// returns the last entries; then it follows with
 // `chat_log {since, wait_ms}` long-polls; sending, Stop and Reset are
 // `chat_send`, `chat_stop` and `chat_reset` (also MCP tools). The transcript
 // and composer are the shared ChatPanel (lane agents use it too, #67).
@@ -14,6 +16,7 @@ export function ChatTab({ repo, go }: { repo: string; go: Go }) {
   const [generation, setGeneration] = useState(0);
   const source = useMemo<ChatSource>(() => ({
     log: (opts) => api.chatLog(repo, opts),
+    open: (opts) => api.chatOpen(repo, opts),
     send: (text, extras) => api.chatSend(repo, text, extras),
     stop: (clearQueue) => api.chatStop(repo, clearQueue),
     canClearQueue: true,
@@ -52,6 +55,7 @@ export function ChatTab({ repo, go }: { repo: string; go: Go }) {
             and lands them, and starts agents for bigger work. Its actions show up here with links to the lanes and
             landings they touch.
           </p>
+          <p className="muted">The session is open; the agent starts when you send your first message.</p>
         </div>
       }
     />

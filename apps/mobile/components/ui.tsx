@@ -2,7 +2,32 @@ import type { CheckResult, CheckStatus } from "@pons/client";
 import { isAgent, actorLabel, type Actor } from "@pons/client";
 import type { ReactNode } from "react";
 import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
-import { mono, space, useTheme } from "../lib/theme";
+import { mono, space, useTheme, type Theme } from "../lib/theme";
+
+/**
+ * Screen options for one header action on the right. On iOS it's a native bar button item, so
+ * it's sized like the back button: a React view in the iOS 26 glass header gets a grey pill
+ * around clipped text (#128). `primary` is the filled accent button (the screen's main action);
+ * otherwise accent text. Elsewhere it's a HeaderAction.
+ */
+export function headerAction(t: Theme, label: string, onPress: () => void, opts: { primary?: boolean; a11y?: string } = {}) {
+  if (Platform.OS === "ios") {
+    return {
+      unstable_headerRightItems: () => [
+        {
+          type: "button" as const,
+          label,
+          onPress,
+          variant: opts.primary ? ("prominent" as const) : ("plain" as const),
+          tintColor: t.acc,
+          labelStyle: { fontWeight: "600" },
+          accessibilityLabel: opts.a11y ?? label,
+        },
+      ],
+    };
+  }
+  return { headerRight: () => <HeaderAction label={label} onPress={onPress} a11y={opts.a11y} /> };
+}
 
 /** A text action in the header. The web header doesn't pad its right edge. */
 export function HeaderAction({ label, onPress, a11y }: { label: string; onPress: () => void; a11y?: string }) {

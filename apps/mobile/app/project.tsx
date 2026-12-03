@@ -4,7 +4,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { approvalTitle } from "../components/Chat";
 import { Screen } from "../components/Screen";
 import { AgentRow, LaneRow } from "../components/rows";
-import { Card, Chip, Dot, Empty, ErrorBox, HeaderAction, Label, Row, Spinner } from "../components/ui";
+import { Card, Chip, Dot, Empty, ErrorBox, headerAction, Label, Row, Spinner } from "../components/ui";
 import { aboutRepo, usePoll } from "../lib/hooks";
 import { canWrite, useClient, useSession } from "../lib/session";
 import { space, useTheme } from "../lib/theme";
@@ -45,11 +45,9 @@ export default function Project() {
       <Stack.Screen
         options={{
           title: name,
-          headerRight: canWrite(me, demo)
-            ? () => (
-                <HeaderAction label="Start agent" onPress={() => router.push({ pathname: "/start-agent", params: { repo } })} />
-              )
-            : undefined,
+          ...(canWrite(me, demo)
+            ? headerAction(t, "Start agent", () => router.push({ pathname: "/start-agent", params: { repo } }), { primary: true })
+            : {}),
         }}
       />
       {error && <ErrorBox message={error} />}

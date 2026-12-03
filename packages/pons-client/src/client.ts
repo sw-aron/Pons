@@ -8,6 +8,7 @@ import type {
   ChatApproval,
   ChatEnded,
   ChatLog,
+  ChatOpened,
   ChatSent,
   ChatSession,
   ChatSessionView,
@@ -75,6 +76,11 @@ export interface PonsClient {
 
   /** The repo's main chat (M8). */
   chatLog(repo: string, opts?: { since?: number; limit?: number }): Promise<ChatLog>;
+  /**
+   * Open the main chat: the host creates its session if there's none and returns the last
+   * entries. Never starts the agent; the first `chatSend` does (#128).
+   */
+  chatOpen(repo: string, opts?: { limit?: number }): Promise<ChatOpened>;
   chatStatus(repo: string): Promise<ChatStatus>;
   chatSend(repo: string, text: string): Promise<ChatSent>;
   chatStop(repo: string, clearQueue?: boolean): Promise<ChatStatus>;

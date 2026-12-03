@@ -422,6 +422,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | A lane's agent queue | `pons agent queue <lane> [--resume]`, `pons agent unqueue <lane> <id>` | `pons_agent_queue` (`resume`), `pons_agent_unqueue` |
 | Message the repo's main chat | `pons chat send "<message>" [--wait] [--model] [--effort] [--attach <path>…] [--actor]` | `pons_chat_send` (`model`, `effort`, `attachments`, `actor`) |
 | The main chat's transcript | `pons chat log [--since <seq>] [--limit N] [-f]` | `pons_chat_log` (`since`, `limit`, `wait_ms`) |
+| Open the main chat (its session, created if none; the agent waits for the first message) | `pons chat open [--limit N]` | `pons_chat_open` (`limit`) |
 | Main chat state, stop, new session | `pons chat status\|stop [--clear-queue]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`), `pons_chat_reset` |
 | End the chat session (settle lanes, summary, archive) | `pons chat end [--wait]` | `pons_chat_end` |
 | Chat sessions: list, show, delete | `pons chat sessions\|show <id>\|delete <id>` | `pons_chat_sessions`, `pons_chat_show` (`id`), `pons_chat_delete` (`id`) |
@@ -1665,10 +1666,12 @@ running totals.
 **API.** Requests (socket, `/v1/rpc`, in-process): `chat_send {text, from?,
 model?, effort?, attachments?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?}` →
 `{entries, status}` (`wait_ms` ≤ 30000 long-polls for an entry after `since`,
-so clients follow without a stream); `chat_status` → `ChatStatus {repo,
+so clients follow without a stream); `chat_open {limit?}` → `{created,
+entries, status}` (#128: creates the chat's storage and current session if
+missing; never starts the agent); `chat_status` → `ChatStatus {repo,
 running, turn, turn_started_at, queued, queue, session_id, model, turns,
 cost_usd, total_tokens, last_seq, session, session_lanes, ending,
-context_tokens, context_limit, effort}`; `chat_stop {clear_queue?}` and
+context_tokens, context_limit, effort, agent_started}`; `chat_stop {clear_queue?}` and
 `chat_reset` → `ChatStatus`; `chat_end` → `{id?, archived?, status}` (`id` is
 the settle message to follow like a sent one); `chat_sessions` →
 `[ChatSession {id, session_id, started_at, ended_at, ended_by, turns,
@@ -1780,7 +1783,7 @@ else 200k. After a turn that leaves the context at 70% or more, a `notice`
 (once per session) offers to end the session and hand off. Claude Code's own
 auto-compaction stays the safety net.
 
-**Remote permissions.** `chat_log`/`chat_status`/`chat_sessions`/`chat_show`/
+**Remote permissions.** `chat_log`/`chat_open`/`chat_status`/`chat_sessions`/`chat_show`/
 `chat_briefing` are `read`. `chat_send`, `chat_stop`, `chat_reset` and
 `chat_end` are `agent-start`, and `chat_send`/`chat_reset`/`chat_end`
 additionally need what an unscoped agent needs (maintainer), since the chat
@@ -3272,3 +3275,4 @@ because it needs the Rust engine in-process; the phone never runs it.
 | 2026-12-02 | Cloud host on Tailscale (#109): the image ships a pinned, checksum-verified Tailscale and joins the owner's tailnet with userspace networking (no `/dev/net/tun`, no root, same on Fly and Docker), state on the volume so the auth key is needed once; `ponsd` stays on loopback and `tailscale serve --tcp` forwards the tailnet port, rather than #107's `--tailscale` bind, which needs a real tailnet interface. Mode: `PONS_NETWORK`, else tailscale when `TS_AUTHKEY` or saved state exists, else cloudflare (back-compat). Tailscale is the documented default (no domain, no public services); Cloudflare stays an option. Clients accept plain `http://` only for loopback, `*.<tailnet>.ts.net` and Tailscale addresses. Recommended key: one-off, pre-approved, tagged `tag:pons` (tagged nodes don't expire). |
 | 2026-12-02 | Tests never start real agent CLIs (#111): the guard lives in Pons itself, not only in test helpers. With `PONS_TEST_FORBID_REAL_AGENTS` set, every agent spawn (lane agents, the main chat, live chat, `ask`) and detection refuse a resolved `claude`/`codex` whose real path isn't under the temp dir or a `PONS_TEST_AGENT_ROOTS` directory, so a test that forgets its own fake fails loudly instead of spending a real run. A dev-only `pons-testkit` crate gives every spawned `pons`/`ponsd` that flag, an isolated `HOME` and `PONS_HOME`, detection off by default (tests opt in), and failing, logging fakes for `claude`, `codex` and `gh` behind the test's own fakes and ahead of the system PATH. Unset outside tests, the guard costs nothing. |
 | 2026-12-03 | Settings layout (#124): sections are listed once (`apps/desktop/src/views/settingsSections.tsx`) and drive both the sidebar Settings menu (a popover beside the button, shown on hover so it is there before the click; clicking Settings still just opens the page, picking a section opens it scrolled there) and a sticky table of contents on the page that highlights the section in view. Each section is a large title, with its buttons (Save, Test, …) on the right of the title, above a card drawn on the sidebar shade with the stronger border, so cards stand apart from the page in both themes without a third colour. |
+| 2026-12-03 | Opening the main chat opens a session; the agent waits for the first message (#128). A new `chat_open` op (`pons chat open`, `pons_chat_open`) creates the chat's storage and current session if there are none and returns the session's last entries; desktop and phone load the main chat with it, so it's always ready to type into (the phone focuses the composer). The rule "no agent until the first message" lives in the daemon: opening never queues or spawns anything, only `chat_send` does, so opening costs nothing for every client. `ChatStatus.agent_started` says whether the agent has run this session. `chat_open` is a `read` action: it only materializes an empty session, so read-only tokens can still open the chat. Clients fall back to `chat_log` on a host without `chat_open` (the chat was already lazy there). Phone header actions on iOS are native bar button items (`unstable_headerRightItems`) instead of React views, which iOS 26's glass header put in a grey pill with clipped text; the screen's main action (Start agent, New issue) is the filled accent (`prominent`) button, others accent text. |

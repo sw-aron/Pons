@@ -5,7 +5,7 @@
 // and Stop.
 import type { ApprovalStatus, ChatApproval, ChatEntry, ChatStatus } from "@pons/client";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { FlatList, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { FlatList, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { mono, space, useTheme } from "../lib/theme";
 import { Markdown } from "./Markdown";
@@ -210,6 +210,8 @@ export interface ChatViewProps {
   empty?: string;
   /** Prefilled message (e.g. "Work on issue #12"). */
   initialText?: string;
+  /** Focus the composer once loaded when the transcript is empty (a fresh session). */
+  autoFocus?: boolean;
 }
 
 export function ChatView(p: ChatViewProps) {
@@ -222,9 +224,19 @@ export function ChatView(p: ChatViewProps) {
   const [sendError, setSendError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   const atBottom = useRef(true);
+  const input = useRef<TextInputInstance>(null);
+  const focused = useRef(false);
   const pending = useMemo(() => (p.status?.approvals ?? []).filter((a) => a.status === "pending"), [p.status]);
   const items = useMemo(() => chatItems(p.entries, pending), [p.entries, pending]);
   const running = !!p.status?.running;
+
+  // Ready to type: once the status is in, focus an empty session's composer (once).
+  const loaded = !!p.status;
+  useEffect(() => {
+    if (!p.autoFocus || focused.current || !loaded || p.cantSend) return;
+    focused.current = true;
+    if (items.length === 0 || p.initialText) input.current?.focus();
+  }, [p.autoFocus, loaded, p.cantSend, items.length, p.initialText]);
 
   useEffect(() => {
     if (!running) return;
@@ -349,6 +361,7 @@ export function ChatView(p: ChatViewProps) {
         ) : (
           <View style={s.inputRow}>
             <TextInput
+              ref={input}
               style={[s.input, { color: t.text, backgroundColor: t.raised, borderColor: t.border }]}
               placeholder={p.placeholder ?? (running ? (p.status?.live ? "It sees this at its next step" : "Queued until this turn ends") : "Message")}
               placeholderTextColor={t.text3}

@@ -1,11 +1,14 @@
 // The project's main chat: the orchestrator that works only through Pons.
 // Read, send (queued while a turn runs), stop, answer approvals inline, and
 // manage sessions: end with a handoff (the chat writes a summary and notes),
-// start over, or read earlier sessions.
+// start over, or read earlier sessions. Opening it opens the session
+// (`chat_open`, creating one if there's none) with the composer focused; the
+// agent only starts when the first message is sent (#128).
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
+import { useRef } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ChatView } from "../components/Chat";
-import { HeaderAction } from "../components/ui";
+import { headerAction } from "../components/ui";
 import { confirm } from "../lib/confirm";
 import { useFollowChat } from "../lib/chat";
 import { canAdmin, canWrite, useClient, useSession } from "../lib/session";
@@ -18,7 +21,19 @@ export default function MainChat() {
   const { me, demo } = useSession();
   const { repo, draft } = useLocalSearchParams<{ repo: string; draft?: string }>();
   const name = repo.split("/").pop() ?? repo;
-  const chat = useFollowChat(`main:${repo}`, (since) => client.chatLog(repo, since === undefined ? { limit: 300 } : { since }), repo);
+  // The first load opens the session; later ones (even before any entry) only read.
+  const opened = useRef<string | null>(null);
+  const chat = useFollowChat(
+    `main:${repo}`,
+    async (since) => {
+      if (since !== undefined) return client.chatLog(repo, { since });
+      if (opened.current === repo) return client.chatLog(repo, { limit: 300 });
+      const log = await client.chatOpen(repo, { limit: 300 });
+      opened.current = repo;
+      return log;
+    },
+    repo,
+  );
   const st = chat.status;
 
   const menu = async () => {
@@ -35,9 +50,7 @@ export default function MainChat() {
       <Stack.Screen
         options={{
           title: name,
-          headerRight: () => (
-            <HeaderAction label="Sessions" onPress={() => router.push({ pathname: "/sessions", params: { repo } })} />
-          ),
+          ...headerAction(t, "Sessions", () => router.push({ pathname: "/sessions", params: { repo } })),
         }}
       />
       <ChatView
@@ -59,7 +72,8 @@ export default function MainChat() {
           await chat.refresh();
         }}
         initialText={draft}
-        empty="Ask the chat to do something in this project. It works in its own lanes and lands through Pons."
+        autoFocus
+        empty="Ask the chat to do something in this project. It works in its own lanes and lands through Pons. The agent starts when you send your first message."
         header={
           st ? (
             <View style={[s.head, { borderBottomColor: t.border }]}>
@@ -68,6 +82,7 @@ export default function MainChat() {
                 {st.model ? ` · ${st.model}` : ""}
                 {typeof st.session_cost_usd === "number" ? ` · est. $${st.session_cost_usd.toFixed(2)}` : ""}
                 {contextPct !== null ? ` · context ${contextPct}%` : ""}
+                {st.agent_started === false ? " · ready" : ""}
               </Text>
               {canWrite(me, demo) && (
                 <Pressable onPress={() => void menu()} hitSlop={8}>

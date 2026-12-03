@@ -187,6 +187,35 @@ fn kinds(entries: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+/// Opening the chat makes a session ready to type into without running the
+/// agent (#128); the first message starts it.
+#[test]
+fn opening_makes_a_session_but_only_a_message_starts_the_agent() {
+    let env = Env::new();
+    let opened = env.json(&["chat", "open"]);
+    assert_eq!(opened["created"], true);
+    assert_eq!(opened["status"]["session"], 1);
+    assert_eq!(opened["status"]["agent_started"], false);
+    assert_eq!(opened["status"]["running"], false);
+    assert_eq!(opened["status"]["queued"], 0);
+    assert!(opened["entries"].as_array().unwrap().is_empty());
+    // Opening again is a no-op, and still nothing ran.
+    let again = env.json(&["chat", "open"]);
+    assert_eq!(again["created"], false);
+    assert_eq!(again["status"]["session"], 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(env.processes(), 0, "opening must not start claude");
+    let sessions = env.json(&["chat", "sessions"]);
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+
+    let sent = env.json(&["chat", "send", "hello", "--wait"]);
+    assert!(!sent["entries"].as_array().unwrap().is_empty());
+    assert_eq!(env.processes(), 1);
+    let status = env.json(&["chat", "status"]);
+    assert_eq!(status["agent_started"], true);
+    assert_eq!(status["session"], 1);
+}
+
 #[test]
 fn first_turn_starts_a_session_and_the_next_resumes_it() {
     let env = Env::new();

@@ -169,6 +169,14 @@ pub struct ChatLogArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatOpenArgs {
+    /// How many of the session's last entries to return (default 200).
+    pub limit: Option<usize>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatEventsArgs {
     /// The master switch: true lets Pons events wake the chat, false turns them all off.
     pub on: Option<bool>,
@@ -2763,6 +2771,19 @@ It runs as the next turn, queued behind a running one. Returns the message id; f
             },
         )
         .await
+    }
+
+    #[tool(
+        description = "Open the main chat: creates its current session if there isn't one (created=true) and returns the \
+session's last `limit` entries (default 200) and status. Doesn't start the agent or cost anything: Claude Code runs when the \
+first message is sent with pons_chat_send (status.agent_started says whether it has run this session)."
+    )]
+    async fn pons_chat_open(
+        &self,
+        Parameters(args): Parameters<ChatOpenArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::ChatOpen { limit: args.limit })
+            .await
     }
 
     #[tool(

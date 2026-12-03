@@ -65,7 +65,7 @@ pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, 
 pub use chat::approvals::{Approval, ApprovalAnswer, ApprovalRequest, ApprovalStatus};
 pub use chat::{
     AttachmentInput, ChatAttachment, ChatBriefing, ChatEnded, ChatEntry, ChatEntryKind, ChatLog,
-    ChatSendOptions, ChatSent, ChatSession, ChatSessionView, ChatStatus, render_entry,
+    ChatOpened, ChatSendOptions, ChatSent, ChatSession, ChatSessionView, ChatStatus, render_entry,
 };
 pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
 pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
@@ -375,6 +375,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_ms: Option<u64>,
     },
+    /// Open the main chat (#128): create its storage and current session if
+    /// they don't exist yet and return the session's last `limit` entries
+    /// (default 200) with its status. Never starts the agent; the first
+    /// `ChatSend` does, so opening costs nothing.
+    ChatOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
     /// Whether the main chat is running a turn, what's queued, its session
     /// and what it cost so far.
     ChatStatus,
@@ -450,6 +458,7 @@ impl Request {
             self,
             Request::ChatSend { .. }
                 | Request::ChatLog { .. }
+                | Request::ChatOpen { .. }
                 | Request::ChatStatus
                 | Request::ChatStop { .. }
                 | Request::ChatReset
@@ -507,6 +516,12 @@ pub fn execute_chat(
             let _ = ensure_runner(root);
             let wait = wait_ms.map(|ms| std::time::Duration::from_millis(ms.min(CHAT_MAX_WAIT_MS)));
             json(&chat::log(root, since, limit, wait))
+        }
+        Request::ChatOpen { limit } => {
+            let opened = chat::open(root, limit)?;
+            // Picks up work a runner left (never starts a turn by itself).
+            let _ = ensure_runner(root);
+            json(&opened)
         }
         Request::ChatStatus => {
             let _ = ensure_runner(root);
@@ -614,6 +629,7 @@ impl Request {
                     skip: None,
                 }
                 | Request::ChatLog { .. }
+                | Request::ChatOpen { .. }
                 | Request::ChatStatus
                 | Request::ChatSessions
                 | Request::ChatShow { .. }
@@ -710,6 +726,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::Version => json(version_info()),
         request @ (Request::ChatSend { .. }
         | Request::ChatLog { .. }
+        | Request::ChatOpen { .. }
         | Request::ChatStatus
         | Request::ChatStop { .. }
         | Request::ChatReset
@@ -1674,6 +1691,9 @@ mod tests {
         assert_eq!(Request::ChatSessions.action(), Action::Read);
         assert_eq!(Request::ChatShow { id: 1 }.action(), Action::Read);
         assert_eq!(Request::ChatBriefing.action(), Action::Read);
+        // Opening only makes an empty session; readers may open it (#128).
+        assert_eq!(Request::ChatOpen { limit: None }.action(), Action::Read);
+        assert!(Request::ChatOpen { limit: None }.is_chat());
         assert_eq!(
             Request::ChatDelete { id: 1 }.action().min_role(),
             Role::Maintainer

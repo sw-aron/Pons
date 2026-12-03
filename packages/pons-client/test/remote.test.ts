@@ -30,6 +30,20 @@ test("chat requests go to /v1/rpc with the envelope; ops to /v1/op", async () =>
   assert.deepEqual(JSON.parse(String(calls[2].init.body)).params, { id: 4, allow: true });
 });
 
+test("chatOpen falls back to chat_log on a host without chat_open", async () => {
+  const { f, calls } = fakeFetch((_url, init) => {
+    const method = JSON.parse(String(init.body)).method;
+    return method === "chat_open"
+      ? { status: 400, body: { error: "bad request: unknown variant `chat_open`" } }
+      : { status: 200, body: { id: 1, result: { entries: [], status: { repo: "/r" } } } };
+  });
+  const c = remoteClient("https://h.example", "t", { fetch: f });
+  const opened = await c.chatOpen("/r", { limit: 50 });
+  assert.equal(opened.created, false);
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), { id: 1, repo: "/r", method: "chat_open", params: { limit: 50 } });
+  assert.equal(JSON.parse(String(calls[1].init.body)).method, "chat_log");
+});
+
 test("whoami reads the plain reply; errors carry the status", async () => {
   const { f } = fakeFetch((url) =>
     url.endsWith("/v1/whoami")

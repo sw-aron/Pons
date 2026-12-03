@@ -1180,6 +1180,13 @@ enum ChatCommand {
         #[arg(long, short)]
         follow: bool,
     },
+    /// Open the chat: create its current session if there isn't one and show
+    /// it. Doesn't start the agent; the first message does (no cost).
+    Open {
+        /// How many of the session's last entries to show.
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
     /// Whether a turn is running, what's queued, the session, its context use
     /// and the estimated API-equivalent cost.
     Status,
@@ -5273,6 +5280,25 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             let last = log.status.last_seq.max(since.unwrap_or(0));
             follow_chat(cwd, out, last, None).await.map(|_| ())
         }
+        ChatCommand::Open { limit } => {
+            let opened: pons_api::ChatOpened =
+                call(cwd, Request::ChatOpen { limit: Some(limit) }).await?;
+            out.print(&opened, || {
+                let text = render_chat(&opened.entries);
+                let head = format!(
+                    "{} session {}.",
+                    if opened.created { "Started" } else { "Opened" },
+                    opened.status.session
+                );
+                if text.is_empty() {
+                    format!(
+                        "{head} The agent starts when you send the first message: `pons chat send \"...\"`."
+                    )
+                } else {
+                    format!("{head}\n{text}")
+                }
+            })
+        }
         ChatCommand::Status => {
             let status: pons_api::ChatStatus = call(cwd, Request::ChatStatus).await?;
             out.print(&status, || {
@@ -5776,6 +5802,7 @@ mod tests {
             ("agent worker", ""),
             ("chat send", "pons_chat_send"),
             ("chat log", "pons_chat_log"),
+            ("chat open", "pons_chat_open"),
             ("chat status", "pons_chat_status"),
             ("chat stop", "pons_chat_stop"),
             ("chat reset", "pons_chat_reset"),

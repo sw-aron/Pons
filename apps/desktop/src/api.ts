@@ -893,6 +893,8 @@ export interface ChatStatus {
   live?: boolean;
   /** Approvals waiting for a person. */
   approvals?: ChatApproval[];
+  /** Whether the agent has run in this session; false for one only opened (#128). */
+  agent_started?: boolean;
 }
 interface ChatEntryBase {
   seq: number;
@@ -924,6 +926,10 @@ export type ChatEntry = ChatEntryBase & (
 export interface ChatLog {
   entries: ChatEntry[];
   status: ChatStatus;
+}
+/** `chat_open` (#128): the current session, created if there was none. */
+export interface ChatOpened extends ChatLog {
+  created: boolean;
 }
 export interface ChatSent {
   id: number;
@@ -1161,6 +1167,17 @@ export const api = {
       ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
       ...(opts.waitMs !== undefined ? { wait_ms: opts.waitMs } : {}),
     }),
+  /** Opens the chat's session (creating it if needed) without starting the agent (#128). */
+  chatOpen: async (repo: string, opts: { limit?: number } = {}): Promise<ChatOpened> => {
+    const params = opts.limit !== undefined ? { limit: opts.limit } : {};
+    try {
+      return await request<ChatOpened>(repo, "chat_open", params);
+    } catch (err) {
+      // A daemon older than #128 has no chat_open; its chat was lazy anyway.
+      if (!/unknown variant/i.test(errorText(err))) throw err;
+      return { ...(await request<ChatLog>(repo, "chat_log", params)), created: false };
+    }
+  },
   chatStatus: (repo: string) => request<ChatStatus>(repo, "chat_status"),
   chatSend: (repo: string, text: string, extras: SendExtras = {}) =>
     request<ChatSent>(repo, "chat_send", {

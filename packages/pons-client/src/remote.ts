@@ -8,6 +8,7 @@ import type {
   ChatApproval,
   ChatEnded,
   ChatLog,
+  ChatOpened,
   ChatSent,
   ChatSession,
   ChatSessionView,
@@ -139,6 +140,16 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     agentSend: (repo, lane, text) => op<AgentSent>("agent_send", { repo, lane, message: text, from: actor }),
 
     chatLog: (repo, opts = {}) => request<ChatLog>(repo, "chat_log", defined({ since: opts.since, limit: opts.limit })),
+    chatOpen: async (repo, opts = {}) => {
+      try {
+        return await request<ChatOpened>(repo, "chat_open", defined({ limit: opts.limit }));
+      } catch (e) {
+        // A host older than #128 has no chat_open; its chat was lazy anyway.
+        if (!(e instanceof RemoteError) || !/unknown variant/i.test(e.message)) throw e;
+        const log = await request<ChatLog>(repo, "chat_log", defined({ limit: opts.limit }));
+        return { ...log, created: false };
+      }
+    },
     chatStatus: (repo) => request<ChatStatus>(repo, "chat_status"),
     chatSend: (repo, text) => request<ChatSent>(repo, "chat_send", { text, from: actor }),
     chatStop: (repo, clearQueue = false) => request<ChatStatus>(repo, "chat_stop", clearQueue ? { clear_queue: true } : {}),

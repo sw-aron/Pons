@@ -1169,6 +1169,7 @@ function chatStatusMock() {
     last_seq: chatMock.entries.at(-1)?.seq ?? 0,
     context_tokens: chatMock.turns ? 38_000 + chatMock.turns * 3000 : null,
     context_limit: 200_000,
+    agent_started: chatMock.turns > 0 || !!chatMock.running,
   };
 }
 function sampleTurn(turn: number, messages: number[], t0: number, slug: string, live: boolean) {
@@ -1224,6 +1225,10 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
   switch (method) {
     case "chat_status":
       return chatStatusMock();
+    case "chat_open": {
+      const limit = typeof p.limit === "number" ? p.limit : 200;
+      return { created: false, entries: chatMock.entries.slice(-limit), status: chatStatusMock() };
+    }
     case "chat_log": {
       const since = typeof p.since === "number" ? p.since : null;
       const pick = () => {

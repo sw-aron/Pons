@@ -364,6 +364,8 @@ export interface ChatStatus {
   session?: number;
   session_turns?: number;
   session_cost_usd?: number;
+  /** Whether the agent has run in this session; false for one only opened (#128). */
+  agent_started?: boolean;
 }
 interface ChatEntryBase {
   seq: number;
@@ -408,6 +410,10 @@ export type ChatEntry = ChatEntryBase &
 export interface ChatLog {
   entries: ChatEntry[];
   status: ChatStatus;
+}
+/** `chat_open` (#128): the current session, created if there was none. */
+export interface ChatOpened extends ChatLog {
+  created: boolean;
 }
 export interface ChatSent {
   id: number;
