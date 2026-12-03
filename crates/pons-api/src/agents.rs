@@ -80,6 +80,20 @@ pub struct AgentRun {
     /// (`--resume`, a follow-up message; see `agent_chat`). None for codex.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// The effort level it was started with (`--effort` for claude,
+    /// `model_reasoning_effort` for codex); None is the CLI's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// orchestrator, coordinator or worker (see agent settings, #90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// How the subscription was picked, when Pons picked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<String>,
+    /// Warnings from the agent settings when it started (soft cap, a
+    /// subscription at its limit).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 fn task_kind() -> String {
@@ -201,7 +215,7 @@ pub async fn agent_start_scoped(
             model: model.map(str::to_owned),
             scope: scope.to_vec(),
             exclusive,
-            issue: None,
+            ..Default::default()
         },
     )
     .await
@@ -213,7 +227,10 @@ pub struct AgentStartOptions {
     pub lane: String,
     /// What the agent should do. May be empty with `issue`: the issue is the task.
     pub task: String,
+    /// The subscription: "claude" or "codex". Empty: use `subscription`, or
+    /// let the agent settings pick (balancing across the allowed ones).
     pub agent: String,
+    /// Model; omitted: the subscription's default from the agent settings.
     pub model: Option<String>,
     pub scope: Vec<String>,
     pub exclusive: bool,
@@ -221,6 +238,46 @@ pub struct AgentStartOptions {
     /// its title is the intent when there's no task, and the agent's prompt
     /// gets the issue's title and body.
     pub issue: Option<String>,
+    /// Same as `agent` (the name agent settings use); give one or the other.
+    #[serde(default)]
+    pub subscription: Option<String>,
+    /// low, medium, high, xhigh or max; omitted: the subscription's default.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// A named preset from the agent settings (fills what's not given).
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// orchestrator, coordinator or worker (default worker).
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+impl AgentStartOptions {
+    /// The settings request for this start; refuses `agent` and
+    /// `subscription` naming different subscriptions.
+    pub fn request(&self) -> Result<crate::agent_options::AgentRequest, String> {
+        let agent = Some(self.agent.trim().to_owned()).filter(|a| !a.is_empty());
+        let sub = self
+            .subscription
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let (Some(a), Some(s)) = (&agent, &sub)
+            && a != s
+        {
+            return Err(format!(
+                "agent {a:?} and subscription {s:?} disagree; give one of them"
+            ));
+        }
+        Ok(crate::agent_options::AgentRequest {
+            subscription: agent.or(sub),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            preset: self.preset.clone(),
+            role: self.role.clone(),
+        })
+    }
 }
 
 /// [`agent_start_scoped`], optionally from an issue.
@@ -238,7 +295,20 @@ pub async fn agent_start_with(
     if task.is_empty() && issue.is_none() {
         return Err("give the agent a task (or an issue to work on)".into());
     }
-    check_agent(&options.agent)?;
+    // Agent settings (#90): fill in subscription, model and effort, check
+    // them, and balance when no subscription was named.
+    let choice = crate::agent_options::resolve_agent(Some(repo), &options.request()?)?;
+    check_agent(&choice.subscription)?;
+    if choice.delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(choice.delay_ms)).await;
+    }
+    let options = &AgentStartOptions {
+        agent: choice.subscription.clone(),
+        model: choice.model.clone(),
+        effort: choice.effort.clone(),
+        role: Some(choice.role.clone()),
+        ..options.clone()
+    };
     let lane = options.lane.as_str();
     let model = options.model.as_deref();
     let intent = match &issue {
@@ -274,8 +344,19 @@ pub async fn agent_start_with(
             agent: options.agent.clone(),
             model: model.map(str::to_owned),
             kind: "task".to_owned(),
+            effort: options.effort.clone(),
         },
     )?;
+    let run = AgentRun {
+        role: Some(choice.role.clone()),
+        picked: (choice.reason != "requested").then(|| choice.reason.clone()),
+        warnings: choice.warnings.clone(),
+        ..run
+    };
+    if run.role.is_some() || run.picked.is_some() || !run.warnings.is_empty() {
+        let state = agents_dir().join(format!("{}.json", key(&run.repo, &run.lane)));
+        write_state(&state, &run)?;
+    }
     // A new agent in the lane starts a new chat (an older one, from a lane
     // of the same name, moves to history).
     crate::agent_chat::started(&run, &body, true);
@@ -309,6 +390,8 @@ pub(crate) struct SpawnSpec {
     pub agent: String,
     pub model: Option<String>,
     pub kind: String,
+    /// Effort level (see `agent_options::effort_args`); None: the CLI's default.
+    pub effort: Option<String>,
 }
 
 /// Start an agent in an existing lane, in the background.
@@ -438,6 +521,9 @@ pub(crate) fn spawn_with(
         );
         argv.push(m.to_owned());
     }
+    if let Some(e) = spec.effort.as_deref() {
+        argv.extend(crate::agent_options::effort_args(&spec.agent, e));
+    }
     // Claude Code: start a known session (so follow-ups can resume it at
     // once), or resume one for a follow-up.
     let session_id = match (spec.agent.as_str(), resume) {
@@ -542,6 +628,10 @@ pub(crate) fn spawn_with(
         secrets: injection.refs(),
         scrubbed: false,
         session_id,
+        effort: spec.effort,
+        role: None,
+        picked: None,
+        warnings: Vec::new(),
     };
     write_state(&dir.join(format!("{key}.json")), &run)?;
     Ok(run)

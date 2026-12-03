@@ -11,6 +11,7 @@
 //! [`Envelope`]; each line back is a [`Reply`] with the same `id`.
 
 mod agent_chat;
+mod agent_options;
 mod agents;
 mod ask;
 pub mod chat;
@@ -34,6 +35,12 @@ pub use new_repo::{clone_dir_name, repo_clone, repo_create};
 pub use agent_chat::{
     AGENT_CHAT_MAX_WAIT_MS, AgentChatArchived, AgentChatLog, AgentChatStatus, AgentSendOptions,
     AgentSent, agent_chat_dir, agent_chat_drain, agent_chat_log, agent_chat_status, agent_send,
+};
+pub use agent_options::{
+    AgentChoice, AgentOptions, AgentRequest, AgentSettings, LIMIT_BACKOFF_SECS, Load, Preset,
+    Subscription, SubscriptionStatus, agent_config_save, agent_config_set, agent_config_unset,
+    agent_options, agent_settings, current_load, detect as detect_subscriptions, hit_limit,
+    orchestrator_default, resolve_agent,
 };
 pub use agents::{
     AgentLog, AgentRun, AgentStartOptions, agent_list, agent_log, agent_start, agent_start_scoped,

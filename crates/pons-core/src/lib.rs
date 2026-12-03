@@ -4,6 +4,7 @@
 //! is the engine's job (`pons-engine`). It owns what makes Pons different from
 //! git: who made a change, why, in which lane, and what happened to it.
 
+pub mod agent_settings;
 pub mod assets;
 pub mod broker;
 pub mod config;

@@ -13,6 +13,7 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
   const [name, setName] = useState("");
   const [agent, setAgent] = useState("claude");
   const [model, setModel] = useState("");
+  const [effort, setEffort] = useState("");
   const [issue, setIssue] = useState(initialIssue ?? "");
   const [scope, setScope] = useState("");
   const [exclusive, setExclusive] = useState(false);
@@ -27,7 +28,7 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
         throw who === "agent" ? "Describe the task for the agent, or pick an issue." : "Describe what this change is for, or pick an issue.";
       const opts = { scope: splitList(scope), exclusive: exclusive && splitList(scope).length > 0, issue: issue || null };
       if (who === "agent") {
-        await api.agentStart(repo, lane, task.trim(), agent, model.trim() || null, opts);
+        await api.agentStart(repo, lane, task.trim(), agent || null, model.trim() || null, { ...opts, effort: effort || null });
         onAgentsChanged();
       } else {
         await api.laneNew(repo, lane, task.trim(), opts);
@@ -110,6 +111,7 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
                     <label className="field" style={{ width: 130 }}>
                       <span>Agent</span>
                       <select className="select" value={agent} onChange={(e) => setAgent(e.target.value)}>
+                        <option value="">Auto (balance)</option>
                         <option value="claude">Claude Code</option>
                         <option value="codex">Codex</option>
                       </select>
@@ -117,6 +119,13 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
                     <label className="field grow">
                       <span>Model <span className="faint">(optional)</span></span>
                       <input className="input" value={model} onChange={(e) => setModel(e.target.value)} placeholder="default" />
+                    </label>
+                    <label className="field" style={{ width: 110 }}>
+                      <span>Effort</span>
+                      <select className="select" value={effort} onChange={(e) => setEffort(e.target.value)}>
+                        <option value="">Default</option>
+                        {["low", "medium", "high", "xhigh", "max"].map((e) => <option key={e} value={e}>{e}</option>)}
+                      </select>
                     </label>
                   </>
                 )}

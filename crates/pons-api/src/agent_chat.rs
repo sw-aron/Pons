@@ -651,6 +651,7 @@ async fn advance(root: &Path, dir: &Path, lane: &str) -> Result<Option<AgentRun>
             agent: c.state.agent.clone(),
             model: c.state.model.clone(),
             kind: FOLLOWUP_KIND.to_owned(),
+            effort: None,
         };
         match agents::spawn_with(&view, &[], spec, Some(&session)) {
             Ok(run) => {

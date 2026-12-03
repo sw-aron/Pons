@@ -440,6 +440,60 @@ export interface AgentRun {
   secrets?: { name: string; version: number }[];
   /** The Claude Code session it started or resumed (#67). */
   session_id?: string | null;
+  /** Effort level it started with (#90). */
+  effort?: string | null;
+  role?: string | null;
+  /** How Pons picked the subscription, when it did. */
+  picked?: string | null;
+  warnings?: string[];
+}
+
+// Agent settings (#90): ~/.pons/agents.toml; also `pons agent config` and
+// the pons_agent_options / pons_agent_config_* MCP tools.
+export type SubscriptionName = "claude" | "codex";
+export type AgentRole = "orchestrator" | "coordinator" | "worker";
+export interface AgentSubscription {
+  enabled: boolean;
+  roles: AgentRole[];
+  models: string[];
+  default_model?: string | null;
+  default_effort?: string | null;
+  max_concurrent: number;
+}
+export interface AgentPreset {
+  subscription?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  description?: string | null;
+}
+export interface AgentSettings {
+  soft_cap: number;
+  soft_cap_mode: "warn" | "slow";
+  orchestrator: { subscription: string; model?: string | null; effort?: string | null };
+  subscriptions: Record<string, AgentSubscription>;
+  presets: Record<string, AgentPreset>;
+}
+export interface SubscriptionStatus {
+  name: string;
+  installed: boolean;
+  path: string | null;
+  signed_in: boolean | null;
+  auth: string | null;
+  plan: string | null;
+  detected_models: string[];
+  running: number;
+  limited: boolean;
+  limited_at: number | null;
+}
+export interface AgentOptions {
+  settings: AgentSettings;
+  status: SubscriptionStatus[];
+  running: number;
+  global_file: string;
+  repo_file: string | null;
+  efforts: string[];
+  roles: AgentRole[];
+  effort_flags: string[];
 }
 export interface AgentLog extends AgentRun {
   output: string;
@@ -799,12 +853,17 @@ export const api = {
     call<TestedLanding>("land_tested", { repo, lane, allow_secrets: allowSecrets }),
 
   agents: (repo: string | null) => call<AgentRun[]>("agents", { repo }),
-  agentStart: (repo: string, lane: string, task: string, agent: string, model: string | null,
-    opts: { scope?: string[]; exclusive?: boolean; issue?: string | null } = {}) =>
+  /** `agent` null lets the agent settings pick the subscription (#90). */
+  agentStart: (repo: string, lane: string, task: string, agent: string | null, model: string | null,
+    opts: { scope?: string[]; exclusive?: boolean; issue?: string | null; effort?: string | null; preset?: string | null } = {}) =>
     call<AgentRun>("agent_start", {
       repo, lane, task, agent, model, scope: opts.scope ?? [], exclusive: opts.exclusive ?? false, issue: opts.issue ?? null,
+      effort: opts.effort ?? null, preset: opts.preset ?? null,
     }),
   agentLog: (repo: string, lane: string) => call<AgentLog>("agent_log", { repo, lane }),
+  agentOptions: () => call<AgentOptions>("agent_options"),
+  /** Saves the whole Settings › Agents form (validated by the backend). */
+  agentConfigSave: (settings: AgentSettings) => call<AgentSettings>("agent_config_save", { settings }),
   agentStop: (repo: string, lane: string) => call<AgentRun>("agent_stop", { repo, lane }),
   // A lane agent's chat (#67); also MCP tools (pons_agent_send, pons_agent_chat_log).
   agentChatLog: (repo: string, lane: string, opts: { since?: number; limit?: number; waitMs?: number } = {}) =>

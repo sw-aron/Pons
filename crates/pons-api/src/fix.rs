@@ -115,6 +115,7 @@ pub async fn fix_lane(
             agent,
             model,
             kind: "fix".to_owned(),
+            effort: None,
         },
     )
     .await?;

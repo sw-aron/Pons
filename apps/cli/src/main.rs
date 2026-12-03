@@ -777,11 +777,23 @@ enum AgentCommand {
         /// and body, and without --task its title is the lane's intent.
         #[arg(long, value_name = "ISSUE")]
         issue: Option<String>,
-        /// "claude" or "codex".
-        #[arg(long, default_value = "claude")]
-        agent: String,
+        /// The subscription: "claude" or "codex". Omitted: Pons picks among
+        /// the allowed ones (the least busy; see `pons agent config show`).
+        #[arg(long, visible_alias = "subscription")]
+        agent: Option<String>,
+        /// Model (one of the subscription's models; default: its default).
         #[arg(long)]
         model: Option<String>,
+        /// Effort: low, medium, high, xhigh or max (default: the
+        /// subscription's default).
+        #[arg(long)]
+        effort: Option<String>,
+        /// A named preset from the agent settings (fills what's not given).
+        #[arg(long)]
+        preset: Option<String>,
+        /// orchestrator, coordinator or worker (default worker).
+        #[arg(long)]
+        role: Option<String>,
         /// Limit the agent's lane to paths matching this glob (repeatable).
         #[arg(long, value_name = "GLOB")]
         scope: Vec<String>,
@@ -789,6 +801,11 @@ enum AgentCommand {
         #[arg(long, requires = "scope")]
         exclusive: bool,
     },
+    /// Agent settings: which subscriptions (claude, codex) agents may run on,
+    /// for which roles, with which models, defaults and limits
+    /// (~/.pons/agents.toml, per-repo override in .pons/agents.toml).
+    #[command(subcommand)]
+    Config(AgentConfigCommand),
     /// List agents started in this repo (or everywhere with --all).
     List {
         #[arg(long)]
@@ -834,6 +851,30 @@ enum AgentCommand {
     /// background by `pons agent send`).
     #[command(hide = true)]
     Worker { lane: String },
+}
+
+#[derive(Subcommand)]
+enum AgentConfigCommand {
+    /// The settings in effect and each subscription's state (installed,
+    /// signed in, running agents, rate-limited).
+    Show,
+    /// Set one key, e.g. `subscriptions.codex.enabled false`,
+    /// `subscriptions.claude.models opus,sonnet,haiku`, `orchestrator.model
+    /// opus`, `presets.quick.effort low`, `soft_cap 8`.
+    Set {
+        key: String,
+        value: String,
+        /// Only this repo's override (.pons/agents.toml).
+        #[arg(long)]
+        here: bool,
+    },
+    /// Remove a key (back to the default); `presets.<name>` removes a preset.
+    Unset {
+        key: String,
+        /// Only this repo's override (.pons/agents.toml).
+        #[arg(long)]
+        here: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1751,6 +1792,9 @@ async fn run(cli: Cli) -> Result<()> {
             issue,
             agent,
             model,
+            effort,
+            preset,
+            role,
             scope,
             exclusive,
         }) => {
@@ -1759,21 +1803,56 @@ async fn run(cli: Cli) -> Result<()> {
                 &pons_api::AgentStartOptions {
                     lane,
                     task: task.unwrap_or_default(),
-                    agent,
+                    agent: agent.unwrap_or_default(),
                     model,
                     scope,
                     exclusive,
                     issue,
+                    subscription: None,
+                    effort,
+                    preset,
+                    role,
                 },
             )
             .await
             .map_err(|e| anyhow!(e))?;
             out.print(&run, || {
-                format!(
-                    "Started {} in lane {} (pid {})\n  watch: pons agent log {}\n  then:  pons review {}",
-                    run.agent, run.lane, run.pid, run.lane, run.lane
-                )
+                let mut what = run.agent.clone();
+                if let Some(m) = &run.model {
+                    what.push_str(&format!(" ({m}"));
+                    if let Some(e) = &run.effort {
+                        what.push_str(&format!(", {e} effort"));
+                    }
+                    what.push(')');
+                } else if let Some(e) = &run.effort {
+                    what.push_str(&format!(" ({e} effort)"));
+                }
+                let mut text = format!(
+                    "Started {what} in lane {} (pid {})\n  watch: pons agent log {}\n  then:  pons review {}",
+                    run.lane, run.pid, run.lane, run.lane
+                );
+                if let Some(p) = &run.picked {
+                    text.push_str(&format!("\n  picked: {p}"));
+                }
+                for w in &run.warnings {
+                    text.push_str(&format!("\n  warning: {w}"));
+                }
+                text
             })
+        }
+        Command::Agent(AgentCommand::Config(AgentConfigCommand::Show)) => {
+            let options = pons_api::agent_options(Some(&cwd)).map_err(|e| anyhow!(e))?;
+            out.print(&options, || render_agent_options(&options))
+        }
+        Command::Agent(AgentCommand::Config(AgentConfigCommand::Set { key, value, here })) => {
+            let settings = pons_api::agent_config_set(here.then_some(cwd.as_path()), &key, &value)
+                .map_err(|e| anyhow!(e))?;
+            out.print(&settings, || format!("Set {key} = {value}"))
+        }
+        Command::Agent(AgentCommand::Config(AgentConfigCommand::Unset { key, here })) => {
+            let settings = pons_api::agent_config_unset(here.then_some(cwd.as_path()), &key)
+                .map_err(|e| anyhow!(e))?;
+            out.print(&settings, || format!("Unset {key}"))
         }
         Command::Agent(AgentCommand::List { all }) => {
             let runs = pons_api::agent_list(if all { None } else { Some(&cwd) })
@@ -3923,6 +4002,93 @@ fn render_ask(a: &pons_api::AskOutcome) -> String {
     out.trim_end().to_owned()
 }
 
+fn render_agent_options(o: &pons_api::AgentOptions) -> String {
+    let s = &o.settings;
+    let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "CLI default".to_owned());
+    let mut out = String::new();
+    for (name, sub) in &s.subscriptions {
+        let st = o.status.iter().find(|st| &st.name == name);
+        let state = match st {
+            None => String::new(),
+            Some(st) if !st.installed => "not installed".to_owned(),
+            Some(st) => {
+                let mut parts = vec![match st.signed_in {
+                    Some(true) => format!(
+                        "signed in{}",
+                        st.auth
+                            .as_ref()
+                            .map(|a| format!(" ({a})"))
+                            .unwrap_or_default()
+                    ),
+                    Some(false) => "not signed in".to_owned(),
+                    None => "installed".to_owned(),
+                }];
+                if let Some(p) = &st.plan {
+                    parts.push(format!("plan {p}"));
+                }
+                parts.push(format!("{} running", st.running));
+                if st.limited {
+                    parts.push("recently rate-limited".to_owned());
+                }
+                parts.join(", ")
+            }
+        };
+        out.push_str(&format!(
+            "{name}: {} — {state}\n  roles: {}\n  models: {}\n  default: {}, {} effort{}\n",
+            if sub.enabled { "enabled" } else { "disabled" },
+            sub.roles.join(", "),
+            if sub.models.is_empty() {
+                "any".to_owned()
+            } else {
+                sub.models.join(", ")
+            },
+            opt(&sub.default_model),
+            opt(&sub.default_effort),
+            if sub.max_concurrent > 0 {
+                format!(", max {} at once", sub.max_concurrent)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    out.push_str(&format!(
+        "orchestrator (main chat): {} {}, {} effort\n",
+        s.orchestrator.subscription,
+        opt(&s.orchestrator.model),
+        opt(&s.orchestrator.effort)
+    ));
+    out.push_str(&if s.soft_cap > 0 {
+        format!(
+            "soft cap: {} running agents ({}); {} running now\n",
+            s.soft_cap, s.soft_cap_mode, o.running
+        )
+    } else {
+        format!("soft cap: off; {} running now\n", o.running)
+    });
+    if s.presets.is_empty() {
+        out.push_str("presets: none\n");
+    } else {
+        out.push_str("presets:\n");
+        for (name, p) in &s.presets {
+            out.push_str(&format!(
+                "  {name}: {} {} {}{}\n",
+                p.subscription.as_deref().unwrap_or("any"),
+                p.model.as_deref().unwrap_or("default model"),
+                p.effort.as_deref().unwrap_or("default effort"),
+                p.description
+                    .as_ref()
+                    .map(|d| format!(" — {d}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    out.push_str(&format!("file: {}", o.global_file));
+    if let Some(f) = &o.repo_file {
+        out.push_str(&format!(" (repo override: {f})"));
+    }
+    out
+}
+
 fn render_notify(kinds: &[pons_core::notify::KindSetting]) -> String {
     kinds
         .iter()
@@ -4474,6 +4640,9 @@ mod tests {
             ("agent stop", "pons_agent_stop"),
             ("agent send", "pons_agent_send"),
             ("agent chat-log", "pons_agent_chat_log"),
+            ("agent config show", "pons_agent_options"),
+            ("agent config set", "pons_agent_config_set"),
+            ("agent config unset", "pons_agent_config_unset"),
             // Internal: the background runner `pons agent send` starts.
             ("agent worker", ""),
             ("chat send", "pons_chat_send"),
