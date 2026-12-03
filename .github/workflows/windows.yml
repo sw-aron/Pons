@@ -1,0 +1,48 @@
+name: Windows
+
+# Builds and tests Pons on Windows on the owner's laptop (self-hosted runner,
+# label pons-windows). The runner's job-start guard refuses anything not
+# started by the owner's accounts on sw-aron/Pons. Until ponsd builds on
+# Windows (#150) this runs on demand and on main only, not on PRs, and isn't
+# a required check; #150 turns it on for pull requests.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check (windows)
+    if: github.repository == 'sw-aron/Pons' && contains(fromJSON('["sw-aron","aronNormal"]'), github.actor)
+    runs-on: [self-hosted, pons-windows]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        shell: powershell
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $home_ = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+            Invoke-WebRequest -UseBasicParsing https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe -OutFile rustup-init.exe
+            .\rustup-init.exe -y --no-modify-path --default-toolchain none
+            Remove-Item rustup-init.exe
+            "$home_\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+            $env:Path = "$home_\bin;$env:Path"
+          }
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { rustup toolchain install }
+
+      - name: Build
+        shell: powershell
+        run: cargo build --workspace --all-targets
+
+      - name: Test
+        shell: powershell
+        run: cargo test --workspace
