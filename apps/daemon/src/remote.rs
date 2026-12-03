@@ -11,7 +11,9 @@
 //!   `land_tested`, `agent_start`, `agent_stop`, the agent-chat ops
 //!   `agent_send` and `agent_chat_log` (#67), the change-set ops
 //!   `sets`, `set_status`, `set_land`, and the lane-preview ops `previews`,
-//!   `preview_status`, `preview_logs`, `preview_start`, `preview_stop`);
+//!   `preview_status`, `preview_logs`, `preview_start`, `preview_stop`,
+//!   and the git-account ops `accounts` (read), `account_default` and
+//!   `account_remove` (owner, like secrets; never tokens; #97));
 //!   reply `{"result"}` or `{"error"}`.
 //! - `GET /v1/events`: Server-Sent Events, one `data:` line per event.
 //! - `GET /v1/whoami`: the calling token, principal, role and scope.
@@ -551,6 +553,11 @@ fn op_action(name: &str) -> Option<Action> {
         "preview_stop" => Some(Action::Write),
         // Agent settings decide what agents run on and cost: maintainer.
         "agent_config_set" | "agent_config_unset" => Some(Action::Land),
+        // Git accounts hold credentials: listing them (never tokens) is a
+        // read, managing them is an owner's, like secrets. Assigning one to
+        // a repo is the `Account` request (settings, also owner).
+        "accounts" => Some(Action::Read),
+        "account_default" | "account_remove" => Some(Action::Secrets),
         _ => None,
     }
 }
@@ -577,6 +584,18 @@ fn authorize(
     } else {
         Err(error(StatusCode::FORBIDDEN, &decision.refusal()))
     }
+}
+
+#[derive(Deserialize)]
+struct AccountDefaultArgs {
+    /// `None` clears the default.
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AccountIdArgs {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -709,6 +728,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpResponse> {
     Ok(match name {
         "repos" => to_json(pons_api::repos()),
+        "accounts" => to_json(pons_api::account_list()),
+        "account_default" => {
+            let a: AccountDefaultArgs = args(value)?;
+            to_json(
+                pons_api::account_default(a.id.as_deref())
+                    .map(|default| json!({ "default": default })),
+            )
+        }
+        "account_remove" => {
+            let a: AccountIdArgs = args(value)?;
+            to_json(pons_api::account_remove(&a.id).map(|removed| json!({ "removed": removed })))
+        }
         "agents" => {
             let a: AgentsArgs = args(value)?;
             let root = a.repo.as_deref().map(registered).transpose()?;
@@ -923,5 +954,51 @@ mod tests {
         assert_eq!(op_action("agent_config_set"), Some(Action::Land));
         assert_eq!(op_action("agent_config_unset"), Some(Action::Land));
         assert_eq!(op_action("rm_rf"), None);
+        assert_eq!(op_action("accounts"), Some(Action::Read));
+        assert_eq!(op_action("account_remove"), Some(Action::Secrets));
+        assert_eq!(op_action("account_default"), Some(Action::Secrets));
+    }
+
+    /// A read-scoped or viewer caller can list git accounts but gets a 403
+    /// managing them or assigning one to a repo; an owner can.
+    #[test]
+    fn git_accounts_need_owner_to_manage() {
+        use pons_core::permissions::{Permissions, Principal};
+        use pons_core::remote::Scope;
+        let perms: Permissions =
+            toml::from_str("[users]\nphone = \"viewer\"\nlaptop = \"owner\"\n").unwrap();
+        let phone = Principal::Token("phone".into());
+        let laptop = Principal::Token("laptop".into());
+        let decide = |who: &Principal, scope: Scope, action: Action| {
+            perms.decide(who, Some(scope), None, action).allowed
+        };
+        let assign = pons_api::Request::Account {
+            set: Some("work".into()),
+            clear: false,
+        };
+        let show = pons_api::Request::Account {
+            set: None,
+            clear: false,
+        };
+        assert!(decide(&phone, Scope::Read, op_action("accounts").unwrap()));
+        assert!(decide(&phone, Scope::Read, show.action()));
+        assert!(!decide(
+            &phone,
+            Scope::Read,
+            op_action("account_remove").unwrap()
+        ));
+        assert!(!decide(&phone, Scope::Read, assign.action()));
+        // An owner's read-scoped token is capped too.
+        assert!(!decide(
+            &laptop,
+            Scope::Read,
+            op_action("account_remove").unwrap()
+        ));
+        assert!(decide(
+            &laptop,
+            Scope::Admin,
+            op_action("account_remove").unwrap()
+        ));
+        assert!(decide(&laptop, Scope::Admin, assign.action()));
     }
 }

@@ -362,6 +362,12 @@ enum Command {
     /// prints a value; use `pons secret run -- <cmd>`.
     #[command(subcommand)]
     Secret(SecretCommand),
+    /// Git accounts, one per repo: who commits, pushes, fetches and opens
+    /// pull requests. Non-secret fields in ~/.pons/accounts.toml, tokens in
+    /// the OS keychain; nothing prints a token, and nothing touches your
+    /// global git or gh config.
+    #[command(subcommand)]
+    Account(AccountCommand),
     /// Serve Pons to agents over MCP on stdin/stdout.
     Mcp,
     /// Manage ponsd, the background daemon.
@@ -1004,6 +1010,92 @@ enum PreviewCommand {
         /// How much of the end of the output to show, in KB.
         #[arg(long, default_value_t = 64)]
         kb: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountCommand {
+    /// List git accounts and the default (never tokens).
+    List,
+    /// Which account this repo uses, and why (assigned, default or system).
+    Show,
+    /// Add or update an account. With a token (--token-stdin or --token-env;
+    /// a classic or fine-grained GitHub token), login, name and email come
+    /// from GitHub unless all are given. Without one, give an id, --name and
+    /// --email (e.g. an SSH-only account with --ssh-key).
+    Add {
+        /// Account id (default: the GitHub login, lowercased).
+        id: Option<String>,
+        /// Commit author and committer name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Commit author and committer email.
+        #[arg(long)]
+        email: Option<String>,
+        /// GitHub login.
+        #[arg(long)]
+        login: Option<String>,
+        /// GitHub host (default github.com).
+        #[arg(long)]
+        host: Option<String>,
+        /// Private key for SSH remotes.
+        #[arg(long, value_name = "PATH")]
+        ssh_key: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        /// Read the token from stdin (prompted without echo on a terminal).
+        #[arg(long, conflicts_with = "token_env")]
+        token_stdin: bool,
+        /// Read the token from this environment variable.
+        #[arg(long, value_name = "VAR")]
+        token_env: Option<String>,
+    },
+    /// Copy a login the GitHub CLI already has (`gh auth token --user`).
+    /// Without a user, gh's active login; with --list, show gh's logins.
+    ImportGh {
+        /// The gh login to import.
+        user: Option<String>,
+        /// Show the logins gh has instead of importing.
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Sign in with GitHub's device flow: enter the code shown at the URL
+    /// shown. Needs a GitHub OAuth app's client id (--client-id, saved with
+    /// --save-client-id, or $PONS_GITHUB_CLIENT_ID).
+    Login {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Remember --client-id in ~/.pons/accounts.toml.
+        #[arg(long, requires = "client_id")]
+        save_client_id: bool,
+    },
+    /// Remove an account and its token from the keychain.
+    Rm { id: String },
+    /// Show or set the default account (used by repos with none assigned).
+    Default {
+        id: Option<String>,
+        /// No default: unassigned repos use the global git setup.
+        #[arg(long, conflicts_with = "id")]
+        clear: bool,
+    },
+    /// Assign an account to this repo (`system`: the global git and gh
+    /// setup). --clear goes back to the default account.
+    Use {
+        account: Option<String>,
+        #[arg(long, conflicts_with = "account")]
+        clear: bool,
     },
 }
 
@@ -2294,6 +2386,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Set(cmd) => run_set(&cwd, &out, cmd).await,
         Command::Issue(cmd) => run_issue(&cwd, &out, cmd).await,
         Command::Secret(cmd) => run_secret(&cwd, &out, cmd),
+        Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
         Command::Mcp => mcp::serve(cwd).await,
         Command::Daemon(DaemonCommand::Install { ponsd }) => {
             let message = service::install(ponsd.as_deref()).map_err(anyhow::Error::msg)?;
@@ -2407,6 +2500,209 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 text
             })
+        }
+    }
+}
+
+fn render_account(a: &pons_core::accounts::Account) -> String {
+    let mut line = format!("{:<16} {} <{}>", a.id, a.name, a.email);
+    if let Some(login) = &a.login {
+        line.push_str(&format!("  @{login}"));
+    }
+    if a.host != pons_core::accounts::DEFAULT_HOST {
+        line.push_str(&format!(" on {}", a.host));
+    }
+    if !a.has_token {
+        line.push_str("  (no token)");
+    }
+    if let Some(key) = &a.ssh_key {
+        line.push_str(&format!("  ssh: {key}"));
+    }
+    line
+}
+
+fn render_repo_account(r: &pons_core::accounts::RepoAccount) -> String {
+    match (&r.account, r.source.as_str()) {
+        (Some(a), "repo") => format!("This repo uses {}", render_account(a)),
+        (Some(a), _) => format!("This repo uses the default account: {}", render_account(a)),
+        (None, _) => "This repo uses your global git and gh setup".to_owned(),
+    }
+}
+
+async fn run_account(cwd: &Path, out: &Output, cmd: AccountCommand) -> Result<()> {
+    let e = |e: String| anyhow!(e);
+    match cmd {
+        AccountCommand::List => {
+            let list = pons_api::account_list().map_err(e)?;
+            out.print(&list, || {
+                if list.accounts.is_empty() {
+                    return "No git accounts; repos use your global git setup. Add one with `pons account import-gh`, `pons account login` or `pons account add`.".to_owned();
+                }
+                list.accounts
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "{} {}",
+                            if a.default { "*" } else { " " },
+                            render_account(&a.account)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        AccountCommand::Show => {
+            let r = pons_api::account_show(cwd).await.map_err(e)?;
+            out.print(&r, || render_repo_account(&r))
+        }
+        AccountCommand::Add {
+            id,
+            name,
+            email,
+            login,
+            host,
+            ssh_key,
+            label,
+            token_stdin,
+            token_env,
+        } => {
+            let token = if token_stdin || token_env.is_some() {
+                Some(read_secret_value("the token", token_env.as_deref())?)
+            } else {
+                None
+            };
+            let account = pons_api::account_add(
+                pons_api::AccountAdd {
+                    id,
+                    label,
+                    name,
+                    email,
+                    login,
+                    host,
+                    ssh_key,
+                },
+                token,
+            )
+            .await
+            .map_err(e)?;
+            out.print(&account, || {
+                format!(
+                    "Added {}\n  use it in a repo: pons account use {}",
+                    render_account(&account),
+                    account.id
+                )
+            })
+        }
+        AccountCommand::ImportGh {
+            user,
+            list,
+            id,
+            host,
+            label,
+        } => {
+            if list {
+                let logins = pons_api::account_gh_logins(host).await.map_err(e)?;
+                return out.print(&logins, || {
+                    if logins.is_empty() {
+                        "gh has no logins (run `gh auth login`)".to_owned()
+                    } else {
+                        logins.join("\n")
+                    }
+                });
+            }
+            let account = pons_api::account_import_gh(
+                user,
+                pons_api::AccountAdd {
+                    id,
+                    label,
+                    host,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(e)?;
+            out.print(&account, || {
+                format!("Imported {}", render_account(&account))
+            })
+        }
+        AccountCommand::Login {
+            id,
+            host,
+            label,
+            client_id,
+            save_client_id,
+        } => {
+            if save_client_id {
+                pons_api::account_set_client_id(client_id.as_deref()).map_err(e)?;
+            }
+            let start = pons_api::account_login_start(
+                client_id,
+                pons_api::AccountAdd {
+                    id,
+                    label,
+                    host,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(e)?;
+            eprintln!(
+                "Open {} and enter the code {}",
+                start.verification_uri, start.user_code
+            );
+            let mut interval = start.interval.max(1);
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+                let poll = pons_api::account_login_poll(start.login_id.clone())
+                    .await
+                    .map_err(e)?;
+                interval = poll.interval.max(1);
+                match poll.status.as_str() {
+                    "pending" => continue,
+                    "done" => {
+                        let account = poll
+                            .account
+                            .ok_or_else(|| anyhow!("signed in, but no account came back"))?;
+                        return out.print(&account, || {
+                            format!("Signed in: {}", render_account(&account))
+                        });
+                    }
+                    other => bail!("sign-in {other}"),
+                }
+            }
+        }
+        AccountCommand::Rm { id } => {
+            let removed = pons_api::account_remove(&id).map_err(e)?;
+            out.print(&serde_json::json!({ "removed": removed }), || {
+                if removed {
+                    format!("Removed {id} and its token")
+                } else {
+                    format!("No account named {id}")
+                }
+            })
+        }
+        AccountCommand::Default { id, clear } => {
+            let default = if clear || id.is_some() {
+                pons_api::account_default(id.as_deref()).map_err(e)?
+            } else {
+                pons_api::account_list().map_err(e)?.default
+            };
+            out.print(
+                &serde_json::json!({ "default": default }),
+                || match &default {
+                    Some(id) => format!("Default account: {id}"),
+                    None => {
+                        "No default account: unassigned repos use your global git setup".to_owned()
+                    }
+                },
+            )
+        }
+        AccountCommand::Use { account, clear } => {
+            if account.is_none() && !clear {
+                bail!("name an account (or `system`), or pass --clear");
+            }
+            let r = pons_api::account_use(cwd, account).await.map_err(e)?;
+            out.print(&r, || render_repo_account(&r))
         }
     }
 }
@@ -4709,6 +5005,14 @@ mod tests {
             ("remote user set", "pons_remote_user_set"),
             ("remote user rm", "pons_remote_user_remove"),
             ("remote can", "pons_remote_can"),
+            ("account list", "pons_account_list"),
+            ("account show", "pons_account_show"),
+            ("account add", "pons_account_add"),
+            ("account import-gh", "pons_account_import_gh"),
+            ("account login", "pons_account_login_start"),
+            ("account rm", "pons_account_remove"),
+            ("account default", "pons_account_default"),
+            ("account use", "pons_account_use"),
             ("notify list", "pons_notify_list"),
             ("notify set", "pons_notify_set"),
             ("notify test", "pons_notify_test"),

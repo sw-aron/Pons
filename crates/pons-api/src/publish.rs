@@ -463,11 +463,19 @@ pub(crate) async fn gh_for(
     let what = format!("gh {}", args.first().cloned().unwrap_or_default());
     tokio::task::spawn_blocking(move || {
         let program = gh_program();
+        // The repo's git account, if it has one: its token for this call
+        // only (`GH_TOKEN`), never gh's stored login or config.
+        let creds = pons_core::accounts::Credentials::for_root(&root)?;
+        let redact = |text: String| match &creds {
+            Some(c) => c.redact(&text),
+            None => text,
+        };
         let out = Command::new(&program)
             .args(&args)
             .current_dir(&root)
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .envs(creds.as_ref().map(|c| c.gh_env()).unwrap_or_default())
             .stdin(Stdio::null())
             .output()
             .map_err(|e| {
@@ -481,9 +489,18 @@ pub(crate) async fn gh_for(
                 }
             })?;
         if out.status.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            return Ok(redact(String::from_utf8_lossy(&out.stdout).into_owned()));
         }
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stderr = redact(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        if let Some(c) = &creds
+            && (stderr.contains("HTTP 401") || stderr.contains("Bad credentials"))
+        {
+            return Err(format!(
+                "GitHub rejected git account {}'s token; sign in again with `pons account login --id {}` ({stderr})",
+                c.account().display(),
+                c.account().id
+            ));
+        }
         if stderr.contains("gh auth login") || stderr.contains("not logged in") {
             return Err(format!(
                 "the GitHub CLI isn't logged in; run `gh auth login` ({stderr})"
@@ -627,7 +644,10 @@ async fn gh_merge(
 async fn delete_remote_branch(root: &Path, remote: &str, branch: &str) {
     let (root, remote, branch) = (root.to_owned(), remote.to_owned(), branch.to_owned());
     let _ = tokio::task::spawn_blocking(move || {
-        Command::new("git")
+        let creds = pons_core::accounts::Credentials::for_root(&root)
+            .ok()
+            .flatten();
+        pons_core::accounts::git_command(creds.as_ref())
             .args(["push", "--quiet", &remote, "--delete", &branch])
             .current_dir(root)
             .stdin(Stdio::null())

@@ -86,6 +86,13 @@ pub struct RepoConfig {
     /// mode the pull request's `Closes #N` closes it on merge).
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub close_issues_on_land: bool,
+    /// The git account (`~/.pons/accounts.toml`) this repo pushes, fetches,
+    /// publishes and commits as. Unset: the default account, if any.
+    /// `"system"`: the global git and gh setup, ignoring the default.
+    /// Lives here (not in the registry) because `.pons/` is per checkout and
+    /// never committed, and the engine already reads this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -125,6 +132,7 @@ impl RepoConfig {
             lane_clone_skip: Vec::new(),
             land_via: LandVia::Push,
             close_issues_on_land: true,
+            account: None,
         }
     }
 

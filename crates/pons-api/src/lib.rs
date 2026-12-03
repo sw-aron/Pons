@@ -10,6 +10,7 @@
 //! Wire format: newline-delimited JSON. Each line from the client is an
 //! [`Envelope`]; each line back is a [`Reply`] with the same `id`.
 
+mod accounts;
 mod agent_chat;
 mod agent_options;
 mod agents;
@@ -30,6 +31,11 @@ mod sets;
 
 use std::path::{Path, PathBuf};
 
+pub use accounts::{
+    AccountAdd, AccountList, account_add, account_default, account_gh_logins, account_import_gh,
+    account_list, account_login_poll, account_login_start, account_remove, account_set_client_id,
+    account_show, account_use,
+};
 pub use new_repo::{clone_dir_name, repo_clone, repo_create};
 
 pub use agent_chat::{
@@ -197,6 +203,15 @@ pub enum Request {
         /// How landings reach the remote: push trunk, or pull requests.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         land_via: Option<pons_core::config::LandVia>,
+    },
+    /// Show or change the repo's git account (`~/.pons/accounts.toml`):
+    /// `set` assigns one (`system`: the global git setup), `clear` goes
+    /// back to the default account. Never includes a token.
+    Account {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clear: bool,
     },
     /// Add a git remote (`git remote add`), so fetch and push have
     /// somewhere to go. `name` defaults to `origin`.
@@ -548,6 +563,10 @@ impl Request {
                     remote: None,
                     land_via: None,
                 }
+                | Request::Account {
+                    set: None,
+                    clear: false,
+                }
                 | Request::LaneClone {
                     set: None,
                     skip: None,
@@ -575,6 +594,7 @@ impl Request {
             Request::Init { .. }
             | Request::Authority { .. }
             | Request::AddRemote { .. }
+            | Request::Account { .. }
             | Request::LaneClone { .. } => Action::Settings,
             Request::Land { .. }
             | Request::Unland { .. }
@@ -878,6 +898,13 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                 .map_err(err)?,
         ),
         Request::AddRemote { name, url } => json(repo.add_remote(name, &url).await.map_err(err)?),
+        Request::Account { set, clear } => json(if clear {
+            repo.set_account(None).map_err(err)?
+        } else if set.is_some() {
+            repo.set_account(set).map_err(err)?
+        } else {
+            repo.account().map_err(err)?
+        }),
         Request::PublishStatus { fetch } => json(repo.publish_status(fetch).await.map_err(err)?),
         Request::PublishBranch { change_id } => {
             json(repo.publish_branch(&change_id).await.map_err(err)?)
@@ -931,15 +958,26 @@ pub struct RepoListing {
     /// That remote's URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
+    /// The git account the repo pushes as (`pons account use`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// That account's GitHub login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_login: Option<String>,
 }
 
 impl RepoListing {
     pub fn of(entry: pons_core::registry::RepoEntry) -> Self {
         let (remote, remote_url) = pons_engine::git_remote(Path::new(&entry.path)).unzip();
+        let account = pons_core::accounts::resolve_for_root(Path::new(&entry.path))
+            .ok()
+            .and_then(|r| r.account);
         Self {
             entry,
             remote,
             remote_url,
+            account_login: account.as_ref().and_then(|a| a.login.clone()),
+            account: account.map(|a| a.id),
         }
     }
 }

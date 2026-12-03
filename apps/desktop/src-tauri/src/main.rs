@@ -166,6 +166,60 @@ async fn secret_revoke(name: String, from: String) -> Reply {
     blocking(move || pons_api::secret_revoke(&name, &from)).await
 }
 
+// ---------- git accounts (#97); never returns a token ----------
+
+#[tauri::command]
+async fn account_list() -> Reply {
+    blocking(pons_api::account_list).await
+}
+
+/// Add an account from a pasted token (classic or fine-grained). The token
+/// goes to the keychain and is never sent back.
+#[tauri::command]
+async fn account_add_token(token: String, id: Option<String>, label: Option<String>) -> Reply {
+    let add = pons_api::AccountAdd {
+        id: id.filter(|s| !s.trim().is_empty()),
+        label: label.filter(|s| !s.trim().is_empty()),
+        ..Default::default()
+    };
+    json(pons_api::account_add(add, Some(token)).await?)
+}
+
+#[tauri::command]
+async fn account_gh_logins() -> Reply {
+    json(pons_api::account_gh_logins(None).await?)
+}
+
+#[tauri::command]
+async fn account_import_gh(user: Option<String>) -> Reply {
+    json(pons_api::account_import_gh(user, pons_api::AccountAdd::default()).await?)
+}
+
+/// Start device-flow sign-in; `client_id` (if given) is remembered.
+#[tauri::command(rename_all = "snake_case")]
+async fn account_login_start(client_id: Option<String>) -> Reply {
+    let client_id = client_id.filter(|s| !s.trim().is_empty());
+    if let Some(id) = &client_id {
+        pons_api::account_set_client_id(Some(id))?;
+    }
+    json(pons_api::account_login_start(client_id, pons_api::AccountAdd::default()).await?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn account_login_poll(login_id: String) -> Reply {
+    json(pons_api::account_login_poll(login_id).await?)
+}
+
+#[tauri::command]
+async fn account_remove(id: String) -> Reply {
+    blocking(move || pons_api::account_remove(&id)).await
+}
+
+#[tauri::command]
+async fn account_default(id: Option<String>) -> Reply {
+    blocking(move || pons_api::account_default(id.as_deref())).await
+}
+
 #[tauri::command]
 fn repos() -> Reply {
     json(pons_api::repos()?)
@@ -586,6 +640,14 @@ fn main() {
             secret_remove,
             secret_grant,
             secret_revoke,
+            account_list,
+            account_add_token,
+            account_gh_logins,
+            account_import_gh,
+            account_login_start,
+            account_login_poll,
+            account_remove,
+            account_default,
             open_url,
             repos,
             repo_add,

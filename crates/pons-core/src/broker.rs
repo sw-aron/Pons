@@ -535,7 +535,7 @@ impl Backend {
         }
     }
 
-    fn store(&self, name: &str, value: &str) -> Result<(), String> {
+    pub(crate) fn store(&self, name: &str, value: &str) -> Result<(), String> {
         match self {
             Backend::MacKeychain => {
                 // The value goes in on stdin, hex encoded, so it is never in
@@ -580,7 +580,7 @@ impl Backend {
         }
     }
 
-    fn fetch(&self, name: &str) -> Result<Option<String>, String> {
+    pub(crate) fn fetch(&self, name: &str) -> Result<Option<String>, String> {
         match self {
             Backend::MacKeychain => {
                 let out = run_with_stdin(
@@ -627,7 +627,7 @@ impl Backend {
         }
     }
 
-    fn delete(&self, name: &str) -> Result<(), String> {
+    pub(crate) fn delete(&self, name: &str) -> Result<(), String> {
         match self {
             Backend::MacKeychain => {
                 let out = run_with_stdin(

@@ -8,9 +8,24 @@ use jj_lib::settings::UserSettings;
 
 use crate::error::{Context, Result};
 
-pub(crate) fn user_settings() -> Result<UserSettings> {
-    let name = git_config("user.name").unwrap_or_else(|| "Pons".to_owned());
-    let email = git_config("user.email").unwrap_or_else(|| "pons@localhost".to_owned());
+/// Settings for the repo whose config assigns `account` (see
+/// `pons_core::accounts`): its git account's name and email, else the
+/// default account's, else the user's git identity.
+pub(crate) fn user_settings_for(account: Option<&str>) -> Result<UserSettings> {
+    let identity = pons_core::accounts::resolve(account)
+        .ok()
+        .and_then(|r| r.account)
+        .map(|a| (a.name, a.email));
+    user_settings_as(identity)
+}
+
+fn user_settings_as(identity: Option<(String, String)>) -> Result<UserSettings> {
+    let (name, email) = identity.unwrap_or_else(|| {
+        (
+            git_config("user.name").unwrap_or_else(|| "Pons".to_owned()),
+            git_config("user.email").unwrap_or_else(|| "pons@localhost".to_owned()),
+        )
+    });
     let hostname = Command::new("hostname")
         .output()
         .ok()

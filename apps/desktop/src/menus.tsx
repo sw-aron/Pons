@@ -4,7 +4,7 @@
 // repo_remove) or local UI (show in Finder, collapse).
 
 import { useSyncExternalStore } from "react";
-import { api } from "./api";
+import { api, type GitAccountList, type RepoAccount } from "./api";
 import type { MenuItem } from "./contextMenu";
 import { confirmDialog } from "./ui";
 
@@ -71,11 +71,14 @@ export function repoMenu(o: {
   newLane: () => void;
   /** Ask, then remove from the list; the caller shows errors. */
   forget: () => void;
+  /** Open the git account picker (see `accountMenu`). */
+  gitAccount?: () => void;
 }): MenuItem[] {
   const everything = allCollapsed(o.state, o.repos);
   return [
     { label: "Show in Finder", onSelect: () => void api.reveal(o.repo), title: o.repo },
     { label: "New lane", onSelect: o.newLane },
+    ...(o.gitAccount ? [{ label: "Git account ▸", onSelect: o.gitAccount, title: "Which account commits, pushes and opens pull requests here" }] : []),
     { label: o.state[o.repo] ? "Expand" : "Collapse", onSelect: () => collapse.toggle(o.repo) },
     everything
       ? { label: "Expand all projects", onSelect: collapse.none }
@@ -98,4 +101,36 @@ export function laneMenu(o: {
     "divider",
     { label: "Remove lane…", onSelect: o.remove },
   ];
+}
+
+/** The git account picker for a repo (`pons account use`): the default,
+ * each account, or the global git setup. A check marks the current one. */
+export function accountMenu(o: {
+  list: GitAccountList;
+  current: RepoAccount;
+  /** null: back to the default; "system": global git setup. */
+  pick: (account: string | null) => void;
+}): MenuItem[] {
+  const mark = (on: boolean) => (on ? "✓ " : "   ");
+  const def = o.list.accounts.find((a) => a.default);
+  const items: MenuItem[] = [
+    {
+      label: `${mark(o.current.assigned === null)}Default${def ? ` (${def.login ? `@${def.login}` : def.id})` : ": global git setup"}`,
+      onSelect: () => o.pick(null),
+    },
+    ...o.list.accounts.map((a) => ({
+      label: `${mark(o.current.assigned === a.id)}${a.id}${a.login ? ` · @${a.login}` : ""}`,
+      title: `${a.name} <${a.email}>`,
+      onSelect: () => o.pick(a.id),
+    })),
+    {
+      label: `${mark(o.current.assigned === "system")}Global git setup`,
+      title: "Your own git and gh config, as without accounts",
+      onSelect: () => o.pick("system"),
+    },
+  ];
+  if (o.list.accounts.length === 0) {
+    items.push("divider", { label: "Add accounts in Settings › Git accounts", onSelect: () => {}, disabled: true });
+  }
+  return items;
 }
