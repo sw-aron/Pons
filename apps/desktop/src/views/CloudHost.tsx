@@ -7,26 +7,25 @@
 import { useState } from "react";
 import { api, type CloudHostStatus } from "../api";
 import { confirmDialog, ErrorBox, Spinner, useAction, usePoll } from "../ui";
+import { SettingsSection } from "./settingsSections";
 
 export function CloudHostCard() {
   const status = usePoll(() => api.cloudStatus(), [], 0);
   const host = status.data?.[0] ?? null;
   return (
-    <div className="card">
-      <div className="card-head">
-        <span>Cloud host</span>
-        <span className="spacer" />
-        {host && (
-          <button className="btn ghost small" disabled={status.loading} onClick={() => void status.reload()}>
-            {status.loading ? "Testing…" : "Test"}
-          </button>
-        )}
-      </div>
+    <SettingsSection
+      id="cloud-host"
+      actions={host && (
+        <button className="btn ghost small" disabled={status.loading} onClick={() => void status.reload()}>
+          {status.loading ? "Testing…" : "Test"}
+        </button>
+      )}
+    >
       {status.loading && !status.data && <div className="card-body"><Spinner /></div>}
       <ErrorBox error={status.error} />
       {status.data && !host && <ConnectForm onDone={() => void status.reload()} />}
       {host && <Connected host={host} onChange={() => void status.reload()} />}
-    </div>
+    </SettingsSection>
   );
 }
 

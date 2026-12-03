@@ -10,6 +10,8 @@ import { AddRepo } from "./views/AddRepo";
 import { TourHost } from "./tour/Tours";
 import { HelpMenu } from "./tour/HelpMenu";
 import { SettingsView } from "./views/SettingsView";
+import type { SettingsSectionId } from "./views/settingsSections";
+import { SettingsMenu } from "./settingsMenu";
 import { UpdateToast } from "./updates";
 import { DaemonBanner } from "./cliTools";
 import { useNotificationClicks } from "./notifications";
@@ -23,7 +25,7 @@ export type Route =
   | { kind: "new"; repo: string; issue?: string }
   | { kind: "repo"; repo: string; tab: RepoTab; section?: ActivitySection; /** Activity › Landed: the commit to scroll to. */ focus?: string }
   | { kind: "assets" }
-  | { kind: "settings" }
+  | { kind: "settings"; section?: SettingsSectionId; /** Changes on each pick, so the same section scrolls again. */ at?: number }
   | { kind: "add" };
 
 function loadRoute(): Route | null {
@@ -121,13 +123,8 @@ export function App() {
             <span className="grow">Shared assets</span>
           </button>
           <HelpMenu />
-          <button
-            className={`side-item ${route?.kind === "settings" ? "active" : ""}`}
-            onClick={() => go({ kind: "settings" })}
-          >
-            <span className="faint">⚙</span>
-            <span className="grow">Settings</span>
-          </button>
+          <SettingsMenu active={route?.kind === "settings"}
+            open={(section) => go(section ? { kind: "settings", section, at: Date.now() } : { kind: "settings" })} />
           <div
             className="side-item"
             title={daemon.data?.running ? `ponsd ${daemon.data.info?.version ?? ""} at ${daemon.data.socket}` : "Without ponsd, Pons runs each request in-process. Start it with `pons daemon install`."}
@@ -156,7 +153,7 @@ export function App() {
             onRemoved={() => { void repos.reload(); setRoute(null); }} />
         )}
         {route?.kind === "assets" && <AssetsView />}
-        {route?.kind === "settings" && <SettingsView />}
+        {route?.kind === "settings" && <SettingsView section={route.section} at={route.at} />}
         {route?.kind === "add" && (
           <AddRepo onAdded={async (repo) => { await repos.reload(); go({ kind: "repo", repo, tab: "chat" }); }} />
         )}

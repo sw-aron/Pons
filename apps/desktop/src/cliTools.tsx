@@ -9,6 +9,7 @@ import { useEffect, useState } from "react";
 import { api, errorText, type CliLinkOutcome, type CliToolsStatus } from "./api";
 import { Copyable } from "./tour/ConnectAgents";
 import { confirmDialog, ErrorBox, Spinner, useAction, usePoll } from "./ui";
+import { SettingsSection } from "./views/settingsSections";
 
 /** Whether the launch offer / tour step has something to offer. */
 export function cliNeedsAttention(s: CliToolsStatus | null): boolean {
@@ -268,10 +269,7 @@ export function DaemonBanner() {
 export function CliToolsCard() {
   const t = useCliTools();
   return (
-    <div className="card">
-      <div className="card-head">
-        <span>Command line tools</span>
-      </div>
+    <SettingsSection id="cli-tools">
       {t.status.loading && !t.s && <div className="card-body"><Spinner /></div>}
       <CliRows t={t} />
       <ErrorBox error={t.status.error ?? t.action.error} />
@@ -279,7 +277,7 @@ export function CliToolsCard() {
         Agents use Pons through <code>pons</code> (and <code>pons mcp</code>). The app ships both binaries and links them in
         place, with no password prompt; nothing is copied, so they update with the app.
       </div>
-    </div>
+    </SettingsSection>
   );
 }
 
