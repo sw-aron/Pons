@@ -423,7 +423,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Message the repo's main chat | `pons chat send "<message>" [--wait] [--model] [--effort] [--attach <path>…] [--actor]` | `pons_chat_send` (`model`, `effort`, `attachments`, `actor`) |
 | The main chat's transcript | `pons chat log [--since <seq>] [--limit N] [-f]` | `pons_chat_log` (`since`, `limit`, `wait_ms`) |
 | Open the main chat (its session, created if none; the agent waits for the first message) | `pons chat open [--limit N]` | `pons_chat_open` (`limit`) |
-| Main chat state, stop, new session | `pons chat status\|stop [--clear-queue]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`), `pons_chat_reset` |
+| Main chat state, stop, new session | `pons chat status\|stop [--clear-queue] [--background]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`, `background`), `pons_chat_reset` |
 | End the chat session (settle lanes, summary, archive) | `pons chat end [--wait]` | `pons_chat_end` |
 | Chat sessions: list, show, delete | `pons chat sessions\|show <id>\|delete <id>` | `pons_chat_sessions`, `pons_chat_show` (`id`), `pons_chat_delete` (`id`) |
 | The briefing a fresh chat session gets | `pons chat briefing` | `pons_chat_briefing` |
@@ -2068,10 +2068,24 @@ per-turn runs.
 - **Queue.** A message stays in `queue` with `sent: <uuid>` until it is taken
   in. A settle (`end`) message is sent alone, after the rest. Changing the
   model, `reset` and `end` close the process (the next message `--resume`s).
-- **Idle exit.** After `PONS_CHAT_IDLE_SECS` (default 300) with no turn, the
-  runner closes stdin and the process exits; the next message starts a new
-  one with `--resume <session>`. The runner (the `ponsd` task or the detached
-  worker) exits with it.
+- **Idle exit.** After `PONS_CHAT_IDLE_SECS` (default 900, 15 minutes) with
+  no turn, the runner closes stdin and the process exits; the next message
+  starts a new one with `--resume <session>`. The runner (the `ponsd` task or
+  the detached worker) exits with it.
+- **Background tasks** (#163). Claude Code background Bash commands (a dev
+  server such as Metro) run in the process's group, so closing the process
+  stops them. The runner tracks them from the stream: `system`
+  `background_tasks_changed` (`tasks: [{task_id, task_type, description}]`,
+  the running set), `task_started` (`is_backgrounded: true`), and
+  `task_updated` (`patch.status`) / `task_notification` (`status`) ending one.
+  Running ones are in the chat status (`background_tasks`: `id`,
+  `description`, `task_type`, `started_at`). They don't hold off idle exit
+  (that is why its default is long), but an idle exit that stops one adds a
+  notice ("15 minutes of silence: shutting down the chat's background
+  services (…). Your next message picks up the same conversation."), and so
+  does any other close that stops one (archive, model change, a stuck or
+  crashed process), except the owner's explicit `chat_stop --background`,
+  which closes the process to stop them.
 - **Stop.** `chat_stop` writes a stream-json `control_request` `interrupt`;
   the turn ends with `stopped: true` and the process stays up. If the turn
   hasn't ended after 5 s the process group is killed. `--clear-queue` also
@@ -3573,3 +3587,4 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | Opening the main chat opens a session; the agent waits for the first message (#128). A new `chat_open` op (`pons chat open`, `pons_chat_open`) creates the chat's storage and current session if there are none and returns the session's last entries; desktop and phone load the main chat with it, so it's always ready to type into (the phone focuses the composer). The rule "no agent until the first message" lives in the daemon: opening never queues or spawns anything, only `chat_send` does, so opening costs nothing for every client. `ChatStatus.agent_started` says whether the agent has run this session. `chat_open` is a `read` action: it only materializes an empty session, so read-only tokens can still open the chat. Clients fall back to `chat_log` on a host without `chat_open` (the chat was already lazy there). Phone header actions on iOS are native bar button items (`unstable_headerRightItems`) instead of React views, which iOS 26's glass header put in a grey pill with clipped text; the screen's main action (Start agent, New issue) is the filled accent (`prominent`) button, others accent text. |
 | 2026-12-03 | Queued exit (#129): `ponsd` owns the state machine (`queued` → `waiting` → `finishing`/`pausing` → `done`/`failed`, cancellable until it starts), stored as `exit.json` in the chat's directory and surfaced in `ChatStatus.exit` and `exit` events, so clients need no new polling. Finish or pause is decided by Pons from facts (latest agent run failed, agent queue paused, lane conflict, checks failing when Pons tests the lane) rather than by the chat, and the mechanical steps (test and land, remove landed lanes, push trunk, save unfinished lanes, run the deploy command) run in Pons; the chat gets exactly one wrap-up turn for docs, issues, handoff notes and the report, from a prompt file next to the orchestrator's. Unfinished lanes go to `pons/wip/<lane>`, never forced: a checkpoint commit on top of the existing branch when the lane's rewritten commit doesn't descend from it. A person's lane with no agent run is never landed or saved by an exit. The deploy command is a per-checkout `.pons/config.toml` setting (owner-only remotely, never settable by the chat or agents) run by `sh -c` in the main checkout with a timeout. During the wrap-up turn the chat may comment on and close issues and remove lanes without asking, since the person queued the exit to run unattended; approvals otherwise still go to the person, and the exit waits for them. Exits are `Request`s handled with the chat requests (the phone uses `/v1/rpc` like `chat_end`), not `/v1/op` ops: they are per-repo state like the chat's, and `Request::action` gives the same scope rules (`land`, plus the chat's maintainer check for queueing). |
 | 2026-12-03 | Devices (#134): the owner's machines join the host two ways, over SSH (system `ssh`, BatchMode, the owner's keys and config; POSIX `sh` or PowerShell via `-EncodedCommand`; trees as incremental `git bundle`s on stdin) or paired over Tailscale (one-time, ten-minute join codes; the device mints an admin-scoped `device-runner` token that only `/v1/device/*` accepts, from tailnet peers and loopback, never through a proxy; trees by `git push` to a per-repo scratch repo with no remotes). Lane command checks route per repo by ordered targets (device, `label:<l>`, `local`) kept in `~/.pons/devices.toml`, not the tracked `pons.toml`; offline or failing-to-start machines fall back to local; results are recorded like local ones (tester `device:<name>`) and announced as `check` events for #135. Testing agents and checks needing secrets stay on the host. Machines live in Shared assets › Machines (Settings links there). Only the owner adds machines or changes routing; agents can list. ponsd on Windows is a follow-up (#150); Windows machines join over SSH. |
+| 2026-12-03 | Chat background tasks (#163): the live process's Claude Code background tasks are tracked from the stream and shown in the chat status (`background_tasks`); the idle timeout goes from 5 to 15 minutes, and idle exit still happens with tasks running (the owner's call: a forgotten dev server shouldn't keep a chat process forever) but says which background services it shut down. Other closes that stop tasks say so too; `chat_stop --background` stops them on purpose. |

@@ -353,7 +353,13 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
 
     // Stop interrupts it; the new daemon records the end.
     let stopped = client
-        .call(&root, Request::ChatStop { clear_queue: false })
+        .call(
+            &root,
+            Request::ChatStop {
+                clear_queue: false,
+                background: false,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(stopped["queued"], 0);

@@ -1297,9 +1297,13 @@ enum ChatCommand {
     /// and the estimated API-equivalent cost.
     Status,
     /// Stop the running turn. Queued messages run next unless --clear-queue.
+    /// --background also stops the chat's background tasks (e.g. a dev
+    /// server it started; listed by `pons chat status`).
     Stop {
         #[arg(long)]
         clear_queue: bool,
+        #[arg(long)]
+        background: bool,
     },
     /// Start a new session without settling the old one (its transcript is
     /// archived). `pons chat end` settles lanes and writes a summary first.
@@ -5615,11 +5619,21 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     status.turns,
                     pons_core::runs::human_count(status.total_tokens),
                     status.cost_usd,
-                )
+                ) + &background_lines(&status)
             })
         }
-        ChatCommand::Stop { clear_queue } => {
-            let status: pons_api::ChatStatus = call(cwd, Request::ChatStop { clear_queue }).await?;
+        ChatCommand::Stop {
+            clear_queue,
+            background,
+        } => {
+            let status: pons_api::ChatStatus = call(
+                cwd,
+                Request::ChatStop {
+                    clear_queue,
+                    background,
+                },
+            )
+            .await?;
             out.print(&status, || match status.queued {
                 0 => "Stopped.".to_owned(),
                 n => format!("Stopped; {n} queued message(s) run next."),
@@ -5844,6 +5858,26 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                 .map_err(|e| anyhow!(e))
         }
     }
+}
+
+/// `pons chat status` lines for the chat's running background tasks.
+fn background_lines(status: &pons_api::ChatStatus) -> String {
+    if status.background_tasks.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "\n  background ({}, stop with `pons chat stop --background`):",
+        status.background_tasks.len()
+    );
+    for t in &status.background_tasks {
+        let what = if t.description.trim().is_empty() {
+            t.id.as_str()
+        } else {
+            t.description.trim()
+        };
+        out.push_str(&format!("\n    {what} (running)"));
+    }
+    out
 }
 
 /// "42k of 200k tokens (21%)".

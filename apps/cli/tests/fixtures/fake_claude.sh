@@ -7,6 +7,9 @@
 # ends the turn (queued messages then run). Otherwise it reads one prompt
 # from stdin. Live stdin lines are kept in stdin-<n>.jsonl; with
 # $FAKE_OUT/stall present, the next line read makes it stop reading (stuck). A prompt with SLOW waits mid-turn ($FAKE_SLOW_SECS, else 30s).
+# Live, a prompt with BGTASK starts a background task (a `sleep` in the
+# process group, its pid in bgtask.pid) and reports it like Claude Code's
+# background Bash; BGDONE finishes it.
 n=0
 while ! mkdir "$FAKE_OUT/claim-args-$n" 2>/dev/null; do n=$((n+1)); done
 for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
@@ -31,6 +34,25 @@ slow() {
   case "$1" in *SLOW*)
     echo '{"type":"assistant","message":{"content":[{"type":"text","text":"thinking slowly"}]},"parent_tool_use_id":null}'
     sleep "${FAKE_SLOW_SECS:-30}";;
+  esac
+}
+bg_event() {
+  echo '{"type":"system","subtype":"'"$1"'","task_id":"bgtask1","run_id":"run1","tool_use_id":"toolu_bg"'"$2"',"uuid":"bg-'"$1"'","session_id":"'"$session"'"}'
+}
+bg_tasks() {
+  echo '{"type":"system","subtype":"background_tasks_changed","tasks":['"$1"'],"uuid":"bg-changed","session_id":"'"$session"'"}'
+}
+background() {
+  case "$1" in *BGTASK*)
+    ( sleep 600 >/dev/null 2>&1 & echo $! > "$FAKE_OUT/bgtask.pid" )
+    bg_event task_started ',"description":"Start Metro from the main checkout","is_backgrounded":true,"task_type":"local_bash"'
+    bg_tasks '{"task_id":"bgtask1","run_id":"run1","task_type":"local_bash","description":"Start Metro from the main checkout"}';;
+  esac
+  case "$1" in *BGDONE*)
+    kill "$(cat "$FAKE_OUT/bgtask.pid")" 2>/dev/null
+    bg_event task_notification ',"status":"completed","output_file":"","summary":"Start Metro from the main checkout"'
+    bg_event task_updated ',"patch":{"status":"completed","end_time":1}'
+    bg_tasks '';;
   esac
 }
 tools() {
@@ -72,6 +94,7 @@ turn() {
     init
     take_in "$batch"
     slow "$(cat "$batch.text")"
+    background "$(cat "$batch.text")"
     # Messages that came in meanwhile join this turn at its next step.
     lock; joined=""; if [ -s "$q" ]; then mv "$q" "$batch.join"; joined=1; fi; unlock
     [ -n "$joined" ] && take_in "$batch.join"
