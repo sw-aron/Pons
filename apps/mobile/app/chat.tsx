@@ -83,6 +83,19 @@ export default function MainChat() {
           await client.chatAnswer(repo, id, allow, always);
           await chat.refresh();
         }}
+        {...(canAdmin(me, demo)
+          ? {
+              onRun: async (command: string) => {
+                await client.chatRun(repo, command);
+                await chat.refresh();
+              },
+              onRunStop: async (id: number) => {
+                await client.chatRunStop(repo, id);
+                await chat.refresh();
+              },
+              onRunOutput: (id: number) => client.chatRunOutput(repo, id),
+            }
+          : {})}
         initialText={draft}
         autoFocus
         empty="Ask the chat to do something in this project. It works in its own lanes and lands through Pons. The agent starts when you send your first message."

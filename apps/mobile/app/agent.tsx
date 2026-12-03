@@ -96,6 +96,20 @@ export default function AgentChat() {
             await client.chatAnswer(repo, id, allow, always);
             await chat.refresh();
           }}
+          {...(canAdmin(me, demo) && !st?.archived
+            ? {
+                onRun: async (command: string) => {
+                  await client.chatRun(repo, command, lane);
+                  await chat.refresh();
+                },
+                onRunStop: async (id: number) => {
+                  await client.chatRunStop(repo, id, lane);
+                  await chat.refresh();
+                },
+                onRunOutput: (id: number) => client.chatRunOutput(repo, id, lane),
+                runWhere: "the lane",
+              }
+            : {})}
           placeholder={st?.running ? "Queued until it's done with this step" : "Follow up"}
         />
       )}

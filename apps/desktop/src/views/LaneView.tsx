@@ -215,7 +215,7 @@ export function LaneView(props: {
 
           {agent && <AgentPanel repo={repo} run={agent} onChanged={onAgentsChanged} />}
           {agent && <AgentQueueCard repo={repo} lane={lane} run={agent} onChanged={onAgentsChanged} />}
-          {agent && <AgentChat repo={repo} lane={lane} go={go} onChanged={onAgentsChanged} />}
+          {agent && <AgentChat repo={repo} lane={lane} path={r.path} go={go} onChanged={onAgentsChanged} />}
           <PreviewPanel repo={repo} lane={lane} />
 
           {empty && (
@@ -452,7 +452,7 @@ function AgentQueueCard({ repo, lane, run, onChanged }: { repo: string; lane: st
 
 /** The lane agent as a chat (#67): its first run and follow-up turns, and a
  * composer that messages it (resuming its session in this lane). */
-function AgentChat({ repo, lane, go, onChanged }: { repo: string; lane: string; go: Go; onChanged: () => void }) {
+function AgentChat({ repo, lane, path, go, onChanged }: { repo: string; lane: string; path: string; go: Go; onChanged: () => void }) {
   const source = useMemo<ChatSource<AgentChatStatus>>(() => ({
     log: (opts) => api.agentChatLog(repo, lane, opts),
     send: async (text, extras) => {
@@ -462,7 +462,12 @@ function AgentChat({ repo, lane, go, onChanged }: { repo: string; lane: string; 
     },
     stop: async () => { await api.agentStop(repo, lane); onChanged(); },
     canClearQueue: false,
-  }), [repo, lane, onChanged]);
+    // `!` commands run in the lane (#147).
+    run: (command) => api.chatRun(repo, command, lane),
+    runStop: (id) => api.chatRunStop(repo, id, lane),
+    runOutput: (id) => api.chatRunOutput(repo, id, lane),
+    cwd: path,
+  }), [repo, lane, path, onChanged]);
   return (
     <div className="card lane-chat" style={{ marginTop: 16 }}>
       <ChatPanel

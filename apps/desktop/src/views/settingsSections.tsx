@@ -5,6 +5,7 @@
 import type { ReactNode } from "react";
 
 export const SETTINGS_SECTIONS = [
+  { id: "general", title: "General" },
   { id: "agents", title: "Agents" },
   { id: "git-accounts", title: "Git accounts" },
   { id: "cloud-host", title: "Cloud host" },

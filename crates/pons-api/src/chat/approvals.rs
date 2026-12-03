@@ -522,6 +522,7 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_chat_show",
     "pons_chat_briefing",
     "pons_chat_approvals",
+    "pons_chat_run_output",
     "pons_tasks",
     "pons_task_status",
 ];
@@ -563,8 +564,8 @@ pub const CHAT_ONLY_TOOLS: &[&str] = &[
 ];
 
 /// Pons MCP tools no chat or agent run may use: answering approvals,
-/// queueing or cancelling an exit and setting the deploy command it runs
-/// are a person's, and the prompt tool is Claude Code's.
+/// queueing or cancelling an exit, setting the deploy command it runs and
+/// `!` commands are a person's, and the prompt tool is Claude Code's.
 pub const PONS_NEVER: &[&str] = &[
     "pons_approve",
     "pons_chat_answer",
@@ -572,6 +573,9 @@ pub const PONS_NEVER: &[&str] = &[
     "pons_exit_queue",
     "pons_exit_cancel",
     "pons_deploy",
+    // `!` commands are the person's own (#147).
+    "pons_chat_run",
+    "pons_chat_run_stop",
 ];
 
 /// Pons MCP tools the main chat may use without asking during a queued

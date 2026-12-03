@@ -11,6 +11,7 @@
 mod cli_tools;
 mod notifications;
 mod pairing;
+mod terminal;
 mod updates;
 
 use std::path::{Path, PathBuf};
@@ -894,6 +895,7 @@ fn main() {
             agent_stop,
             agent_send,
             agent_chat_log,
+            terminal::open_in_terminal,
             agent_queue,
             agent_unqueue,
             task_tree,

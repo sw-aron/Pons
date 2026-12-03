@@ -60,6 +60,7 @@ pub mod approvals;
 pub mod attachments;
 pub mod events;
 pub mod live;
+pub mod shell;
 
 /// The orchestrator system prompt, appended to Claude Code's own.
 const PROMPT: &str = include_str!("chat_prompt.md");
@@ -70,9 +71,9 @@ pub const CHAT_AGENT: &str = "main-chat";
 /// it never mixes with a real lane's runs.
 pub const CHAT_LANE: &str = "(main chat)";
 /// MCP tools the chat must not call on itself (messaging, stopping or
-/// resetting itself would loop), plus approvals and queued exits (and the
-/// deploy command they run), which are a person's.
-pub const SELF_TOOLS: [&str; 11] = [
+/// resetting itself would loop), plus approvals, queued exits (and the
+/// deploy command they run) and `!` commands, which are a person's.
+pub const SELF_TOOLS: [&str; 13] = [
     "pons_chat_send",
     "pons_chat_stop",
     "pons_chat_reset",
@@ -84,6 +85,9 @@ pub const SELF_TOOLS: [&str; 11] = [
     "pons_exit_queue",
     "pons_exit_cancel",
     "pons_deploy",
+    // `!` commands are the person's own (#147).
+    "pons_chat_run",
+    "pons_chat_run_stop",
 ];
 
 /// Past this share of the context window, the chat offers to end the session.
@@ -118,6 +122,10 @@ pub struct QueuedMessage {
     /// Files sent with it (#104).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<ChatAttachment>,
+    /// What the agent should hear first: `!` commands the person ran since
+    /// its last turn, with their output (#147).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 
 fn user_source() -> String {
@@ -368,6 +376,41 @@ pub enum ChatEntryKind {
         #[serde(default)]
         message: Option<String>,
     },
+    /// A person ran a shell command in the chat (`!`, #147); `id` is this
+    /// entry's `seq`.
+    Shell {
+        id: u64,
+        command: String,
+        /// Where it runs (the repo root, or the lane).
+        cwd: String,
+        /// The person, `human:<name>`.
+        by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+    },
+    /// More of a command's output (terminal escapes stripped). `capped`:
+    /// the transcript gets no more of it (see `chat_run_output`).
+    ShellOutput {
+        id: u64,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        capped: bool,
+    },
+    /// A command ended.
+    ShellEnd {
+        id: u64,
+        exit_code: Option<i32>,
+        stopped: bool,
+        duration_ms: u64,
+        /// All its output, in bytes.
+        bytes: u64,
+        /// The end of its output, when the transcript didn't get all of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<String>,
+        /// Why it ended other than by exiting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
 }
 
 /// `pons chat status`.
@@ -430,6 +473,9 @@ pub struct ChatStatus {
     /// dismissed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<crate::exit::ExitState>,
+    /// `!` commands still running (#147).
+    #[serde(default)]
+    pub shells: Vec<shell::ShellCommand>,
 }
 
 /// A chat session, archived or current (`pons chat sessions`).
@@ -582,6 +628,16 @@ pub(crate) struct Chat {
     written: Vec<ChatEntry>,
 }
 
+impl shell::Entries for Chat {
+    fn next_seq(&self) -> u64 {
+        self.state.last_seq + 1
+    }
+
+    fn push_entry(&mut self, entry: ChatEntryKind) -> u64 {
+        self.push(None, None, entry)
+    }
+}
+
 impl Chat {
     fn push(&mut self, turn: Option<u64>, line: Option<u64>, entry: ChatEntryKind) -> u64 {
         self.state.last_seq += 1;
@@ -722,6 +778,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         approvals: approvals::pending(state),
         agent_started: state.session_started || state.running.is_some(),
         exit: crate::exit::status(Path::new(&state.repo)),
+        shells: shell::running(&chat_dir(Path::new(&state.repo))),
     }
 }
 
@@ -806,6 +863,7 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
         };
         let id = chat.push(None, None, entry);
         let queued = chat.state.running.is_some() || !chat.state.queue.is_empty();
+        let context = shell::context_in(&chat.dir);
         chat.state.queue.push(QueuedMessage {
             id,
             text: text.to_owned(),
@@ -814,6 +872,7 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
             at: now_ms(),
             sent: None,
             attachments: files,
+            context,
         });
         if let Some(model) = &options.model {
             chat.state.model = Some(model.clone()).filter(|m| !m.is_empty());
@@ -1110,6 +1169,7 @@ pub fn end(root: &Path) -> Result<ChatEnded, String> {
             at: now_ms(),
             sent: None,
             attachments: Vec::new(),
+            context: None,
         });
         chat.state.ending = Some(id);
         Ok((Some(id), None))
@@ -1330,7 +1390,9 @@ pub fn log(
 ) -> ChatLog {
     let dir = chat_dir(root);
     let deadline = wait.map(|w| std::time::Instant::now() + w);
+    let target = shell::Target::Main(root.to_owned());
     loop {
+        shell::try_catch_up(&target);
         let mut entries = read_entries(&dir);
         if let Some(since) = since {
             entries.retain(|e| e.seq > since);
@@ -1453,10 +1515,16 @@ pub(crate) fn turn_prompt(messages: &[QueuedMessage]) -> String {
 /// The prompt for a turn answering `messages`; with `inline_images`, image
 /// attachments are left out of the text (they go as content blocks).
 pub(crate) fn turn_prompt_with(messages: &[QueuedMessage], inline_images: bool) -> String {
-    let render = |m: &QueuedMessage| match m.source.as_str() {
-        "event" => format!("[Pons event] {}", m.text),
-        crate::exit::EXIT_SOURCE => format!("[Pons exit] {}", m.text),
-        _ => attachments::with_note(&m.text, &m.attachments, inline_images),
+    let render = |m: &QueuedMessage| {
+        let text = match m.source.as_str() {
+            "event" => format!("[Pons event] {}", m.text),
+            crate::exit::EXIT_SOURCE => format!("[Pons exit] {}", m.text),
+            _ => attachments::with_note(&m.text, &m.attachments, inline_images),
+        };
+        match &m.context {
+            Some(context) => format!("{context}\n\n{text}"),
+            None => text,
+        }
     };
     if messages.len() == 1 {
         return render(&messages[0]);
@@ -2400,6 +2468,45 @@ pub fn render_entry(entry: &ChatEntry) -> String {
             }
             line
         }
+        ChatEntryKind::Shell {
+            id, command, by, ..
+        } => {
+            format!("$ {command}   (command {id}, run by {by})")
+        }
+        ChatEntryKind::ShellOutput { text, capped, .. } => {
+            let mut out = text.trim_end_matches('\n').to_owned();
+            if *capped {
+                out.push_str("\n  … more output: pons chat run-output <id>");
+            }
+            out
+        }
+        ChatEntryKind::ShellEnd {
+            id,
+            exit_code,
+            stopped,
+            duration_ms,
+            tail,
+            note,
+            ..
+        } => {
+            let how = match (stopped, exit_code) {
+                (true, _) => "stopped".to_owned(),
+                (false, Some(code)) => format!("exit {code}"),
+                (false, None) => "ended".to_owned(),
+            };
+            let mut line = String::new();
+            if let Some(tail) = tail {
+                line.push_str(&format!("  …\n{}\n", tail.trim_end()));
+            }
+            line.push_str(&format!(
+                "— command {id} {how} after {}{}",
+                pons_core::runs::human_duration(*duration_ms),
+                note.as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default()
+            ));
+            line
+        }
     }
 }
 
@@ -2632,6 +2739,11 @@ pub(crate) mod tests {
             "`max_attempts`",
             "The person's word wins",
             "\"just do it yourself\"",
+            // Commands for the person go in shell blocks (#147).
+            "fenced code block\nmarked `sh`",
+            "Run here",
+            "Open in\nTerminal",
+            "Never tell them to use Claude Code's\nTerminal panel",
         ] {
             assert!(PROMPT.contains(rule), "prompt lacks {rule:?}");
         }
@@ -2804,6 +2916,7 @@ warning: something on stderr
             at: 0,
             sent: None,
             attachments: Vec::new(),
+            context: None,
         };
         assert_eq!(turn_prompt(&[m(1, "one", "user")]), "one");
         let merged = turn_prompt(&[m(1, "one", "user"), m(2, "checks failed", "event")]);
@@ -3023,6 +3136,7 @@ warning: something on stderr
             at: 0,
             sent: None,
             attachments: Vec::new(),
+            context: None,
         };
         let mut queue = vec![m(1, "user"), m(2, "event"), m(3, END_SOURCE), m(4, "user")];
         let ids = |v: &[QueuedMessage]| v.iter().map(|m| m.id).collect::<Vec<_>>();

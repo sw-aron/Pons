@@ -380,6 +380,8 @@ export interface ChatStatus {
   agent_started?: boolean;
   /** The project's queued exit (#129), active or the last one until dismissed. */
   exit?: ExitState | null;
+  /** `!` commands still running in this chat (#147). */
+  shells?: ShellCommand[];
 }
 
 /** A queued exit (#129): when running agents are done, the project finishes
@@ -414,6 +416,32 @@ export interface ExitState {
   deploy?: string | null;
   summary?: string | null;
   error?: string | null;
+}
+/** A shell command a person ran in a chat (`!`, Run here; #147). It runs on the host. */
+export interface ShellCommand {
+  /** The seq of its `shell` entry. */
+  id: number;
+  command: string;
+  cwd: string;
+  repo: string;
+  lane?: string | null;
+  by: string;
+  pid: number;
+  started_at: number;
+  running: boolean;
+  exit_code?: number | null;
+  stopped?: boolean;
+  ended_at?: number | null;
+  bytes?: number;
+  note?: string | null;
+}
+/** `chat_run_output`: a command and its output (the tail, or from an offset). */
+export interface ShellOutput {
+  command: ShellCommand;
+  output: string;
+  offset: number;
+  next_offset: number;
+  truncated: boolean;
 }
 interface ChatEntryBase {
   seq: number;
@@ -454,6 +482,18 @@ export type ChatEntry = ChatEntryBase &
         lane?: string | null;
       }
     | { kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null }
+    | { kind: "shell"; id: number; command: string; cwd: string; by: string; lane?: string | null }
+    | { kind: "shell_output"; id: number; text: string; capped?: boolean }
+    | {
+        kind: "shell_end";
+        id: number;
+        exit_code: number | null;
+        stopped: boolean;
+        duration_ms: number;
+        bytes: number;
+        tail?: string | null;
+        note?: string | null;
+      }
   );
 export interface ChatLog {
   entries: ChatEntry[];

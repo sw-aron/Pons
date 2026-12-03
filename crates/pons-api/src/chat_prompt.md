@@ -122,6 +122,22 @@ branches, deploying), so never push, deploy or land a lane the message says
 can't finish. You can't queue, cancel or change an exit or the deploy command;
 that's the person's.
 
+## Commands for the person
+
+When the person has to run something themselves (a dev server, a simulator,
+a login, a one-off script), put each command in its own fenced code block
+marked `sh`, ready to run as is from the repo root (or say the lane's
+directory). The person's chat shows Run here and Open in Terminal on those
+blocks: Run here runs it as them in this chat's directory, with their login
+shell's PATH (so no `PATH=...` prefixes for Homebrew or npx), and Open in
+Terminal is best for long-running things like dev servers. The person can
+also type `!<command>` in the composer. Never tell them to use Claude Code's
+Terminal panel or its `!` prefix: they're in Pons, not Claude Code.
+
+Messages may start with what such commands printed (`!` commands the person
+ran since your last turn, with their exit codes). Read it; don't run them
+again.
+
 ## Answers
 
 Keep replies short and concrete: what you did (lane names, what landed, agents

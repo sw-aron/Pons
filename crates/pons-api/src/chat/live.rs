@@ -1341,6 +1341,7 @@ mod tests {
             at: 0,
             sent: sent.then(|| "u".to_owned()),
             attachments: Vec::new(),
+            context: None,
         }
     }
 

@@ -1001,6 +1001,8 @@ export interface ChatStatus {
   agent_started?: boolean;
   /** The project's queued exit (#129), active or the last one until dismissed. */
   exit?: ExitState | null;
+  /** `!` commands still running in this chat (#147). */
+  shells?: ShellCommand[];
 }
 
 /** A queued exit (#129, `pons exit`): when running agents are done, the
@@ -1036,6 +1038,32 @@ export interface ExitState {
   summary?: string | null;
   error?: string | null;
 }
+/** A shell command a person ran in a chat (`!`, Run here; #147). */
+export interface ShellCommand {
+  /** The seq of its `shell` entry. */
+  id: number;
+  command: string;
+  cwd: string;
+  repo: string;
+  lane?: string | null;
+  by: string;
+  pid: number;
+  started_at: number;
+  running: boolean;
+  exit_code?: number | null;
+  stopped?: boolean;
+  ended_at?: number | null;
+  bytes?: number;
+  note?: string | null;
+}
+/** `chat_run_output`: a command and its output (the tail, or from an offset). */
+export interface ShellOutput {
+  command: ShellCommand;
+  output: string;
+  offset: number;
+  next_offset: number;
+  truncated: boolean;
+}
 export interface DeploySettings {
   command: string | null;
 }
@@ -1065,6 +1093,12 @@ export type ChatEntry = ChatEntryBase & (
     requester: string; lane?: string | null;
   }
   | { kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null }
+  | { kind: "shell"; id: number; command: string; cwd: string; by: string; lane?: string | null }
+  | { kind: "shell_output"; id: number; text: string; capped?: boolean }
+  | {
+    kind: "shell_end"; id: number; exit_code: number | null; stopped: boolean; duration_ms: number; bytes: number;
+    tail?: string | null; note?: string | null;
+  }
 );
 export interface ChatLog {
   entries: ChatEntry[];
@@ -1111,6 +1145,26 @@ export interface AgentSent {
 }
 
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+/** The terminal app Open in Terminal uses (Settings › General; a per-device preference). */
+export type TerminalApp = "terminal" | "iterm" | "ghostty" | "warp";
+export const TERMINAL_APPS: { id: TerminalApp; label: string }[] = [
+  { id: "terminal", label: "Terminal" },
+  { id: "iterm", label: "iTerm" },
+  { id: "ghostty", label: "Ghostty" },
+  { id: "warp", label: "Warp" },
+];
+const TERMINAL_KEY = "pons.terminalApp";
+export function terminalApp(): TerminalApp {
+  try {
+    const v = localStorage.getItem(TERMINAL_KEY);
+    if (TERMINAL_APPS.some((a) => a.id === v)) return v as TerminalApp;
+  } catch { /* not remembered */ }
+  return "terminal";
+}
+export function setTerminalApp(app: TerminalApp) {
+  try { localStorage.setItem(TERMINAL_KEY, app); } catch { /* not remembered */ }
+}
 
 async function call<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
   if (!inTauri) return mock(command, args) as Promise<T>;
@@ -1358,6 +1412,16 @@ export const api = {
   /** A person's answer to an approval (only on their click). */
   chatAnswer: (repo: string, id: number, allow: boolean, always = false) =>
     request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}) }),
+  /** Run a shell command as the person (`!`, Run here; #147): repo root, or the lane's agent chat. Only on their action. */
+  chatRun: (repo: string, command: string, lane: string | null = null) =>
+    request<ShellCommand>(repo, "chat_run", { command, ...(lane ? { lane } : {}) }),
+  chatRunStop: (repo: string, id: number, lane: string | null = null) =>
+    request<ShellCommand>(repo, "chat_run_stop", { id, ...(lane ? { lane } : {}) }),
+  chatRunOutput: (repo: string, id: number, lane: string | null = null) =>
+    request<ShellOutput>(repo, "chat_run_output", { id, ...(lane ? { lane } : {}) }),
+  /** Open the person's terminal app in `dir` with `command` typed and run (desktop only). */
+  openInTerminal: (dir: string, command: string, app: TerminalApp) =>
+    call<void>("open_in_terminal", { dir, command, app }),
 
   // Queued exit (#129); MCP tools pons_exit_queue / pons_exit_cancel / pons_exit_status / pons_deploy.
   exitStatus: (repo: string) => request<ExitState | null>(repo, "exit_status"),

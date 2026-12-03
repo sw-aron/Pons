@@ -7,6 +7,9 @@
 // Attachments come from the paperclip (the system file picker), dropping
 // files (Tauri gives paths; the browser gives File objects) or pasting
 // images and files. `@` completes the repo's (or lane's) files.
+//
+// A message starting with `!` is a shell command (#147): Enter runs it as
+// the person in the chat's directory instead of sending it to the agent.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, errorText, inTauri, type AttachmentInput, type ChatStatus, type SendExtras } from "../api";
@@ -40,10 +43,14 @@ export interface ComposerProps {
   defaults: { model: string | null; effort: string | null };
   onSend: (text: string, extras: SendExtras) => Promise<boolean>;
   onStop: (clearQueue: boolean) => void;
+  /** Run a `!` command (#147); without it, `!` is sent as text. */
+  onRun?: (command: string) => Promise<boolean>;
+  /** Where `!` commands run, shown while typing one. */
+  runDir?: string | null;
 }
 
 export function Composer(props: ComposerProps) {
-  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop } = props;
+  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop, onRun, runDir } = props;
   const [text, setText] = useState(() => readDraft(draftKey));
   const [files, setFiles] = useState<Pending[]>([]);
   const [choice, setChoice] = useState<ModelChoice>({ model: null, effort: null });
@@ -53,6 +60,7 @@ export function Composer(props: ComposerProps) {
   const area = useRef<HTMLTextAreaElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const running = !!status?.running;
+  const shell = !!onRun && text.trimStart().startsWith("!");
 
   useEffect(() => { writeDraft(draftKey, text); }, [draftKey, text]);
   useLayoutEffect(() => {
@@ -134,6 +142,18 @@ export function Composer(props: ComposerProps) {
   const submit = async () => {
     const msg = text.trim();
     if ((!msg && !files.length) || sending) return;
+    if (shell && onRun) {
+      const command = msg.slice(1).trim();
+      if (!command) return;
+      if (files.length) { setNote("Attachments can't go with a ! command."); return; }
+      setSending(true);
+      setNote(null);
+      setText("");
+      if (!(await onRun(command))) setText(text);
+      setSending(false);
+      area.current?.focus();
+      return;
+    }
     setSending(true);
     setNote(null);
     const extras: SendExtras = {};
@@ -202,13 +222,13 @@ export function Composer(props: ComposerProps) {
     }
   };
 
-  const canSend = (!!text.trim() || files.length > 0) && !sending;
+  const canSend = (shell ? text.trim().length > 1 : !!text.trim() || files.length > 0) && !sending;
   const placeholder = running && status?.live
     ? `Message ${noun} (it sees this at its next step)`
-    : running ? `Message ${noun} (queued until this turn ends)` : "Ask anything. @ files, / commands";
+    : running ? `Message ${noun} (queued until this turn ends)` : `Ask anything. @ files, / commands${onRun ? ", ! to run a command" : ""}`;
 
   return (
-    <div ref={box} className={`chat-composer ${dragging ? "dragging" : ""}`}
+    <div ref={box} className={`chat-composer ${dragging ? "dragging" : ""} ${shell ? "shell" : ""}`}
       onDragOver={(e) => { if (!inTauri && e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
       onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
       onDrop={(e) => {
@@ -262,6 +282,11 @@ export function Composer(props: ComposerProps) {
         }}
       />
       {note && <div className="composer-note small-text">{note}</div>}
+      {shell && (
+        <div className="composer-note small-text faint ellipsis" title={runDir ?? undefined}>
+          Runs as you{runDir ? ` in ${runDir}` : ""}. Its output shows here and goes with {noun}'s next turn.
+        </div>
+      )}
       <div className="chat-composer-bar">
         <button type="button" className="composer-tool icon" title="Attach files (or drop or paste them)"
           onClick={() => void pickFiles()}>
@@ -279,12 +304,13 @@ export function Composer(props: ComposerProps) {
             model: c.model !== undefined ? c.model : prev.model,
             effort: c.effort !== undefined ? c.effort : prev.effort,
           }))} />
-        {running ? (
+        {running && !shell ? (
           <button type="button" className="send-btn stop" title="Stop the running turn" aria-label="Stop" onClick={() => onStop(false)}>
             <span className="stop-square" />
           </button>
         ) : (
-          <button type="button" className="send-btn" title="Send (Enter)" aria-label="Send" disabled={!canSend} onClick={() => void submit()}>
+          <button type="button" className="send-btn" title={shell ? "Run (Enter)" : "Send (Enter)"} aria-label={shell ? "Run" : "Send"}
+            disabled={!canSend} onClick={() => void submit()}>
             {sending ? <Spinner /> : (
               <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M8 13V3.5M3.8 7.5 8 3.3l4.2 4.2" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />

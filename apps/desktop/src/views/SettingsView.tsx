@@ -7,7 +7,7 @@
 // same ones `pons notify` and the MCP tools change.
 
 import { useEffect, useRef, useState } from "react";
-import { api, inTauri, type NotifyKind, type NotifyKindSetting } from "../api";
+import { api, inTauri, setTerminalApp, terminalApp, TERMINAL_APPS, type NotifyKind, type NotifyKindSetting, type TerminalApp } from "../api";
 import { ErrorBox, Spinner, useAction, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
 import { CliToolsCard } from "../cliTools";
@@ -116,6 +116,7 @@ export function SettingsView({ section, at, openMachines }: { section?: Settings
             ))}
           </nav>
           <div className="settings-sections">
+            <GeneralSettings />
             <AgentSettingsCard />
             <GitAccountsCard />
             <CloudHostCard />
@@ -150,6 +151,27 @@ function MachinesLink({ open }: { open?: () => void }) {
           Your other computers (over SSH or paired on your tailnet) run checks for the repos you route to them. Add,
           rename and remove them, and choose where checks run, in Shared assets › Machines.
         </span>
+      </div>
+    </SettingsSection>
+  );
+}
+
+/** This Mac's preferences (kept on this device): the terminal app for a chat's Open in Terminal (#147). */
+function GeneralSettings() {
+  const [app, setApp] = useState<TerminalApp>(terminalApp);
+  return (
+    <SettingsSection id="general">
+      <div className="setting-row">
+        <div className="grow">
+          <div>Terminal app</div>
+          <div className="small-text faint">
+            Open in Terminal on a chat's command opens this app in the chat's folder (the repo, or the lane) and runs the command there.
+          </div>
+        </div>
+        <select className="select" style={{ width: 140 }} value={app}
+          onChange={(e) => { const next = e.target.value as TerminalApp; setApp(next); setTerminalApp(next); }}>
+          {TERMINAL_APPS.map((a) => <option key={a.id} value={a.id}>{a.label}</option>)}
+        </select>
       </div>
     </SettingsSection>
   );
