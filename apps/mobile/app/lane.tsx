@@ -1,12 +1,13 @@
-import { errorText, short, timeAgo, type LandOutcome } from "@pons/client";
+import { actorLabel, errorText, short, timeAgo, type LandOutcome } from "@pons/client";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useState } from "react";
-import { Alert, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { DiffView } from "../components/Diff";
 import { Screen } from "../components/Screen";
 import { ActorChip, Banner, Button, CheckRow, Card, Chip, Dot, Empty, ErrorBox, Label, Row, Spinner, StatusMark } from "../components/ui";
-import { client } from "../lib/client";
-import { usePoll } from "../lib/hooks";
+import { confirm } from "../lib/confirm";
+import { aboutRepo, usePoll } from "../lib/hooks";
+import { canAdmin, canWrite, useClient, useSession } from "../lib/session";
 import { mono, space, useTheme } from "../lib/theme";
 
 const KIND: Record<string, string> = { added: "A", modified: "M", deleted: "D", conflict: "!" };
@@ -20,6 +21,10 @@ const landed = (out: LandOutcome) =>
 export default function LaneReview() {
   const t = useTheme();
   const router = useRouter();
+  const client = useClient();
+  const { me, demo } = useSession();
+  const write = canWrite(me, demo);
+  const admin = canAdmin(me, demo);
   const { repo, lane } = useLocalSearchParams<{ repo: string; lane: string }>();
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -27,11 +32,17 @@ export default function LaneReview() {
 
   const { data, error, loading, reload } = usePoll(
     async () => {
-      const [review, agents] = await Promise.all([client.review(repo, lane), client.agents(repo)]);
-      return { review, agent: agents.find((a) => a.lane === lane) ?? null };
+      const [review, agents, note, queue] = await Promise.all([
+        client.review(repo, lane),
+        client.agents(repo),
+        client.note(repo, lane).catch(() => null),
+        client.queue(repo).catch(() => []),
+      ]);
+      return { review, agent: agents.find((a) => a.lane === lane) ?? null, note, queued: queue.find((q) => q.lane === lane) ?? null };
     },
     [repo, lane],
     3000,
+    aboutRepo(repo),
   );
 
   const run = async (name: string, fn: () => Promise<string | null>) => {
@@ -65,36 +76,54 @@ export default function LaneReview() {
       const out = await client.test(repo, lane);
       return out.passed ? "All checks passed." : "Some checks did not pass.";
     });
-  const doLand = () =>
-    Alert.alert(hasChecks ? "Test and land?" : "Land?", `"${r?.intent}" goes onto trunk${hasChecks ? " if every check passes" : ""}.`, [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Land",
-        onPress: () =>
-          void run("land", async () => {
-            if (hasChecks) {
-              const out = await client.landTested(repo, lane);
-              return out.land ? landed(out.land) : "Not landed: some checks did not pass.";
-            }
-            return landed(await client.land(repo, lane));
-          }),
-      },
-    ]);
-  const doStop = () =>
-    Alert.alert("Stop the agent?", "It stops where it is. Work it already did stays in the lane.", [
-      { text: "Cancel", style: "cancel" },
-      { text: "Stop agent", style: "destructive", onPress: () => void run("stop", async () => (await client.agentStop(repo, lane), "Agent stopped.")) },
-    ]);
+  const doLand = async () => {
+    if (!(await confirm(hasChecks ? "Test and land?" : "Land?", `"${r?.intent}" goes onto trunk${hasChecks ? " if every check passes" : ""}.`, "Land"))) return;
+    await run("land", async () => {
+      if (hasChecks) {
+        const out = await client.landTested(repo, lane);
+        return out.land ? landed(out.land) : "Not landed: some checks did not pass.";
+      }
+      return landed(await client.land(repo, lane));
+    });
+  };
+  const doStop = async () => {
+    if (!(await confirm("Stop the agent?", "It stops where it is. Work it already did stays in the lane.", "Stop agent", true))) return;
+    await run("stop", async () => (await client.agentStop(repo, lane), "Agent stopped."));
+  };
+  const doApprove = async () => {
+    if (!r) return;
+    const files = r.protected_files ?? [];
+    if (!(await confirm("Approve the protected files?", `${files.join(", ")}\n\nThis version may then land. You're recorded as the approver.`, "Approve"))) return;
+    await run("approve", async () => (await client.approve(repo, lane), "Approved this version."));
+  };
+  const doQueue = () =>
+    run("queue", async () => {
+      if (data?.queued) {
+        await client.queueRemove(repo, lane);
+        return "Taken out of the landing queue.";
+      }
+      await client.queueAdd(repo, [lane]);
+      return "Added to the landing queue. It lands when the queue runs on the Mac.";
+    });
+  const doRemove = async () => {
+    if (!(await confirm(`Remove ${lane}?`, "The lane and its working copy are deleted. Landed work stays on trunk.", "Remove lane", true))) return;
+    await run("remove", async () => {
+      await client.laneRemove(repo, lane);
+      router.back();
+      return null;
+    });
+  };
 
   const canLand = !!r && r.files.length > 0 && !r.has_conflict && !agent?.running;
+  const needsApproval = !!r && (r.protected_files?.length ?? 0) > 0 && !r.approval;
 
-  const footer = r ? (
+  const footer = r && write ? (
     <>
       <Button title="Sync" onPress={() => void doSync()} busy={busy === "sync"} disabled={!!busy || r.on_trunk_tip} style={s.flex} />
       <Button
         title={hasChecks ? "Test & land" : "Land"}
         kind="primary"
-        onPress={doLand}
+        onPress={() => void doLand()}
         busy={busy === "land"}
         disabled={!!busy || !canLand}
         style={s.flex2}
@@ -135,13 +164,47 @@ export default function LaneReview() {
                   </View>
                 </Row>
                 <View style={s.agentButtons}>
-                  <Button
-                    title="View log"
-                    kind="default"
-                    style={s.flex}
-                    onPress={() => router.push({ pathname: "/agent", params: { repo, lane } })}
-                  />
-                  {agent.running && <Button title="Stop agent" style={s.flex} busy={busy === "stop"} disabled={!!busy} onPress={doStop} />}
+                  <Button title="Open chat" kind="primary" style={s.flex} onPress={() => router.push({ pathname: "/agent", params: { repo, lane } })} />
+                  {agent.running && write && <Button title="Stop agent" style={s.flex} busy={busy === "stop"} disabled={!!busy} onPress={() => void doStop()} />}
+                </View>
+              </Card>
+            </>
+          )}
+
+          {needsApproval && (
+            <>
+              <Label>Protected files</Label>
+              <Card>
+                <View style={{ padding: space.md, gap: space.sm }}>
+                  <Text style={{ color: t.text, fontSize: 14, lineHeight: 20 }}>
+                    This change touches {r.protected_files?.join(", ")}. A person has to approve this version before it can land.
+                  </Text>
+                  {admin ? (
+                    <Button title="Approve" kind="primary" busy={busy === "approve"} disabled={!!busy} onPress={() => void doApprove()} />
+                  ) : (
+                    <Text style={{ color: t.text2, fontSize: 13 }}>Approving needs an admin token.</Text>
+                  )}
+                </View>
+              </Card>
+            </>
+          )}
+          {r.approval && (
+            <Text style={{ color: t.text2, fontSize: 13, marginTop: space.md }}>
+              ✓ Protected files approved by {actorLabel(r.approval.actor)} {timeAgo(r.approval.created_at)}
+            </Text>
+          )}
+
+          {data?.note && (
+            <>
+              <Label>Handoff note</Label>
+              <Card>
+                <View style={{ padding: space.md, gap: 4 }}>
+                  <Text selectable style={{ color: t.text, fontSize: 14, lineHeight: 20 }}>
+                    {data.note.text}
+                  </Text>
+                  <Text style={{ color: t.text3, fontSize: 12 }}>
+                    {actorLabel(data.note.actor)} · {timeAgo(data.note.updated_at)}
+                  </Text>
                 </View>
               </Card>
             </>
@@ -217,6 +280,13 @@ export default function LaneReview() {
 
           <Label>Diff</Label>
           <DiffView diff={r.diff} truncated={r.diff_truncated} />
+
+          {write && (
+            <View style={s.more}>
+              <Button title={data?.queued ? "Take out of the queue" : "Add to landing queue"} kind="ghost" busy={busy === "queue"} disabled={!!busy || r.files.length === 0} onPress={() => void doQueue()} />
+              <Button title="Remove lane" kind="ghost" busy={busy === "remove"} disabled={!!busy || !!agent?.running} onPress={() => void doRemove()} />
+            </View>
+          )}
         </>
       )}
     </Screen>
@@ -233,4 +303,5 @@ const s = StyleSheet.create({
   kind: { width: 16, fontFamily: mono, fontSize: 13, fontWeight: "700" },
   path: { flex: 1, fontFamily: mono, fontSize: 13 },
   num: { fontFamily: mono, fontSize: 12, fontWeight: "600" },
+  more: { flexDirection: "row", flexWrap: "wrap", gap: space.sm, marginTop: space.xl },
 });

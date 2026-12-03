@@ -397,7 +397,8 @@ enum NotifyCommand {
     /// Every notification kind and whether it's on.
     List,
     /// Switch a kind on or off: agent_finished, checks_failed, lane_ready,
-    /// approval_needed, landed, queue_failed or task_status.
+    /// approval_needed, landed, queue_failed, task_status, chat_reply or
+    /// chat_approval.
     Set {
         kind: String,
         #[arg(value_enum)]
@@ -422,6 +423,10 @@ enum RemoteCommand {
     /// Per-user permissions for remote callers (~/.pons/permissions.toml).
     #[command(subcommand)]
     User(UserCommand),
+    /// Phones that get push notifications (they turn pushes on themselves,
+    /// from the app).
+    #[command(subcommand)]
+    Push(PushCommand),
     /// Check whether a principal may do an action: read, write, agent-start,
     /// land, publish, approve, settings, secrets or tokens.
     Can {
@@ -434,6 +439,19 @@ enum RemoteCommand {
         /// Cap by this token scope (default: the named token's own scope).
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PushCommand {
+    /// Phones registered for pushes, with the device token that registered
+    /// each (push tokens masked).
+    List,
+    /// Stop pushes to a phone (it can turn them on again from the app while
+    /// its device token is valid; revoke the token to cut it off).
+    Rm {
+        /// Phone id from `pons remote push list`.
+        id: String,
     },
 }
 
@@ -2784,6 +2802,14 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Remote(RemoteCommand::Token(TokenCommand::List)) => {
             let tokens = remote::token_list().map_err(|e| anyhow!(e))?;
             out.print(&tokens, || remote::render_tokens(&tokens))
+        }
+        Command::Remote(RemoteCommand::Push(PushCommand::List)) => {
+            let devices = remote::push_list().map_err(|e| anyhow!(e))?;
+            out.print(&devices, || remote::render_push_devices(&devices))
+        }
+        Command::Remote(RemoteCommand::Push(PushCommand::Rm { id })) => {
+            let removed = remote::push_remove(&id).map_err(|e| anyhow!(e))?;
+            out.print(&removed, || format!("Stopped pushes to {id}"))
         }
         Command::Remote(RemoteCommand::User(UserCommand::List)) => {
             let users = remote::user_list().map_err(|e| anyhow!(e))?;
@@ -5826,6 +5852,8 @@ mod tests {
             ("remote user set", "pons_remote_user_set"),
             ("remote user rm", "pons_remote_user_remove"),
             ("remote can", "pons_remote_can"),
+            ("remote push list", "pons_remote_push_list"),
+            ("remote push rm", "pons_remote_push_remove"),
             ("account list", "pons_account_list"),
             ("account show", "pons_account_show"),
             ("account add", "pons_account_add"),

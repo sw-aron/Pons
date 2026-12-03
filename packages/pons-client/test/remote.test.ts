@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { remoteClient, RemoteError } from "../src/remote";
+
+function fakeFetch(reply: (url: string, init: RequestInit) => { status: number; body: unknown }) {
+  const calls: { url: string; init: RequestInit }[] = [];
+  const f = (async (url: string, init: RequestInit) => {
+    calls.push({ url, init });
+    const r = reply(url, init);
+    return { ok: r.status < 300, status: r.status, json: async () => r.body } as Response;
+  }) as unknown as typeof fetch;
+  return { f, calls };
+}
+
+test("chat requests go to /v1/rpc with the envelope; ops to /v1/op", async () => {
+  const { f, calls } = fakeFetch(() => ({ status: 200, body: { id: 1, result: { id: 7, queued: false, status: {} } } }));
+  const c = remoteClient("https://h.example/", "pons_t", { fetch: f, actor: "human:phone", headers: { "CF-Access-Client-Id": "i" } });
+  await c.chatSend("/r", "hello");
+  assert.equal(calls[0].url, "https://h.example/v1/rpc");
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), { id: 1, repo: "/r", method: "chat_send", params: { text: "hello", from: "human:phone" } });
+  const headers = calls[0].init.headers as Record<string, string>;
+  assert.equal(headers.Authorization, "Bearer pons_t");
+  assert.equal(headers["CF-Access-Client-Id"], "i");
+
+  await c.pushRegister("ExponentPushToken[x]", "ios");
+  assert.equal(calls[1].url, "https://h.example/v1/op/push_register");
+  assert.deepEqual(JSON.parse(String(calls[1].init.body)), { expo_token: "ExponentPushToken[x]", platform: "ios" });
+
+  await c.chatAnswer("/r", 4, true);
+  assert.deepEqual(JSON.parse(String(calls[2].init.body)).params, { id: 4, allow: true });
+});
+
+test("whoami reads the plain reply; errors carry the status", async () => {
+  const { f } = fakeFetch((url) =>
+    url.endsWith("/v1/whoami")
+      ? { status: 200, body: { id: "a", name: "phone", scope: "admin", role: "owner", effective: "owner" } }
+      : { status: 403, body: { error: "needs owner" } },
+  );
+  const c = remoteClient("https://h.example", "pons_t", { fetch: f });
+  assert.equal((await c.whoami()).name, "phone");
+  await assert.rejects(c.approve("/r", "x"), (e: unknown) => e instanceof RemoteError && e.status === 403 && e.message === "needs owner");
+});
+
+test("an unreachable host is a RemoteError with status 0", async () => {
+  const f = (async () => {
+    throw new TypeError("Network request failed");
+  }) as unknown as typeof fetch;
+  await assert.rejects(remoteClient("https://h.example", "t", { fetch: f }).repos(), (e: unknown) => e instanceof RemoteError && e.status === 0);
+});

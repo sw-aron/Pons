@@ -12,6 +12,17 @@ TypeScript source directly.
 - `remote.ts`: `remoteClient(baseUrl, token)`, a fetch-based client for `ponsd`'s
   HTTP transport (`pons daemon serve-remote`, tokens from `pons remote token
   create`), plus `remoteHealth(baseUrl)`. See "Remote access" in docs/SPEC.md.
+- `pairing.ts`: `parsePairingUrl` for the desktop's `pons://pair?url=&token=`
+  QR codes (and Expo dev-client forms), `normalizeHostUrl`, `accessHeaders`
+  for Cloudflare Access.
+- `events.ts`: `connectEvents(baseUrl, token, ...)`, a reconnecting
+  `GET /v1/events` reader (XMLHttpRequest by default, since React Native's
+  fetch can't stream), with `SseParser` and `reconnectDelay`.
+- `push.ts`: `enablePush`, the phone's push setup with every failure as a
+  reason, and `pushTarget` for routing a tapped push.
+
+`npm test` compiles `test/*.test.ts` and runs them with Node's test runner;
+`npx tsc --noEmit` typechecks.
 
 ```ts
 import { mockClient, type PonsClient } from "@pons/client";

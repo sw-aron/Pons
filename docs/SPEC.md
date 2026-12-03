@@ -666,7 +666,7 @@ for owners who'd rather not run a tunnel or own a domain.
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
 | `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"; `{"type":"chat","event":"entry","repo","entry","ts"}` per main-chat transcript entry and `{"type":"chat","event":"status","repo","status","ts"}` when a turn starts or ends, for turns ponsd runs; see "Pons chat"), and a keep-alive comment every 15 s |
 
@@ -2866,6 +2866,8 @@ app:
 | `landed` | a lane's change landed on trunk |
 | `queue_failed` | the landing queue couldn't land a lane (with the reason) |
 | `task_status` | a task's status or step changed (done, failed, ready for its next step, landed; see [Tasks](#tasks-79)) |
+| `chat_reply` | a main-chat turn that ponsd ran ended (phone pushes only) |
+| `chat_approval` | the main chat or a lane agent asks to allow a tool (phone pushes only) |
 
 **Derived by polling, not pushed.** Agents, checks and queue runs live in
 other processes, so there is no single place that sees these events happen.
@@ -2900,6 +2902,38 @@ or `notify-send` (`--dry-run` only builds it).
   [Pons events wake the chat](#pons-events-wake-the-chat-65)) and keeps
   polling while any chat wants events. With nobody interested it forgets its
   snapshots.
+- `ponsd` sends each notification as a phone push (below) while any phone
+  is registered, and keeps the watcher running for that.
+
+The last two kinds aren't derived by the watcher: ponsd raises them from
+its own chat events, so they only cover turns ponsd runs. They can't wake a
+main chat (`pons chat events` refuses them).
+
+### Phone pushes (#26)
+
+A phone registers its Expo push token with its device token
+(`POST /v1/op/push_register`); `~/.pons/push-devices.toml` (0600) keeps the
+Expo token, the platform, and which device token registered it. Revoking
+that device token stops its pushes at once (`push::active` joins the two
+files); `pons remote push list|rm <id>` (MCP `pons_remote_push_list|remove`)
+shows and forgets phones, with Expo tokens masked. Over HTTP a token only
+sees and changes its own phones, and full Expo tokens are never echoed.
+
+ponsd sends through the Expo push API (`https://exp.host/--/api/v2/push/send`,
+or `PONS_EXPO_PUSH_URL`, which must be https or loopback http; an optional
+`PONS_EXPO_ACCESS_TOKEN` is sent as a bearer token) on one background
+thread, 100 messages a request. A `DeviceNotRegistered` ticket forgets the
+phone.
+
+- **Settings.** The `pons notify` switches apply: a kind switched off isn't
+  pushed. The phone shows and (admin) changes the same switches.
+- **Rate limit.** At most 6 pushes a minute per phone; the rest are folded
+  into one "N more updates" push when the minute is up.
+- **No secrets or code.** Push bodies are built by `pons_core::push::push_text`
+  from the kind, repo name, lane and counts only: never check output, queue
+  errors, file paths, chat text or tool input. Approvals name the tool
+  (`Bash`), not what it would run. `data` carries `kind`, `repo`,
+  `repo_name` and `lane` so a tap opens the right screen.
 
 ## Auto-update (M7)
 
@@ -3047,34 +3081,60 @@ the service actions do (`pons_daemon_install` with `ponsd`,
 `one_version_everywhere` test in the desktop crate and a step in
 `release.yml` fail if they drift; bump all three together.
 
-## Phone app (draft)
+## Phone app (#26)
 
-A phone is a remote control for Pons, not a place where repos live. It talks
-to a user's daemon or the cloud tier over M5's remote transport and does what
-you'd do away from the desk:
-- see lanes and agents across projects, with live agent output
-- get push notifications when an agent finishes, a check fails, or a lane
-  needs a human approval (protected paths)
-- review a lane: intent, diff, checks, cost and the handoff note
-- approve, land, queue, undo or stop an agent
-- start an agent on a task by typing or dictating it
-- ask `pons ask` questions about the code
+A phone is a remote control for Pons, not a place where repos live
+(`apps/mobile`, Expo with expo-router, iOS and Android from one TypeScript
+codebase). It talks to `ponsd` over M5's HTTP transport through
+`remoteClient(url, token)` from `packages/pons-client`, the same calls the
+desktop makes; unpaired, it shows the mock backend as a demo.
 
-Stack: React Native with Expo (`apps/mobile`), for iOS and Android from one
-TypeScript codebase. Expo handles push notifications, over-the-air updates
-(the same "what's new" tours as the desktop) and store builds. Types and API
-calls are shared with the desktop app through a TypeScript package
-(`packages/pons-client`), so a new Request appears in both apps at once.
+**Pairing.** Desktop Settings → *Pair a phone* makes a device token with the
+chosen scope (read, write, admin; host-only `create_token`) and shows a QR
+code of `pons://pair?url=<address>&token=<pons_…>&name=<device>` (plus
+`cf_id`/`cf_secret` for a host behind Cloudflare Access). The address is
+prefilled from what the host reports (remote access's `magicdns_url` or
+`url` from #107 when present, else a non-loopback `--http` address) and remembered. The phone scans it (expo-camera) or takes
+the same three fields typed in; it checks them with `/v1/whoami` before
+saving. Tokens live in the OS keychain (expo-secure-store), one entry per
+host; several hosts can be paired and switched between. Plain `http://` works
+for tailnet addresses: iOS allows local networking and `ts.net`, Android
+allows cleartext.
 
-Why not Tauri's mobile target: it would reuse the desktop web UI, but a
-desk-sized UI isn't what a phone needs, its mobile support is younger, and
-push notifications and background work are easier in Expo. The desktop stays
-on Tauri because it needs the Rust engine in-process; the phone never runs
-the engine.
+**Screens.** Projects; a project (main chat, waiting approvals, running
+agents, lanes, recently landed, issues, history and cost, chat sessions);
+the main chat (read, send, queue while a turn runs, stop, inline approvals:
+allow, always allow, deny); chat sessions (end with handoff,
+start over, read old sessions); a lane (intent, provenance, agent, handoff
+note, readiness, checks, files and a read-only diff, approve protected
+files, add to the landing queue, remove, sync, test and land); a lane's agent
+chat (follow-ups, stop, with the raw log as fallback); start an agent;
+issues (list, read, comment, close/reopen, new); an inbox (every waiting
+approval across projects plus the notifications seen while open); agents
+across projects; settings (hosts, pushes, the host's notify switches).
 
-It talks to `ponsd` through `remoteClient(url, token)` (M5 part 2's HTTP
-transport, see "Remote access"), or a mock backend, like the desktop app in a
-browser.
+**Live updates.** `connectEvents` reads `GET /v1/events` over
+XMLHttpRequest (React Native's fetch can't stream) while the app is in the
+foreground, reconnecting with backoff (1 s doubling to 30 s, jittered) and
+stopping on 401/403; screens reload on matching events and poll slowly
+otherwise. Lane agent chats are polled (`agent_chat_log` with `since`).
+
+**Pushes.** Turning pushes on asks permission, gets an Expo push token for
+the EAS project (`extra.eas.projectId`) and registers it with that host
+([Phone pushes](#phone-pushes-26)); a tap opens the lane, chat or inbox.
+
+**Roles.** The phone acts as `human:<device name>`; the host records the
+authenticated principal either way. Approvals need an admin token (owner);
+chatting, starting agents and landing need write.
+
+**Left on the desktop.** Running the landing queue and syncing issues
+(not remote ops yet); secrets, git credentials and anything needing the
+host's file pickers or keychain; agent and library settings; previews;
+publishing PRs; `why`/`ask`.
+
+Why not Tauri's mobile target: a desk-sized UI isn't what a phone needs,
+and push notifications are easier in Expo. The desktop stays on Tauri
+because it needs the Rust engine in-process; the phone never runs it.
 
 ## Decisions log
 
@@ -3105,6 +3165,7 @@ browser.
 | 2026-12-01 | The app gets a first-run tour with skippable MCP setup (headless included), auto-update, and stacked "what's new" tours for every version a user missed. |
 | 2026-12-01 | The desktop app checks for updates every minute while running and offers a one-click restart via a toast. |
 | 2026-12-01 | Phone app: React Native with Expo, a remote control over M5's transport; types shared with the desktop through `packages/pons-client`. |
+| 2026-12-02 | Phone pairing is a QR code of `pons://pair?url&token` made by the desktop from a fresh device token; tokens stay in the phone's keychain. Pushes go from ponsd through Expo's push API to phones registered per device token, rate-limited, obeying `pons notify`, with bodies built only from kind, repo, lane and counts. |
 | 2026-12-01 | PR mode (`land_via = "pr"`): landing stays local; `pons publish` sends one landing per pull request, oldest first, squash-merged once CI passes; fetch replaces the landing with the squash commit (matched by `Pons-Change` trailer, else same tree on the same base) instead of rebasing; PR state lives in `.pons/publish.json` (no migration); `gh` runs in the caller's process. |
 | 2026-12-01 | Lane scopes are enforced at review and land, not snapshot (work is never lost), plus read-only files in the lane and Claude Code permission rules; exclusive scopes are locks with a conservative literal-prefix overlap test; protected paths in trunk's `pons.toml` need a human approval keyed on (tree, parent); agents (by `$PONS_ACTOR`) can't approve, and `pons_approve` needs `confirm_human`. |
 | 2026-12-01 | Checkpoints are jj's commit predecessors (evolution log) of a lane's current change; undo writes the chosen tree as a new snapshot, so undo is itself undoable, and replays onto the current base if the lane was synced since. |

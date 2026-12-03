@@ -3,3 +3,23 @@ export * from "./format";
 export type { PonsClient } from "./client";
 export { createMockClient, mockClient } from "./mock";
 export { remoteClient, remoteHealth, RemoteError, type RemoteOptions } from "./remote";
+export {
+  accessHeaders,
+  checkPairing,
+  isDeviceToken,
+  normalizeHostUrl,
+  PairingError,
+  parsePairingUrl,
+  type Pairing,
+} from "./pairing";
+export {
+  connectEvents,
+  reconnectDelay,
+  SseParser,
+  xhrTransport,
+  type EventsOptions,
+  type EventsState,
+  type StreamHandlers,
+  type Transport,
+} from "./events";
+export { enablePush, pushTarget, type PushPermission, type PushPlatform, type PushSetup, type PushTarget } from "./push";

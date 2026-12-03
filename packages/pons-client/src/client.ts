@@ -1,16 +1,36 @@
 import type {
+  AgentChatLog,
   AgentLog,
   AgentName,
   AgentRun,
+  AgentSent,
+  Approval,
+  ChatApproval,
+  ChatEnded,
+  ChatLog,
+  ChatSent,
+  ChatSession,
+  ChatSessionView,
+  ChatStatus,
+  CostReport,
+  HandoffNote,
+  Issue,
+  IssueEdit,
+  IssueState,
   LandOutcome,
   Landing,
   LaneView,
+  NotifyKind,
+  NotifyKindSetting,
+  PushDevice,
+  QueueEntry,
   RemoteStatus,
   RepoEntry,
   Review,
   SyncOutcome,
   TestOutcome,
   TestedLanding,
+  WhoAmI,
 } from "./types";
 
 /**
@@ -26,6 +46,8 @@ export interface PonsClient {
   lanes(repo: string): Promise<LaneView[]>;
   review(repo: string, lane: string): Promise<Review>;
   laneNew(repo: string, name: string, intent: string): Promise<LaneView>;
+  laneDescribe(repo: string, lane: string, intent: string): Promise<LaneView>;
+  laneRemove(repo: string, lane: string): Promise<unknown>;
   /** Move a lane onto the latest trunk. `null` syncs every lane. */
   sync(repo: string, lane: string | null): Promise<SyncOutcome>;
   /** Run the configured checks. */
@@ -34,10 +56,53 @@ export interface PonsClient {
   /** Run checks, then land if they all pass. */
   landTested(repo: string, lane: string): Promise<TestedLanding>;
   log(repo: string, limit?: number): Promise<Landing[]>;
+  /** Approve a lane's protected paths. A person's action: needs an admin token (owner). */
+  approve(repo: string, lane: string): Promise<Approval>;
+  note(repo: string, lane: string): Promise<HandoffNote | null>;
+  queue(repo: string): Promise<QueueEntry[]>;
+  queueAdd(repo: string, lanes: string[]): Promise<QueueEntry[]>;
+  queueRemove(repo: string, lane: string): Promise<QueueEntry[]>;
+  cost(repo: string, lane?: string | null, sinceDays?: number | null): Promise<CostReport>;
 
   /** Agent runs, for one repo or (null) all of them. */
   agents(repo: string | null): Promise<AgentRun[]>;
   agentLog(repo: string, lane: string): Promise<AgentLog>;
   agentStop(repo: string, lane: string): Promise<AgentRun>;
-  agentStart(repo: string, lane: string, task: string, agent: AgentName, model?: string | null): Promise<AgentRun>;
+  agentStart(repo: string, lane: string, task: string, agent: AgentName | null, model?: string | null): Promise<AgentRun>;
+  /** A lane agent's chat (#67). */
+  agentChatLog(repo: string, lane: string, opts?: { since?: number; limit?: number }): Promise<AgentChatLog>;
+  agentSend(repo: string, lane: string, text: string): Promise<AgentSent>;
+
+  /** The repo's main chat (M8). */
+  chatLog(repo: string, opts?: { since?: number; limit?: number }): Promise<ChatLog>;
+  chatStatus(repo: string): Promise<ChatStatus>;
+  chatSend(repo: string, text: string): Promise<ChatSent>;
+  chatStop(repo: string, clearQueue?: boolean): Promise<ChatStatus>;
+  /** Start over without a handoff (forgets the session). */
+  chatReset(repo: string): Promise<ChatStatus>;
+  /** End the session with a handoff: the chat writes a summary and notes, then a new session starts (#69). */
+  chatEnd(repo: string): Promise<ChatEnded>;
+  chatSessions(repo: string): Promise<ChatSession[]>;
+  chatShow(repo: string, id: number): Promise<ChatSessionView>;
+  /** Pending approvals (or all kept), from the chat and lane agents. */
+  chatApprovals(repo: string, all?: boolean): Promise<ChatApproval[]>;
+  /** A person's answer. Recorded as `human:<device>` by the host, whatever the client says. */
+  chatAnswer(repo: string, id: number, allow: boolean, always?: boolean): Promise<ChatApproval>;
+
+  issues(repo: string, state: IssueState | null): Promise<Issue[]>;
+  issue(repo: string, key: string): Promise<Issue>;
+  issueNew(repo: string, title: string, body: string, labels?: string[]): Promise<Issue>;
+  issueEdit(repo: string, key: string, edit: IssueEdit): Promise<Issue>;
+  issueComment(repo: string, key: string, body: string): Promise<Issue>;
+
+  notifyList(): Promise<NotifyKindSetting[]>;
+  notifySet(kind: NotifyKind, enabled: boolean): Promise<NotifyKindSetting[]>;
+
+  /** Who this device is (token name, scope, role). */
+  whoami(): Promise<WhoAmI>;
+  /** Turn on pushes to this phone (an Expo push token). */
+  pushRegister(expoToken: string, platform: string | null): Promise<PushDevice>;
+  pushUnregister(expoToken: string): Promise<{ removed: number }>;
+  pushDevices(): Promise<PushDevice[]>;
+  pushTest(): Promise<{ sent: number }>;
 }

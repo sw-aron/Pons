@@ -234,6 +234,8 @@ fn agent_workflow_over_mcp() {
             "pons_queue_remove",
             "pons_queue_run",
             "pons_remote_can",
+            "pons_remote_push_list",
+            "pons_remote_push_remove",
             "pons_remote_status",
             "pons_remote_token_create",
             "pons_remote_token_import",

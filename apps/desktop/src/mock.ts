@@ -596,6 +596,18 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return mockRemoteAccess(command, args);
     case "notify_list":
       return notifySettings;
+    case "pair_phone": {
+      // A sample code (not a real QR) so the card can be seen in a browser.
+      const cells = Array.from({ length: 21 * 21 }, (_, i) => ((i * 7919) % 5 < 2 ? 1 : 0));
+      const d = cells.map((on, i) => (on ? `M${(i % 21) + 4},${Math.floor(i / 21) + 4}h1v1h-1z` : "")).join("");
+      return {
+        record: { id: "a1b2c3d4", name: String(args.name), scope: args.scope, created_at: Date.now() / 1000 },
+        pair_url: `pons://pair?url=${encodeURIComponent(String(args.url))}&token=pons_sample`,
+        qr_svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 29 29"><rect width="100%" height="100%" fill="#fff"/><path d="${d}" fill="#000"/></svg>`,
+      };
+    }
+    case "pair_revoke":
+      return null;
     case "notify_set": {
       const row = notifySettings.find((k) => k.kind === args.kind);
       if (!row) throw `unknown notification kind "${String(args.kind)}"`;
@@ -726,7 +738,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return { root: entry.path, trunk: "main", lanes_dir: `~/.pons/lanes/${entry.name}` };
     }
     case "daemon_status":
-      return { running: true, socket: "~/.pons/ponsd.sock", info: { version: "0.1.0", repos: [REPO] } };
+      return { running: true, socket: "~/.pons/ponsd.sock", info: { version: "0.1.0", repos: [REPO], http: "100.83.123.19:7878" } };
     case "assets":
       return assets;
     case "agents":
@@ -1012,6 +1024,9 @@ const notifySettings: NotifyKindSetting[] = [
   { kind: "approval_needed", enabled: true, description: "A lane touches protected paths and needs your approval" },
   { kind: "landed", enabled: true, description: "A lane landed on trunk" },
   { kind: "queue_failed", enabled: true, description: "The landing queue couldn't land a lane" },
+  { kind: "task_status", enabled: true, description: "A task's status changed (done, failed, ready for its next step, landed)" },
+  { kind: "chat_reply", enabled: true, description: "The main chat replied (phone pushes)" },
+  { kind: "chat_approval", enabled: true, description: "The chat or an agent asks you to allow something (phone pushes)" },
 ];
 
 let simulatedUpdate: UpdateInfo | null = null;

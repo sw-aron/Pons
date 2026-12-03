@@ -3,7 +3,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { Button, ErrorBox, Label } from "../components/ui";
-import { client } from "../lib/client";
+import { useClient } from "../lib/session";
 import { mono, space, useTheme } from "../lib/theme";
 
 function Segmented<T extends string>({ value, options, onChange }: { value: T; options: { value: T; label: string }[]; onChange: (v: T) => void }) {
@@ -31,6 +31,7 @@ function Segmented<T extends string>({ value, options, onChange }: { value: T; o
 export default function StartAgent() {
   const t = useTheme();
   const router = useRouter();
+  const client = useClient();
   const params = useLocalSearchParams<{ repo?: string }>();
   const [repos, setRepos] = useState<{ value: string; label: string }[]>([]);
   const [repo, setRepo] = useState<string | null>(params.repo ?? null);
@@ -44,7 +45,7 @@ export default function StartAgent() {
       setRepos(rs.map((r) => ({ value: r.path, label: r.name })));
       setRepo((cur) => cur ?? rs[0]?.path ?? null);
     });
-  }, []);
+  }, [client]);
 
   const start = async () => {
     if (!repo || !task.trim()) return;

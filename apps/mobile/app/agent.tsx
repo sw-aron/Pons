@@ -1,94 +1,111 @@
-import { errorText, timeAgo } from "@pons/client";
+// A lane agent's chat (#67): what it did, follow-up messages (Claude Code
+// agents with a session), approvals it asks for, Stop. Agents that can't
+// chat (Codex) show their raw log instead.
+import { errorText, timeAgo, type AgentChatStatus } from "@pons/client";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
-import { useRef, useState, type ComponentRef } from "react";
-import { Alert, ScrollView, StyleSheet, Text, View } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { Button, Dot, ErrorBox, Spinner } from "../components/ui";
-import { client } from "../lib/client";
+import { useState } from "react";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ChatView } from "../components/Chat";
+import { Dot, ErrorBox, HeaderAction, Spinner } from "../components/ui";
+import { useFollowChat } from "../lib/chat";
+import { confirm } from "../lib/confirm";
 import { usePoll } from "../lib/hooks";
+import { canAdmin, canWrite, useClient, useSession } from "../lib/session";
 import { mono, space, useTheme } from "../lib/theme";
 
-export default function AgentScreen() {
+function RawLog({ repo, lane }: { repo: string; lane: string }) {
+  const t = useTheme();
+  const client = useClient();
+  const { data: log, error } = usePoll(() => client.agentLog(repo, lane), [repo, lane], 1500);
+  if (error && !log) return <ErrorBox message={error} />;
+  if (!log) return <Spinner />;
+  return (
+    <ScrollView contentContainerStyle={{ padding: space.lg }}>
+      <Text selectable style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: t.text }}>
+        {log.output}
+        {log.running ? "▍" : ""}
+      </Text>
+    </ScrollView>
+  );
+}
+
+export default function AgentChat() {
   const t = useTheme();
   const router = useRouter();
-  const insets = useSafeAreaInsets();
+  const client = useClient();
+  const { me, demo } = useSession();
   const { repo, lane } = useLocalSearchParams<{ repo: string; lane: string }>();
-  const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
-  const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
-  const { data: log, error, reload } = usePoll(() => client.agentLog(repo, lane), [repo, lane], 1200);
+  const [raw, setRaw] = useState(false);
+  const chat = useFollowChat<AgentChatStatus>(`agent:${repo}:${lane}`, (since) => client.agentChatLog(repo, lane, since === undefined ? { limit: 300 } : { since }), null, 2000);
+  const st = chat.status;
+  const noChat = !!chat.error && !st;
 
-  const stop = () =>
-    Alert.alert("Stop the agent?", "It stops where it is. Work it already did stays in the lane.", [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Stop agent",
-        style: "destructive",
-        onPress: async () => {
-          setBusy(true);
-          try {
-            await client.agentStop(repo, lane);
-          } catch (e) {
-            setFailure(errorText(e));
-          } finally {
-            setBusy(false);
-            await reload();
-          }
-        },
-      },
-    ]);
+  const stop = async () => {
+    if (!(await confirm("Stop the agent?", "It stops where it is. Work it already did stays in the lane.", "Stop agent", true))) return;
+    await client.agentStop(repo, lane);
+    await chat.refresh();
+  };
 
-  const status = !log ? "" : log.running ? "running" : log.exit_code === 0 ? "finished" : `stopped (exit ${log.exit_code})`;
+  const cantSend = !canWrite(me, demo)
+    ? "Messaging agents needs a write token."
+    : st?.archived
+      ? `This chat is archived${st.archived_reason ? ` (${st.archived_reason})` : ""}.`
+      : st && !st.can_send
+        ? "This agent doesn't take follow-up messages (only Claude Code agents with a session do)."
+        : null;
 
   return (
-    <View style={[s.fill, { backgroundColor: t.bg }]}>
-      <Stack.Screen options={{ title: lane }} />
-      <View style={[s.head, { borderBottomColor: t.border }]}>
-        {log ? (
-          <>
-            <Text style={{ color: t.text, fontSize: 17, fontWeight: "600", lineHeight: 23 }}>{log.task}</Text>
-            <View style={s.status}>
-              <Dot live={log.running} />
-              <Text style={{ color: t.text2, fontSize: 13 }}>
-                {log.agent}
-                {log.model ? ` · ${log.model}` : ""} · {status} · started {timeAgo(log.started_at)}
-              </Text>
-            </View>
-          </>
-        ) : null}
-        {(error || failure) && <ErrorBox message={failure ?? error ?? ""} />}
-      </View>
-      {!log && !error && <Spinner />}
-      {log && (
-        <ScrollView
-          ref={scroll}
-          style={s.fill}
-          contentContainerStyle={{ padding: space.lg }}
-          onContentSizeChange={() => log.running && scroll.current?.scrollToEnd({ animated: true })}
-        >
-          <Text selectable style={[s.out, { color: t.text }]}>
-            {log.output}
-            {log.running ? "▍" : ""}
+    <View style={{ flex: 1, backgroundColor: t.bg }}>
+      <Stack.Screen
+        options={{
+          title: lane,
+          headerRight: () => (
+            <HeaderAction label="Review" onPress={() => router.push({ pathname: "/lane", params: { repo, lane } })} />
+          ),
+        }}
+      />
+      {st && (
+        <View style={[s.head, { borderBottomColor: t.border }]}>
+          <Dot live={st.running} />
+          <Text style={{ color: t.text2, fontSize: 13, flex: 1 }}>
+            {st.agent}
+            {st.model ? ` · ${st.model}` : ""} · {st.running ? "working" : "idle"}
+            {st.archived_at ? ` · archived ${timeAgo(st.archived_at / 1000)}` : ""}
           </Text>
-        </ScrollView>
+          <Pressable onPress={() => setRaw(!raw)} hitSlop={8}>
+            <Text style={{ color: t.accText, fontSize: 13, fontWeight: "600" }}>{raw ? "Chat" : "Raw log"}</Text>
+          </Pressable>
+        </View>
       )}
-      <View style={[s.foot, { borderTopColor: t.border, paddingBottom: Math.max(insets.bottom, space.md) }]}>
-        <Button
-          title="Review lane"
-          style={s.flex}
-          onPress={() => router.push({ pathname: "/lane", params: { repo, lane } })}
+      {raw || noChat ? (
+        <>
+          {noChat && <Text style={[s.note, { color: t.text3 }]}>No chat for this agent ({errorText(chat.error)}). Showing its log.</Text>}
+          <RawLog repo={repo} lane={lane} />
+        </>
+      ) : (
+        <ChatView
+          entries={chat.entries}
+          status={st}
+          error={chat.error}
+          canAnswer={canAdmin(me, demo)}
+          cantSend={cantSend}
+          onSend={async (text) => {
+            await client.agentSend(repo, lane, text);
+            await chat.refresh();
+          }}
+          onStop={canWrite(me, demo) ? stop : undefined}
+          onAnswer={async (id, allow, always) => {
+            await client.chatAnswer(repo, id, allow, always);
+            await chat.refresh();
+          }}
+          placeholder={st?.running ? "Queued until it's done with this step" : "Follow up"}
         />
-        {log?.running && <Button title="Stop agent" style={s.flex} busy={busy} disabled={busy} onPress={stop} />}
-      </View>
+      )}
     </View>
   );
 }
 
 const s = StyleSheet.create({
-  fill: { flex: 1 },
-  flex: { flex: 1 },
-  head: { padding: space.lg, gap: space.sm, borderBottomWidth: StyleSheet.hairlineWidth },
-  status: { flexDirection: "row", alignItems: "center", gap: space.sm },
-  out: { fontFamily: mono, fontSize: 13, lineHeight: 20 },
-  foot: { flexDirection: "row", gap: space.md, padding: space.md, paddingHorizontal: space.lg, borderTopWidth: StyleSheet.hairlineWidth },
+  head: { flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.lg, paddingVertical: space.sm, borderBottomWidth: StyleSheet.hairlineWidth },
+  note: { fontSize: 12, paddingHorizontal: space.lg, paddingTop: space.sm },
 });

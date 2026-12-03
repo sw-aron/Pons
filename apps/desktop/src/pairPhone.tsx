@@ -1,0 +1,185 @@
+// "Pair a phone" (#26): a card in Settings that makes a device token for the
+// Pons phone app and shows it as a QR code (`pons://pair?url=...&token=...`).
+// The token is made on this machine (`pons remote token create`, host-only);
+// the secret is shown once here and only its hash is kept. The public address
+// is the Cloudflare hostname (or tailnet address) that reaches this ponsd.
+
+import { useEffect, useState } from "react";
+import { api, inTauri, type DaemonStatus, type PhonePairing } from "./api";
+import { confirmDialog, ErrorBox, useAction } from "./ui";
+import "./pairPhone.css";
+
+type DaemonInfo = DaemonStatus["info"];
+
+const URL_KEY = "pons.pair.url";
+
+function storedUrl(): string {
+  try {
+    return localStorage.getItem(URL_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** The address the host reports for phones: its public URL when it knows
+ * one, else the remote listener when it's bound to a reachable address. */
+export function reportedUrl(info: DaemonInfo | undefined): string {
+  // #107's remote access status (`ping.remote`): the MagicDNS name first, it
+  // survives the tailnet IP changing. Read defensively: older hosts lack it.
+  const remote = info?.remote && typeof info.remote === "object" ? info.remote : undefined;
+  const known = remote?.magicdns_url || remote?.url || info?.public_url || info?.url;
+  if (known) return known;
+  const http = info?.http;
+  if (!http) return "";
+  const host = http.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+  if (host === "127.0.0.1" || host === "::1" || host === "localhost" || host === "0.0.0.0" || host === "::") return "";
+  return `http://${http}`;
+}
+
+const SCOPES: { scope: "read" | "write" | "admin"; label: string; hint: string }[] = [
+  { scope: "read", label: "Read", hint: "See projects, chats, lanes and notifications." },
+  { scope: "write", label: "Write", hint: "Also chat, start agents, land. Treat it like shell access." },
+  { scope: "admin", label: "Admin", hint: "Also answer approvals (protected paths) and change settings." },
+];
+
+export function PairPhoneCard() {
+  const [name, setName] = useState("phone");
+  const [scope, setScope] = useState<"read" | "write" | "admin">("admin");
+  const [url, setUrl] = useState(storedUrl);
+  const [cfId, setCfId] = useState("");
+  const [cfSecret, setCfSecret] = useState("");
+  const [showCf, setShowCf] = useState(false);
+  const [pairing, setPairing] = useState<PhonePairing | null>(null);
+  const action = useAction();
+
+  // Nothing remembered yet: start from what the host reports.
+  useEffect(() => {
+    if (url) return;
+    let live = true;
+    api
+      .daemon()
+      .then((d) => {
+        const reported = reportedUrl(d.info);
+        if (live && reported) setUrl((u) => u || reported);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+    // Only on first show.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const create = () =>
+    void action.run("pair", async () => {
+      try {
+        localStorage.setItem(URL_KEY, url.trim());
+      } catch {
+        /* private mode: just don't remember it */
+      }
+      setPairing(await api.pairPhone(name.trim(), scope, url.trim(), cfId.trim() || null, cfSecret.trim() || null));
+    });
+
+  const cancel = () =>
+    void action.run("cancel", async () => {
+      if (!pairing) return;
+      const ok = await confirmDialog(
+        `Revoke the token for "${pairing.record.name}"? A phone that already scanned it is signed out.`,
+        "Revoke",
+      );
+      if (!ok) return;
+      await api.pairRevoke(pairing.record.id);
+      setPairing(null);
+    });
+
+  return (
+    <div className="card">
+      <div className="card-head">
+        <span>Pair a phone</span>
+      </div>
+      {pairing ? (
+        <div className="card-body pair-body">
+          <div className="pair-qr" dangerouslySetInnerHTML={{ __html: pairing.qr_svg }} />
+          <div className="pair-text">
+            <div>
+              Scan this with the Pons phone app (Hosts → Add host → Scan QR code), or with the camera. It holds a{" "}
+              <b>{pairing.record.scope}</b> token for <b>{pairing.record.name}</b>, shown only now.
+            </div>
+            <div className="small-text faint">
+              Token id {pairing.record.id}. Revoke it any time with <code>pons remote token revoke {pairing.record.id}</code>.
+            </div>
+            <div className="row-gap">
+              <button className="btn primary small" onClick={() => setPairing(null)}>
+                Done
+              </button>
+              <button className="btn ghost small" disabled={!!action.busy} onClick={cancel}>
+                Revoke this token
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="card-body pair-form">
+          <label className="field">
+            <span>Address the phone uses to reach this Mac</span>
+            <input
+              className="input"
+              placeholder="https://pons.example.com"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              spellCheck={false}
+              autoCapitalize="off"
+            />
+          </label>
+          <label className="field">
+            <span>Phone name (recorded as human:&lt;name&gt; on approvals)</span>
+            <input className="input" value={name} onChange={(e) => setName(e.target.value)} spellCheck={false} />
+          </label>
+          <div className="field">
+            <span>Access</span>
+            <div className="segmented">
+              {SCOPES.map((s) => (
+                <button
+                  key={s.scope}
+                  className={`btn small ${scope === s.scope ? "primary" : "ghost"}`}
+                  onClick={() => setScope(s.scope)}
+                  aria-pressed={scope === s.scope}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
+            <span className="small-text faint">{SCOPES.find((s) => s.scope === scope)?.hint}</span>
+          </div>
+          {showCf ? (
+            <>
+              <label className="field">
+                <span>Cloudflare Access service token: client id (optional)</span>
+                <input className="input" value={cfId} onChange={(e) => setCfId(e.target.value)} spellCheck={false} />
+              </label>
+              <label className="field">
+                <span>Client secret</span>
+                <input className="input" type="password" value={cfSecret} onChange={(e) => setCfSecret(e.target.value)} />
+              </label>
+            </>
+          ) : (
+            <button className="btn ghost small align-start" onClick={() => setShowCf(true)}>
+              Add a Cloudflare Access service token
+            </button>
+          )}
+          <div>
+            <button className="btn primary small" disabled={!!action.busy || !url.trim() || !name.trim()} onClick={create}>
+              Create pairing code
+            </button>
+          </div>
+          <div className="small-text faint">
+            The phone talks to ponsd's remote transport (<code>pons daemon serve-remote</code>), usually through Cloudflare
+            Tunnel. Approvals from the phone need an Admin token.
+            {!inTauri && " (Browser preview: the code below is a sample.)"}
+          </div>
+        </div>
+      )}
+      <ErrorBox error={action.error} />
+    </div>
+  );
+}

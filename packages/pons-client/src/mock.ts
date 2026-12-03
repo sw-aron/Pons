@@ -5,6 +5,7 @@
 
 import type { PonsClient } from "./client";
 import { parseDiff, slug } from "./format";
+import { createMockChats } from "./mockChat";
 import type {
   Actor,
   AgentLog,
@@ -450,8 +451,9 @@ export function createMockClient(): PonsClient {
       }
       return { ...a.run };
     },
-    async agentStart(path, name, task, agent, model = null) {
+    async agentStart(path, name, task, agentName, model = null) {
       await delay(300);
+      const agent: AgentName = agentName ?? "claude";
       const { l } = lane(path, name);
       const prev = agentOf(path, name);
       if (prev?.run.running) throw new Error(`an agent is already running in "${name}"`);
@@ -463,6 +465,36 @@ export function createMockClient(): PonsClient {
       a.run.model = model ?? a.run.model;
       return { ...a.run };
     },
+    async laneDescribe(path, name, intent) {
+      await delay(120);
+      const { l } = lane(path, name);
+      l.view.intent = intent;
+      return { ...l.view };
+    },
+    async laneRemove(path, name) {
+      await delay(200);
+      const r = repo(path);
+      const { l } = lane(path, name);
+      r.lanes.splice(r.lanes.indexOf(l), 1);
+      return { removed: name };
+    },
+    async approve(path, name) {
+      await delay(200);
+      const { l } = lane(path, name);
+      return {
+        lane: name, change_id: l.view.change_id, commit_id: l.view.commit_id, tree_id: hex(16), parent_id: hex(16),
+        actor: you, files: l.view.files.map((f) => f.path), created_at: nowSec(),
+      };
+    },
+    ...createMockChats({
+      repos: () => repos.map((r) => r.entry.path),
+      lanes: (path) => repo(path).lanes.map((l) => l.view),
+      agentLines: (path, name) => {
+        tick();
+        const a = agentOf(path, name);
+        return a ? { run: { ...a.run }, lines: visibleLines(a) } : null;
+      },
+    }),
   };
 }
 

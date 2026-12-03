@@ -645,7 +645,17 @@ export interface Asset {
 export interface DaemonStatus {
   running: boolean;
   socket: string;
-  info?: { version: string; repos?: string[] };
+  info?: {
+    version: string;
+    repos?: string[];
+    /** The remote listener's bound address (`ponsd --http`), when it serves one. */
+    http?: string | null;
+    /** The address phones should use, when the host knows one (e.g. a tailnet name). */
+    public_url?: string | null;
+    url?: string | null;
+    /** Remote access status (#107), when the host has it. */
+    remote?: { url?: string | null; magicdns_url?: string | null } | null;
+  };
 }
 
 /** Which tours this install has seen (stored in the app config dir). */
@@ -748,7 +758,23 @@ export interface McpRegisterOutcome {
   code: number | null;
   output: string;
 }
-export type NotifyKind = "agent_finished" | "checks_failed" | "lane_ready" | "approval_needed" | "landed" | "queue_failed" | "task_status";
+export type NotifyKind =
+  | "agent_finished"
+  | "checks_failed"
+  | "lane_ready"
+  | "approval_needed"
+  | "landed"
+  | "queue_failed"
+  | "task_status"
+  | "chat_reply"
+  | "chat_approval";
+
+/** A device token for the phone app and its QR code (`pons://pair?...`), shown once. */
+export interface PhonePairing {
+  record: { id: string; name: string; scope: "read" | "write" | "admin"; created_at: number };
+  pair_url: string;
+  qr_svg: string;
+}
 export interface NotifyKindSetting {
   kind: NotifyKind;
   enabled: boolean;
@@ -957,6 +983,10 @@ export const api = {
   notifyList: () => call<NotifyKindSetting[]>("notify_list"),
   notifySet: (kind: NotifyKind, enabled: boolean) => call<NotifyKindSetting[]>("notify_set", { kind, enabled }),
   notifyTest: (kind?: NotifyKind) => call<void>("notify_test", { kind: kind ?? null }),
+  /** "Pair a phone": a device token (`pons remote token create`) as a QR code. */
+  pairPhone: (name: string, scope: "read" | "write" | "admin", url: string, cfId: string | null, cfSecret: string | null) =>
+    call<PhonePairing>("pair_phone", { name, scope, url, cfId, cfSecret }),
+  pairRevoke: (id: string) => call<void>("pair_revoke", { id }),
   updateStatus: () => call<UpdateStatus>("update_status"),
   updateCheck: () => call<UpdateInfo | null>("update_check"),
   /** Installs the downloaded update and relaunches the app. */

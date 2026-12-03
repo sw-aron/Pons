@@ -96,7 +96,7 @@ fn read_file(root: &Path) -> EventsFile {
 fn view(file: &EventsFile) -> ChatEventSettings {
     ChatEventSettings {
         enabled: file.enabled,
-        kinds: NotifyKind::ALL
+        kinds: NotifyKind::DERIVED
             .into_iter()
             .map(|kind| KindSetting {
                 kind,
@@ -116,9 +116,15 @@ fn parse_kinds(names: &[String]) -> Result<Vec<NotifyKind>, String> {
     let mut out = Vec::new();
     for name in names {
         if name.trim() == "all" {
-            out.extend(NotifyKind::ALL);
+            out.extend(NotifyKind::DERIVED);
         } else {
-            out.push(name.parse().map_err(|e: pons_core::ParseError| e.0)?);
+            let kind: NotifyKind = name.parse().map_err(|e: pons_core::ParseError| e.0)?;
+            if !NotifyKind::DERIVED.contains(&kind) {
+                return Err(format!(
+                    "{kind} doesn't wake the chat (it comes from the chat)"
+                ));
+            }
+            out.push(kind);
         }
     }
     Ok(out)
@@ -519,7 +525,7 @@ mod tests {
         assert!(parse_kinds(&["bogus".into()]).is_err());
         assert_eq!(
             parse_kinds(&["all".into()]).unwrap().len(),
-            NotifyKind::ALL.len()
+            NotifyKind::DERIVED.len()
         );
     }
 }

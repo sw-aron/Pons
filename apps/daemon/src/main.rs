@@ -14,6 +14,7 @@
 mod access;
 mod chat_events;
 mod events;
+mod push;
 mod remote;
 mod repo_actor;
 mod watch;
@@ -192,6 +193,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
         .and_then(|ms| ms.parse().ok())
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(10));
+    push::start();
     tokio::spawn(events::watch_notifications(notify_every, daemon.clone()));
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

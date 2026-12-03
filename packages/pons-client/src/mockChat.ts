@@ -1,0 +1,485 @@
+// The sample backend's chats, approvals, issues, queue, cost and settings
+// (see mock.ts). In memory; the main chat answers after a short "turn".
+
+import type { PonsClient } from "./client";
+import type {
+  AgentChatLog,
+  AgentRun,
+  ChatApproval,
+  ChatEntry,
+  ChatSession,
+  ChatStatus,
+  CostReport,
+  Issue,
+  LaneView,
+  NotifyKindSetting,
+  PushDevice,
+  QueueEntry,
+} from "./types";
+
+type Extras = Pick<
+  PonsClient,
+  | "agentChatLog"
+  | "agentSend"
+  | "chatLog"
+  | "chatStatus"
+  | "chatSend"
+  | "chatStop"
+  | "chatReset"
+  | "chatEnd"
+  | "chatSessions"
+  | "chatShow"
+  | "chatApprovals"
+  | "chatAnswer"
+  | "issues"
+  | "issue"
+  | "issueNew"
+  | "issueEdit"
+  | "issueComment"
+  | "note"
+  | "queue"
+  | "queueAdd"
+  | "queueRemove"
+  | "cost"
+  | "notifyList"
+  | "notifySet"
+  | "whoami"
+  | "pushRegister"
+  | "pushUnregister"
+  | "pushDevices"
+  | "pushTest"
+>;
+
+interface Ctx {
+  repos(): string[];
+  lanes(repo: string): LaneView[];
+  agentLines(repo: string, lane: string): { run: AgentRun; lines: string[] } | null;
+}
+
+const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const nowSec = () => Math.floor(Date.now() / 1000);
+
+interface ChatState {
+  entries: ChatEntry[];
+  seq: number;
+  turn: number;
+  running: { turn: number; started: number; timer: ReturnType<typeof setTimeout> | null } | null;
+  queue: { id: number; text: string; from: string; at: number }[];
+  approvals: ChatApproval[];
+  session: number;
+  sessions: ChatSession[];
+  cost: number;
+}
+
+const DEFAULT_NOTIFY: NotifyKindSetting[] = [
+  { kind: "agent_finished", enabled: true, description: "An agent finished (exit code and cost)" },
+  { kind: "checks_failed", enabled: true, description: "A check failed on a lane" },
+  { kind: "lane_ready", enabled: true, description: "A lane is ready to land (checks pass, nothing blocks it)" },
+  { kind: "approval_needed", enabled: true, description: "A lane touches protected paths and needs your approval" },
+  { kind: "landed", enabled: true, description: "A lane landed on trunk" },
+  { kind: "queue_failed", enabled: true, description: "The landing queue couldn't land a lane" },
+  { kind: "task_status", enabled: true, description: "A task's status changed (done, failed, ready for its next step, landed)" },
+  { kind: "chat_reply", enabled: true, description: "The main chat replied (phone pushes)" },
+  { kind: "chat_approval", enabled: true, description: "The chat or an agent asks you to allow something (phone pushes)" },
+];
+
+export function createMockChats(ctx: Ctx): Extras {
+  const chats = new Map<string, ChatState>();
+  const issues = new Map<string, Issue[]>();
+  const queues = new Map<string, QueueEntry[]>();
+  const notify = DEFAULT_NOTIFY.map((k) => ({ ...k }));
+  const devices: PushDevice[] = [];
+  let approvalId = 100;
+
+  const add = (c: ChatState, entry: Record<string, unknown>) => {
+    const full = { seq: ++c.seq, ts: Date.now(), turn: c.running?.turn, ...entry } as unknown as ChatEntry;
+    c.entries.push(full);
+    return full;
+  };
+
+  function chat(repo: string): ChatState {
+    let c = chats.get(repo);
+    if (c) return c;
+    c = { entries: [], seq: 0, turn: 0, running: null, queue: [], approvals: [], session: 2, sessions: [], cost: 0.84 };
+    const t = Date.now() - 3600_000;
+    const name = repo.split("/").pop();
+    c.sessions.push({
+      id: 1, session_id: "s-1", started_at: t - 86400_000, ended_at: t - 80000_000, ended_by: "human:you", turns: 6,
+      cost_usd: 1.92, lanes: ["parser-edge"], summary: "Fixed the parser's empty-input edge case and landed it. Next: the auth refresh race.",
+    });
+    c.turn = 1;
+    c.running = { turn: 1, started: t, timer: null };
+    add(c, { kind: "user", text: `What's left before we can cut a release of ${name}?`, from: "human:you", ts: t });
+    add(c, { kind: "turn_start", messages: [1], session_id: "s-2", resumed: false, ts: t + 500 });
+    add(c, { kind: "tool_call", id: "t1", name: "mcp__pons__pons_lanes", input: {}, ts: t + 2000 });
+    add(c, { kind: "tool_result", id: "t1", name: "mcp__pons__pons_lanes", is_error: false, text: "3 lanes", truncated: false, ts: t + 2500 });
+    add(c, {
+      kind: "assistant",
+      ts: t + 9000,
+      text:
+        "Two lanes are open:\n\n- **auth-refresh**: the token refresh race. Claude finished; checks pass, but it touches `src/auth/` (protected), so it needs your approval.\n- **parser-edge**: Codex is still working.\n\nOnce auth-refresh lands, I'd cut the release.",
+    });
+    add(c, {
+      kind: "turn_end", exit_code: 0, stopped: false, duration_ms: 9500, ts: t + 9500,
+      usage: { input_tokens: 4200, output_tokens: 380, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.12, num_turns: 2 },
+    });
+    c.running = null;
+    // One pending approval, from the lane agent, so the inbox has something.
+    const lane = ctx.lanes(repo)[0]?.name ?? "auth-refresh";
+    const ap: ChatApproval = {
+      id: ++approvalId, category: "tool", tool: "Bash", input: { command: "npm test -- auth" },
+      summary: "Run `npm test -- auth`", requester: "agent", lane, actor: "agent:claude@claude-opus-5-5",
+      created_at: Date.now() - 120_000, expires_at: Date.now() + 1800_000, status: "pending",
+    };
+    if (repo === ctx.repos()[0]) {
+      c.approvals.push(ap);
+      add(c, { kind: "approval_request", id: ap.id, category: ap.category, tool: ap.tool, input: ap.input, summary: ap.summary, requester: ap.requester, lane: ap.lane, ts: ap.created_at });
+    }
+    chats.set(repo, c);
+    return c;
+  }
+
+  function status(repo: string): ChatStatus {
+    const c = chat(repo);
+    return {
+      repo,
+      running: !!c.running,
+      turn: c.running?.turn ?? null,
+      turn_started_at: c.running?.started ?? null,
+      queued: c.queue.length,
+      queue: c.queue.map((q) => ({ ...q })),
+      session_id: `s-${c.session}`,
+      model: "claude-opus-5-5",
+      turns: c.turn,
+      cost_usd: c.cost,
+      total_tokens: 48_000,
+      last_seq: c.seq,
+      context_tokens: 31_000,
+      context_limit: 200_000,
+      live: true,
+      approvals: c.approvals.filter((a) => a.status === "pending").map((a) => ({ ...a })),
+      session: c.session,
+      session_turns: c.turn,
+      session_cost_usd: c.cost,
+    };
+  }
+
+  function startTurn(repo: string) {
+    const c = chat(repo);
+    if (c.running || c.queue.length === 0) return;
+    const batch = c.queue.splice(0);
+    c.turn += 1;
+    c.running = { turn: c.turn, started: Date.now(), timer: null };
+    add(c, { kind: "turn_start", messages: batch.map((b) => b.id), session_id: `s-${c.session}`, resumed: true });
+    c.running.timer = setTimeout(() => {
+      add(c, { kind: "tool_call", id: `t${c.seq}`, name: "mcp__pons__pons_status", input: {} });
+      add(c, {
+        kind: "assistant",
+        text: batch.length > 1 ? `Got your ${batch.length} messages. On it: I'll report back here.` : `On it: "${batch[0].text.slice(0, 60)}". I'll report back here.`,
+      });
+      add(c, {
+        kind: "turn_end", exit_code: 0, stopped: false, duration_ms: 2200,
+        usage: { input_tokens: 1200, output_tokens: 60, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.03, num_turns: 1 },
+      });
+      c.cost += 0.03;
+      c.running = null;
+      startTurn(repo);
+    }, 2200);
+  }
+
+  function issuesOf(repo: string): Issue[] {
+    let list = issues.get(repo);
+    if (!list) {
+      const t = nowSec();
+      const mk = (n: number, title: string, body: string, labels: string[], state: "open" | "closed" = "open"): Issue => ({
+        id: n, number: n, url: null, key: `#${n}`, title, body, state, labels, milestone: null, assignee: null,
+        author: "human:you", created_at: t - n * 7200, updated_at: t - n * 3600, pending_sync: false, comments: [],
+      });
+      list = [
+        mk(12, "Token refresh races when two tabs are open", "Two tabs refresh at once and one logs out.", ["type: bug", "P1: high"]),
+        mk(9, "Dark mode for the settings page", "", ["type: ux"]),
+        mk(4, "Parser crashes on empty input", "Landed in parser-edge.", ["type: bug"], "closed"),
+      ];
+      issues.set(repo, list);
+    }
+    return list;
+  }
+
+  const findIssue = (repo: string, key: string) => {
+    const i = issuesOf(repo).find((x) => x.key === key || String(x.number) === key.replace(/^#/, ""));
+    if (!i) throw new Error(`no issue ${key}`);
+    return i;
+  };
+
+  function agentChat(repo: string, lane: string): AgentChatLog {
+    const found = ctx.agentLines(repo, lane);
+    if (!found) throw new Error(`no agent has run in lane "${lane}"`);
+    const t = found.run.started_at * 1000;
+    const entries: ChatEntry[] = [
+      { seq: 1, ts: t, kind: "user", text: found.run.task, from: "human:you" } as ChatEntry,
+      ...found.lines.slice(1).map((line, i) =>
+        (line.startsWith("Editing") || line.startsWith("Creating") || line.startsWith("Reading ")
+          ? { seq: i + 2, ts: t + (i + 1) * 3000, kind: "tool_call", id: `a${i}`, name: line.split(" ")[0] === "Reading" ? "Read" : "Edit", input: { file_path: line.split(" ")[1] } }
+          : { seq: i + 2, ts: t + (i + 1) * 3000, kind: "assistant", text: line }) as ChatEntry,
+      ),
+    ];
+    if (!found.run.running) {
+      entries.push({
+        seq: entries.length + 1, ts: Date.now(), kind: "turn_end", exit_code: found.run.exit_code, stopped: found.run.exit_code === 143,
+        duration_ms: 60_000, usage: { input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, cost_usd: 0.42, num_turns: 4 },
+      } as ChatEntry);
+    }
+    const base = status(repo);
+    return {
+      entries,
+      status: {
+        ...base,
+        approvals: base.approvals?.filter((a) => a.lane === lane),
+        running: found.run.running,
+        turn: found.run.running ? 1 : null,
+        queued: 0,
+        queue: [],
+        last_seq: entries.length,
+        lane,
+        agent: found.run.agent,
+        run_id: "run-1",
+        archived: false,
+        archived_reason: null,
+        archived_at: null,
+        can_send: found.run.agent === "claude",
+      },
+    };
+  }
+
+  return {
+    async chatLog(repo, opts = {}) {
+      await delay(100);
+      const c = chat(repo);
+      const since = opts.since ?? 0;
+      let entries = c.entries.filter((e) => e.seq > since);
+      if (opts.limit) entries = entries.slice(-opts.limit);
+      return { entries: entries.map((e) => ({ ...e })), status: status(repo) };
+    },
+    async chatStatus(repo) {
+      await delay(60);
+      return status(repo);
+    },
+    async chatSend(repo, text) {
+      await delay(120);
+      const c = chat(repo);
+      const e = add(c, { kind: "user", text, from: "human:you" });
+      c.queue.push({ id: e.seq, text, from: "human:you", at: Date.now() });
+      const queued = !!c.running;
+      startTurn(repo);
+      return { id: e.seq, queued, status: status(repo) };
+    },
+    async chatStop(repo, clearQueue = false) {
+      await delay(120);
+      const c = chat(repo);
+      if (c.running) {
+        if (c.running.timer) clearTimeout(c.running.timer);
+        add(c, {
+          kind: "turn_end", exit_code: 143, stopped: true, duration_ms: Date.now() - c.running.started,
+          usage: { input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, cost_usd: null, num_turns: null },
+        });
+        c.running = null;
+      }
+      if (clearQueue) c.queue = [];
+      else startTurn(repo);
+      return status(repo);
+    },
+    async chatReset(repo) {
+      await delay(150);
+      const c = chat(repo);
+      if (c.running) throw new Error("a turn is running; stop it first");
+      c.entries = [];
+      add(c, { kind: "notice", text: "The chat was reset. A new session starts with the next message." });
+      c.session += 1;
+      return status(repo);
+    },
+    async chatEnd(repo) {
+      await delay(400);
+      const c = chat(repo);
+      const archived: ChatSession = {
+        id: c.session, session_id: `s-${c.session}`, started_at: c.entries[0]?.ts ?? Date.now(), ended_at: Date.now(),
+        ended_by: "human:you", turns: c.turn, cost_usd: c.cost, lanes: [],
+        summary: "Reviewed the open lanes; auth-refresh waits for approval. Next session: land it and cut the release.",
+      };
+      c.sessions.unshift(archived);
+      c.session += 1;
+      c.entries = [];
+      add(c, { kind: "notice", text: `Session ${archived.id} ended with a handoff. This is session ${c.session}; it starts with the summary.` });
+      return { id: archived.id, archived, status: status(repo) };
+    },
+    async chatSessions(repo) {
+      await delay(100);
+      const c = chat(repo);
+      const current: ChatSession = {
+        id: c.session, session_id: `s-${c.session}`, started_at: c.entries[0]?.ts ?? Date.now(), ended_at: null,
+        ended_by: null, turns: c.turn, cost_usd: c.cost, lanes: [], current: true,
+      };
+      return [current, ...c.sessions.map((s) => ({ ...s, current: false }))];
+    },
+    async chatShow(repo, id) {
+      await delay(100);
+      const c = chat(repo);
+      const session = c.sessions.find((s) => s.id === id);
+      if (!session) throw new Error(`no ended session ${id}`);
+      const t = session.started_at;
+      return {
+        session,
+        entries: [
+          { seq: 1, ts: t, kind: "user", text: "Fix the parser crash on empty input.", from: "human:you" } as ChatEntry,
+          { seq: 2, ts: t + 4000, kind: "assistant", text: "Started an agent in parser-edge. I'll land it when checks pass." } as ChatEntry,
+          { seq: 3, ts: t + 9000, kind: "notice", text: session.summary ?? "" } as ChatEntry,
+        ],
+      };
+    },
+    async chatApprovals(repo, all = false) {
+      await delay(80);
+      const c = chat(repo);
+      return c.approvals.filter((a) => all || a.status === "pending").map((a) => ({ ...a }));
+    },
+    async chatAnswer(repo, id, allow, always = false) {
+      await delay(150);
+      const c = chat(repo);
+      const a = c.approvals.find((x) => x.id === id);
+      if (!a) throw new Error(`no approval ${id}`);
+      if (a.status !== "pending") throw new Error(`approval ${id} is already ${a.status}`);
+      a.status = allow ? "allowed" : "denied";
+      a.always = always;
+      a.answered_by = "human:phone";
+      a.answered_at = Date.now();
+      add(c, { kind: "approval_answer", id, status: a.status, always, by: "human:phone" });
+      return { ...a };
+    },
+    async agentChatLog(repo, lane) {
+      await delay(100);
+      return agentChat(repo, lane);
+    },
+    async agentSend(repo, lane, _text) {
+      await delay(150);
+      const log = agentChat(repo, lane);
+      if (!log.status.can_send) throw new Error("this agent doesn't take follow-up messages (only Claude Code with a session)");
+      return { id: log.entries.length + 1, queued: log.status.running, run: null, status: log.status };
+    },
+    async issues(repo, state) {
+      await delay(100);
+      return issuesOf(repo).filter((i) => !state || i.state === state).map((i) => ({ ...i }));
+    },
+    async issue(repo, key) {
+      await delay(80);
+      return { ...findIssue(repo, key) };
+    },
+    async issueNew(repo, title, body, labels = []) {
+      await delay(150);
+      const list = issuesOf(repo);
+      const n = Math.max(0, ...list.map((i) => i.number ?? 0)) + 1;
+      const t = nowSec();
+      const issue: Issue = {
+        id: n, number: null, url: null, key: `L${n}`, title, body, state: "open", labels, milestone: null, assignee: null,
+        author: "human:phone", created_at: t, updated_at: t, pending_sync: true, comments: [],
+      };
+      list.unshift(issue);
+      return { ...issue };
+    },
+    async issueEdit(repo, key, edit) {
+      await delay(120);
+      const i = findIssue(repo, key);
+      if (edit.state) i.state = edit.state;
+      if (edit.title) i.title = edit.title;
+      if (edit.body !== undefined && edit.body !== null) i.body = edit.body;
+      i.updated_at = nowSec();
+      return { ...i };
+    },
+    async issueComment(repo, key, body) {
+      await delay(120);
+      const i = findIssue(repo, key);
+      i.comments.push({ id: i.comments.length + 1, url: null, author: "human:phone", body, created_at: nowSec() });
+      return { ...i, comments: [...i.comments] };
+    },
+    async note(repo, lane) {
+      await delay(80);
+      const l = ctx.lanes(repo).find((x) => x.name === lane);
+      if (!l || l.files.length === 0) return null;
+      return {
+        lane, text: "Done: the change and a test. Next: review the edge case around expired sessions.",
+        actor: "agent:claude@claude-opus-5-5", change_id: l.change_id, updated_at: nowSec() - 300,
+      };
+    },
+    async queue(repo) {
+      await delay(60);
+      return [...(queues.get(repo) ?? [])];
+    },
+    async queueAdd(repo, lanes) {
+      await delay(100);
+      const q = queues.get(repo) ?? [];
+      for (const lane of lanes) {
+        if (!q.some((e) => e.lane === lane)) {
+          q.push({ lane, position: q.length + 1, status: "queued", reason: null, added_at: nowSec(), updated_at: nowSec() });
+        }
+      }
+      queues.set(repo, q);
+      return [...q];
+    },
+    async queueRemove(repo, lane) {
+      await delay(100);
+      const q = (queues.get(repo) ?? []).filter((e) => e.lane !== lane).map((e, i) => ({ ...e, position: i + 1 }));
+      queues.set(repo, q);
+      return [...q];
+    },
+    async cost(repo, lane = null, sinceDays = null) {
+      await delay(120);
+      const lanes = ctx.lanes(repo);
+      const group = (key: string, cost: number, runs: number) => ({
+        key, runs, fix_runs: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+        total_tokens: Math.round(cost * 90_000), cost_usd: cost, runs_without_cost: 0, duration_ms: runs * 540_000, agents: ["claude"],
+      });
+      const byLane = lanes.map((l, i) => group(l.name, 0.4 + i * 0.35, 1 + i));
+      const total = byLane.reduce((a, g) => a + (g.cost_usd ?? 0), 0);
+      const { key: _k, ...totals } = group("total", total, byLane.reduce((a, g) => a + g.runs, 0));
+      void _k;
+      const report: CostReport = {
+        lane, since_days: sinceDays, total: totals,
+        by_lane: byLane, by_agent: [group("claude@claude-opus-5-5", total * 0.7, 3), group("codex@gpt-6", total * 0.3, 2)], runs: [],
+      };
+      return report;
+    },
+    async notifyList() {
+      await delay(60);
+      return notify.map((k) => ({ ...k }));
+    },
+    async notifySet(kind, enabled) {
+      await delay(80);
+      const row = notify.find((k) => k.kind === kind);
+      if (!row) throw new Error(`unknown notification kind ${kind}`);
+      row.enabled = enabled;
+      return notify.map((k) => ({ ...k }));
+    },
+    async whoami() {
+      await delay(40);
+      return { id: "demo", name: "demo", scope: "admin", principal: { token: "demo" }, role: "owner", effective: "owner" };
+    },
+    async pushRegister(expoToken, platform) {
+      await delay(100);
+      const d: PushDevice = { id: "d1", platform, token_id: "demo", token_name: "demo", created_at: nowSec(), expo_token: expoToken.replace(/\[(.{4}).*(.{4})\]$/, "[$1…$2]") };
+      devices.splice(0, devices.length, d);
+      return d;
+    },
+    async pushUnregister() {
+      await delay(80);
+      const removed = devices.length;
+      devices.splice(0);
+      return { removed };
+    },
+    async pushDevices() {
+      await delay(60);
+      return [...devices];
+    },
+    async pushTest() {
+      await delay(200);
+      if (devices.length === 0) throw new Error("this device hasn't turned on pushes (push_register)");
+      return { sent: devices.length };
+    },
+  };
+}

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { RefreshControl, ScrollView, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
+import { RefreshControl, type RefreshControlProps, ScrollView, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { space, useTheme } from "../lib/theme";
 
@@ -43,10 +43,13 @@ export function Screen({
   );
 }
 
-function Refresh({ onRefresh }: { onRefresh: () => Promise<void> }) {
+// ScrollView clones its refreshControl with extra props (on the web it
+// wraps the scroll view itself as children), so pass everything through.
+function Refresh({ onRefresh, ...rest }: { onRefresh: () => Promise<void> } & Omit<RefreshControlProps, "refreshing" | "onRefresh">) {
   const [on, setOn] = useState(false);
   return (
     <RefreshControl
+      {...rest}
       refreshing={on}
       onRefresh={() => {
         setOn(true);

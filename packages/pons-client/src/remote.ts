@@ -1,16 +1,33 @@
 import type { PonsClient } from "./client";
 import type {
+  AgentChatLog,
   AgentLog,
   AgentRun,
+  AgentSent,
+  Approval,
+  ChatApproval,
+  ChatEnded,
+  ChatLog,
+  ChatSent,
+  ChatSession,
+  ChatSessionView,
+  ChatStatus,
+  CostReport,
+  HandoffNote,
+  Issue,
   LandOutcome,
   Landing,
   LaneView,
+  NotifyKindSetting,
+  PushDevice,
+  QueueEntry,
   RemoteStatus,
   RepoEntry,
   Review,
   SyncOutcome,
   TestOutcome,
   TestedLanding,
+  WhoAmI,
 } from "./types";
 
 export interface RemoteOptions {
@@ -58,11 +75,20 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
   let nextId = 1;
 
   async function post<T>(path: string, body: unknown): Promise<T> {
-    const res = await doFetch(`${base}${path}`, {
+    return send<T>(path, {
       method: "POST",
       headers: { ...options.headers, "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify(body),
     });
+  }
+
+  async function send<T>(path: string, init: RequestInit): Promise<T> {
+    let res: Response;
+    try {
+      res = await doFetch(`${base}${path}`, init);
+    } catch (e) {
+      throw new RemoteError(`can't reach ${base}: ${e instanceof Error ? e.message : String(e)}`, 0);
+    }
     let reply: ReplyBody;
     try {
       reply = (await res.json()) as ReplyBody;
@@ -71,7 +97,7 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     }
     if (!res.ok) throw new RemoteError(reply.error ?? `HTTP ${res.status}`, res.status);
     if (reply.error !== undefined) throw new RemoteError(reply.error, res.status);
-    return reply.result as T;
+    return (reply.result === undefined ? reply : reply.result) as T;
   }
 
   /** A pons-api `Request`, as on the Unix socket. */
@@ -79,6 +105,8 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     post<T>("/v1/rpc", params === undefined ? { id: nextId++, repo, method } : { id: nextId++, repo, method, params });
 
   const op = <T>(name: string, args: Record<string, unknown> = {}): Promise<T> => post<T>(`/v1/op/${name}`, args);
+  const defined = (o: Record<string, unknown>) =>
+    Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null));
 
   return {
     repos: () => op<RepoEntry[]>("repos"),
@@ -95,7 +123,48 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     agentLog: (repo, lane) => op<AgentLog>("agent_log", { repo, lane }),
     agentStop: (repo, lane) => op<AgentRun>("agent_stop", { repo, lane }),
     agentStart: (repo, lane, task, agent, model) =>
-      op<AgentRun>("agent_start", { repo, lane, task, agent, model: model ?? null }),
+      op<AgentRun>("agent_start", { repo, lane, task, agent: agent ?? null, model: model ?? null }),
+    laneDescribe: (repo, lane, intent) => request<LaneView>(repo, "lane_describe", { lane, intent }),
+    laneRemove: (repo, lane) => request<unknown>(repo, "lane_remove", { lane }),
+    // The host records the approver as `human:<this device>`.
+    approve: (repo, lane) => request<Approval>(repo, "approve", { lane, actor }),
+    note: (repo, lane) => request<HandoffNote | null>(repo, "note", { lane }),
+    queue: (repo) => request<QueueEntry[]>(repo, "queue_list"),
+    queueAdd: (repo, lanes) => request<QueueEntry[]>(repo, "queue_add", { lanes }),
+    queueRemove: (repo, lane) => request<QueueEntry[]>(repo, "queue_remove", { lane }),
+    cost: (repo, lane = null, sinceDays = null) => request<CostReport>(repo, "cost", { lane, since_days: sinceDays }),
+
+    agentChatLog: (repo, lane, opts = {}) =>
+      op<AgentChatLog>("agent_chat_log", { repo, lane, since: opts.since ?? null, limit: opts.limit ?? null }),
+    agentSend: (repo, lane, text) => op<AgentSent>("agent_send", { repo, lane, message: text, from: actor }),
+
+    chatLog: (repo, opts = {}) => request<ChatLog>(repo, "chat_log", defined({ since: opts.since, limit: opts.limit })),
+    chatStatus: (repo) => request<ChatStatus>(repo, "chat_status"),
+    chatSend: (repo, text) => request<ChatSent>(repo, "chat_send", { text, from: actor }),
+    chatStop: (repo, clearQueue = false) => request<ChatStatus>(repo, "chat_stop", clearQueue ? { clear_queue: true } : {}),
+    chatReset: (repo) => request<ChatStatus>(repo, "chat_reset"),
+    chatEnd: (repo) => request<ChatEnded>(repo, "chat_end"),
+    chatSessions: (repo) => request<ChatSession[]>(repo, "chat_sessions"),
+    chatShow: (repo, id) => request<ChatSessionView>(repo, "chat_show", { id }),
+    chatApprovals: (repo, all = false) => request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
+    chatAnswer: (repo, id, allow, always = false) =>
+      request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}) }),
+
+    issues: (repo, state) => request<Issue[]>(repo, "issue_list", { state, label: null, milestone: null }),
+    issue: (repo, key) => request<Issue>(repo, "issue_show", { issue: key }),
+    issueNew: (repo, title, body, labels = []) =>
+      request<Issue>(repo, "issue_new", { title, body, labels, milestone: null, assignee: null, author: actor }),
+    issueEdit: (repo, key, edit) => request<Issue>(repo, "issue_edit", { issue: key, edit }),
+    issueComment: (repo, key, body) => request<Issue>(repo, "issue_comment", { issue: key, body, author: actor }),
+
+    notifyList: () => op<NotifyKindSetting[]>("notify_list"),
+    notifySet: (kind, enabled) => op<NotifyKindSetting[]>("notify_set", { kind, enabled }),
+
+    whoami: () => send<WhoAmI>("/v1/whoami", { headers: { ...options.headers, Authorization: `Bearer ${token}` } }),
+    pushRegister: (expoToken, platform) => op<PushDevice>("push_register", { expo_token: expoToken, platform }),
+    pushUnregister: (expoToken) => op<{ removed: number }>("push_unregister", { expo_token: expoToken }),
+    pushDevices: () => op<PushDevice[]>("push_devices"),
+    pushTest: () => op<{ sent: number }>("push_test"),
   };
 }
 
