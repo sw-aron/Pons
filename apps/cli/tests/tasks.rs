@@ -27,8 +27,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// Stand-in for Claude Code as Pons runs lane agents (the prompt is the last
 /// argument). Writes `prompt-<n>.txt` and `cwd-<n>.txt` to `$FAKE_OUT`. A
-/// prompt containing WRITE writes `<lane dir name>.txt` in its lane; EXIT1
-/// exits 1.
+/// prompt containing WRITE writes `<lane dir name>.txt` in its lane; SLEEP
+/// keeps running for 3s; EXIT1 exits 1.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 for last; do :; done
 n=$(ls "$FAKE_OUT" | grep -c '^prompt-')
@@ -37,6 +37,7 @@ pwd > "$FAKE_OUT/cwd-$n.txt"
 mv "$FAKE_OUT/prompt-$n.tmp" "$FAKE_OUT/prompt-$n.txt"
 echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-fake"}'
 case "$last" in *WRITE*) echo "from $(basename "$PWD")" > "$(basename "$PWD").txt";; esac
+case "$last" in *SLEEP*) sleep 3;; esac
 echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":1,"result":"answer '"$n"'","session_id":"s","total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}'
 case "$last" in *EXIT1*) exit 1;; esac
 exit 0
@@ -445,6 +446,64 @@ fn coordinators_start_only_workers_of_their_own_task() {
     let text = env.ok(&["task", "tree"]);
     assert!(text.contains("t3 coordinator"), "{text}");
     assert!(text.contains("    t4 worker"), "{text}");
+}
+
+/// #82's guardrails: the attempt cap comes from the agent settings, soft
+/// caps warn in the result but never refuse, and workers can't spawn.
+#[test]
+fn guardrails_attempt_cap_soft_cap_and_workers() {
+    let env = Env::new();
+    env.ok(&["agent", "config", "set", "max_attempts", "1"]);
+    let e = env.err_as(None, &["agent", "config", "set", "max_attempts", "x"]);
+    assert!(e.contains("whole number"), "{e}");
+
+    // Attempt cap from the settings: one attempt, no retry.
+    let root = env.json(&["task", "new", "Risky change"]);
+    assert_eq!(root["max_attempts"], 1, "{root}");
+    env.json(&["task", "split", "t1", "-g", "EXIT1 the hard part"]);
+    let failed = env.wait_task("t2", "failed", |v| v["status"] == "failed");
+    assert_eq!(failed["can_retry"], false, "{failed}");
+    let e = env.err_as(None, &["task", "retry", "t2"]);
+    assert!(e.contains("used all 1 attempts"), "{e}");
+    assert!(e.contains("max_attempts"), "{e}");
+    // A tree can still ask for more (the person's word wins).
+    let more = env.json(&["task", "new", "Another try", "--max-attempts", "3"]);
+    assert_eq!(more["max_attempts"], 3, "{more}");
+
+    // Workers can't spawn: no agents, no sub-tasks (t2 is a worker lane).
+    let e = env.err_as(Some("t2"), &["agent", "start", "side", "-t", "x"]);
+    assert!(e.contains("workers can't start agents"), "{e}");
+    let e = env.err_as(Some("t2"), &["task", "split", "t1", "-g", "x"]);
+    assert!(e.contains("workers can't"), "{e}");
+
+    // The settings' soft cap: with one agent running and a cap of 1, the
+    // next start warns in the result and still happens.
+    env.ok(&["agent", "config", "set", "soft_cap", "1"]);
+    let first = env.json(&[
+        "task",
+        "split",
+        "t3",
+        "-g",
+        "SLEEP slow part",
+        "--effort",
+        "low",
+    ]);
+    assert_eq!(first["runs"][0]["effort"], "low", "{first}");
+    let second = env.json(&["task", "split", "t3", "-g", "quick part"]);
+    assert_eq!(second["runs"].as_array().unwrap().len(), 1, "{second}");
+    let warnings = second["warnings"].to_string();
+    assert!(warnings.contains("soft cap 1"), "{second}");
+    // A tree's own cap warns the same way.
+    let capped = env.json(&["task", "new", "Wide change", "--max-agents", "1"]);
+    let id = capped["id"].as_str().unwrap().to_owned();
+    let wide = env.json(&["task", "split", &id, "-g", "part a", "-g", "part b"]);
+    assert_eq!(wide["runs"].as_array().unwrap().len(), 2, "{wide}");
+    assert!(
+        wide["warnings"]
+            .to_string()
+            .contains("past the soft cap of 1"),
+        "{wide}"
+    );
 }
 
 struct Mcp {

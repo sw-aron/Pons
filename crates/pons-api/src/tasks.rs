@@ -20,10 +20,13 @@
 //! - depth ≤ 3; workers can't create tasks or start agents; coordinators
 //!   may only create worker sub-tasks of their own task (the caller's lane,
 //!   `$PONS_LANE`, says who is asking, like #67's loop guard);
-//! - a failed worker gets at most `max_attempts` attempts (default 2):
+//! - a failed worker gets at most `max_attempts` attempts (the task's, else
+//!   the agent settings' `max_attempts`, default 2):
 //!   attempt B is a fresh lane like the failed one (same goal and scope)
 //!   with a fresh agent told what failed;
-//! - an optional soft cap on concurrent agents only warns.
+//! - soft caps on concurrent agents (the tree's `max_agents`, the agent
+//!   settings' `soft_cap`) only warn: the warnings come back in the
+//!   result's `warnings` so the caller can say so (#82).
 //!
 //! Statuses are derived from lanes, agent runs and sub-tasks every time the
 //! tree is read ([`refresh`]), so the tree updates itself; the derived
@@ -55,8 +58,9 @@ use crate::{Request, decode, dispatch};
 
 /// Agent layers below the person: root, coordinators, workers.
 pub const MAX_LAYER: u8 = 3;
-/// Attempts per problem unless the task says otherwise.
-pub const DEFAULT_MAX_ATTEMPTS: u32 = 2;
+/// Attempts per problem unless the agent settings (`max_attempts`) or the
+/// task say otherwise.
+pub use pons_core::agent_settings::DEFAULT_MAX_ATTEMPTS;
 /// Step roles, shared with the per-lane agent queue (#80).
 pub const STEP_ROLES: [&str; 3] = ["coder", "tester", "reviewer"];
 /// Task-level step roles: they run on the combined result.
@@ -177,6 +181,9 @@ pub struct Task {
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Effort for the task's agents (low ... max); None: the settings'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// A tier label; stored and recorded on the task's runs, not
     /// interpreted (agent settings presets pick models, #90).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -887,7 +894,8 @@ pub struct TaskNewOptions {
     /// Task-level steps once its sub-tasks are done ("tester", "reviewer").
     #[serde(default)]
     pub steps: Vec<String>,
-    /// Attempts per problem in this tree (default 2).
+    /// Attempts per problem in this tree (default: the agent settings'
+    /// `max_attempts`, 2).
     #[serde(default)]
     pub max_attempts: Option<u32>,
     /// Soft cap on concurrent agents while this tree runs.
@@ -929,6 +937,13 @@ pub async fn task_new(repo: &Path, options: &TaskNewOptions) -> Result<TaskView,
         return Err("max attempts must be at least 1".into());
     }
     check_rules(&read_file(&root)?, &options.caller, Op::New, None)?;
+    let max_attempts = match options.max_attempts {
+        Some(n) => n,
+        None => crate::agent_options::agent_settings(Some(&root))
+            .map(|s| s.max_attempts)
+            .unwrap_or(DEFAULT_MAX_ATTEMPTS)
+            .max(1),
+    };
     let actor = options.caller.actor();
     if let Some(lane) = &options.lane {
         let exists = dispatch(&root, Request::Status { lane: lane.clone() })
@@ -971,13 +986,14 @@ pub async fn task_new(repo: &Path, options: &TaskNewOptions) -> Result<TaskView,
             lane: options.lane.clone(),
             agent: None,
             model: None,
+            effort: None,
             tier: None,
             scope: options.scope.clone(),
             steps,
             step_runs: Vec::new(),
             combined_lane: None,
             attempts: Vec::new(),
-            max_attempts: options.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS),
+            max_attempts,
             max_agents: options.max_agents,
             status: TaskStatus::Planning,
             step: None,
@@ -1025,6 +1041,9 @@ pub struct TaskSplitOptions {
     pub agent: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// low, medium, high, xhigh or max; None: the settings' default.
+    #[serde(default)]
+    pub effort: Option<String>,
     /// A worker tier (#90); recorded on the sub-tasks.
     #[serde(default)]
     pub tier: Option<String>,
@@ -1069,6 +1088,29 @@ fn soft_cap_warning(file: &TasksFile, root: &Path, task_id: &str, n: usize) -> O
     })
 }
 
+/// The main chat's sizing rules (#82), shortened for a coordinator.
+pub const COORDINATOR_RULES: &str = "\n\nRules:\n\
+- Size first: state your plan (problems, one line each, and who does what) before splitting. \
+Use as few workers as the job needs; don't split what one worker can do.\n\
+- Workers can't start agents or create tasks; you start only workers, never coordinators.\n\
+- Pick a model and effort per worker from `pons_agent_options`: cheap and fast (small model, low \
+effort) for simple or mechanical problems, the strongest model with high effort for hard ones. \
+Pass `agent`, `model` and `effort` to pons_task_split / pons_task_retry.\n\
+- A failed worker gets a retry (attempt B, a fresh lane) with `pons task retry <id>` while it has \
+attempts left (default 2); past the cap, stop and report instead of retrying.\n\
+- If a result carries `warnings` (a soft cap on running agents), mention it in your report and \
+hold back on starting more until some finish. The soft cap never blocks you.";
+
+/// Add an agent start's warnings (the agent settings' soft cap, a busy
+/// subscription) to a result's, once each, so the caller sees them.
+fn lift_warnings(warnings: &mut Vec<String>, run: &AgentRun) {
+    for w in &run.warnings {
+        if !warnings.contains(w) {
+            warnings.push(w.clone());
+        }
+    }
+}
+
 fn worker_prompt(file: &TasksFile, task: &Task, previous_failure: Option<&str>) -> String {
     let mut text = task.goal.clone();
     let parent = task.parent.as_deref().and_then(|p| file.get(p).ok());
@@ -1080,8 +1122,9 @@ fn worker_prompt(file: &TasksFile, task: &Task, previous_failure: Option<&str>) 
                  workers get their own lanes. Watch them with `pons task status {id}`, retry a failed worker \
                  with `pons task retry <id>`, run the task-level steps with `pons task step {id}` once every \
                  sub-task is done, then land the whole task as one unit with `pons task land {id}` and report \
-                 back. You may only start workers; you don't write the code yourself.",
-                id = task.id
+                 back. You may only start workers; you don't write the code yourself.{rules}",
+                id = task.id,
+                rules = COORDINATOR_RULES
             ));
         }
         _ => {
@@ -1132,6 +1175,7 @@ async fn start_attempt(
             task: body,
             agent: task.agent.clone().unwrap_or_default(),
             model: task.model.clone(),
+            effort: task.effort.clone(),
             scope: task.scope.clone(),
             exclusive: false,
             issue: None,
@@ -1227,6 +1271,7 @@ pub async fn task_split(
                 lane: Some(lane),
                 agent: agent.clone(),
                 model: options.model.clone(),
+                effort: options.effort.clone(),
                 tier: options.tier.clone(),
                 scope: if spec.scope.is_empty() {
                     parent.scope.clone()
@@ -1275,6 +1320,7 @@ pub async fn task_split(
                     });
                     Ok(())
                 })?;
+                lift_warnings(&mut warnings, &run);
                 runs.push(run);
             }
             Err(e) => {
@@ -1311,11 +1357,13 @@ pub struct TaskRetryOptions {
     /// failure, the failed agent's last answer and its handoff note).
     #[serde(default)]
     pub reason: Option<String>,
-    /// Override the agent or model for the new attempt.
+    /// Override the agent, model or effort for the new attempt.
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default)]
     pub caller: TaskCaller,
 }
@@ -1395,7 +1443,8 @@ pub async fn task_retry(
     }
     if task.attempt() >= task.max_attempts {
         return Err(format!(
-            "task {} has used all {} attempts; split the problem differently or fix it by hand",
+            "task {} has used all {} attempts (the attempt cap: `max_attempts` in the agent settings, or \
+             `--max-attempts` on the root task); split the problem differently, fix it by hand, or ask the person",
             task.id, task.max_attempts
         ));
     }
@@ -1418,15 +1467,20 @@ pub async fn task_retry(
     if options.model.is_some() {
         next.model = options.model.clone();
     }
-    let warnings: Vec<String> = soft_cap_warning(&file, &root, &task.id, 1)
+    if options.effort.is_some() {
+        next.effort = options.effort.clone();
+    }
+    let mut warnings: Vec<String> = soft_cap_warning(&file, &root, &task.id, 1)
         .into_iter()
         .collect();
     let run = start_attempt(&root, &file, &next, &lane, Some(&failure)).await?;
+    lift_warnings(&mut warnings, &run);
     let run_id = run.id.clone();
     update(&root, |file| {
         let t = file.get_mut(&task.id)?;
         t.agent = next.agent.clone();
         t.model = next.model.clone();
+        t.effort = next.effort.clone();
         t.lane = Some(lane.clone());
         t.mark = None;
         t.attempts.push(Attempt {
@@ -1466,6 +1520,8 @@ pub struct TaskStepOptions {
     pub agent: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     /// A worker tier (#90), recorded with the step.
     #[serde(default)]
     pub tier: Option<String>,
@@ -1767,7 +1823,7 @@ pub async fn task_step(
         combined = sources;
         name
     };
-    let warnings: Vec<String> = soft_cap_warning(&file, &root, &task.id, 1)
+    let mut warnings: Vec<String> = soft_cap_warning(&file, &root, &task.id, 1)
         .into_iter()
         .collect();
     let prompt = step_prompt(&file, &task, &role, options.reason.as_deref());
@@ -1786,6 +1842,7 @@ pub async fn task_step(
                 .or_else(|| task.agent.clone())
                 .unwrap_or_default(),
             model: options.model.clone().or_else(|| task.model.clone()),
+            effort: options.effort.clone().or_else(|| task.effort.clone()),
             role: Some(role.clone()),
             tier: options.tier.clone().or_else(|| task.tier.clone()),
             queue: true,
@@ -1813,6 +1870,7 @@ pub async fn task_step(
             });
         }
     };
+    lift_warnings(&mut warnings, &run);
     let run_id = run.id.clone();
     update(&root, |file| {
         let t = file.get_mut(&task.id)?;
@@ -2089,6 +2147,7 @@ mod tests {
             lane: (kind != TaskKind::Root).then(|| id.to_owned()),
             agent: (kind != TaskKind::Root).then(|| "claude".to_owned()),
             model: None,
+            effort: None,
             tier: None,
             scope: Vec::new(),
             steps: Vec::new(),
@@ -2176,6 +2235,22 @@ mod tests {
         assert_eq!(attempt_lane("t3", 1), "t3");
         assert_eq!(attempt_lane("t3", 2), "t3-b");
         assert_eq!(attempt_lane("t3", 3), "t3-c");
+    }
+
+    #[test]
+    fn coordinators_get_the_short_sizing_rules() {
+        for rule in [
+            "Size first",
+            "you start only workers, never coordinators",
+            "pons_agent_options",
+            "`effort`",
+            "attempt B",
+            "past the cap, stop",
+            "soft cap",
+            "never blocks you",
+        ] {
+            assert!(COORDINATOR_RULES.contains(rule), "lacks {rule:?}");
+        }
     }
 
     #[test]

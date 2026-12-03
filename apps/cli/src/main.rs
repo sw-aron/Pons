@@ -770,7 +770,8 @@ enum TaskCommand {
         /// (repeatable, in order). None for a small task.
         #[arg(long = "step", value_name = "ROLE")]
         steps: Vec<String>,
-        /// Attempts per problem in this tree (default 2).
+        /// Attempts per problem in this tree (default: the agent settings'
+        /// max_attempts, 2).
         #[arg(long)]
         max_attempts: Option<u32>,
         /// Soft cap on concurrent agents while this tree runs (warns only).
@@ -809,6 +810,9 @@ enum TaskCommand {
         agent: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// low, medium, high, xhigh or max (default: the agent settings').
+        #[arg(long)]
+        effort: Option<String>,
         /// A tier label, recorded on the sub-tasks and their runs.
         #[arg(long)]
         tier: Option<String>,
@@ -836,12 +840,15 @@ enum TaskCommand {
         agent: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// low, medium, high, xhigh or max (default: the agent settings').
+        #[arg(long)]
+        effort: Option<String>,
         #[arg(long)]
         tier: Option<String>,
     },
     /// Start the next attempt of a failed worker: a fresh lane like the
     /// failed one and a fresh agent told what failed (at most
-    /// --max-attempts, default 2).
+    /// --max-attempts, else the agent settings' max_attempts, default 2).
     Retry {
         task: String,
         /// What failed, for the new agent (default: the recorded failure,
@@ -852,6 +859,9 @@ enum TaskCommand {
         agent: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// low, medium, high, xhigh or max for the new attempt.
+        #[arg(long)]
+        effort: Option<String>,
     },
     /// Land a task as one unit through a change set: its combined lane, or
     /// all its sub-task lanes together (all or nothing).
@@ -3263,6 +3273,7 @@ async fn run_task(cwd: &Path, out: &Output, cmd: TaskCommand) -> Result<()> {
             steps,
             agent,
             model,
+            effort,
             tier,
         } => {
             if lane.is_some() && goals.len() > 1 {
@@ -3282,6 +3293,7 @@ async fn run_task(cwd: &Path, out: &Output, cmd: TaskCommand) -> Result<()> {
                     .collect(),
                 agent,
                 model,
+                effort,
                 tier,
                 caller: task_caller(None)?,
             };
@@ -3320,6 +3332,7 @@ async fn run_task(cwd: &Path, out: &Output, cmd: TaskCommand) -> Result<()> {
             note,
             agent,
             model,
+            effort,
             tier,
         } => {
             let (mark, reason) = match (done, fail) {
@@ -3333,6 +3346,7 @@ async fn run_task(cwd: &Path, out: &Output, cmd: TaskCommand) -> Result<()> {
                 reason,
                 agent,
                 model,
+                effort,
                 tier,
                 caller: task_caller(None)?,
             };
@@ -3356,6 +3370,9 @@ async fn run_task(cwd: &Path, out: &Output, cmd: TaskCommand) -> Result<()> {
                 if !stepped.combined.is_empty() {
                     text.push_str(&format!("\n  combined: {}", stepped.combined.join(", ")));
                 }
+                for w in &stepped.warnings {
+                    text.push_str(&format!("\nwarning: {w}"));
+                }
                 text
             })
         }
@@ -3364,24 +3381,30 @@ async fn run_task(cwd: &Path, out: &Output, cmd: TaskCommand) -> Result<()> {
             reason,
             agent,
             model,
+            effort,
         } => {
             let options = pons_api::TaskRetryOptions {
                 reason,
                 agent,
                 model,
+                effort,
                 caller: task_caller(None)?,
             };
             let retried = pons_api::task_retry(cwd, &task, &options)
                 .await
                 .map_err(|e| anyhow!(e))?;
             out.print(&retried, || {
-                format!(
+                let mut text = format!(
                     "Task {}: attempt {} in lane {} (the failed lane {} is kept)",
                     retried.task.task.id,
                     retried.task.attempt,
                     retried.run.lane,
                     retried.previous_lane
-                )
+                );
+                for w in &retried.warnings {
+                    text.push_str(&format!("\nwarning: {w}"));
+                }
+                text
             })
         }
         TaskCommand::Land { task, no_publish } => {

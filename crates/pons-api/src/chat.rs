@@ -2435,6 +2435,46 @@ pub fn ensure_local_runner(root: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// The orchestrator prompt carries the sizing recipe and guardrails
+    /// (#82), naming tools that exist.
+    #[test]
+    fn prompt_has_the_sizing_rules_and_guardrails() {
+        for rule in [
+            "state a one-line sizing plan",
+            "**Small**",
+            "No tester, reviewer or retries",
+            "**Medium**",
+            "`role=\"reviewer\"`",
+            "**Big**",
+            "problems A\u{2013}Z",
+            "never \"lead\"",
+            "at most 3 agent layers",
+            "Workers can't start agents; coordinators start only workers",
+            "Cheap and fast",
+            "The strongest model with high effort",
+            "Soft cap",
+            "It's never a reason to refuse",
+            "`max_attempts`",
+            "The person's word wins",
+            "\"just do it yourself\"",
+        ] {
+            assert!(PROMPT.contains(rule), "prompt lacks {rule:?}");
+        }
+        for tool in [
+            "pons_agent_options",
+            "pons_agent_start",
+            "pons_task_new",
+            "pons_task_split",
+            "pons_task_step",
+            "pons_task_retry",
+            "pons_task_land",
+            "pons_land",
+        ] {
+            assert!(PROMPT.contains(&format!("`{tool}")), "prompt lacks {tool}");
+        }
+        assert!(!PROMPT.to_lowercase().contains("lead agent"));
+    }
+
     #[test]
     fn a_crash_between_state_and_transcript_neither_loses_nor_repeats() {
         let dir = tempfile::tempdir().unwrap();

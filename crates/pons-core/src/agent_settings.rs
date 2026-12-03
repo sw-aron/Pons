@@ -17,6 +17,7 @@
 //! ```toml
 //! soft_cap = 8            # warn (or slow down) above 8 running agents; 0 = off
 //! soft_cap_mode = "warn"  # or "slow"
+//! max_attempts = 2        # attempts per problem in a task tree (attempt B on failure)
 //!
 //! [orchestrator]          # the main chat
 //! subscription = "claude"
@@ -65,6 +66,10 @@ pub struct AgentSettings {
     /// little first, longer the further over the cap).
     #[serde(default = "warn")]
     pub soft_cap_mode: String,
+    /// Attempts per problem in a task tree (attempt B, C, ... on failure)
+    /// unless the task sets its own; at least 1.
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
     /// The main chat's subscription, model and effort.
     #[serde(default)]
     pub orchestrator: OrchestratorDefault,
@@ -77,6 +82,13 @@ pub struct AgentSettings {
 
 fn warn() -> String {
     "warn".to_owned()
+}
+
+/// Attempts per problem by default (#82): the first try and attempt B.
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 2;
+
+fn default_max_attempts() -> u32 {
+    DEFAULT_MAX_ATTEMPTS
 }
 
 /// The main chat's defaults.
@@ -170,6 +182,7 @@ impl Default for AgentSettings {
         Self {
             soft_cap: 0,
             soft_cap_mode: warn(),
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
             orchestrator: OrchestratorDefault::default(),
             subscriptions,
             presets: BTreeMap::new(),
@@ -225,6 +238,9 @@ impl AgentSettings {
     /// models, the orchestrator on a subscription that may orchestrate.
     pub fn validate(&self) -> Result<(), String> {
         one_of("soft_cap_mode", &self.soft_cap_mode, &SOFT_CAP_MODES)?;
+        if self.max_attempts == 0 {
+            return Err("max_attempts must be at least 1".into());
+        }
         for (name, sub) in &self.subscriptions {
             one_of("subscription", name, &SUBSCRIPTIONS)?;
             for role in &sub.roles {
@@ -386,7 +402,7 @@ fn write_table(path: &Path, table: &toml::Table) -> Result<(), String> {
 /// Keys whose value is a list (a comma-separated value is split).
 const LIST_KEYS: [&str; 2] = ["roles", "models"];
 /// Keys whose value is a number.
-const NUMBER_KEYS: [&str; 2] = ["soft_cap", "max_concurrent"];
+const NUMBER_KEYS: [&str; 3] = ["soft_cap", "max_concurrent", "max_attempts"];
 /// Keys whose value is true or false.
 const BOOL_KEYS: [&str; 1] = ["enabled"];
 
@@ -423,13 +439,13 @@ fn parse_value(field: &str, value: &str) -> Result<toml::Value, String> {
 }
 
 /// The keys `set`/`unset` accept, for help and errors.
-pub const KEYS_HELP: &str = "soft_cap, soft_cap_mode, orchestrator.{subscription,model,effort}, \
+pub const KEYS_HELP: &str = "soft_cap, soft_cap_mode, max_attempts, orchestrator.{subscription,model,effort}, \
 subscriptions.<claude|codex>.{enabled,roles,models,default_model,default_effort,max_concurrent}, \
 presets.<name>.{subscription,model,effort,description}";
 
 fn check_key(parts: &[&str]) -> Result<(), String> {
     let ok = match parts {
-        ["soft_cap" | "soft_cap_mode"] => true,
+        ["soft_cap" | "soft_cap_mode" | "max_attempts"] => true,
         ["orchestrator", "subscription" | "model" | "effort"] => true,
         ["subscriptions", _, f] => [
             "enabled",

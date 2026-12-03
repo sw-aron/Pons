@@ -541,10 +541,24 @@ pub const PONS_LANE_TOOLS: &[&str] = &[
     "pons_agent_unqueue",
     "pons_preview_start",
     "pons_preview_stop",
+    // Task tools start agents in their own lanes, like pons_agent_start;
+    // the task tree's rules (workers can't, coordinators only their own
+    // workers) are enforced by Pons itself (#79, #82).
+    "pons_task_split",
+    "pons_task_retry",
+    "pons_task_step",
 ];
 
-/// Pons MCP tools the main chat (not agents) may use without asking.
-pub const CHAT_ONLY_TOOLS: &[&str] = &["pons_land", "pons_agent_send", "pons_agent_chat_log"];
+/// Pons MCP tools the main chat (not agents) may use without asking: its
+/// small-task loop (land), its agents (message them) and big tasks (create
+/// a root task, land it as one unit, #82).
+pub const CHAT_ONLY_TOOLS: &[&str] = &[
+    "pons_land",
+    "pons_agent_send",
+    "pons_agent_chat_log",
+    "pons_task_new",
+    "pons_task_land",
+];
 
 /// Pons MCP tools no chat or agent run may use: answering approvals is a
 /// person's, and the prompt tool is Claude Code's.
@@ -1133,6 +1147,32 @@ mod tests {
             Decision::Ask,
             "agents ask to land; only the main chat lands without asking"
         );
+        // Coordinators split, retry and step without asking (Pons refuses
+        // workers itself); landing a task or creating a root asks.
+        for tool in ["pons_task_split", "pons_task_retry", "pons_task_step"] {
+            assert_eq!(
+                d(&format!("mcp__pons__{tool}"), json!({"task": "t3"})),
+                Decision::Allow,
+                "{tool}"
+            );
+        }
+        for tool in ["pons_task_land", "pons_task_new"] {
+            assert_eq!(
+                d(&format!("mcp__pons__{tool}"), json!({"task": "t3"})),
+                Decision::Ask,
+                "{tool}"
+            );
+        }
+        let chat = Requester::Chat {
+            lanes_dir: PathBuf::from("/nowhere/lanes"),
+        };
+        for tool in ["pons_task_new", "pons_task_split", "pons_task_land"] {
+            assert_eq!(
+                decide(root, &chat, &format!("mcp__pons__{tool}"), &json!({}), &[]),
+                Decision::Allow,
+                "the main chat runs tasks without asking: {tool}"
+            );
+        }
         assert_eq!(
             d("Edit", json!({"file_path": "/nowhere/lanes/api/README.md"})),
             Decision::Ask,
