@@ -27,6 +27,7 @@ mod notify;
 mod preview;
 mod publish;
 mod queue;
+pub mod remote_access;
 mod secrets;
 pub mod service;
 mod sets;

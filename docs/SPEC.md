@@ -471,7 +471,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Forget a task tree | `pons task rm <task> [--stop]` | `pons_task_remove` |
 | Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
 | Manage the daemon | `pons daemon install [--ponsd <path>]\|uninstall\|restart\|status` | `pons_daemon_install` (`ponsd`), `pons_daemon_uninstall`, `pons_daemon_restart`, `pons_daemon_status` |
-| Serve remote clients over HTTP | `pons daemon serve-remote [--listen <addr>] [--off] [--cf-team-domain --cf-aud] [--no-cf-access]` | `pons_daemon_serve_remote` |
+| Serve remote clients over HTTP | `pons daemon serve-remote [--listen <addr> \| --tailscale [--port <n>] \| --off] [--cf-team-domain --cf-aud] [--no-cf-access]` | `pons_daemon_serve_remote` (`tailscale`, `port`) |
 | Remote device tokens | `pons remote token create --name <device> [--scope read\|write\|admin]`, `pons remote token list`, `pons remote token revoke <id>` | `pons_remote_token_create`, `pons_remote_token_list`, `pons_remote_token_revoke` |
 | Remote access status | `pons remote status` | `pons_remote_status` |
 | Store a token made elsewhere (a cloud host's deploy secret) | `pons remote token import --name <n> [--scope] [--from-env VAR]` (token on stdin) | `pons_remote_token_import` (`from_env` only) |
@@ -598,11 +598,68 @@ transport served by `ponsd` itself (M5 part 2).
 ### Remote access (M5 part 2)
 
 **Transport.** `ponsd` serves HTTP/1.1 when started with `--http <addr>` or
-when `~/.pons/remote.toml` (or `$PONS_HOME/remote.toml`) sets `listen`. Off
-by default. `pons daemon serve-remote [--listen 127.0.0.1:7878] [--off]`
-writes the config and restarts the background service if it's installed.
-Bind to localhost; the intended deployment is Cloudflare Tunnel to
-`http://localhost:7878` (ponsd logs a warning for a non-loopback address).
+when `~/.pons/remote.toml` (or `$PONS_HOME/remote.toml`) sets `listen` or
+`tailscale = true`. Off by default. `pons daemon serve-remote [--listen
+127.0.0.1:7878 | --tailscale [--port 7878] | --off]` writes the config and
+restarts the background service if it's installed; `--listen` and
+`--tailscale` replace each other. Two deployments: Cloudflare Tunnel to
+`http://localhost:7878` (bind to localhost), or Tailscale (below). ponsd
+logs a warning for any other non-loopback address, and a note pointing at
+`--tailscale` for a Tailscale address given with `--listen`.
+
+**The listener never stops ponsd** (#107). Binding happens in the
+background: if it fails (the address isn't up yet, the port is taken,
+Tailscale isn't running) ponsd logs it once per new reason and retries
+with backoff (1 s doubling to 60 s), while the Unix socket keeps serving.
+`ping` carries the listener's state as `remote`: `{mode: listen|tailscale,
+state: starting|listening|waiting|retrying|error, detail, addrs, url,
+ip_url, magicdns_url, retry_in_secs}` (`http` stays the bound address, or
+null until bound). `pons remote status` and `pons daemon status` show it,
+with `--json` fields `listener`, `url`, `ip_url`, `magicdns_url` (remote
+status) and `remote`, `http` (daemon status). Only an invalid Cloudflare
+Access config isn't retried: ponsd then serves no HTTP at all (`error`).
+
+**Tailscale.** `pons daemon serve-remote --tailscale` (`tailscale = true`,
+optional `port`, default 7878) serves on this machine's tailnet address,
+for owners who'd rather not run a tunnel or own a domain.
+
+- *Address.* From `tailscale status --json` (`Self.TailscaleIPs`,
+  `Self.DNSName`, `BackendState` must be `Running`), trying
+  `$PONS_TAILSCALE_CLI`, `tailscale` on PATH, `/opt/homebrew/bin`,
+  `/usr/local/bin`, `/usr/bin`, then the Mac App Store app's binary
+  `/Applications/Tailscale.app/Contents/MacOS/Tailscale` (`status` works
+  from it; `serve` would open the app, so Pons never uses `tailscale
+  serve`). With no CLI, local interfaces in 100.64.0.0/10 and
+  fd7a:115c:a1e0::/48 (no MagicDNS name then). If a CLI answers that the
+  tailnet is stopped, ponsd waits rather than trust a stale interface.
+  It binds the IPv4 and the IPv6 address (either is enough) and, until
+  Tailscale is up, reports `waiting` and retries as above. The address is
+  read once per start; Tailscale keeps a node's addresses stable.
+- *Peers.* Connections from outside Tailscale's ranges (and loopback) are
+  dropped before HTTP, and logged. Device tokens, scopes, permissions and
+  rate limiting apply exactly as for Cloudflare; `cf_access` still applies
+  if set (then requests over Tailscale fail, and status says so).
+- *URLs.* Status shows the MagicDNS URL `http://<host>.<tailnet>.ts.net:<port>`
+  (when MagicDNS is on) and the IP URL `http://100.x.y.z:<port>`; `url` is
+  the MagicDNS one when known. Plain HTTP is fine here: WireGuard encrypts
+  it between devices.
+- *Threat model.* Only devices signed in to the owner's tailnet (and ACLs
+  there) can reach the port, and each request still needs a device token,
+  so a lost phone is cut off by revoking its token or removing it from the
+  tailnet. Traffic is end-to-end encrypted by WireGuard; no third party
+  terminates TLS (unlike Cloudflare). Tailscale's coordination server sees
+  which devices exist, not the traffic. A tailnet shared with other people
+  lets them try tokens (rate-limited like anyone else); keep `*` low in
+  permissions.toml or use Tailscale ACLs.
+- *Owner steps.* Install Tailscale on the Mac and on the phone and sign in
+  to the same account on both; run `pons daemon serve-remote --tailscale`
+  (or pick Tailscale in the app's Settings → Remote access); create a
+  device token with `pons remote token create --name phone --scope write`;
+  give the phone the URL from `pons remote status` and the token.
+- *App.* Settings → Remote access chooses Off, Tailscale or Cloudflare
+  (localhost) after a confirmation (it rewrites remote.toml and restarts
+  the service), and shows the listener's state and URLs
+  (`pons_api::remote_access`, shared with the CLI and MCP).
 
 | Endpoint | Auth | What |
 |---|---|---|
@@ -716,7 +773,7 @@ failed authentication); if a refresh fails, keys fetched in the last 24
 hours are still used. `cf_access.certs_url` in `remote.toml` overrides the
 JWKS URL for tests and only accepts `https://` or `http://` on loopback.
 
-**Threat model.** Access stops strangers at Cloudflare's edge; the device
+**Threat model (Cloudflare).** Access stops strangers at Cloudflare's edge; the device
 token is still required at ponsd, so a leaked Access session alone isn't
 enough, and a leaked device token alone isn't either when Access is on.
 Nothing listens on a public interface. Cloudflare terminates TLS and can see
@@ -730,9 +787,6 @@ give phones `write` only if needed and revoke lost devices.
 - End-to-end encryption on top of the tunnel, so Cloudflare can't read
   traffic (second priority; a good first project for Pons's own agents).
 - Streaming agent output (SSE per agent) instead of polling `agent_log`.
-- Tailscale as a private alternative: end-to-end encrypted with no domain
-  needed, but every device needs the client. It works today by pointing
-  `--listen` at the tailnet address, with the warning above.
 
 ## Cloud tier (#15)
 
@@ -3091,3 +3145,4 @@ browser.
 | 2026-12-02 | Chat composer (#104): attachments are copied into the chat's directory (not referenced in place) so history and resumed turns keep working; images go to live turns as base64 content blocks, everything else by path. The chat keeps its own `effort` beside `model` (orchestrator defaults otherwise); changing either restarts the live process. The picker offers only Claude models because the main chat and agent follow-ups resume Claude Code sessions. |
 | 2026-12-02 | Sidebar (#81): the project row is the main chat (no "Chat" row); tasks fold and problems are single rows with a status line, all labelled by goal. The desktop reads the tree through a `task_tree` Tauri command calling `pons_api::task_tree` directly (like `agent_queue`), polled with the lanes, rather than a new `Request`. Lanes used by a task show only under it. The top-bar New lane button moved to the project row's ＋ and right-click menu. |
 | 2026-12-02 | Project tabs (#91): Chat · Issues · Files · Activity. The owner merged History and Cost into one Activity tab (Landed with undo, Usage marked as estimates) instead of #91's original separate History and Cost tabs. The landing queue and PR publishing moved into Activity › Landed and show only while something waits, rather than into each task or lane view, so Run queue and Publish stay one place; lanes still join from the lane. Fetch, the authority switch and the git account fold into the remote chip's menu; Push stays visible while there is something to push. |
+| 2026-12-02 | Remote access over Tailscale (#107): `--tailscale` binds the tailnet address ponsd finds itself (the CLI's `status --json`, including the Mac App Store app's binary, else interfaces in Tailscale's ranges) instead of `tailscale serve` (unavailable from the App Store app, and it would put tailscaled in the request path) or binding 0.0.0.0 (exposes the port on every network). Peers outside 100.64.0.0/10, fd7a:115c:a1e0::/48 and loopback are dropped; device tokens stay required. Separately, the HTTP listener for any address now binds in the background with backoff (1 s to 60 s) and reports `starting/listening/waiting/retrying/error` through `ping`, so a missing address or taken port never stops ponsd. Remote status and serve-remote moved to `pons_api::remote_access` so the app's Settings card shares them. |

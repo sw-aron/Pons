@@ -3,7 +3,7 @@
 
 import type {
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  AgentOptions, AgentSettings, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteStatus, Review, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -591,6 +591,9 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "daemon_service_install":
     case "daemon_service_restart":
       return mockCliTools(command);
+    case "remote_access_status":
+    case "remote_access_set":
+      return mockRemoteAccess(command, args);
     case "notify_list":
       return notifySettings;
     case "notify_set": {
@@ -1269,4 +1272,64 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
     default:
       throw `The sample repo doesn't support "${method}" in the browser preview.`;
   }
+}
+
+// ---------- remote access (Settings card) ----------
+// ?remote=off (default) | tailscale | waiting | retrying | cloudflare | stopped
+// picks the starting state. "waiting": Tailscale isn't up yet; "retrying":
+// the port is taken; "stopped": ponsd isn't running.
+
+const remoteStart = new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("remote") ?? "off";
+const TS_DNS = "http://studio-mac.tail1a2b3.ts.net:7878";
+const TS_IP = "http://100.83.123.19:7878";
+let remoteMock: { mode: "off" | "tailscale" | "cloudflare"; listener: string; running: boolean } = {
+  mode: remoteStart === "waiting" || remoteStart === "tailscale" ? "tailscale" : remoteStart === "retrying" || remoteStart === "cloudflare" ? "cloudflare" : remoteStart === "stopped" ? "tailscale" : "off",
+  listener: remoteStart === "waiting" ? "waiting" : remoteStart === "retrying" ? "retrying" : "listening",
+  running: remoteStart !== "stopped",
+};
+
+async function mockRemoteAccess(command: string, args: Record<string, unknown>): Promise<unknown> {
+  await sleep(250);
+  if (command === "remote_access_set") {
+    const mode = args.mode as typeof remoteMock.mode;
+    if (!["off", "tailscale", "cloudflare"].includes(mode)) throw `unknown remote access mode "${String(mode)}"`;
+    remoteMock = { mode, listener: "listening", running: true };
+    const message = mode === "off"
+      ? "remote access is off (restarted the background service)"
+      : mode === "tailscale"
+        ? "ponsd will serve remote clients on this machine's Tailscale address, port 7878 (tailnet peers only; it waits for Tailscale if it isn't up) (restarted the background service)"
+        : "ponsd will serve remote clients on http://127.0.0.1:7878 (restarted the background service)";
+    return { mode, restarted: true, message };
+  }
+  const { mode, running } = remoteMock;
+  const ts = mode === "tailscale";
+  let listener: RemoteListener | null = null;
+  if (running && mode !== "off") {
+    const base = { mode: ts ? "tailscale" : "listen", addrs: [] as string[] } as const;
+    if (remoteMock.listener === "waiting") {
+      listener = { ...base, state: "waiting", detail: "waiting for Tailscale (not running, signed out, or not installed)", addrs: [], retry_in_secs: 8 };
+    } else if (remoteMock.listener === "retrying") {
+      listener = { ...base, state: "retrying", detail: "binding 127.0.0.1:7878: Address already in use (os error 48)", addrs: [], retry_in_secs: 16 };
+    } else if (ts) {
+      listener = { ...base, state: "listening", addrs: ["100.83.123.19:7878", "[fd7a:115c:a1e0::1d33:7b15]:7878"], url: TS_DNS, ip_url: TS_IP, magicdns_url: TS_DNS };
+    } else {
+      listener = { ...base, state: "listening", addrs: ["127.0.0.1:7878"], url: "http://127.0.0.1:7878", ip_url: "http://127.0.0.1:7878" };
+    }
+  }
+  const listening = listener?.state === "listening";
+  const known = ts && remoteMock.listener !== "waiting";
+  return {
+    mode,
+    listen: mode === "cloudflare" ? "127.0.0.1:7878" : null,
+    tailscale: ts,
+    port: ts ? 7878 : null,
+    cf_access: null,
+    serving: listening ? listener!.addrs[0] : null,
+    daemon_running: running,
+    listener,
+    url: listening ? listener!.url ?? null : known ? TS_DNS : null,
+    ip_url: listening ? listener!.ip_url ?? null : known ? TS_IP : null,
+    magicdns_url: listening ? listener!.magicdns_url ?? null : known ? TS_DNS : null,
+    tokens: [{ id: "a1b2c3", name: "phone", scope: "write", created_at: 1764600000 }],
+  } satisfies RemoteAccessStatus;
 }

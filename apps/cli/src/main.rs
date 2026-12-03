@@ -1564,8 +1564,15 @@ enum DaemonCommand {
         /// Address to listen on. Keep it on localhost and put Cloudflare Tunnel in front.
         #[arg(long, value_name = "ADDR")]
         listen: Option<String>,
-        /// Turn remote access off.
+        /// Serve on this machine's Tailscale address (waiting for Tailscale to come
+        /// up) and accept only tailnet peers. Device tokens are still required.
         #[arg(long, conflicts_with = "listen")]
+        tailscale: bool,
+        /// Port for --tailscale (default 7878).
+        #[arg(long, value_name = "PORT", requires = "tailscale")]
+        port: Option<u16>,
+        /// Turn remote access off.
+        #[arg(long, conflicts_with_all = ["listen", "tailscale"])]
         off: bool,
         /// Require Cloudflare Access: your team domain, e.g. myteam.cloudflareaccess.com.
         #[arg(long, value_name = "DOMAIN", requires = "cf_aud")]
@@ -2727,6 +2734,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Daemon(DaemonCommand::ServeRemote {
             listen,
+            tailscale,
+            port,
             off,
             cf_team_domain,
             cf_aud,
@@ -2735,8 +2744,15 @@ async fn run(cli: Cli) -> Result<()> {
             let cf_access = cf_team_domain
                 .zip(cf_aud)
                 .map(|(team_domain, aud)| pons_core::remote::CfAccess::new(team_domain, aud));
-            let result = remote::serve_remote(listen, off, cf_access, no_cf_access)
-                .map_err(|e| anyhow!(e))?;
+            let result = remote::serve_remote(remote::ServeRemoteOptions {
+                listen,
+                tailscale,
+                port,
+                off,
+                cf_access,
+                no_cf_access,
+            })
+            .map_err(|e| anyhow!(e))?;
             out.print(&result, || result.message.clone())
         }
         Command::Remote(RemoteCommand::Token(TokenCommand::Import {

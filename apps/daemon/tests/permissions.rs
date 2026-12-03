@@ -160,6 +160,7 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
         listen: None,
         cf_access: Some(cf),
         repos_dir: None,
+        ..Default::default()
     })
     .unwrap();
 

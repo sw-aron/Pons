@@ -148,6 +148,14 @@ pub struct RemoteConfig {
     /// Address `ponsd` serves HTTP on, e.g. `127.0.0.1:7878`. None: off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen: Option<String>,
+    /// Serve on this machine's Tailscale address instead of `listen`,
+    /// waiting for Tailscale to come up, and accept only tailnet peers (and
+    /// loopback). See `crate::tailscale`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tailscale: bool,
+    /// Port for Tailscale mode (default 7878).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cf_access: Option<CfAccess>,
     /// Where remote callers' `repo_clone` op puts new clones (the cloud
@@ -169,6 +177,18 @@ impl RemoteConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
         home.join("repos")
+    }
+}
+
+impl RemoteConfig {
+    /// Whether ponsd serves remote clients at all.
+    pub fn enabled(&self) -> bool {
+        self.tailscale || self.listen.is_some()
+    }
+
+    /// The port Tailscale mode serves on.
+    pub fn tailscale_port(&self) -> u16 {
+        self.port.unwrap_or(crate::tailscale::DEFAULT_PORT)
     }
 }
 
@@ -444,6 +464,18 @@ mod tests {
         assert!(validate_name("").is_err());
         assert!(validate_name("a b").is_err());
         assert!(validate_name("human:x").is_err());
+    }
+
+    #[test]
+    fn tailscale_config() {
+        let config: RemoteConfig = toml::from_str("tailscale = true\nport = 7979\n").unwrap();
+        assert!(config.tailscale && config.enabled());
+        assert_eq!(config.tailscale_port(), 7979);
+        let old: RemoteConfig = toml::from_str("listen = \"127.0.0.1:7878\"\n").unwrap();
+        assert!(!old.tailscale);
+        assert_eq!(old.tailscale_port(), crate::tailscale::DEFAULT_PORT);
+        // Off isn't written out, so older ponsd versions read the file fine.
+        assert!(!toml::to_string(&old).unwrap().contains("tailscale"));
     }
 
     #[test]

@@ -658,6 +658,39 @@ export interface TourState {
 /** Who a `pons` on disk belongs to (pons_api::cli_tools::Owner). */
 export type CliOwner = "this_app" | "other_app" | "foreign";
 export type CliAdvice = "no_bundle" | "install" | "update" | "relink" | "foreign_older" | "foreign" | "up_to_date";
+/** `pons remote status` (pons_api::remote_access::RemoteStatus). */
+export type RemoteMode = "off" | "tailscale" | "cloudflare" | "listen";
+export interface RemoteListener {
+  mode: "listen" | "tailscale";
+  /** waiting: for Tailscale; retrying: the bind failed; error: bad config. */
+  state: "starting" | "listening" | "waiting" | "retrying" | "error";
+  detail?: string;
+  addrs: string[];
+  url?: string;
+  ip_url?: string;
+  magicdns_url?: string;
+  retry_in_secs?: number;
+}
+export interface RemoteAccessStatus {
+  mode: RemoteMode;
+  listen: string | null;
+  tailscale: boolean;
+  port: number | null;
+  cf_access: { team_domain: string; aud: string } | null;
+  serving: string | null;
+  daemon_running: boolean;
+  listener: RemoteListener | null;
+  url: string | null;
+  ip_url: string | null;
+  magicdns_url: string | null;
+  tokens: { id: string; name: string; scope: string; created_at: number }[];
+}
+export interface RemoteAccessChange {
+  mode: RemoteMode;
+  restarted: boolean;
+  message: string;
+}
+
 export interface CliToolsStatus {
   app_version: string;
   cli: {
@@ -1118,6 +1151,11 @@ export const api = {
   cliToolsInstall: (replace = false) => call<CliLinkOutcome>("cli_tools_install", { replace }),
   daemonServiceInstall: () => call<{ message: string }>("daemon_service_install"),
   daemonServiceRestart: () => call<{ message: string }>("daemon_service_restart"),
+
+  // Remote access (`pons remote status`, `pons daemon serve-remote`).
+  remoteAccessStatus: () => call<RemoteAccessStatus>("remote_access_status"),
+  /** Only after a confirmDialog: restarts the background service. */
+  remoteAccessSet: (mode: "off" | "tailscale" | "cloudflare") => call<RemoteAccessChange>("remote_access_set", { mode }),
 };
 
 export function errorText(err: unknown): string {

@@ -235,6 +235,11 @@ pub struct ChatSessionArgs {
 pub struct ServeRemoteArgs {
     /// Address to listen on, e.g. 127.0.0.1:7878 (default when turning on). Keep it on localhost.
     pub listen: Option<String>,
+    /// true serves on this machine's Tailscale address instead (waits for Tailscale to come up;
+    /// only tailnet peers and loopback may connect; device tokens still required).
+    pub tailscale: Option<bool>,
+    /// Port for tailscale mode (default 7878). Only with tailscale.
+    pub port: Option<u16>,
     /// true turns remote access off.
     pub off: Option<bool>,
     /// Require Cloudflare Access: team domain, e.g. myteam.cloudflareaccess.com. Needs cf_aud.
@@ -3129,8 +3134,9 @@ on APFS/btrfs/XFS, including ignored build output so builds start warm; other fi
     }
 
     #[tool(
-        description = "Turn ponsd's authenticated HTTP listener for remote clients on (default 127.0.0.1:7878) or off, \
-and set or clear Cloudflare Access. Saved in ~/.pons/remote.toml; restarts the background service if installed."
+        description = "Turn ponsd's authenticated HTTP listener for remote clients on (default 127.0.0.1:7878, or tailscale=true \
+for this machine's Tailscale address, tailnet peers only) or off, and set or clear Cloudflare Access. \
+Saved in ~/.pons/remote.toml; restarts the background service if installed."
     )]
     async fn pons_daemon_serve_remote(
         &self,
@@ -3149,10 +3155,14 @@ and set or clear Cloudflare Access. Saved in ~/.pons/remote.toml; restarts the b
             }
         };
         Self::reply(crate::remote::serve_remote(
-            args.listen,
-            args.off.unwrap_or(false),
-            cf_access,
-            args.no_cf_access.unwrap_or(false),
+            crate::remote::ServeRemoteOptions {
+                listen: args.listen,
+                tailscale: args.tailscale.unwrap_or(false),
+                port: args.port,
+                off: args.off.unwrap_or(false),
+                cf_access,
+                no_cf_access: args.no_cf_access.unwrap_or(false),
+            },
         ))
     }
 
@@ -3381,7 +3391,8 @@ settings, secrets, tokens), optionally in a repo and capped by a token scope; ex
     }
 
     #[tool(
-        description = "Show whether ponsd serves remote clients over HTTP and where, the remote config and the device tokens."
+        description = "Show whether ponsd serves remote clients over HTTP and where (with the Tailscale MagicDNS and IP URLs \
+in Tailscale mode, or that it's waiting for Tailscale), the remote config and the device tokens."
     )]
     async fn pons_remote_status(
         &self,
