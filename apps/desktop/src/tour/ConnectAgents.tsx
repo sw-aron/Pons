@@ -36,7 +36,7 @@ const JSON_SNIPPET = `{
   }
 }`;
 
-function Copyable({ text }: { text: string }) {
+export function Copyable({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {

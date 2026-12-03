@@ -102,6 +102,16 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
 
     let ping = client.call(Path::new("/"), Request::Ping).await.unwrap();
     assert_eq!(ping["name"], "ponsd");
+    let version = client.daemon_version().await.unwrap();
+    assert!(version.handshake);
+    assert_eq!(version.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert!(
+        version
+            .binary
+            .as_ref()
+            .is_some_and(|b| b.file_name() == Some("ponsd".as_ref())),
+        "{version:?}"
+    );
 
     let lane = client
         .call(

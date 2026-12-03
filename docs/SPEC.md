@@ -496,6 +496,21 @@ Methods match the `Request` enum in `crates/pons-api`, and `PROTOCOL_VERSION`
 is bumped for breaking changes. The same envelopes go over HTTP to
 `POST /v1/rpc` for remote clients (see "Remote access").
 
+**Version handshake and old daemons (#103).** `version` (no params, no repo)
+answers like `ping` plus `binary`, the running daemon's executable;
+`Client::daemon_version` sends it and falls back to `ping` for daemons
+older than 0.2.2, which don't know it. A line ponsd can't parse (say a
+method an older ponsd doesn't have) gets a reply with id 0 and `bad
+request: ...`. When `Client::call` sees id 0, or an `unknown variant`
+error, it asks the daemon's version on the same connection and returns
+"ponsd v0.2.1 (from <binary>) couldn't read this request: the background
+service is probably older than this client (v0.2.2). Fix: run `pons daemon
+install` ..." with the daemon's own message (shortened) at the end, rather
+than "replied to request 0 instead of 1". With the same version on both
+sides it says so instead of blaming the age. `pons daemon status` shows the
+running binary when it differs from the service's, and a note when ponsd's
+version isn't this `pons`'s.
+
 ### Watched snapshots
 
 A full snapshot stats every file in the workspace (0.4 s on the Linux kernel).
@@ -2699,10 +2714,26 @@ build before `tauri-action` and passes both overlays (sidecars, release).
   someone else's ponsd is switched only after a confirmation. `pons` itself
   resolves its own path through symlinks, so `pons daemon install` run via
   `/usr/local/bin/pons` also picks the bundled ponsd.
-- *After an update*: at launch, if the service runs this app's ponsd and
-  the running daemon reports an older version than the bundled binary, the
-  app restarts the service (`pons daemon restart`: unload/load the plist)
-  so the new binary takes over.
+- *After an update*: at launch and every 5 minutes, if the service runs
+  this app's ponsd and the running daemon reports an older version than
+  the bundled binary (`daemon.match` = `stale`), the app restarts the
+  service (`pons daemon restart`: unload/load the plist) so the new binary
+  takes over. It tries once per stale version; a failure is reported in
+  the banner below (`auto_restart_error`) with a Restart service button.
+- *A different daemon* (#103): if ponsd runs another binary (the running
+  binary from the `version` handshake, else the service's: say
+  `~/.cargo/bin/ponsd`) or another version, `daemon.match` is `different`
+  and the app shows a banner, "Pons's background service is v0.2.1 (from
+  ~/.cargo/bin/ponsd); this app is v0.2.2", with Use the bundled service
+  (`pons daemon install --ponsd <bundled>`, then re-checks) and Dismiss
+  (remembered per version and binary in localStorage). A developer's own
+  daemon is never switched without that click. `cli_tools::daemon_match`
+  decides; the frontend polls every 3 minutes.
+- *PATH shadowing* (#103): if a different `pons` comes earlier on PATH than
+  the one linked into this app (`cli.shadow`), the card says so and shows
+  copyable commands to remove it: `cargo uninstall pons-cli` for one in a
+  `cargo/bin` directory, and `rm <path>` (no inline comments). It also
+  makes the launch panel show once per version.
 
 **UI.** Settings has a "Command line tools" card: bundled version and path,
 the `pons` on PATH (path → target, version, whose), the service (binary,
@@ -2711,7 +2742,9 @@ Reinstall / Use the app's ponsd, and Restart service. After the first-run
 tour, if something needs doing, an "Install the command line tools" step
 comes before "Connect your agents"; returning users get the same panel on
 launch once per app version (`cliOfferedVersion` in `tours.json`). The
-browser preview mocks it (`?cli=missing|foreign|installed|old-daemon`).
+browser preview mocks it (`?cli=missing|foreign|installed|old-daemon`,
+plus `cargo-daemon` and `restart-failed` for the daemon banner and
+`shadowed` for the PATH warning).
 Linking the CLI is app setup (like registering MCP), so it has no MCP tool;
 the service actions do (`pons_daemon_install` with `ponsd`,
 `pons_daemon_restart`).

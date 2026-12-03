@@ -84,12 +84,27 @@ pub enum Advice {
     UpToDate,
 }
 
+/// A different `pons` that comes first on PATH, ahead of the one linked to
+/// this app: typing `pons` runs it, not ours.
+#[derive(Clone, Debug, Serialize)]
+pub struct Shadow {
+    /// The `pons` that wins.
+    pub path: PathBuf,
+    pub version: Option<String>,
+    pub owner: Owner,
+    /// The `pons` linked to this app that loses.
+    pub ours: PathBuf,
+    /// Commands that would remove it, best first (copyable as they are).
+    pub fix: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CliStatus {
     pub bundled: Option<Bundled>,
     pub installed: Option<Installed>,
     pub link: Option<LinkPlan>,
     pub advice: Advice,
+    pub shadow: Option<Shadow>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -151,6 +166,74 @@ pub fn which(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path_env?)
         .map(|dir| dir.join(name))
         .find(|file| is_executable(file))
+}
+
+/// Every executable `name` in `path_env`, in PATH order (duplicates that
+/// resolve to the same file once).
+pub fn which_all(name: &str, path_env: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(path_env) = path_env else {
+        return Vec::new();
+    };
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for file in std::env::split_paths(path_env).map(|dir| dir.join(name)) {
+        if !is_executable(&file) {
+            continue;
+        }
+        let real = canonical(&file);
+        let entry = file.parent().map(canonical);
+        if seen.contains(&(real.clone(), entry.clone())) {
+            continue;
+        }
+        seen.push((real, entry));
+        out.push(file);
+    }
+    out
+}
+
+fn shell_quote(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-~+".contains(c))
+    {
+        s.into_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// The commands that remove a shadowing `pons`: `cargo uninstall pons-cli`
+/// for a cargo install, else deleting the file (or link) itself.
+pub fn shadow_fix(path: &Path) -> Vec<String> {
+    let mut fix = Vec::new();
+    let in_cargo_bin = path
+        .parent()
+        .is_some_and(|d| d.ends_with(".cargo/bin") || d.ends_with("cargo/bin"));
+    if in_cargo_bin {
+        fix.push("cargo uninstall pons-cli".to_owned());
+    }
+    fix.push(format!("rm {}", shell_quote(path)));
+    fix
+}
+
+/// A `pons` earlier on PATH than the one linked to this app, if any.
+pub fn path_shadow(path_env: Option<&OsStr>, bundled_dir: Option<&Path>) -> Option<Shadow> {
+    let bundled_dir = bundled_dir?;
+    let all = which_all("pons", path_env);
+    let ours_at = all
+        .iter()
+        .position(|p| owner_of(p, Some(bundled_dir)) == Owner::ThisApp)?;
+    let first = all.first()?;
+    if ours_at == 0 {
+        return None;
+    }
+    Some(Shadow {
+        version: binary_version(first),
+        owner: owner_of(first, Some(bundled_dir)),
+        ours: all[ours_at].clone(),
+        fix: shadow_fix(first),
+        path: first.clone(),
+    })
 }
 
 /// Whether `dir` is one of the entries of `path_env`.
@@ -312,6 +395,7 @@ pub fn status(bundled_dir: Option<&Path>, path_env: Option<&OsStr>) -> CliStatus
         .and_then(|_| plan_link(&link_dirs(), path_env, bundled_dir));
     CliStatus {
         advice: advise(bundled.as_ref(), installed.as_ref()),
+        shadow: path_shadow(path_env, bundled_dir),
         bundled,
         installed,
         link,
@@ -408,6 +492,50 @@ pub fn daemon_needs_restart(
     };
     owner_of(binary, Some(&bundled.dir)) == Owner::ThisApp
         && is_older(running_version, bundled.version.as_deref())
+}
+
+/// How the running daemon compares with the app's bundled ponsd.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonMatch {
+    /// Not running, or nothing bundled to compare with.
+    Unknown,
+    /// The app's own ponsd, same version.
+    Matches,
+    /// The app's own ponsd, but an older process still runs (after an
+    /// update): restart it, no need to ask.
+    Stale,
+    /// Another ponsd (say `~/.cargo/bin/ponsd`) or another version: ask
+    /// before switching the service to the bundled one.
+    Different,
+}
+
+/// Compare the daemon with the bundled ponsd. `binary` is the running
+/// daemon's executable if it said (the `version` handshake), else the
+/// service's.
+pub fn daemon_match(
+    running: bool,
+    binary: Option<&Path>,
+    version: Option<&str>,
+    bundled: Option<&Bundled>,
+) -> DaemonMatch {
+    let Some(bundled) = bundled else {
+        return DaemonMatch::Unknown;
+    };
+    if !running {
+        return DaemonMatch::Unknown;
+    }
+    let ours = binary.is_some_and(|b| owner_of(b, Some(&bundled.dir)) == Owner::ThisApp);
+    let same_version = match (version, bundled.version.as_deref()) {
+        (Some(v), Some(b)) => compare_versions(v, b) == Some(Ordering::Equal),
+        // Can't tell: don't nag about the version alone.
+        _ => true,
+    };
+    match (ours, same_version) {
+        (true, true) => DaemonMatch::Matches,
+        (true, false) if is_older(version, bundled.version.as_deref()) => DaemonMatch::Stale,
+        _ => DaemonMatch::Different,
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -629,6 +757,71 @@ mod tests {
         let out = install_link(&ours.join("pons"), &bin.join("pons"), false, Some(&env)).unwrap();
         assert!(!out.on_path);
         assert!(out.path_hint.is_some());
+    }
+
+    #[test]
+    fn a_different_pons_first_on_path_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ours = fake_app(tmp.path(), "Pons", "0.2.2");
+        let cargo = tmp.path().join(".cargo/bin");
+        fake_binary(&cargo.join("pons"), "0.2.1");
+        let local = tmp.path().join("usr/local/bin");
+        std::fs::create_dir_all(&local).unwrap();
+        std::os::unix::fs::symlink(ours.join("pons"), local.join("pons")).unwrap();
+
+        // ~/.cargo/bin first: shadowed, with the cargo fix first.
+        let env = path_env(&[&cargo, &local]);
+        assert_eq!(which_all("pons", Some(&env)).len(), 2);
+        let shadow = path_shadow(Some(&env), Some(&ours)).unwrap();
+        assert_eq!(shadow.path, cargo.join("pons"));
+        assert_eq!(shadow.ours, local.join("pons"));
+        assert_eq!(shadow.version.as_deref(), Some("0.2.1"));
+        assert_eq!(shadow.owner, Owner::Foreign);
+        assert_eq!(shadow.fix[0], "cargo uninstall pons-cli");
+        assert_eq!(
+            shadow.fix[1],
+            format!("rm {}", cargo.join("pons").display())
+        );
+        assert!(shadow.fix.iter().all(|c| !c.contains('#')));
+        assert!(status(Some(&ours), Some(&env)).shadow.is_some());
+
+        // Ours first, or ours not on PATH at all: nothing to warn about here.
+        let env = path_env(&[&local, &cargo]);
+        assert!(path_shadow(Some(&env), Some(&ours)).is_none());
+        let env = path_env(&[&cargo]);
+        assert!(path_shadow(Some(&env), Some(&ours)).is_none());
+        assert!(path_shadow(Some(&env), None).is_none());
+
+        // Not a cargo install: just remove the file; odd paths are quoted.
+        let odd = tmp.path().join("my bin");
+        fake_binary(&odd.join("pons"), "0.1.0");
+        let env = path_env(&[&odd, &local]);
+        let shadow = path_shadow(Some(&env), Some(&ours)).unwrap();
+        assert_eq!(shadow.fix.len(), 1);
+        assert!(shadow.fix[0].starts_with("rm '"), "{:?}", shadow.fix);
+    }
+
+    #[test]
+    fn daemon_match_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ours = fake_app(tmp.path(), "Pons", "0.2.2");
+        let bundled = bundled_in(&ours).unwrap();
+        let ponsd = ours.join("ponsd");
+        let cargo = Path::new("/Users/me/.cargo/bin/ponsd");
+        let m = |running, binary: Option<&Path>, version| {
+            daemon_match(running, binary, version, Some(&bundled))
+        };
+        assert_eq!(m(true, Some(&ponsd), Some("0.2.2")), DaemonMatch::Matches);
+        assert_eq!(m(true, Some(&ponsd), Some("0.2.1")), DaemonMatch::Stale);
+        assert_eq!(m(true, Some(&ponsd), Some("0.3.0")), DaemonMatch::Different);
+        assert_eq!(m(true, Some(cargo), Some("0.2.1")), DaemonMatch::Different);
+        assert_eq!(m(true, Some(cargo), Some("0.2.2")), DaemonMatch::Different);
+        assert_eq!(m(true, None, Some("0.2.1")), DaemonMatch::Different);
+        assert_eq!(m(false, Some(cargo), None), DaemonMatch::Unknown);
+        assert_eq!(
+            daemon_match(true, Some(cargo), Some("0.2.1"), None),
+            DaemonMatch::Unknown
+        );
     }
 
     #[test]
