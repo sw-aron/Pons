@@ -370,9 +370,18 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
     // Still the same process and session.
     assert!(!setup.out.join("args-1.txt").exists());
     assert_eq!(log["status"]["session_id"], session.as_str());
-    let status = client.call(&root, Request::ChatStatus).await.unwrap();
-    assert_eq!(status["running"], false);
-    assert_eq!(status["turns"], 3);
+    // The turn_end entry can be visible a moment before the runner saves
+    // the turn count, so wait for the status to settle.
+    let mut status = client.call(&root, Request::ChatStatus).await.unwrap();
+    for _ in 0..100 {
+        if status["running"] == false && status["turns"] == 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        status = client.call(&root, Request::ChatStatus).await.unwrap();
+    }
+    assert_eq!(status["running"], false, "{status}");
+    assert_eq!(status["turns"], 3, "{status}");
     assert_eq!(status["live"], true);
 
     // Reset closes the live process (it belongs to the session).
