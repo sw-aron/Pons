@@ -4,7 +4,7 @@
 // composer that sends (queued while a turn runs) and stops.
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, duration, errorText, type ApprovalStatus, type ChatEntry, type ChatStatus, type SendExtras } from "../api";
+import { api, duration, errorText, type ApprovalMode, type ApprovalStatus, type ChatEntry, type ChatStatus, type SendExtras } from "../api";
 import type { Go } from "../App";
 import { Markdown } from "../markdown";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner } from "../ui";
@@ -28,6 +28,8 @@ export interface ChatSource<S extends ChatStatus = ChatStatus> {
   stop: (clearQueue: boolean) => Promise<S | void>;
   /** Whether `stop` can drop the queue. */
   canClearQueue: boolean;
+  /** Choose the approval mode (#144; the main chat only). */
+  setMode?: (mode: ApprovalMode | "default") => Promise<S>;
 }
 
 export interface ChatPanelProps<S extends ChatStatus> {
@@ -151,6 +153,18 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     } catch (err) { setError(errorText(err)); }
   };
 
+  const setMode = source.setMode;
+  const fallbackMode: ApprovalMode = agentOptions?.settings.approval_mode ?? "auto";
+  const mode = setMode && status ? {
+    mode: status.approval_mode ?? status.approval_mode_chosen ?? fallbackMode,
+    chosen: status.approval_mode_chosen ?? null,
+    fallback: fallbackMode,
+    onChange: async (next: ApprovalMode | "default") => {
+      setError(null);
+      try { setStatus(await setMode(next)); } catch (err) { setError(errorText(err)); }
+    },
+  } : null;
+
   const locked = status && readOnly ? readOnly(status) : null;
   return (
     <div className="chat">
@@ -163,7 +177,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
             <div className="chat-notice">{locked}</div>
           ) : (
             <Composer repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
-              canClearQueue={source.canClearQueue} defaults={defaults}
+              canClearQueue={source.canClearQueue} defaults={defaults} mode={mode}
               onSend={send} onStop={(clear) => void stop(clear)} />
           )}
         </div>
@@ -205,8 +219,13 @@ function Transcript(props: {
     for (const e of entries) if (e.kind === "approval_answer") map.set(e.id, e);
     return map;
   }, [entries]);
-  // Messages already written to the live process show in place, not as queued.
-  const queued = useMemo(() => new Set((status?.queue ?? []).filter((q) => !q.sent).map((q) => q.id)), [status]);
+  // Messages waiting to be taken in. Behind a running turn they're queued;
+  // with no turn running they're starting one (a new session's process may
+  // take a moment), so they show as normal bubbles (#144). Messages already
+  // written to the live process show in place either way.
+  const pending = useMemo(() => (status?.queue ?? []).filter((q) => !q.sent).map((q) => q.id), [status]);
+  const queued = useMemo(() => new Set(status?.running ? pending : []), [status?.running, pending]);
+  const starting = useMemo(() => new Set(status?.running ? [] : pending), [status?.running, pending]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -230,7 +249,8 @@ function Transcript(props: {
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
     if (e.kind === "user" || e.kind === "event") {
-      const row = <EntryRow key={e.seq} repo={repo} go={go} entry={e} live={false} queued={queued.has(e.seq)} spoke={false} />;
+      const row = <EntryRow key={e.seq} repo={repo} go={go} entry={e} live={false} queued={queued.has(e.seq)}
+        starting={starting.has(e.seq)} spoke={false} />;
       if (queued.has(e.seq)) { waiting.push(row); continue; }
       const at = answeredBy.get(e.seq);
       if (at !== undefined && at > e.seq + 1) {
@@ -255,7 +275,8 @@ function Transcript(props: {
     rows.push(
       <Fragment key={e.seq}>
         <EntryRow repo={repo} go={go} entry={e} result={e.kind === "tool_call" ? results.get(e.id) : undefined}
-          live={liveTurn !== null && e.turn === liveTurn} queued={queued.has(e.seq)} spoke={e.turn !== undefined && spoke.has(e.turn)} />
+          live={liveTurn !== null && e.turn === liveTurn} queued={queued.has(e.seq)} starting={false}
+          spoke={e.turn !== undefined && spoke.has(e.turn)} />
       </Fragment>,
     );
   }
@@ -352,17 +373,18 @@ function ApprovalCard({ repo, entry: e, answer }: { repo: string; entry: Request
 }
 
 function EntryRow(props: {
-  repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; spoke: boolean;
+  repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; starting: boolean; spoke: boolean;
 }) {
-  const { repo, go, entry: e, result, live, queued, spoke } = props;
+  const { repo, go, entry: e, result, live, queued, starting, spoke } = props;
   switch (e.kind) {
     case "user":
       return (
         <div className={`chat-user ${queued ? "queued" : ""}`}>
-          {(queued || !e.from.startsWith("human:")) && (
+          {(queued || starting || !e.from.startsWith("human:")) && (
             <div className="chat-user-meta faint small-text">
               {!e.from.startsWith("human:") && <span>{e.from.replace(/^agent:/, "")}</span>}
               {queued && <span className="chip">queued</span>}
+              {starting && <span className="starting">starting…</span>}
             </div>
           )}
           {e.text && <div className="chat-bubble selectable">{e.text}</div>}
@@ -386,6 +408,7 @@ function EntryRow(props: {
             <span>{e.source === "exit" ? "Queued exit" : "Pons event"}</span>
             <span className="faint">{e.source === "exit" ? "wrap-up for the main chat" : e.source.replace(/_/g, " ")}</span>
             {queued && <span className="chip">queued</span>}
+            {starting && <span className="starting">starting…</span>}
           </div>
           {e.source === "exit" ? (
             <details className="selectable">

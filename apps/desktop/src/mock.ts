@@ -4,7 +4,7 @@
 import type {
   PairedDevice,
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  AgentOptions, AgentSettings, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, TailscaleState, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, ApprovalMode, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, TailscaleState, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -1142,6 +1142,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
 let mockAgentSettings: AgentSettings = {
   soft_cap: 0,
   soft_cap_mode: "warn",
+  approval_mode: "auto",
   orchestrator: { subscription: "claude", model: "claude-opus-5-5", effort: "medium" },
   subscriptions: {
     claude: { enabled: true, roles: ["orchestrator", "coordinator", "worker"], models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], default_model: null, default_effort: null, max_concurrent: 0 },
@@ -1316,6 +1317,7 @@ const chatMock = {
   session: "4b1f0c2e-6d1a-4f53-9a57-3c1f2d7e8a90" as string | null,
   model: "claude-opus-5-5",
   effort: "medium" as string | null,
+  mode: null as ApprovalMode | null,
   waiters: [] as (() => void)[],
 };
 function chatPush(entry: Record<string, unknown>, ts = Date.now()) {
@@ -1345,6 +1347,8 @@ function chatStatusMock() {
     background_tasks: chatMock.background.map((t) => ({ ...t })),
     agent_started: chatMock.turns > 0 || !!chatMock.running,
     exit: exitMock[REPO] ?? null,
+    approval_mode: chatMock.mode ?? mockAgentSettings.approval_mode ?? "auto",
+    approval_mode_chosen: chatMock.mode,
   };
 }
 
@@ -1517,6 +1521,14 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
       return [];
     case "chat_answer":
       throw `no approval #${String(p.id)} is waiting`;
+    case "chat_mode": {
+      const mode = String(p.mode ?? "");
+      if (!["ask", "auto", "full", "default"].includes(mode)) throw `unknown approval mode "${mode}" (use ask, auto, full)`;
+      chatMock.mode = mode === "default" ? null : (mode as ApprovalMode);
+      const label = { ask: "Ask", auto: "Auto", full: "Full access" }[chatMock.mode ?? mockAgentSettings.approval_mode ?? "auto"];
+      chatPush({ kind: "notice", text: `approval mode: ${chatMock.mode ? label : `the default (${label})`}, set by you (applies from the next message)` });
+      return chatStatusMock();
+    }
     case "chat_reset": {
       if (chatMock.running) throw "a turn is running; stop it first (`pons chat stop`)";
       chatMock.session = null;

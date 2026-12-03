@@ -3,7 +3,7 @@
 // text, tool calls folded into one line per run, approval cards inline with
 // Allow (filled) and Always allow / Deny (text), a working line, the queue,
 // and Stop.
-import type { ApprovalStatus, ChatApproval, ChatEntry, ChatStatus } from "@pons/client";
+import { waitingMessages, type ApprovalStatus, type ChatApproval, type ChatEntry, type ChatStatus } from "@pons/client";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { FlatList, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -229,6 +229,10 @@ export function ChatView(p: ChatViewProps) {
   const pending = useMemo(() => (p.status?.approvals ?? []).filter((a) => a.status === "pending"), [p.status]);
   const items = useMemo(() => chatItems(p.entries, pending), [p.entries, pending]);
   const running = !!p.status?.running;
+  // Queued only behind a running turn; otherwise a message is starting one
+  // and shows as a normal bubble with a quiet "starting…" (#144).
+  const waiting = useMemo(() => waitingMessages(p.status), [p.status]);
+  const starting = useMemo(() => new Set(waiting.starting), [waiting]);
 
   // Ready to type: once the status is in, focus an empty session's composer (once).
   const loaded = !!p.status;
@@ -291,6 +295,7 @@ export function ChatView(p: ChatViewProps) {
                 {item.text}
               </Text>
             </View>
+            {starting.has(Number(item.key)) && <Text style={[s.meta, s.starting, { color: t.text3 }]}>starting…</Text>}
           </View>
         );
       }
@@ -324,7 +329,7 @@ export function ChatView(p: ChatViewProps) {
     }
   };
 
-  const queue = p.status?.queue ?? [];
+  const queue = (p.status?.queue ?? []).filter((q) => waiting.queued.includes(q.id));
   return (
     <KeyboardAvoidingView style={[s.fill, { backgroundColor: t.bg }]} behavior={Platform.OS === "ios" ? "padding" : undefined} keyboardVerticalOffset={90}>
       <FlatList
@@ -385,7 +390,8 @@ export function ChatView(p: ChatViewProps) {
 const s = StyleSheet.create({
   fill: { flex: 1 },
   content: { padding: space.lg, gap: space.md, paddingBottom: space.xl },
-  userRow: { flexDirection: "row", justifyContent: "flex-end" },
+  userRow: { flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap" },
+  starting: { width: "100%", textAlign: "right", marginTop: 2 },
   bubble: { maxWidth: "88%", borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingVertical: space.sm, gap: 2 },
   userText: { fontSize: 15, lineHeight: 21 },
   assistant: { paddingRight: space.lg },

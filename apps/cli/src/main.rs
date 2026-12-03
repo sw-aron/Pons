@@ -1386,6 +1386,16 @@ enum ChatCommand {
         #[arg(long, short)]
         message: Option<String>,
     },
+    /// Show or choose the chat's approval mode (#144), which also applies to
+    /// the repo's lane agents: ask (anything the rules don't allow asks you),
+    /// auto (Claude Code's auto mode: safe actions run, risky ones ask), full
+    /// (nothing asks; use with care), or default (follow `approval_mode` in
+    /// the agent settings). Landing protected paths and secrets always ask.
+    /// Only you can change it: refused inside the chat and agents.
+    Mode {
+        #[arg(value_parser = ["ask", "auto", "full", "default"])]
+        mode: Option<String>,
+    },
     /// Run queued turns until the queue is empty (started in the background
     /// by `pons chat send` when ponsd isn't running).
     #[command(hide = true)]
@@ -2412,11 +2422,19 @@ async fn run(cli: Cli) -> Result<()> {
             out.print(&options, || render_agent_options(&options))
         }
         Command::Agent(AgentCommand::Config(AgentConfigCommand::Set { key, value, here })) => {
+            if pons_core::agent_settings::is_owner_only_key(&key) {
+                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+                    .map_err(|e| anyhow!(e))?;
+            }
             let settings = pons_api::agent_config_set(here.then_some(cwd.as_path()), &key, &value)
                 .map_err(|e| anyhow!(e))?;
             out.print(&settings, || format!("Set {key} = {value}"))
         }
         Command::Agent(AgentCommand::Config(AgentConfigCommand::Unset { key, here })) => {
+            if pons_core::agent_settings::is_owner_only_key(&key) {
+                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+                    .map_err(|e| anyhow!(e))?;
+            }
             let settings = pons_api::agent_config_unset(here.then_some(cwd.as_path()), &key)
                 .map_err(|e| anyhow!(e))?;
             out.print(&settings, || format!("Unset {key}"))
@@ -5678,13 +5696,14 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     None => "idle".to_owned(),
                 };
                 format!(
-                    "{state}{}, {} queued\n  session: {} ({})\n  context: {}\n  model:   {}\n  turns:   {} ({} tokens, est. ${:.2} at API prices; not billed on a subscription)",
+                    "{state}{}, {} queued\n  session: {} ({})\n  context: {}\n  model:   {}\n  mode:    {}\n  turns:   {} ({} tokens, est. ${:.2} at API prices; not billed on a subscription)",
                     if status.ending { ", ending the session" } else { "" },
                     status.queued,
                     status.session,
                     status.session_id.as_deref().unwrap_or("not started"),
                     context_line(&status),
                     status.model.as_deref().unwrap_or("(Claude Code's default)"),
+                    pons_api::chat::approval_mode_label(status.approval_mode),
                     status.turns,
                     pons_core::runs::human_count(status.total_tokens),
                     status.cost_usd,
@@ -5916,6 +5935,27 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                         format!(" (and {} from now on)", approval.tool)
                     } else {
                         String::new()
+                    }
+                )
+            })
+        }
+        ChatCommand::Mode { mode } => {
+            let status: pons_api::ChatStatus = match mode {
+                None => call(cwd, Request::ChatStatus).await?,
+                Some(mode) => {
+                    pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+                        .map_err(|e| anyhow!(e))?;
+                    call(cwd, Request::ChatMode { mode, by: None }).await?
+                }
+            };
+            out.print(&status, || {
+                format!(
+                    "Approval mode: {}{}",
+                    pons_api::chat::approval_mode_label(status.approval_mode),
+                    if status.approval_mode_chosen.is_none() {
+                        " (the default; `pons agent config set approval_mode ...` changes it)"
+                    } else {
+                        ""
                     }
                 )
             })
@@ -6300,6 +6340,7 @@ mod tests {
             ("chat briefing", "pons_chat_briefing"),
             ("chat approvals", "pons_chat_approvals"),
             ("chat answer", "pons_chat_answer"),
+            ("chat mode", "pons_chat_mode"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
             ("preview start", "pons_preview_start"),

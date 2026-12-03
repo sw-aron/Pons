@@ -556,10 +556,14 @@ export interface AgentPreset {
   effort?: string | null;
   description?: string | null;
 }
+/** How much the main chat and lane agents may do unasked (#144). */
+export type ApprovalMode = "ask" | "auto" | "full";
 export interface AgentSettings {
   soft_cap: number;
   soft_cap_mode: "warn" | "slow";
   orchestrator: { subscription: string; model?: string | null; effort?: string | null };
+  /** The default approval mode for chats that haven't chosen one (#144). */
+  approval_mode?: ApprovalMode;
   subscriptions: Record<string, AgentSubscription>;
   presets: Record<string, AgentPreset>;
 }
@@ -999,6 +1003,10 @@ export interface ChatStatus {
   approvals?: ChatApproval[];
   /** Whether the agent has run in this session; false for one only opened (#128). */
   agent_started?: boolean;
+  /** The approval mode turns and the repo's lane agents run in (#144). */
+  approval_mode?: ApprovalMode;
+  /** The chat's own choice (null: it follows the default in Settings › Agents). */
+  approval_mode_chosen?: ApprovalMode | null;
   /** The project's queued exit (#129), active or the last one until dismissed. */
   exit?: ExitState | null;
 }
@@ -1353,6 +1361,8 @@ export const api = {
     }),
   /** Starts a new session; only after a confirmDialog. */
   chatReset: (repo: string) => request<ChatStatus>(repo, "chat_reset"),
+  /** The owner's choice of approval mode (#144); "full" only after a confirmDialog. */
+  chatMode: (repo: string, mode: ApprovalMode | "default") => request<ChatStatus>(repo, "chat_mode", { mode }),
   chatApprovals: (repo: string, all = false) =>
     request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
   /** A person's answer to an approval (only on their click). */

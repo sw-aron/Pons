@@ -20,6 +20,7 @@ export function ChatTab({ repo, go }: { repo: string; go: Go }) {
     send: (text, extras) => api.chatSend(repo, text, extras),
     stop: (clearQueue) => api.chatStop(repo, clearQueue),
     canClearQueue: true,
+    setMode: (mode) => api.chatMode(repo, mode),
   }), [repo]);
 
   return (

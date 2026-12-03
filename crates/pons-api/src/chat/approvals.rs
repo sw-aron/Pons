@@ -565,9 +565,11 @@ pub const CHAT_ONLY_TOOLS: &[&str] = &[
 /// Pons MCP tools no chat or agent run may use: answering approvals,
 /// queueing or cancelling an exit and setting the deploy command it runs
 /// are a person's, and the prompt tool is Claude Code's.
+/// The approval mode is the owner's too (#144).
 pub const PONS_NEVER: &[&str] = &[
     "pons_approve",
     "pons_chat_answer",
+    "pons_chat_mode",
     "pons_permission_prompt",
     "pons_exit_queue",
     "pons_exit_cancel",
@@ -579,6 +581,25 @@ pub const PONS_NEVER: &[&str] = &[
 /// unattended, and closing or commenting on the issues the work addressed
 /// is part of it. Issue writes stay local until `pons issue sync`.
 pub const EXIT_WRAP_UP_TOOLS: &[&str] = &["pons_issue_comment", "pons_issue_close", "pons_lane_rm"];
+
+/// Claude Code deny rules for Pons's own state under `~/.pons` that no run
+/// may edit with its file tools, whatever the approval mode (#144): the
+/// agent settings (the default approval mode), remote permissions and the
+/// chats (approvals, the chosen mode). Lanes may live under `~/.pons` too,
+/// so this names files rather than the whole directory.
+pub fn pons_state_denies() -> Vec<String> {
+    let home = pons_core::registry::pons_home();
+    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    let targets = [
+        format!("/{}", home.join("agents.toml").display()),
+        format!("/{}", home.join("permissions.toml").display()),
+        format!("/{}/**", home.join("chat").display()),
+    ];
+    EDIT_TOOLS
+        .iter()
+        .flat_map(|tool| targets.iter().map(move |t| format!("{tool}({t})")))
+        .collect()
+}
 
 /// Claude Code tools that only read.
 const READ_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "TodoWrite", "NotebookRead"];
@@ -799,6 +820,22 @@ pub fn pons_mcp_config(env: &[(&str, String)]) -> Value {
 pub fn agent_approvals_enabled() -> bool {
     !std::env::var("PONS_AGENT_APPROVALS")
         .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+}
+
+/// Refuse an owner-only change (the approval mode, #144) made from inside
+/// a run: the main chat's and lane agents' processes, and every command
+/// they start, carry `$PONS_CHAT` or `$PONS_LANE`, or an agent
+/// `$PONS_ACTOR`. Pons requests also check the actor; this stops a run
+/// before it claims to be someone else.
+pub fn refuse_owner_only_in_runs(what: &str) -> Result<(), String> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let agent_actor = var("PONS_ACTOR").is_some_and(|a| a.trim().starts_with("agent:"));
+    if var("PONS_CHAT").is_some() || var("PONS_LANE").is_some() || agent_actor {
+        return Err(format!(
+            "{what} is the owner's: the main chat and agents can't change it (change it in the app or with `pons chat mode` in your own terminal)"
+        ));
+    }
+    Ok(())
 }
 
 // ---------- asking from a run (`pons mcp` inside a chat turn or agent) ----------

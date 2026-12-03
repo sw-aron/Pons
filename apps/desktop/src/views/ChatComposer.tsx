@@ -9,9 +9,10 @@
 // images and files. `@` completes the repo's (or lane's) files.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, errorText, inTauri, type AttachmentInput, type ChatStatus, type SendExtras } from "../api";
+import { api, errorText, inTauri, type ApprovalMode, type AttachmentInput, type ChatStatus, type SendExtras } from "../api";
 import { Spinner } from "../ui";
 import { ModelPicker, type ModelChoice } from "./ModelPicker";
+import { ApprovalModePicker } from "./ApprovalMode";
 
 /** The most one attachment may be (the backend checks too). */
 export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
@@ -40,10 +41,19 @@ export interface ComposerProps {
   defaults: { model: string | null; effort: string | null };
   onSend: (text: string, extras: SendExtras) => Promise<boolean>;
   onStop: (clearQueue: boolean) => void;
+  /** The approval mode chip (#144; the main chat only). */
+  mode?: ApprovalModeProps | null;
+}
+
+export interface ApprovalModeProps {
+  mode: ApprovalMode;
+  chosen: ApprovalMode | null;
+  fallback: ApprovalMode;
+  onChange: (mode: ApprovalMode | "default") => Promise<void>;
 }
 
 export function Composer(props: ComposerProps) {
-  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop } = props;
+  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop, mode } = props;
   const [text, setText] = useState(() => readDraft(draftKey));
   const [files, setFiles] = useState<Pending[]>([]);
   const [choice, setChoice] = useState<ModelChoice>({ model: null, effort: null });
@@ -274,6 +284,7 @@ export function Composer(props: ComposerProps) {
         {running && canClearQueue && status && status.queued > 0 && (
           <button type="button" className="btn ghost small" onClick={() => onStop(true)}>Stop and drop queue</button>
         )}
+        {mode && <ApprovalModePicker {...mode} />}
         <ModelPicker model={model} effort={effort}
           onChange={(c) => setChoice((prev) => ({
             model: c.model !== undefined ? c.model : prev.model,
