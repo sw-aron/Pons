@@ -64,10 +64,21 @@ jobs:
 
       - name: Install Rust toolchain (from rust-toolchain.toml)
         if: steps.changes.outputs.code == 'true'
-        run: rustup show active-toolchain || rustup toolchain install
+        run: |
+          # Self-hosted runners keep their own CARGO_HOME; bootstrap rustup
+          # there if it's missing instead of failing.
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+            echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+            export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          fi
+          rustup show active-toolchain || rustup toolchain install
 
+      # Hosted runners only: on self-hosted runners the target dir persists
+      # between runs, and rust-cache's cleanup of CARGO_HOME/bin deleted
+      # rustup there (#148).
       - uses: Swatinem/rust-cache@v2
-        if: steps.changes.outputs.code == 'true'
+        if: steps.changes.outputs.code == 'true' && runner.environment == 'github-hosted'
 
       - uses: actions/setup-node@v4
         if: steps.changes.outputs.code == 'true'

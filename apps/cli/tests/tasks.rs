@@ -28,10 +28,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// Stand-in for Claude Code as Pons runs lane agents (the prompt is the last
 /// argument). Writes `prompt-<n>.txt` and `cwd-<n>.txt` to `$FAKE_OUT`. A
 /// prompt containing WRITE writes `<lane dir name>.txt` in its lane; SLEEP
-/// keeps running for 3s; EXIT1 exits 1.
+/// keeps running for 3s; EXIT1 exits 1. Agents can start at the same moment,
+/// so each claims its number with an atomic `mkdir claim-<n>`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 for last; do :; done
-n=$(ls "$FAKE_OUT" | grep -c '^prompt-')
+n=0
+while ! mkdir "$FAKE_OUT/claim-$n" 2>/dev/null; do n=$((n+1)); done
 printf '%s' "$last" > "$FAKE_OUT/prompt-$n.tmp"
 pwd > "$FAKE_OUT/cwd-$n.txt"
 mv "$FAKE_OUT/prompt-$n.tmp" "$FAKE_OUT/prompt-$n.txt"
@@ -160,7 +162,7 @@ impl Env {
     /// Poll `pons task status <id>` until `pred` holds.
     fn wait_task(&self, id: &str, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
         let mut last = Value::Null;
-        for _ in 0..300 {
+        for _ in 0..1200 {
             last = self.json(&["task", "status", id]);
             if pred(&last) {
                 return last;
@@ -172,7 +174,7 @@ impl Env {
 
     /// The first prompt containing `text`, once an agent got it.
     fn prompt_with(&self, text: &str) -> String {
-        for _ in 0..300 {
+        for _ in 0..1200 {
             if let Some(p) = self.prompts().into_iter().find(|p| p.contains(text)) {
                 return p;
             }
@@ -228,11 +230,10 @@ fn split_steps_and_land_as_one_unit() {
     assert!(subs[0].get("agent").is_none(), "{split}");
     assert_eq!(split["runs"][0]["agent"], "claude", "{split}");
     assert_eq!(split["runs"][0]["role"], "worker", "{split}");
-    let worker_prompt = env.prompt_with("part a");
-    assert!(
-        worker_prompt.contains("Pons task t2 (a worker)"),
-        "{worker_prompt}"
-    );
+    // Both workers' prompts can mention "part a" (the task's goals), and
+    // prompt files list in a different order per filesystem, so find t2's.
+    let worker_prompt = env.prompt_with("Pons task t2 (a worker)");
+    assert!(worker_prompt.contains("part a"), "{worker_prompt}");
     assert!(worker_prompt.contains("part of task t1"), "{worker_prompt}");
 
     // Workers can't have sub-tasks, create tasks or start agents.
@@ -608,7 +609,7 @@ fn tasks_over_mcp() {
         "{text}"
     );
     let mut tree = Value::Null;
-    for _ in 0..300 {
+    for _ in 0..1200 {
         tree = mcp.ok("pons_tasks", json!({}));
         if tree[0]["status"] == "ready" {
             break;

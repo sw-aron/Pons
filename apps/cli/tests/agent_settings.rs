@@ -25,14 +25,16 @@ if [ "$1" = auth ]; then
   echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","email":"x@example.com"}'
   exit 0
 fi
-n=$(ls "$FAKE_OUT" | grep -c '^claude-')
+n=0
+while ! mkdir "$FAKE_OUT/claim-claude-$n" 2>/dev/null; do n=$((n+1)); done
 for a; do echo "$a"; done > "$FAKE_OUT/claude-$n.txt"
 echo '{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1}}'
 "#;
 
 const FAKE_CODEX: &str = r#"#!/bin/sh
 if [ "$1" = login ]; then echo "Logged in using ChatGPT"; exit 0; fi
-n=$(ls "$FAKE_OUT" | grep -c '^codex-')
+n=0
+while ! mkdir "$FAKE_OUT/claim-codex-$n" 2>/dev/null; do n=$((n+1)); done
 for a; do echo "$a"; done > "$FAKE_OUT/codex-$n.txt"
 echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 "#;

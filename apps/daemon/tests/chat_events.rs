@@ -23,7 +23,8 @@ use tokio::net::TcpStream;
 /// prompt with STOPLANE makes the turn "stop" the agent in lane `selfie`
 /// (a `pons_agent_stop` tool call in the transcript).
 const CHAT_CLAUDE: &str = r#"#!/bin/sh
-n=$(ls "$FAKE_OUT" | grep -c '^prompt-')
+n=0
+while ! mkdir "$FAKE_OUT/claim-prompt-$n" 2>/dev/null; do n=$((n+1)); done
 cat > "$FAKE_OUT/prompt-$n.tmp"
 mv "$FAKE_OUT/prompt-$n.tmp" "$FAKE_OUT/prompt-$n.txt"
 prompt=$(cat "$FAKE_OUT/prompt-$n.txt")

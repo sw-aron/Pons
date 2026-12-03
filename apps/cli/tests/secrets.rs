@@ -31,7 +31,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// careless agent would.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 for last; do :; done
-n=$(ls "$FAKE_OUT" | grep -c '^prompt-')
+n=0
+while ! mkdir "$FAKE_OUT/claim-prompt-$n" 2>/dev/null; do n=$((n+1)); done
 printf '%s' "$last" > "$FAKE_OUT/prompt-$n.txt"
 if [ -n "$STRIPE_KEY" ]; then
   printf 'STRIPE_KEY %s\n' "$(printf '%s' "$STRIPE_KEY" | cksum)" > "$FAKE_OUT/env-$n.txt"

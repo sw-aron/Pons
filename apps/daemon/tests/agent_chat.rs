@@ -22,7 +22,8 @@ use tokio::net::TcpStream;
 /// One `claude` for the main chat and the lane agents: records its
 /// arguments and reports the session it was given.
 const CLAUDE: &str = r#"#!/bin/sh
-n=$(ls "$FAKE_OUT" | grep -c '^args-')
+n=0
+while ! mkdir "$FAKE_OUT/claim-args-$n" 2>/dev/null; do n=$((n+1)); done
 for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
 mv "$FAKE_OUT/args-$n.tmp" "$FAKE_OUT/args-$n.txt"
 session=""
