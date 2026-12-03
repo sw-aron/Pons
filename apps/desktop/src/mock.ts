@@ -3,7 +3,7 @@
 
 import type {
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  AgentOptions, AgentSettings, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, TailscaleState, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -594,6 +594,9 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "remote_access_status":
     case "remote_access_set":
       return mockRemoteAccess(command, args);
+    case "tailscale_state":
+    case "tailscale_open":
+      return mockTailscale(command);
     case "notify_list":
       return notifySettings;
     case "pair_phone": {
@@ -1297,18 +1300,50 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
 const remoteStart = new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("remote") ?? "off";
 const TS_DNS = "http://studio-mac.tail1a2b3.ts.net:7878";
 const TS_IP = "http://100.83.123.19:7878";
+// ?tailscale=running (default) | missing | stopped | signedout picks where
+// Tailscale stands on this Mac. "Open Tailscale" in the preview signs in.
+const tsStart = new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("tailscale") ?? "running";
+let tsMock: TailscaleState["state"] =
+  tsStart === "missing" ? "not_installed" : tsStart === "stopped" ? "stopped" : tsStart === "signedout" ? "signed_out" : "running";
+
+async function mockTailscale(command: string): Promise<unknown> {
+  await sleep(300);
+  if (command === "tailscale_open") {
+    if (tsMock === "not_installed") throw "couldn't open Tailscale: is it in /Applications?";
+    tsMock = "running";
+    return null;
+  }
+  const running = tsMock === "running";
+  return {
+    state: tsMock,
+    app: tsMock === "not_installed" ? null : "/Applications/Tailscale.app",
+    cli: tsMock === "not_installed" ? null : "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    backend_state: { not_installed: null, stopped: "Stopped", signed_out: "NeedsLogin", running: "Running" }[tsMock],
+    device: running ? "studio-mac" : null,
+    dns_name: running ? "studio-mac.tail1a2b3.ts.net" : null,
+    tailnet: running ? "you@example.com" : null,
+    magicdns_suffix: running ? "tail1a2b3.ts.net" : null,
+    ipv4: running ? "100.83.123.19" : null,
+  } satisfies TailscaleState;
+}
+
 let remoteMock: { mode: "off" | "tailscale" | "cloudflare"; listener: string; running: boolean } = {
   mode: remoteStart === "waiting" || remoteStart === "tailscale" ? "tailscale" : remoteStart === "retrying" || remoteStart === "cloudflare" ? "cloudflare" : remoteStart === "stopped" ? "tailscale" : "off",
   listener: remoteStart === "waiting" ? "waiting" : remoteStart === "retrying" ? "retrying" : "listening",
   running: remoteStart !== "stopped",
 };
 
+let remoteSettle = 0;
+
 async function mockRemoteAccess(command: string, args: Record<string, unknown>): Promise<unknown> {
   await sleep(250);
   if (command === "remote_access_set") {
     const mode = args.mode as typeof remoteMock.mode;
     if (!["off", "tailscale", "cloudflare"].includes(mode)) throw `unknown remote access mode "${String(mode)}"`;
-    remoteMock = { mode, listener: "listening", running: true };
+    // Turning Tailscale on: ponsd restarts and is "waiting" for a couple of
+    // polls before it listens, like the real thing.
+    remoteMock = { mode, listener: mode === "tailscale" ? "waiting" : "listening", running: true };
+    remoteSettle = mode === "tailscale" ? 2 : 0;
     const message = mode === "off"
       ? "remote access is off (restarted the background service)"
       : mode === "tailscale"
@@ -1316,12 +1351,13 @@ async function mockRemoteAccess(command: string, args: Record<string, unknown>):
         : "ponsd will serve remote clients on http://127.0.0.1:7878 (restarted the background service)";
     return { mode, restarted: true, message };
   }
+  if (remoteSettle > 0 && tsMock === "running" && --remoteSettle === 0) remoteMock.listener = "listening";
   const { mode, running } = remoteMock;
   const ts = mode === "tailscale";
   let listener: RemoteListener | null = null;
   if (running && mode !== "off") {
     const base = { mode: ts ? "tailscale" : "listen", addrs: [] as string[] } as const;
-    if (remoteMock.listener === "waiting") {
+    if (remoteMock.listener === "waiting" || (ts && tsMock !== "running")) {
       listener = { ...base, state: "waiting", detail: "waiting for Tailscale (not running, signed out, or not installed)", addrs: [], retry_in_secs: 8 };
     } else if (remoteMock.listener === "retrying") {
       listener = { ...base, state: "retrying", detail: "binding 127.0.0.1:7878: Address already in use (os error 48)", addrs: [], retry_in_secs: 16 };
@@ -1332,7 +1368,7 @@ async function mockRemoteAccess(command: string, args: Record<string, unknown>):
     }
   }
   const listening = listener?.state === "listening";
-  const known = ts && remoteMock.listener !== "waiting";
+  const known = ts && remoteMock.listener !== "waiting" && tsMock === "running";
   return {
     mode,
     listen: mode === "cloudflare" ? "127.0.0.1:7878" : null,

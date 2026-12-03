@@ -695,6 +695,20 @@ export interface RemoteAccessStatus {
   magicdns_url: string | null;
   tokens: { id: string; name: string; scope: string; created_at: number }[];
 }
+/** Where Tailscale stands on this Mac (pons_core::tailscale::MachineState). */
+export interface TailscaleState {
+  state: "not_installed" | "stopped" | "signed_out" | "running";
+  app: string | null;
+  cli: string | null;
+  backend_state: string | null;
+  /** This device's name on the tailnet. */
+  device: string | null;
+  dns_name: string | null;
+  /** An email for personal tailnets, a domain for company ones. */
+  tailnet: string | null;
+  magicdns_suffix: string | null;
+  ipv4: string | null;
+}
 export interface RemoteAccessChange {
   mode: RemoteMode;
   restarted: boolean;
@@ -1186,6 +1200,10 @@ export const api = {
   remoteAccessStatus: () => call<RemoteAccessStatus>("remote_access_status"),
   /** Only after a confirmDialog: restarts the background service. */
   remoteAccessSet: (mode: "off" | "tailscale" | "cloudflare") => call<RemoteAccessChange>("remote_access_set", { mode }),
+  /** Read-only: `tailscale status --json` on this Mac. */
+  tailscaleState: () => call<TailscaleState>("tailscale_state"),
+  /** Opens the Tailscale app (on a click). */
+  tailscaleOpen: () => call<void>("tailscale_open"),
 };
 
 export function errorText(err: unknown): string {

@@ -7,3 +7,15 @@
 .pair-qr svg { width: 100%; height: 100%; display: block; }
 .pair-text { display: flex; flex-direction: column; gap: 10px; line-height: 1.5; user-select: text; }
 .pair-text .row-gap { display: flex; gap: 8px; }
+
+/* "Use Pons from your phone" (tour/PhoneSetup.tsx, tour/network.tsx). */
+.phone-setup .phone-body { line-height: 1.5; }
+.phone-join { display: flex; flex-direction: column; gap: 12px; }
+.phone-steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 12px; }
+.phone-steps li::marker { color: var(--text-3); }
+.phone-facts { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.phone-facts dl, .phone-facts-list { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; }
+.phone-facts dt, .phone-facts-list dt { color: var(--text-3); }
+.phone-facts dd, .phone-facts-list dd { margin: 0; user-select: text; }
+.phone-facts-list { margin: 12px 0; }
+.phone-pair .pair-qr { width: 168px; height: 168px; }

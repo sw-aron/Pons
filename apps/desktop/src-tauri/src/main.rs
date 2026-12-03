@@ -554,6 +554,36 @@ async fn remote_access_set(mode: String) -> Reply {
     blocking(move || pons_api::remote_access::set_mode(&mode)).await
 }
 
+/// Where Tailscale stands on this Mac, for "Use Pons from your phone":
+/// not installed, stopped, signed out or running (device, tailnet).
+/// Read-only: runs `tailscale status --json`.
+#[tauri::command]
+async fn tailscale_state() -> Reply {
+    json(pons_api::remote_access::tailscale_state().await?)
+}
+
+/// Open the Tailscale app so the person can sign in or turn it on. Only on
+/// a click.
+#[tauri::command]
+fn tailscale_open() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .args(["-a", "Tailscale"])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("couldn't open Tailscale: is it in /Applications?".into())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("open Tailscale yourself (or run `tailscale up`) and sign in".into())
+    }
+}
+
 /// The person using the app, as a Pons actor.
 #[tauri::command]
 fn whoami() -> String {
@@ -830,6 +860,8 @@ fn main() {
             cli_tools::daemon_service_restart,
             remote_access_status,
             remote_access_set,
+            tailscale_state,
+            tailscale_open,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Pons app");
