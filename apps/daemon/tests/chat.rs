@@ -304,7 +304,16 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
     // transcript is all there.
     let (_daemon, _) = setup.ponsd(false).await;
     let mut client = Client::connect(&setup.socket).await.unwrap();
-    let status = client.call(&root, Request::ChatStatus).await.unwrap();
+    // The new runner adopts the live process and catches up on its output;
+    // on a slow machine that can take a moment after startup.
+    let mut status = client.call(&root, Request::ChatStatus).await.unwrap();
+    for _ in 0..100 {
+        if status["running"] == true {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        status = client.call(&root, Request::ChatStatus).await.unwrap();
+    }
     assert_eq!(status["running"], true, "{status}");
     assert_eq!(status["turn"], 2);
     let log = client

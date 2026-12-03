@@ -46,6 +46,18 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         lanes_dir: Option<PathBuf>,
     },
+    /// Clone a git repository, start Pons in it and add it to the list.
+    Clone {
+        /// The repository's URL (https or ssh) or a local path.
+        url: String,
+        /// Where to clone to (default: a folder named after the repo, here).
+        dest: Option<PathBuf>,
+    },
+    /// Make a new folder, `git init` it and start Pons there.
+    Create {
+        /// The folder to make (must not exist yet, or be empty).
+        path: PathBuf,
+    },
     /// Work with lanes: isolated workspaces, one change at a time.
     #[command(subcommand)]
     Lane(LaneCommand),
@@ -1217,6 +1229,35 @@ async fn run(cli: Cli) -> Result<()> {
                     info["root"].as_str().unwrap_or(""),
                     info["trunk"].as_str().unwrap_or(""),
                     info["lanes_dir"].as_str().unwrap_or("")
+                )
+            })
+        }
+        Command::Clone { url, dest } => {
+            let dest = match dest {
+                Some(d) => cwd.join(d),
+                None => cwd.join(pons_api::clone_dir_name(&url).ok_or_else(|| {
+                    anyhow!("can't tell a folder name from {url}; pass a destination")
+                })?),
+            };
+            let info = pons_api::repo_clone(&url, &dest)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&info, || {
+                format!(
+                    "Cloned {url} into {}\n  trunk: {}",
+                    info["root"].as_str().unwrap_or(""),
+                    info["trunk"].as_str().unwrap_or("")
+                )
+            })
+        }
+        Command::Create { path } => {
+            let path = cwd.join(path);
+            let info = pons_api::repo_create(&path).await.map_err(|e| anyhow!(e))?;
+            out.print(&info, || {
+                format!(
+                    "Created {}\n  trunk: {}",
+                    info["root"].as_str().unwrap_or(""),
+                    info["trunk"].as_str().unwrap_or("")
                 )
             })
         }
@@ -4384,6 +4425,8 @@ mod tests {
     fn every_command_has_an_mcp_tool() {
         let mapping: &[(&str, &str)] = &[
             ("init", "pons_init"),
+            ("clone", "pons_clone"),
+            ("create", "pons_create"),
             ("lane new", "pons_lane_new"),
             ("lane list", "pons_lanes"),
             ("lane show", "pons_status"),

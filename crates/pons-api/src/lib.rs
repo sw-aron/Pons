@@ -18,6 +18,7 @@ pub mod cli_tools;
 mod cost;
 mod fix;
 mod issues;
+mod new_repo;
 mod notify;
 mod preview;
 mod publish;
@@ -27,6 +28,8 @@ pub mod service;
 mod sets;
 
 use std::path::{Path, PathBuf};
+
+pub use new_repo::{clone_dir_name, repo_clone, repo_create};
 
 pub use agent_chat::{
     AGENT_CHAT_MAX_WAIT_MS, AgentChatArchived, AgentChatLog, AgentChatStatus, AgentSendOptions,

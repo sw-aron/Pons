@@ -383,6 +383,22 @@ pub struct InitArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CloneArgs {
+    /// The git repository's URL (https or ssh) or a local path.
+    pub url: String,
+    /// Where to clone to. Relative paths are from the directory the server
+    /// started in; default: a folder named after the repo, beside that directory.
+    pub dest: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateArgs {
+    /// The folder to make (must not exist yet, or be empty). Relative paths are
+    /// from the directory the server started in.
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct NoArgs {}
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1394,6 +1410,43 @@ over it yourself (fast, no model call)."
             },
         )
         .await
+    }
+
+    #[tool(
+        description = "Clone a git repository (git clone, never prompts for a password), start Pons in it and add it to the repo list. Returns the root, trunk and lanes directory."
+    )]
+    async fn pons_clone(
+        &self,
+        Parameters(args): Parameters<CloneArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let dest = match args.dest {
+            Some(d) => self.default_repo.join(d),
+            None => match pons_api::clone_dir_name(&args.url) {
+                Some(name) => self
+                    .default_repo
+                    .parent()
+                    .unwrap_or(&self.default_repo)
+                    .join(name),
+                None => {
+                    return Self::reply::<serde_json::Value>(Err(format!(
+                        "can't tell a folder name from {}; pass dest",
+                        args.url
+                    )));
+                }
+            },
+        };
+        Self::reply(pons_api::repo_clone(&args.url, &dest).await)
+    }
+
+    #[tool(
+        description = "Make a new folder, git init it, start Pons there and add it to the repo list. Returns the root, trunk and lanes directory."
+    )]
+    async fn pons_create(
+        &self,
+        Parameters(args): Parameters<CreateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let path = self.default_repo.join(&args.path);
+        Self::reply(pons_api::repo_create(&path).await)
     }
 
     #[tool(

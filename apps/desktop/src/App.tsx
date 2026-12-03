@@ -12,7 +12,8 @@ import { SettingsView } from "./views/SettingsView";
 import { UpdateToast } from "./updates";
 import { useNotificationClicks } from "./notifications";
 import { ContextMenuHost, openContextMenu } from "./contextMenu";
-import { allCollapsed, collapse, confirmForgetRepo, confirmRemoveLane, laneMenu, repoMenu, useCollapsed } from "./menus";
+import { collapse, confirmForgetRepo, confirmRemoveLane, laneMenu, repoMenu, useCollapsed } from "./menus";
+import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
 
 export type Route =
   | { kind: "lane"; repo: string; lane: string }
@@ -37,6 +38,7 @@ export function App() {
   const daemon = usePoll(() => api.daemon(), [], 10000);
   const [route, setRoute] = useState<Route | null>(loadRoute);
   const collapsed = useCollapsed();
+  const [query, setQuery] = useState("");
 
   useEffect(() => {
     try {
@@ -59,7 +61,6 @@ export function App() {
   useNotificationClicks(go);
   const labels = repoLabels(repos.data ?? []);
   const repoPaths = (repos.data ?? []).map((r) => r.path);
-  const everyCollapsed = allCollapsed(collapsed, repoPaths);
   const runningLanes = new Set(
     (agents.data ?? []).filter((a) => a.running).map((a) => `${a.repo}\n${a.lane}`),
   );
@@ -77,23 +78,16 @@ export function App() {
           <span data-tauri-drag-region>Pons</span>
           {!inTauri && <span className="chip" title="Running in a browser with a sample repo">preview</span>}
         </div>
+        <SidebarTopRow
+          query={query}
+          setQuery={setQuery}
+          repos={repoPaths}
+          collapsed={collapsed}
+          onAdded={async (repo) => { await repos.reload(); go({ kind: "repo", repo, tab: "code" }); }}
+          openAddPage={() => go({ kind: "add" })}
+        />
         <div className="side-scroll" data-tour="projects">
-          <div className="side-label">
-            <span>Projects</span>
-            <span className="side-label-actions">
-              {repoPaths.length > 1 && (
-                <button
-                  className="icon-btn"
-                  title={everyCollapsed ? "Expand all projects" : "Collapse all projects"}
-                  aria-label={everyCollapsed ? "Expand all projects" : "Collapse all projects"}
-                  onClick={() => (everyCollapsed ? collapse.none() : collapse.all(repoPaths))}
-                >
-                  {everyCollapsed ? "⊞" : "⊟"}
-                </button>
-              )}
-              <button className="icon-btn" title="Add a repo" onClick={() => go({ kind: "add" })}>＋</button>
-            </span>
-          </div>
+          <div className="side-results">
           {(repos.data ?? []).map((repo, i) => (
             <RepoGroup
               first={i === 0}
@@ -105,9 +99,12 @@ export function App() {
               collapsed={collapsed}
               repos={repoPaths}
               running={runningLanes}
+              query={query.trim()}
               onRemoved={() => void repos.reload()}
             />
           ))}
+          </div>
+          {query.trim() && <div className="side-no-match faint small-text">No projects or lanes match “{query.trim()}”.</div>}
           {repos.error && <div className="side-sub faint">{repos.error}</div>}
         </div>
         <div className="side-bottom">
@@ -174,9 +171,10 @@ function RepoGroup(props: {
   running: Set<string>;
   onRemoved: () => void;
   first?: boolean;
+  /** Sidebar search: show the repo if its name matches, else only its matching lanes. */
+  query: string;
 }) {
-  const { repo, label, route, go, running, first } = props;
-  const collapsed = !!props.collapsed[repo.path];
+  const { repo, label, route, go, running, first, query } = props;
   const toggle = () => collapse.toggle(repo.path);
   const [error, setError] = useState<string | null>(null);
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
@@ -211,7 +209,11 @@ function RepoGroup(props: {
   const chat = usePoll(() => api.chatStatus(repo.path), [repo.path], 5000);
   const chatHere = route?.kind === "repo" && route.repo === repo.path && route.tab === "chat";
   const here = route && "repo" in route && route.repo === repo.path;
-  const open = (lanes.data ?? []).filter((l: Lane) => l.status !== "abandoned");
+  const allOpen = (lanes.data ?? []).filter((l: Lane) => l.status !== "abandoned");
+  const repoHit = !query || matchesSearch(`${label} ${repo.name}`, query);
+  const open = repoHit ? allOpen : allOpen.filter((l) => matchesSearch(`${l.intent} ${l.name}`, query));
+  if (!repoHit && open.length === 0) return null;
+  const collapsed = !query && !!props.collapsed[repo.path];
   return (
     <div style={{ marginBottom: 6 }}>
       <button
@@ -243,7 +245,7 @@ function RepoGroup(props: {
       {error && (
         <div className="side-sub faint ellipsis" title={error} onClick={() => setError(null)}>{error}</div>
       )}
-      {!collapsed && (
+      {!collapsed && repoHit && (
         <button
           className={`side-item lane-row ${chatHere ? "active" : ""}`}
           data-tour={first ? "chat" : undefined}
@@ -281,7 +283,7 @@ function RepoGroup(props: {
               </button>
             );
           })}
-          {lanes.data && open.length === 0 && (
+          {lanes.data && !query && open.length === 0 && (
             <button className="side-item lane-row faint" onClick={() => go({ kind: "new", repo: repo.path })}>
               <span className="grow">No lanes yet. Start one</span>
             </button>
