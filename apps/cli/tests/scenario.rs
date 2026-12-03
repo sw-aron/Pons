@@ -25,7 +25,8 @@ use serde_json::{Value, json};
 /// script for this run) in the lane, and ends with stream-json usage.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 for last; do :; done
-n=$(ls "$FAKE_OUT" | grep -c '^prompt-')
+n=0
+while ! mkdir "$FAKE_OUT/claim-prompt-$n" 2>/dev/null; do n=$((n+1)); done
 printf '%s' "$last" > "$FAKE_OUT/prompt-$n.txt"
 if [ -n "$STRIPE_KEY" ]; then
   printf '%s' "$STRIPE_KEY" | cksum > "$FAKE_OUT/env-$n.txt"

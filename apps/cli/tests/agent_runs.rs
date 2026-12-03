@@ -26,7 +26,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// and prints stream-json events ending in a result with a known cost.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 for last; do :; done
-n=$(ls "$FAKE_OUT" | grep -c '^prompt-')
+n=0
+while ! mkdir "$FAKE_OUT/claim-prompt-$n" 2>/dev/null; do n=$((n+1)); done
 printf '%s' "$last" > "$FAKE_OUT/prompt-$n.txt"
 for a; do [ "$a" = "$last" ] || echo "$a"; done > "$FAKE_OUT/args-$n.txt"
 echo '{"type":"system","subtype":"init","model":"claude-test"}'

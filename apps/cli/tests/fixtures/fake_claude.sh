@@ -6,7 +6,8 @@
 # mid-turn joins the turn at its next step, an `interrupt` control request
 # ends the turn (queued messages then run). Otherwise it reads one prompt
 # from stdin. Live stdin lines are kept in stdin-<n>.jsonl. A prompt with SLOW waits mid-turn ($FAKE_SLOW_SECS, else 30s).
-n=$(ls "$FAKE_OUT" | grep -c '^args-')
+n=0
+while ! mkdir "$FAKE_OUT/claim-args-$n" 2>/dev/null; do n=$((n+1)); done
 for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
 echo "${ANTHROPIC_API_KEY:-unset}" > "$FAKE_OUT/key-$n.txt"
 mv "$FAKE_OUT/args-$n.tmp" "$FAKE_OUT/args-$n.txt"
@@ -17,7 +18,8 @@ for a; do
   prev="$a"
 done
 record() {
-  m=$(ls "$FAKE_OUT" | grep -c '^prompt-')
+  m=0
+  while ! mkdir "$FAKE_OUT/claim-prompt-$m" 2>/dev/null; do m=$((m+1)); done
   printf '%s' "$1" > "$FAKE_OUT/prompt-$m.tmp"
   mv "$FAKE_OUT/prompt-$m.tmp" "$FAKE_OUT/prompt-$m.txt"
 }

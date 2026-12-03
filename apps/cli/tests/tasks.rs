@@ -28,10 +28,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// Stand-in for Claude Code as Pons runs lane agents (the prompt is the last
 /// argument). Writes `prompt-<n>.txt` and `cwd-<n>.txt` to `$FAKE_OUT`. A
 /// prompt containing WRITE writes `<lane dir name>.txt` in its lane; SLEEP
-/// keeps running for 3s; EXIT1 exits 1.
+/// keeps running for 3s; EXIT1 exits 1. Agents can start at the same moment,
+/// so each claims its number with an atomic `mkdir claim-<n>`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 for last; do :; done
-n=$(ls "$FAKE_OUT" | grep -c '^prompt-')
+n=0
+while ! mkdir "$FAKE_OUT/claim-$n" 2>/dev/null; do n=$((n+1)); done
 printf '%s' "$last" > "$FAKE_OUT/prompt-$n.tmp"
 pwd > "$FAKE_OUT/cwd-$n.txt"
 mv "$FAKE_OUT/prompt-$n.tmp" "$FAKE_OUT/prompt-$n.txt"
