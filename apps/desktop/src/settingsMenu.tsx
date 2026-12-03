@@ -1,6 +1,6 @@
 // Settings, at the bottom of the sidebar (#124). Clicking opens the Settings
-// page; hovering (or clicking) also shows its table of contents, and picking a
-// section opens Settings scrolled to it.
+// page as before. Hovering shows its table of contents in a popover beside the
+// button, like a submenu; picking a section opens Settings scrolled to it.
 
 import { useEffect, useRef, useState } from "react";
 import { SETTINGS_SECTIONS, type SettingsSectionId } from "./views/settingsSections";
@@ -36,7 +36,7 @@ export function SettingsMenu({ active, open: openSettings }: { active: boolean; 
     <div
       className="help-menu settings-menu"
       ref={ref}
-      onMouseEnter={() => later(() => setOpen(true), 180)}
+      onMouseEnter={() => later(() => setOpen(true), 100)}
       onMouseLeave={() => later(() => setOpen(false), 250)}
     >
       {open && (
@@ -51,7 +51,7 @@ export function SettingsMenu({ active, open: openSettings }: { active: boolean; 
         </div>
       )}
       <button className={`side-item ${active || open ? "active" : ""}`} aria-haspopup="menu" aria-expanded={open}
-        onClick={() => { window.clearTimeout(timer.current); setOpen(true); openSettings(); }}>
+        onClick={() => { window.clearTimeout(timer.current); setOpen(false); openSettings(); }}>
         <span className="faint">⚙</span>
         <span className="grow">Settings</span>
       </button>
