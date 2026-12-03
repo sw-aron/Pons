@@ -228,11 +228,10 @@ fn split_steps_and_land_as_one_unit() {
     assert!(subs[0].get("agent").is_none(), "{split}");
     assert_eq!(split["runs"][0]["agent"], "claude", "{split}");
     assert_eq!(split["runs"][0]["role"], "worker", "{split}");
-    let worker_prompt = env.prompt_with("part a");
-    assert!(
-        worker_prompt.contains("Pons task t2 (a worker)"),
-        "{worker_prompt}"
-    );
+    // Both workers' prompts can mention "part a" (the task's goals), and
+    // prompt files list in a different order per filesystem, so find t2's.
+    let worker_prompt = env.prompt_with("Pons task t2 (a worker)");
+    assert!(worker_prompt.contains("part a"), "{worker_prompt}");
     assert!(worker_prompt.contains("part of task t1"), "{worker_prompt}");
 
     // Workers can't have sub-tasks, create tasks or start agents.
