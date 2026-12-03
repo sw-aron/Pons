@@ -22,6 +22,20 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.4",
+    date: "2026-12-03",
+    items: [
+      {
+        title: "Set up your phone",
+        text: "First-run setup has an optional step to reach Pons from your phone over Tailscale. Skip it and find it later in Settings › Remote access.",
+      },
+      {
+        title: "Cloud server on Tailscale",
+        text: "A Pons cloud server can join your Tailscale network, so it needs no domain or public address.",
+      },
+    ],
+  },
+  {
     version: "0.2.3",
     date: "2026-12-03",
     items: [
