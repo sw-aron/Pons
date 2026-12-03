@@ -8,9 +8,11 @@ import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useRef } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ChatView } from "../components/Chat";
+import { ExitRow } from "../components/Exit";
 import { headerAction } from "../components/ui";
 import { confirm } from "../lib/confirm";
 import { useFollowChat } from "../lib/chat";
+import { usePoll } from "../lib/hooks";
 import { canAdmin, canWrite, useClient, useSession } from "../lib/session";
 import { space, useTheme } from "../lib/theme";
 
@@ -35,6 +37,8 @@ export default function MainChat() {
     repo,
   );
   const st = chat.status;
+  // Running agents, for Queue exit (#129).
+  const agents = usePoll(() => client.agents(repo), [repo], 5000);
 
   const menu = async () => {
     // Native action sheets differ per platform; three plain questions keep it simple.
@@ -76,6 +80,9 @@ export default function MainChat() {
         empty="Ask the chat to do something in this project. It works in its own lanes and lands through Pons. The agent starts when you send your first message."
         header={
           st ? (
+            <>
+            <ExitRow compact repo={repo} exit={st.exit} running={agents.data?.filter((a) => a.running).length ?? 0}
+              canAct={canWrite(me, demo)} onChanged={() => void chat.refresh()} />
             <View style={[s.head, { borderBottomColor: t.border }]}>
               <Text style={{ color: t.text3, fontSize: 12 }}>
                 Session {st.session ?? 1}
@@ -90,6 +97,7 @@ export default function MainChat() {
                 </Pressable>
               )}
             </View>
+            </>
           ) : null
         }
       />

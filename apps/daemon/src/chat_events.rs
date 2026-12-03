@@ -56,6 +56,12 @@ impl Batcher {
     /// poll started (unix ms).
     pub fn add(&mut self, repos: &[PathBuf], all: &[Notification], window_start: i64) {
         for root in repos {
+            // A finishing or pausing exit (#129) lands, tests and pushes on
+            // its own and then gives the chat one wrap-up turn; what it
+            // causes mustn't wake the chat as events too.
+            if pons_api::exit::suppresses_events(root) {
+                continue;
+            }
             let mine: Vec<Notification> = all
                 .iter()
                 .filter(|n| Path::new(&n.repo) == root)

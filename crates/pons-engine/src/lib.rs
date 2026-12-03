@@ -23,6 +23,7 @@ mod publish;
 mod queue;
 mod repo;
 mod runs;
+mod save;
 mod scope;
 mod secrets;
 mod settings;
@@ -42,6 +43,7 @@ pub use repo::{
     FileChange, LandOptions, LandOutcome, LaneView, PonsRepo, SnapshotOutcome, SyncOutcome,
     find_root,
 };
+pub use save::{LanePush, wip_branch};
 pub use scope::LaneRules;
 pub use secrets::{ScanOutcome, SecretFinding};
 pub use undo::{Checkpoint, CheckpointList, UndoOutcome};

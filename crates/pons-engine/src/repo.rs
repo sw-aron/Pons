@@ -329,6 +329,16 @@ impl PonsRepo {
         Ok(self.config())
     }
 
+    /// Set (`Some`) or clear (`None`) the repo's deploy command (#129). An
+    /// empty command clears it.
+    pub fn set_deploy(&self, command: Option<String>) -> Result<RepoConfig> {
+        let command = command
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty());
+        self.update_config(|c| c.deploy = command)?;
+        Ok(self.config())
+    }
+
     /// Directory that holds lane working copies.
     pub fn lanes_dir(&self) -> PathBuf {
         let config = self.config.borrow();

@@ -776,6 +776,25 @@ pub struct AgentListArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct PushArgs {
+    /// Save this lane's work to `pons/wip/<lane>` on the remote instead of pushing trunk.
+    pub lane: Option<String>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeployArgs {
+    /// The deploy shell command to set, e.g. "./scripts/deploy.sh". Omit to just show.
+    pub set: Option<String>,
+    /// true removes the deploy command.
+    #[serde(default)]
+    pub clear: bool,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaneCloneArgs {
     /// true to make new lanes copy-on-write clones of the main checkout, false for full checkouts. Omit to just show.
     pub enabled: Option<bool>,
@@ -3003,13 +3022,97 @@ dev script, or `command` (the port is in $PORT). Fails with the server's output 
     }
 
     #[tool(
-        description = "Push trunk to the git remote. Never forces; if the remote has new commits, fetch first."
+        description = "Push trunk to the git remote. Never forces; if the remote has new commits, fetch first. \
+With `lane`, save that lane's work to `pons/wip/<lane>` on the remote instead (never trunk; if the branch moved on, a \
+checkpoint commit with the lane's files goes on top, never a force push)."
     )]
     async fn pons_push(
         &self,
+        Parameters(args): Parameters<PushArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = match args.lane {
+            Some(lane) => Request::PushLane { lane },
+            None => Request::Push,
+        };
+        self.run(args.repo, request).await
+    }
+
+    #[tool(
+        description = "Show or set the repo's deploy command: a shell command a finished queued exit (pons_exit_queue) \
+runs in the main checkout after pushing trunk. Unset, exits skip deploying. A person's setting: refused inside the main \
+chat and agent runs."
+    )]
+    async fn pons_deploy(
+        &self,
+        Parameters(args): Parameters<DeployArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_exit_in_runs("pons_deploy") {
+            return Ok(refused);
+        }
+        self.run(
+            args.repo,
+            Request::Deploy {
+                set: args.set,
+                clear: args.clear,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Queue an exit for the repo: when running agents (and the main chat) are done, it wraps up on \
+its own. All clean: Pons tests and lands each finished agent lane (landing closes its issue), the main chat updates docs, \
+cleans up and closes or comments on issues, then Pons pushes trunk and runs the deploy command if one is set \
+(pons_deploy). Anything failing, conflicting, blocked or failed: it pauses instead (handoff notes on each lane, unfinished \
+lanes saved to pons/wip/<lane>; nothing lands or deploys). Needs ponsd. A person's action: refused inside runs."
+    )]
+    async fn pons_exit_queue(
+        &self,
         Parameters(args): Parameters<RepoArg>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(args.repo, Request::Push).await
+        if let Some(refused) = Self::refuse_exit_in_runs("pons_exit_queue") {
+            return Ok(refused);
+        }
+        self.run(args.repo, Request::ExitQueue { from: None }).await
+    }
+
+    #[tool(
+        description = "Cancel the repo's queued exit while it's still waiting for agents, or dismiss one that ended. \
+Refused once it's finishing or pausing, and inside runs."
+    )]
+    async fn pons_exit_cancel(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_exit_in_runs("pons_exit_cancel") {
+            return Ok(refused);
+        }
+        self.run(args.repo, Request::ExitCancel).await
+    }
+
+    #[tool(
+        description = "The repo's queued exit, if any: phase (queued, waiting, finishing, pausing, done, failed, \
+cancelled), outcome (finish or pause), what it waits for, why it pauses, each lane's fate, the push and deploy results \
+and the chat's report."
+    )]
+    async fn pons_exit_status(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::ExitStatus).await
+    }
+
+    /// Queueing or cancelling an exit and setting the deploy command are a
+    /// person's (#129): refused inside the main chat and agent runs.
+    fn refuse_exit_in_runs(tool: &str) -> Option<CallToolResult> {
+        let in_run = std::env::var_os("PONS_CHAT").is_some()
+            || pons_api::chat::approvals::RunContext::from_env(Path::new(".")).is_some()
+            || std::env::var_os("PONS_LANE").is_some();
+        in_run.then(|| {
+            CallToolResult::error(vec![ContentBlock::text(format!(
+                "{tool} isn't available to the main chat or agents; a person does that"
+            ))])
+        })
     }
 
     #[tool(

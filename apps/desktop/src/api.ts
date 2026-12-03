@@ -895,6 +895,45 @@ export interface ChatStatus {
   approvals?: ChatApproval[];
   /** Whether the agent has run in this session; false for one only opened (#128). */
   agent_started?: boolean;
+  /** The project's queued exit (#129), active or the last one until dismissed. */
+  exit?: ExitState | null;
+}
+
+/** A queued exit (#129, `pons exit`): when running agents are done, the
+ * project finishes (lands, docs, push, deploy) or pauses (handoff notes,
+ * lanes saved to `pons/wip/<lane>`). Driven by ponsd. */
+export type ExitPhase = "queued" | "waiting" | "finishing" | "pausing" | "done" | "failed" | "cancelled";
+export interface ExitLane {
+  lane: string;
+  intent: string;
+  issue?: string | null;
+  files: number;
+  state: "ready" | "blocked" | "landed" | "saved" | "kept";
+  detail?: string | null;
+}
+export interface ExitState {
+  repo: string;
+  phase: ExitPhase;
+  outcome?: "finish" | "pause" | null;
+  stage?: "land" | "wrap_up" | "publish" | null;
+  queued_by: string;
+  /** Unix milliseconds. */
+  queued_at: number;
+  updated_at: number;
+  started_at?: number | null;
+  finished_at?: number | null;
+  waiting_for?: string[];
+  reasons?: string[];
+  lanes?: ExitLane[];
+  message?: number | null;
+  report?: string | null;
+  push?: string | null;
+  deploy?: string | null;
+  summary?: string | null;
+  error?: string | null;
+}
+export interface DeploySettings {
+  command: string | null;
 }
 interface ChatEntryBase {
   seq: number;
@@ -1197,6 +1236,17 @@ export const api = {
   /** A person's answer to an approval (only on their click). */
   chatAnswer: (repo: string, id: number, allow: boolean, always = false) =>
     request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}) }),
+
+  // Queued exit (#129); MCP tools pons_exit_queue / pons_exit_cancel / pons_exit_status / pons_deploy.
+  exitStatus: (repo: string) => request<ExitState | null>(repo, "exit_status"),
+  /** Only on the person's click, after a confirmDialog. */
+  exitQueue: (repo: string) => request<ExitState>(repo, "exit_queue", {}),
+  /** Cancel a waiting exit, or dismiss one that ended (returns null). */
+  exitCancel: (repo: string) => request<ExitState | null>(repo, "exit_cancel"),
+  deploy: (repo: string) => request<DeploySettings>(repo, "deploy", {}),
+  /** null clears it. */
+  deploySet: (repo: string, command: string | null) =>
+    request<DeploySettings>(repo, "deploy", command === null ? { clear: true } : { set: command }),
 
   // App-only UI state and agent setup (not repository actions, so no MCP tools).
   tourState: () => call<{ version: string; state: TourState | null }>("tour_state_get"),

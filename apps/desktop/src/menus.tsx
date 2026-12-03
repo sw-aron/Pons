@@ -76,12 +76,18 @@ export function repoMenu(o: {
   forget: () => void;
   /** Open the git account picker (see `accountMenu`). */
   gitAccount?: () => void;
+  /** Ask, then queue an exit (#129); the caller shows errors. */
+  queueExit?: () => void;
+  /** Open the project's deploy command editor (#129). */
+  deploy?: () => void;
 }): MenuItem[] {
   const everything = allCollapsed(o.state, o.repos);
   return [
     { label: "Show in Finder", onSelect: () => void api.reveal(o.repo), title: o.repo },
     { label: "New lane", onSelect: o.newLane },
+    ...(o.queueExit ? [{ label: "Queue exit…", onSelect: o.queueExit, title: "When running agents are done: finish (land, docs, push, deploy) or pause (handoff, save lanes)" }] : []),
     ...(o.gitAccount ? [{ label: "Git account ▸", onSelect: o.gitAccount, title: "Which account commits, pushes and opens pull requests here" }] : []),
+    ...(o.deploy ? [{ label: "Deploy command…", onSelect: o.deploy, title: "What a finished exit runs after pushing trunk" }] : []),
     { label: o.state[o.repo] ? "Expand" : "Collapse", onSelect: () => collapse.toggle(o.repo) },
     everything
       ? { label: "Expand all projects", onSelect: () => collapse.none(o.repos) }

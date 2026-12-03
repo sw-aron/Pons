@@ -866,3 +866,11 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .md-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
 .md-table td, .md-table th { padding: 5px 10px; }
 .md-link-text { text-decoration: underline; text-decoration-color: var(--text-3); }
+
+/* Queued exit (#129): the project's status row under the top bar. */
+.exit-bar { display: flex; align-items: center; gap: 8px; padding: 6px 16px; border-bottom: 1px solid var(--border); background: var(--bg-raised); }
+.exit-bar.done { display: block; }
+.exit-bar .grow { min-width: 0; }
+.exit-bar .input { height: 26px; }
+.exit-details { display: grid; gap: 2px; padding: 6px 0 2px 15px; }
+.exit-error { color: var(--text); font-weight: 500; }

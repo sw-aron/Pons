@@ -12,6 +12,7 @@ import { IssuesTab } from "./IssuesTab";
 import { ActivityTab, type ActivitySection } from "./ActivityTab";
 import { RunningPreviews } from "./PreviewPanel";
 import { ChatTab } from "./ChatTab";
+import { DeployEditor, ExitBar, openDeployEditor, queueExit } from "./QueueExit";
 import { openContextMenu, openMenuAt, openMenuBelow } from "../contextMenu";
 import { accountMenu, confirmForgetRepo, repoMenu, useCollapsed } from "../menus";
 
@@ -70,6 +71,10 @@ export function RepoView(props: {
           state: collapsed,
           newLane: () => go({ kind: "new", repo }),
           forget: () => void forget(),
+          queueExit: () => void queueExit(repo, agents.filter((a) => a.running).length).then((err) => {
+            if (err) action.setError(err);
+          }),
+          deploy: () => openDeployEditor(repo),
           gitAccount: () => void Promise.all([api.accounts(), api.repoAccount(repo)]).then(([list, current]) =>
             openMenuAt(x, y, accountMenu({
               list,
@@ -89,6 +94,8 @@ export function RepoView(props: {
         <RemoteControls repo={repo} />
       </TopBar>
       <ErrorBox error={action.error} />
+      <ExitBar repo={repo} agents={agents} />
+      <DeployEditor repo={repo} />
       <RunningPreviews repo={repo} go={go} />
       <div className="content" style={{ overflow: tab === "files" || tab === "chat" ? "hidden" : "auto" }}>
         {tab === "chat" && <ChatTab repo={repo} go={go} />}

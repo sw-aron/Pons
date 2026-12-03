@@ -383,11 +383,18 @@ function EntryRow(props: {
       return (
         <div className={`chat-event ${queued ? "queued" : ""}`}>
           <div className="chat-event-head small-text">
-            <span>Pons event</span>
-            <span className="faint">{e.source.replace(/_/g, " ")}</span>
+            <span>{e.source === "exit" ? "Queued exit" : "Pons event"}</span>
+            <span className="faint">{e.source === "exit" ? "wrap-up for the main chat" : e.source.replace(/_/g, " ")}</span>
             {queued && <span className="chip">queued</span>}
           </div>
-          <div className="selectable">{e.text}</div>
+          {e.source === "exit" ? (
+            <details className="selectable">
+              <summary>{e.text.split("\n")[0]}</summary>
+              <div style={{ whiteSpace: "pre-wrap" }}>{e.text.split("\n").slice(1).join("\n").trim()}</div>
+            </details>
+          ) : (
+            <div className="selectable">{e.text}</div>
+          )}
         </div>
       );
     case "turn_start":

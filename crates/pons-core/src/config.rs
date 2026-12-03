@@ -93,6 +93,12 @@ pub struct RepoConfig {
     /// never committed, and the engine already reads this file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The repo's deploy step (#129): a shell command a queued exit runs in
+    /// the main checkout after it finishes and pushes trunk. Unset: exits
+    /// skip deploying. Only a person sets it (a host setting, never an
+    /// agent), and it lives here because `.pons/` is never committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -133,6 +139,7 @@ impl RepoConfig {
             land_via: LandVia::Push,
             close_issues_on_land: true,
             account: None,
+            deploy: None,
         }
     }
 

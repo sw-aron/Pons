@@ -70,8 +70,9 @@ pub const CHAT_AGENT: &str = "main-chat";
 /// it never mixes with a real lane's runs.
 pub const CHAT_LANE: &str = "(main chat)";
 /// MCP tools the chat must not call on itself (messaging, stopping or
-/// resetting itself would loop), plus approvals, which are a person's.
-pub const SELF_TOOLS: [&str; 8] = [
+/// resetting itself would loop), plus approvals and queued exits (and the
+/// deploy command they run), which are a person's.
+pub const SELF_TOOLS: [&str; 11] = [
     "pons_chat_send",
     "pons_chat_stop",
     "pons_chat_reset",
@@ -80,6 +81,9 @@ pub const SELF_TOOLS: [&str; 8] = [
     "pons_approve",
     "pons_chat_answer",
     "pons_permission_prompt",
+    "pons_exit_queue",
+    "pons_exit_cancel",
+    "pons_deploy",
 ];
 
 /// Past this share of the context window, the chat offers to end the session.
@@ -417,6 +421,10 @@ pub struct ChatStatus {
     /// starts Claude Code.
     #[serde(default)]
     pub agent_started: bool,
+    /// The repo's queued exit (#129), active or the last one until it's
+    /// dismissed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<crate::exit::ExitState>,
 }
 
 /// A chat session, archived or current (`pons chat sessions`).
@@ -702,6 +710,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         live: state.live.is_some(),
         approvals: approvals::pending(state),
         agent_started: state.session_started || state.running.is_some(),
+        exit: crate::exit::status(Path::new(&state.repo)),
     }
 }
 
@@ -769,7 +778,11 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
                     text: text.to_owned(),
                     source: source.clone(),
                 },
-                "event",
+                if source == crate::exit::EXIT_SOURCE {
+                    crate::exit::EXIT_SOURCE
+                } else {
+                    "event"
+                },
             ),
             None => (
                 ChatEntryKind::User {
@@ -917,6 +930,91 @@ pub fn reset(root: &Path) -> Result<ChatStatus, String> {
         Ok(())
     })?;
     Ok(status(root))
+}
+
+/// Add a notice line to the transcript (e.g. how a queued exit ended).
+/// Returns the entries written, for emitting.
+pub(crate) fn notice(root: &Path, text: &str) -> Result<Vec<ChatEntry>, String> {
+    let ((), entries) = update(root, |chat| {
+        chat.push(
+            None,
+            None,
+            ChatEntryKind::Notice {
+                text: text.to_owned(),
+            },
+        );
+        Ok(())
+    })?;
+    Ok(entries)
+}
+
+/// How the turn answering a message went.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MessageTurn {
+    /// Queued, or its turn is still running.
+    Pending,
+    Ended {
+        /// Not stopped and no error.
+        ok: bool,
+        error: Option<String>,
+        /// The assistant's final answer.
+        result: Option<String>,
+    },
+}
+
+/// Follow a sent message (by its id) to the end of the turn that took it
+/// in (its `turn_start`, or a live turn's `turn_input`).
+pub(crate) fn message_turn(root: &Path, id: u64) -> MessageTurn {
+    let dir = chat_dir(root);
+    let state = read_state(&dir, root);
+    if state.queue.iter().any(|m| m.id == id)
+        || state
+            .running
+            .as_ref()
+            .is_some_and(|r| r.messages.contains(&id))
+    {
+        return MessageTurn::Pending;
+    }
+    let entries = read_entries(&dir);
+    let turn = entries.iter().find_map(|e| match &e.entry {
+        ChatEntryKind::TurnStart { messages, .. } | ChatEntryKind::TurnInput { messages }
+            if messages.contains(&id) =>
+        {
+            e.turn
+        }
+        _ => None,
+    });
+    let Some(turn) = turn else {
+        if state.running.is_some() {
+            return MessageTurn::Pending;
+        }
+        return MessageTurn::Ended {
+            ok: false,
+            error: Some("the chat dropped the message before answering it".into()),
+            result: None,
+        };
+    };
+    entries
+        .iter()
+        .rev()
+        .find_map(|e| match &e.entry {
+            ChatEntryKind::TurnEnd {
+                stopped,
+                error,
+                result,
+                ..
+            } if e.turn == Some(turn) => Some(MessageTurn::Ended {
+                ok: !stopped && error.is_none(),
+                error: if *stopped {
+                    Some("it was stopped".into())
+                } else {
+                    error.clone()
+                },
+                result: result.clone(),
+            }),
+            _ => None,
+        })
+        .unwrap_or(MessageTurn::Pending)
 }
 
 /// The settle turn's prompt.
@@ -1325,6 +1423,7 @@ pub(crate) fn turn_prompt(messages: &[QueuedMessage]) -> String {
 pub(crate) fn turn_prompt_with(messages: &[QueuedMessage], inline_images: bool) -> String {
     let render = |m: &QueuedMessage| match m.source.as_str() {
         "event" => format!("[Pons event] {}", m.text),
+        crate::exit::EXIT_SOURCE => format!("[Pons exit] {}", m.text),
         _ => attachments::with_note(&m.text, &m.attachments, inline_images),
     };
     if messages.len() == 1 {
@@ -2478,7 +2577,7 @@ pub fn ensure_local_runner(root: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// The orchestrator prompt carries the sizing recipe and guardrails
     /// (#82), naming tools that exist.
     #[test]
@@ -2711,7 +2810,7 @@ warning: something on stderr
 
     /// Point `PONS_HOME` at a temp dir for the tests that store chats (only
     /// these tests in this crate read it).
-    fn temp_home() -> &'static Path {
+    pub(crate) fn temp_home() -> &'static Path {
         static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         HOME.get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();

@@ -14,6 +14,7 @@
 mod access;
 mod chat_events;
 mod events;
+mod exit;
 mod push;
 mod remote;
 mod repo_actor;
@@ -107,6 +108,8 @@ impl Daemon {
             Request::ChatAnswer { .. } => Some("approval_answer"),
             _ => None,
         };
+        // Queueing, cancelling or dismissing an exit shows at once.
+        let exit_event = matches!(request, Request::ExitQueue { .. } | Request::ExitCancel);
         let repo = root.clone();
         let result = tokio::task::spawn_blocking(move || {
             pons_api::execute_chat(&root, request, &|root| {
@@ -123,6 +126,12 @@ impl Daemon {
                 "repo": repo.to_string_lossy(),
                 "approval": approval,
             }));
+        }
+        if exit_event && result.is_ok() {
+            events::emit(pons_api::exit::event(
+                &repo,
+                pons_api::exit::status(&repo).as_ref(),
+            ));
         }
         result
     }
@@ -195,6 +204,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
         .unwrap_or(Duration::from_secs(10));
     push::start();
     tokio::spawn(events::watch_notifications(notify_every, daemon.clone()));
+    tokio::spawn(exit::watch(daemon.clone()));
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing SIGTERM handler")?;

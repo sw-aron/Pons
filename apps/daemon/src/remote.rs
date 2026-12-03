@@ -606,9 +606,14 @@ impl Remote {
         // start turns. Deleting a session is a `Land` action.
         let chat_events_change =
             matches!(envelope.request, Request::ChatEvents { .. }) && envelope.request.is_write();
+        // A queued exit gives the chat a wrap-up turn: the same as talking
+        // to it.
         if (matches!(
             envelope.request,
-            Request::ChatSend { .. } | Request::ChatReset | Request::ChatEnd
+            Request::ChatSend { .. }
+                | Request::ChatReset
+                | Request::ChatEnd
+                | Request::ExitQueue { .. }
         ) || chat_events_change)
             && let Err(why) =
                 pons_core::permissions::agent_start_allowed(decision.effective, "claude", &[])
@@ -641,6 +646,8 @@ impl Remote {
                 caller.human_unless_agent(&mut actor);
                 *from = Some(actor);
             }
+            // Only a person queues an exit: always the principal.
+            Request::ExitQueue { from } => *from = Some(caller.human()),
             _ => {}
         }
         let id = envelope.id;

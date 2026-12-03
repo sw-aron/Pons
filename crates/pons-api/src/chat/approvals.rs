@@ -483,6 +483,7 @@ pub fn always_allowed(root: &Path, lane: Option<&str>) -> Vec<String> {
 /// Pons MCP tools that only read.
 pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_status",
+    "pons_exit_status",
     "pons_lanes",
     "pons_log",
     "pons_why",
@@ -561,9 +562,23 @@ pub const CHAT_ONLY_TOOLS: &[&str] = &[
     "pons_task_land",
 ];
 
-/// Pons MCP tools no chat or agent run may use: answering approvals is a
-/// person's, and the prompt tool is Claude Code's.
-pub const PONS_NEVER: &[&str] = &["pons_approve", "pons_chat_answer", "pons_permission_prompt"];
+/// Pons MCP tools no chat or agent run may use: answering approvals,
+/// queueing or cancelling an exit and setting the deploy command it runs
+/// are a person's, and the prompt tool is Claude Code's.
+pub const PONS_NEVER: &[&str] = &[
+    "pons_approve",
+    "pons_chat_answer",
+    "pons_permission_prompt",
+    "pons_exit_queue",
+    "pons_exit_cancel",
+    "pons_deploy",
+];
+
+/// Pons MCP tools the main chat may use without asking during a queued
+/// exit's wrap-up turn (#129): the person queued the exit to run
+/// unattended, and closing or commenting on the issues the work addressed
+/// is part of it. Issue writes stay local until `pons issue sync`.
+pub const EXIT_WRAP_UP_TOOLS: &[&str] = &["pons_issue_comment", "pons_issue_close", "pons_lane_rm"];
 
 /// Claude Code tools that only read.
 const READ_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "TodoWrite", "NotebookRead"];
@@ -620,6 +635,9 @@ pub fn decide(
         // and messaging its agents don't ask (checks, protected paths and
         // secret scanning still gate a landing). Agents still ask to land.
         if chat && CHAT_ONLY_TOOLS.contains(&pons) {
+            return Decision::Allow;
+        }
+        if chat && EXIT_WRAP_UP_TOOLS.contains(&pons) && crate::exit::wrapping_up(root) {
             return Decision::Allow;
         }
     } else if READ_TOOLS.contains(&tool) {

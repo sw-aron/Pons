@@ -10,6 +10,7 @@ import type {
   ChatSession,
   ChatStatus,
   CostReport,
+  ExitState,
   Issue,
   LaneView,
   NotifyKindSetting,
@@ -32,6 +33,9 @@ type Extras = Pick<
   | "chatShow"
   | "chatApprovals"
   | "chatAnswer"
+  | "exitStatus"
+  | "exitQueue"
+  | "exitCancel"
   | "issues"
   | "issue"
   | "issueNew"
@@ -163,7 +167,17 @@ export function createMockChats(ctx: Ctx): Extras {
       session_turns: c.turn,
       session_cost_usd: c.cost,
       agent_started: c.turn > 0 || !!c.running,
+      exit: exits.get(repo) ? { ...exits.get(repo)! } : null,
     };
+  }
+
+  // Queued exits (#129) walk through waiting → finishing → done on timers.
+  const exits = new Map<string, ExitState | null>();
+  function exitStep(repo: string, patch: Partial<ExitState>, next?: () => void, ms = 2500) {
+    const e = exits.get(repo);
+    if (!e) return;
+    Object.assign(e, patch, { updated_at: Date.now() });
+    if (next) setTimeout(() => { if (exits.get(repo) === e && e.phase !== "cancelled") next(); }, ms);
   }
 
   function startTurn(repo: string) {
@@ -360,6 +374,46 @@ export function createMockChats(ctx: Ctx): Extras {
       a.answered_at = Date.now();
       add(c, { kind: "approval_answer", id, status: a.status, always, by: "human:phone" });
       return { ...a };
+    },
+    async exitStatus(repo) {
+      await delay(60);
+      const e = exits.get(repo);
+      return e ? { ...e } : null;
+    },
+    async exitQueue(repo) {
+      await delay(150);
+      const current = exits.get(repo);
+      if (current && ["queued", "waiting", "finishing", "pausing"].includes(current.phase)) {
+        throw new Error(`an exit is already ${current.phase}`);
+      }
+      const now = Date.now();
+      const e: ExitState = { repo, phase: "queued", queued_by: "human:phone", queued_at: now, updated_at: now };
+      exits.set(repo, e);
+      const lane = ctx.lanes(repo)[0]?.name ?? "auth-refresh";
+      exitStep(repo, { phase: "waiting", waiting_for: [`agent running in ${lane}`] }, () =>
+        exitStep(repo, {
+          phase: "pausing", outcome: "pause", stage: "wrap_up", waiting_for: [],
+          reasons: [`${lane}: needs your approval (protected paths)`],
+          lanes: [{ lane, intent: "Fix the token refresh race", files: 2, state: "blocked", detail: "needs your approval (protected paths)" }],
+        }, () =>
+          exitStep(repo, {
+            phase: "done", finished_at: Date.now(), push: `saved ${lane} → origin/pons/wip/${lane}`,
+            deploy: "skipped: a paused exit never deploys",
+            summary: `Paused. ${lane}: needs your approval (protected paths). Saved: saved ${lane} → origin/pons/wip/${lane}.`,
+          }), 3000), 3000);
+      return { ...e };
+    },
+    async exitCancel(repo) {
+      await delay(100);
+      const e = exits.get(repo);
+      if (!e) throw new Error("no exit is queued");
+      if (e.phase === "queued" || e.phase === "waiting") {
+        Object.assign(e, { phase: "cancelled", waiting_for: [], finished_at: Date.now(), summary: "Cancelled before it started." });
+        return { ...e };
+      }
+      if (e.phase === "finishing" || e.phase === "pausing") throw new Error(`the exit is already ${e.phase}, so it can't be cancelled`);
+      exits.set(repo, null);
+      return null;
     },
     async agentChatLog(repo, lane) {
       await delay(100);

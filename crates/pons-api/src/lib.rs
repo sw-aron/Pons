@@ -21,6 +21,7 @@ pub mod chat;
 pub mod cli_tools;
 pub mod cloud;
 mod cost;
+pub mod exit;
 mod fix;
 mod issues;
 mod new_repo;
@@ -216,6 +217,17 @@ pub enum Request {
     Fetch,
     /// Push trunk to the git remote (never forces).
     Push,
+    /// Save a lane's work on the git remote as `pons/wip/<lane>` (never
+    /// trunk, never forced; see `pons_engine::LanePush`).
+    PushLane { lane: String },
+    /// Show or change the repo's deploy command (#129), which a finished
+    /// queued exit runs: `set` replaces it, `clear` removes it.
+    Deploy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clear: bool,
+    },
     /// Show or change who owns trunk (`git` remote or `local` Pons) and
     /// which remote to use.
     Authority {
@@ -440,6 +452,18 @@ pub enum Request {
         #[serde(flatten)]
         request: chat::approvals::ApprovalRequest,
     },
+    /// Queue an exit (#129): once running agents are done, the main chat
+    /// finishes (lands, updates docs, pushes, deploys) or pauses (handoff
+    /// notes, unfinished lanes saved to branches). Driven by `ponsd`.
+    ExitQueue {
+        /// Who queues it, `kind:name`; defaults to the local user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Cancel a queued exit that hasn't started, or dismiss a finished one.
+    ExitCancel,
+    /// The repo's queued exit, if any (also in `ChatStatus.exit`).
+    ExitStatus,
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -470,6 +494,9 @@ impl Request {
                 | Request::ChatApprovals { .. }
                 | Request::ChatAnswer { .. }
                 | Request::ChatApprovalRequest { .. }
+                | Request::ExitQueue { .. }
+                | Request::ExitCancel
+                | Request::ExitStatus
         )
     }
 }
@@ -559,8 +586,18 @@ pub fn execute_chat(
         Request::ChatApprovalRequest { request } => {
             json(&chat::approvals::request(root, &request)?)
         }
+        Request::ExitQueue { from } => json(&exit::queue(root, from)?),
+        Request::ExitCancel => json(&exit::cancel(root)?),
+        Request::ExitStatus => json(&exit::status(root)),
         other => Err(format!("not a chat request: {other:?}")),
     }
+}
+
+/// Result of [`Request::Deploy`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeploySettings {
+    /// The deploy command; `None`: queued exits skip deploying.
+    pub command: Option<String>,
 }
 
 /// Result of [`Request::LaneClone`].
@@ -635,6 +672,11 @@ impl Request {
                 | Request::ChatShow { .. }
                 | Request::ChatBriefing
                 | Request::ChatApprovals { .. }
+                | Request::ExitStatus
+                | Request::Deploy {
+                    set: None,
+                    clear: false,
+                }
         )
     }
 }
@@ -653,7 +695,9 @@ impl Request {
             | Request::Authority { .. }
             | Request::AddRemote { .. }
             | Request::Account { .. }
-            | Request::LaneClone { .. } => Action::Settings,
+            | Request::LaneClone { .. }
+            // The deploy command runs on the host: a setting, like authority.
+            | Request::Deploy { .. } => Action::Settings,
             Request::Land { .. }
             | Request::Unland { .. }
             | Request::CheckPrepare { .. }
@@ -665,6 +709,7 @@ impl Request {
             Request::Adopt
             | Request::Fetch
             | Request::Push
+            | Request::PushLane { .. }
             | Request::PublishStatus { .. }
             | Request::PublishBranch { .. }
             | Request::PublishRecord { .. }
@@ -682,6 +727,10 @@ impl Request {
             // maintainer; protected-path approvals also need `approve`
             // (checked by ponsd's remote handler).
             Request::ChatAnswer { .. } => Action::Land,
+            // An exit lands, pushes and deploys on its own once agents are
+            // done (and ponsd also requires what the chat needs): maintainer.
+            // Cancelling stops that from happening: the same.
+            Request::ExitQueue { .. } | Request::ExitCancel => Action::Land,
             _ => Action::Write,
         }
     }
@@ -737,9 +786,10 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatDelete { .. }
         | Request::ChatApprovals { .. }
         | Request::ChatAnswer { .. }
-        | Request::ChatApprovalRequest { .. }) => {
-            execute_chat(repo.root(), request, &chat::ensure_local_runner)
-        }
+        | Request::ChatApprovalRequest { .. }
+        | Request::ExitQueue { .. }
+        | Request::ExitCancel
+        | Request::ExitStatus) => execute_chat(repo.root(), request, &chat::ensure_local_runner),
         Request::ChatBriefing => json(chat::briefing(repo).await?),
         Request::Lanes => json(repo.lanes().await.map_err(err)?),
         Request::Status { lane } => json(repo.lane(&lane).await.map_err(err)?),
@@ -948,6 +998,19 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::Adopt => json(repo.adopt().await.map_err(err)?),
         Request::Fetch => json(repo.fetch().await.map_err(err)?),
         Request::Push => json(repo.push().await.map_err(err)?),
+        Request::PushLane { lane } => json(repo.push_lane(&lane).await.map_err(err)?),
+        Request::Deploy { set, clear } => {
+            let config = if clear {
+                repo.set_deploy(None).map_err(err)?
+            } else if set.is_some() {
+                repo.set_deploy(set).map_err(err)?
+            } else {
+                repo.config()
+            };
+            json(DeploySettings {
+                command: config.deploy,
+            })
+        }
         Request::Authority {
             set,
             remote,
@@ -1786,6 +1849,31 @@ mod tests {
             Action::Land
         );
         assert_eq!(Request::Push.action(), Action::Publish);
+        // Queued exits (#129).
+        assert_eq!(Request::ExitStatus.action(), Action::Read);
+        assert_eq!(Request::ExitQueue { from: None }.action(), Action::Land);
+        assert_eq!(Request::ExitCancel.action(), Action::Land);
+        assert_eq!(
+            Request::Deploy {
+                set: None,
+                clear: false
+            }
+            .action(),
+            Action::Read
+        );
+        assert_eq!(
+            Request::Deploy {
+                set: Some("make deploy".into()),
+                clear: false
+            }
+            .action(),
+            Action::Settings
+        );
+        assert_eq!(
+            Request::PushLane { lane: "x".into() }.action(),
+            Action::Publish
+        );
+        assert!(Request::ExitQueue { from: None }.is_chat());
         assert_eq!(
             Request::PublishStatus { fetch: true }.action(),
             Action::Publish
