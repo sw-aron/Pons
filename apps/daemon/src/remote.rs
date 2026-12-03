@@ -306,7 +306,7 @@ impl Remote {
                 "approval requests come only from runs on the host",
             );
         }
-        let root = if envelope.request == Request::Ping {
+        let root = if envelope.request.is_daemon_info() {
             None
         } else {
             match registered(&envelope.repo) {

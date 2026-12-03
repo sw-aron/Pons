@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use crate::{Client, Request, socket_path};
+use crate::{Client, socket_path};
 
 pub const LABEL: &str = "dev.pons.ponsd";
 
@@ -20,6 +20,9 @@ pub struct DaemonStatus {
     pub service_file: Option<PathBuf>,
     /// The ponsd binary the installed service runs (from the service file).
     pub binary: Option<PathBuf>,
+    /// The running daemon's own executable, from the `version` handshake
+    /// (None from daemons older than 0.2.2, or when it isn't running).
+    pub running_binary: Option<PathBuf>,
 }
 
 /// The running executable with symlinks resolved, so `/usr/local/bin/pons`
@@ -171,16 +174,15 @@ pub async fn status() -> DaemonStatus {
     let file = service_file();
     let service_file = file.exists().then_some(file);
     let binary = service_binary();
-    let ping = match Client::connect(&socket).await {
-        Ok(mut client) => client.call(Path::new("/"), Request::Ping).await.ok(),
+    let handshake = match Client::connect(&socket).await {
+        Ok(mut client) => client.daemon_version().await.ok(),
         Err(_) => None,
     };
-    match ping {
-        Some(info) => DaemonStatus {
+    match handshake {
+        Some(daemon) => DaemonStatus {
             running: true,
             socket,
-            version: info["version"].as_str().map(str::to_owned),
-            repos: info["repos"]
+            repos: daemon.info["repos"]
                 .as_array()
                 .map(|a| {
                     a.iter()
@@ -188,6 +190,8 @@ pub async fn status() -> DaemonStatus {
                         .collect()
                 })
                 .unwrap_or_default(),
+            version: daemon.version,
+            running_binary: daemon.binary,
             service_file,
             binary,
         },
@@ -198,8 +202,13 @@ pub async fn status() -> DaemonStatus {
             repos: Vec::new(),
             service_file,
             binary,
+            running_binary: None,
         },
     }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 pub fn render_status(s: &DaemonStatus) -> String {
@@ -221,6 +230,18 @@ pub fn render_status(s: &DaemonStatus) -> String {
     }
     if let Some(b) = &s.binary {
         out.push_str(&format!("\n  binary:  {}", b.display()));
+    }
+    if let Some(running) = &s.running_binary
+        && s.binary.as_ref().is_none_or(|b| !same_file(b, running))
+    {
+        out.push_str(&format!("\n  running: {}", running.display()));
+    }
+    let ours = env!("CARGO_PKG_VERSION");
+    if let Some(v) = s.version.as_deref().filter(|v| *v != ours) {
+        out.push_str(&format!(
+            "\n  note:    ponsd is v{v} but this pons is v{ours}; run `{}` to use the matching ponsd",
+            crate::DAEMON_FIX_COMMAND
+        ));
     }
     if s.running {
         if s.repos.is_empty() {

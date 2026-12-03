@@ -10,6 +10,7 @@ import { TourHost } from "./tour/Tours";
 import { HelpMenu } from "./tour/HelpMenu";
 import { SettingsView } from "./views/SettingsView";
 import { UpdateToast } from "./updates";
+import { DaemonBanner } from "./cliTools";
 import { useNotificationClicks } from "./notifications";
 import { ContextMenuHost, openContextMenu, openMenuAt } from "./contextMenu";
 import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, laneMenu, repoMenu, useCollapsed } from "./menus";
@@ -71,6 +72,7 @@ export function App() {
       <ContextMenuHost />
       <TourHost repos={repos.data} reposFailed={!!repos.error} route={route} go={go} />
       <UpdateToast />
+      <DaemonBanner />
       <aside className="sidebar">
         <div className="side-top" data-tauri-drag-region>
           {overlayTitleBar && !inTauri && <span className="faux-lights" aria-hidden><i /><i /><i /></span>}

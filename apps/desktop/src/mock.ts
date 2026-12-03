@@ -919,14 +919,25 @@ if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
 }
 
 // ---------- command line tools (Settings card, first-run step) ----------
-// ?cli=missing (default) | foreign | installed | old-daemon picks the starting state.
+// ?cli=missing (default) | foreign | installed | old-daemon | cargo-daemon |
+// restart-failed | shadowed picks the starting state. cargo-daemon (the
+// service runs ~/.cargo/bin/ponsd 0.2.1) and restart-failed (our ponsd is
+// stale and the automatic restart failed) show the daemon banner; shadowed
+// has ~/.cargo/bin/pons ahead of the linked one on PATH.
 
 const APP_BIN = "/Applications/Pons.app/Contents/MacOS";
 const cliStart = new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("cli") ?? "missing";
+const CARGO_BIN = "/Users/you/.cargo/bin";
 const cliMock = {
-  linked: cliStart === "installed" || cliStart === "old-daemon",
+  linked: ["installed", "old-daemon", "cargo-daemon", "restart-failed", "shadowed"].includes(cliStart),
   foreign: cliStart === "foreign",
-  daemon: cliStart === "missing" ? "none" : cliStart === "old-daemon" ? "old" : "ok",
+  shadowed: cliStart === "shadowed",
+  daemon:
+    cliStart === "missing" ? "none"
+    : cliStart === "old-daemon" || cliStart === "restart-failed" ? "old"
+    : cliStart === "cargo-daemon" ? "cargo"
+    : "ok",
+  restartFailed: cliStart === "restart-failed",
 };
 
 async function mockCliTools(command: string): Promise<unknown> {
@@ -942,11 +953,15 @@ async function mockCliTools(command: string): Promise<unknown> {
     };
   }
   if (command === "daemon_service_install" || command === "daemon_service_restart") {
+    if (command === "daemon_service_restart" && cliMock.daemon === "cargo") {
+      return { message: `Restarted ponsd (${CARGO_BIN}/ponsd)` };
+    }
     cliMock.daemon = "ok";
+    cliMock.restartFailed = false;
     return { message: command === "daemon_service_install" ? `Installed ponsd as a background service\n  binary:  ${APP_BIN}/ponsd` : `Restarted ponsd (${APP_BIN}/ponsd)` };
   }
-  const installed = cliMock.foreign
-    ? { path: "/Users/you/.cargo/bin/pons", target: "/Users/you/.cargo/bin/pons", version: "0.1.0", owner: "foreign" }
+  const installed = cliMock.foreign || cliMock.shadowed
+    ? { path: `${CARGO_BIN}/pons`, target: `${CARGO_BIN}/pons`, version: cliMock.shadowed ? "0.2.1" : "0.1.0", owner: "foreign" }
     : cliMock.linked
       ? { path: link, target: `${APP_BIN}/pons`, version: v, owner: "this_app" }
       : null;
@@ -958,17 +973,31 @@ async function mockCliTools(command: string): Promise<unknown> {
       installed,
       link: { dir: "/usr/local/bin", path: link, on_path: true, existing: cliMock.linked ? "this_app" : null, path_hint: null },
       advice,
+      shadow: cliMock.shadowed
+        ? { path: `${CARGO_BIN}/pons`, version: "0.2.1", owner: "foreign", ours: link, fix: ["cargo uninstall pons-cli", `rm ${CARGO_BIN}/pons`] }
+        : null,
     },
-    daemon: {
-      installed: cliMock.daemon !== "none",
-      service_file: cliMock.daemon !== "none" ? "~/Library/LaunchAgents/dev.pons.ponsd.plist" : null,
-      binary: cliMock.daemon !== "none" ? `${APP_BIN}/ponsd` : null,
-      binary_owner: cliMock.daemon !== "none" ? "this_app" : null,
-      running: cliMock.daemon !== "none",
-      version: cliMock.daemon === "old" ? "0.1.0" : cliMock.daemon === "ok" ? v : null,
-      outdated: cliMock.daemon === "old",
-      needs_restart: cliMock.daemon === "old",
-    },
+    daemon: (() => {
+      const on = cliMock.daemon !== "none";
+      const cargo = cliMock.daemon === "cargo";
+      const binary = !on ? null : cargo ? `${CARGO_BIN}/ponsd` : `${APP_BIN}/ponsd`;
+      const version = cliMock.daemon === "old" ? "0.1.0" : cargo ? "0.2.1" : on ? v : null;
+      return {
+        installed: on,
+        service_file: on ? "~/Library/LaunchAgents/dev.pons.ponsd.plist" : null,
+        binary,
+        binary_owner: !on ? null : cargo ? "foreign" : "this_app",
+        running: on,
+        version,
+        outdated: cliMock.daemon === "old" || cargo,
+        needs_restart: cliMock.daemon === "old",
+        // Daemons before 0.2.2 don't say which binary they run.
+        running_binary: cliMock.daemon === "ok" ? binary : null,
+        effective_binary: binary,
+        match: !on ? "unknown" : cargo ? "different" : cliMock.daemon === "old" ? "stale" : "matches",
+        auto_restart_error: cliMock.restartFailed ? "launchctl load: Input/output error" : null,
+      };
+    })(),
   };
 }
 

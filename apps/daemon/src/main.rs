@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use pons_api::{Envelope, Reply, Request, ping_info, socket_path};
+use pons_api::{Envelope, Reply, Request, ping_info, socket_path, version_info};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -268,8 +268,12 @@ pub(crate) async fn handle(
     daemon: &Daemon,
     envelope: Envelope,
 ) -> Result<serde_json::Value, String> {
-    if envelope.request == Request::Ping {
-        let mut info = ping_info();
+    if envelope.request.is_daemon_info() {
+        let mut info = if envelope.request == Request::Version {
+            version_info()
+        } else {
+            ping_info()
+        };
         let repos: Vec<String> = daemon
             .repos
             .lock()

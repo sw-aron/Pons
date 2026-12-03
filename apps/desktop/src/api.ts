@@ -624,6 +624,8 @@ export interface CliToolsStatus {
     /** Where Install would put the link. */
     link: { dir: string; path: string; on_path: boolean; existing: CliOwner | null; path_hint: string | null } | null;
     advice: CliAdvice;
+    /** A different `pons` that comes first on PATH, ahead of the one linked to this app. */
+    shadow?: { path: string; version: string | null; owner: CliOwner; ours: string; fix: string[] } | null;
   };
   daemon: {
     installed: boolean;
@@ -636,8 +638,17 @@ export interface CliToolsStatus {
     /** Running an older version than the bundled ponsd. */
     outdated: boolean;
     needs_restart: boolean;
+    /** The running daemon's own binary (0.2.2+ daemons say; older ones don't). */
+    running_binary?: string | null;
+    /** running_binary, else the service's binary. */
+    effective_binary?: string | null;
+    /** stale: our ponsd, older process (restarted automatically); different: another ponsd or version (banner). */
+    match?: DaemonMatch;
+    /** Why the last automatic restart of a stale ponsd failed. */
+    auto_restart_error?: string | null;
   };
 }
+export type DaemonMatch = "unknown" | "matches" | "stale" | "different";
 export interface CliLinkOutcome {
   path: string;
   target: string;

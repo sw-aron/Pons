@@ -114,6 +114,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub enum Request {
     /// Health check; the reply has the daemon's version and protocol.
     Ping,
+    /// The version handshake: like `Ping`, plus the path of the running
+    /// daemon binary (`binary`). Daemons older than 0.2.2 don't know it and
+    /// reply with id 0; [`Client::daemon_version`] then falls back to `Ping`.
+    Version,
     /// All lanes with their live state.
     Lanes,
     /// One lane's live state.
@@ -424,6 +428,11 @@ pub enum Request {
 pub const CHAT_MAX_WAIT_MS: u64 = 30_000;
 
 impl Request {
+    /// Whether this asks about the daemon itself (no repo needed).
+    pub fn is_daemon_info(&self) -> bool {
+        matches!(self, Request::Ping | Request::Version)
+    }
+
     /// Whether this is a main-chat request (handled outside the repo's owner
     /// thread; see [`execute_chat`]).
     pub fn is_chat(&self) -> bool {
@@ -546,6 +555,7 @@ impl Request {
         !matches!(
             self,
             Request::Ping
+                | Request::Version
                 | Request::Lanes
                 | Request::Status { .. }
                 | Request::Log { .. }
@@ -679,6 +689,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
     let err = |e: pons_engine::Error| e.to_string();
     match request {
         Request::Ping => json(ping_info()),
+        Request::Version => json(version_info()),
         request @ (Request::ChatSend { .. }
         | Request::ChatLog { .. }
         | Request::ChatStatus
@@ -1249,6 +1260,91 @@ pub fn ping_info() -> Value {
     })
 }
 
+/// The reply to [`Request::Version`]: [`ping_info`] plus this process's
+/// binary.
+pub fn version_info() -> Value {
+    let mut info = ping_info();
+    info["binary"] = serde_json::json!(
+        std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    );
+    info
+}
+
+/// What the daemon says about itself ([`Client::daemon_version`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DaemonVersion {
+    pub version: Option<String>,
+    pub protocol: Option<u64>,
+    /// The running daemon's executable; None from daemons older than the
+    /// `version` request.
+    pub binary: Option<PathBuf>,
+    /// Whether it answered `version` (false: it only knows `ping`).
+    pub handshake: bool,
+    /// The rest of the reply (`repos`, `http` from a ping).
+    #[serde(skip)]
+    pub info: Value,
+}
+
+impl DaemonVersion {
+    fn from_info(info: Value, handshake: bool) -> Self {
+        Self {
+            version: info["version"].as_str().map(str::to_owned),
+            protocol: info["protocol"].as_u64(),
+            binary: info["binary"].as_str().map(PathBuf::from),
+            handshake,
+            info,
+        }
+    }
+}
+
+/// The command that points the background service at the ponsd that
+/// matches this `pons`.
+pub const DAEMON_FIX_COMMAND: &str = "pons daemon install";
+
+/// Whether a daemon reply means it couldn't read the request at all: id 0
+/// (ponsd answers unparseable lines with id 0) or serde's "unknown variant"
+/// (a method it doesn't have).
+pub fn is_unreadable_request(reply_id: u64, error: Option<&str>) -> bool {
+    reply_id == 0 || error.is_some_and(|e| e.contains("unknown variant"))
+}
+
+/// The error for a request the daemon couldn't read: most likely the daemon
+/// is older than this client. `daemon` is its version if known.
+pub fn old_daemon_error(daemon: Option<&DaemonVersion>, detail: Option<&str>) -> String {
+    let client = env!("CARGO_PKG_VERSION");
+    let daemon_version = daemon.and_then(|d| d.version.as_deref());
+    let same = daemon_version.is_some_and(|v| v == client);
+    let mut out = if same {
+        format!("ponsd v{client} couldn't read this request (same version as this client).")
+    } else {
+        let running = match (daemon_version, daemon.and_then(|d| d.binary.as_ref())) {
+            (Some(v), Some(b)) => format!("ponsd v{v} (from {})", b.display()),
+            (Some(v), None) => format!("ponsd v{v}"),
+            _ => "ponsd (an unknown, older version)".to_owned(),
+        };
+        format!(
+            "{running} couldn't read this request: the background service is probably older than this client (v{client})."
+        )
+    };
+    if !same {
+        out.push_str(&format!(
+            " Fix: run `{DAEMON_FIX_COMMAND}` with the current pons, or switch to the bundled service in the Pons app (Settings › Command line tools)."
+        ));
+    }
+    if let Some(detail) = detail.filter(|d| !d.is_empty()) {
+        let short: String = detail.chars().take(160).collect();
+        let more = if short.len() < detail.len() {
+            "…"
+        } else {
+            ""
+        };
+        out.push_str(&format!(" (ponsd said: {short}{more})"));
+    }
+    out
+}
+
 /// Where the daemon listens: `$PONS_SOCKET`, else `~/.pons/ponsd.sock`.
 pub fn socket_path() -> PathBuf {
     if let Some(path) = std::env::var_os("PONS_SOCKET") {
@@ -1297,7 +1393,8 @@ impl Client {
         })
     }
 
-    pub async fn call(&mut self, repo: &Path, request: Request) -> Result<Value, String> {
+    /// Send one request and read its reply line.
+    async fn roundtrip(&mut self, repo: &Path, request: Request) -> Result<(u64, Reply), String> {
         let id = self.next_id;
         self.next_id += 1;
         let envelope = Envelope {
@@ -1322,6 +1419,18 @@ impl Client {
         }
         let reply: Reply =
             serde_json::from_str(&buf).map_err(|e| format!("bad reply from ponsd: {e}"))?;
+        Ok((id, reply))
+    }
+
+    pub async fn call(&mut self, repo: &Path, request: Request) -> Result<Value, String> {
+        let (id, reply) = self.roundtrip(repo, request).await?;
+        if is_unreadable_request(reply.id, reply.error.as_deref()) {
+            // Ask what it is on the same connection, so the error can name
+            // both versions. A daemon that can't even answer `ping` stays
+            // "unknown".
+            let daemon = self.daemon_version().await.ok();
+            return Err(old_daemon_error(daemon.as_ref(), reply.error.as_deref()));
+        }
         if reply.id != id {
             return Err(format!(
                 "ponsd replied to request {} instead of {id}",
@@ -1332,6 +1441,25 @@ impl Client {
             (_, Some(error)) => Err(error),
             (Some(result), None) => Ok(result),
             (None, None) => Ok(Value::Null),
+        }
+    }
+
+    /// The version handshake: `version`, falling back to `ping` for
+    /// daemons that don't know it (they reply with id 0).
+    pub async fn daemon_version(&mut self) -> Result<DaemonVersion, String> {
+        let root = Path::new("/");
+        let (id, reply) = self.roundtrip(root, Request::Version).await?;
+        if reply.id == id
+            && reply.error.is_none()
+            && let Some(info) = reply.result
+        {
+            return Ok(DaemonVersion::from_info(info, true));
+        }
+        let (id, reply) = self.roundtrip(root, Request::Ping).await?;
+        match (reply.id == id, reply.result, reply.error) {
+            (true, Some(info), None) => Ok(DaemonVersion::from_info(info, false)),
+            (_, _, Some(error)) => Err(error),
+            _ => Err("ponsd didn't answer ping".into()),
         }
     }
 }
@@ -1368,6 +1496,7 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
         runtime.block_on(async move {
             match request {
                 Request::Ping => return Ok(ping_info()),
+                Request::Version => return Ok(version_info()),
                 Request::Init { lanes_dir } => return init(&repo, lanes_dir).await,
                 _ => {}
             }
@@ -1389,6 +1518,137 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake ponsd on a Unix socket: `known` methods get `answer(method)`,
+    /// anything else the reply an old ponsd gives an unparseable line (id 0).
+    fn fake_daemon(
+        socket: &Path,
+        known: &'static [&'static str],
+        answer: fn(&str) -> Value,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let method = v["method"].as_str().unwrap_or_default().to_owned();
+                let reply = if known.contains(&method.as_str()) {
+                    serde_json::json!({ "id": v["id"], "result": answer(&method) })
+                } else {
+                    serde_json::json!({
+                        "id": 0,
+                        "error": format!("bad request: unknown variant `{method}`, expected one of `ping`, `lanes`, `status`")
+                    })
+                };
+                let mut out = reply.to_string();
+                out.push('\n');
+                write.write_all(out.as_bytes()).await.unwrap();
+            }
+        })
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn old_ping(_: &str) -> Value {
+        serde_json::json!({ "name": "ponsd", "version": "0.2.1", "protocol": 1 })
+    }
+
+    #[test]
+    fn old_daemon_rejecting_a_request_gets_a_readable_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("ponsd.sock");
+        block_on(async {
+            let server = fake_daemon(&socket, &["ping"], old_ping);
+            let mut client = Client::connect(&socket).await.unwrap();
+            let err = client
+                .call(Path::new("/r"), Request::ChatStatus)
+                .await
+                .unwrap_err();
+            assert!(!err.contains("instead of"), "{err}");
+            assert!(err.contains("ponsd v0.2.1"), "{err}");
+            assert!(
+                err.contains(&format!("this client (v{})", env!("CARGO_PKG_VERSION"))),
+                "{err}"
+            );
+            assert!(err.contains("probably older"), "{err}");
+            assert!(err.contains("`pons daemon install`"), "{err}");
+            assert!(err.contains("unknown variant `chat_status`"), "{err}");
+            // The connection still works afterwards.
+            let ping = client.call(Path::new("/"), Request::Ping).await.unwrap();
+            assert_eq!(ping["version"], "0.2.1");
+            drop(client);
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn version_handshake_falls_back_to_ping_on_an_old_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old.sock");
+        let new = tmp.path().join("new.sock");
+        block_on(async {
+            let server = fake_daemon(&old, &["ping"], old_ping);
+            let mut client = Client::connect(&old).await.unwrap();
+            let v = client.daemon_version().await.unwrap();
+            assert_eq!(v.version.as_deref(), Some("0.2.1"));
+            assert_eq!(v.protocol, Some(1));
+            assert!(!v.handshake);
+            assert!(v.binary.is_none());
+            drop(client);
+            server.await.unwrap();
+
+            let server = fake_daemon(&new, &["ping", "version"], |method| {
+                let mut info = old_ping(method);
+                info["version"] = serde_json::json!("0.2.2");
+                if method == "version" {
+                    info["binary"] =
+                        serde_json::json!("/Applications/Pons.app/Contents/MacOS/ponsd");
+                }
+                info
+            });
+            let mut client = Client::connect(&new).await.unwrap();
+            let v = client.daemon_version().await.unwrap();
+            assert!(v.handshake);
+            assert_eq!(v.version.as_deref(), Some("0.2.2"));
+            assert_eq!(
+                v.binary.as_deref(),
+                Some(Path::new("/Applications/Pons.app/Contents/MacOS/ponsd"))
+            );
+            drop(client);
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn old_daemon_error_wording() {
+        // Nothing known about the daemon: still readable, still has the fix.
+        let err = old_daemon_error(None, None);
+        assert!(err.contains("unknown, older version"), "{err}");
+        assert!(err.contains("pons daemon install"), "{err}");
+        let same = DaemonVersion {
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            protocol: Some(1),
+            binary: None,
+            handshake: true,
+            info: Value::Null,
+        };
+        let err = old_daemon_error(Some(&same), Some("bad request: x"));
+        assert!(err.contains("same version"), "{err}");
+        assert!(!err.contains("probably older"), "{err}");
+        let long = "y".repeat(500);
+        assert!(old_daemon_error(None, Some(&long)).ends_with("…)"));
+        assert!(is_unreadable_request(0, None));
+        assert!(is_unreadable_request(3, Some("unknown variant `version`")));
+        assert!(!is_unreadable_request(3, Some("no lane named x")));
+    }
 
     #[test]
     fn chat_session_permissions() {

@@ -17,6 +17,8 @@
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
 }
 .toast .grow { flex: 1; min-width: 0; }
+/* The daemon-version banner sits top right, clear of the update toast. */
+.toast.daemon-toast { top: 44px; bottom: auto; max-width: 520px; }
 
 .update-pill {
   position: fixed;

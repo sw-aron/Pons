@@ -6,14 +6,15 @@
 // (say ~/.cargo/bin/pons) is shown, never replaced without asking.
 
 import { useEffect, useState } from "react";
-import { api, type CliLinkOutcome, type CliToolsStatus } from "./api";
+import { api, errorText, type CliLinkOutcome, type CliToolsStatus } from "./api";
+import { Copyable } from "./tour/ConnectAgents";
 import { confirmDialog, ErrorBox, Spinner, useAction, usePoll } from "./ui";
 
 /** Whether the launch offer / tour step has something to offer. */
 export function cliNeedsAttention(s: CliToolsStatus | null): boolean {
   if (!s || !s.cli.bundled) return false;
   const a = s.cli.advice;
-  if (a === "install" || a === "update" || a === "foreign_older") return true;
+  if (a === "install" || a === "update" || a === "foreign_older" || s.cli.shadow) return true;
   return !s.daemon.installed || s.daemon.outdated;
 }
 
@@ -121,6 +122,7 @@ function CliRows({ t }: { t: ReturnType<typeof useCliTools> }) {
             )}
             {link?.path_hint && <div>{link.path_hint}</div>}
           </div>
+          {s.cli.shadow && <ShadowWarning shadow={s.cli.shadow} />}
         </div>
         {bundled && link && (
           <button className={`btn small ${advice === "install" || advice === "update" ? "primary" : ""}`} disabled={busy} onClick={t.installCli}>
@@ -163,6 +165,102 @@ function CliRows({ t }: { t: ReturnType<typeof useCliTools> }) {
       </div>
       {t.log && <pre className="log tour-output selectable">{t.log}</pre>}
     </>
+  );
+}
+
+type Shadow = NonNullable<CliToolsStatus["cli"]["shadow"]>;
+
+/** Another `pons` comes first on PATH, so typing `pons` doesn't run this app's. */
+function ShadowWarning({ shadow }: { shadow: Shadow }) {
+  return (
+    <div className="banner small-text" style={{ marginTop: 6, flexDirection: "column", gap: 6 }}>
+      <div>
+        <code>{shadow.path}</code>{shadow.version ? ` (${shadow.version})` : ""} comes first on your PATH, so{" "}
+        <code>pons</code> runs it instead of <code>{shadow.ours}</code> from this app. Remove it with:
+      </div>
+      {shadow.fix.map((cmd) => <Copyable key={cmd} text={cmd} />)}
+      {shadow.fix.length > 1 && <div className="faint">Either one works; then open a new terminal.</div>}
+    </div>
+  );
+}
+
+/** `/Users/me/.cargo/bin/ponsd` → `~/.cargo/bin/ponsd`. */
+export function tildePath(path: string): string {
+  return path.replace(/^\/(Users|home)\/[^/]+\//, "~/");
+}
+
+const BANNER_KEY = "pons.daemonBannerDismissed";
+
+function loadDismissed(): string | null {
+  try {
+    return localStorage.getItem(BANNER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Shown when ponsd isn't the app's own, current one: another binary (say
+ * ~/.cargo/bin/ponsd) or another version. One click points the service at
+ * the bundled ponsd (`pons daemon install --ponsd <bundled>`); a stale copy
+ * of our own ponsd is restarted by the backend without asking, and only shows
+ * here if that restart failed. Dismissing hides it until the daemon changes.
+ */
+export function DaemonBanner() {
+  const status = usePoll(() => api.cliToolsStatus(), [], 3 * 60_000);
+  const [dismissed, setDismissed] = useState<string | null>(loadDismissed);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const s = status.data;
+  if (!s?.cli.bundled || !s.daemon.running) return null;
+  const d = s.daemon;
+  const failedRestart = d.match === "stale" && !!d.auto_restart_error;
+  if (d.match !== "different" && !failedRestart) return null;
+  const key = `${d.version ?? "?"}|${d.effective_binary ?? "?"}`;
+  if (dismissed === key) return null;
+
+  const from = d.effective_binary ? tildePath(d.effective_binary) : "an unknown binary";
+  const fix = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      if (failedRestart) await api.daemonServiceRestart();
+      else await api.daemonServiceInstall();
+      await status.reload();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const dismiss = () => {
+    setDismissed(key);
+    try {
+      localStorage.setItem(BANNER_KEY, key);
+    } catch {
+      /* storage unavailable: dismissed for this session only */
+    }
+  };
+
+  return (
+    <div className="toast daemon-toast" role="status">
+      <span className="dot acc" />
+      <div className="grow">
+        <div className="selectable">
+          Pons's background service is v{d.version ?? "?"} (from <code>{from}</code>); this app is v{s.app_version}
+        </div>
+        <div className="small-text faint">
+          {error ??
+            (failedRestart
+              ? `Restarting it after the update failed: ${d.auto_restart_error}`
+              : "Older or different daemons can't answer everything the app asks, like the chat.")}
+        </div>
+      </div>
+      <button className="btn primary small" disabled={busy} onClick={() => void fix()}>
+        {busy && <Spinner />} {failedRestart ? "Restart service" : "Use the bundled service"}
+      </button>
+      <button className="btn ghost small" disabled={busy} onClick={dismiss}>Dismiss</button>
+    </div>
   );
 }
 
