@@ -402,11 +402,18 @@ const why: WhyOutcome = {
   revision: "trunk",
   commit_id: "791b9b985751",
   hunks: [
-    { start_line: 1, end_line: 9, commit_id: "a1e644d72cf2", source: "git", change_id: null, lane: null,
+    { start_line: 1, end_line: 5, commit_id: "a1e644d72cf2", source: "git", change_id: null, lane: null,
       intent: "initial import", actor: null, thread: null, checks: [], author: "You", author_time: now - 900000,
       lines: ["import { fetchToken } from \"./api\";", "import type { Session } from \"./types\";", "",
-        "let inflight: Promise<Token> | null = null;", "", "/**", " * Refresh the session's access token.", " */",
-        "export async function refresh(session: Session) {"] },
+        "let inflight: Promise<Token> | null = null;", ""] },
+    // An older engine reported the raw trailer as the intent (#92); the UI
+    // falls back to the lane's intent.
+    { start_line: 6, end_line: 8, commit_id: "b7d0e2a9c311", source: "unlanded", change_id: "zrrkxvylplulmnop", lane: "auth-refresh",
+      intent: "Pons-Change: zrrkxvylplulmnop", actor: "agent:claude@claude-opus-5-5", thread: null, checks: [], author: "You",
+      author_time: now - 1800, lines: ["/**", " * Refresh the session's access token.", " */"] },
+    { start_line: 9, end_line: 9, commit_id: "a1e644d72cf2", source: "git", change_id: null, lane: null,
+      intent: "initial import", actor: null, thread: null, checks: [], author: "You", author_time: now - 900000,
+      lines: ["export async function refresh(session: Session) {"] },
     { start_line: 10, end_line: 18, commit_id: "fc38cc1ab2d4", source: "landed", change_id: "mxnlutxsvlrp",
       lane: "auth-cache", intent: "Cache the session lookup per request", actor: "agent:claude@claude-opus-5-5",
       thread: "t3code:thread/41ab09", checks: ["tests", "tester"], author: "You", author_time: now - 86400,
@@ -710,7 +717,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
           return lane;
         }
         case "note": {
-          const lane = lanes.find((l) => l.name === p.lane)!;
+          const lane = lanes.find((l) => l.name === p.lane);
+          if (!lane) return null;
           if (p.clear) lane.note = null;
           else if (typeof p.text === "string")
             lane.note = { lane: lane.name, text: p.text, actor: String(p.actor), change_id: lane.change_id, updated_at: Math.floor(Date.now() / 1000) };

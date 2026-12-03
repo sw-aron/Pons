@@ -1,8 +1,8 @@
-// A repo: browse code (with who-wrote-this on every line), history of
-// landings, and the agents Pons has started here.
+// A repo: browse code (hover a line to see which change wrote it, who and
+// why), history of landings, and the agents Pons has started here.
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentRun, type WhyHunk } from "../api";
+import { forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentRun, type HandoffNote, type LaneView, type WhyHunk } from "../api";
 import type { Go } from "../App";
 import { confirmDialog, Empty, ErrorBox, PublishChip, remoteChanged, Spinner, StatusMark, useAction, usePoll, useRemoteChanged } from "../ui";
 import { TopBar } from "./LaneView";
@@ -30,6 +30,8 @@ export function RepoView(props: {
   repo: string;
   name: string;
   tab: RepoTab;
+  /** History: the commit to scroll to. */
+  focus?: string;
   go: Go;
   agents: AgentRun[];
   repos: string[];
@@ -70,8 +72,8 @@ export function RepoView(props: {
       <RunningPreviews repo={repo} go={go} />
       <div className="content" style={{ overflow: tab === "code" || tab === "chat" ? "hidden" : "auto" }}>
         {tab === "chat" && <ChatTab repo={repo} go={go} />}
-        {tab === "code" && <CodeTab repo={repo} />}
-        {tab === "history" && <HistoryTab repo={repo} />}
+        {tab === "code" && <CodeTab repo={repo} go={go} />}
+        {tab === "history" && <HistoryTab repo={repo} focus={props.focus} />}
         {tab === "agents" && <AgentsTab repo={repo} agents={agents} go={go} />}
         {tab === "landing" && <LandingTab repo={repo} go={go} />}
         {tab === "issues" && <IssuesTab repo={repo} go={go} />}
@@ -203,7 +205,7 @@ function sorted(node: TreeNode): TreeNode[] {
   return [...node.children.values()].sort((a, b) => (a.file === b.file ? a.name.localeCompare(b.name) : a.file ? 1 : -1));
 }
 
-function CodeTab({ repo }: { repo: string }) {
+function CodeTab({ repo, go }: { repo: string; go: Go }) {
   const lanes = usePoll(() => api.lanes(repo), [repo]);
   const [rev, setRev] = useState<string>("");
   const lane = rev || null;
@@ -253,9 +255,9 @@ function CodeTab({ repo }: { repo: string }) {
         {renderNode(tree, 0)}
       </div>
       <div className="code-pane">
-        {file ? <FileWhy key={`${rev}/${file}`} repo={repo} path={file} lane={lane} /> : (
+        {file ? <FileWhy key={`${rev}/${file}`} repo={repo} path={file} lane={lane} lanes={lanes.data ?? []} go={go} /> : (
           <Empty title="Pick a file">
-            <p>Every line shows which change wrote it, who (person or agent and model), and why.</p>
+            <p>Hover a line to see which change wrote it, who (person or agent and model), and why.</p>
           </Empty>
         )}
       </div>
@@ -263,63 +265,285 @@ function CodeTab({ repo }: { repo: string }) {
   );
 }
 
-function FileWhy({ repo, path, lane }: { repo: string; path: string; lane: string | null }) {
+const SHOW_AUTHORS_KEY = "pons.code.showAuthors";
+
+function loadShowAuthors(): boolean {
+  try { return localStorage.getItem(SHOW_AUTHORS_KEY) === "1"; } catch { return false; }
+}
+function saveShowAuthors(on: boolean) {
+  try { localStorage.setItem(SHOW_AUTHORS_KEY, on ? "1" : "0"); } catch { /* not persisted; fine */ }
+}
+
+/** Drop `Pons-*:` trailer lines an older engine may report as the intent (#92). */
+function cleanIntent(text: string | null | undefined): string {
+  return (text ?? "")
+    .split("\n")
+    .filter((l) => !/^\s*Pons-[A-Za-z0-9-]+:/.test(l))
+    .join("\n")
+    .trim();
+}
+
+/** The hunk's intent, falling back to its lane's intent. */
+function hunkIntent(h: WhyHunk, lanes: LaneView[]): string {
+  return cleanIntent(h.intent) || cleanIntent(lanes.find((l) => l.name === h.lane)?.intent) || "";
+}
+
+/** Who wrote it: "Person · Ann", or "Agent · claude · claude-opus-5-5". */
+function who(h: WhyHunk): { kind: "Agent" | "Person"; name: string } {
+  if (!h.actor) return { kind: "Person", name: h.author || "unknown" };
+  const [name, model] = h.actor.replace(/^(human|agent):/, "").split("@");
+  return { kind: isAgent(h.actor) ? "Agent" : "Person", name: model ? `${name} · ${model}` : name };
+}
+
+const SOURCE_LABEL: Record<WhyHunk["source"], string> = {
+  landed: "landed with Pons",
+  unlanded: "not landed yet",
+  git: "plain git commit",
+};
+
+interface Hover { line: number; hunk: WhyHunk; rect: DOMRect; via: "mouse" | "keyboard"; /** Pointer x, to place the card near it. */ x?: number }
+
+function FileWhy({ repo, path, lane, lanes, go }: { repo: string; path: string; lane: string | null; lanes: LaneView[]; go: Go }) {
   const why = usePoll(() => api.why(repo, path, lane), [repo, path, lane]);
-  const [selected, setSelected] = useState<WhyHunk | null>(null);
+  const [showAuthors, setShowAuthors] = useState(loadShowAuthors);
+  const [hover, setHover] = useState<Hover | null>(null);
+  const [active, setActive] = useState<number | null>(null);
+  const openTimer = useRef<number | undefined>(undefined);
+  const closeTimer = useRef<number | undefined>(undefined);
+  const table = useRef<HTMLTableElement>(null);
+  const card = useRef<HTMLDivElement>(null);
+
+  const hunks = why.data?.hunks ?? [];
+  // Each change gets one of two tones (agent changes in the accent, the rest
+  // in gray), alternating so neighbouring changes stay distinguishable.
+  const tone = useMemo(() => {
+    const seen = new Map<string, number>();
+    let last: string | null = null;
+    let flip = 0;
+    for (const h of hunks) {
+      if (seen.has(h.commit_id)) { last = h.commit_id; continue; }
+      if (last !== null) flip ^= 1;
+      seen.set(h.commit_id, flip);
+      last = h.commit_id;
+    }
+    return seen;
+  }, [hunks]);
+  const lineCount = hunks.length ? hunks[hunks.length - 1].end_line : 0;
+  const hunkAt = useCallback((line: number) => hunks.find((h) => line >= h.start_line && line <= h.end_line), [hunks]);
+
+  const clearTimers = () => { window.clearTimeout(openTimer.current); window.clearTimeout(closeTimer.current); };
+  useEffect(() => clearTimers, []);
+  const scheduleClose = () => {
+    window.clearTimeout(openTimer.current);
+    window.clearTimeout(closeTimer.current);
+    closeTimer.current = window.setTimeout(() => setHover(null), 150);
+  };
+  const rowRect = (line: number) =>
+    table.current?.querySelector<HTMLTableRowElement>(`tr[data-line="${line}"]`)?.getBoundingClientRect() ?? null;
+
+  const onRowEnter = (line: number, h: WhyHunk, el: HTMLElement, x: number) => {
+    window.clearTimeout(closeTimer.current);
+    window.clearTimeout(openTimer.current);
+    if (hover?.hunk === h) return; // already showing this change's card
+    openTimer.current = window.setTimeout(() => {
+      setHover({ line, hunk: h, rect: el.getBoundingClientRect(), via: "mouse", x });
+    }, hover ? 120 : 300);
+  };
+
+  const showFor = (line: number) => {
+    const h = hunkAt(line);
+    const rect = rowRect(line);
+    setActive(line);
+    if (!h || !rect) return;
+    table.current?.querySelector(`tr[data-line="${line}"]`)?.scrollIntoView({ block: "nearest" });
+    setHover({ line, hunk: h, rect: rowRect(line) ?? rect, via: "keyboard" });
+  };
+  const onKey = (e: React.KeyboardEvent) => {
+    if (!lineCount) return;
+    const cur = active ?? 0;
+    const next =
+      e.key === "ArrowDown" ? Math.min(lineCount, cur + 1)
+        : e.key === "ArrowUp" ? Math.max(1, cur - 1)
+          : e.key === "Home" ? 1
+            : e.key === "End" ? lineCount
+              : null;
+    if (next !== null) { e.preventDefault(); showFor(next); return; }
+    if (e.key === "Escape" && hover) { e.preventDefault(); setHover(null); }
+  };
+
+  useEffect(() => {
+    if (!hover) return;
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setHover(null);
+      if (card.current?.contains(document.activeElement)) table.current?.focus();
+    };
+    // The card is placed against the row: on scroll a mouse card closes, a
+    // keyboard card follows its row.
+    const away = () => setHover((cur) => (cur?.via === "keyboard" ? { ...cur, rect: rowRect(cur.line) ?? cur.rect } : null));
+    const pane = table.current?.closest(".code-pane");
+    document.addEventListener("keydown", esc);
+    pane?.addEventListener("scroll", away, { passive: true });
+    window.addEventListener("resize", away);
+    return () => {
+      document.removeEventListener("keydown", esc);
+      pane?.removeEventListener("scroll", away);
+      window.removeEventListener("resize", away);
+    };
+  }, [hover]);
+
+  const toggleAuthors = () => { const on = !showAuthors; setShowAuthors(on); saveShowAuthors(on); };
+
   if (why.error) return <div style={{ padding: 16 }}><ErrorBox error={why.error} /></div>;
   if (!why.data) return <Empty title=""><Spinner /></Empty>;
+
   return (
     <>
-      {selected && (
-        <div className="card why-card">
-          <div className="card-body">
-            <div className="row">
-              <b className="grow">{selected.intent || "(no intent)"}</b>
-              <button className="icon-btn" onClick={() => setSelected(null)}>✕</button>
-            </div>
-            <div className="meta-row" style={{ marginTop: 6 }}>
-              <span className={`chip ${isAgent(selected.actor) ? "acc" : ""}`}>
-                {selected.actor ? actorLabel(selected.actor) : `${selected.author} (git author)`}
-              </span>
-              <span className="chip">{selected.source === "unlanded" ? "not landed yet" : selected.source === "landed" ? "landed with Pons" : "plain git commit"}</span>
-              {selected.lane && <span className="chip">lane {selected.lane}</span>}
-              {selected.thread && <span className="chip mono">{selected.thread}</span>}
-              <span className="chip mono">{short(selected.change_id ?? selected.commit_id, 10)}</span>
-              {selected.checks.map((c) => <span key={c} className="chip acc">✓ {c}</span>)}
-              <span className="faint small-text">{timeAgo(selected.author_time)}</span>
-            </div>
-          </div>
-        </div>
-      )}
-      <table className="blame">
+      <div className="file-head">
+        <span className="mono ellipsis grow" title={path}>{path}</span>
+        <span className="faint small-text">{lineCount} lines · hover a line to see who wrote it</span>
+        <button className="btn ghost small" onClick={toggleAuthors} aria-pressed={showAuthors}>
+          {showAuthors ? "Hide authors" : "Show authors"}
+        </button>
+      </div>
+      <table
+        ref={table}
+        className={`blame ${showAuthors ? "with-authors" : ""}`}
+        tabIndex={0}
+        aria-label={`${path}. Use the arrow keys to see which change wrote each line.`}
+        onKeyDown={onKey}
+        onFocus={(e) => {
+          // Keyboard focus only: a click to select text shouldn't pop a card.
+          if (e.target !== e.currentTarget || !e.currentTarget.matches(":focus-visible") || !lineCount) return;
+          showFor(active ?? 1);
+        }}
+        onBlur={(e) => { if (!card.current?.contains(e.relatedTarget as Node)) { if (hover?.via === "keyboard") setHover(null); } }}
+        onMouseLeave={scheduleClose}
+      >
         <tbody>
-          {why.data.hunks.flatMap((h) =>
-            h.lines.map((text, i) => {
+          {hunks.flatMap((h) => {
+            const agent = isAgent(h.actor);
+            const shade = `g-${agent ? "acc" : "gray"}-${tone.get(h.commit_id) ?? 0}`;
+            const isHover = hover?.hunk === h;
+            return h.lines.map((text, i) => {
               const line = h.start_line + i;
-              const isSel = selected === h;
               return (
-                <tr key={line} className={`${i === 0 ? "first" : ""} ${isSel ? "selected" : ""}`}>
-                  <td className={`who ${isAgent(h.actor) ? "agent" : ""}`} onClick={() => setSelected(isSel ? null : h)}
-                    title={`${h.intent}\n${h.actor ?? h.author}`}>
-                    {i === 0 ? `${h.actor ? actorLabel(h.actor) : h.author} · ${h.intent}` : ""}
-                  </td>
+                <tr key={line} data-line={line}
+                  className={`${i === 0 ? "first" : ""} ${isHover ? "hovered" : ""} ${active === line ? "active" : ""}`}
+                  onMouseEnter={(e) => onRowEnter(line, h, e.currentTarget, e.clientX)}>
+                  {showAuthors && (
+                    <td className={`who ${agent ? "agent" : ""}`}>
+                      {i === 0 ? `${who(h).name} · ${hunkIntent(h, lanes) || "(no description)"}` : ""}
+                    </td>
+                  )}
                   <td className="ln">{line}</td>
+                  <td className={`gutter ${shade}`} aria-hidden />
                   <td className="code-cell">{text || " "}</td>
                 </tr>
               );
-            }),
-          )}
+            });
+          })}
         </tbody>
       </table>
-      {why.data.hunks.length === 0 && <Empty title="Empty file" />}
+      {hunks.length === 0 && <Empty title="Empty file" />}
+      {hover && (
+        <OriginCard
+          ref={card}
+          hunk={hover.hunk}
+          anchor={hover.rect}
+          x={hover.x}
+          intent={hunkIntent(hover.hunk, lanes)}
+          laneView={lanes.find((l) => l.name === hover.hunk.lane) ?? null}
+          onEnter={() => window.clearTimeout(closeTimer.current)}
+          onLeave={scheduleClose}
+          openHistory={() => go({ kind: "repo", repo, tab: "history", focus: hover.hunk.change_id ?? hover.hunk.commit_id })}
+          openLane={(name) => go({ kind: "lane", repo, lane: name })}
+        />
+      )}
     </>
   );
 }
 
+const OriginCard = forwardRef(function OriginCard(
+  props: {
+    hunk: WhyHunk;
+    anchor: DOMRect;
+    x?: number;
+    intent: string;
+    laneView: LaneView | null;
+    onEnter: () => void;
+    onLeave: () => void;
+    openHistory: () => void;
+    openLane: (lane: string) => void;
+  },
+  ref: React.ForwardedRef<HTMLDivElement>,
+) {
+  const { hunk: h, anchor, intent, laneView } = props;
+  const inner = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const [showNote, setShowNote] = useState(false);
+  const note: HandoffNote | null = laneView?.note ?? null;
+  const w = who(h);
+  const id = h.change_id ?? h.commit_id;
+
+  // Below the row if it fits, else above; always inside the window.
+  useLayoutEffect(() => {
+    const el = inner.current;
+    if (!el) return;
+    const pad = 8;
+    const { width, height } = el.getBoundingClientRect();
+    const codeLeft = (document.querySelector(".code-pane")?.getBoundingClientRect().left ?? anchor.left) + 48;
+    let left = Math.min(props.x !== undefined ? props.x + 12 : codeLeft, window.innerWidth - width - pad);
+    let top = anchor.bottom + 4;
+    if (top + height > window.innerHeight - pad) top = anchor.top - height - 4;
+    top = Math.max(pad, Math.min(top, window.innerHeight - height - pad));
+    left = Math.max(pad, left);
+    setPos({ left, top });
+  }, [anchor, h, showNote, props.x]);
+
+  const setRefs = (el: HTMLDivElement | null) => {
+    inner.current = el;
+    if (typeof ref === "function") ref(el);
+    else if (ref) ref.current = el;
+  };
+
+  return (
+    <div ref={setRefs} className="origin-card" role="dialog" aria-label="Where this line came from"
+      style={pos ? { left: pos.left, top: pos.top } : { left: -9999, top: 0, visibility: "hidden" }}
+      onMouseEnter={props.onEnter} onMouseLeave={props.onLeave}>
+      <div className="origin-intent">{intent || <span className="faint">(no description)</span>}</div>
+      <div className="origin-rows">
+        <span className="faint">{w.kind}</span>
+        <span className={w.kind === "Agent" ? "acc-text" : ""}>{w.name}</span>
+        <span className="faint">Change</span>
+        <span><span className="mono">{short(id, 10)}</span> <span className="faint">· {SOURCE_LABEL[h.source]}</span></span>
+        <span className="faint">When</span>
+        <span title={new Date(h.author_time * 1000).toLocaleString()}>{timeAgo(h.author_time)}</span>
+        {h.lane && (<><span className="faint">Lane</span><span className="mono ellipsis">{h.lane}</span></>)}
+        {h.thread && (<><span className="faint">Task</span><span className="mono ellipsis" title={h.thread}>{h.thread}</span></>)}
+        {h.checks.length > 0 && (<><span className="faint">Checks</span><span>{h.checks.map((c) => `✓ ${c}`).join("  ")}</span></>)}
+      </div>
+      {showNote && note && <div className="origin-note">{note.text}</div>}
+      <div className="origin-links">
+        {h.source !== "unlanded" && <button className="btn ghost small" onClick={props.openHistory}>Open in History</button>}
+        {laneView && <button className="btn ghost small" onClick={() => props.openLane(laneView.name)}>Open lane</button>}
+        {note && (
+          <button className="btn ghost small" onClick={() => setShowNote(!showNote)} aria-expanded={showNote}>
+            {showNote ? "Hide handoff note" : "Handoff note"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+});
+
 // ---------- history ----------
 
-function HistoryTab({ repo }: { repo: string }) {
+function HistoryTab({ repo, focus }: { repo: string; focus?: string }) {
   const log = usePoll(() => api.log(repo, 200), [repo], 10000);
+  const focused = useRef<HTMLDivElement>(null);
+  const hasLog = !!log.data;
+  useEffect(() => { focused.current?.scrollIntoView({ block: "center" }); }, [focus, hasLog]);
   if (log.error) return <div className="page"><ErrorBox error={log.error} /></div>;
   if (!log.data) return <Empty title=""><Spinner /></Empty>;
   if (!log.data.length) return <Empty title="Nothing landed yet"><p>Landed changes show up here with who made them and why.</p></Empty>;
@@ -327,7 +551,8 @@ function HistoryTab({ repo }: { repo: string }) {
     <div className="page">
       <div className="list">
         {log.data.map((l) => (
-          <div className="list-row" key={l.commit_id} style={{ alignItems: "flex-start" }}>
+          <div className={`list-row ${focus && (l.commit_id === focus || l.change_id === focus) ? "focused" : ""}`} key={l.commit_id}
+            ref={focus && (l.commit_id === focus || l.change_id === focus) ? focused : undefined} style={{ alignItems: "flex-start" }}>
             <span className={`dot ${isAgent(l.provenance.actor) ? "acc" : ""}`} style={{ marginTop: 6 }} />
             <div className="grow">
               <div style={{ fontWeight: 500 }}>{l.intent || "(no intent)"}</div>

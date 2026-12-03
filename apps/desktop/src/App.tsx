@@ -18,7 +18,7 @@ import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
 export type Route =
   | { kind: "lane"; repo: string; lane: string }
   | { kind: "new"; repo: string; issue?: string }
-  | { kind: "repo"; repo: string; tab: RepoTab }
+  | { kind: "repo"; repo: string; tab: RepoTab; /** History: the commit to scroll to. */ focus?: string }
   | { kind: "assets" }
   | { kind: "settings" }
   | { kind: "add" };
@@ -145,7 +145,7 @@ export function App() {
           <NewLane key={`${route.repo}/${route.issue ?? ""}`} repo={route.repo} issue={route.issue} go={go} onAgentsChanged={agents.reload} />
         )}
         {route?.kind === "repo" && (
-          <RepoView key={route.repo} repo={route.repo} tab={route.tab} go={go}
+          <RepoView key={route.repo} repo={route.repo} tab={route.tab} focus={route.focus} go={go}
             name={labels.get(route.repo) ?? route.repo}
             repos={repoPaths}
             agents={(agents.data ?? []).filter((a) => a.repo === route.repo)}

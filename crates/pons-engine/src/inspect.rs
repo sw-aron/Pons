@@ -177,7 +177,7 @@ impl PonsRepo {
             source: "git".into(),
             change_id: None,
             lane: None,
-            intent: entry.summary.clone(),
+            intent: clean_intent(&entry.summary),
             actor: None,
             thread: None,
             checks: Vec::new(),
@@ -191,13 +191,16 @@ impl PonsRepo {
             hunk.source = "unlanded".into();
             hunk.change_id = Some(lane.change_id.clone());
             hunk.lane = Some(lane.name.clone());
-            hunk.intent = lane.intent.clone();
+            hunk.intent = clean_intent(&lane.intent);
             hunk.actor = Some(lane.provenance.actor.to_string());
             hunk.thread = lane.provenance.thread.clone();
             return Ok(hunk);
         }
         let message =
             git_output(&self.root, &["show", "-s", "--format=%B", &entry.sha]).unwrap_or_default();
+        if let Some(subject) = commit_subject(&message) {
+            hunk.intent = subject;
+        }
         let trailers = parse_trailers(&message);
         hunk.checks = trailers
             .iter()
@@ -214,8 +217,9 @@ impl PonsRepo {
             hunk.source = "landed".into();
             hunk.change_id = Some(landing.change_id);
             hunk.lane = Some(landing.lane);
-            if !landing.intent.trim().is_empty() {
-                hunk.intent = landing.intent;
+            let intent = clean_intent(&landing.intent);
+            if !intent.is_empty() {
+                hunk.intent = intent;
             }
             hunk.actor = Some(landing.provenance.actor.to_string());
             hunk.thread = landing.provenance.thread;
@@ -228,7 +232,25 @@ impl PonsRepo {
             hunk.actor = trailer("Pons-Actor");
             hunk.thread = trailer("Pons-Thread");
         }
+        if hunk.intent.is_empty() {
+            // The commit message was nothing but trailers: use the intent
+            // Pons recorded for the change or its lane, if it still knows it.
+            hunk.intent = self.recorded_intent(hunk.change_id.as_deref(), hunk.lane.as_deref());
+        }
         Ok(hunk)
+    }
+
+    fn recorded_intent(&self, change_id: Option<&str>, lane: Option<&str>) -> String {
+        let from_landing = change_id
+            .and_then(|c| self.meta.landing_for_change(c).ok().flatten())
+            .map(|l| clean_intent(&l.intent))
+            .filter(|i| !i.is_empty());
+        let from_lane = || {
+            lane.and_then(|l| self.meta.get_lane(l).ok().flatten())
+                .map(|l| clean_intent(&l.intent))
+                .filter(|i| !i.is_empty())
+        };
+        from_landing.or_else(from_lane).unwrap_or_default()
     }
 
     /// Every tracked file as of a lane's current change, or trunk.
@@ -429,6 +451,35 @@ fn parse_porcelain(text: &str) -> Vec<BlameEntry> {
     out
 }
 
+/// Whether a line is a Pons trailer (`Pons-Change: abc`), which never
+/// belongs in an intent or summary.
+fn is_pons_trailer(line: &str) -> bool {
+    let Some((key, _)) = line.trim().split_once(':') else {
+        return false;
+    };
+    key.starts_with("Pons-") && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// An intent with any `Pons-*:` trailer lines removed.
+fn clean_intent(text: &str) -> String {
+    text.lines()
+        .filter(|l| !is_pons_trailer(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+/// The first line of a commit message that is neither blank nor a Pons
+/// trailer; None when the message is only trailers.
+fn commit_subject(message: &str) -> Option<String> {
+    message
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !is_pons_trailer(l))
+        .map(str::to_owned)
+}
+
 /// `Key: value` lines in the last paragraph of a commit message.
 fn parse_trailers(message: &str) -> Vec<(String, String)> {
     let last = message.trim_end().rsplit("\n\n").next().unwrap_or("");
@@ -471,5 +522,25 @@ mod tests {
         assert_eq!(normalize_path("./src//a.rs").unwrap(), "src/a.rs");
         assert!(normalize_path("../x").is_err());
         assert!(normalize_path("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn subjects_skip_pons_trailers() {
+        assert_eq!(
+            commit_subject("Fix it\n\nbody\n\nPons-Change: abc\n").as_deref(),
+            Some("Fix it")
+        );
+        // A message that is only trailers has no subject (the bug in #92).
+        assert_eq!(
+            commit_subject("Pons-Change: Iskzny\nPons-Lane: l\nPons-Actor: agent:claude\n"),
+            None
+        );
+        assert_eq!(
+            commit_subject("\nPons-Change: abc\n\nReal subject\n").as_deref(),
+            Some("Real subject")
+        );
+        assert_eq!(clean_intent("Pons-Change: Iskzny"), "");
+        assert_eq!(clean_intent("Cache lookups\nPons-Lane: l"), "Cache lookups");
+        assert_eq!(clean_intent("Note: not a trailer"), "Note: not a trailer");
     }
 }

@@ -165,6 +165,9 @@ set land`, see "Change sets").
 
 `pons why` reads these back, so attribution survives even if `.pons` is lost
 or the change was landed on another machine.
+Trailer lines never count as an intent: when a commit message is only
+trailers, `pons why` uses the intent Pons recorded for the change or its lane,
+or none.
 
 jj also writes a `change-id` header into git commits, which keeps change ids
 across a round trip through git.
