@@ -132,6 +132,11 @@ enum Command {
     /// and landed together (all or nothing). Sets live in ~/.pons/sets.toml.
     #[command(subcommand)]
     Set(SetCommand),
+    /// Tasks: a recursive task tree on top of lanes, agents and change sets.
+    /// Root (you or the main chat) → workers, or root → coordinators →
+    /// workers; at most three agent layers. Statuses update themselves.
+    #[command(subcommand)]
+    Task(TaskCommand),
     /// Issues: the why before the work. Stored in the repo, work offline,
     /// and sync both ways with GitHub Issues (`pons issue sync`). Local
     /// issues show as `L3` until synced, then as `#42`.
@@ -388,7 +393,7 @@ enum NotifyCommand {
     /// Every notification kind and whether it's on.
     List,
     /// Switch a kind on or off: agent_finished, checks_failed, lane_ready,
-    /// approval_needed, landed or queue_failed.
+    /// approval_needed, landed, queue_failed or task_status.
     Set {
         kind: String,
         #[arg(value_enum)]
@@ -749,6 +754,120 @@ enum SetCommand {
     },
     /// Forget a set. Its lanes and landings are kept.
     Rm { set: String },
+}
+
+#[derive(Subcommand)]
+enum TaskCommand {
+    /// Create a root task (layer 1): you or the main chat own it and split
+    /// it into workers, or do it yourselves in its own lane.
+    New {
+        /// What the task is for.
+        goal: String,
+        /// The root's own lane (attached if it exists, else created).
+        #[arg(long)]
+        lane: Option<String>,
+        /// Task-level step once the sub-tasks are done: tester, reviewer
+        /// (repeatable, in order). None for a small task.
+        #[arg(long = "step", value_name = "ROLE")]
+        steps: Vec<String>,
+        /// Attempts per problem in this tree (default 2).
+        #[arg(long)]
+        max_attempts: Option<u32>,
+        /// Soft cap on concurrent agents while this tree runs (warns only).
+        #[arg(long)]
+        max_agents: Option<u32>,
+        /// Limit the tree's lanes to paths matching this glob (repeatable).
+        #[arg(long, value_name = "GLOB")]
+        scope: Vec<String>,
+        /// Who is creating it, as kind:name[@model]. Defaults to $PONS_ACTOR, else human:$USER.
+        #[arg(long, env = "PONS_ACTOR")]
+        actor: Option<String>,
+    },
+    /// Split a task into sub-tasks and start an agent on each, in its own
+    /// lane: workers, or (under a root task, with --coordinator)
+    /// coordinators that split their sub-task across their own workers.
+    Split {
+        /// The task to split (`t1` or `1`).
+        task: String,
+        /// A sub-task's goal (repeatable: one sub-task each).
+        #[arg(short, long = "goal", required = true, value_name = "GOAL")]
+        goals: Vec<String>,
+        /// Make the sub-tasks coordinators instead of workers.
+        #[arg(long)]
+        coordinator: bool,
+        /// Lane name, for a single sub-task (default: its id).
+        #[arg(long)]
+        lane: Option<String>,
+        /// Limit each sub-task's lane to paths matching this glob (repeatable).
+        #[arg(long, value_name = "GLOB")]
+        scope: Vec<String>,
+        /// A coordinator's task-level steps (tester, reviewer; repeatable).
+        #[arg(long = "step", value_name = "ROLE", requires = "coordinator")]
+        steps: Vec<String>,
+        /// "claude" or "codex" (default: the agent settings pick).
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// A tier label, recorded on the sub-tasks and their runs.
+        #[arg(long)]
+        tier: Option<String>,
+    },
+    /// One task with its sub-tasks, statuses, attempts and next step.
+    Status { task: String },
+    /// Every task in this repo as a tree.
+    Tree,
+    /// Start a task's next task-level step (tester, reviewer) on its
+    /// combined result once every sub-task is done, or mark it done/failed.
+    Step {
+        task: String,
+        /// The step to start (default: the next one).
+        role: Option<String>,
+        /// Mark the task done (work the main chat did itself).
+        #[arg(long, conflicts_with_all = ["role", "fail"])]
+        done: bool,
+        /// Mark the task failed, with why.
+        #[arg(long, value_name = "REASON", conflicts_with = "role")]
+        fail: Option<String>,
+        /// Extra instructions for the step agent, or why with --done.
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        tier: Option<String>,
+    },
+    /// Start the next attempt of a failed worker: a fresh lane like the
+    /// failed one and a fresh agent told what failed (at most
+    /// --max-attempts, default 2).
+    Retry {
+        task: String,
+        /// What failed, for the new agent (default: the recorded failure,
+        /// the agent's last answer and its handoff note).
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Land a task as one unit through a change set: its combined lane, or
+    /// all its sub-task lanes together (all or nothing).
+    Land {
+        task: String,
+        /// PR mode: don't open the pull request now.
+        #[arg(long)]
+        no_publish: bool,
+    },
+    /// Forget a task and its sub-tasks. Lanes and landings are kept.
+    Rm {
+        task: String,
+        /// Also stop their running agents.
+        #[arg(long)]
+        stop: bool,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1919,6 +2038,8 @@ async fn run(cli: Cli) -> Result<()> {
             tier,
             continue_on_failure,
         }) => {
+            pons_api::check_agent_start(&cwd, std::env::var("PONS_LANE").ok().as_deref())
+                .map_err(|e| anyhow!(e))?;
             let options = pons_api::AgentStartOptions {
                 lane,
                 task: task.unwrap_or_default(),
@@ -2462,6 +2583,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Set(cmd) => run_set(&cwd, &out, cmd).await,
+        Command::Task(cmd) => run_task(&cwd, &out, cmd).await,
         Command::Issue(cmd) => run_issue(&cwd, &out, cmd).await,
         Command::Secret(cmd) => run_secret(&cwd, &out, cmd),
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
@@ -3060,6 +3182,264 @@ async fn run_set(cwd: &Path, out: &Output, cmd: SetCommand) -> Result<()> {
             })
         }
     }
+}
+
+/// Who is calling a task command: `$PONS_ACTOR` (or --actor) and the lane
+/// of the agent calling (`$PONS_LANE`).
+fn task_caller(actor: Option<String>) -> Result<pons_api::TaskCaller> {
+    let actor = match actor.or_else(|| std::env::var("PONS_ACTOR").ok()) {
+        Some(a) if !a.trim().is_empty() => Some(a.parse::<Actor>()?.to_string()),
+        _ => None,
+    };
+    Ok(pons_api::TaskCaller {
+        actor,
+        from_lane: std::env::var("PONS_LANE").ok(),
+    })
+}
+
+async fn run_task(cwd: &Path, out: &Output, cmd: TaskCommand) -> Result<()> {
+    match cmd {
+        TaskCommand::New {
+            goal,
+            lane,
+            steps,
+            max_attempts,
+            max_agents,
+            scope,
+            actor,
+        } => {
+            let options = pons_api::TaskNewOptions {
+                goal,
+                lane,
+                steps,
+                max_attempts,
+                max_agents,
+                scope,
+                caller: task_caller(actor)?,
+            };
+            let task = pons_api::task_new(cwd, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&task, || {
+                format!(
+                    "Created task {}: {}
+  split: pons task split {} -g \"...\"",
+                    task.task.id, task.task.goal, task.task.id
+                )
+            })
+        }
+        TaskCommand::Split {
+            task,
+            goals,
+            coordinator,
+            lane,
+            scope,
+            steps,
+            agent,
+            model,
+            tier,
+        } => {
+            if lane.is_some() && goals.len() > 1 {
+                bail!("--lane names one sub-task's lane; give one --goal with it");
+            }
+            let options = pons_api::TaskSplitOptions {
+                tasks: goals
+                    .into_iter()
+                    .map(|goal| pons_api::SubTaskSpec {
+                        goal,
+                        coordinator,
+                        lane: lane.clone(),
+                        scope: scope.clone(),
+                        exclusive: false,
+                        steps: steps.clone(),
+                    })
+                    .collect(),
+                agent,
+                model,
+                tier,
+                caller: task_caller(None)?,
+            };
+            let split = pons_api::task_split(cwd, &task, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&split, || {
+                let mut text = render_task_tree(std::slice::from_ref(&split.task));
+                for w in &split.warnings {
+                    text.push_str(&format!("\nwarning: {w}"));
+                }
+                text
+            })
+        }
+        TaskCommand::Status { task } => {
+            let view = pons_api::task_status(cwd, &task)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&view, || render_task_tree(std::slice::from_ref(&view)))
+        }
+        TaskCommand::Tree => {
+            let tree = pons_api::task_tree(cwd).await.map_err(|e| anyhow!(e))?;
+            out.print(&tree, || {
+                if tree.is_empty() {
+                    "No tasks yet. Try `pons task new \"...\"`.".to_owned()
+                } else {
+                    render_task_tree(&tree)
+                }
+            })
+        }
+        TaskCommand::Step {
+            task,
+            role,
+            done,
+            fail,
+            note,
+            agent,
+            model,
+            tier,
+        } => {
+            let (mark, reason) = match (done, fail) {
+                (true, _) => (Some(pons_api::TaskStatus::Done), note),
+                (false, Some(why)) => (Some(pons_api::TaskStatus::Failed), Some(why)),
+                (false, None) => (None, note),
+            };
+            let options = pons_api::TaskStepOptions {
+                role,
+                mark,
+                reason,
+                agent,
+                model,
+                tier,
+                caller: task_caller(None)?,
+            };
+            let stepped = pons_api::task_step(cwd, &task, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&stepped, || {
+                let mut text = match (&stepped.run, &stepped.lane) {
+                    (Some(run), Some(lane)) => format!(
+                        "Started the {} for task {} in lane {lane} (pid {})",
+                        stepped.task.task.step.as_deref().unwrap_or("step"),
+                        stepped.task.task.id,
+                        run.pid
+                    ),
+                    _ => format!(
+                        "Task {} is {}",
+                        stepped.task.task.id,
+                        stepped.task.task.status.as_str()
+                    ),
+                };
+                if !stepped.combined.is_empty() {
+                    text.push_str(&format!("\n  combined: {}", stepped.combined.join(", ")));
+                }
+                text
+            })
+        }
+        TaskCommand::Retry {
+            task,
+            reason,
+            agent,
+            model,
+        } => {
+            let options = pons_api::TaskRetryOptions {
+                reason,
+                agent,
+                model,
+                caller: task_caller(None)?,
+            };
+            let retried = pons_api::task_retry(cwd, &task, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&retried, || {
+                format!(
+                    "Task {}: attempt {} in lane {} (the failed lane {} is kept)",
+                    retried.task.task.id,
+                    retried.task.attempt,
+                    retried.run.lane,
+                    retried.previous_lane
+                )
+            })
+        }
+        TaskCommand::Land { task, no_publish } => {
+            let options = pons_api::TaskLandOptions {
+                publish: !no_publish,
+                caller: task_caller(None)?,
+            };
+            let landed = pons_api::task_land(cwd, &task, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&landed, || {
+                let mut text = render_set_land(&landed.landing);
+                if !landed.removed_lanes.is_empty() {
+                    text.push_str(&format!(
+                        "\nRemoved the combined sub-task lanes: {}",
+                        landed.removed_lanes.join(", ")
+                    ));
+                }
+                text
+            })?;
+            if !landed.landing.landed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        TaskCommand::Rm { task, stop } => {
+            let options = pons_api::TaskRemoveOptions {
+                stop,
+                caller: task_caller(None)?,
+            };
+            let removed = pons_api::task_rm(cwd, &task, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&removed, || {
+                format!(
+                    "Forgot {}; lanes kept: {}",
+                    removed.removed.join(", "),
+                    if removed.lanes.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        removed.lanes.join(", ")
+                    }
+                )
+            })
+        }
+    }
+}
+
+fn render_task_tree(tasks: &[pons_api::TaskView]) -> String {
+    fn walk(task: &pons_api::TaskView, depth: usize, out: &mut Vec<String>) {
+        let t = &task.task;
+        let mut status = t.status.as_str().to_owned();
+        if let Some(step) = &t.step {
+            status.push_str(&format!(" ({step})"));
+        }
+        if task.attempt > 1 {
+            status.push_str(&format!(" attempt {}", task.attempt));
+        }
+        let lane = t
+            .combined_lane
+            .as_deref()
+            .or(t.lane.as_deref())
+            .map(|l| format!(" [{l}]"))
+            .unwrap_or_default();
+        out.push(format!(
+            "{}{} {:<11} {}{lane}  {}",
+            "  ".repeat(depth),
+            t.id,
+            t.kind.as_str(),
+            status,
+            first_line(&t.goal)
+        ));
+        if let Some(reason) = &t.reason {
+            out.push(format!("{}    {reason}", "  ".repeat(depth)));
+        }
+        for child in &task.tasks {
+            walk(child, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    for task in tasks {
+        walk(task, 0, &mut out);
+    }
+    out.join("\n")
 }
 
 fn render_set_created(created: &pons_api::SetCreated, verb: &str) -> String {
@@ -5101,6 +5481,14 @@ mod tests {
             ("set status", "pons_set_status"),
             ("set land", "pons_set_land"),
             ("set rm", "pons_set_remove"),
+            ("task new", "pons_task_new"),
+            ("task split", "pons_task_split"),
+            ("task status", "pons_task_status"),
+            ("task tree", "pons_tasks"),
+            ("task step", "pons_task_step"),
+            ("task retry", "pons_task_retry"),
+            ("task land", "pons_task_land"),
+            ("task rm", "pons_task_remove"),
             ("issue new", "pons_issue_new"),
             ("issue list", "pons_issue_list"),
             ("issue show", "pons_issue_show"),

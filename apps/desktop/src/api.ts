@@ -661,7 +661,7 @@ export interface McpRegisterOutcome {
   code: number | null;
   output: string;
 }
-export type NotifyKind = "agent_finished" | "checks_failed" | "lane_ready" | "approval_needed" | "landed" | "queue_failed";
+export type NotifyKind = "agent_finished" | "checks_failed" | "lane_ready" | "approval_needed" | "landed" | "queue_failed" | "task_status";
 export interface NotifyKindSetting {
   kind: NotifyKind;
   enabled: boolean;

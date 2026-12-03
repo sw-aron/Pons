@@ -460,6 +460,14 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Change sets (lanes across repos) | `pons set new <name> -i <intent> --repo <r>... [--actor] [--thread] [--scope <glob>...] [--exclusive]`, `pons set attach <set> --repo <r> [--lane]`, `pons set detach <set> --repo <r>`, `pons set list`, `pons set rm <set>` | `pons_set_new`, `pons_set_attach`, `pons_set_detach`, `pons_set_list`, `pons_set_remove` |
 | Combined review of a set | `pons set status <set>` | `pons_set_status` |
 | Land a set (all or nothing) | `pons set land <set> [--no-publish]` | `pons_set_land` (`publish`) |
+| Create a root task | `pons task new <goal> [--lane L] [--step tester\|reviewer]... [--max-attempts N] [--max-agents N] [--scope G]...` | `pons_task_new` |
+| Split a task into sub-tasks (starts agents) | `pons task split <task> -g <goal>... [--coordinator [--step R]...] [--lane L] [--scope G]... [--agent A] [--model M] [--tier T]` | `pons_task_split` (`tasks: [{goal, coordinator, lane, scope, steps}]`) |
+| One task with its sub-tasks | `pons task status <task>` | `pons_task_status` |
+| Every task as a tree | `pons task tree` | `pons_tasks` |
+| Start the next task-level step, or mark done/failed | `pons task step <task> [role] [--done\|--fail why] [--note text]` | `pons_task_step` (`role`, `mark`, `note`) |
+| Retry a failed worker (attempt B) | `pons task retry <task> [--reason why]` | `pons_task_retry` |
+| Land a task as one unit | `pons task land <task> [--no-publish]` | `pons_task_land` |
+| Forget a task tree | `pons task rm <task> [--stop]` | `pons_task_remove` |
 | Serve MCP on stdio | `pons mcp` | n/a (it is the MCP server) |
 | Manage the daemon | `pons daemon install [--ponsd <path>]\|uninstall\|restart\|status` | `pons_daemon_install` (`ponsd`), `pons_daemon_uninstall`, `pons_daemon_restart`, `pons_daemon_status` |
 | Serve remote clients over HTTP | `pons daemon serve-remote [--listen <addr>] [--off] [--cf-team-domain --cf-aud] [--no-cf-access]` | `pons_daemon_serve_remote` |
@@ -580,7 +588,7 @@ Bind to localhost; the intended deployment is Cloudflare Tunnel to
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write). The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"; `{"type":"chat","event":"entry","repo","entry","ts"}` per main-chat transcript entry and `{"type":"chat","event":"status","repo","status","ts"}` when a turn starts or ends, for turns ponsd runs; see "Pons chat"), and a keep-alive comment every 15 s |
 
 HTTP status codes are for the transport (401 unauthenticated, 403 not
@@ -1029,6 +1037,136 @@ set and the second push fails, the first is already on its remote and is
 reported, not undone. Pull requests in PR mode merge independently on
 GitHub once their CI passes; Pons doesn't hold one back for another yet.
 Landing a member lane on its own with `pons land` is still allowed.
+
+## Tasks (#79)
+
+A **task** groups lanes that land together, recursively: `{ agent (with
+status), tasks[] }`. Every node is a task labelled by its goal. Depth is
+capped at three agent layers; the person is layer 0:
+
+1. **Root.** The main chat (or a person) owns a root task and does small,
+   self-contained work itself, in its own lane (`--lane`).
+2. **Root → workers.** Most tasks: the root splits the work into problems,
+   one worker lane (and agent) each.
+3. **Root → coordinators → workers.** For complex projects the root starts a
+   coordinator per big sub-task; the coordinator (an agent chat in its own
+   lane, #67) splits its sub-task across its own workers, runs its
+   task-level steps and lands its sub-task as one unit. "Coordinator" is the
+   name of the agent, shown in its chat; the node is still just a task.
+
+A small task is one lane with no extra steps; a big one gets **task-level
+steps** (`--step tester`, `--step reviewer`) that run on the combined
+result once all its sub-tasks are done. Step role names are shared with the
+per-lane agent queue (#80): `coder`, `tester`, `reviewer`. A `--tier` is
+recorded on sub-tasks, steps and their runs, not interpreted.
+
+**Agents come from the agent settings (#90).** Tasks start every agent
+through `agent_start_with` / the lane queue, so `resolve_agent` fills in
+the subscription, model and effort: workers resolve as role `worker`,
+coordinators as `coordinator`, step agents as their queue step role (which
+runs as a worker). `--agent` / `--model` on `split`, `step` and `retry`
+name them; omitted, the settings decide (and balance) per agent start. A
+task stores only what was named, so a retry is balanced afresh.
+
+**Stored** per repo in `~/.pons/tasks/<repo key>.json` (written under a
+lock, by rename): id (`t1`, `t2`, ...; `3` and `T3` resolve too), goal,
+parent, layer, kind (`root`, `coordinator`, `worker`), lane, agent, model,
+tier, scope, steps and step runs, combined lane, attempts (number, lane,
+run id, what the previous attempt's failure was), max attempts, soft agent
+cap, derived status/step/reason, a hand-set mark, the change set it landed
+through, created/updated times and who created it. Like change sets, the
+task commands run in the caller's process and send each repo request through
+`dispatch`.
+
+**Rules, enforced in `pons_api::tasks` for every surface** (CLI, MCP,
+remote):
+
+- Depth ≤ 3: only a root may have coordinators; coordinators have only
+  workers; workers (at layer 2 or 3) have no sub-tasks.
+- Who is asking comes from `$PONS_LANE` in an agent's tools' environment
+  (like #67's loop guard): no lane means a person or the main chat, who may
+  do anything the depth rules allow. A coordinator's own lane makes the
+  caller that coordinator: it may split only its own task, only into
+  workers, and manage (steps, retries, marks, landing, removing sub-tasks)
+  only its own subtree; it can't create root tasks. Any other lane of a task
+  (a worker's, an attempt's, the combined lane) is worker-level: no task
+  changes at all. A lane agent outside every task can't create or manage
+  tasks either. `pons agent start` / `pons_agent_start` is refused from a
+  worker's lane, and from a coordinator's (it starts workers with
+  `task split`, so the tree stays the record); other lanes are unaffected.
+- **Attempts:** a failed worker can be retried until it has used
+  `max_attempts` (default 2, `--max-attempts` on the root, inherited by the
+  tree). Attempt B is a fresh lane like the failed one (`<lane>-b`, same
+  goal and scope, from trunk; the engine has no lane-from-lane copy) with a
+  fresh agent whose prompt says this is attempt N and what failed (`--reason`,
+  else the recorded failure, the failed agent's last answer and its handoff
+  note). The failed lane is kept.
+- **Concurrency** is a soft cap only: `--max-agents` on the root (or
+  `$PONS_MAX_AGENTS`) makes `split`, `step` and `retry` warn when they'd push
+  the repo's running agents past it. Nothing is refused.
+
+**Statuses update themselves.** Every read (`status`, `tree`, and each
+command before it acts) re-derives every task, deepest first, from the
+facts: each lane's latest agent run (follow-up turns included), which lanes
+exist and whether they landed, and the children's statuses.
+
+| Status | Meaning |
+|---|---|
+| `planning` | nothing working yet (a root without a lane or sub-tasks; a coordinator still planning) |
+| `running` | an agent is working (`step`: `coder`, `tester`, `reviewer`) or its sub-tasks are (`step`: `subtasks`) |
+| `ready` | every sub-task is done and the next task-level step (`step`) can start |
+| `done` | done and waiting to land |
+| `failed` | the agent exited non-zero or was stopped, its lane is gone, a step failed, or a sub-task failed (`reason`; `can_retry`) |
+| `landed` | on trunk (landed through `task land`, or the lane landed on its own) |
+
+A worker follows its lane's latest run. A task with sub-tasks is running
+while any is running, planning or ready, failed when one failed (the reason
+names it and suggests `pons task retry`), then follows its steps in order.
+A root's own work in its lane counts as running until marked done:
+`pons task step <id> --done` (or `--fail <why>`; MCP `mark`) sets a mark
+that wins over derivation until the task changes again (a split or a new
+step clears it). Views add `attempt`, `can_retry`, `next_step`, `can_land`
+and the sub-tasks as `tasks`.
+
+**Events.** Repo snapshots for notifications include each task's id, goal,
+status, step, lane and parent, so a change of status or step becomes a
+`task_status` notification ("Task t2 done", "Task t1 ready for its tester")
+for the desktop sidebar (#81), `/v1/events`, and waking the main chat (#65);
+a new task only records. The chat's own `pons_task_*` calls count as
+self-caused.
+
+**Task-level steps.** `pons task step <id> [role]` starts the next step
+(or the named one) once every sub-task is done. The first step of a task
+with sub-tasks makes its **combined lane** `<id>-combined`: every result
+lane (each sub-task's combined lane if it has one, else its lanes,
+recursively) is synced onto trunk, then each added or modified file is
+copied in and each deleted one removed. Two lanes changing the same file
+differently is refused (reconcile them, or split the work by path with
+scopes). Step agents (`tester`, `reviewer`) then run in that lane with a
+prompt naming the sub-tasks; they may fix things there, and they're
+worker-level. A step is started as the next agent in its lane's agent queue
+(#80, `agent_start_queued` with the step's role), so the run records its
+role and joins the lane's agent chat; the lane is idle when a step starts
+(the task isn't running), and if other agents wait in the lane's queue or
+it is paused, the step is refused rather than left queued behind them. A step's run exiting 0 completes it; a person or the chat
+records a verdict with `--fail`. A task without sub-tasks runs its steps in
+its own lane.
+
+**Landing a task** lands its result as one unit through a change set
+(`task-<id>-<hex>`, reused if a previous attempt left it open): the
+combined lane if a step made one, else every open result lane (the root's
+own lane included), all or nothing, with `pons set land`'s preparation,
+`Pons-Set` trailers, rollback and PR-mode publishing. Refused unless the
+task is `done` or `ready`. After a combined landing the sub-task lanes are
+removed (their work is on trunk); every task in the subtree is marked
+landed. `pons task rm` forgets a subtree (lanes and landings kept; `--stop`
+stops its running agents first).
+
+**Not here** (separate issues): the sidebar UI (#81) and how the main chat
+sizes and splits work (#82); the coordinator and step prompts here are
+minimal. Retrying a failed coordinator or step is done by starting the step
+again or splitting anew; `retry` is for workers. A sub-task retried after
+its parent's combined lane exists isn't recombined automatically.
 
 ## Agent runs and cost (M5)
 
@@ -1661,7 +1799,9 @@ way CI results wake an agent.
   lane_ready; `pons_sync` → checks_failed, lane_ready, approval_needed;
   `pons_snapshot`, `pons_undo`, edit tools on a file under `<lanes
   dir>/<lane>/` → lane_ready, approval_needed; `pons_agent_stop` →
-  agent_finished. An agent the chat *started* finishing is not self-caused:
+  agent_finished; `pons_task_new`, `pons_task_split`, `pons_task_step`,
+  `pons_task_retry`, `pons_task_land`, `pons_task_remove` → task_status,
+  landed, agent_finished (any lane). An agent the chat *started* finishing is not self-caused:
   waking the chat for it is the point.
 - **No loops.** Because the chat's own effects are filtered, a turn started by
   events can't wake the chat with events it caused. As a backstop, after 20
@@ -2418,6 +2558,7 @@ app:
 | `approval_needed` | a lane's change touches protected paths without an approval of this version |
 | `landed` | a lane's change landed on trunk |
 | `queue_failed` | the landing queue couldn't land a lane (with the reason) |
+| `task_status` | a task's status or step changed (done, failed, ready for its next step, landed; see [Tasks](#tasks-79)) |
 
 **Derived by polling, not pushed.** Agents, checks and queue runs live in
 other processes, so there is no single place that sees these events happen.
@@ -2673,3 +2814,4 @@ browser.
 | 2026-12-02 | Agent settings (#90): settings list what's available (subscriptions claude/codex, roles, models, defaults, limits) and the orchestrator and coordinators choose model and effort per agent; tiers were dropped for optional presets. One resolver (`pons_api::resolve_agent`) behind every agent start validates and fills defaults, and balances unnamed starts (missing CLI, recent usage-limit failure, `max_concurrent`, then least busy). The soft cap and per-subscription limits never refuse a start. `~/.pons/agents.toml` with a per-repo `.pons/agents.toml` layered over built-in defaults; changes are maintainer-only remotely. Effort maps to Claude Code's `--effort` and Codex's `model_reasoning_effort`. |
 | 2026-12-02 | Git accounts (#97): non-secret fields in `~/.pons/accounts.toml`, tokens in the keychain via the broker's backend, a repo's account as `account` in its `.pons/config.toml` (unset: the default; `system`: global setup). Credentials are per invocation only: a `-c credential.helper` that reads the token from the child's env, `GIT_SSH_COMMAND` for SSH keys, `GH_TOKEN` for gh; never git config. Push permission is checked through the GitHub API before pushing (5-minute cache). Device-flow sign-in needs a configured OAuth client id: Pons doesn't borrow the GitHub CLI's, and offers `import-gh` and token paste meanwhile. `ureq` moves into `pons-core` (already in the lockfile for ponsd). |
 | 2026-12-02 | Per-lane agent queue (#80): queued agents are a per-lane file next to the agent runs, moved along by the #67 agent worker and by every read of the lane's chat or queue, not by the daemon, so it works without `ponsd`. Pending follow-up messages for the running step run before the next queued agent (they're part of the step). A failed step pauses the queue by default (`--continue-on-failure` per step opts out) and reuses `agent_finished` (title "Agent failed", body says the queue paused) rather than a new notification kind, so the main chat's existing event switches cover it. Role and tier are free-form strings recorded on the run; tier is only recorded (agent settings presets, #90, pick models). With #90 there is one `role`: an agent settings role (orchestrator, coordinator, worker) is resolved as such, any other word is a queue step role that runs as a worker. A queued agent's subscription, model and effort are resolved by `resolve_agent` when it's queued, not when it starts, and kept on the queue item, so the agent that will run is known while it waits (remote permission checks for queue, unqueue and resume see it); balancing therefore uses the load at queue time. |
+| 2026-12-02 | Tasks (#79): a per-repo task tree in `~/.pons/tasks/<repo key>.json`, at most three agent layers (root → workers, or root → coordinators → workers; no "lead" naming, every node is a task labelled by its goal), with the rules enforced in pons-api from the caller's `$PONS_LANE` (workers can't create tasks or start agents; coordinators split only their own task into workers). Statuses are derived on every read from lanes, agent runs and children and stored, so the notification watcher reports changes as a new `task_status` kind. Task-level steps run in a combined lane made by syncing the sub-task lanes and copying their changed files (same-file edits refused), since the engine can't merge lanes; landing goes through a change set (the combined lane, else every sub-task lane in the same repo together), reusing `set_land`'s all-or-nothing landing. Attempt B is a fresh lane from trunk with the failure in its prompt. Tasks are pons-api functions and remote ops like change sets (they start agents in the caller's process), not `Request`s. |

@@ -38,16 +38,20 @@ pub enum NotifyKind {
     Landed,
     /// The landing queue couldn't land a lane.
     QueueFailed,
+    /// A task's status changed (`pons task`, #79): an agent or sub-task
+    /// finished or failed, a step became ready, the task landed.
+    TaskStatus,
 }
 
 impl NotifyKind {
-    pub const ALL: [NotifyKind; 6] = [
+    pub const ALL: [NotifyKind; 7] = [
         NotifyKind::AgentFinished,
         NotifyKind::ChecksFailed,
         NotifyKind::LaneReady,
         NotifyKind::ApprovalNeeded,
         NotifyKind::Landed,
         NotifyKind::QueueFailed,
+        NotifyKind::TaskStatus,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -58,6 +62,7 @@ impl NotifyKind {
             NotifyKind::ApprovalNeeded => "approval_needed",
             NotifyKind::Landed => "landed",
             NotifyKind::QueueFailed => "queue_failed",
+            NotifyKind::TaskStatus => "task_status",
         }
     }
 
@@ -70,6 +75,9 @@ impl NotifyKind {
             NotifyKind::ApprovalNeeded => "A lane touches protected paths and needs your approval",
             NotifyKind::Landed => "A lane landed on trunk",
             NotifyKind::QueueFailed => "The landing queue couldn't land a lane",
+            NotifyKind::TaskStatus => {
+                "A task's status changed (done, failed, ready for its next step, landed)"
+            }
         }
     }
 }
@@ -269,6 +277,22 @@ pub struct LandingState {
     pub intent: String,
 }
 
+/// What notifications care about in one task (`pons task`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskState {
+    pub id: String,
+    pub goal: String,
+    /// "planning", "running", "ready", "done", "failed" or "landed".
+    pub status: String,
+    /// The step running or next ("coder", "tester", "reviewer", "subtasks").
+    #[serde(default)]
+    pub step: Option<String>,
+    #[serde(default)]
+    pub lane: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
 /// One repo's state, as far as notifications are concerned.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RepoSnapshot {
@@ -282,6 +306,9 @@ pub struct RepoSnapshot {
     pub queue_failures: Vec<QueueFailure>,
     /// Recent landings, newest first.
     pub landings: Vec<LandingState>,
+    /// Tasks with their derived status.
+    #[serde(default)]
+    pub tasks: Vec<TaskState>,
 }
 
 /// Something worth telling a person.
@@ -480,6 +507,30 @@ pub fn derive(prev: &RepoSnapshot, next: &RepoSnapshot) -> Vec<Notification> {
             landing.intent.lines().next().unwrap_or("").to_owned(),
         ));
     }
+
+    // Tasks: a status (or step) that changed. New tasks only record.
+    let prev_tasks: HashMap<&str, &TaskState> =
+        prev.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    for task in &next.tasks {
+        let Some(before) = prev_tasks.get(task.id.as_str()) else {
+            continue;
+        };
+        if before.status == task.status && before.step == task.step {
+            continue;
+        }
+        let what = match (task.status.as_str(), task.step.as_deref()) {
+            ("running", Some("subtasks")) => "sub-tasks running".to_owned(),
+            ("running", Some(step)) => format!("{step} running"),
+            ("ready", Some(step)) => format!("ready for its {step}"),
+            (status, _) => status.to_owned(),
+        };
+        out.push(make(
+            NotifyKind::TaskStatus,
+            task.lane.as_deref(),
+            format!("Task {} {what}", task.id),
+            task.goal.lines().next().unwrap_or("").to_owned(),
+        ));
+    }
     out
 }
 
@@ -501,6 +552,7 @@ pub fn sample(kind: NotifyKind) -> Notification {
         ),
         NotifyKind::Landed => ("Landed fix-login", "Fix the login redirect"),
         NotifyKind::QueueFailed => ("Queue couldn't land fix-login", "conflict in src/login.rs"),
+        NotifyKind::TaskStatus => ("Task t2 done", "Fix the login redirect"),
     };
     Notification {
         kind,
@@ -713,13 +765,43 @@ mod tests {
     }
 
     #[test]
+    fn task_status_changes_are_reported_once() {
+        let task = |status: &str, step: Option<&str>| TaskState {
+            id: "t2".into(),
+            goal: "Fix login".into(),
+            status: status.into(),
+            step: step.map(str::to_owned),
+            lane: Some("t2".into()),
+            parent: Some("t1".into()),
+        };
+        let mut prev = snap(vec![]);
+        let mut next = snap(vec![]);
+        // A new task only records.
+        next.tasks = vec![task("running", Some("coder"))];
+        assert!(derive(&prev, &next).is_empty());
+        prev.tasks = next.tasks.clone();
+        assert!(derive(&prev, &next).is_empty());
+        next.tasks = vec![task("done", None)];
+        let n = derive(&prev, &next);
+        assert_eq!(kinds(&n), [NotifyKind::TaskStatus]);
+        assert_eq!(n[0].title, "Task t2 done");
+        assert_eq!(n[0].lane.as_deref(), Some("t2"));
+        prev.tasks = vec![task("running", Some("subtasks"))];
+        next.tasks = vec![task("ready", Some("tester"))];
+        assert_eq!(
+            derive(&prev, &next)[0].title,
+            "Task t2 ready for its tester"
+        );
+    }
+
+    #[test]
     fn settings_filter_and_parse() {
         let mut s = NotifySettings::default();
         assert!(NotifyKind::ALL.iter().all(|k| s.enabled(*k)));
         s.set(NotifyKind::Landed, false);
         let all: Vec<_> = NotifyKind::ALL.iter().map(|k| sample(*k)).collect();
         let kept = s.filter(all);
-        assert_eq!(kept.len(), 5);
+        assert_eq!(kept.len(), NotifyKind::ALL.len() - 1);
         assert!(kept.iter().all(|n| n.kind != NotifyKind::Landed));
         assert_eq!(
             "lane-ready".parse::<NotifyKind>().unwrap(),

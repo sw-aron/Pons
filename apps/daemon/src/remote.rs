@@ -13,8 +13,10 @@
 //!   `agent_queue` and `agent_unqueue` (#80), the change-set ops
 //!   `sets`, `set_status`, `set_land`, and the lane-preview ops `previews`,
 //!   `preview_status`, `preview_logs`, `preview_start`, `preview_stop`,
-//!   and the git-account ops `accounts` (read), `account_default` and
-//!   `account_remove` (owner, like secrets; never tokens; #97));
+//!   the git-account ops `accounts` (read), `account_default` and
+//!   `account_remove` (owner, like secrets; never tokens; #97), and the task
+//!   ops (#79) `tasks`, `task_status`, `task_new`, `task_split`,
+//!   `task_step`, `task_retry`, `task_land`, `task_rm`);
 //!   reply `{"result"}` or `{"error"}`.
 //! - `GET /v1/events`: Server-Sent Events, one `data:` line per event.
 //! - `GET /v1/whoami`: the calling token, principal, role and scope.
@@ -425,6 +427,21 @@ impl Remote {
                 return error(StatusCode::FORBIDDEN, &why);
             }
         }
+        // Task ops that start agents need what starting those agents needs
+        // (their kind and scope); removing with `stop` stops agents.
+        if let Some(root) = root.as_deref()
+            && let Some((agent, scope)) = task_agent_start(root, name, &args)
+            && let Err(why) =
+                pons_core::permissions::agent_start_allowed(decision.effective, &agent, &scope)
+        {
+            return error(StatusCode::FORBIDDEN, &why);
+        }
+        if name == "task_rm"
+            && args.get("stop").and_then(Value::as_bool) == Some(true)
+            && let Err(response) = authorize(caller, root.as_deref(), Action::AgentStart)
+        {
+            return response;
+        }
         let mut args = args;
         if name == "agent_start" {
             // Resolve the subscription first (agent settings may pick it),
@@ -530,7 +547,18 @@ impl Remote {
                 return error(StatusCode::FORBIDDEN, &why);
             }
         }
-        let args = if name == "agent_send" {
+        let args = if name.starts_with("task_") {
+            // The actor is the authenticated caller, unless it relays an agent.
+            let mut args = args;
+            let mut actor = args
+                .get("actor")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            caller.human_unless_agent(&mut actor);
+            args["actor"] = actor.into();
+            args
+        } else if name == "agent_send" {
             // The sender is the authenticated caller, unless it relays an agent.
             let mut args = args;
             let mut from = args
@@ -603,10 +631,15 @@ fn registered(path: &Path) -> Result<PathBuf, HttpResponse> {
 fn op_action(name: &str) -> Option<Action> {
     match name {
         "repos" | "agents" | "agent_log" | "agent_chat_log" | "agent_queue" | "sets"
-        | "set_status" | "previews" | "preview_status" | "preview_logs" | "agent_options" => {
-            Some(Action::Read)
-        }
+        | "set_status" | "previews" | "preview_status" | "preview_logs" | "agent_options"
+        | "tasks" | "task_status" => Some(Action::Read),
         "agent_start" | "agent_stop" | "agent_send" | "agent_unqueue" => Some(Action::AgentStart),
+        // Creating a root task makes at most a lane; splitting, steps and
+        // retries start agents; landing a task lands; forgetting one is a
+        // write (stopping its agents is checked separately).
+        "task_new" | "task_rm" => Some(Action::Write),
+        "task_split" | "task_step" | "task_retry" => Some(Action::AgentStart),
+        "task_land" => Some(Action::Land),
         // A preview runs the lane's code (and any command) in a shell, so
         // starting one is a maintainer action like running checks; stopping
         // one only ends a process.
@@ -780,6 +813,55 @@ struct AgentConfigArgs {
 }
 
 #[derive(Deserialize)]
+struct RepoArgs {
+    repo: PathBuf,
+}
+
+/// A task op's arguments: the repo, the task, who is asking (`actor`, set
+/// to the authenticated caller; `from_lane` when relaying a lane agent,
+/// which only narrows what's allowed), and the op's own fields in `rest`.
+#[derive(Deserialize)]
+struct TaskOpArgs {
+    repo: PathBuf,
+    task: String,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    from_lane: Option<String>,
+    #[serde(flatten)]
+    rest: Value,
+}
+
+impl TaskOpArgs {
+    fn caller(&self) -> pons_api::TaskCaller {
+        pons_api::TaskCaller {
+            actor: self.actor.clone().filter(|a| !a.is_empty()),
+            from_lane: self.from_lane.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskNewArgs {
+    repo: PathBuf,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    from_lane: Option<String>,
+    #[serde(flatten)]
+    options: pons_api::TaskNewOptions,
+}
+
+impl TaskNewArgs {
+    fn caller(&self) -> pons_api::TaskCaller {
+        pons_api::TaskCaller {
+            actor: self.actor.clone().filter(|a| !a.is_empty()),
+            from_lane: self.from_lane.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct PreviewStartArgs {
     repo: PathBuf,
     lane: String,
@@ -787,6 +869,100 @@ struct PreviewStartArgs {
     command: Option<String>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+}
+
+/// For a task op that starts agents: the agent kind and the scope its
+/// lanes get (empty: unrestricted), for `agent_start_allowed`. Marking a
+/// task (`task_step` with `mark`) starts nothing.
+fn task_agent_start(root: &Path, name: &str, args: &Value) -> Option<(String, Vec<String>)> {
+    let strings = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(|s| serde_json::from_value(s.clone()).ok())
+            .unwrap_or_default()
+    };
+    let task = args.get("task").and_then(Value::as_str).unwrap_or_default();
+    let stored = pons_api::task_get(root, task).ok();
+    let named = args
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| stored.as_ref().and_then(|t| t.agent.clone()))
+        .filter(|a| !a.trim().is_empty());
+    // No agent named: the agent settings (#90) pick it, as the task op will,
+    // for each role it starts (a split may start coordinators and workers).
+    let agent = named.unwrap_or_else(|| {
+        let model = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| stored.as_ref().and_then(|t| t.model.clone()));
+        let retrying_coordinator = name == "task_retry"
+            && stored
+                .as_ref()
+                .is_some_and(|t| t.kind == pons_api::TaskKind::Coordinator);
+        let mut roles = vec![if retrying_coordinator {
+            "coordinator"
+        } else {
+            "worker"
+        }];
+        if name == "task_split"
+            && args
+                .get("tasks")
+                .and_then(Value::as_array)
+                .is_some_and(|t| t.iter().any(|s| s.get("coordinator") == Some(&json!(true))))
+        {
+            roles.push("coordinator");
+        }
+        let picked: Vec<String> = roles
+            .into_iter()
+            .map(|role| {
+                let request = pons_api::AgentRequest {
+                    subscription: None,
+                    model: model.clone(),
+                    effort: None,
+                    preset: None,
+                    role: Some(role.to_owned()),
+                };
+                // Unresolvable: no agent a contributor may start.
+                pons_api::resolve_agent(Some(root), &request)
+                    .map(|c| c.subscription)
+                    .unwrap_or_default()
+            })
+            .collect();
+        picked
+            .iter()
+            .find(|a| a.as_str() != "claude")
+            .cloned()
+            .unwrap_or_else(|| "claude".to_owned())
+    });
+    let task_scope = stored.map(|t| t.scope).unwrap_or_default();
+    match name {
+        "task_split" => {
+            // The widest sub-task decides: one without its own scope gets
+            // the parent's.
+            let mut scope = Vec::new();
+            for sub in args
+                .get("tasks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let own = strings(sub.get("scope"));
+                let effective = if own.is_empty() {
+                    task_scope.clone()
+                } else {
+                    own
+                };
+                if effective.is_empty() {
+                    return Some((agent, Vec::new()));
+                }
+                scope.extend(effective);
+            }
+            Some((agent, scope))
+        }
+        "task_retry" => Some((agent, task_scope)),
+        "task_step" if args.get("mark").is_none_or(Value::is_null) => Some((agent, task_scope)),
+        _ => None,
+    }
 }
 
 fn args<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, HttpResponse> {
@@ -963,6 +1139,77 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
             };
             to_json(pons_api::agent_start_queued(&root, &options).await)
         }
+        "tasks" => {
+            let a: RepoArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            to_json(pons_api::task_tree(&root).await)
+        }
+        "task_status" => {
+            let a: TaskOpArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            to_json(pons_api::task_status(&root, &a.task).await)
+        }
+        "task_new" => {
+            let a: TaskNewArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let options = pons_api::TaskNewOptions {
+                caller: a.caller(),
+                ..a.options
+            };
+            to_json(pons_api::task_new(&root, &options).await)
+        }
+        "task_split" => {
+            let a: TaskOpArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let options: pons_api::TaskSplitOptions = args(a.rest.clone())?;
+            let options = pons_api::TaskSplitOptions {
+                caller: a.caller(),
+                ..options
+            };
+            to_json(pons_api::task_split(&root, &a.task, &options).await)
+        }
+        "task_step" => {
+            let a: TaskOpArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let options: pons_api::TaskStepOptions = args(a.rest.clone())?;
+            let options = pons_api::TaskStepOptions {
+                caller: a.caller(),
+                ..options
+            };
+            to_json(pons_api::task_step(&root, &a.task, &options).await)
+        }
+        "task_retry" => {
+            let a: TaskOpArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let options: pons_api::TaskRetryOptions = args(a.rest.clone())?;
+            let options = pons_api::TaskRetryOptions {
+                caller: a.caller(),
+                ..options
+            };
+            to_json(pons_api::task_retry(&root, &a.task, &options).await)
+        }
+        "task_land" => {
+            let a: TaskOpArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let options = pons_api::TaskLandOptions {
+                publish: a
+                    .rest
+                    .get("publish")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                caller: a.caller(),
+            };
+            to_json(pons_api::task_land(&root, &a.task, &options).await)
+        }
+        "task_rm" => {
+            let a: TaskOpArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let options = pons_api::TaskRemoveOptions {
+                stop: a.rest.get("stop").and_then(Value::as_bool).unwrap_or(false),
+                caller: a.caller(),
+            };
+            to_json(pons_api::task_rm(&root, &a.task, &options).await)
+        }
         "agent_start" => {
             let a: AgentStartArgs = args(value)?;
             let root = registered(&a.repo)?;
@@ -1074,6 +1321,14 @@ mod tests {
         assert_eq!(op_action("agent_options"), Some(Action::Read));
         assert_eq!(op_action("agent_config_set"), Some(Action::Land));
         assert_eq!(op_action("agent_config_unset"), Some(Action::Land));
+        assert_eq!(op_action("tasks"), Some(Action::Read));
+        assert_eq!(op_action("task_status"), Some(Action::Read));
+        assert_eq!(op_action("task_new"), Some(Action::Write));
+        assert_eq!(op_action("task_split"), Some(Action::AgentStart));
+        assert_eq!(op_action("task_step"), Some(Action::AgentStart));
+        assert_eq!(op_action("task_retry"), Some(Action::AgentStart));
+        assert_eq!(op_action("task_land"), Some(Action::Land));
+        assert_eq!(op_action("task_rm"), Some(Action::Write));
         assert_eq!(op_action("rm_rf"), None);
         assert_eq!(op_action("accounts"), Some(Action::Read));
         assert_eq!(op_action("account_remove"), Some(Action::Secrets));

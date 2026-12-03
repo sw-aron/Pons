@@ -525,6 +525,95 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
         .await;
     assert_eq!(status, 200, "reading the set is fine: {body}");
 
+    // Tasks (#79): reading needs read; creating a root task is a write;
+    // splitting starts agents (unscoped needs more than a contributor);
+    // landing a task lands.
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/tasks",
+            &viewer,
+            Some(&jwt),
+            Some(&json!({ "repo": root })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/task_new",
+            &viewer,
+            Some(&jwt),
+            Some(&json!({ "repo": root, "goal": "viewer's tree" })),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("needs contributor"),
+        "{body}"
+    );
+    let (status, created) = c
+        .http(
+            "POST",
+            "/v1/op/task_new",
+            &contrib,
+            Some(&jwt),
+            Some(&json!({ "repo": root, "goal": "contributor's tree" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let task = created["result"]["id"].as_str().unwrap().to_owned();
+    // Recorded as the token, not a claimed actor.
+    assert_eq!(
+        created["result"]["created_by"], "human:contrib",
+        "{created}"
+    );
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/task_split",
+            &contrib,
+            Some(&jwt),
+            Some(&json!({ "repo": root, "task": task, "tasks": [{ "goal": "unscoped work" }] })),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("scoped"), "{body}");
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/task_land",
+            &contrib,
+            Some(&jwt),
+            Some(&json!({ "repo": root, "task": task })),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/task_new",
+            &maint,
+            Some(&jwt),
+            Some(&json!({ "repo": other, "goal": "not here" })),
+        )
+        .await;
+    assert_eq!(status, 403, "a per-repo viewer can't create tasks: {body}");
+    let (status, body) = c
+        .http(
+            "POST",
+            "/v1/op/task_status",
+            &viewer,
+            Some(&jwt),
+            Some(&json!({ "repo": root, "task": task })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["status"], "planning", "{body}");
+
     // Owner approves, recorded as the token's name.
     let (status, lane) = c.rpc(&owner, None, &root, "lane_new", lane_new("o1")).await;
     assert_eq!(status, 200, "{lane}");
