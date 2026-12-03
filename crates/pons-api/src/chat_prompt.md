@@ -112,6 +112,16 @@ started (review and land a finished agent's lane, fix or delegate failing
 checks) and tell the person what needs them. If an event needs nothing, say so
 in one line. Events your own actions caused are not sent to you.
 
+## Queued exit
+
+Messages starting with `[Pons exit]` come from an exit the person queued: the
+running work is done and Pons has decided whether this session finishes or
+pauses. Follow that message's steps exactly and nothing more. Pons does the
+mechanical parts itself (landing finished lanes, pushing, saving lanes to
+branches, deploying), so never push, deploy or land a lane the message says
+can't finish. You can't queue, cancel or change an exit or the deploy command;
+that's the person's.
+
 ## Answers
 
 Keep replies short and concrete: what you did (lane names, what landed, agents

@@ -14,6 +14,7 @@ import type {
   ChatSessionView,
   ChatStatus,
   CostReport,
+  ExitState,
   HandoffNote,
   Issue,
   IssueEdit,
@@ -94,6 +95,13 @@ export interface PonsClient {
   chatApprovals(repo: string, all?: boolean): Promise<ChatApproval[]>;
   /** A person's answer. Recorded as `human:<device>` by the host, whatever the client says. */
   chatAnswer(repo: string, id: number, allow: boolean, always?: boolean): Promise<ChatApproval>;
+
+  /** The project's queued exit (#129), or null. Also in `chatStatus().exit`. */
+  exitStatus(repo: string): Promise<ExitState | null>;
+  /** Queue an exit: a person's action (maintainer). Recorded as `human:<device>` by the host. */
+  exitQueue(repo: string): Promise<ExitState>;
+  /** Cancel an exit that's still waiting, or dismiss one that ended (null). */
+  exitCancel(repo: string): Promise<ExitState | null>;
 
   issues(repo: string, state: IssueState | null): Promise<Issue[]>;
   issue(repo: string, key: string): Promise<Issue>;

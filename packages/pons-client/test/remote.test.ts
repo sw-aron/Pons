@@ -44,6 +44,22 @@ test("chatOpen falls back to chat_log on a host without chat_open", async () => 
   assert.equal(JSON.parse(String(calls[1].init.body)).method, "chat_log");
 });
 
+test("queued exits (#129) are requests: exit_queue, exit_cancel, exit_status", async () => {
+  const { f, calls } = fakeFetch(() => ({ status: 200, body: { id: 1, result: null } }));
+  const c = remoteClient("https://h.example", "pons_t", { fetch: f });
+  await c.exitQueue("/r");
+  await c.exitCancel("/r");
+  await c.exitStatus("/r");
+  assert.deepEqual(
+    calls.map((call) => [call.url, JSON.parse(String(call.init.body))]),
+    [
+      ["https://h.example/v1/rpc", { id: 1, repo: "/r", method: "exit_queue", params: {} }],
+      ["https://h.example/v1/rpc", { id: 2, repo: "/r", method: "exit_cancel" }],
+      ["https://h.example/v1/rpc", { id: 3, repo: "/r", method: "exit_status" }],
+    ],
+  );
+});
+
 test("whoami reads the plain reply; errors carry the status", async () => {
   const { f } = fakeFetch((url) =>
     url.endsWith("/v1/whoami")

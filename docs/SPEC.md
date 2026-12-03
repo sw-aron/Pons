@@ -1757,8 +1757,9 @@ tracked from the stream into `session_lanes` (the chat's thread is the same
 for every session, and agent lanes carry the agent's thread, so provenance
 alone can't tell). `sessions` lists archived sessions and the current one;
 `show <id>` returns one with its transcript; `delete <id>` removes an archived
-one (the current one is refused). The issue's later pause/finish/continue
-model and a repo-wide `pons handoff` are not built yet.
+one (the current one is refused). Finishing and pausing a whole session
+when agents are done is a queued exit (#129, below); a repo-wide
+`pons handoff` is not built yet.
 
 **Briefing.** The first turn of a fresh session (not a settle turn) starts
 with a briefing built from Pons state instead of the old transcript: the last
@@ -1794,6 +1795,107 @@ person's call. A remote sender is recorded as `human:<principal>`
 whatever `from` claims, unless it claims an `agent:`.
 `chat_events` is `read` with no fields; changing it is `agent-start` plus the
 same maintainer check (events start turns).
+
+### Queued exit (#129)
+
+While agents run, the person can **queue an exit** for a repo (`pons exit
+queue`, `pons_exit_queue`, the desktop's project row and menu, the phone's
+project and chat screens). When the running work settles, the repo wraps up
+on its own, modeled on the owner's finish and pause routines. `ponsd` drives
+it (an exit watcher looks at every registered repo with an active exit every
+3 s, `PONS_EXIT_INTERVAL_MS`); without the daemon an exit stays queued.
+
+- **Waiting.** The exit waits while any lane agent runs, a lane's agent
+  queue has agents waiting, follow-up messages wait for a lane agent, the
+  main chat runs a turn or has queued messages, or an approval waits for a
+  person (agents never answer approvals; they still go to the person, and
+  the exit shows "1 approval waiting for you"). Then everything must stay
+  settled for 20 s (`PONS_EXIT_SETTLE_MS`) so an agent's `agent_finished`
+  event can still wake the chat (#65) and its follow-up start.
+- **Deciding.** Pons decides from facts, not the chat. Each open lane is
+  *ready* (an agent made it, it has changes, nothing is wrong), *blocked*
+  (its latest agent run failed, its agent queue is paused, or it conflicts
+  with trunk) or *kept* (no changes, or a person's lane with no agent run:
+  never touched). No blocked lane → **finish**; any → **pause**.
+- **Finish.** Pons tests and lands each ready lane, oldest first
+  (`land_tested`: sync, checks, land; landing closes its issue) and removes
+  it. A lane that fails its checks, conflicts, or needs an approval
+  (protected paths, secrets) turns the finish into a pause. Then the main
+  chat gets one wrap-up message (`[Pons exit] Queued exit: finish …`, from
+  `crates/pons-api/src/exit_prompt.md`): update the docs the landed work
+  affects in a lane of its own and land it, remove stray temp files and
+  empty lanes, close or comment on the issues the work addressed, and a
+  short report. After its turn Pons pushes trunk (skipped with a reason
+  when there's no remote, under local authority, or in PR mode, where
+  landings go out as pull requests) and runs the repo's **deploy command**
+  if one is set (else "skipped: no deploy command is set").
+- **Pause.** The main chat's wrap-up message (`… Queued exit: pause …`)
+  lists the reasons and the unfinished lanes: write the handoff first (a
+  `pons_note` per lane: done, next, gotchas, the checks' real status, never
+  calling a failing or unrun check passing), comment on the lanes' issues,
+  report. Then Pons saves each unfinished lane with changes to
+  `pons/wip/<lane>` on the remote (`pons push --lane`, `Request::PushLane`):
+  never trunk and never a force push. When that branch already exists and
+  the lane's commit doesn't descend from it (a lane's change is rewritten on
+  every snapshot), Pons pushes a checkpoint commit with the lane's files on
+  top of the branch's tip, so the branch only moves forward. Nothing lands
+  and nothing deploys.
+- **Mechanical steps run in Pons** (testing, landing, removing landed
+  lanes, pushing, saving lanes, deploying); the chat does what needs
+  judgment (docs, issues, handoff notes, the report). Git account tokens
+  stay with Pons's own git processes. The deploy command runs as `sh -c` in
+  the main checkout, in its own process group, output in
+  `exit-deploy.log` next to `exit.json`, killed after 30 min
+  (`PONS_EXIT_DEPLOY_TIMEOUT_SECS`); a failing deploy fails the exit.
+  While an exit is finishing or pausing, the notifications it causes
+  (landings, checks) don't wake the chat as events, and during the wrap-up
+  turn the chat may use `pons_issue_comment`, `pons_issue_close` and
+  `pons_lane_rm` without asking (`EXIT_WRAP_UP_TOOLS`); everything else asks
+  as usual.
+- **States** (`ExitState`, `exit.json` in the chat's directory, under
+  `exit.lock`): `queued` → `waiting` (`waiting_for` says what) →
+  `finishing` | `pausing` (`stage`: `land` → `wrap_up` → `publish`) →
+  `done` (`outcome`: `finish` or `pause`) | `failed` (`error`; what was done
+  stays done). `cancel` turns a queued or waiting exit into `cancelled`;
+  once it's finishing or pausing it can't be cancelled (stopping the chat's
+  turn cuts the wrap-up short: Pons still pushes or saves, skips the deploy
+  and records the exit as failed). `cancel` on an ended exit dismisses it.
+  Each lane's fate (`ready`, `blocked`, `landed`, `saved`, `kept`, with a
+  detail), the chat's report, the push and deploy results and a one-line
+  summary are kept; the summary is also a notice in the chat.
+- **Who.** Only a person queues or cancels an exit and sets the deploy
+  command: `pons_exit_queue`, `pons_exit_cancel` and `pons_deploy` are in
+  `PONS_NEVER` and the chat's `SELF_TOOLS` (denied in its settings, refused
+  by `pons mcp` inside runs), and `exit_queue` refuses an `agent:` sender.
+  Remotely `exit_queue` and `exit_cancel` are `land` (maintainer) and
+  `exit_queue` also needs what talking to the chat needs (it starts a
+  turn); the sender is recorded as `human:<principal>`. `exit_status` is
+  `read`. The deploy command (`Request::Deploy`, `deploy` in
+  `.pons/config.toml`, never committed) is a setting (owner); `push_lane` is
+  `publish` (maintainer).
+- **API.** Requests (handled with the chat requests, outside the repo's
+  owner thread): `exit_queue {from?}` → `ExitState`, `exit_cancel` →
+  `ExitState | null`, `exit_status` → `ExitState | null`; `ChatStatus.exit`
+  carries it too, so the desktop sidebar and the phone get it from the
+  status they already poll. `ponsd` emits `{"type": "exit", repo, exit}` on
+  `/v1/events` whenever it changes. `deploy {set?, clear?}` →
+  `{command}`; `push_lane {lane}` → `{lane, remote, branch, commit_id,
+  pushed, checkpoint}`. CLI: `pons exit queue|cancel|status`, `pons deploy
+  [--set CMD | --clear]`, `pons push --lane <lane>`. MCP: the same as
+  `pons_exit_queue`, `pons_exit_cancel`, `pons_exit_status`, `pons_deploy`,
+  `pons_push lane=`.
+- **App.** The project view shows a row under the top bar: "N agents
+  running · Queue exit" (filled), then the exit's state with Cancel exit
+  (text) while it waits, then Finished / Paused / Exit failed with Details
+  and Dismiss. The sidebar's project row says "exit queued", "finishing",
+  "pausing", "finished", "paused" or "exit failed". The project menu has
+  Queue exit… (after a confirmDialog) and Deploy command… (an inline editor
+  under the top bar; there's no per-repo settings page). The wrap-up
+  message shows in the chat as a "Queued exit" card with the instructions
+  folded. Phone: the same row as a card on the project screen and a strip
+  at the top of the main chat (Queue exit after a confirmation, Cancel
+  exit, Dismiss), from `chatStatus().exit` and the `exit_*` requests over
+  `/v1/rpc`.
 
 ### Lane agent chats (#67)
 
@@ -3276,3 +3378,4 @@ because it needs the Rust engine in-process; the phone never runs it.
 | 2026-12-02 | Tests never start real agent CLIs (#111): the guard lives in Pons itself, not only in test helpers. With `PONS_TEST_FORBID_REAL_AGENTS` set, every agent spawn (lane agents, the main chat, live chat, `ask`) and detection refuse a resolved `claude`/`codex` whose real path isn't under the temp dir or a `PONS_TEST_AGENT_ROOTS` directory, so a test that forgets its own fake fails loudly instead of spending a real run. A dev-only `pons-testkit` crate gives every spawned `pons`/`ponsd` that flag, an isolated `HOME` and `PONS_HOME`, detection off by default (tests opt in), and failing, logging fakes for `claude`, `codex` and `gh` behind the test's own fakes and ahead of the system PATH. Unset outside tests, the guard costs nothing. |
 | 2026-12-03 | Settings layout (#124): sections are listed once (`apps/desktop/src/views/settingsSections.tsx`) and drive both the sidebar Settings menu (a popover beside the button, shown on hover so it is there before the click; clicking Settings still just opens the page, picking a section opens it scrolled there) and a sticky table of contents on the page that highlights the section in view. Each section is a large title, with its buttons (Save, Test, …) on the right of the title, above a card drawn on the sidebar shade with the stronger border, so cards stand apart from the page in both themes without a third colour. |
 | 2026-12-03 | Opening the main chat opens a session; the agent waits for the first message (#128). A new `chat_open` op (`pons chat open`, `pons_chat_open`) creates the chat's storage and current session if there are none and returns the session's last entries; desktop and phone load the main chat with it, so it's always ready to type into (the phone focuses the composer). The rule "no agent until the first message" lives in the daemon: opening never queues or spawns anything, only `chat_send` does, so opening costs nothing for every client. `ChatStatus.agent_started` says whether the agent has run this session. `chat_open` is a `read` action: it only materializes an empty session, so read-only tokens can still open the chat. Clients fall back to `chat_log` on a host without `chat_open` (the chat was already lazy there). Phone header actions on iOS are native bar button items (`unstable_headerRightItems`) instead of React views, which iOS 26's glass header put in a grey pill with clipped text; the screen's main action (Start agent, New issue) is the filled accent (`prominent`) button, others accent text. |
+| 2026-12-03 | Queued exit (#129): `ponsd` owns the state machine (`queued` → `waiting` → `finishing`/`pausing` → `done`/`failed`, cancellable until it starts), stored as `exit.json` in the chat's directory and surfaced in `ChatStatus.exit` and `exit` events, so clients need no new polling. Finish or pause is decided by Pons from facts (latest agent run failed, agent queue paused, lane conflict, checks failing when Pons tests the lane) rather than by the chat, and the mechanical steps (test and land, remove landed lanes, push trunk, save unfinished lanes, run the deploy command) run in Pons; the chat gets exactly one wrap-up turn for docs, issues, handoff notes and the report, from a prompt file next to the orchestrator's. Unfinished lanes go to `pons/wip/<lane>`, never forced: a checkpoint commit on top of the existing branch when the lane's rewritten commit doesn't descend from it. A person's lane with no agent run is never landed or saved by an exit. The deploy command is a per-checkout `.pons/config.toml` setting (owner-only remotely, never settable by the chat or agents) run by `sh -c` in the main checkout with a timeout. During the wrap-up turn the chat may comment on and close issues and remove lanes without asking, since the person queued the exit to run unattended; approvals otherwise still go to the person, and the exit waits for them. Exits are `Request`s handled with the chat requests (the phone uses `/v1/rpc` like `chat_end`), not `/v1/op` ops: they are per-repo state like the chat's, and `Request::action` gives the same scope rules (`land`, plus the chat's maintainer check for queueing). |

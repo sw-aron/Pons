@@ -857,6 +857,18 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "pons":
       if (String(req.method).startsWith("chat_")) return mockChat(String(req.method), p);
       switch (req.method) {
+        case "exit_status":
+          return exitMock[String(args.repo)] ? { ...exitMock[String(args.repo)] } : null;
+        case "exit_queue":
+          return exitQueueMock(String(args.repo));
+        case "exit_cancel":
+          return exitCancelMock(String(args.repo));
+        case "deploy": {
+          const repo = String(args.repo);
+          if (p.clear) deployMock[repo] = null;
+          else if (typeof p.set === "string") deployMock[repo] = p.set.trim() || null;
+          return { command: deployMock[repo] ?? null };
+        }
         case "lane_remove":
           return null; // The sample lanes are fixed; the lane comes back on the next poll.
         case "lanes":
@@ -1170,7 +1182,61 @@ function chatStatusMock() {
     context_tokens: chatMock.turns ? 38_000 + chatMock.turns * 3000 : null,
     context_limit: 200_000,
     agent_started: chatMock.turns > 0 || !!chatMock.running,
+    exit: exitMock[REPO] ?? null,
   };
+}
+
+// ---------- queued exit (#129) ----------
+// Queue exit walks through waiting → finishing (land, wrap-up, publish) →
+// done on timers, so the status row and the sidebar label can be seen.
+const exitMock: Record<string, Record<string, unknown> | null> = {};
+const deployMock: Record<string, string | null> = { [REPO]: null };
+function exitStep(repo: string, patch: Record<string, unknown>, next?: () => void, ms = 2500) {
+  const e = exitMock[repo];
+  if (!e) return;
+  Object.assign(e, patch, { updated_at: Date.now() });
+  if (next) window.setTimeout(() => { if (exitMock[repo] === e && e.phase !== "cancelled") next(); }, ms);
+}
+function exitQueueMock(repo: string) {
+  const current = exitMock[repo];
+  if (current && ["queued", "waiting", "finishing", "pausing"].includes(String(current.phase))) {
+    throw `an exit is already ${String(current.phase)} (\`pons exit status\`)`;
+  }
+  const now = Date.now();
+  const e: Record<string, unknown> = { repo, phase: "queued", queued_by: "human:you", queued_at: now, updated_at: now };
+  exitMock[repo] = e;
+  const deploy = deployMock[repo] ?? null;
+  exitStep(repo, { phase: "waiting", waiting_for: ["agent running in parser-fix"] }, () =>
+    exitStep(repo, { waiting_for: [] }, () =>
+      exitStep(repo, {
+        phase: "finishing", outcome: "finish", stage: "land", started_at: Date.now(),
+        lanes: [{ lane: "parser-fix", intent: "Fix the parser's edge cases", files: 3, state: "ready", detail: "testing and landing" }],
+      }, () =>
+        exitStep(repo, {
+          stage: "wrap_up", waiting_for: ["the main chat's wrap-up"],
+          lanes: [{ lane: "parser-fix", intent: "Fix the parser's edge cases", files: 3, state: "landed", detail: "landed; lane removed" }],
+        }, () =>
+          exitStep(repo, { stage: "publish", waiting_for: [] }, () => {
+            const deployText = deploy ? `ran \`${deploy}\`` : "skipped: no deploy command is set for this repo";
+            exitStep(repo, {
+              phase: "done", finished_at: Date.now(), push: "pushed trunk to origin", deploy: deployText,
+              summary: `Finished. Landed: parser-fix. Trunk: pushed trunk to origin. Deploy: ${deployText}.`,
+            });
+          }), 4000), 3000), 1500), 3000);
+  return { ...e };
+}
+function exitCancelMock(repo: string) {
+  const e = exitMock[repo];
+  if (!e) throw "no exit is queued";
+  if (e.phase === "queued" || e.phase === "waiting") {
+    Object.assign(e, { phase: "cancelled", waiting_for: [], finished_at: Date.now(), summary: "Cancelled before it started." });
+    return { ...e };
+  }
+  if (e.phase === "finishing" || e.phase === "pausing") {
+    throw `the exit is already ${String(e.phase)}, so it can't be cancelled; stop the main chat's turn to cut its wrap-up short`;
+  }
+  exitMock[repo] = null;
+  return null;
 }
 function sampleTurn(turn: number, messages: number[], t0: number, slug: string, live: boolean) {
   const usage = { input_tokens: 12, output_tokens: 820, cache_read_tokens: 38_000, cache_write_tokens: 2100, cost_usd: 0.07, num_turns: 6 };

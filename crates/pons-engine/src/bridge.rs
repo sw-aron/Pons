@@ -460,7 +460,7 @@ impl PonsRepo {
             .map_err(Error::Invalid)
     }
 
-    fn require_remote(&self) -> Result<String> {
+    pub(crate) fn require_remote(&self) -> Result<String> {
         self.remote().ok_or_else(|| {
             Error::Invalid(
                 "this repo has no git remote; add one with `git remote add origin <url>`".into(),
@@ -1007,7 +1007,7 @@ fn export(tx: &mut Transaction) -> Result<()> {
 
 /// The cloud host's headers for network git commands against `remote`, when
 /// it is a connected Pons cloud host (see `pons_core::cloud`).
-fn cloud_env(root: &Path, remote: &str) -> Result<Vec<(String, String)>> {
+pub(crate) fn cloud_env(root: &Path, remote: &str) -> Result<Vec<(String, String)>> {
     pons_core::cloud::git_env(root, remote).map_err(|e| Error::Invalid(e.to_string()))
 }
 

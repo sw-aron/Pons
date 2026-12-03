@@ -272,7 +272,35 @@ enum Command {
     /// Fetch the git remote and bring trunk up to date with it.
     Fetch,
     /// Push trunk to the git remote. Never forces.
-    Push,
+    ///
+    /// With --lane, save that lane's work to `pons/wip/<lane>` on the remote
+    /// instead (never trunk). If the branch already moved on, a checkpoint
+    /// commit with the lane's files goes on top of it: never a force push.
+    Push {
+        #[arg(long)]
+        lane: Option<String>,
+    },
+    /// Show or set the repo's deploy command, which a finished queued exit
+    /// runs in the main checkout after pushing trunk (`pons exit`). Unset,
+    /// exits skip deploying. A host setting: agents can't change it.
+    Deploy {
+        /// The shell command, e.g. `./scripts/deploy.sh`.
+        #[arg(long, value_name = "COMMAND", conflicts_with = "clear")]
+        set: Option<String>,
+        /// Remove the deploy command.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Queue an exit: when running agents are done, wrap up on its own.
+    ///
+    /// If everything finished cleanly it finishes: tests and lands each
+    /// finished agent lane, the main chat updates docs and issues, trunk is
+    /// pushed and the deploy command (`pons deploy`) runs. If something
+    /// can't finish (failing checks, a conflict, a failed or blocked agent)
+    /// it pauses: the main chat writes handoff notes and the unfinished
+    /// lanes are saved to `pons/wip/<lane>`. Needs ponsd.
+    #[command(subcommand)]
+    Exit(ExitCommand),
     /// Take a landing back off trunk and put its change back in the lane
     /// (the newest landing from the lane unless --change). Refused once the
     /// landing is on the remote or trunk has moved past it; never forces.
@@ -1142,6 +1170,16 @@ enum AgentConfigCommand {
         #[arg(long)]
         here: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ExitCommand {
+    /// Queue an exit for this repo.
+    Queue,
+    /// Cancel a queued exit that hasn't started, or dismiss one that ended.
+    Cancel,
+    /// Show the repo's queued exit.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -2532,7 +2570,46 @@ async fn run(cli: Cli) -> Result<()> {
                 text
             })
         }
-        Command::Push => {
+        Command::Push { lane: Some(lane) } => {
+            let p: pons_engine::LanePush = call(&cwd, Request::PushLane { lane }).await?;
+            out.print(&p, || match (p.pushed, p.checkpoint) {
+                (false, _) => format!("{}/{} already has lane {}", p.remote, p.branch, p.lane),
+                (true, true) => format!(
+                    "Saved lane {} to {}/{} as a checkpoint commit on top ({})",
+                    p.lane,
+                    p.remote,
+                    p.branch,
+                    short(&p.commit_id)
+                ),
+                (true, false) => format!(
+                    "Saved lane {} to {}/{} ({})",
+                    p.lane,
+                    p.remote,
+                    p.branch,
+                    short(&p.commit_id)
+                ),
+            })
+        }
+        Command::Deploy { set, clear } => {
+            let d: pons_api::DeploySettings = call(&cwd, Request::Deploy { set, clear }).await?;
+            out.print(&d, || match &d.command {
+                Some(c) => format!("deploy command: {c}"),
+                None => "no deploy command: queued exits skip deploying".into(),
+            })
+        }
+        Command::Exit(command) => {
+            let request = match command {
+                ExitCommand::Queue => Request::ExitQueue { from: None },
+                ExitCommand::Cancel => Request::ExitCancel,
+                ExitCommand::Status => Request::ExitStatus,
+            };
+            let state: Option<pons_api::exit::ExitState> = call(&cwd, request).await?;
+            out.print(&state, || match &state {
+                Some(e) => render_exit(e),
+                None => "no exit queued".into(),
+            })
+        }
+        Command::Push { lane: None } => {
             let p: pons_engine::PushOutcome = call(&cwd, Request::Push).await?;
             out.print(&p, || {
                 if p.pushed {
@@ -5725,6 +5802,45 @@ async fn follow_agent_chat(
     }
 }
 
+fn render_exit(e: &pons_api::exit::ExitState) -> String {
+    use pons_api::exit::{ExitOutcome, ExitPhase};
+    let mut text = match (e.phase, e.outcome) {
+        (ExitPhase::Queued, _) => "exit queued".to_owned(),
+        (ExitPhase::Waiting, _) => "exit queued: waiting for running work".to_owned(),
+        (ExitPhase::Finishing, _) => "exit: finishing".to_owned(),
+        (ExitPhase::Pausing, _) => "exit: pausing".to_owned(),
+        (ExitPhase::Done, Some(ExitOutcome::Pause)) => "exit: paused".to_owned(),
+        (ExitPhase::Done, _) => "exit: finished".to_owned(),
+        (ExitPhase::Failed, _) => "exit: failed".to_owned(),
+        (ExitPhase::Cancelled, _) => "exit: cancelled".to_owned(),
+    };
+    text.push_str(&format!(" (queued by {})", e.queued_by));
+    for w in &e.waiting_for {
+        text.push_str(&format!("\n  waiting for {w}"));
+    }
+    for r in &e.reasons {
+        text.push_str(&format!("\n  can't finish: {r}"));
+    }
+    for l in &e.lanes {
+        text.push_str(&format!(
+            "\n  {} {:?}{}",
+            l.lane,
+            l.state,
+            l.detail
+                .as_deref()
+                .map(|d| format!(": {d}"))
+                .unwrap_or_default()
+        ));
+    }
+    if let Some(s) = &e.summary {
+        text.push_str(&format!("\n{s}"));
+    }
+    if let Some(err) = &e.error {
+        text.push_str(&format!("\nerror: {err}"));
+    }
+    text
+}
+
 fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
@@ -5787,6 +5903,10 @@ mod tests {
             ("authority", "pons_authority"),
             ("publish", "pons_publish"),
             ("lane-clone", "pons_lane_clone"),
+            ("deploy", "pons_deploy"),
+            ("exit queue", "pons_exit_queue"),
+            ("exit cancel", "pons_exit_cancel"),
+            ("exit status", "pons_exit_status"),
             ("agent start", "pons_agent_start"),
             ("agent list", "pons_agents"),
             ("agent log", "pons_agent_log"),

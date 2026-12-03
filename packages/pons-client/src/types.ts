@@ -366,6 +366,42 @@ export interface ChatStatus {
   session_cost_usd?: number;
   /** Whether the agent has run in this session; false for one only opened (#128). */
   agent_started?: boolean;
+  /** The project's queued exit (#129), active or the last one until dismissed. */
+  exit?: ExitState | null;
+}
+
+/** A queued exit (#129): when running agents are done, the project finishes
+ * (lands, docs, push, deploy) or pauses (handoff notes, lanes saved to
+ * `pons/wip/<lane>`). Driven by ponsd. */
+export type ExitPhase = "queued" | "waiting" | "finishing" | "pausing" | "done" | "failed" | "cancelled";
+export interface ExitLane {
+  lane: string;
+  intent: string;
+  issue?: string | null;
+  files: number;
+  state: "ready" | "blocked" | "landed" | "saved" | "kept";
+  detail?: string | null;
+}
+export interface ExitState {
+  repo: string;
+  phase: ExitPhase;
+  outcome?: "finish" | "pause" | null;
+  stage?: "land" | "wrap_up" | "publish" | null;
+  queued_by: string;
+  /** Unix milliseconds. */
+  queued_at: number;
+  updated_at: number;
+  started_at?: number | null;
+  finished_at?: number | null;
+  waiting_for?: string[];
+  reasons?: string[];
+  lanes?: ExitLane[];
+  message?: number | null;
+  report?: string | null;
+  push?: string | null;
+  deploy?: string | null;
+  summary?: string | null;
+  error?: string | null;
 }
 interface ChatEntryBase {
   seq: number;

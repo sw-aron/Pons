@@ -18,6 +18,7 @@ import { useNotificationClicks } from "./notifications";
 import { ContextMenuHost, openContextMenu, openMenuAt } from "./contextMenu";
 import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, repoMenu, useCollapsed } from "./menus";
 import { LaneRow, TaskRows, taskLanes } from "./sidebarTasks";
+import { exitLabel, openDeployEditor, queueExit } from "./views/QueueExit";
 import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
 
 export type Route =
@@ -227,6 +228,13 @@ function RepoGroup(props: {
       newLane: () => go({ kind: "new", repo: repo.path }),
       forget: () => void forget(),
       gitAccount: () => void pickAccount(x, y),
+      queueExit: () => void queueExit(repo.path, props.agents.filter((a) => a.running && a.repo === repo.path).length)
+        .then((err) => { if (err) setError(err); else void chat.reload(); }),
+      deploy: () => {
+        go({ kind: "repo", repo: repo.path, tab: "chat" });
+        // The project view mounts its editor first.
+        setTimeout(() => openDeployEditor(repo.path), 50);
+      },
     }));
   };
   const lanes = usePoll(() => api.lanes(repo.path), [repo.path], 4000);
@@ -267,6 +275,11 @@ function RepoGroup(props: {
             </span>
           </span>
         </span>
+        {exitLabel(chat.data?.exit) ? (
+          <span className="meta" title={chat.data?.exit?.summary ?? "Queued exit (#129): finishes or pauses when running work is done"}>
+            {exitLabel(chat.data?.exit)}
+          </span>
+        ) : null}
         {chat.data?.queued ? <span className="meta" title="Messages waiting for the main chat">{chat.data.queued} queued</span> : null}
         {chat.data?.running && <span className="dot pulse" title="The main chat is working" />}
         <span

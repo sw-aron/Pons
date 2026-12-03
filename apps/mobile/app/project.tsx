@@ -2,6 +2,7 @@ import { actorLabel, timeAgo, type AgentRun } from "@pons/client";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { approvalTitle } from "../components/Chat";
+import { ExitRow } from "../components/Exit";
 import { Screen } from "../components/Screen";
 import { AgentRow, LaneRow } from "../components/rows";
 import { Card, Chip, Dot, Empty, ErrorBox, headerAction, Label, Row, Spinner } from "../components/ui";
@@ -76,6 +77,8 @@ export default function Project() {
               <Text style={{ color: t.text3, fontSize: 20 }}>›</Text>
             </Row>
           </Card>
+
+          <ExitRow repo={repo} exit={chatStatus?.exit} running={running.length} canAct={canWrite(me, demo)} onChanged={() => void reload()} />
 
           {asks.length > 0 && (
             <>
