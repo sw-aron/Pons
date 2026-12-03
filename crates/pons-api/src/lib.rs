@@ -28,6 +28,7 @@ mod fix;
 mod issues;
 mod new_repo;
 mod notify;
+pub mod paired_devices;
 mod preview;
 mod publish;
 mod queue;

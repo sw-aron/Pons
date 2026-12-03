@@ -702,7 +702,7 @@ for owners who'd rather not run a tunnel or own a domain.
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `devices` (read: the machines, routing rules and recent runs, never tokens; #134); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `devices` (read: the machines, routing rules and recent runs, never tokens; #134); `paired_devices`, `paired_device_rename` (`id`, `name`), `paired_device_remove` (`id`) (read on the caller itself, `tokens` on any other device), `paired_device_scope` (`id`, `scope`; tokens), see [Paired devices](#remote-access-m5-part-2); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
 | `POST /v1/devices/join` | a one-time join code (tailnet or loopback only) | a machine joining this host as a device; see [Devices](#devices-134) |
 | `/v1/device/info`, `/v1/device/run`, `/v1/device/jobs/<id>`, `/v1/device/leave`, `/v1/device/git/<key>/…` | the host's `device-runner` token (admin, owner; tailnet or loopback only) | a paired host running checks on this machine; see [Devices](#devices-134) |
@@ -723,7 +723,46 @@ scope and when it was made. `pons remote token list` and `pons remote token
 revoke <id|name>` manage them; ponsd re-reads the file on every request, so
 revoking takes effect at once. Requests send `Authorization: Bearer <token>`;
 the presented token's hash is compared with every stored hash in constant
-time. Token management is host-only: it is not reachable over HTTP.
+time. Creating and importing tokens is host-only: it is not reachable over
+HTTP (paired devices below can list, rename and remove over HTTP).
+
+**Paired devices** (#146). Every device token is a paired device: Settings ›
+Paired devices (below Pair a phone), the phone's Settings › Paired devices,
+`pons remote token list` and `pons_remote_token_list` show the same rows
+(`pons_api::paired_devices`): id, name, kind, scope, `created_at`,
+`last_seen_at` and `last_seen_addr`, `pushes` (how many phones it registered
+for pushes) and `push_platforms`. No row carries a secret; the host's own CLI
+and MCP list keep the token's `hash` for compatibility, HTTP and the app
+never show it.
+
+- *Kind.* `machine` for a `device-runner` token (Devices, #134; the row
+  links to Shared assets › Machines), `phone` for a token made by Pair a
+  phone (purpose `phone`), one with push registrations, or one named like a
+  phone (older tokens), else `other`. `purpose` is an optional field of the
+  token record; it never changes what a token may do.
+- *Last seen.* ponsd records the time and the client address
+  (`Cf-Connecting-IP`, else the peer) of each authenticated request in
+  `~/.pons/remote-seen.toml` (0600, keyed by token id), at most once a minute
+  per token and off the request's path, so authentication isn't a write per
+  request. Revoking a token drops its entry.
+- *Rename* (`pons remote token rename <id> <name>`, `pons_remote_token_rename`).
+  The name is the token's principal, so its `permissions.toml` entries
+  (global and per repo) move to the new name (unless another token still has
+  the old one), and its push registrations follow. A name another token has
+  is refused. Past actors (`human:<old name>`) stay as recorded.
+- *Change access* (`pons remote token scope <id> read|write|admin`,
+  `pons_remote_token_scope`): the token's scope, applied on its next
+  request. Machines keep the admin scope Devices requires, so the app
+  doesn't offer it for them.
+- *Remove* (`pons remote token revoke`, the app's Remove after a
+  confirmation): revokes the token and forgets its push registrations.
+- *Owner only.* The rename and scope MCP tools refuse when the server runs
+  for the main chat (`$PONS_CHAT`) or a lane agent (`$PONS_LANE`). Over HTTP
+  (`paired_devices`, `paired_device_rename`, `paired_device_scope`,
+  `paired_device_remove` ops; `devices` is the machines list from #134): a
+  caller who may manage tokens (owner role, admin scope) sees and changes
+  every device; anyone else sees only its own row (`this_device`) and may
+  rename or remove only itself; `paired_device_scope` always needs `tokens`.
 
 **Scopes** are the token's upper bound (`Request::required_scope`, derived
 from the request's action below): `read` covers viewer actions, `write`
@@ -3336,7 +3375,10 @@ files, add to the landing queue, remove, sync, test and land); a lane's agent
 chat (follow-ups, stop, with the raw log as fallback); start an agent;
 issues (list, read, comment, close/reopen, new); an inbox (every waiting
 approval across projects plus the notifications seen while open); agents
-across projects; settings (hosts, pushes, the host's notify switches).
+across projects; settings (hosts, pushes, the host's notify switches,
+paired devices: the owner renames, changes access of and removes any device,
+other tokens see and rename or remove only themselves; removing this phone
+also forgets the host).
 
 **Live updates.** `connectEvents` reads `GET /v1/events` over
 XMLHttpRequest (React Native's fetch can't stream) while the app is in the
@@ -3621,3 +3663,4 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | Devices (#134): the owner's machines join the host two ways, over SSH (system `ssh`, BatchMode, the owner's keys and config; POSIX `sh` or PowerShell via `-EncodedCommand`; trees as incremental `git bundle`s on stdin) or paired over Tailscale (one-time, ten-minute join codes; the device mints an admin-scoped `device-runner` token that only `/v1/device/*` accepts, from tailnet peers and loopback, never through a proxy; trees by `git push` to a per-repo scratch repo with no remotes). Lane command checks route per repo by ordered targets (device, `label:<l>`, `local`) kept in `~/.pons/devices.toml`, not the tracked `pons.toml`; offline or failing-to-start machines fall back to local; results are recorded like local ones (tester `device:<name>`) and announced as `check` events for #135. Testing agents and checks needing secrets stay on the host. Machines live in Shared assets › Machines (Settings links there). Only the owner adds machines or changes routing; agents can list. ponsd on Windows is a follow-up (#150); Windows machines join over SSH. |
 | 2026-12-03 | Chat background tasks (#163): the live process's Claude Code background tasks are tracked from the stream and shown in the chat status (`background_tasks`); the idle timeout goes from 5 to 15 minutes, and idle exit still happens with tasks running (the owner's call: a forgotten dev server shouldn't keep a chat process forever) but says which background services it shut down. Other closes that stop tasks say so too; `chat_stop --background` stops them on purpose. |
 | 2026-12-03 | CLI tools on the PATH (#145): Install no longer ends with "add it to ~/.zshrc". It picks the link directory from the login shell's PATH (`$SHELL -lc`), preferring a writable directory already on it (`/usr/local/bin`, `/opt/homebrew/bin`), else `~/.local/bin` plus one marked, idempotent line in the shell's login profile (`~/.zprofile` for zsh, not `~/.zshrc`, because `-lc` and new terminals both read it; bash's actual login file; a fish `conf.d` file), skipped when an equivalent line is already there, and removed by Uninstall. Exposed as `pons cli status/install/uninstall` and `pons_cli_*` MCP tools; install/uninstall are owner actions refused for the main chat and lane agents. |
+| 2026-12-03 | Paired devices (#146): one list of device tokens for Settings, the phone, the CLI and MCP, built in `pons_api::paired_devices` from the token file, a separate last-seen file and the push file. Last seen lives in its own file (`remote-seen.toml`) written only by ponsd, at most once a minute per token and off the request path, so the token file (rewritten by the CLI) never races ponsd and authentication stays read-only on the hot path. Kind comes from the token's optional `purpose` (same field and `device-runner` value as Devices #134, plus `phone` from Pair a phone), push registrations, then the name for older phone tokens. Renaming moves the principal's permissions entries so a rename never changes what a device may do, and refuses duplicate names so principals stay unambiguous. Over HTTP the owner (admin token, `tokens` action) manages every device and other tokens only themselves; creating tokens stays host-only. MCP rename and scope refuse inside the main chat and lane agents. "Change access" is the token scope (read/write/admin); roles stay in `pons remote user`. The HTTP ops are `paired_device*`, since `devices` is the machines list from Devices (#134). |

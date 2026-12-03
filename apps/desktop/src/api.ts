@@ -854,6 +854,33 @@ export interface PhonePairing {
   pair_url: string;
   qr_svg: string;
 }
+export type TokenScope = "read" | "write" | "admin";
+
+/** Settings › Paired devices (#146): a device token, never its secret. */
+export interface PairedDevice {
+  id: string;
+  name: string;
+  /** phone: the Pons phone app; machine: a host that runs checks here (Devices #134); other: anything else. */
+  kind: "phone" | "machine" | "other";
+  scope: TokenScope;
+  /** Unix seconds. */
+  created_at: number;
+  purpose?: string;
+  /** Unix seconds of the last request, to within a minute. */
+  last_seen_at: number | null;
+  last_seen_addr: string | null;
+  /** Phones this token registered for pushes. */
+  pushes: number;
+  push_platforms: string[];
+  this_device?: boolean;
+}
+export interface RemovedDevice {
+  id: string;
+  name: string;
+  kind: PairedDevice["kind"];
+  pushes_removed: number;
+}
+
 export interface NotifyKindSetting {
   kind: NotifyKind;
   enabled: boolean;
@@ -1123,6 +1150,12 @@ export const api = {
   pairPhone: (name: string, scope: "read" | "write" | "admin", url: string, cfId: string | null, cfSecret: string | null) =>
     call<PhonePairing>("pair_phone", { name, scope, url, cfId, cfSecret }),
   pairRevoke: (id: string) => call<void>("pair_revoke", { id }),
+  /** Settings › Paired devices (#146). */
+  pairedDevices: () => call<PairedDevice[]>("paired_devices"),
+  pairedDeviceRename: (id: string, name: string) => call<PairedDevice>("paired_device_rename", { id, name }),
+  pairedDeviceScope: (id: string, scope: TokenScope) => call<PairedDevice>("paired_device_scope", { id, scope }),
+  /** Revokes the token and forgets its pushes; only after a confirmDialog. */
+  pairedDeviceRemove: (id: string) => call<RemovedDevice>("paired_device_remove", { id }),
   updateStatus: () => call<UpdateStatus>("update_status"),
   updateCheck: () => call<UpdateInfo | null>("update_check"),
   /** Installs the downloaded update and relaunches the app. */

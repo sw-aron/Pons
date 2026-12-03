@@ -22,7 +22,10 @@ import type {
   LaneView,
   NotifyKindSetting,
   DeviceList,
+  PairedDevice,
+  PairedDeviceList,
   PushDevice,
+  RemovedDevice,
   QueueEntry,
   RemoteStatus,
   RepoEntry,
@@ -186,6 +189,11 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     pushUnregister: (expoToken) => op<{ removed: number }>("push_unregister", { expo_token: expoToken }),
     pushDevices: () => op<PushDevice[]>("push_devices"),
     pushTest: () => op<{ sent: number }>("push_test"),
+
+    pairedDevices: () => op<PairedDeviceList>("paired_devices"),
+    pairedDeviceRename: (id, name) => op<PairedDevice>("paired_device_rename", { id, name }),
+    pairedDeviceScope: (id, scope) => op<PairedDevice>("paired_device_scope", { id, scope }),
+    pairedDeviceRemove: (id) => op<RemovedDevice>("paired_device_remove", { id }),
   };
 }
 

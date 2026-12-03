@@ -80,3 +80,23 @@ test("an unreachable host is a RemoteError with status 0", async () => {
   }) as unknown as typeof fetch;
   await assert.rejects(remoteClient("https://h.example", "t", { fetch: f }).repos(), (e: unknown) => e instanceof RemoteError && e.status === 0);
 });
+
+test("paired devices are ops; removing one names it", async () => {
+  const { f, calls } = fakeFetch((url) => ({
+    status: 200,
+    body: url.endsWith("/paired_devices")
+      ? { result: { devices: [{ id: "a1", name: "phone", kind: "phone", scope: "admin", created_at: 1, last_seen_at: null, last_seen_addr: null, pushes: 1, push_platforms: ["ios"], this_device: true }], can_manage: true } }
+      : { result: { id: "a1", name: "phone", kind: "phone", pushes_removed: 1 } },
+  }));
+  const c = remoteClient("https://h.example", "pons_t", { fetch: f });
+  const list = await c.pairedDevices();
+  assert.equal(list.can_manage, true);
+  assert.equal(list.devices[0].kind, "phone");
+  await c.pairedDeviceRename("a1", "my-phone");
+  assert.equal(calls[1].url, "https://h.example/v1/op/paired_device_rename");
+  assert.deepEqual(JSON.parse(String(calls[1].init.body)), { id: "a1", name: "my-phone" });
+  await c.pairedDeviceScope("a1", "write");
+  assert.deepEqual(JSON.parse(String(calls[2].init.body)), { id: "a1", scope: "write" });
+  assert.equal((await c.pairedDeviceRemove("a1")).pushes_removed, 1);
+  assert.equal(calls[3].url, "https://h.example/v1/op/paired_device_remove");
+});

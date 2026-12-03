@@ -246,6 +246,42 @@ pub fn unregister(
     unregister_at(&devices_path(), expo_token_or_id, only_token_id)
 }
 
+/// Keep the token name on a device token's phones in step after a rename
+/// (#146).
+pub fn rename_token_at(path: &Path, token_id: &str, name: &str) -> Result<(), RemoteError> {
+    let mut devices = list_at(path)?;
+    let mut changed = false;
+    for d in devices.iter_mut().filter(|d| d.token_id == token_id) {
+        d.token_name = name.to_owned();
+        changed = true;
+    }
+    if changed {
+        write_at(path, devices)?;
+    }
+    Ok(())
+}
+
+pub fn rename_token(token_id: &str, name: &str) -> Result<(), RemoteError> {
+    rename_token_at(&devices_path(), token_id, name)
+}
+
+/// Forget every phone a device token registered (removing the device,
+/// #146). Returns how many.
+pub fn unregister_token(token_id: &str) -> Result<usize, RemoteError> {
+    let path = devices_path();
+    let devices = list_at(&path)?;
+    let before = devices.len();
+    let kept: Vec<PushDevice> = devices
+        .into_iter()
+        .filter(|d| d.token_id != token_id)
+        .collect();
+    let removed = before - kept.len();
+    if removed > 0 {
+        write_at(&path, kept)?;
+    }
+    Ok(removed)
+}
+
 /// The phones that should get pushes: registered by a token that still
 /// exists. A revoked token's phones get nothing (and are dropped from the
 /// file the next time it's written).

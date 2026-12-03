@@ -1,4 +1,4 @@
-//! `pons remote token create|list|revoke`, `pons remote user
+//! `pons remote token create|list|revoke|rename|scope`, `pons remote user
 //! list|set|rm`, `pons remote can`, `pons remote status` and `pons daemon
 //! serve-remote`: set up remote access to `ponsd` (see `pons_core::remote`,
 //! `pons_core::permissions` and "Remote access" in docs/SPEC.md).
@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use pons_api::paired_devices::{self, DeviceKind, PairedDevice};
 pub use pons_api::remote_access::{ServeRemoteOptions, render_status, serve_remote, status};
 use pons_core::permissions::{self, Action, Decision, Principal, Role};
 use pons_core::remote::{self, CreatedToken, Scope, TokenRecord};
@@ -27,20 +28,52 @@ pub fn render_created(t: &CreatedToken) -> String {
     )
 }
 
-pub fn token_list() -> Result<Vec<TokenRecord>, String> {
-    remote::list_tokens().map_err(|e| e.to_string())
+/// Every token as a paired device (#146): the token record's fields (with
+/// its hash, as before; never the secret) plus kind, last seen and pushes.
+pub fn token_list() -> Result<Vec<PairedDevice>, String> {
+    paired_devices::list(true, None)
 }
 
-pub fn render_tokens(tokens: &[TokenRecord]) -> String {
+pub fn render_tokens(tokens: &[PairedDevice]) -> String {
     if tokens.is_empty() {
         return "No remote tokens (create one with `pons remote token create --name phone`)"
             .to_owned();
     }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     tokens
         .iter()
-        .map(|t| format!("{}  {:<5}  {}", t.id, t.scope, t.name))
+        .map(|t| {
+            let kind = match t.kind {
+                DeviceKind::Phone => "phone",
+                DeviceKind::Machine => "machine",
+                DeviceKind::Other => "other",
+            };
+            let seen = match (t.last_seen_at, &t.last_seen_addr) {
+                (Some(at), Some(addr)) => {
+                    format!("  seen {} from {addr}", paired_devices::ago(at, now))
+                }
+                (Some(at), None) => format!("  seen {}", paired_devices::ago(at, now)),
+                _ => "  never seen".to_owned(),
+            };
+            let pushes = if t.pushes > 0 { "  pushes" } else { "" };
+            format!(
+                "{}  {:<5}  {:<7}  {}{seen}{pushes}",
+                t.id, t.scope, kind, t.name
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub fn token_rename(id: &str, name: &str) -> Result<PairedDevice, String> {
+    paired_devices::rename(id, name, true)
+}
+
+pub fn token_scope(id: &str, scope: Scope) -> Result<PairedDevice, String> {
+    paired_devices::set_scope(id, scope, true)
 }
 
 /// Phones registered for pushes (Expo tokens masked).
@@ -80,8 +113,11 @@ pub fn push_remove(id: &str) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "id": id, "removed": removed }))
 }
 
+/// Revoke a token and forget its phones' push registrations.
 pub fn token_revoke(id: &str) -> Result<TokenRecord, String> {
-    remote::revoke_token(id).map_err(|e| e.to_string())
+    let revoked = remote::revoke_token(id).map_err(|e| e.to_string())?;
+    pons_core::push::unregister_token(&revoked.id).map_err(|e| e.to_string())?;
+    Ok(revoked)
 }
 
 /// `pons remote user list`: who has which role, from permissions.toml.

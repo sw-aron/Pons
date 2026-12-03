@@ -2,6 +2,7 @@
 // when `inTauri` is false.
 
 import type {
+  PairedDevice,
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
   AgentOptions, AgentSettings, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, TailscaleState, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
@@ -16,6 +17,17 @@ const now = Math.floor(Date.now() / 1000);
 //   ?tour=whatsnew         an update from the oldest version: every what's-new entry
 //   ?whatsnew=0.1.0        an update from 0.1.0: entries newer than that
 const TOUR_KEY = "pons.tours";
+
+// Settings › Paired devices (#146): the owner's phone (with pushes), a
+// machine from Devices (#134) and a laptop that was never used.
+let pairedDevices: PairedDevice[] = [
+  { id: "13101017", name: "phone", kind: "phone", scope: "admin", created_at: now - 86400 * 3, purpose: "phone",
+    last_seen_at: now - 240, last_seen_addr: "100.101.42.7", pushes: 1, push_platforms: ["ios"] },
+  { id: "9c2e41aa", name: "mac-mini", kind: "machine", scope: "admin", created_at: now - 86400 * 9, purpose: "device-runner",
+    last_seen_at: now - 3 * 3600, last_seen_addr: "100.88.3.21", pushes: 0, push_platforms: [] },
+  { id: "5fd0b7e3", name: "laptop", kind: "other", scope: "write", created_at: now - 86400 * 30,
+    last_seen_at: null, last_seen_addr: null, pushes: 0, push_platforms: [] },
+];
 const mockMcp = {
   pons: true,
   claude: { cli: true, registered: false },
@@ -651,6 +663,29 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     }
     case "pair_revoke":
       return null;
+    case "paired_devices":
+      return pairedDevices;
+    case "paired_device_rename": {
+      const d = pairedDevices.find((x) => x.id === args.id);
+      if (!d) throw `no token with id or name "${String(args.id)}"`;
+      const name = String(args.name).trim();
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) throw `token name "${name}" must be 1-64 letters, digits, '-', '_' or '.'`;
+      if (pairedDevices.some((x) => x.id !== d.id && x.name === name)) throw `another token is already named "${name}"`;
+      d.name = name;
+      return d;
+    }
+    case "paired_device_scope": {
+      const d = pairedDevices.find((x) => x.id === args.id);
+      if (!d) throw `no token with id or name "${String(args.id)}"`;
+      d.scope = args.scope as PairedDevice["scope"];
+      return d;
+    }
+    case "paired_device_remove": {
+      const d = pairedDevices.find((x) => x.id === args.id);
+      if (!d) throw `no token with id or name "${String(args.id)}"`;
+      pairedDevices = pairedDevices.filter((x) => x.id !== d.id);
+      return { id: d.id, name: d.name, kind: d.kind, pushes_removed: d.pushes };
+    }
     case "notify_set": {
       const row = notifySettings.find((k) => k.kind === args.kind);
       if (!row) throw `unknown notification kind "${String(args.kind)}"`;

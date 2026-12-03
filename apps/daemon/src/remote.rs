@@ -19,7 +19,8 @@
 //!   `task_step`, `task_retry`, `task_land`, `task_rm`, the phone push ops
 //!   `push_register`, `push_unregister`, `push_devices`, `push_test`, which
 //!   act on the calling token's own phone, and `notify_list`, `notify_set`
-//!   for the `pons notify` switches);
+//!   for the `pons notify` switches, and the paired-device ops `paired_devices`,
+//!   `paired_device_rename`, `paired_device_scope`, `paired_device_remove` (#146));
 //!   reply `{"result"}` or `{"error"}`.
 //! - `GET /v1/events`: Server-Sent Events, one `data:` line per event.
 //! - `GET /v1/whoami`: the calling token, principal, role and scope.
@@ -75,7 +76,13 @@ pub struct Remote {
     daemon: Daemon,
     access: Option<Verifier>,
     failures: Mutex<HashMap<String, (Instant, u32)>>,
+    /// When each token's last-seen entry was last written (#146).
+    seen: Mutex<HashMap<String, Instant>>,
 }
+
+/// Write a token's last-seen time at most this often, so authenticating
+/// doesn't become a file write per request.
+const SEEN_EVERY: Duration = Duration::from_secs(60);
 
 /// Where to serve.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +184,7 @@ pub fn start(daemon: Daemon, target: Target, cf_access: Option<CfAccess>, shared
         daemon,
         access,
         failures: Mutex::new(HashMap::new()),
+        seen: Mutex::new(HashMap::new()),
     });
     tokio::spawn(run(remote, target, shared));
 }
@@ -723,6 +731,9 @@ impl Remote {
             }
         }
         let result = self.check_credentials(headers).await;
+        if let Ok(caller) = &result {
+            self.note_seen(&caller.token.id, &client);
+        }
         if result.is_err() {
             let mut failures = self.failures.lock().expect("rate limiter poisoned");
             let entry = failures
@@ -732,6 +743,32 @@ impl Remote {
             log(&format!("remote: refused {client}: authentication failed"));
         }
         result
+    }
+
+    /// Record that a token was used, from `client`, at most once a minute
+    /// per token (#146). The write happens off the request's path.
+    fn note_seen(&self, token_id: &str, client: &str) {
+        {
+            let mut seen = self.seen.lock().expect("seen map poisoned");
+            let now = Instant::now();
+            if seen
+                .get(token_id)
+                .is_some_and(|at| now.duration_since(*at) < SEEN_EVERY)
+            {
+                return;
+            }
+            seen.insert(token_id.to_owned(), now);
+        }
+        let id = token_id.to_owned();
+        let seen = pons_core::remote::LastSeen {
+            at: unix_now() as i64,
+            addr: Some(client.to_owned()),
+        };
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = pons_core::remote::record_seen(&id, seen) {
+                log(&format!("remote: recording last seen: {e}"));
+            }
+        });
     }
 
     async fn check_credentials(&self, headers: &HeaderMap) -> Result<Caller, Denied> {
@@ -956,6 +993,9 @@ impl Remote {
         };
         if name.starts_with("push_") {
             return push_op(caller, name, args).await;
+        }
+        if name.starts_with("paired_device") {
+            return device_op(caller, name, args).await;
         }
         // A change set spans repos: the caller needs the action in every
         // member repo, so a per-repo role can't be bypassed through a set.
@@ -1309,6 +1349,89 @@ async fn http_backend(
     Ok((cgi_response(&output.stdout), output.status.success()))
 }
 
+#[derive(Deserialize)]
+struct DeviceArgs {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+/// Paired devices over HTTP (#146): `paired_devices` → every device for a caller
+/// who may manage tokens, else only its own row; `paired_device_rename {id,
+/// name}`, `paired_device_remove {id}` on itself, or on any device with `tokens`;
+/// `paired_device_scope {id, scope}` needs `tokens`. Rows never carry hashes.
+/// Creating tokens stays host-only.
+async fn device_op(caller: &Caller, name: &str, args: Value) -> HttpResponse {
+    let may_manage = authorize(caller, None, Action::Tokens).is_ok();
+    let me = caller.token.id.clone();
+    let result: Result<Value, String> = match name {
+        "paired_devices" => blocking(move || {
+            pons_api::paired_devices::list(false, Some(&me)).map(|rows| {
+                let rows: Vec<_> = rows
+                    .into_iter()
+                    .filter(|d| may_manage || d.this_device)
+                    .collect();
+                json!({ "devices": rows, "can_manage": may_manage })
+            })
+        })
+        .await
+        .and_then(|r| r),
+        "paired_device_rename" | "paired_device_remove" | "paired_device_scope" => {
+            let a: DeviceArgs = match self::args(args) {
+                Ok(a) => a,
+                Err(response) => return response,
+            };
+            let target = match blocking({
+                let id = a.id.clone();
+                move || pons_api::paired_devices::get(&id, false)
+            })
+            .await
+            .and_then(|r| r)
+            {
+                Ok(d) => d,
+                Err(e) => return json_response(StatusCode::OK, &json!({ "error": e })),
+            };
+            if target.id != me && !may_manage {
+                return error(
+                    StatusCode::FORBIDDEN,
+                    "only the owner (an admin token) may change other devices",
+                );
+            }
+            let name = name.to_owned();
+            blocking(move || match name.as_str() {
+                "paired_device_rename" => pons_api::paired_devices::rename(
+                    &target.id,
+                    a.name.as_deref().unwrap_or_default(),
+                    false,
+                )
+                .map(|d| json!(d)),
+                "paired_device_scope" => {
+                    let scope = a
+                        .scope
+                        .as_deref()
+                        .unwrap_or_default()
+                        .parse()
+                        .map_err(|e: pons_core::ParseError| e.0)?;
+                    pons_api::paired_devices::set_scope(&target.id, scope, false).map(|d| json!(d))
+                }
+                _ => pons_api::paired_devices::remove(&target.id).map(|r| json!(r)),
+            })
+            .await
+            .and_then(|r| r)
+        }
+        _ => return error(StatusCode::NOT_FOUND, &format!("no op named {name:?}")),
+    };
+    json_response(
+        StatusCode::OK,
+        &match result {
+            Ok(value) => json!({ "result": value }),
+            Err(e) => json!({ "error": e }),
+        },
+    )
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1364,6 +1487,11 @@ fn op_action(name: &str) -> Option<Action> {
         // A phone turning pushes on or off for itself (#26). Pushes say no
         // more than `/v1/events` does, so any caller who may read may.
         "push_register" | "push_unregister" | "push_devices" | "push_test" => Some(Action::Read),
+        // Paired devices (#146): any device may list, rename or remove
+        // itself; other devices and changing access need `tokens` (owner,
+        // admin scope), checked in `device_op`.
+        "paired_devices" | "paired_device_rename" | "paired_device_remove" => Some(Action::Read),
+        "paired_device_scope" => Some(Action::Tokens),
         // `pons notify` switches (which notifications and pushes go out):
         // reading is a viewer's, changing them is a setting (owner).
         "notify_list" => Some(Action::Read),
@@ -2212,6 +2340,10 @@ mod tests {
         assert_eq!(op_action("push_test"), Some(Action::Read));
         assert_eq!(op_action("notify_list"), Some(Action::Read));
         assert_eq!(op_action("notify_set"), Some(Action::Settings));
+        assert_eq!(op_action("paired_devices"), Some(Action::Read));
+        assert_eq!(op_action("paired_device_rename"), Some(Action::Read));
+        assert_eq!(op_action("paired_device_remove"), Some(Action::Read));
+        assert_eq!(op_action("paired_device_scope"), Some(Action::Tokens));
         assert_eq!(op_action("rm_rf"), None);
         assert_eq!(op_action("accounts"), Some(Action::Read));
         assert_eq!(op_action("account_remove"), Some(Action::Secrets));

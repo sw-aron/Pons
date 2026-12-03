@@ -612,10 +612,29 @@ enum TokenCommand {
         #[arg(long, value_enum, default_value_t = ScopeArg::Read)]
         scope: ScopeArg,
     },
-    /// List tokens (ids, names and scopes; never the secrets).
+    /// List tokens, i.e. paired devices: id, name, kind (phone, machine,
+    /// other), scope, last seen (and from where) and push registrations;
+    /// never the secrets.
     List,
-    /// Revoke a token by id (or by name when it's unique). Takes effect immediately.
+    /// Revoke a token by id (or by name when it's unique). Takes effect
+    /// immediately; its phones' push registrations are forgotten too.
     Revoke { id: String },
+    /// Rename a token's device. Its permissions.toml entries and push
+    /// registrations follow the new name.
+    Rename {
+        /// Token id (or its name, when unique).
+        id: String,
+        /// The new name: 1-64 letters, digits, '-', '_' or '.'.
+        name: String,
+    },
+    /// Change a token's access (its scope): read, write or admin. Takes
+    /// effect on its next request.
+    Scope {
+        /// Token id (or its name, when unique).
+        id: String,
+        #[arg(value_enum)]
+        scope: ScopeArg,
+    },
     /// Store a token made elsewhere (pons_ + 64 hex digits, e.g. a cloud
     /// host's deploy secret), replacing any token with the same name. The
     /// token is read from stdin or --from-env; only its hash is kept.
@@ -3004,6 +3023,21 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Remote(RemoteCommand::Token(TokenCommand::List)) => {
             let tokens = remote::token_list().map_err(|e| anyhow!(e))?;
             out.print(&tokens, || remote::render_tokens(&tokens))
+        }
+        Command::Remote(RemoteCommand::Token(TokenCommand::Rename { id, name })) => {
+            let device = remote::token_rename(&id, &name).map_err(|e| anyhow!(e))?;
+            out.print(&device, || {
+                format!("Renamed token {} to {}", device.id, device.name)
+            })
+        }
+        Command::Remote(RemoteCommand::Token(TokenCommand::Scope { id, scope })) => {
+            let device = remote::token_scope(&id, scope.into()).map_err(|e| anyhow!(e))?;
+            out.print(&device, || {
+                format!(
+                    "Token {} ({}) is now {}",
+                    device.id, device.name, device.scope
+                )
+            })
         }
         Command::Remote(RemoteCommand::Push(PushCommand::List)) => {
             let devices = remote::push_list().map_err(|e| anyhow!(e))?;
@@ -6323,6 +6357,8 @@ mod tests {
             ("remote token create", "pons_remote_token_create"),
             ("remote token list", "pons_remote_token_list"),
             ("remote token revoke", "pons_remote_token_revoke"),
+            ("remote token rename", "pons_remote_token_rename"),
+            ("remote token scope", "pons_remote_token_scope"),
             ("remote token import", "pons_remote_token_import"),
             ("cloud connect", "pons_cloud_connect"),
             ("cloud status", "pons_cloud_status"),

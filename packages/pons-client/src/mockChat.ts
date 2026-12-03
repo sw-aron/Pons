@@ -15,6 +15,7 @@ import type {
   Issue,
   LaneView,
   NotifyKindSetting,
+  PairedDevice,
   PushDevice,
   QueueEntry,
 } from "./types";
@@ -54,6 +55,10 @@ type Extras = Pick<
   | "pushUnregister"
   | "pushDevices"
   | "pushTest"
+  | "pairedDevices"
+  | "pairedDeviceRename"
+  | "pairedDeviceScope"
+  | "pairedDeviceRemove"
 >;
 
 interface Ctx {
@@ -97,6 +102,19 @@ export function createMockChats(ctx: Ctx): Extras {
   const queues = new Map<string, QueueEntry[]>();
   const notify = DEFAULT_NOTIFY.map((k) => ({ ...k }));
   const devices: PushDevice[] = [];
+  let paired: PairedDevice[] = [
+    { id: "demo", name: "demo", kind: "phone", scope: "admin", created_at: nowSec() - 86400 * 2, purpose: "phone",
+      last_seen_at: nowSec(), last_seen_addr: "100.101.42.7", pushes: 0, push_platforms: [], this_device: true },
+    { id: "9c2e41aa", name: "mac-mini", kind: "machine", scope: "admin", created_at: nowSec() - 86400 * 9, purpose: "device-runner",
+      last_seen_at: nowSec() - 3 * 3600, last_seen_addr: "100.88.3.21", pushes: 0, push_platforms: [] },
+    { id: "5fd0b7e3", name: "laptop", kind: "other", scope: "write", created_at: nowSec() - 86400 * 30,
+      last_seen_at: null, last_seen_addr: null, pushes: 0, push_platforms: [] },
+  ];
+  const pairedById = (id: string) => {
+    const d = paired.find((x) => x.id === id);
+    if (!d) throw new Error(`no token with id or name "${id}"`);
+    return d;
+  };
   let approvalId = 100;
 
   const add = (c: ChatState, entry: Record<string, unknown>) => {
@@ -551,6 +569,31 @@ export function createMockChats(ctx: Ctx): Extras {
       await delay(200);
       if (devices.length === 0) throw new Error("this device hasn't turned on pushes (push_register)");
       return { sent: devices.length };
+    },
+    async pairedDevices() {
+      await delay(60);
+      return { devices: paired.map((d) => ({ ...d, pushes: d.this_device ? devices.length : d.pushes })), can_manage: true };
+    },
+    async pairedDeviceRename(id, name) {
+      await delay(80);
+      const d = pairedById(id);
+      const n = name.trim();
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(n)) throw new Error(`token name "${n}" must be 1-64 letters, digits, '-', '_' or '.'`);
+      if (paired.some((x) => x.id !== id && x.name === n)) throw new Error(`another token is already named "${n}"`);
+      d.name = n;
+      return { ...d };
+    },
+    async pairedDeviceScope(id, scope) {
+      await delay(80);
+      const d = pairedById(id);
+      d.scope = scope;
+      return { ...d };
+    },
+    async pairedDeviceRemove(id) {
+      await delay(80);
+      const d = pairedById(id);
+      paired = paired.filter((x) => x.id !== id);
+      return { id: d.id, name: d.name, kind: d.kind, pushes_removed: d.pushes };
     },
   };
 }

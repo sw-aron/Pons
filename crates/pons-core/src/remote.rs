@@ -87,6 +87,8 @@ pub struct TokenRecord {
     /// What the token is for when it isn't a general remote-access token.
     /// [`PURPOSE_DEVICE_RUNNER`]: a host that paired this machine as a
     /// device (#134); accepted only on the `/v1/device/*` endpoints.
+    /// [`PURPOSE_PHONE`]: made by the app's "Pair a phone" (#146), so the
+    /// Paired devices list can say it's a phone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
 }
@@ -94,6 +96,10 @@ pub struct TokenRecord {
 /// The purpose of the token a paired host uses to run checks on this
 /// machine (see `crate::devices`).
 pub const PURPOSE_DEVICE_RUNNER: &str = "device-runner";
+
+/// The purpose of a token made by "Pair a phone" (#146). It changes
+/// nothing about what the token may do; it only labels the device.
+pub const PURPOSE_PHONE: &str = "phone";
 
 impl TokenRecord {
     /// Whether this token only lets a paired host run work here.
@@ -404,37 +410,147 @@ pub fn import_token(name: &str, scope: Scope, token: &str) -> Result<TokenRecord
     Ok(record)
 }
 
+/// The index of the token with this id, or the only one with this name.
+fn token_index(tokens: &[TokenRecord], id_or_name: &str) -> Result<usize, RemoteError> {
+    if let Some(i) = tokens.iter().position(|t| t.id == id_or_name) {
+        return Ok(i);
+    }
+    let named: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.name == id_or_name)
+        .map(|(i, _)| i)
+        .collect();
+    match named.as_slice() {
+        [i] => Ok(*i),
+        [] => Err(RemoteError::Invalid(format!(
+            "no token with id or name {id_or_name:?}"
+        ))),
+        _ => Err(RemoteError::Invalid(format!(
+            "several tokens are named {id_or_name:?}; use the id"
+        ))),
+    }
+}
+
+/// The token with this id (or unique name).
+pub fn find_token_by_id(id_or_name: &str) -> Result<TokenRecord, RemoteError> {
+    let tokens = list_tokens()?;
+    let i = token_index(&tokens, id_or_name)?;
+    Ok(tokens[i].clone())
+}
+
 /// Revoke by id (or by name, when exactly one token has it). Returns the
-/// revoked record.
+/// revoked record. Its "last seen" entry goes too.
 pub fn revoke_token(id_or_name: &str) -> Result<TokenRecord, RemoteError> {
     let mut tokens = list_tokens()?;
-    let index = match tokens.iter().position(|t| t.id == id_or_name) {
-        Some(i) => i,
-        None => {
-            let named: Vec<usize> = tokens
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.name == id_or_name)
-                .map(|(i, _)| i)
-                .collect();
-            match named.as_slice() {
-                [i] => *i,
-                [] => {
-                    return Err(RemoteError::Invalid(format!(
-                        "no token with id or name {id_or_name:?}"
-                    )));
-                }
-                _ => {
-                    return Err(RemoteError::Invalid(format!(
-                        "several tokens are named {id_or_name:?}; revoke by id"
-                    )));
-                }
-            }
-        }
-    };
+    let index = token_index(&tokens, id_or_name)?;
     let record = tokens.remove(index);
     write_tokens(tokens)?;
+    let _ = forget_seen(&record.id);
     Ok(record)
+}
+
+/// Rename a token (#146). The name is the token's principal, so its
+/// entries in `permissions.toml` (global and per repo) move to the new name
+/// unless another token still has the old one. Refuses a name another token
+/// already has, so principals stay unambiguous. Returns the updated record.
+pub fn rename_token(id_or_name: &str, new_name: &str) -> Result<TokenRecord, RemoteError> {
+    let new_name = new_name.trim();
+    validate_name(new_name)?;
+    let mut tokens = list_tokens()?;
+    let index = token_index(&tokens, id_or_name)?;
+    let old_name = tokens[index].name.clone();
+    if old_name == new_name {
+        return Ok(tokens[index].clone());
+    }
+    if tokens.iter().any(|t| t.name == new_name) {
+        return Err(RemoteError::Invalid(format!(
+            "another token is already named {new_name:?}"
+        )));
+    }
+    let shared = tokens
+        .iter()
+        .enumerate()
+        .any(|(i, t)| i != index && t.name == old_name);
+    if !shared {
+        crate::permissions::rename_principal(
+            &crate::permissions::Principal::Token(old_name),
+            &crate::permissions::Principal::Token(new_name.to_owned()),
+        )?;
+    }
+    tokens[index].name = new_name.to_owned();
+    let record = tokens[index].clone();
+    write_tokens(tokens)?;
+    Ok(record)
+}
+
+/// Change a token's scope (#146): the upper bound on what it may do.
+/// Takes effect on its next request.
+pub fn set_token_scope(id_or_name: &str, scope: Scope) -> Result<TokenRecord, RemoteError> {
+    let mut tokens = list_tokens()?;
+    let index = token_index(&tokens, id_or_name)?;
+    tokens[index].scope = scope;
+    let record = tokens[index].clone();
+    write_tokens(tokens)?;
+    Ok(record)
+}
+
+/// When a token was last used, and from where (#146). Kept apart from the
+/// token file, which the CLI rewrites, and written by ponsd at most once a
+/// minute per token, so authenticating never turns into a write per request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastSeen {
+    /// Unix seconds.
+    pub at: i64,
+    /// The client's address (Cloudflare's `Cf-Connecting-IP`, else the
+    /// peer), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SeenFile {
+    #[serde(default)]
+    seen: std::collections::BTreeMap<String, LastSeen>,
+}
+
+/// `~/.pons/remote-seen.toml` (0600).
+pub fn seen_path() -> PathBuf {
+    pons_home().join("remote-seen.toml")
+}
+
+/// Last-seen times by token id.
+pub fn read_seen() -> Result<std::collections::BTreeMap<String, LastSeen>, RemoteError> {
+    Ok(read_toml::<SeenFile>(&seen_path())?.seen)
+}
+
+/// Serializes read-modify-write of the seen file within a process: ponsd
+/// records from several blocking threads at once, and `write_private`'s
+/// temp file is per process, so unserialized writes could drop entries.
+static SEEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Record that a token was used (ponsd calls this, throttled). Entries for
+/// tokens that no longer exist are dropped on the way.
+pub fn record_seen(token_id: &str, seen: LastSeen) -> Result<(), RemoteError> {
+    let _guard = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = read_toml::<SeenFile>(&seen_path())?;
+    let ids: std::collections::HashSet<String> = list_tokens()?.into_iter().map(|t| t.id).collect();
+    file.seen.retain(|id, _| ids.contains(id));
+    if ids.contains(token_id) {
+        file.seen.insert(token_id.to_owned(), seen);
+    }
+    let text = toml::to_string(&file).expect("seen file serializes");
+    write_private(&seen_path(), &text)
+}
+
+fn forget_seen(token_id: &str) -> Result<(), RemoteError> {
+    let _guard = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = read_toml::<SeenFile>(&seen_path())?;
+    if file.seen.remove(token_id).is_some() {
+        let text = toml::to_string(&file).expect("seen file serializes");
+        write_private(&seen_path(), &text)?;
+    }
+    Ok(())
 }
 
 /// The token record matching a presented secret, if any. Every stored hash

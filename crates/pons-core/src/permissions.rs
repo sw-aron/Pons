@@ -504,6 +504,34 @@ pub fn remove_role(principal: &Principal, repo: Option<&Path>) -> Result<Permiss
     Ok(p)
 }
 
+/// Move a principal's entries (global and per repo) to another name, e.g.
+/// when a device token is renamed (#146). Does nothing when it has none;
+/// refuses when the new name already has entries of its own.
+pub fn rename_principal(from: &Principal, to: &Principal) -> Result<(), RemoteError> {
+    let mut p = read_permissions()?;
+    let has = |entries: &BTreeMap<Principal, Role>, who: &Principal| entries.contains_key(who);
+    if has(&p.users, to) || p.repo.values().any(|e| has(e, to)) {
+        return Err(RemoteError::Invalid(format!(
+            "{to} already has entries in permissions.toml; remove them first"
+        )));
+    }
+    let mut changed = false;
+    if let Some(role) = p.users.remove(from) {
+        p.users.insert(to.clone(), role);
+        changed = true;
+    }
+    for entries in p.repo.values_mut() {
+        if let Some(role) = entries.remove(from) {
+            entries.insert(to.clone(), role);
+            changed = true;
+        }
+    }
+    if changed {
+        write_permissions(&p)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

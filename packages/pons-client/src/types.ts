@@ -616,6 +616,37 @@ export interface CheckRun {
   passed: boolean;
   results: CheckResult[];
 }
+/** A paired device (#146): a device token on the host, never its secret. */
+export interface PairedDevice {
+  id: string;
+  name: string;
+  /** phone: the Pons phone app; machine: a host that runs checks there (Devices #134); other: anything else. */
+  kind: "phone" | "machine" | "other";
+  scope: "read" | "write" | "admin";
+  /** Unix seconds. */
+  created_at: number;
+  purpose?: string;
+  /** Unix seconds of the last request, to within a minute. */
+  last_seen_at: number | null;
+  last_seen_addr: string | null;
+  /** Phones this token registered for pushes. */
+  pushes: number;
+  push_platforms: string[];
+  /** This is the device asking. */
+  this_device?: boolean;
+}
+/** `devices`: every device for the owner, else only the caller's own row. */
+export interface PairedDeviceList {
+  devices: PairedDevice[];
+  /** Whether the caller may rename, change access of and remove other devices (owner, admin token). */
+  can_manage: boolean;
+}
+export interface RemovedDevice {
+  id: string;
+  name: string;
+  kind: PairedDevice["kind"];
+  pushes_removed: number;
+}
 /** A phone registered for pushes (`push_register`); the Expo token is masked. */
 export interface PushDevice {
   id: string;

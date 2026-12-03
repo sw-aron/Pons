@@ -256,7 +256,9 @@ fn agent_workflow_over_mcp() {
             "pons_remote_token_create",
             "pons_remote_token_import",
             "pons_remote_token_list",
+            "pons_remote_token_rename",
             "pons_remote_token_revoke",
+            "pons_remote_token_scope",
             "pons_remote_user_list",
             "pons_remote_user_remove",
             "pons_remote_user_set",
@@ -692,5 +694,100 @@ fn lane_previews_over_mcp() {
 
     drop(mcp);
     let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Paired devices (#146) over MCP: rename and change access work for the
+/// owner's own server, are refused from the main chat's and agents' servers,
+/// and no reply carries a token.
+#[test]
+fn paired_devices_are_owner_only_over_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let socket = tmp.path().join("no-daemon.sock");
+    let out = pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
+        .args(["remote", "token", "create", "--name", "phone", "--json"])
+        .env("PONS_DAEMON", "off")
+        .env("PONS_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let created: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let secret = created["token"].as_str().unwrap().to_owned();
+
+    let start = |env: &[(&str, &str)]| {
+        let mut cmd = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
+        cmd.arg("mcp")
+            .current_dir(tmp.path())
+            .env("PONS_DAEMON", "off")
+            .env("PONS_HOME", &home)
+            .env("PONS_SOCKET", &socket)
+            .env_remove("PONS_CHAT")
+            .env_remove("PONS_LANE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("start pons mcp");
+        let mut mcp = Mcp {
+            stdin: child.stdin.take().unwrap(),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            next_id: 1,
+        };
+        mcp.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "pons-test", "version": "0" }
+            }),
+        );
+        mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        (child, mcp)
+    };
+
+    for env in [
+        ("PONS_CHAT", tmp.path().to_str().unwrap()),
+        ("PONS_LANE", "fix"),
+    ] {
+        let (mut child, mut mcp) = start(&[env]);
+        let (is_error, text) = mcp.call_tool(
+            "pons_remote_token_rename",
+            json!({ "id": id, "name": "stolen" }),
+        );
+        assert!(is_error && text.contains("only the owner"), "{text}");
+        let (is_error, text) = mcp.call_tool(
+            "pons_remote_token_scope",
+            json!({ "id": id, "scope": "admin" }),
+        );
+        assert!(is_error && text.contains("only the owner"), "{text}");
+        drop(mcp);
+        let _ = child.wait();
+    }
+
+    let (mut child, mut mcp) = start(&[]);
+    let (is_error, text) = mcp.call_tool(
+        "pons_remote_token_rename",
+        json!({ "id": id, "name": "aron-phone" }),
+    );
+    assert!(!is_error, "{text}");
+    assert!(
+        text.contains("aron-phone") && !text.contains(&secret),
+        "{text}"
+    );
+    let (is_error, text) = mcp.call_tool(
+        "pons_remote_token_scope",
+        json!({ "id": id, "scope": "write" }),
+    );
+    assert!(!is_error && text.contains("\"write\""), "{text}");
+    let (is_error, text) = mcp.call_tool("pons_remote_token_list", json!({}));
+    assert!(!is_error, "{text}");
+    assert!(
+        text.contains("\"kind\"") && text.contains("\"phone\"") && !text.contains(&secret),
+        "{text}"
+    );
+    drop(mcp);
     let _ = child.wait();
 }
