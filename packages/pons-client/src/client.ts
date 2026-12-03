@@ -4,6 +4,7 @@ import type {
   AgentName,
   AgentRun,
   AgentSent,
+  AttachmentInput,
   Approval,
   ChatApproval,
   ChatEnded,
@@ -89,7 +90,11 @@ export interface PonsClient {
    */
   chatOpen(repo: string, opts?: { limit?: number }): Promise<ChatOpened>;
   chatStatus(repo: string): Promise<ChatStatus>;
-  chatSend(repo: string, text: string): Promise<ChatSent>;
+  /**
+   * Send a message. Attachments' `[Image #n]` / `[File #n: name]` tokens in
+   * the text refer to them by position (#156, see `attachmentRefs`).
+   */
+  chatSend(repo: string, text: string, attachments?: AttachmentInput[]): Promise<ChatSent>;
   /** `background` also stops the chat's background tasks (#163). */
   chatStop(repo: string, clearQueue?: boolean, background?: boolean): Promise<ChatStatus>;
   /** Start over without a handoff (forgets the session). */

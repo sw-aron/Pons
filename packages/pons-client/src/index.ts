@@ -23,3 +23,13 @@ export {
   type Transport,
 } from "./events";
 export { enablePush, pushTarget, type PushPermission, type PushPlatform, type PushSetup, type PushTarget } from "./push";
+export {
+  attachmentToken,
+  insertTokens,
+  removeAttachmentToken,
+  renumber as renumberAttachmentTokens,
+  splitAttachmentTokens,
+  syncAttachmentTokens,
+  type RefFile,
+  type TokenPart,
+} from "./attachmentRefs";

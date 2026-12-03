@@ -804,6 +804,11 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return null;
     case "reveal":
       return null; // Finder isn't reachable from the browser preview.
+    case "chat_attachment_preview": {
+      const path = String(args.path ?? "");
+      if (!mockMime(path).startsWith("image/")) throw `${path.split("/").pop()} isn't an image`;
+      return mockAttachmentData.get(path) ?? MOCK_PICTURE;
+    }
     case "repo_remove":
       return true; // The sample list is fixed; the repo comes back on the next poll.
     case "repos":
@@ -1541,7 +1546,10 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
         const name = f.name ?? f.path?.split("/").pop() ?? "attachment";
         const size = f.data ? Math.floor((f.data.length * 3) / 4) : 48_213;
         if (size > 10 * 1024 * 1024) throw `${name} is ${(size / 1048576).toFixed(1)} MB; attachments can be at most 10.0 MB`;
-        return { name, mime: f.mime ?? "application/octet-stream", path: `/Users/you/.pons/chat/demo-main/attachments/${seq}/${name}`, size };
+        const mime = f.mime ?? mockMime(name);
+        const path = `/Users/you/.pons/chat/demo-main/attachments/${seq}/${name}`;
+        if (f.data && mime.startsWith("image/")) mockAttachmentData.set(path, `data:${mime};base64,${f.data}`);
+        return { name, mime, path, size };
       });
       const id = chatPush({ kind: "user", text, from: "human:you", ...(attachments.length ? { attachments } : {}) });
       chatMock.queue.push({ id, text, from: "human:you", source: "user", at: Date.now() });
@@ -1695,4 +1703,16 @@ async function mockRemoteAccess(command: string, args: Record<string, unknown>):
     magicdns_url: listening ? listener!.magicdns_url ?? null : known ? TS_DNS : null,
     tokens: [{ id: "a1b2c3", name: "phone", scope: "write", created_at: 1764600000 }],
   } satisfies RemoteAccessStatus;
+}
+
+// Chat attachments (#156): pasted images keep their bytes for the preview;
+// picked files (paths) show a stand-in picture.
+const mockAttachmentData = new Map<string, string>();
+const MOCK_PICTURE = `data:image/svg+xml;utf8,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" fill="#f4f4f5"/><rect x="40" y="40" width="560" height="44" rx="8" fill="#e4e4e7"/><rect x="40" y="110" width="360" height="250" rx="8" fill="#e4e4e7"/><rect x="420" y="110" width="180" height="250" rx="8" fill="#d4d4d8"/></svg>',
+)}`;
+function mockMime(name: string): string {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  return ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", pdf: "application/pdf" } as Record<string, string>)[ext]
+    ?? "application/octet-stream";
 }

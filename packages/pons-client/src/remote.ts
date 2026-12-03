@@ -158,7 +158,8 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
       }
     },
     chatStatus: (repo) => request<ChatStatus>(repo, "chat_status"),
-    chatSend: (repo, text) => request<ChatSent>(repo, "chat_send", { text, from: actor }),
+    chatSend: (repo, text, attachments = []) =>
+      request<ChatSent>(repo, "chat_send", { text, from: actor, ...(attachments.length ? { attachments } : {}) }),
     chatStop: (repo, clearQueue = false, background = false) =>
       request<ChatStatus>(repo, "chat_stop", {
         ...(clearQueue ? { clear_queue: true } : {}),

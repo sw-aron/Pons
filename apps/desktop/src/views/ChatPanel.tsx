@@ -14,7 +14,8 @@ import type { Go } from "../App";
 import { Markdown, type CodeActions } from "../markdown";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner } from "../ui";
 import { describeTool, toolName, type ActionLink } from "./chatActions";
-import { Composer, PaperclipIcon, size } from "./ChatComposer";
+import { UserMessage } from "./ChatAttachments";
+import { Composer } from "./ChatComposer";
 import { useAgentOptions } from "./ModelPicker";
 
 const HISTORY = 200;
@@ -426,18 +427,7 @@ function EntryRow(props: {
               {queued && <span className="chip">queued</span>}
             </div>
           )}
-          {e.text && <div className="chat-bubble selectable">{e.text}</div>}
-          {!!e.attachments?.length && (
-            <div className="chat-attachments">
-              {e.attachments.map((a) => (
-                <span key={a.path} className="attachment-chip" title={a.path}>
-                  <PaperclipIcon size={12} />
-                  <span className="ellipsis">{a.name}</span>
-                  <span className="faint">{size(a.size)}</span>
-                </span>
-              ))}
-            </div>
-          )}
+          <UserMessage text={e.text} attachments={e.attachments ?? []} />
         </div>
       );
     case "event":

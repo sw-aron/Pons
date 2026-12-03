@@ -347,10 +347,17 @@ export function createMockChats(ctx: Ctx): Extras {
       await delay(60);
       return status(repo);
     },
-    async chatSend(repo, text) {
+    async chatSend(repo, text, files = []) {
       await delay(120);
       const c = chat(repo);
-      const e = add(c, { kind: "user", text, from: "human:you" });
+      const seq = c.seq + 1;
+      const attachments = files.map((f) => ({
+        name: f.name,
+        mime: f.mime ?? "application/octet-stream",
+        path: `/Users/you/.pons/chat/demo-main/attachments/${seq}/${f.name}`,
+        size: Math.floor((f.data.length * 3) / 4),
+      }));
+      const e = add(c, { kind: "user", text, from: "human:you", ...(attachments.length ? { attachments } : {}) });
       c.queue.push({ id: e.seq, text, from: "human:you", at: Date.now() });
       const queued = !!c.running;
       startTurn(repo);

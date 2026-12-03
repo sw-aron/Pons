@@ -936,7 +936,8 @@ fn attachments_and_effort_reach_claude() {
     let notes = env.root.join("notes.txt");
     std::fs::write(&notes, "some notes").unwrap();
 
-    // Live: the image goes in as an image block, the text file by path.
+    // Live: the image goes in as an image block; the note names both by
+    // their reference tokens and paths (#156).
     let sent = env.json(&[
         "chat",
         "send",
@@ -977,12 +978,12 @@ fn attachments_and_effort_reach_claude() {
     let text = content[1]["text"].as_str().unwrap();
     assert!(
         text.ends_with(&format!(
-            "look at these\n\nAttached files (read them from these paths):\n- {} (text/plain, 10)",
+            "look at these\n\nAttached files ([Image #n] and [File #n] in the message refer to these; read them from these paths):\n- [Image #1] {} (image/png, 3 bytes); also attached above as image 1\n- [File #2: notes.txt] {} (text/plain, 10 bytes)",
+            files[0]["path"].as_str().unwrap(),
             files[1]["path"].as_str().unwrap()
         )),
         "{text}"
     );
-    assert!(!text.contains("shot.png"), "images aren't listed: {text}");
 
     // A message with only an attachment is fine; a too-big one is refused.
     let big = env.root.join("big.bin");
@@ -1113,7 +1114,7 @@ fn per_turn_runs_reference_attachments_by_path() {
     let prompt = env.prompt(0);
     assert!(
         prompt.ends_with(&format!(
-            "see\n\nAttached files (read them from these paths):\n- {stored} (image/png, 3)"
+            "see\n\nAttached files ([Image #n] and [File #n] in the message refer to these; read them from these paths):\n- [Image #1] {stored} (image/png, 3 bytes)"
         )),
         "{prompt}"
     );

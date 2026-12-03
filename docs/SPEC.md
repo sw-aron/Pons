@@ -1772,9 +1772,25 @@ before it. Unknown entry kinds render as notices.
   (PNG, JPEG, GIF, WebP) as base64 `image` content blocks in the stream-json
   user message and list other files by path in the text; per-turn runs
   (`PONS_CHAT_LIVE=0`) and lane agent follow-ups list every file by path
-  ("Attached files (read them from these paths): …"). `pons chat send
+  ("Attached files … read them from these paths: …"). `pons chat send
   --attach <path>` and `pons_chat_send attachments` (paths) do the same;
   `pons agent send --attach/--model/--effort` and `pons_agent_send` match.
+- **Reference tokens (#156).** Attaching (pick, drop or paste) puts a token
+  at the cursor: `[Image #1]` for images, `[File #2: name.pdf]` for other
+  files, numbered by the attachment's place in the message (images and
+  files share the count). Chips show their number; removing a chip deletes
+  its token, deleting a token drops its attachment, and the rest renumber.
+  The helpers live in `packages/pons-client/src/attachmentRefs.ts`, shared by
+  the desktop and phone composers. Every prompt lists each attachment by its
+  token and path (`- [Image #1] /…/attachments/7/shot.png (image/png, 1234
+  bytes)`, plus "also attached above as image n" for images sent as content
+  blocks), so "look at [Image #1]" resolves. The transcript renders tokens
+  as small accent links: images open a preview (the desktop's
+  `chat_attachment_preview` command, which reads only files under the chats'
+  `attachments/` folders), other files show in Finder. The phone's main chat
+  has a photo button (`expo-image-picker`, JPEG at 0.6 quality, base64) that
+  inserts the same tokens; over remote, `chat_send` attachments must carry
+  `data`, and a `path` is refused (a phone must not name files on the Mac).
 - **@ files.** Typing `@` lists the repo's files (the lane's for an agent
   chat, from `files`), filtered as you type; Enter/Tab inserts `@path`.
 - **Model and effort.** The button shows the model and effort in effect
@@ -3758,3 +3774,4 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | CLI tools on the PATH (#145): Install no longer ends with "add it to ~/.zshrc". It picks the link directory from the login shell's PATH (`$SHELL -lc`), preferring a writable directory already on it (`/usr/local/bin`, `/opt/homebrew/bin`), else `~/.local/bin` plus one marked, idempotent line in the shell's login profile (`~/.zprofile` for zsh, not `~/.zshrc`, because `-lc` and new terminals both read it; bash's actual login file; a fish `conf.d` file), skipped when an equivalent line is already there, and removed by Uninstall. Exposed as `pons cli status/install/uninstall` and `pons_cli_*` MCP tools; install/uninstall are owner actions refused for the main chat and lane agents. |
 | 2026-12-03 | Paired devices (#146): one list of device tokens for Settings, the phone, the CLI and MCP, built in `pons_api::paired_devices` from the token file, a separate last-seen file and the push file. Last seen lives in its own file (`remote-seen.toml`) written only by ponsd, at most once a minute per token and off the request path, so the token file (rewritten by the CLI) never races ponsd and authentication stays read-only on the hot path. Kind comes from the token's optional `purpose` (same field and `device-runner` value as Devices #134, plus `phone` from Pair a phone), push registrations, then the name for older phone tokens. Renaming moves the principal's permissions entries so a rename never changes what a device may do, and refuses duplicate names so principals stay unambiguous. Over HTTP the owner (admin token, `tokens` action) manages every device and other tokens only themselves; creating tokens stays host-only. MCP rename and scope refuse inside the main chat and lane agents. "Change access" is the token scope (read/write/admin); roles stay in `pons remote user`. The HTTP ops are `paired_device*`, since `devices` is the machines list from Devices (#134). |
 | 2026-12-03 | `!` commands and code block actions (#147): commands run as the owner with `$SHELL -lc` in the chat's directory (repo root or lane), detached in their own process group and tracked under the chat dir, so they outlive turns and clients; `ponsd` follows them under a lock (readers catch up when it isn't running) and stops them all on shutdown. Owner-only (refused for `agent:` actors, in runs, in the chat's and agents' deny lists; remote `shell` action needs the owner role), never through approvals. Transcript output is cleaned of ANSI and capped at 64 KB with a 4000-char tail; the full log (1 MB per read) is behind Show all. The output reaches the chat as context on the next queued message, not as a turn of its own. Open in Terminal hands each terminal only a self-deleting quoted script's path; the terminal choice is a desktop setting. The phone uses `expo-clipboard` with a share-sheet fallback. |
+| 2026-12-03 | Attachment reference tokens (#156): the composers put `[Image #n]` / `[File #n: name]` in the text, numbered by position in the message, and the daemon labels each attachment with the same token in the prompt rather than rewriting the text, so the transcript keeps what the person typed and numbering needs no extra field on the message. Tokens and chips stay in sync client-side (one shared helper module in `@pons/client`). The transcript's image preview reads files through pons-api only from the chats' `attachments/` folders. Remote `chat_send` refuses attachment paths (they'd let a paired device read any file on the host); phones send base64 photos, kept under the 4 MB remote body limit. |

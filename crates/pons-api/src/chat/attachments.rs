@@ -9,9 +9,11 @@
 //!   after the original moves; the `user` entry and the queued message list
 //!   them ([`ChatAttachment`]).
 //! - **To Claude Code:** in live turns images (PNG, JPEG, GIF, WebP) go in
-//!   the stream-json user message as base64 `image` content blocks and other
-//!   files are referenced by path in the text; per-turn runs (and lane agent
-//!   follow-ups) reference every file by path in the prompt.
+//!   the stream-json user message as base64 `image` content blocks; per-turn
+//!   runs (and lane agent follow-ups) only get paths. Either way the prompt
+//!   lists every attachment by its reference token and path (#156):
+//!   `- [Image #1] /…/shot.png (image/png, 1234 bytes)`, matching the tokens
+//!   the composers put in the message text.
 
 use std::path::{Path, PathBuf};
 
@@ -211,19 +213,43 @@ pub fn is_image(mime: &str) -> bool {
     )
 }
 
-/// The lines that reference attachments by path in a prompt. With
-/// `inline_images`, images are left out (they go as content blocks).
+/// The reference token for the attachment at 1-based position `n` (#156):
+/// `[Image #1]` for images, `[File #2: name]` for anything else. The
+/// composers put the same token in the message text (see
+/// `packages/pons-client/src/attachmentRefs.ts`), so the agent can match
+/// "look at [Image #1]" to the file.
+pub fn token(n: usize, a: &ChatAttachment) -> String {
+    if a.mime.starts_with("image/") {
+        format!("[Image #{n}]")
+    } else {
+        let name = a.name.replace('[', "(").replace(']', ")");
+        format!("[File #{n}: {name}]")
+    }
+}
+
+/// The lines that tell the agent which file each reference token in the
+/// message means, by path. With `inline_images`, images also go as content
+/// blocks (in order) and their lines say so.
 pub fn prompt_note(attachments: &[ChatAttachment], inline_images: bool) -> String {
-    let listed: Vec<&ChatAttachment> = attachments
-        .iter()
-        .filter(|a| !(inline_images && is_image(&a.mime)))
-        .collect();
-    if listed.is_empty() {
+    if attachments.is_empty() {
         return String::new();
     }
-    let mut text = String::from("Attached files (read them from these paths):");
-    for a in listed {
-        text.push_str(&format!("\n- {} ({}, {})", a.path, a.mime, a.size));
+    let mut text = String::from(
+        "Attached files ([Image #n] and [File #n] in the message refer to these; read them from these paths):",
+    );
+    let mut image = 0;
+    for (i, a) in attachments.iter().enumerate() {
+        text.push_str(&format!(
+            "\n- {} {} ({}, {} bytes)",
+            token(i + 1, a),
+            a.path,
+            a.mime,
+            a.size
+        ));
+        if inline_images && is_image(&a.mime) {
+            image += 1;
+            text.push_str(&format!("; also attached above as image {image}"));
+        }
     }
     text
 }
@@ -238,24 +264,61 @@ pub fn with_note(text: &str, attachments: &[ChatAttachment], inline_images: bool
     }
 }
 
-/// A stream-json user message's `content`: the text, after one image block
-/// per image attachment (read from where it's stored; one that can't be read
-/// is referenced by path instead).
+/// A stream-json user message's `content`: one image block per image
+/// attachment (read from where it's stored), then the text, which already
+/// lists every attachment by token and path ([`prompt_note`]), so an image
+/// that can't be read is still reachable by path.
 pub fn content_blocks(text: &str, images: &[ChatAttachment]) -> Value {
     let mut blocks = Vec::new();
-    let mut missing = Vec::new();
     for a in images.iter().filter(|a| is_image(&a.mime)) {
-        match std::fs::read(&a.path) {
-            Ok(bytes) => blocks.push(json!({
+        if let Ok(bytes) = std::fs::read(&a.path) {
+            blocks.push(json!({
                 "type": "image",
                 "source": { "type": "base64", "media_type": a.mime, "data": base64_encode(&bytes) },
-            })),
-            Err(_) => missing.push(a.clone()),
+            }));
         }
     }
-    let text = with_note(text, &missing, false);
     blocks.push(json!({ "type": "text", "text": text }));
     Value::Array(blocks)
+}
+
+/// An image attachment as a `data:` URL, for the transcript's preview
+/// (#156). Only files Pons stored as chat attachments (under
+/// `~/.pons/chat/*/attachments` or `~/.pons/agents/chats/*/attachments`)
+/// are read, so this can't be used to read anything else on disk.
+pub fn preview(path: &str) -> Result<String, String> {
+    let home = pons_core::registry::pons_home();
+    let home = home.canonicalize().unwrap_or(home);
+    let real = Path::new(path)
+        .canonicalize()
+        .map_err(|e| format!("can't read {path}: {e}"))?;
+    let chat_roots = [home.join("chat"), home.join("agents").join("chats")];
+    let stored = chat_roots.iter().any(|root| {
+        real.strip_prefix(root).is_ok_and(|rest| {
+            let mut parts = rest.components();
+            // <chat key>/attachments/<seq>/<name>
+            parts.next().is_some()
+                && parts.next().is_some_and(|c| c.as_os_str() == "attachments")
+                && parts.count() == 2
+        })
+    });
+    if !stored {
+        return Err(format!("{path} isn't a chat attachment"));
+    }
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mime = mime_for(&name);
+    if !mime.starts_with("image/") {
+        return Err(format!("{name} isn't an image"));
+    }
+    let meta = std::fs::metadata(&real).map_err(|e| format!("can't read {path}: {e}"))?;
+    if meta.len() > MAX_BYTES {
+        return Err(too_big(&name, meta.len()));
+    }
+    let bytes = std::fs::read(&real).map_err(|e| format!("can't read {path}: {e}"))?;
+    Ok(format!("data:{mime};base64,{}", base64_encode(&bytes)))
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

@@ -3084,6 +3084,63 @@ warning: something on stderr
     }
 
     #[test]
+    fn attachments_are_named_by_their_tokens_in_the_prompt() {
+        let root = temp_home().join("repo-tokens");
+        std::fs::create_dir_all(&root).unwrap();
+        let sent = send(
+            &root,
+            &ChatSendOptions {
+                text: "compare [Image #1] with [File #2: spec.pdf]".into(),
+                attachments: vec![
+                    AttachmentInput {
+                        name: Some("shot.png".into()),
+                        data: Some(attachments::base64_encode(b"PNG")),
+                        ..Default::default()
+                    },
+                    AttachmentInput {
+                        name: Some("spec.pdf".into()),
+                        data: Some(attachments::base64_encode(b"%PDF")),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let queue = read_state(&chat_dir(&root), &root).queue;
+        let message = queue.iter().find(|m| m.id == sent.id).unwrap();
+        let [png, pdf] = &message.attachments[..] else {
+            panic!("two attachments")
+        };
+        let prompt = turn_prompt(&queue);
+        assert!(prompt.starts_with("compare [Image #1] with [File #2: spec.pdf]\n\n"));
+        assert!(prompt.contains(&format!("\n- [Image #1] {} (image/png, 3 bytes)", png.path)));
+        assert!(prompt.contains(&format!(
+            "\n- [File #2: spec.pdf] {} (application/pdf, 4 bytes)",
+            pdf.path
+        )));
+        let live = turn_prompt_with(&queue, true);
+        assert!(live.contains("(image/png, 3 bytes); also attached above as image 1"));
+        assert!(!live.contains("pdf, 4 bytes); also"));
+
+        // The transcript's preview reads stored images, nothing else.
+        assert_eq!(
+            attachments::preview(&png.path).unwrap(),
+            format!(
+                "data:image/png;base64,{}",
+                attachments::base64_encode(b"PNG")
+            )
+        );
+        assert!(attachments::preview(&pdf.path).is_err());
+        let outside = temp_home().join("repo-tokens").join("secret.png");
+        std::fs::write(&outside, b"PNG").unwrap();
+        assert!(attachments::preview(&outside.to_string_lossy()).is_err());
+        let sneaky = format!("{}/../../../repo-tokens/secret.png", png.path);
+        assert!(attachments::preview(&sneaky).is_err());
+        reset(&root).unwrap();
+    }
+
+    #[test]
     fn session_ids_are_uuids() {
         let id = new_session_id();
         assert_eq!(id.len(), 36);

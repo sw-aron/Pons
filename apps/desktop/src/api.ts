@@ -1397,6 +1397,8 @@ export const api = {
       ...(extras.effort !== undefined ? { effort: extras.effort } : {}),
       ...(extras.attachments?.length ? { attachments: extras.attachments } : {}),
     }),
+  /** A sent image attachment as a data: URL (the transcript's preview, #156). */
+  attachmentPreview: (path: string) => call<string>("chat_attachment_preview", { path }),
   /** The system file picker (chat attachments); [] when cancelled. */
   pickFiles: (title: string | null = null) => call<string[]>("pick_files", { title }),
   /** `background` also stops the chat's background tasks (#163). */

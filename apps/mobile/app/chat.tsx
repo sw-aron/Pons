@@ -71,8 +71,9 @@ export default function MainChat() {
         error={chat.error}
         canAnswer={canAdmin(me, demo)}
         cantSend={canWrite(me, demo) ? null : "Talking to the chat needs a write token (it starts agents and lands)."}
-        onSend={async (text) => {
-          const sent = await client.chatSend(repo, text);
+        canAttach
+        onSend={async (text, attachments) => {
+          const sent = await client.chatSend(repo, text, attachments);
           chat.setStatus(sent.status);
           await chat.refresh();
         }}

@@ -443,6 +443,23 @@ export interface ShellOutput {
   next_offset: number;
   truncated: boolean;
 }
+/** A file sent with a chat message, as the host stored it (#104). */
+export interface ChatAttachment {
+  name: string;
+  mime: string;
+  /** Where the host stored it (a path on that machine). */
+  path: string;
+  size: number;
+}
+/**
+ * A file to send with a chat message. From a phone it carries its bytes
+ * (base64 `data`); the host refuses paths from other devices (#156).
+ */
+export interface AttachmentInput {
+  name: string;
+  mime?: string;
+  data: string;
+}
 interface ChatEntryBase {
   seq: number;
   /** Unix milliseconds. */
@@ -452,7 +469,7 @@ interface ChatEntryBase {
 }
 export type ChatEntry = ChatEntryBase &
   (
-    | { kind: "user"; text: string; from: string }
+    | { kind: "user"; text: string; from: string; attachments?: ChatAttachment[] }
     | { kind: "event"; text: string; source: string }
     | { kind: "turn_start"; messages: number[]; session_id: string; resumed: boolean; model?: string | null }
     | { kind: "assistant"; text: string }

@@ -4,16 +4,34 @@
 // Allow (filled) and Always allow / Deny (text), a working line, the queue,
 // and Stop. A message starting with `!` runs a shell command on the Mac
 // (#147); its output streams back as a shell row.
-import type { ApprovalStatus, ChatApproval, ChatEntry, ChatStatus, ShellOutput } from "@pons/client";
+//
+// Where the host takes attachments (the main chat), the composer's photo
+// button attaches pictures and puts an `[Image #n]` token at the cursor
+// (#156), kept in step with the chips like on the desktop. Sent messages
+// show their tokens in the accent color with the attachments' names below.
+import {
+  insertTokens,
+  removeAttachmentToken,
+  splitAttachmentTokens,
+  syncAttachmentTokens,
+  type ApprovalStatus,
+  type AttachmentInput,
+  type ChatApproval,
+  type ChatAttachment,
+  type ChatEntry,
+  type ChatStatus,
+  type ShellOutput,
+} from "@pons/client";
+import * as ImagePicker from "expo-image-picker";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { FlatList, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
+import { FlatList, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { mono, space, useTheme } from "../lib/theme";
 import { Markdown, type CodeActions } from "./Markdown";
 import { Button, ErrorBox } from "./ui";
 
 type Item =
-  | { key: string; kind: "user"; text: string; from: string; ts: number }
+  | { key: string; kind: "user"; text: string; from: string; ts: number; attachments: ChatAttachment[] }
   | { key: string; kind: "assistant"; text: string }
   | { key: string; kind: "tools"; calls: { name: string; error: boolean; detail: string }[] }
   | { key: string; kind: "line"; text: string; strong?: boolean }
@@ -92,7 +110,7 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
         shellOf(e.id, key).end = e;
         break;
       case "user":
-        out.push({ key, kind: "user", text: e.text, from: e.from, ts: e.ts });
+        out.push({ key, kind: "user", text: e.text, from: e.from, ts: e.ts, attachments: e.attachments ?? [] });
         break;
       case "assistant":
         if (e.text.trim()) out.push({ key, kind: "assistant", text: e.text });
@@ -315,7 +333,9 @@ export interface ChatViewProps {
   /** null: may send. Otherwise why not (shown instead of the composer). */
   cantSend: string | null;
   canAnswer: boolean;
-  onSend(text: string): Promise<void>;
+  onSend(text: string, attachments: AttachmentInput[]): Promise<void>;
+  /** Show the photo button (the host takes attachments in this chat). */
+  canAttach?: boolean;
   onStop?(): Promise<void>;
   onAnswer(id: number, allow: boolean, always: boolean): Promise<void>;
   /** Above the transcript (session line, links). */
@@ -335,11 +355,27 @@ export interface ChatViewProps {
   runWhere?: string;
 }
 
+/** The most attachments a message takes (the host's limit). */
+const MAX_FILES = 10;
+/** The host takes request bodies up to 4 MB; leave room for the rest. */
+const MAX_DATA_CHARS = 3_500_000;
+
+interface Picked extends AttachmentInput {
+  key: string;
+  mime: string;
+  uri: string;
+}
+
 export function ChatView(p: ChatViewProps) {
   const t = useTheme();
   const insets = useSafeAreaInsets();
   const list = useRef<FlatList<Item>>(null);
   const [text, setText] = useState(p.initialText ?? "");
+  const [files, setFiles] = useState<Picked[]>([]);
+  const latest = useRef({ text, files });
+  latest.current = { text, files };
+  const selection = useRef({ start: text.length, end: text.length });
+  const [caret, setCaret] = useState<{ start: number; end: number } | undefined>(undefined);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -375,18 +411,85 @@ export function ChatView(p: ChatViewProps) {
     return () => clearInterval(id);
   }, [running]);
 
+  const putText = (next: string, nextFiles: Picked[], at?: number) => {
+    latest.current = { text: next, files: nextFiles };
+    setText(next);
+    setFiles(nextFiles);
+    if (at !== undefined) {
+      selection.current = { start: at, end: at };
+      setCaret({ start: at, end: at });
+    }
+  };
+
+  const attach = async () => {
+    setSendError(null);
+    const room = MAX_FILES - latest.current.files.length;
+    if (room <= 0) {
+      setSendError(`A message takes at most ${MAX_FILES} attachments.`);
+      return;
+    }
+    const picked = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ["images"],
+      allowsMultipleSelection: true,
+      selectionLimit: room,
+      base64: true,
+      quality: 0.6,
+      exif: false,
+    });
+    if (picked.canceled) return;
+    const stamp = Date.now();
+    const added: Picked[] = picked.assets
+      .filter((a) => !!a.base64)
+      .slice(0, room)
+      .map((a, i) => {
+        // The picker hands back JPEG data unless the photo is a GIF or PNG kept as is.
+        const mime = a.mimeType ?? "image/jpeg";
+        const ext = mime === "image/png" ? "png" : mime === "image/gif" ? "gif" : "jpg";
+        return { key: `${stamp}-${i}`, name: a.fileName || `photo-${stamp}${i ? `-${i}` : ""}.${ext}`, mime, data: a.base64!, uri: a.uri };
+      });
+    if (!added.length) return;
+    const { text: cur, files: prev } = latest.current;
+    const total = [...prev, ...added].reduce((n, f) => n + f.data.length, 0);
+    if (total > MAX_DATA_CHARS) {
+      setSendError("Those photos are too big to send from the phone together (about 2.5 MB at most). Pick fewer.");
+      return;
+    }
+    const next = insertTokens(cur, selection.current.start, added, prev.length + 1);
+    putText(next.text, [...prev, ...added], next.caret);
+  };
+
+  const removeFile = (key: string) => {
+    const { text: cur, files: prev } = latest.current;
+    const i = prev.findIndex((f) => f.key === key);
+    if (i < 0) return;
+    putText(removeAttachmentToken(cur, prev, i), prev.filter((f) => f.key !== key));
+  };
+
+  const onChangeText = (value: string) => {
+    const { text: prevText, files: prev } = latest.current;
+    const synced = prev.length ? syncAttachmentTokens(prevText, value, prev) : null;
+    if (!synced) {
+      latest.current = { text: value, files: prev };
+      setText(value);
+      setCaret(undefined);
+      return;
+    }
+    putText(synced.text, prev.filter((_, i) => synced.keep[i]));
+  };
+
   const send = async () => {
     const body = text.trim();
-    if (!body) return;
+    if (!body && !files.length) return;
     setSending(true);
     setSendError(null);
     try {
       if (shellMode) {
         const command = body.slice(1).trim();
         if (!command) throw new Error("Type a command after the !");
+        if (files.length) throw new Error("Attachments can't go with a ! command.");
         await p.onRun!(command);
-      } else await p.onSend(body);
-      setText("");
+      } else await p.onSend(body, files.map(({ name, mime, data }) => ({ name, mime, data })));
+      putText("", []);
       atBottom.current = true;
     } catch (e) {
       setSendError(e instanceof Error ? e.message : String(e));
@@ -422,9 +525,24 @@ export function ChatView(p: ChatViewProps) {
           <View style={[s.userRow, !mine && { justifyContent: "flex-start" }]}>
             <View style={[s.bubble, { backgroundColor: mine ? t.accSoft : t.raised, borderColor: mine ? t.accBorder : t.border }]}>
               {!mine && <Text style={[s.meta, { color: t.text3 }]}>{item.from}</Text>}
-              <Text selectable style={[s.userText, { color: t.text }]}>
-                {item.text}
-              </Text>
+              {!!item.text && (
+                <Text selectable style={[s.userText, { color: t.text }]}>
+                  {splitAttachmentTokens(item.text).map((part, i) =>
+                    typeof part === "string" || !item.attachments[part.n - 1] ? (
+                      typeof part === "string" ? part : part.token
+                    ) : (
+                      <Text key={i} style={{ color: t.accText, fontWeight: "600" }}>
+                        {part.token}
+                      </Text>
+                    ),
+                  )}
+                </Text>
+              )}
+              {item.attachments.map((a, i) => (
+                <Text key={a.path} numberOfLines={1} style={[s.meta, { color: t.text2 }]}>
+                  #{i + 1} {a.name}
+                </Text>
+              ))}
             </View>
           </View>
         );
@@ -510,23 +628,60 @@ export function ChatView(p: ChatViewProps) {
         {p.cantSend ? (
           <Text style={[s.meta, { color: t.text2, paddingVertical: space.sm }]}>{p.cantSend}</Text>
         ) : (
+          <>
+          {files.length > 0 && (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.chips} keyboardShouldPersistTaps="handled">
+              {files.map((f, i) => (
+                <View key={f.key} style={[s.chip, { borderColor: t.border, backgroundColor: t.raised }]}>
+                  <Image source={{ uri: f.uri }} style={s.thumb} />
+                  <Text style={[s.meta, { color: t.text2 }]}>#{i + 1}</Text>
+                  <Pressable onPress={() => removeFile(f.key)} hitSlop={8} accessibilityLabel={`Remove image ${i + 1}`}>
+                    <Text style={[s.meta, { color: t.text3 }]}>✕</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </ScrollView>
+          )}
           <View style={s.inputRow}>
+            {p.canAttach && (
+              <Pressable
+                onPress={() => void attach()}
+                disabled={sending}
+                hitSlop={6}
+                accessibilityLabel="Attach photos"
+                style={[s.attach, { borderColor: t.border }]}
+              >
+                <Text style={{ color: t.text2, fontSize: 20, lineHeight: 22 }}>+</Text>
+              </Pressable>
+            )}
             <TextInput
               ref={input}
               style={[s.input, shellMode && { fontFamily: mono, fontSize: 14 }, { color: t.text, backgroundColor: t.raised, borderColor: t.border }]}
               placeholder={p.placeholder ?? (running ? (p.status?.live ? "It sees this at its next step" : "Queued until this turn ends") : p.onRun ? "Message, or ! to run a command" : "Message")}
               placeholderTextColor={t.text3}
               value={text}
-              onChangeText={setText}
+              onChangeText={onChangeText}
+              selection={caret}
+              onSelectionChange={(e) => {
+                selection.current = e.nativeEvent.selection;
+                if (caret) setCaret(undefined);
+              }}
               multiline
               editable={!sending}
             />
-            {running && p.onStop && !text.trim() ? (
+            {running && p.onStop && !text.trim() && !files.length ? (
               <Button title="Stop" kind="ghost" busy={stopping} disabled={stopping} onPress={() => void stop()} />
             ) : (
-              <Button title={shellMode ? "Run" : "Send"} kind="primary" busy={sending} disabled={sending || !text.trim()} onPress={() => void send()} />
+              <Button
+                title={shellMode ? "Run" : "Send"}
+                kind="primary"
+                busy={sending}
+                disabled={sending || (shellMode ? !text.trim() : !text.trim() && !files.length)}
+                onPress={() => void send()}
+              />
             )}
           </View>
+          </>
         )}
       </View>
     </KeyboardAvoidingView>
@@ -559,5 +714,9 @@ const s = StyleSheet.create({
   shellActions: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", gap: space.xs },
   composer: { borderTopWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: space.sm, gap: space.xs },
   inputRow: { flexDirection: "row", alignItems: "flex-end", gap: space.sm },
+  attach: { width: 42, height: 42, borderRadius: 21, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center" },
+  chips: { gap: space.xs, paddingVertical: 2 },
+  chip: { flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, paddingLeft: 3, paddingRight: 8, height: 30 },
+  thumb: { width: 24, height: 24, borderRadius: 5 },
   input: { flex: 1, minHeight: 42, maxHeight: 140, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: 11, paddingBottom: 11, fontSize: 15 },
 });
