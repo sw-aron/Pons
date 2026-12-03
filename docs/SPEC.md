@@ -1026,9 +1026,11 @@ Scopes are enforced in three layers:
    build output is never touched. jj replaces files rather than writing into
    them, so sync and land still update read-only files; Pons makes them
    read-only again afterwards.
-3. **Agents Pons starts.** Claude Code runs with `--permission-mode default`
-   plus `--settings` allowing `Edit`/`Write`/`MultiEdit`/`NotebookEdit` only on
-   the scope's globs, so other edits are refused in print mode. Codex has no
+3. **Agents Pons starts.** In the Ask approval mode (#144) Claude Code runs
+   with `--permission-mode default` plus `--settings` allowing
+   `Edit`/`Write`/`MultiEdit`/`NotebookEdit` only on the scope's globs, so
+   other edits are refused in print mode (in Auto and Full access the edit
+   rules don't bind; layer 2 still makes out-of-scope files unlandable). Codex has no
    path-level write rules, so it only gets the scope in its prompt (both
    agents do); layers 1 and 2 still apply.
 
@@ -1397,9 +1399,10 @@ its parent's combined lane exists isn't recombined automatically.
 
 `pons agent start` creates a lane and starts the agent in it; auto-fix starts
 one in an existing lane. Both go through one spawn path. Claude Code runs as
-`claude --permission-mode acceptEdits --output-format stream-json --verbose -p`
-(`--permission-mode default` plus `--settings` rules when the lane has a scope),
-Codex as `codex exec --sandbox workspace-write --json`, so the raw log is one
+`claude --permission-mode <mode> --output-format stream-json --verbose
+--settings <rules> -p` and Codex as `codex exec <approval flags> --json`, the
+flags following the repo's approval mode (#144, see [Approval
+modes](#approval-modes-144)), so the raw log is one
 JSON event per line. `pons agent log` (and the app) shows it rendered: the
 agent's messages, one line per tool call (`→ Edit src/x.rs`, `→ Bash cargo
 test`), errors, and the result (`— finished: success, 6 turns, $0.42, 38k
@@ -1476,6 +1479,11 @@ each job. There are no fixed tiers; named presets are optional.
   `chat send --model`) and `--effort` (unless the chat picked one with
 `chat send --effort`, #104). The main chat runs Claude Code, so the
   subscription must be `claude` and allowed the orchestrator role.
+- **Approval mode.** `approval_mode` (`ask`, `auto`, `full`; default `auto`)
+  is the default for chats that haven't chosen their own (#144). Global
+  file only: the repo layer is ignored and `set --here` is refused, since a
+  repo's file could be written by an agent. Changing it is the owner's
+  (below).
 - **Presets.** `[presets.<name>]` with optional `subscription`, `model`,
   `effort`, `description`; a start naming a preset gets what it doesn't give
   itself from it.
@@ -1536,7 +1544,7 @@ flags) every turn is its own short process. Either way `claude` runs with
 cwd = the repo root (the main checkout):
 
 ```
-claude -p --output-format stream-json --verbose --permission-mode default \
+claude -p --output-format stream-json --verbose --permission-mode <mode> \
   --permission-prompt-tool mcp__pons__pons_permission_prompt \
   --settings <permissions json> --append-system-prompt <orchestrator prompt> \
   [--model <m>] (--session-id <uuid> | --resume <uuid>) \
@@ -1585,9 +1593,13 @@ stop and report; the person's overrides ("just do it yourself", "use opus",
 their prompt (`tasks::COORDINATOR_RULES`). A unit test checks the prompts
 carry these rules and name real tools.
 
-**Safety defaults.** `--settings` (`defaultMode: default`) mirrors the
-approval policy (#68), so whatever isn't allowed or denied there goes to the
-permission prompt tool and a person answers it:
+**Safety defaults.** `--permission-mode` and `--settings` `defaultMode` come
+from the approval mode (#144: `default` for Ask, `auto` for Auto,
+`bypassPermissions` for Full access). The rules mirror the approval policy
+(#68), so in Ask whatever isn't allowed or denied there goes to the
+permission prompt tool and a person answers it (in Auto, Claude Code's
+classifier decides first; in Full access nothing asks, but the deny rules
+still hold):
 - allow: the pons read tools (`approvals::PONS_READ_TOOLS`), the lane tools
   (`PONS_LANE_TOOLS`, except `pons_sync`/`pons_snapshot`, which without a lane
   act on the main checkout), `Read`, `Glob`, `Grep`, `LS`, `TodoWrite`, and
@@ -1598,8 +1610,9 @@ permission prompt tool and a person answers it:
   `//<repo>/**` (unless the lanes dir is inside the repo, where that would
   cover the lanes too), and the pons tools the chat must not call on itself:
   `pons_chat_send`, `pons_chat_stop`, `pons_chat_reset`, `pons_chat_end`,
-  `pons_chat_delete`, `pons_approve`, `pons_chat_answer`,
-  `pons_permission_prompt`;
+  `pons_chat_delete`, `pons_approve`, `pons_chat_answer`, `pons_chat_mode`,
+  `pons_permission_prompt`; and the file tools on Pons's own state
+  (`~/.pons/agents.toml`, `permissions.toml`, `chat/**`);
 - everything else (`Bash`, `WebFetch`, `pons_land`, `pons_publish`, issue
   writes, ...) asks;
 - `--strict-mcp-config`: only the pons server, never the user's other MCP
@@ -1644,7 +1657,10 @@ message to the transcript and the queue; when the running turn ends,
 while you were busy; answer them together: 1. … 2. …", events prefixed
 `[Pons event]`), so a burst costs one turn and the model sees it whole.
 (In live mode a message sent mid-turn goes to the running turn instead; see
-#68 below.) `stop` interrupts a live turn (below); a per-turn run gets
+#68 below.) A message is shown as **queued** only while a turn is running
+(`ChatSent.queued` likewise); one sent with no turn running is starting
+one, so the apps show it as a normal message with a quiet "starting…" until
+its turn begins (#144). `stop` interrupts a live turn (below); a per-turn run gets
 SIGTERM on its process group and exit 143; the turn
 ends with `stopped: true` and queued messages then run, unless
 `--clear-queue` drops them (a `notice` says so). `reset` (refused while a turn
@@ -2165,6 +2181,50 @@ only) and Deny (text buttons) calling `chat_answer`; answered cards show the
 outcome and who answered. The working line says "Waiting for your approval"
 while one is pending. With a live process the composer says the chat sees a
 message at its next step, and Stop interrupts the turn.
+
+#### Approval modes (#144)
+
+The owner picks how much the main chat and the repo's lane agents may do
+without asking. The chat's choice is `chat.json` `approval_mode` (unset:
+the `approval_mode` default in the global agent settings, Auto unless
+changed); lane agents started (or followed up) from then on use the same
+mode.
+
+| Mode | Claude Code (chat, lane agents) | Codex lane agents |
+|---|---|---|
+| Ask | `--permission-mode default` (lane agents: `acceptEdits`, or `default` with the scope's rules), as before #144 | `--sandbox workspace-write` |
+| Auto (default) | `--permission-mode auto`: its classifier runs safe actions; what it would block goes to the prompt tool, so a person still gets a card | `--approve-for-me` (approval requests go to Codex's automatic review, in the workspace-write sandbox) |
+| Full access | `--permission-mode bypassPermissions`: nothing asks | `--dangerously-bypass-approvals-and-sandbox` |
+
+- **Always asks.** Pons's own approvals (landing protected paths, waiving
+  what look like secrets) happen inside `pons_land` and ask in every mode.
+  The deny rules (main checkout, the chat's self-tools, `pons_chat_answer`,
+  `pons_chat_mode`, Pons's state files) apply in every mode, Full access
+  included; lane agents get the never-tools and state files as deny rules
+  too.
+- **Changing it.** `chat_mode {mode: ask|auto|full|default, by?}` →
+  `ChatStatus` (`approval_mode`, the effective mode, and
+  `approval_mode_chosen`); a `notice` records who changed it. It applies
+  from the next message: a live process started with another mode is closed
+  once idle and the next message `--resume`s with the new one. Only a
+  `human:` actor may: `pons chat mode` and `pons agent config set|unset
+  approval_mode` refuse inside runs (`$PONS_CHAT`, `$PONS_LANE` or an agent
+  `$PONS_ACTOR`), `pons mcp` refuses `pons_chat_mode` and the
+  `approval_mode` key there, and `chat_mode` itself refuses agent actors.
+  Remotely `chat_mode` is a Settings action (owner) and the actor is the
+  authenticated device; `agent_config_set|unset` on `approval_mode` also
+  needs owner.
+- **CLI/MCP.** `pons chat mode [ask|auto|full|default]` (no argument:
+  show it; `pons chat status` has a `mode:` line); MCP `pons_chat_mode`
+  (no `mode`: read).
+- **App.** A chip next to the model picker in the main chat's composer
+  (Ask, Auto, Full access, or Default) and a three-way choice in Settings ›
+  Agents for the default. Full access shows in the accent and asks for
+  confirmation (an in-app dialog) first. The phone shows the mode in the
+  main chat's header; the owner taps it to change it, with the same
+  confirmation for Full access.
+- **Caveat.** If Claude Code can't use auto mode (plan, model, or an admin
+  setting), it starts in its default mode, which behaves like Ask.
 
 **Caveats.** Claude Code decides some things before asking: read-only shell
 commands (`echo`, `ls`, ...) are auto-allowed by Claude Code itself, and the
@@ -3621,3 +3681,4 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | Devices (#134): the owner's machines join the host two ways, over SSH (system `ssh`, BatchMode, the owner's keys and config; POSIX `sh` or PowerShell via `-EncodedCommand`; trees as incremental `git bundle`s on stdin) or paired over Tailscale (one-time, ten-minute join codes; the device mints an admin-scoped `device-runner` token that only `/v1/device/*` accepts, from tailnet peers and loopback, never through a proxy; trees by `git push` to a per-repo scratch repo with no remotes). Lane command checks route per repo by ordered targets (device, `label:<l>`, `local`) kept in `~/.pons/devices.toml`, not the tracked `pons.toml`; offline or failing-to-start machines fall back to local; results are recorded like local ones (tester `device:<name>`) and announced as `check` events for #135. Testing agents and checks needing secrets stay on the host. Machines live in Shared assets › Machines (Settings links there). Only the owner adds machines or changes routing; agents can list. ponsd on Windows is a follow-up (#150); Windows machines join over SSH. |
 | 2026-12-03 | Chat background tasks (#163): the live process's Claude Code background tasks are tracked from the stream and shown in the chat status (`background_tasks`); the idle timeout goes from 5 to 15 minutes, and idle exit still happens with tasks running (the owner's call: a forgotten dev server shouldn't keep a chat process forever) but says which background services it shut down. Other closes that stop tasks say so too; `chat_stop --background` stops them on purpose. |
 | 2026-12-03 | CLI tools on the PATH (#145): Install no longer ends with "add it to ~/.zshrc". It picks the link directory from the login shell's PATH (`$SHELL -lc`), preferring a writable directory already on it (`/usr/local/bin`, `/opt/homebrew/bin`), else `~/.local/bin` plus one marked, idempotent line in the shell's login profile (`~/.zprofile` for zsh, not `~/.zshrc`, because `-lc` and new terminals both read it; bash's actual login file; a fish `conf.d` file), skipped when an equivalent line is already there, and removed by Uninstall. Exposed as `pons cli status/install/uninstall` and `pons_cli_*` MCP tools; install/uninstall are owner actions refused for the main chat and lane agents. |
+| 2026-12-03 | Approval modes (#144): Ask / Auto / Full access map to Claude Code's own permission modes (`default`, `auto`, `bypassPermissions`) rather than to Pons's policy, so Auto gets Claude Code's classifier and its blocks still reach the person through `--permission-prompt-tool`; Pons's own approvals and the deny rules hold in every mode. Auto is the default (also for existing installs without a setting); Full access is never a default and needs a confirmation in the apps. One mode per repo chat that its lane agents follow, with the default in the global `agents.toml` only (a repo's file could be written by an agent). Codex gets `--approve-for-me` for Auto and `--dangerously-bypass-approvals-and-sandbox` for Full access. A mode change restarts the live process once idle instead of a stream-json `set_permission_mode` control request, which we can't test against a fake. Like a model change, that restart stops the process's background tasks (#163) and says so in a notice naming what changed: the owner changed the mode, not asked to stop the dev server, so only `chat_stop --background` closes quietly. Only people change it: the chat's and agents' environments refuse it (CLI and MCP), `chat_mode` refuses agent actors, remotely it's an owner action recorded as the device. "Queued" now means only "behind a running turn"; a message that starts a turn shows as a normal bubble with "starting…" (decided in the apps from `running` and `queue`, no new status field). |

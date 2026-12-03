@@ -1,6 +1,26 @@
 // Display helpers shared by the apps (same behavior as apps/desktop/src/api.ts).
 
-import type { Actor } from "./types";
+import type { Actor, ApprovalMode, ChatStatus } from "./types";
+
+/** How people see an approval mode (#144). */
+export function approvalModeLabel(mode: ApprovalMode): string {
+  return mode === "ask" ? "Ask" : mode === "full" ? "Full access" : "Auto";
+}
+
+/**
+ * Which waiting messages are queued and which are starting a turn (#144).
+ * A message is queued only behind a running turn; with no turn running it
+ * is starting one (a new session's process can take a moment), so it shows
+ * as a normal message. Messages already written to a live process (`sent`)
+ * are neither.
+ */
+export function waitingMessages(status: Pick<ChatStatus, "running" | "queue"> | null | undefined): {
+  queued: number[];
+  starting: number[];
+} {
+  const pending = (status?.queue ?? []).filter((q) => !q.sent).map((q) => q.id);
+  return status?.running ? { queued: pending, starting: [] } : { queued: [], starting: pending };
+}
 
 export function errorText(err: unknown): string {
   if (typeof err === "string") return err;

@@ -828,6 +828,8 @@ impl Remote {
         match &mut envelope.request {
             Request::Approve { actor, .. } => *actor = caller.human(),
             Request::ChatAnswer { answer } => answer.by = Some(caller.human()),
+            // The approval mode is the owner's (Settings, checked above).
+            Request::ChatMode { by, .. } => *by = Some(caller.human()),
             Request::LaneNew { actor, .. } => caller.human_unless_agent(actor),
             Request::Note {
                 actor: Some(actor), ..
@@ -956,6 +958,17 @@ impl Remote {
         };
         if name.starts_with("push_") {
             return push_op(caller, name, args).await;
+        }
+        // The default approval mode is the owner's (#144), not a
+        // maintainer's like the other agent settings.
+        if matches!(name, "agent_config_set" | "agent_config_unset")
+            && args
+                .get("key")
+                .and_then(Value::as_str)
+                .is_some_and(pons_core::agent_settings::is_owner_only_key)
+            && let Err(response) = authorize(caller, root.as_deref(), Action::Settings)
+        {
+            return response;
         }
         // A change set spans repos: the caller needs the action in every
         // member repo, so a per-repo role can't be bypassed through a set.

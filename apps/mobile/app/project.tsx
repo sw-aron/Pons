@@ -72,7 +72,7 @@ export default function Project() {
                 <Text numberOfLines={2} style={{ color: t.text2, fontSize: 13, lineHeight: 18 }}>
                   {lastReply && lastReply.kind === "assistant" ? lastReply.text.replace(/[*`#]/g, "") : "Ask it to do something here; it works through lanes."}
                 </Text>
-                {(chatStatus?.queued ?? 0) > 0 && <Text style={{ color: t.text3, fontSize: 12 }}>{chatStatus?.queued} queued</Text>}
+                {chatStatus?.running && (chatStatus?.queued ?? 0) > 0 && <Text style={{ color: t.text3, fontSize: 12 }}>{chatStatus?.queued} queued</Text>}
               </View>
               <Text style={{ color: t.text3, fontSize: 20 }}>›</Text>
             </Row>

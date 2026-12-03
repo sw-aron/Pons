@@ -313,6 +313,8 @@ export interface IssueEdit {
 // ---------- chats (main chat M8, lane agent chats #67, approvals #68) ----------
 // Shapes from pons_api::chat (copied from apps/desktop/src/api.ts). Unknown
 // entry kinds may appear; show them as notices.
+/** How much the main chat and lane agents may do unasked (#144). */
+export type ApprovalMode = "ask" | "auto" | "full";
 export interface ChatQueued {
   id: number;
   text: string;
@@ -378,6 +380,10 @@ export interface ChatStatus {
   session_cost_usd?: number;
   /** Whether the agent has run in this session; false for one only opened (#128). */
   agent_started?: boolean;
+  /** The approval mode turns and lane agents run in (#144). */
+  approval_mode?: ApprovalMode;
+  /** The chat's own choice (null: it follows the default in the agent settings). */
+  approval_mode_chosen?: ApprovalMode | null;
   /** The project's queued exit (#129), active or the last one until dismissed. */
   exit?: ExitState | null;
 }

@@ -221,6 +221,57 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
     assert_eq!(body["result"]["status"], "denied");
     assert_eq!(body["result"]["answered_by"], "human:ipad");
 
+    // The approval mode is the owner's (#144): a maintainer can't change
+    // it, the owner can, and it's recorded as the device whatever `by`
+    // claims (an agent claim included).
+    let (status, body) = rpc(
+        &addr,
+        &maintainer.token,
+        &root,
+        "chat_mode",
+        json!({ "mode": "full" }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = rpc(
+        &addr,
+        &owner.token,
+        &root,
+        "chat_mode",
+        json!({ "mode": "ask", "by": "agent:main-chat" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["approval_mode"], "ask");
+    assert_eq!(body["result"]["approval_mode_chosen"], "ask");
+    let (status, body) = rpc(&addr, &contributor.token, &root, "chat_status", Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["result"]["approval_mode"], "ask");
+    // The default mode in the agent settings is the owner's too.
+    let op = |token: &str, key: &str| {
+        let body = json!({ "key": key, "value": "full" }).to_string();
+        let addr = addr.clone();
+        let token = token.to_owned();
+        async move {
+            let mut stream = TcpStream::connect(&addr).await.unwrap();
+            let req = format!(
+                "POST /v1/op/agent_config_set HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            text.split(' ').nth(1).unwrap().parse::<u16>().unwrap()
+        }
+    };
+    assert_eq!(op(&maintainer.token, "approval_mode").await, 403);
+    assert_eq!(op(&owner.token, "approval_mode").await, 200);
+    assert_eq!(
+        pons_core::agent_settings::load(None).unwrap().approval_mode,
+        pons_core::agent_settings::ApprovalMode::Full
+    );
+
     // Requests and answers went out as events.
     let mut seen = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -276,8 +327,11 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
             "approval_request",
             "approval_answer",
             "approval_request",
-            "approval_answer"
+            "approval_answer",
+            "notice"
         ]
     );
+    let notice = log["entries"][4]["text"].as_str().unwrap();
+    assert!(notice.contains("Ask, set by ipad"), "{notice}");
     let _ = daemon.kill().await;
 }

@@ -1,4 +1,5 @@
 import type {
+  ApprovalMode,
   AgentChatLog,
   AgentLog,
   AgentName,
@@ -97,6 +98,8 @@ export interface PonsClient {
   chatApprovals(repo: string, all?: boolean): Promise<ChatApproval[]>;
   /** A person's answer. Recorded as `human:<device>` by the host, whatever the client says. */
   chatAnswer(repo: string, id: number, allow: boolean, always?: boolean): Promise<ChatApproval>;
+  /** The owner's choice of approval mode (#144); "default" follows the agent settings. Needs owner. */
+  chatMode(repo: string, mode: ApprovalMode | "default"): Promise<ChatStatus>;
 
   /** The project's queued exit (#129), or null. Also in `chatStatus().exit`. */
   exitStatus(repo: string): Promise<ExitState | null>;

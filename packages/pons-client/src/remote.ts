@@ -169,6 +169,7 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     chatApprovals: (repo, all = false) => request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
     chatAnswer: (repo, id, allow, always = false) =>
       request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}) }),
+    chatMode: (repo, mode) => request<ChatStatus>(repo, "chat_mode", { mode }),
 
     issues: (repo, state) => request<Issue[]>(repo, "issue_list", { state, label: null, milestone: null }),
     issue: (repo, key) => request<Issue>(repo, "issue_show", { issue: key }),

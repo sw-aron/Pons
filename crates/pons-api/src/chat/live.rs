@@ -16,7 +16,8 @@
 //!   log (`turns/p<n>.log`) from the last line it recorded.
 //! - **Idle exit:** with nothing to do for [`idle_timeout`] the process is
 //!   closed; the next message starts a new one with `--resume`. It's also
-//!   closed when the model or effort changes or the session is archived.
+//!   closed when the model, effort or approval mode changes or the session
+//!   is archived.
 //! - **Background tasks** (#163): Claude Code's background Bash commands
 //!   (e.g. a dev server) run in the process's group, so closing it stops
 //!   them. The runner tracks them from the stream (`background_tasks_changed`,
@@ -50,10 +51,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Chat, ChatEntryKind, ChatState, END_SOURCE, POLL, QueuedMessage, RunningTurn, StreamParser,
-    agents, approvals, attachments, chat_actor, chat_dir, chat_thread, claude_args, emit_entries,
-    emit_status, finish_in, new_session_id, next_turn_briefing, now_ms, read_state, settle_prompt,
-    turn_prompt, turn_prompt_with, update,
+    ApprovalMode, Chat, ChatEntryKind, ChatState, END_SOURCE, POLL, QueuedMessage, RunningTurn,
+    StreamParser, agents, approvals, attachments, chat_actor, chat_dir, chat_thread, claude_args,
+    emit_entries, emit_status, finish_in, new_session_id, next_turn_briefing, now_ms, read_state,
+    settle_prompt, turn_prompt, turn_prompt_with, update,
 };
 
 /// How long a stopped turn gets to end after the interrupt before its
@@ -103,6 +104,10 @@ pub struct LiveProcess {
     /// The chat's effort it was started with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The approval mode it was started with (#144; older processes ran in
+    /// Ask).
+    #[serde(default = "started_in_ask")]
+    pub approval_mode: ApprovalMode,
     /// Lines of the log already turned into entries.
     #[serde(default)]
     pub lines: u64,
@@ -236,6 +241,10 @@ fn track_tasks(p: &mut LiveProcess, event: &Value) -> bool {
         _ => return false,
     }
     p.tasks != before
+}
+
+fn started_in_ask() -> ApprovalMode {
+    ApprovalMode::Ask
 }
 
 /// Messages written to the live process together.
@@ -606,11 +615,22 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
         if let Some(batch) = sendable(&state)
             && enabled(&state)
         {
-            let model_changed = state
-                .live
-                .as_ref()
-                .is_some_and(|p| p.model != state.model || p.effort != state.effort);
-            if model_changed {
+            let mode = state
+                .approval_mode
+                .unwrap_or_else(super::default_approval_mode);
+            // What changed since the process started, for the close reason
+            // (and the notice if it stops background tasks, #163).
+            let changed: Vec<&str> = state.live.as_ref().map_or_else(Vec::new, |p| {
+                [
+                    (p.model != state.model, "model"),
+                    (p.effort != state.effort, "effort"),
+                    (p.approval_mode != mode, "approval mode"),
+                ]
+                .into_iter()
+                .filter_map(|(c, what)| c.then_some(what))
+                .collect()
+            });
+            if !changed.is_empty() {
                 // Finish what's in flight first, then restart with the model.
                 let idle = state.running.is_none()
                     && state.live.as_ref().is_some_and(|p| p.sent.is_empty());
@@ -618,7 +638,7 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
                     update(root, |chat| {
                         let dir = chat.dir.clone();
                         if let Some(p) = &mut chat.state.live {
-                            close(&dir, p, "the model or effort changed");
+                            close(&dir, p, &format!("the {} changed", changed.join(" and ")));
                         }
                         Ok(())
                     })?;
@@ -1254,6 +1274,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let model = chat.state.model.clone();
     let effort = chat.state.effort.clone();
+    let mode = super::effective_approval_mode(&chat.state);
     let turn = RunningTurn {
         turn: 0,
         pid: 0,
@@ -1280,7 +1301,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         )
         .arg("sh")
         .arg(super::claude_program())
-        .args(claude_args(root, &turn))
+        .args(claude_args(root, &turn, mode))
         .current_dir(root)
         .env("PONS_CHAT_FIFO", &fifo)
         .env("PONS_AGENT_EXIT", &exit)
@@ -1310,6 +1331,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         resumed,
         model,
         effort,
+        approval_mode: mode,
         lines: 0,
         cost_seen: 0.0,
         idle_since: now_ms(),
@@ -1453,6 +1475,7 @@ mod tests {
             resumed: false,
             model: None,
             effort: None,
+            approval_mode: ApprovalMode::Auto,
             lines: 0,
             cost_seen: 0.0,
             idle_since: 0,

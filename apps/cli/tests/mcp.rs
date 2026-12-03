@@ -170,6 +170,7 @@ fn agent_workflow_over_mcp() {
             "pons_chat_end",
             "pons_chat_events",
             "pons_chat_log",
+            "pons_chat_mode",
             "pons_chat_open",
             "pons_chat_reset",
             "pons_chat_send",
