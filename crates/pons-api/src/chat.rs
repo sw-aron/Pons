@@ -166,6 +166,12 @@ pub struct ChatState {
     /// The last `seq` given out (survives resets).
     #[serde(default)]
     pub last_seq: u64,
+    /// Entries from the last update, saved here before they're appended to
+    /// the transcript, so a process killed between the two writes neither
+    /// loses them nor (with the log cursor saved alongside) records them
+    /// twice: the next update appends whichever the transcript is missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unflushed: Vec<ChatEntry>,
     /// Turns started so far (survives resets; turn numbers are unique).
     #[serde(default)]
     pub turns: u64,
@@ -560,6 +566,40 @@ pub(crate) fn append_entries(dir: &Path, entries: &[ChatEntry]) -> Result<(), St
         .map_err(|e| format!("writing transcript: {e}"))
 }
 
+/// Append the last update's entries the transcript doesn't have yet (the
+/// process died after saving the state but before appending them).
+fn recover_unflushed(dir: &Path, state: &mut ChatState) -> Result<(), String> {
+    if state.unflushed.is_empty() {
+        return Ok(());
+    }
+    let have = transcript_last_seq(dir);
+    let missing: Vec<ChatEntry> = std::mem::take(&mut state.unflushed)
+        .into_iter()
+        .filter(|e| e.seq > have)
+        .collect();
+    append_entries(dir, &missing)
+}
+
+/// The `seq` of the transcript's last entry (0 when it's empty or missing).
+fn transcript_last_seq(dir: &Path) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(dir.join("transcript.jsonl")) else {
+        return 0;
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(256 * 1024);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut bytes).is_err() {
+        return 0;
+    }
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<ChatEntry>(l).ok())
+        .map(|e| e.seq)
+        .unwrap_or(0)
+}
+
 /// Read-modify-write the chat under its lock. Nothing is saved if `f` fails.
 /// Returns `f`'s result and the entries it appended.
 fn update<T>(
@@ -576,15 +616,20 @@ fn update<T>(
         .open(dir.join("lock"))
         .map_err(|e| format!("opening chat lock: {e}"))?;
     lock.lock().map_err(|e| format!("locking chat: {e}"))?;
+    let mut state = read_state(&dir, root);
+    recover_unflushed(&dir, &mut state)?;
     let mut chat = Chat {
-        state: read_state(&dir, root),
+        state,
         dir: dir.clone(),
         new: Vec::new(),
         written: Vec::new(),
     };
     let out = f(&mut chat)?;
-    append_entries(&dir, &chat.new)?;
+    // State first (an atomic rename, carrying the entries), then the
+    // transcript: a crash in between is repaired by the next update.
+    chat.state.unflushed = chat.new.clone();
     write_state(&dir, &chat.state)?;
+    append_entries(&dir, &chat.new)?;
     drop(lock);
     let mut entries = chat.written;
     entries.append(&mut chat.new);
@@ -2310,6 +2355,40 @@ pub fn ensure_local_runner(root: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_crash_between_state_and_transcript_neither_loses_nor_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |seq: u64| ChatEntry {
+            seq,
+            ts: 0,
+            turn: None,
+            line: None,
+            entry: ChatEntryKind::Notice {
+                text: format!("n{seq}"),
+            },
+        };
+        // The transcript got entry 1; the process died before appending 2.
+        append_entries(dir.path(), &[entry(1)]).unwrap();
+        let mut state = ChatState {
+            last_seq: 2,
+            unflushed: vec![entry(1), entry(2)],
+            ..Default::default()
+        };
+        recover_unflushed(dir.path(), &mut state).unwrap();
+        assert!(state.unflushed.is_empty());
+        assert_eq!(transcript_last_seq(dir.path()), 2);
+        let text = std::fs::read_to_string(dir.path().join("transcript.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        // Already complete: nothing more is appended.
+        let mut state = ChatState {
+            unflushed: vec![entry(2)],
+            ..Default::default()
+        };
+        recover_unflushed(dir.path(), &mut state).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("transcript.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
     use super::*;
 
     /// Realistic Claude Code stream-json (trimmed): init, text + tool_use,
