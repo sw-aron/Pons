@@ -1,0 +1,678 @@
+//! The per-lane agent queue (#80): agents waiting to run in a lane, one at a
+//! time, e.g. coder → tester → reviewer.
+//!
+//! - **Still one agent per lane.** A lane is one folder, so queued agents
+//!   wait; `pons agent start <lane> --queue` adds one (creating the lane if
+//!   it doesn't exist, starting at once if the lane is idle).
+//! - **When the next one starts.** The lane is idle: its latest run has
+//!   finished and no follow-up messages (#67) wait in its agent chat.
+//!   Follow-ups for the running step therefore finish before the next
+//!   queued agent starts; they belong to that step and keep its role.
+//! - **Who starts it.** Whoever looks: the detached `pons agent worker
+//!   <lane>` (started when an agent is queued behind a running one), and
+//!   every read of the lane's agent chat or queue. No daemon needed.
+//! - **Failure pauses.** When the step that just finished failed (non-zero
+//!   exit, stopped, or Claude reporting an error) the queue pauses instead
+//!   of starting the next agent, unless that step was started with
+//!   `continue_on_failure`. The `agent_finished` notification ("Agent failed
+//!   in …", with "queue paused") wakes the main chat so it can decide: fix
+//!   it with a follow-up, `pons agent queue <lane> --resume`, or unqueue.
+//! - **Each step joins the lane's agent chat** as a new session, with the
+//!   step's role in its prompt. Role and tier are recorded on the run.
+//! - **Agent settings (#90) resolve when it's queued**: the subscription,
+//!   model and effort are filled in (and balanced, when none is named) by
+//!   `resolve_agent` then, and kept on the queued agent, so the real agent
+//!   is known while it waits (remote permission checks, the queue view).
+//! - **Lifetime follows the lane**: once it lands or is removed, queued
+//!   agents are dropped (with a notice in its chat).
+//!
+//! Storage: `~/.pons/agents/queues/<lane key>.json`, under `<key>.lock`.
+
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::agents::{self, AgentRun, AgentStartOptions, SpawnSpec, Step};
+use crate::{Request, decode, dispatch};
+
+/// An agent waiting in a lane's queue.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QueuedAgent {
+    /// `q<n>`, unique in the lane.
+    pub id: String,
+    /// Short description (the task, or the issue's title).
+    pub task: String,
+    /// What the agent is told (the task, or the issue and task).
+    #[serde(default)]
+    pub prompt: String,
+    /// "claude" or "codex": the subscription the agent settings resolved
+    /// when it was queued (#90), so it's known before it starts.
+    pub agent: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Effort level (resolved with the subscription); None: the CLI's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// How the subscription was picked, when Pons picked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<String>,
+    /// The step's role (`coder`, `tester`, ..., or an agent settings role).
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub continue_on_failure: bool,
+    #[serde(default)]
+    pub issue: Option<String>,
+    /// Who queued it, `kind:name`.
+    #[serde(default)]
+    pub from: String,
+    /// Unix milliseconds.
+    pub queued_at: i64,
+}
+
+/// Why a lane's queue stopped starting agents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueuePause {
+    /// The run that failed (or the queued agent that couldn't start).
+    pub run_id: Option<String>,
+    pub reason: String,
+    /// Unix milliseconds.
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct QueueFile {
+    repo: String,
+    lane: String,
+    #[serde(default)]
+    items: Vec<QueuedAgent>,
+    #[serde(default)]
+    paused: Option<QueuePause>,
+    /// The latest run already judged (pass/fail); it isn't judged again.
+    #[serde(default)]
+    judged: Option<String>,
+    #[serde(default)]
+    next_id: u64,
+}
+
+/// `pons agent queue <lane>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentQueue {
+    pub repo: String,
+    pub lane: String,
+    /// Waiting agents, next first.
+    pub items: Vec<QueuedAgent>,
+    pub paused: Option<QueuePause>,
+    /// The lane's current run, if any (running or the last one).
+    pub current: Option<AgentRun>,
+}
+
+/// `pons agent start --queue`: started now, or queued.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStartResult {
+    pub queued: bool,
+    /// The run it started, when the lane was idle (or new).
+    pub run: Option<AgentRun>,
+    /// The queued agent, when it waits.
+    pub item: Option<QueuedAgent>,
+    /// 1 = next.
+    pub position: Option<usize>,
+    pub paused: Option<QueuePause>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn queues_dir() -> PathBuf {
+    pons_core::registry::pons_home()
+        .join("agents")
+        .join("queues")
+}
+
+fn path_for(repo: &str, lane: &str) -> PathBuf {
+    queues_dir().join(format!("{}.json", agents::key(repo, lane)))
+}
+
+fn read_file(repo: &str, lane: &str) -> QueueFile {
+    std::fs::read_to_string(path_for(repo, lane))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| QueueFile {
+            repo: repo.to_owned(),
+            lane: lane.to_owned(),
+            ..Default::default()
+        })
+}
+
+/// The lane's queue as stored (no advancing).
+pub(crate) fn read(repo: &str, lane: &str) -> AgentQueue {
+    let f = read_file(repo, lane);
+    AgentQueue {
+        repo: f.repo,
+        lane: f.lane,
+        items: f.items,
+        paused: f.paused,
+        current: None,
+    }
+}
+
+/// Whether agents wait and the queue isn't paused.
+pub(crate) fn pending(repo: &str, lane: &str) -> bool {
+    let f = read_file(repo, lane);
+    !f.items.is_empty() && f.paused.is_none()
+}
+
+/// Read-modify-write the lane's queue under its lock. Nothing is saved if
+/// `f` fails.
+fn update<T>(
+    repo: &str,
+    lane: &str,
+    f: impl FnOnce(&mut QueueFile) -> Result<T, String>,
+) -> Result<T, String> {
+    let dir = queues_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let key = agents::key(repo, lane);
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{key}.lock")))
+        .map_err(|e| format!("opening agent queue lock: {e}"))?;
+    lock.lock()
+        .map_err(|e| format!("locking agent queue: {e}"))?;
+    let mut file = read_file(repo, lane);
+    let out = f(&mut file)?;
+    let path = path_for(repo, lane);
+    let tmp = path.with_extension(format!("json.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&file).unwrap())
+        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("saving the agent queue: {e}"))?;
+    drop(lock);
+    Ok(out)
+}
+
+fn root_string(repo: &Path) -> Result<(PathBuf, String), String> {
+    let root = pons_engine::find_root(repo).map_err(|e| e.to_string())?;
+    let s = root.to_string_lossy().into_owned();
+    Ok((root, s))
+}
+
+/// The lane, if it exists (open or not).
+async fn lane_view(root: &Path, lane: &str) -> Option<pons_engine::LaneView> {
+    let lanes: Vec<pons_engine::LaneView> =
+        decode(dispatch(root, Request::Lanes).await.ok()?).ok()?;
+    lanes.into_iter().find(|l| l.lane.name == lane)
+}
+
+/// The scope of an existing lane (None: no such lane). Remote callers check
+/// queueing into a lane against its real scope, not the one they pass.
+pub async fn existing_lane_scope(root: &Path, lane: &str) -> Option<Vec<String>> {
+    lane_view(root, lane)
+        .await
+        .map(|view| agents::lane_scope(&view))
+}
+
+/// Who queues an agent: `$PONS_ACTOR`, else the local user.
+fn sender() -> String {
+    std::env::var("PONS_ACTOR")
+        .ok()
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or_else(|| {
+            pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into()))
+                .to_string()
+        })
+}
+
+fn step_label(role: Option<&str>) -> String {
+    role.map(|r| format!("{r} step"))
+        .unwrap_or_else(|| "agent".to_owned())
+}
+
+/// The prompt for a queued step: its role, then its task.
+fn step_prompt(item: &QueuedAgent) -> String {
+    match &item.role {
+        Some(role) => format!(
+            "You are the {role} step in this lane's agent queue. Agents before you may have worked in this lane; \
+             read their handoff note (`pons status`) before you start.\n\n{}",
+            item.prompt
+        ),
+        None => item.prompt.clone(),
+    }
+}
+
+/// `pons agent start --queue`: create the lane and start the agent if the
+/// lane doesn't exist; start it in the lane if the lane is idle with
+/// nothing queued; else queue it behind the others.
+pub async fn agent_start_queued(
+    repo: &Path,
+    options: &AgentStartOptions,
+) -> Result<AgentStartResult, String> {
+    let (root, root_s) = root_string(repo)?;
+    let lane = options.lane.as_str();
+    let Some(view) = lane_view(&root, lane).await else {
+        let run = agents::agent_start_with(&root, options).await?;
+        return Ok(AgentStartResult {
+            queued: false,
+            run: Some(run),
+            item: None,
+            position: None,
+            paused: None,
+        });
+    };
+    if view.lane.status != pons_core::LaneStatus::Open {
+        return Err(format!(
+            "lane {lane:?} is no longer open (it landed); start agents in a new lane"
+        ));
+    }
+    let task = options.task.trim();
+    let issue: Option<pons_core::issues::Issue> = match &options.issue {
+        Some(i) => Some(decode(
+            dispatch(&root, Request::IssueShow { issue: i.clone() }).await?,
+        )?),
+        None => None,
+    };
+    if task.is_empty() && issue.is_none() {
+        return Err("give the agent a task (or an issue to work on)".into());
+    }
+    // Agent settings (#90): resolve subscription, model and effort now (a
+    // queue step role runs as a worker), so the queued agent says which
+    // agent will run.
+    let choice = resolve_queued(&root, lane, &options.request()?)?;
+    agents::check_agent(&choice.subscription)?;
+    let step = options.step();
+    let item = QueuedAgent {
+        id: String::new(),
+        task: match &issue {
+            Some(i) if task.is_empty() => i.title.clone(),
+            _ => task.to_owned(),
+        },
+        prompt: match &issue {
+            Some(i) => agents::issue_prompt(i, task),
+            None => task.to_owned(),
+        },
+        agent: choice.subscription.clone(),
+        model: choice.model.clone(),
+        effort: choice.effort.clone(),
+        picked: (choice.reason != "requested").then(|| choice.reason.clone()),
+        role: step.role,
+        tier: step.tier,
+        continue_on_failure: step.continue_on_failure,
+        issue: issue.as_ref().map(|i| i.key.clone()),
+        from: sender(),
+        queued_at: now_ms(),
+    };
+    let current = agents::current_run(&root_s, lane);
+    let idle = !current.as_ref().is_some_and(|r| r.running)
+        && !crate::agent_chat::has_queued_messages(&root_s, lane);
+    if idle && choice.delay_ms > 0 {
+        // The "slow" soft cap, as for a direct start.
+        tokio::time::sleep(std::time::Duration::from_millis(choice.delay_ms)).await;
+    }
+    let queued = update(&root_s, lane, |f| {
+        if idle && f.items.is_empty() && f.paused.is_none() {
+            // Asked for in an idle lane: it starts now, whatever the last
+            // run did.
+            f.judged = current.as_ref().map(|r| r.id.clone());
+        }
+        let mut item = item.clone();
+        f.next_id += 1;
+        item.id = format!("q{}", f.next_id);
+        f.items.push(item.clone());
+        Ok((item, f.items.len(), f.paused.clone()))
+    })?;
+    let (item, position, paused) = queued;
+    // Idle lane, nothing ahead: it starts now.
+    let started = advance(&root, lane).await;
+    match started {
+        Some(run) if run.queue_id.as_deref() == Some(item.id.as_str()) => Ok(AgentStartResult {
+            queued: false,
+            run: Some(run),
+            item: None,
+            position: None,
+            paused: None,
+        }),
+        _ => {
+            let now = read_file(&root_s, lane);
+            let position = now
+                .items
+                .iter()
+                .position(|i| i.id == item.id)
+                .map(|p| p + 1)
+                .or(Some(position));
+            agents_chat_notice(
+                &root_s,
+                lane,
+                format!(
+                    "{} {} queued: {}",
+                    step_label(item.role.as_deref()),
+                    item.id,
+                    agents::clip(&item.task, 80)
+                ),
+            );
+            crate::agent_chat::kick(&root, lane);
+            Ok(AgentStartResult {
+                queued: true,
+                run: None,
+                item: Some(item),
+                position,
+                paused: now.paused.or(paused),
+            })
+        }
+    }
+}
+
+/// Resolve an agent queued in `lane` against the agent settings (#90). The
+/// lane's running agent is left out of the load: the queued one starts after
+/// it ends, so balancing shouldn't steer away from its subscription. Remote
+/// callers use it to check the agent that will really run.
+pub fn resolve_queued(
+    repo: &Path,
+    lane: &str,
+    request: &crate::agent_options::AgentRequest,
+) -> Result<crate::agent_options::AgentChoice, String> {
+    let (root, root_s) = root_string(repo)?;
+    let current = agents::current_run(&root_s, lane).filter(|r| r.running);
+    crate::agent_options::resolve_agent_with(Some(&root), request, |load| {
+        if let Some(run) = current
+            && let Some(n) = load.running.get_mut(&run.agent)
+        {
+            *n = n.saturating_sub(1);
+        }
+    })
+}
+
+fn agents_chat_notice(repo: &str, lane: &str, text: String) {
+    crate::agent_chat::notice(repo, lane, text);
+}
+
+/// `pons agent queue <lane>`: the waiting agents (moving the queue along
+/// first). `resume` clears a pause.
+pub async fn agent_queue(repo: &Path, lane: &str, resume: bool) -> Result<AgentQueue, String> {
+    let (root, root_s) = root_string(repo)?;
+    if resume {
+        let was = update(&root_s, lane, |f| {
+            let was = f.paused.take();
+            // The failed run stays judged: resuming moves past it.
+            Ok(was)
+        })?;
+        if was.is_some() {
+            agents_chat_notice(&root_s, lane, "agent queue resumed".to_owned());
+        }
+    }
+    advance(&root, lane).await;
+    if pending(&root_s, lane) {
+        crate::agent_chat::kick(&root, lane);
+    }
+    let mut q = read(&root_s, lane);
+    q.current = agents::current_run(&root_s, lane);
+    Ok(q)
+}
+
+/// `pons agent unqueue <lane> <id>`: remove a waiting agent (`q2` or `2`).
+pub fn agent_unqueue(repo: &Path, lane: &str, id: &str) -> Result<AgentQueue, String> {
+    let (_, root_s) = root_string(repo)?;
+    let id = id.trim();
+    let id = if id.starts_with('q') {
+        id.to_owned()
+    } else {
+        format!("q{id}")
+    };
+    let removed = update(&root_s, lane, |f| {
+        let before = f.items.len();
+        let removed = f.items.iter().find(|i| i.id == id).cloned();
+        f.items.retain(|i| i.id != id);
+        if f.items.len() == before {
+            return Err(format!(
+                "no agent {id} is queued in lane {lane:?} (see `pons agent queue {lane}`)"
+            ));
+        }
+        Ok(removed)
+    })?;
+    if let Some(item) = removed {
+        agents_chat_notice(
+            &root_s,
+            lane,
+            format!(
+                "{} {} removed from the queue",
+                step_label(item.role.as_deref()),
+                item.id
+            ),
+        );
+    }
+    let mut q = read(&root_s, lane);
+    q.current = agents::current_run(&root_s, lane);
+    Ok(q)
+}
+
+/// The queued agent a remote caller would remove (for its permission check).
+pub fn queued_item(repo: &Path, lane: &str, id: &str) -> Option<QueuedAgent> {
+    let (_, root_s) = root_string(repo).ok()?;
+    let id = id.trim();
+    let id = if id.starts_with('q') {
+        id.to_owned()
+    } else {
+        format!("q{id}")
+    };
+    read_file(&root_s, lane)
+        .items
+        .into_iter()
+        .find(|i| i.id == id)
+}
+
+/// The agents waiting in a lane, next first (no advancing).
+pub fn agent_queue_items(repo: &Path, lane: &str) -> Vec<QueuedAgent> {
+    match root_string(repo) {
+        Ok((_, root_s)) => read_file(&root_s, lane).items,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// What to do with the lane now.
+enum Next {
+    Wait,
+    Start,
+}
+
+/// Judge the lane's latest run and decide whether the next agent may start.
+/// Pauses the queue (once per failed run) when the step failed.
+fn decide(root_s: &str, lane: &str) -> Next {
+    let f = read_file(root_s, lane);
+    if f.items.is_empty() || f.paused.is_some() {
+        return Next::Wait;
+    }
+    let current = agents::current_run(root_s, lane);
+    if current.as_ref().is_some_and(|r| r.running) {
+        return Next::Wait;
+    }
+    // Follow-ups for the current step go first.
+    if crate::agent_chat::has_queued_messages(root_s, lane) {
+        return Next::Wait;
+    }
+    let Some(run) = current else {
+        return Next::Start;
+    };
+    if f.judged.as_deref() == Some(run.id.as_str()) {
+        return Next::Start;
+    }
+    let failed = agents::run_failed(&run);
+    let pause = failed && !run.continue_on_failure;
+    let reason = format!(
+        "the {} in lane {lane} failed ({}); {} queued agent{} wait. Resume with `pons agent queue {lane} --resume`, or remove them with `pons agent unqueue`",
+        step_label(run.role.as_deref()),
+        match run.exit_code {
+            Some(0) => "it reported an error".to_owned(),
+            Some(143) => "stopped".to_owned(),
+            Some(code) => format!("exit {code}"),
+            None => "its process went away".to_owned(),
+        },
+        f.items.len(),
+        if f.items.len() == 1 { "" } else { "s" },
+    );
+    let paused = update(root_s, lane, |f| {
+        if f.judged.as_deref() == Some(run.id.as_str()) {
+            return Ok(f.paused.is_some());
+        }
+        f.judged = Some(run.id.clone());
+        if pause {
+            f.paused = Some(QueuePause {
+                run_id: Some(run.id.clone()),
+                reason: reason.clone(),
+                at: now_ms(),
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    })
+    .unwrap_or(true);
+    if paused {
+        if pause {
+            agents_chat_notice(root_s, lane, format!("agent queue paused: {reason}"));
+        }
+        return Next::Wait;
+    }
+    Next::Start
+}
+
+/// Start the lane's next queued agent if the lane is idle (see the module
+/// docs). Returns the run it started. Best effort: problems pause the queue
+/// or drop it (lane gone) with a notice in the lane's agent chat.
+pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
+    let root_s = root.to_string_lossy().into_owned();
+    if !pending(&root_s, lane) {
+        return None;
+    }
+    if let Next::Wait = decide(&root_s, lane) {
+        return None;
+    }
+    // The lane must still be open.
+    let view = match lane_view(root, lane).await {
+        Some(view) if view.lane.status == pons_core::LaneStatus::Open => view,
+        other => {
+            let reason = if other.is_some() { "landed" } else { "removed" };
+            let dropped = update(&root_s, lane, |f| Ok(std::mem::take(&mut f.items))).ok()?;
+            if !dropped.is_empty() {
+                agents_chat_notice(
+                    &root_s,
+                    lane,
+                    format!(
+                        "lane {lane} {reason}: {} queued agent{} dropped",
+                        dropped.len(),
+                        if dropped.len() == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+            return None;
+        }
+    };
+    let needs = crate::fix::trunk_project(root).await.secrets.needs;
+    // Under the lock: check again (another process may have started one),
+    // take the next agent and start it.
+    let started = update(&root_s, lane, |f| {
+        if f.items.is_empty() || f.paused.is_some() {
+            return Ok(None);
+        }
+        let current = agents::current_run(&root_s, lane);
+        if current.as_ref().is_some_and(|r| r.running)
+            || current
+                .as_ref()
+                .is_some_and(|r| f.judged.as_deref() != Some(r.id.as_str()))
+            || crate::agent_chat::has_queued_messages(&root_s, lane)
+        {
+            return Ok(None);
+        }
+        let item = f.items.remove(0);
+        let spec = SpawnSpec {
+            prompt: agents::lane_prompt(
+                &step_prompt(&item),
+                &view.lane.path,
+                &agents::lane_scope(&view),
+            ),
+            task: item.task.clone(),
+            agent: item.agent.clone(),
+            model: item.model.clone(),
+            kind: "task".to_owned(),
+            effort: item.effort.clone(),
+            step: Step {
+                role: item.role.clone(),
+                tier: item.tier.clone(),
+                continue_on_failure: item.continue_on_failure,
+                queue_id: Some(item.id.clone()),
+            },
+        };
+        match agents::spawn_with(&view, &needs, spec, None) {
+            Ok(run) => {
+                let run = if item.picked.is_some() {
+                    let run = AgentRun {
+                        picked: item.picked.clone(),
+                        ..run
+                    };
+                    agents::save_run(&run)?;
+                    run
+                } else {
+                    run
+                };
+                Ok(Some((run, item)))
+            }
+            Err(e) => {
+                f.paused = Some(QueuePause {
+                    run_id: None,
+                    reason: format!("couldn't start queued agent {}: {e}", item.id),
+                    at: now_ms(),
+                });
+                f.items.insert(0, item);
+                Ok(None)
+            }
+        }
+    })
+    .ok()
+    .flatten();
+    match started {
+        Some((run, item)) => {
+            crate::agent_chat::started_from(&run, &item.prompt, &item.from);
+            Some(run)
+        }
+        None => {
+            if let Some(p) = read_file(&root_s, lane)
+                .paused
+                .filter(|p| p.run_id.is_none())
+            {
+                agents_chat_notice(&root_s, lane, format!("agent queue paused: {}", p.reason));
+            }
+            None
+        }
+    }
+}
+
+/// How many agents wait in the lane's queue (for notifications).
+pub(crate) fn queued_count(repo: &str, lane: &str) -> usize {
+    read_file(repo, lane).items.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_prompt_names_the_role() {
+        let item = QueuedAgent {
+            prompt: "run the tests".into(),
+            role: Some("tester".into()),
+            ..Default::default()
+        };
+        let p = step_prompt(&item);
+        assert!(p.starts_with("You are the tester step"), "{p}");
+        assert!(p.ends_with("run the tests"));
+        let plain = QueuedAgent {
+            prompt: "x".into(),
+            ..Default::default()
+        };
+        assert_eq!(step_prompt(&plain), "x");
+    }
+}

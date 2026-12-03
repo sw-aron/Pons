@@ -1,11 +1,12 @@
 // One lane: what it's for, who's working on it, its diff and checks, and the
 // buttons to sync, test and land it. If Pons started an agent here, its live
-// output is shown too, and its chat (#67): message it to steer it.
+// output is shown too, and its chat (#67): message it to steer it. Agents
+// queued in the lane (#80) wait in a list below it.
 
 import { useMemo, useState, type ReactNode } from "react";
-import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentChatStatus, type AgentLog, type AgentRun, type LandOutcome, type TestOutcome } from "../api";
+import { api, actorLabel, costLine, isAgent, short, stepLabel, timeAgo, type AgentChatStatus, type AgentLog, type AgentRun, type LandOutcome, type TestOutcome } from "../api";
 import type { Go } from "../App";
-import { CheckList, DiffView, DisabledReason, Empty, ErrorBox, IssueChips, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { CheckList, confirmDialog, DiffView, DisabledReason, Empty, ErrorBox, IssueChips, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
 import { Checkpoints, findingKey, NoteCard, RulesPanel, ScopeChip, SecretFindings } from "./LanePanels";
 import { ChatPanel, COST_NOTE, type ChatSource } from "./ChatPanel";
 import { PreviewPanel } from "./PreviewPanel";
@@ -213,6 +214,7 @@ export function LaneView(props: {
           <NoteCard repo={repo} lane={lane} note={r.note} onChanged={() => void after()} />
 
           {agent && <AgentPanel repo={repo} run={agent} onChanged={onAgentsChanged} />}
+          {agent && <AgentQueueCard repo={repo} lane={lane} run={agent} onChanged={onAgentsChanged} />}
           {agent && <AgentChat repo={repo} lane={lane} go={go} onChanged={onAgentsChanged} />}
           <PreviewPanel repo={repo} lane={lane} />
 
@@ -351,7 +353,9 @@ function AgentPanel({ repo, run, onChanged }: { repo: string; run: AgentRun; onC
         {run.running ? <span className="dot pulse" /> : <StatusMark status={run.exit_code === 0 ? "pass" : "fail"} />}
         <span className="grow">
           {run.agent}{run.model ? ` · ${run.model}` : ""} {state}
-          <span className="faint" style={{ fontWeight: 400 }}> · started {timeAgo(run.started_at)}</span>
+          <span className="faint" style={{ fontWeight: 400 }}>
+            {stepLabel(run) ? ` · ${stepLabel(run)}` : ""} · started {timeAgo(run.started_at)}
+          </span>
         </span>
         {run.running && (
           <button className="btn small" disabled={!!action.busy}
@@ -366,6 +370,82 @@ function AgentPanel({ repo, run, onChanged }: { repo: string; run: AgentRun; onC
       )}
       {open && <AgentOutput log={log.data} error={log.error} />}
       <ErrorBox error={action.error} />
+    </div>
+  );
+}
+
+/** Agents queued in the lane (#80): they run one at a time when the lane is
+ * idle. A failed step pauses the queue until someone resumes it. */
+function AgentQueueCard({ repo, lane, run, onChanged }: { repo: string; lane: string; run: AgentRun; onChanged: () => void }) {
+  const queue = usePoll(() => api.agentQueue(repo, lane), [repo, lane, run.id], 4000);
+  const action = useAction();
+  const [task, setTask] = useState("");
+  const [role, setRole] = useState("");
+  const [adding, setAdding] = useState(false);
+  const q = queue.data;
+  const items = q?.items ?? [];
+  const after = () => { queue.reload(); onChanged(); };
+  const remove = (id: string, label: string) => void action.run(`rm-${id}`, async () => {
+    if (!(await confirmDialog(`Remove ${label} from this lane's queue? It won't run.`, "Remove"))) return;
+    await api.agentUnqueue(repo, lane, id);
+    after();
+  });
+  const add = () => void action.run("add", async () => {
+    await api.agentQueueStart(repo, lane, task.trim(), run.agent, null, { role: role.trim() || null });
+    setTask(""); setRole(""); setAdding(false);
+    after();
+  });
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <div className="card-head">
+        <span className="grow">
+          Agent queue
+          <span className="faint" style={{ fontWeight: 400 }}>
+            {items.length ? ` · ${items.length} waiting` : " · empty"}{q?.paused ? " · paused" : ""}
+          </span>
+        </span>
+        {q?.paused && (
+          <button className="btn small" disabled={!!action.busy}
+            onClick={() => void action.run("resume", async () => { await api.agentQueue(repo, lane, true); after(); })}>
+            Resume
+          </button>
+        )}
+        <button className="btn ghost small" onClick={() => setAdding(!adding)}>{adding ? "Cancel" : "Queue an agent"}</button>
+      </div>
+      {q?.paused && <div className="card-body small-text">{q.paused.reason}</div>}
+      {items.length > 0 && (
+        <div>
+          {items.map((item, i) => (
+            <div className="list-row" key={item.id}>
+              <span className="faint small-text mono">{i + 1}.</span>
+              <div className="grow">
+                <div className="ellipsis">{item.task}</div>
+                <div className="faint small-text">
+                  {item.id} · {item.agent}{item.model ? ` · ${item.model}` : ""}{stepLabel(item) ? ` · ${stepLabel(item)}` : ""}
+                  {item.continue_on_failure ? " · continues on failure" : ""}
+                </div>
+              </div>
+              <button className="btn ghost small" disabled={!!action.busy}
+                onClick={() => remove(item.id, item.role ? `the ${item.role} step (${item.id})` : item.id)}>
+                Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {adding && (
+        <div className="card-body row wrap" style={{ gap: 8 }}>
+          <input className="input" style={{ width: 120 }} value={role} onChange={(e) => setRole(e.target.value)} placeholder="role, e.g. tester" />
+          <input className="input grow" value={task} onChange={(e) => setTask(e.target.value)} placeholder="What the next agent should do" />
+          <button className="btn small" disabled={!task.trim() || !!action.busy} onClick={add}>Queue</button>
+        </div>
+      )}
+      {!items.length && !adding && !q?.paused && (
+        <div className="card-body faint small-text">
+          Queue agents to run here one after another (e.g. a tester, then a reviewer); each starts when the lane is idle.
+        </div>
+      )}
+      <ErrorBox error={action.error ?? queue.error} />
     </div>
   );
 }
@@ -398,6 +478,9 @@ function AgentChat({ repo, lane, go, onChanged }: { repo: string; lane: string; 
             <div className="chat-column row">
               <span className="grow faint small-text ellipsis" title={status?.session_id ? `Session ${status.session_id}` : undefined}>
                 Agent chat{status?.turns ? ` · ${status.turns} turn${status.turns === 1 ? "" : "s"}` : ""}
+                {status && stepLabel(status) ? ` · ${stepLabel(status)}` : ""}
+                {status?.agent_queue?.length ? ` · ${status.agent_queue.length} queued` : ""}
+                {status?.agent_queue_paused ? " · queue paused" : ""}
                 {status && status.cost_usd > 0 && <span title={COST_NOTE}> · ${status.cost_usd.toFixed(2)} est.</span>}
                 {status?.archived && " · archived"}
               </span>

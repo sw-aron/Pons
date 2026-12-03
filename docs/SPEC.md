@@ -417,6 +417,8 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | List files | `pons files [lane] [--trunk]` | `pons_files` |
 | Start an agent in a new lane | `pons agent start <lane> -t <task> [--issue <n>] [--agent claude\|codex] [--model] [--scope <glob>…] [--exclusive]` | `pons_agent_start` (`issue`) |
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
+| Queue an agent in a lane (coder → tester → reviewer) | `pons agent start <lane> -t <task> --queue [--role] [--tier] [--continue-on-failure]` | `pons_agent_start` (`queue`, `role`, `tier`, `continue_on_failure`) |
+| A lane's agent queue | `pons agent queue <lane> [--resume]`, `pons agent unqueue <lane> <id>` | `pons_agent_queue` (`resume`), `pons_agent_unqueue` |
 | Message the repo's main chat | `pons chat send "<message>" [--wait] [--model] [--actor]` | `pons_chat_send` (`model`, `actor`) |
 | The main chat's transcript | `pons chat log [--since <seq>] [--limit N] [-f]` | `pons_chat_log` (`since`, `limit`, `wait_ms`) |
 | Main chat state, stop, new session | `pons chat status\|stop [--clear-queue]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`), `pons_chat_reset` |
@@ -578,7 +580,7 @@ Bind to localhost; the intended deployment is Cloudflare Tunnel to
 | `GET /v1/health` | none | `{name, version, protocol, ok}` |
 | `GET /v1/whoami` | read | the caller: the token's `{id, name, scope}`, plus `principal`, `role` and `effective` (global) |
 | `POST /v1/rpc` | per request | body: the Unix socket's envelope `{"id", "repo", "method", "params"}`; reply: its `Reply` `{"id", "result"}` or `{"id", "error"}` |
-| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write). The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
+| `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write). The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `GET /v1/events` | read | Server-Sent Events: one `data: {json}` per event (`{"type":"request","repo","method","ok","ts"}` after each write, `{"type":"snapshot","repo","lane","ts"}` after each auto-snapshot, `{"type":"notification","kind","repo","repo_name","lane","title","body","ts"}` while anyone listens; see "Desktop notifications"; `{"type":"chat","event":"entry","repo","entry","ts"}` per main-chat transcript entry and `{"type":"chat","event":"status","repo","status","ts"}` when a turn starts or ends, for turns ponsd runs; see "Pons chat"), and a keep-alive comment every 15 s |
 
 HTTP status codes are for the transport (401 unauthenticated, 403 not
@@ -1447,6 +1449,80 @@ questions.
   same panel as the Chat tab (the shared `ChatPanel` component): transcript,
   queued messages, Stop (stops the run), "est." costs. An archived chat, or
   one that can't take follow-ups, shows a note instead of the composer.
+
+### Per-lane agent queue (#80)
+
+A lane is one folder, so it still has one agent at a time, but more can
+wait: `pons agent start <lane> -t <task> --queue` queues an agent that starts
+when the lane is idle. That makes pipelines like coder → tester → reviewer
+in one lane.
+
+- **Starting vs queueing.** With `--queue`: a lane that doesn't exist is
+  created and the agent starts (as without `--queue`); an existing open lane
+  that's idle with nothing queued starts it at once (whatever its last run
+  did); otherwise it's appended to the lane's queue as `q<n>`. Without
+  `--queue`, an existing lane is refused as before.
+- **Idle** means the lane's latest run has finished and no follow-up
+  messages (#67) wait in its agent chat. So **follow-ups for the running
+  step finish before the next queued agent starts**; they're part of that
+  step (they keep its role and tier) and their result is the step's result.
+- **Steps.** Each run records `role` (`coder`, `tester`, `reviewer` or any
+  word; the same field as the agent settings role, see
+  [Agent settings](#agent-settings-90): a word that isn't orchestrator,
+  coordinator or worker runs as a worker), `tier` (a name, just recorded
+  here; agent settings presets pick subscriptions, models and effort),
+  `continue_on_failure` and the `queue_id` it came from. A queued step's prompt starts with "You are the
+  <role> step in this lane's agent queue" and points it at the handoff note;
+  it's a new Claude Code session that joins the lane's agent chat (sent by
+  whoever queued it), with the queued subscription, `model` and `effort`.
+- **Agent settings.** A queued agent is resolved by `resolve_agent` (#90)
+  when it's queued: subscription (balanced when none is named), model and
+  effort are filled in and kept on the queue item (with `picked`), so the
+  agent that will run is known while it waits, e.g. by remote permission
+  checks on unqueue and resume. It starts with exactly those.
+- **Failure pauses.** When the step that just finished failed (non-zero
+  exit, including `pons agent stop`'s 143; no exit code; or Claude's result
+  `is_error`) the queue pauses instead of starting the next agent, unless
+  that step had `--continue-on-failure`. A notice goes in the lane's agent
+  chat, and the usual `agent_finished` notification ("Agent failed in
+  <lane>", body e.g. `tester: claude exited with 1 · … · queue paused, 2
+  agents waiting`) wakes the main chat so it can decide: fix it with a
+  follow-up, `pons agent queue <lane> --resume` (moves past the failure),
+  `pons agent unqueue`, or a second attempt in another lane (#79). Each run
+  is judged once; a successful step's notification says `N queued agents
+  next`. Notifications also look at runs that moved to history in the last
+  10 minutes, so a step that a queued one replaced quickly still reports.
+- **Who moves it.** No daemon needed: queueing behind a running agent
+  starts the detached `pons agent worker <lane>` (#67), which now runs until
+  nothing is running, no follow-ups wait and the queue is empty or paused.
+  Every read of the lane's agent chat or queue (`pons agent queue`,
+  `chat-log`, `send`) also advances it. Two advancers can't both start one:
+  the start is re-checked under the queue's file lock.
+- **Lifetime.** When the lane lands or is removed, queued agents are dropped
+  with a notice. A queued agent that can't start (e.g. its agent binary is
+  missing) pauses the queue and stays first.
+- **Storage.** `~/.pons/agents/queues/<lane key>.json` (`items`, `paused`,
+  `judged`, `next_id`) with `<lane key>.lock`.
+- **API.** `agent_start_queued(repo, options)` → `{queued, run?, item?,
+  position?, paused?}` (the CLI's and MCP's JSON with `--queue`/`queue`);
+  `agent_queue(repo, lane, resume)` → `{repo, lane, items, paused?,
+  current?}`; `agent_unqueue(repo, lane, id)` (id `q2` or `2`). Queued
+  items: `{id, task, prompt, agent, model, effort?, picked?, role, tier,
+  continue_on_failure, issue, from, queued_at}`; pause: `{run_id, reason, at}`.
+  `AgentChatStatus` gains `role`, `tier`, `agent_queue`,
+  `agent_queue_paused`. Remote: `agent_start` with `queue` is checked against
+  the existing lane's own scope (not the scope passed); `agent_unqueue` and
+  `agent_queue` with `resume` need agent-start plus what starting that
+  queued agent in that lane needs (an unscoped lane needs maintainer).
+  Approvals: `pons_agent_queue` and `pons_agent_unqueue` are lane tools.
+  Tauri: `agent_start` (`queue`, `role`, `tier`, `continueOnFailure`),
+  `agent_queue`, `agent_unqueue`.
+- **App.** The lane page shows the run's role and tier, and an "Agent
+  queue" card under the run: waiting agents with Remove (confirmed), Resume
+  when paused (with the reason), and a small form to queue the next agent
+  with a role. The agent chat header shows the step and queue state; the
+  Agents tab shows each run's role and tier. `pons agent list` and `log`
+  tag runs `[tester · tier fast]`.
 
 ### Live turns and approvals (#68)
 
@@ -2596,3 +2672,4 @@ browser.
 | 2026-12-02 | Clone and create (#85): `pons clone` and `pons create` are plain pons-api functions like `repo_add` (no repo exists yet for a `Request` envelope or the daemon), ending in the same in-process init and registration as `pons init`. Clones shell out to `git clone` (credentials, ssh config and protocols as the person's git has them) with prompts disabled, rather than cloning through jj-lib or gix. The CLI's default destination is `./<name>` like git; MCP's is beside the server's directory. |
 | 2026-12-02 | Agent settings (#90): settings list what's available (subscriptions claude/codex, roles, models, defaults, limits) and the orchestrator and coordinators choose model and effort per agent; tiers were dropped for optional presets. One resolver (`pons_api::resolve_agent`) behind every agent start validates and fills defaults, and balances unnamed starts (missing CLI, recent usage-limit failure, `max_concurrent`, then least busy). The soft cap and per-subscription limits never refuse a start. `~/.pons/agents.toml` with a per-repo `.pons/agents.toml` layered over built-in defaults; changes are maintainer-only remotely. Effort maps to Claude Code's `--effort` and Codex's `model_reasoning_effort`. |
 | 2026-12-02 | Git accounts (#97): non-secret fields in `~/.pons/accounts.toml`, tokens in the keychain via the broker's backend, a repo's account as `account` in its `.pons/config.toml` (unset: the default; `system`: global setup). Credentials are per invocation only: a `-c credential.helper` that reads the token from the child's env, `GIT_SSH_COMMAND` for SSH keys, `GH_TOKEN` for gh; never git config. Push permission is checked through the GitHub API before pushing (5-minute cache). Device-flow sign-in needs a configured OAuth client id: Pons doesn't borrow the GitHub CLI's, and offers `import-gh` and token paste meanwhile. `ureq` moves into `pons-core` (already in the lockfile for ponsd). |
+| 2026-12-02 | Per-lane agent queue (#80): queued agents are a per-lane file next to the agent runs, moved along by the #67 agent worker and by every read of the lane's chat or queue, not by the daemon, so it works without `ponsd`. Pending follow-up messages for the running step run before the next queued agent (they're part of the step). A failed step pauses the queue by default (`--continue-on-failure` per step opts out) and reuses `agent_finished` (title "Agent failed", body says the queue paused) rather than a new notification kind, so the main chat's existing event switches cover it. Role and tier are free-form strings recorded on the run; tier is only recorded (agent settings presets, #90, pick models). With #90 there is one `role`: an agent settings role (orchestrator, coordinator, worker) is resolved as such, any other word is a queue step role that runs as a worker. A queued agent's subscription, model and effort are resolved by `resolve_agent` when it's queued, not when it starts, and kept on the queue item, so the agent that will run is known while it waits (remote permission checks for queue, unqueue and resume see it); balancing therefore uses the load at queue time. |

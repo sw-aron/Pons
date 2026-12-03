@@ -2,7 +2,7 @@
 // why), history of landings, and the agents Pons has started here.
 
 import { forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, actorLabel, costLine, isAgent, short, timeAgo, type AgentRun, type HandoffNote, type LaneView, type RepoAccount, type WhyHunk } from "../api";
+import { api, actorLabel, costLine, isAgent, short, stepLabel, timeAgo, type AgentRun, type HandoffNote, type LaneView, type RepoAccount, type WhyHunk } from "../api";
 import type { Go } from "../App";
 import { confirmDialog, Empty, ErrorBox, PublishChip, remoteChanged, Spinner, StatusMark, useAction, usePoll, useRemoteChanged } from "../ui";
 import { TopBar } from "./LaneView";
@@ -636,7 +636,7 @@ function AgentsTab({ repo, agents, go }: { repo: string; agents: AgentRun[]; go:
               <div className="grow">
                 <div className="ellipsis" style={{ fontWeight: 500 }}>{a.task}</div>
                 <div className="faint small-text">
-                  {a.agent}{a.model ? ` · ${a.model}` : ""} · lane {a.lane} ·{" "}
+                  {a.agent}{a.model ? ` · ${a.model}` : ""}{stepLabel(a) ? ` · ${stepLabel(a)}` : ""} · lane {a.lane} ·{" "}
                   {a.running ? "working" : a.exit_code === 0 ? "finished, ready for review" : a.exit_code === null ? "stopped" : `exited with ${a.exit_code}`}
                 </div>
               </div>

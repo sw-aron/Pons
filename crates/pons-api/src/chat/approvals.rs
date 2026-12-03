@@ -535,6 +535,8 @@ pub const PONS_LANE_TOOLS: &[&str] = &[
     "pons_test",
     "pons_agent_start",
     "pons_agent_stop",
+    "pons_agent_queue",
+    "pons_agent_unqueue",
     "pons_preview_start",
     "pons_preview_stop",
 ];

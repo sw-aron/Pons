@@ -9,7 +9,8 @@
 //! - `POST /v1/op/<name>`: helpers that run in the daemon's process instead
 //!   of being one request (`repos`, `agents`, `agent_log`, `test`,
 //!   `land_tested`, `agent_start`, `agent_stop`, the agent-chat ops
-//!   `agent_send` and `agent_chat_log` (#67), the change-set ops
+//!   `agent_send` and `agent_chat_log` (#67), the agent-queue ops
+//!   `agent_queue` and `agent_unqueue` (#80), the change-set ops
 //!   `sets`, `set_status`, `set_land`, and the lane-preview ops `previews`,
 //!   `preview_status`, `preview_logs`, `preview_start`, `preview_stop`,
 //!   and the git-account ops `accounts` (read), `account_default` and
@@ -444,11 +445,26 @@ impl Remote {
                             .get("preset")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
-                        role: args.get("role").and_then(Value::as_str).map(str::to_owned),
+                        // A queue step role (tester, ...) runs as a worker.
+                        role: args
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .filter(|r| pons_core::agent_settings::ROLES.contains(r))
+                            .map(str::to_owned),
                     };
+                    // Queued into a lane (#80): resolved as the queue does,
+                    // leaving out the lane's running agent.
+                    let queued_in = (args.get("queue").and_then(Value::as_bool) == Some(true))
+                        .then(|| args.get("lane").and_then(Value::as_str).map(str::to_owned))
+                        .flatten();
                     let picked = blocking({
                         let root = root.clone();
-                        move || pons_api::resolve_agent(root.as_deref(), &request)
+                        move || match (root.as_deref(), queued_in) {
+                            (Some(root), Some(lane)) => {
+                                pons_api::resolve_queued(root, &lane, &request)
+                            }
+                            (root, _) => pons_api::resolve_agent(root, &request),
+                        }
                     })
                     .await
                     .and_then(|r| r);
@@ -461,10 +477,53 @@ impl Remote {
                 }
             };
             args["agent"] = agent.clone().into();
-            let scope: Vec<String> = args
+            let mut scope: Vec<String> = args
                 .get("scope")
                 .and_then(|s| serde_json::from_value(s.clone()).ok())
                 .unwrap_or_default();
+            // Queueing into an existing lane (#80) runs the agent with that
+            // lane's scope, not the one passed.
+            if args.get("queue").and_then(Value::as_bool) == Some(true)
+                && let Some(root) = root.as_deref()
+            {
+                let lane = args.get("lane").and_then(Value::as_str).unwrap_or_default();
+                if let Some(lane_scope) = pons_api::existing_lane_scope(root, lane).await {
+                    scope = lane_scope;
+                }
+            }
+            if let Err(why) =
+                pons_core::permissions::agent_start_allowed(decision.effective, &agent, &scope)
+            {
+                return error(StatusCode::FORBIDDEN, &why);
+            }
+        }
+        // Changing a lane's agent queue (#80) is starting (or not starting)
+        // agents in it: agent-start on the repo, checked like starting the
+        // queued agent in that lane.
+        let resume = args.get("resume").and_then(Value::as_bool) == Some(true);
+        if name == "agent_unqueue" || (name == "agent_queue" && resume) {
+            if name == "agent_queue"
+                && let Err(response) = authorize(caller, root.as_deref(), Action::AgentStart)
+            {
+                return response;
+            }
+            let lane = args.get("lane").and_then(Value::as_str).unwrap_or_default();
+            let (agent, scope) = match root.as_deref() {
+                Some(root) => {
+                    let item = match args.get("id").and_then(Value::as_str) {
+                        Some(id) => pons_api::queued_item(root, lane, id),
+                        None => pons_api::agent_queue_items(root, lane).into_iter().next(),
+                    };
+                    let scope = pons_api::existing_lane_scope(root, lane)
+                        .await
+                        .unwrap_or_default();
+                    (
+                        item.map(|i| i.agent).unwrap_or_else(|| "claude".to_owned()),
+                        scope,
+                    )
+                }
+                None => ("claude".to_owned(), Vec::new()),
+            };
             if let Err(why) =
                 pons_core::permissions::agent_start_allowed(decision.effective, &agent, &scope)
             {
@@ -543,9 +602,11 @@ fn registered(path: &Path) -> Result<PathBuf, HttpResponse> {
 
 fn op_action(name: &str) -> Option<Action> {
     match name {
-        "repos" | "agents" | "agent_log" | "agent_chat_log" | "sets" | "set_status"
-        | "previews" | "preview_status" | "preview_logs" | "agent_options" => Some(Action::Read),
-        "agent_start" | "agent_stop" | "agent_send" => Some(Action::AgentStart),
+        "repos" | "agents" | "agent_log" | "agent_chat_log" | "agent_queue" | "sets"
+        | "set_status" | "previews" | "preview_status" | "preview_logs" | "agent_options" => {
+            Some(Action::Read)
+        }
+        "agent_start" | "agent_stop" | "agent_send" | "agent_unqueue" => Some(Action::AgentStart),
         // A preview runs the lane's code (and any command) in a shell, so
         // starting one is a maintainer action like running checks; stopping
         // one only ends a process.
@@ -682,6 +743,28 @@ struct AgentStartArgs {
     scope: Vec<String>,
     #[serde(default)]
     exclusive: bool,
+    /// Queue behind the lane's running agent (#80).
+    #[serde(default)]
+    queue: bool,
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    continue_on_failure: bool,
+}
+
+#[derive(Deserialize)]
+struct AgentQueueArgs {
+    repo: PathBuf,
+    lane: String,
+    #[serde(default)]
+    resume: bool,
+}
+
+#[derive(Deserialize)]
+struct AgentUnqueueArgs {
+    repo: PathBuf,
+    lane: String,
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -847,6 +930,39 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
                 Err(e) => Err(e),
             }
         }
+        "agent_queue" => {
+            let a: AgentQueueArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            to_json(pons_api::agent_queue(&root, &a.lane, a.resume).await)
+        }
+        "agent_unqueue" => {
+            let a: AgentUnqueueArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            blocking(move || to_json(pons_api::agent_unqueue(&root, &a.lane, &a.id)))
+                .await
+                .and_then(|r| r)
+        }
+        "agent_start" if value.get("queue").and_then(Value::as_bool) == Some(true) => {
+            let a: AgentStartArgs = args(value)?;
+            let root = registered(&a.repo)?;
+            let options = pons_api::AgentStartOptions {
+                lane: a.lane,
+                task: a.task,
+                agent: a.agent.unwrap_or_default(),
+                model: a.model,
+                scope: a.scope,
+                exclusive: a.exclusive,
+                issue: None,
+                subscription: a.subscription,
+                effort: a.effort,
+                preset: a.preset,
+                role: a.role,
+                tier: a.tier,
+                queue: a.queue,
+                continue_on_failure: a.continue_on_failure,
+            };
+            to_json(pons_api::agent_start_queued(&root, &options).await)
+        }
         "agent_start" => {
             let a: AgentStartArgs = args(value)?;
             let root = registered(&a.repo)?;
@@ -862,6 +978,9 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
                 effort: a.effort,
                 preset: a.preset,
                 role: a.role,
+                tier: a.tier,
+                queue: false,
+                continue_on_failure: a.continue_on_failure,
             };
             to_json(pons_api::agent_start_with(&root, &options).await)
         }
@@ -942,6 +1061,8 @@ mod tests {
         assert_eq!(op_action("agents"), Some(Action::Read));
         assert_eq!(op_action("agent_start"), Some(Action::AgentStart));
         assert_eq!(op_action("agent_send"), Some(Action::AgentStart));
+        assert_eq!(op_action("agent_queue"), Some(Action::Read));
+        assert_eq!(op_action("agent_unqueue"), Some(Action::AgentStart));
         assert_eq!(op_action("agent_chat_log"), Some(Action::Read));
         assert_eq!(op_action("land_tested"), Some(Action::Land));
         assert_eq!(op_action("set_status"), Some(Action::Read));

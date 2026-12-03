@@ -797,7 +797,9 @@ enum AgentCommand {
         /// A named preset from the agent settings (fills what's not given).
         #[arg(long)]
         preset: Option<String>,
-        /// orchestrator, coordinator or worker (default worker).
+        /// The role: orchestrator, coordinator or worker (default worker), or
+        /// a step role recorded on the run for the lane's agent queue: coder,
+        /// tester, reviewer or any other word (runs as a worker).
         #[arg(long)]
         role: Option<String>,
         /// Limit the agent's lane to paths matching this glob (repeatable).
@@ -806,6 +808,30 @@ enum AgentCommand {
         /// Make the scope a lock between lanes.
         #[arg(long, requires = "scope")]
         exclusive: bool,
+        /// If an agent is running in the lane, queue this one to start when
+        /// it (and its follow-ups) finish. The lane may already exist.
+        #[arg(long)]
+        queue: bool,
+        /// The tier to run at (a name, recorded on the run).
+        #[arg(long)]
+        tier: Option<String>,
+        /// If this step fails, start the next queued agent anyway (by
+        /// default a failure pauses the lane's queue).
+        #[arg(long)]
+        continue_on_failure: bool,
+    },
+    /// List the agents queued in a lane (next first). --resume restarts a
+    /// queue paused by a failed step.
+    Queue {
+        lane: String,
+        #[arg(long)]
+        resume: bool,
+    },
+    /// Remove a queued agent from a lane's queue.
+    Unqueue {
+        lane: String,
+        /// The queued agent's id (`q2` or `2`, from `pons agent queue`).
+        id: String,
     },
     /// Agent settings: which subscriptions (claude, codex) agents may run on,
     /// for which roles, with which models, defaults and limits
@@ -1889,25 +1915,54 @@ async fn run(cli: Cli) -> Result<()> {
             role,
             scope,
             exclusive,
+            queue,
+            tier,
+            continue_on_failure,
         }) => {
-            let run = pons_api::agent_start_with(
-                &cwd,
-                &pons_api::AgentStartOptions {
-                    lane,
-                    task: task.unwrap_or_default(),
-                    agent: agent.unwrap_or_default(),
-                    model,
-                    scope,
-                    exclusive,
-                    issue,
-                    subscription: None,
-                    effort,
-                    preset,
-                    role,
-                },
-            )
-            .await
-            .map_err(|e| anyhow!(e))?;
+            let options = pons_api::AgentStartOptions {
+                lane,
+                task: task.unwrap_or_default(),
+                agent: agent.unwrap_or_default(),
+                model,
+                scope,
+                exclusive,
+                issue,
+                subscription: None,
+                effort,
+                preset,
+                role,
+                tier,
+                queue,
+                continue_on_failure,
+            };
+            if queue {
+                let started = pons_api::agent_start_queued(&cwd, &options)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                return out.print(&started, || match (&started.run, &started.item) {
+                    (Some(run), _) => format!(
+                        "Started {} in lane {} (pid {})\n  watch: pons agent log {}",
+                        run.agent, run.lane, run.pid, run.lane
+                    ),
+                    (None, Some(item)) => {
+                        let mut text = format!(
+                            "Queued {} in lane {} (position {}); it starts when the lane is idle\n  list: pons agent queue {}",
+                            item.id,
+                            options.lane,
+                            started.position.unwrap_or(0),
+                            options.lane
+                        );
+                        if let Some(p) = &started.paused {
+                            text.push_str(&format!("\n  paused: {}", p.reason));
+                        }
+                        text
+                    }
+                    _ => "Queued".to_owned(),
+                });
+            }
+            let run = pons_api::agent_start_with(&cwd, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
             out.print(&run, || {
                 let mut what = run.agent.clone();
                 if let Some(m) = &run.model {
@@ -1946,6 +2001,21 @@ async fn run(cli: Cli) -> Result<()> {
                 .map_err(|e| anyhow!(e))?;
             out.print(&settings, || format!("Unset {key}"))
         }
+        Command::Agent(AgentCommand::Queue { lane, resume }) => {
+            let q = pons_api::agent_queue(&cwd, &lane, resume)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&q, || render_agent_queue(&q))
+        }
+        Command::Agent(AgentCommand::Unqueue { lane, id }) => {
+            let q = pons_api::agent_unqueue(&cwd, &lane, &id).map_err(|e| anyhow!(e))?;
+            out.print(&q, || {
+                format!(
+                    "Removed {id} from lane {lane}'s queue\n{}",
+                    render_agent_queue(&q)
+                )
+            })
+        }
         Command::Agent(AgentCommand::List { all }) => {
             let runs = pons_api::agent_list(if all { None } else { Some(&cwd) })
                 .map_err(|e| anyhow!(e))?;
@@ -1969,12 +2039,13 @@ async fn run(cli: Cli) -> Result<()> {
                             .map(|c| format!("~${c:.2}"))
                             .unwrap_or_default();
                         format!(
-                            "{:<16} {:<8} {:<8} {:>7} {}{}",
+                            "{:<16} {:<8} {:<8} {:>7} {}{}{}",
                             r.lane,
                             r.agent,
                             state,
                             cost,
                             if r.kind == "fix" { "[fix] " } else { "" },
+                            step_tag(r.role.as_deref(), r.tier.as_deref()),
                             first_line(&r.task)
                         )
                     })
@@ -1984,7 +2055,14 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Agent(AgentCommand::Log { lane, kb }) => {
             let log = pons_api::agent_log(&cwd, &lane, kb * 1024).map_err(|e| anyhow!(e))?;
-            out.print(&log, || log.output.clone())
+            out.print(&log, || {
+                let tag = step_tag(log.run.role.as_deref(), log.run.tier.as_deref());
+                if tag.is_empty() {
+                    log.output.clone()
+                } else {
+                    format!("{}\n{}", tag.trim_end(), log.output)
+                }
+            })
         }
         Command::Agent(AgentCommand::Stop { lane }) => {
             let run = pons_api::agent_stop(&cwd, &lane).map_err(|e| anyhow!(e))?;
@@ -4817,6 +4895,51 @@ async fn follow_chat(
     }
 }
 
+/// `[tester · tier fast] ` for a run's step, or nothing.
+fn step_tag(role: Option<&str>, tier: Option<&str>) -> String {
+    match (role, tier) {
+        (None, None) => String::new(),
+        (Some(r), None) => format!("[{r}] "),
+        (None, Some(t)) => format!("[tier {t}] "),
+        (Some(r), Some(t)) => format!("[{r} · tier {t}] "),
+    }
+}
+
+fn render_agent_queue(q: &pons_api::AgentQueue) -> String {
+    let mut lines = Vec::new();
+    if let Some(run) = &q.current {
+        let state = match (run.running, run.exit_code) {
+            (true, _) => "running".to_owned(),
+            (false, Some(0)) => "done".to_owned(),
+            (false, Some(c)) => format!("exit {c}"),
+            (false, None) => "stopped".to_owned(),
+        };
+        lines.push(format!(
+            "now:  {}{} {} ({state})",
+            step_tag(run.role.as_deref(), run.tier.as_deref()),
+            run.agent,
+            first_line(&run.task)
+        ));
+    }
+    if let Some(p) = &q.paused {
+        lines.push(format!("paused: {}", p.reason));
+    }
+    if q.items.is_empty() {
+        lines.push(format!("No agents queued in lane {}.", q.lane));
+    }
+    for (i, item) in q.items.iter().enumerate() {
+        lines.push(format!(
+            "{:>2}. {:<4} {}{} {}",
+            i + 1,
+            item.id,
+            step_tag(item.role.as_deref(), item.tier.as_deref()),
+            item.agent,
+            first_line(&item.task)
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Like [`follow_chat`], for a lane agent's chat.
 async fn follow_agent_chat(
     cwd: &Path,
@@ -4939,6 +5062,8 @@ mod tests {
             ("agent config show", "pons_agent_options"),
             ("agent config set", "pons_agent_config_set"),
             ("agent config unset", "pons_agent_config_unset"),
+            ("agent queue", "pons_agent_queue"),
+            ("agent unqueue", "pons_agent_unqueue"),
             // Internal: the background runner `pons agent send` starts.
             ("agent worker", ""),
             ("chat send", "pons_chat_send"),

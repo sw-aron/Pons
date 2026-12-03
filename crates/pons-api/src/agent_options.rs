@@ -261,6 +261,19 @@ pub fn resolve_agent(repo: Option<&Path>, request: &AgentRequest) -> Result<Agen
     settings::resolve(&s, request, &current_load())
 }
 
+/// [`resolve_agent`] with the current load adjusted first (the agent
+/// queue leaves out the lane's running agent, which a queued one follows).
+pub(crate) fn resolve_agent_with(
+    repo: Option<&Path>,
+    request: &AgentRequest,
+    adjust: impl FnOnce(&mut Load),
+) -> Result<AgentChoice, String> {
+    let s = agent_settings(repo)?;
+    let mut load = current_load();
+    adjust(&mut load);
+    settings::resolve(&s, request, &load)
+}
+
 /// The main chat's model and effort (`None`: Claude Code's default).
 pub fn orchestrator_default(root: &Path) -> (Option<String>, Option<String>) {
     match settings::load(Some(root)) {

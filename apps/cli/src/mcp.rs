@@ -615,13 +615,42 @@ pub struct AgentStartArgs {
     pub effort: Option<String>,
     /// A named preset from the agent settings; fills in what you don't give.
     pub preset: Option<String>,
-    /// orchestrator, coordinator or worker (default worker).
+    /// orchestrator, coordinator or worker (default worker); or, for the lane's agent
+    /// queue, the step's role recorded on the run: "coder", "tester", "reviewer" or any
+    /// other word (runs as a worker).
     pub role: Option<String>,
     /// Path globs the agent's lane may change. Omit for no limit.
     pub scope: Option<Vec<String>>,
     /// Make the scope a lock between lanes.
     pub exclusive: Option<bool>,
+    /// If an agent is running in the lane, queue this one to start when it (and its
+    /// follow-ups) finish; the lane may already exist. Returns {queued, run, item, position}.
+    pub queue: Option<bool>,
+    /// The tier to run at (a name, recorded on the run).
+    pub tier: Option<String>,
+    /// If this step fails, start the next queued agent anyway (default: a failure pauses the queue).
+    pub continue_on_failure: Option<bool>,
     /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentQueueArgs {
+    /// Lane name.
+    pub lane: String,
+    /// Restart a queue paused by a failed step.
+    pub resume: Option<bool>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentUnqueueArgs {
+    /// Lane name.
+    pub lane: String,
+    /// The queued agent's id ("q2" or "2", from pons_agent_queue).
+    pub id: String,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
 
@@ -2089,32 +2118,57 @@ rule (a markdown file or one section of AGENTS.md)."
         description = "Start a coding agent (Claude Code or Codex, non-interactive) in a new lane on a task, in the background. \
 Use it to delegate work in parallel; check on it with pons_agents / pons_agent_log, then pons_review and pons_land. \
 Choose subscription, model and effort per job from pons_agent_options (cheap and fast for simple work, strongest for hard problems); \
-omitted ones come from the agent settings, and without a subscription Pons balances across the allowed ones."
+omitted ones come from the agent settings, and without a subscription Pons balances across the allowed ones. \
+With queue=true it queues behind the lane's running agent (one agent per lane; e.g. coder, then tester, then reviewer \
+with role=...), starting when the lane is idle; a failed step pauses the queue unless continue_on_failure."
     )]
     async fn pons_agent_start(
         &self,
         Parameters(args): Parameters<AgentStartArgs>,
     ) -> Result<CallToolResult, McpError> {
         let repo = self.repo(args.repo);
-        Self::reply(
-            pons_api::agent_start_with(
-                &repo,
-                &pons_api::AgentStartOptions {
-                    lane: args.lane,
-                    task: args.task.unwrap_or_default(),
-                    agent: args.agent.unwrap_or_default(),
-                    model: args.model,
-                    scope: args.scope.unwrap_or_default(),
-                    exclusive: args.exclusive.unwrap_or(false),
-                    issue: args.issue,
-                    subscription: args.subscription,
-                    effort: args.effort,
-                    preset: args.preset,
-                    role: args.role,
-                },
-            )
-            .await,
-        )
+        let queue = args.queue.unwrap_or(false);
+        let options = pons_api::AgentStartOptions {
+            lane: args.lane,
+            task: args.task.unwrap_or_default(),
+            agent: args.agent.unwrap_or_default(),
+            model: args.model,
+            scope: args.scope.unwrap_or_default(),
+            exclusive: args.exclusive.unwrap_or(false),
+            issue: args.issue,
+            subscription: args.subscription,
+            effort: args.effort,
+            preset: args.preset,
+            role: args.role,
+            tier: args.tier,
+            queue,
+            continue_on_failure: args.continue_on_failure.unwrap_or(false),
+        };
+        if queue {
+            return Self::reply(pons_api::agent_start_queued(&repo, &options).await);
+        }
+        Self::reply(pons_api::agent_start_with(&repo, &options).await)
+    }
+
+    #[tool(
+        description = "The agents queued in a lane (next first), why the queue is paused if it is, and the lane's current run. \
+resume=true restarts a queue paused by a failed step."
+    )]
+    async fn pons_agent_queue(
+        &self,
+        Parameters(args): Parameters<AgentQueueArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::agent_queue(&repo, &args.lane, args.resume.unwrap_or(false)).await)
+    }
+
+    #[tool(description = "Remove a queued agent from a lane's queue (id from pons_agent_queue).")]
+    async fn pons_agent_unqueue(
+        &self,
+        Parameters(args): Parameters<AgentUnqueueArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::agent_unqueue(&repo, &args.lane, &args.id))
     }
 
     #[tool(
