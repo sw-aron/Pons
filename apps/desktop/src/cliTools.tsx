@@ -1,8 +1,10 @@
 // "Command line tools": the `pons` CLI and `ponsd` daemon bundled inside
 // Pons.app. A card in Settings, and a step after the first-run tour (or on
 // launch, once per version, when `pons` is missing or older). Install links
-// /usr/local/bin/pons (or ~/.local/bin/pons) into the app, so app updates
-// update the CLI; the service runs the bundled ponsd. A person's own `pons`
+// pons into the app from a writable directory on the login shell's PATH
+// (/usr/local/bin, /opt/homebrew/bin), else ~/.local/bin plus one line in the
+// shell profile, all in one click, so app updates update the CLI; the
+// service runs the bundled ponsd. A person's own `pons`
 // (say ~/.cargo/bin/pons) is shown, never replaced without asking.
 
 import { useEffect, useState } from "react";
@@ -54,13 +56,22 @@ function useCliTools() {
       await status.reload();
     });
 
+  const uninstallCli = () =>
+    void action.run("uninstall", async () => {
+      const where = s?.cli.profile_line ? ` and the PATH line in ${tildePath(s.cli.profile_line)}` : "";
+      const ok = await confirmDialog(`Remove the pons command (the link into Pons.app)${where}?`, "Uninstall");
+      if (!ok) return;
+      setLog((await api.cliToolsUninstall()).message);
+      await status.reload();
+    });
+
   const restartDaemon = () =>
     void action.run("restart", async () => {
       setLog((await api.daemonServiceRestart()).message);
       await status.reload();
     });
 
-  return { status, action, log, s, installCli, installDaemon, restartDaemon };
+  return { status, action, log, s, installCli, uninstallCli, installDaemon, restartDaemon };
 }
 
 function CliRows({ t }: { t: ReturnType<typeof useCliTools> }) {
@@ -113,7 +124,7 @@ function CliRows({ t }: { t: ReturnType<typeof useCliTools> }) {
             ) : link ? (
               <>Install links <code>{link.path}</code> into the app, so updates to the app update the CLI.</>
             ) : bundled ? (
-              "Neither /usr/local/bin nor ~/.local/bin is writable."
+              "None of /usr/local/bin, /opt/homebrew/bin or ~/.local/bin is writable."
             ) : null}
             {installed?.owner === "foreign" && link && (
               <div>
@@ -125,6 +136,11 @@ function CliRows({ t }: { t: ReturnType<typeof useCliTools> }) {
           </div>
           {s.cli.shadow && <ShadowWarning shadow={s.cli.shadow} />}
         </div>
+        {ours && (
+          <button className="btn ghost small" disabled={busy} onClick={t.uninstallCli}>
+            {action.busy === "uninstall" && <Spinner />} Uninstall
+          </button>
+        )}
         {bundled && link && (
           <button className={`btn small ${advice === "install" || advice === "update" ? "primary" : ""}`} disabled={busy} onClick={t.installCli}>
             {action.busy === "cli" && <Spinner />} {cliLabel}

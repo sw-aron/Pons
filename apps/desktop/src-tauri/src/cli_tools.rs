@@ -20,23 +20,10 @@ use tauri::{AppHandle, Runtime};
 
 use crate::{Reply, blocking};
 
-/// Overrides where the bundled binaries are (for trying the flow with a
-/// fake bundle).
-const BUNDLED_DIR_ENV: &str = "PONS_BUNDLED_BIN_DIR";
-
 /// The directory holding the app's own executable (`Contents/MacOS` in a
-/// bundle, `target/debug` in `tauri dev`).
+/// bundle, `target/debug` in `tauri dev`; `PONS_BUNDLED_BIN_DIR` overrides).
 fn bundled_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os(BUNDLED_DIR_ENV) {
-        return Some(PathBuf::from(dir));
-    }
-    let exe = std::env::current_exe().ok()?;
-    let exe = exe.canonicalize().unwrap_or(exe);
-    exe.parent().map(PathBuf::from)
-}
-
-fn path_env() -> Option<std::ffi::OsString> {
-    std::env::var_os("PATH")
+    cli_tools::bundled_dir()
 }
 
 /// Bundled version, installed `pons`, where Install would link it, and the
@@ -44,8 +31,17 @@ fn path_env() -> Option<std::ffi::OsString> {
 #[tauri::command]
 pub async fn cli_tools_status<R: Runtime>(app: AppHandle<R>) -> Reply {
     let app_version = app.package_info().version.to_string();
+    // The login shell's PATH, read fresh: what a new terminal gets (the
+    // app's own PATH was read at launch, before an Install changed it).
     let cli = tauri::async_runtime::spawn_blocking(|| {
-        cli_tools::status(bundled_dir().as_deref(), path_env().as_deref())
+        let shell = cli_tools::ShellEnv::from_env();
+        let path = cli_tools::login_path_or_env(shell.as_ref());
+        cli_tools::status(
+            bundled_dir().as_deref(),
+            path.as_deref(),
+            shell.as_ref(),
+            &cli_tools::link_dirs(),
+        )
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -96,22 +92,33 @@ pub async fn cli_tools_status<R: Runtime>(app: AppHandle<R>) -> Reply {
     }))
 }
 
-/// Link `pons` onto PATH, pointing into the app bundle. `replace` replaces a
-/// foreign symlink (the person confirmed); a regular file is never touched.
+/// Install, the whole thing in one click: link `pons` (pointing into the app
+/// bundle) into a writable directory on the login shell's PATH, else
+/// ~/.local/bin plus one marked line in the shell's login profile.
+/// `replace` replaces a foreign symlink (the person confirmed); a regular
+/// file is never touched.
 #[tauri::command]
 pub async fn cli_tools_install(replace: Option<bool>) -> Reply {
     blocking(move || {
         let dir = bundled_dir().ok_or("can't tell where the app is")?;
-        let bundled = cli_tools::bundled_in(&dir)
-            .ok_or("this build of the app doesn't include the command line tools")?;
-        let path = path_env();
-        let plan = cli_tools::plan_link(&cli_tools::link_dirs(), path.as_deref(), Some(&dir))
-            .ok_or("no writable place to link pons: neither /usr/local/bin nor ~/.local/bin")?;
-        cli_tools::install_link(
-            &bundled.pons,
-            &plan.path,
+        cli_tools::install(
+            &dir,
             replace.unwrap_or(false),
-            path.as_deref(),
+            cli_tools::ShellEnv::from_env().as_ref(),
+            &cli_tools::link_dirs(),
+        )
+    })
+    .await
+}
+
+/// Remove the `pons` links into a Pons app and the PATH line Install added.
+#[tauri::command]
+pub async fn cli_tools_uninstall() -> Reply {
+    blocking(|| {
+        cli_tools::uninstall(
+            &cli_tools::link_dirs(),
+            bundled_dir().as_deref(),
+            cli_tools::ShellEnv::from_env().as_ref(),
         )
     })
     .await

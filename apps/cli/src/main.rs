@@ -406,6 +406,10 @@ enum Command {
     /// Manage ponsd, the background daemon.
     #[command(subcommand)]
     Daemon(DaemonCommand),
+    /// The command line tools bundled in Pons.app: link `pons` onto your
+    /// PATH (adding it to your shell profile when needed), or remove it.
+    #[command(subcommand)]
+    Cli(CliCommand),
     /// Remote access to ponsd: device tokens and status.
     #[command(subcommand)]
     Remote(RemoteCommand),
@@ -1680,6 +1684,24 @@ enum ReposCommand {
 }
 
 #[derive(Subcommand)]
+enum CliCommand {
+    /// Which `pons` is on your login shell's PATH, whose it is, and where
+    /// Install would link it.
+    Status,
+    /// Link the `pons` inside Pons.app onto your PATH: into a writable
+    /// directory already on it (/usr/local/bin, /opt/homebrew/bin), else
+    /// ~/.local/bin plus one marked line in your shell's login profile.
+    /// Run it with the pons inside Pons.app.
+    Install {
+        /// Replace an existing link to a pons that isn't from Pons.app.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Remove the `pons` links into Pons.app and the PATH line Install added.
+    Uninstall,
+}
+
+#[derive(Subcommand)]
 enum DaemonCommand {
     /// Install and start ponsd as a background service (launchd or systemd).
     Install {
@@ -2891,6 +2913,19 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Secret(cmd) => run_secret(&cwd, &out, cmd),
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
         Command::Mcp => mcp::serve(cwd).await,
+        Command::Cli(CliCommand::Status) => {
+            let status = pons_api::cli_tools::status_from_here();
+            out.print(&status, || render_cli_status(&status))
+        }
+        Command::Cli(CliCommand::Install { replace }) => {
+            let outcome =
+                pons_api::cli_tools::install_from_here(replace).map_err(anyhow::Error::msg)?;
+            out.print(&outcome, || outcome.message.clone())
+        }
+        Command::Cli(CliCommand::Uninstall) => {
+            let outcome = pons_api::cli_tools::uninstall_here().map_err(anyhow::Error::msg)?;
+            out.print(&outcome, || outcome.message.clone())
+        }
         Command::Daemon(DaemonCommand::Install { ponsd }) => {
             let message = service::install(ponsd.as_deref()).map_err(anyhow::Error::msg)?;
             out.print(
@@ -5902,6 +5937,48 @@ fn render_chat(entries: &[pons_api::ChatEntry]) -> String {
         .join("\n")
 }
 
+fn render_cli_status(s: &pons_api::cli_tools::CliStatus) -> String {
+    use pons_api::cli_tools::Advice;
+    let mut lines = Vec::new();
+    match &s.bundled {
+        Some(b) => lines.push(format!(
+            "bundled: pons {} in {}",
+            b.version.as_deref().unwrap_or("?"),
+            b.dir.display()
+        )),
+        None => lines.push("bundled: none (this pons isn't from Pons.app)".to_owned()),
+    }
+    match &s.installed {
+        Some(i) => lines.push(format!(
+            "on PATH: {} -> {} ({}, {:?})",
+            i.path.display(),
+            i.target.display(),
+            i.version.as_deref().unwrap_or("version unknown"),
+            i.owner
+        )),
+        None => lines.push("on PATH: no pons on your login shell's PATH".to_owned()),
+    }
+    if let Some(link) = &s.link
+        && matches!(s.advice, Advice::Install | Advice::Update | Advice::Relink)
+    {
+        lines.push(format!("install would link {}", link.path.display()));
+        if let Some(hint) = &link.path_hint {
+            lines.push(hint.clone());
+        }
+    }
+    if let Some(p) = &s.profile_line {
+        lines.push(format!("PATH line: {}", p.display()));
+    }
+    if let Some(shadow) = &s.shadow {
+        lines.push(format!(
+            "{} comes first on your PATH, ahead of {}",
+            shadow.path.display(),
+            shadow.ours.display()
+        ));
+    }
+    lines.join("\n")
+}
+
 fn print_chat(out: &Output, entries: &[pons_api::ChatEntry]) {
     if out.json {
         return;
@@ -6235,6 +6312,9 @@ mod tests {
             ("secret rotate", "pons_secret_rotate"),
             ("secret import-env", "pons_secret_import_env"),
             ("secret run", "pons_secret_run"),
+            ("cli status", "pons_cli_status"),
+            ("cli install", "pons_cli_install"),
+            ("cli uninstall", "pons_cli_uninstall"),
             ("daemon install", "pons_daemon_install"),
             ("daemon uninstall", "pons_daemon_uninstall"),
             ("daemon restart", "pons_daemon_restart"),
