@@ -288,6 +288,29 @@ async fn pick_folder(app: tauri::AppHandle, start: Option<String>, title: Option
     }
 }
 
+/// The system file picker for chat attachments (#104): the picked paths,
+/// empty when the person cancels.
+#[tauri::command]
+async fn pick_files(app: tauri::AppHandle, title: Option<String>) -> Reply {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file();
+    if let Some(title) = title {
+        dialog = dialog.set_title(title);
+    }
+    dialog.pick_files(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    let paths: Vec<String> = picked
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| p.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    json(paths)
+}
+
 #[tauri::command]
 fn assets() -> Reply {
     json(pons_api::assets()?)
@@ -379,11 +402,21 @@ fn agent_stop(repo: String, lane: String) -> Reply {
 
 /// Send a lane agent a follow-up message (#67); `pons agent send`.
 #[tauri::command]
-async fn agent_send(repo: String, lane: String, text: String) -> Reply {
+async fn agent_send(
+    repo: String,
+    lane: String,
+    text: String,
+    model: Option<String>,
+    effort: Option<String>,
+    attachments: Option<Vec<pons_api::AttachmentInput>>,
+) -> Reply {
     let options = pons_api::AgentSendOptions {
         text,
         from: None,
         from_lane: None,
+        model,
+        effort,
+        attachments: attachments.unwrap_or_default(),
     };
     json(pons_api::agent_send(Path::new(&repo), &lane, &options).await?)
 }
@@ -680,6 +713,7 @@ fn main() {
             repo_create,
             default_repo_dir,
             pick_folder,
+            pick_files,
             assets,
             agents,
             agent_start,

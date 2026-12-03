@@ -14,7 +14,7 @@ export function ChatTab({ repo, go }: { repo: string; go: Go }) {
   const [generation, setGeneration] = useState(0);
   const source = useMemo<ChatSource>(() => ({
     log: (opts) => api.chatLog(repo, opts),
-    send: (text) => api.chatSend(repo, text),
+    send: (text, extras) => api.chatSend(repo, text, extras),
     stop: (clearQueue) => api.chatStop(repo, clearQueue),
     canClearQueue: true,
   }), [repo]);
@@ -27,6 +27,7 @@ export function ChatTab({ repo, go }: { repo: string; go: Go }) {
       reloadKey={`${repo}\n${generation}`}
       draftKey={repo}
       noun="the chat"
+      kind="main"
       historyHint="`pons chat log` has the rest."
       header={({ status, setError, clear }) => {
         const reset = async () => {

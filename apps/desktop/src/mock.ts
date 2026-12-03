@@ -602,6 +602,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return defaultAccount;
     case "default_repo_dir":
       return "/Users/you/Developer";
+    case "pick_files":
+      return ["/Users/you/Desktop/screenshot.png", "/Users/you/Documents/spec.pdf"];
     case "pick_folder":
       // No system picker in a browser: pretend the person chose a folder.
       await sleep(150);
@@ -875,9 +877,9 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
 let mockAgentSettings: AgentSettings = {
   soft_cap: 0,
   soft_cap_mode: "warn",
-  orchestrator: { subscription: "claude", model: null, effort: null },
+  orchestrator: { subscription: "claude", model: "claude-opus-5-5", effort: "medium" },
   subscriptions: {
-    claude: { enabled: true, roles: ["orchestrator", "coordinator", "worker"], models: ["opus", "sonnet", "haiku"], default_model: null, default_effort: null, max_concurrent: 0 },
+    claude: { enabled: true, roles: ["orchestrator", "coordinator", "worker"], models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], default_model: null, default_effort: null, max_concurrent: 0 },
     codex: { enabled: true, roles: ["coordinator", "worker"], models: ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"], default_model: null, default_effort: null, max_concurrent: 0 },
   },
   presets: {},
@@ -1013,6 +1015,8 @@ const chatMock = {
   turns: 0,
   cost: 0,
   session: "4b1f0c2e-6d1a-4f53-9a57-3c1f2d7e8a90" as string | null,
+  model: "claude-opus-5-5",
+  effort: "medium" as string | null,
   waiters: [] as (() => void)[],
 };
 function chatPush(entry: Record<string, unknown>, ts = Date.now()) {
@@ -1031,7 +1035,8 @@ function chatStatusMock() {
     queued: chatMock.queue.length,
     queue: chatMock.queue,
     session_id: chatMock.session,
-    model: "claude-opus-5-5",
+    model: chatMock.model,
+    effort: chatMock.effort,
     turns: chatMock.turns,
     cost_usd: chatMock.cost,
     total_tokens: chatMock.turns * 41_000,
@@ -1113,8 +1118,19 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
     }
     case "chat_send": {
       const text = String(p.text ?? "").trim();
-      if (!text) throw "nothing to send";
-      const id = chatPush({ kind: "user", text, from: "human:you" });
+      const files = (p.attachments as { name?: string; mime?: string; path?: string; data?: string }[] | undefined) ?? [];
+      if (!text && !files.length) throw "the message is empty";
+      if (typeof p.effort === "string" && p.effort && !["low", "medium", "high", "xhigh", "max"].includes(p.effort)) throw `unknown effort "${p.effort}"`;
+      if (typeof p.model === "string" && p.model) chatMock.model = p.model;
+      if (typeof p.effort === "string") chatMock.effort = p.effort || null;
+      const seq = (chatMock.entries.at(-1)?.seq ?? 0) + 1;
+      const attachments = files.map((f) => {
+        const name = f.name ?? f.path?.split("/").pop() ?? "attachment";
+        const size = f.data ? Math.floor((f.data.length * 3) / 4) : 48_213;
+        if (size > 10 * 1024 * 1024) throw `${name} is ${(size / 1048576).toFixed(1)} MB; attachments can be at most 10.0 MB`;
+        return { name, mime: f.mime ?? "application/octet-stream", path: `/Users/you/.pons/chat/demo-main/attachments/${seq}/${name}`, size };
+      });
+      const id = chatPush({ kind: "user", text, from: "human:you", ...(attachments.length ? { attachments } : {}) });
       chatMock.queue.push({ id, text, from: "human:you", source: "user", at: Date.now() });
       const queued = !!chatMock.running;
       setTimeout(chatRun, 300);

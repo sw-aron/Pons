@@ -16,7 +16,9 @@
 //!   log (`turns/p<n>.log`) from the last line it recorded.
 //! - **Idle exit:** with nothing to do for [`idle_timeout`] the process is
 //!   closed; the next message starts a new one with `--resume`. It's also
-//!   closed when the model changes or the session is archived.
+//!   closed when the model or effort changes or the session is archived.
+//! - **Attachments** (#104): image attachments go in the user message as
+//!   base64 `image` content blocks; other files are referenced by path.
 //! - **Stop** writes a stream-json `interrupt` control request; if the turn
 //!   hasn't ended within [`STOP_GRACE`] the process group is killed.
 //! - **Cost:** Claude Code's `total_cost_usd` is cumulative per process, so
@@ -37,9 +39,9 @@ use serde_json::{Value, json};
 
 use super::{
     Chat, ChatEntryKind, ChatState, END_SOURCE, POLL, QueuedMessage, RunningTurn, StreamParser,
-    agents, approvals, chat_actor, chat_dir, chat_thread, claude_args, emit_entries, emit_status,
-    finish_in, new_session_id, next_turn_briefing, now_ms, read_state, settle_prompt, turn_prompt,
-    update,
+    agents, approvals, attachments, chat_actor, chat_dir, chat_thread, claude_args, emit_entries,
+    emit_status, finish_in, new_session_id, next_turn_briefing, now_ms, read_state, settle_prompt,
+    turn_prompt, turn_prompt_with, update,
 };
 
 /// How long a stopped turn gets to end after the interrupt before its
@@ -67,6 +69,9 @@ pub struct LiveProcess {
     pub resumed: bool,
     #[serde(default)]
     pub model: Option<String>,
+    /// The chat's effort it was started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Lines of the log already turned into entries.
     #[serde(default)]
     pub lines: u64,
@@ -188,12 +193,18 @@ fn write_line(dir: &Path, n: u64, line: &str) -> Result<(), String> {
         .map_err(|e| format!("writing to the chat: {e}"))
 }
 
-/// A stream-json user message, its fields in a fixed order (the text last).
-fn user_line(uuid: &str, text: &str) -> String {
+/// A stream-json user message, its fields in a fixed order (the content
+/// last): plain text, or image blocks then the text when there are images.
+fn user_line(uuid: &str, text: &str, images: &[attachments::ChatAttachment]) -> String {
+    let content = if images.iter().any(|a| attachments::is_image(&a.mime)) {
+        attachments::content_blocks(text, images)
+    } else {
+        Value::from(text)
+    };
     format!(
         r#"{{"type":"user","uuid":{},"session_id":"","parent_tool_use_id":null,"message":{{"role":"user","content":{}}}}}"#,
         Value::from(uuid),
-        Value::from(text)
+        content
     )
 }
 
@@ -351,7 +362,10 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
         if let Some(batch) = sendable(&state)
             && enabled(&state)
         {
-            let model_changed = state.live.as_ref().is_some_and(|p| p.model != state.model);
+            let model_changed = state
+                .live
+                .as_ref()
+                .is_some_and(|p| p.model != state.model || p.effort != state.effort);
             if model_changed {
                 // Finish what's in flight first, then restart with the model.
                 let idle = state.running.is_none()
@@ -360,7 +374,7 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
                     update(root, |chat| {
                         let dir = chat.dir.clone();
                         if let Some(p) = &mut chat.state.live {
-                            close(&dir, p, "the model changed");
+                            close(&dir, p, "the model or effort changed");
                         }
                         Ok(())
                     })?;
@@ -606,6 +620,7 @@ fn taken_in(chat: &mut Chat, t: &mut Tail, uuid: &str, line: &str, no: u64) -> b
         session_id: p.session_id.clone(),
         resumed,
         model: p.model.clone(),
+        effort: p.effort.clone(),
         stop_requested: false,
         spawn_error: None,
         task: batch.task.clone(),
@@ -715,6 +730,7 @@ fn exited(root: &Path, t: &mut Tail, emit: &dyn Fn(Value)) -> Result<(), String>
                     session_id: p.session_id.clone(),
                     resumed: p.resumed,
                     model: p.model.clone(),
+                    effort: p.effort.clone(),
                     stop_requested: false,
                     spawn_error: None,
                     task: p.sent.first().map(|b| b.task.clone()).unwrap_or_default(),
@@ -815,8 +831,13 @@ fn send(
         let mut prompt = if settling {
             settle_prompt(&chat.state.session_lanes)
         } else {
-            turn_prompt(&batch)
+            turn_prompt_with(&batch, true)
         };
+        let images: Vec<attachments::ChatAttachment> = batch
+            .iter()
+            .flat_map(|m| m.attachments.iter().cloned())
+            .filter(|a| attachments::is_image(&a.mime))
+            .collect();
         let briefed = briefing.is_some() && !p.resumed && p.turns == 0 && !p.consumed && !settling;
         if let (Some(briefing), true) = (&briefing, briefed) {
             let _ = std::fs::write(
@@ -828,7 +849,7 @@ fn send(
             );
         }
         let uuid = new_session_id();
-        if let Err(e) = write_line(&dir, p.n, &user_line(&uuid, &prompt)) {
+        if let Err(e) = write_line(&dir, p.n, &user_line(&uuid, &prompt, &images)) {
             // The next poll sees the process gone and puts it back.
             chat.push(None, None, ChatEntryKind::Notice { text: e });
             return Ok(child.map(|c| (p.n, c)));
@@ -871,6 +892,7 @@ fn spawn_failed(chat: &mut Chat, batch: &[QueuedMessage], error: &str) -> Result
         session_id: chat.state.session_id.clone().unwrap_or_default(),
         resumed: false,
         model: chat.state.model.clone(),
+        effort: chat.state.effort.clone(),
         stop_requested: false,
         spawn_error: Some(error.to_owned()),
         task: agents::clip(&turn_prompt(batch), 120),
@@ -936,6 +958,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
     pons_core::broker::restrict(&log);
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let model = chat.state.model.clone();
+    let effort = chat.state.effort.clone();
     let turn = RunningTurn {
         turn: 0,
         pid: 0,
@@ -944,6 +967,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         session_id: session_id.clone(),
         resumed,
         model: model.clone(),
+        effort: effort.clone(),
         stop_requested: false,
         spawn_error: None,
         task: String::new(),
@@ -989,6 +1013,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         session_id,
         resumed,
         model,
+        effort,
         lines: 0,
         cost_seen: 0.0,
         idle_since: now_ms(),
@@ -1018,6 +1043,7 @@ mod tests {
             source: source.into(),
             at: 0,
             sent: sent.then(|| "u".to_owned()),
+            attachments: Vec::new(),
         }
     }
 
@@ -1055,6 +1081,7 @@ mod tests {
                 session_id: "s".into(),
                 resumed: false,
                 model: None,
+                effort: None,
                 stop_requested: false,
                 spawn_error: None,
                 task: "x".into(),
@@ -1072,9 +1099,24 @@ mod tests {
 
     #[test]
     fn user_lines_are_stream_json() {
-        let v: Value = serde_json::from_str(&user_line("u-1", "hi\nthere")).unwrap();
+        let v: Value = serde_json::from_str(&user_line("u-1", "hi\nthere", &[])).unwrap();
         assert_eq!(v["type"], "user");
         assert_eq!(v["uuid"], "u-1");
         assert_eq!(v["message"]["content"], "hi\nthere");
+        let tmp = tempfile::tempdir().unwrap();
+        let png = tmp.path().join("a.png");
+        std::fs::write(&png, b"PNG").unwrap();
+        let image = attachments::ChatAttachment {
+            name: "a.png".into(),
+            mime: "image/png".into(),
+            path: png.to_string_lossy().into(),
+            size: 3,
+        };
+        let v: Value = serde_json::from_str(&user_line("u-2", "look", &[image])).unwrap();
+        let content = &v["message"]["content"];
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(content[0]["source"]["data"], "UE5H");
+        assert_eq!(content[1], json!({"type": "text", "text": "look"}));
     }
 }

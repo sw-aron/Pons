@@ -1,0 +1,364 @@
+// The chat composer (#104), shared by the main chat and lane agent chats:
+// a textarea ("Ask anything. @ files, / commands"), attachment chips, and a
+// bottom row with the paperclip, the model and effort picker, and Send,
+// which turns into a round Stop while a turn runs. Enter sends (queued or
+// written to the live turn while one runs), Shift+Enter is a new line.
+//
+// Attachments come from the paperclip (the system file picker), dropping
+// files (Tauri gives paths; the browser gives File objects) or pasting
+// images and files. `@` completes the repo's (or lane's) files.
+
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, errorText, inTauri, type AttachmentInput, type ChatStatus, type SendExtras } from "../api";
+import { Spinner } from "../ui";
+import { ModelPicker, type ModelChoice } from "./ModelPicker";
+
+/** The most one attachment may be (the backend checks too). */
+export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+const MAX_FILES = 10;
+const MENTION_ROWS = 8;
+
+interface Pending {
+  key: string;
+  name: string;
+  mime: string;
+  size: number | null;
+  input: AttachmentInput;
+  /** A data URL thumbnail for images read in the webview. */
+  preview?: string;
+}
+
+export interface ComposerProps {
+  repo: string;
+  /** The lane whose files `@` completes (null: the repo's trunk). */
+  lane: string | null;
+  draftKey: string;
+  noun: string;
+  status: ChatStatus | null;
+  canClearQueue: boolean;
+  /** The model and effort a turn uses when the chat has none of its own. */
+  defaults: { model: string | null; effort: string | null };
+  onSend: (text: string, extras: SendExtras) => Promise<boolean>;
+  onStop: (clearQueue: boolean) => void;
+}
+
+export function Composer(props: ComposerProps) {
+  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop } = props;
+  const [text, setText] = useState(() => readDraft(draftKey));
+  const [files, setFiles] = useState<Pending[]>([]);
+  const [choice, setChoice] = useState<ModelChoice>({ model: null, effort: null });
+  const [sending, setSending] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const area = useRef<HTMLTextAreaElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const running = !!status?.running;
+
+  useEffect(() => { writeDraft(draftKey, text); }, [draftKey, text]);
+  useLayoutEffect(() => {
+    const el = area.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+  }, [text]);
+  useEffect(() => { area.current?.focus(); }, []);
+
+  const model = choice.model ?? status?.model ?? defaults.model;
+  const effort = choice.effort !== null ? choice.effort || null : status?.effort ?? defaults.effort;
+
+  const add = (incoming: Pending[]) => {
+    setNote(null);
+    const tooBig = incoming.find((f) => f.size !== null && f.size > ATTACHMENT_MAX_BYTES);
+    if (tooBig) setNote(`${tooBig.name} is ${mb(tooBig.size!)}; attachments can be at most ${mb(ATTACHMENT_MAX_BYTES)}.`);
+    const ok = incoming.filter((f) => f.size === null || f.size <= ATTACHMENT_MAX_BYTES);
+    setFiles((prev) => {
+      const next = [...prev, ...ok];
+      if (next.length > MAX_FILES) setNote(`A message takes at most ${MAX_FILES} attachments.`);
+      return next.slice(0, MAX_FILES);
+    });
+  };
+  const addFileObjects = async (list: File[]) => {
+    if (!list.length) return;
+    const read = await Promise.all(list.map(async (f, i): Promise<Pending> => {
+      const name = f.name || `pasted-${Date.now()}${i ? `-${i}` : ""}.${(f.type.split("/")[1] ?? "bin").replace("jpeg", "jpg")}`;
+      if (f.size > ATTACHMENT_MAX_BYTES) return { key: key(), name, mime: f.type, size: f.size, input: {} };
+      const url = await dataUrl(f);
+      const data = url.slice(url.indexOf(",") + 1);
+      return {
+        key: key(), name, mime: f.type || "application/octet-stream", size: f.size,
+        input: { name, mime: f.type || undefined, data },
+        preview: f.type.startsWith("image/") ? url : undefined,
+      };
+    }));
+    add(read);
+  };
+  const addPaths = (paths: string[]) => {
+    add(paths.map((path) => {
+      const name = path.split("/").pop() || path;
+      return { key: key(), name, mime: mimeOf(name), size: null, input: { path } };
+    }));
+  };
+
+  // Files dropped on the window (Tauri hands over paths, not File objects).
+  useEffect(() => {
+    if (!inTauri) return;
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    const inside = (p: { x: number; y: number }) => {
+      const r = box.current?.closest(".chat")?.getBoundingClientRect();
+      const s = window.devicePixelRatio || 1;
+      return !!r && p.x / s >= r.left && p.x / s <= r.right && p.y / s >= r.top && p.y / s <= r.bottom;
+    };
+    void import("@tauri-apps/api/webview").then(({ getCurrentWebview }) =>
+      getCurrentWebview().onDragDropEvent((e) => {
+        const p = e.payload;
+        if (p.type === "leave") { setDragging(false); return; }
+        if (!box.current?.offsetParent) return;
+        if (p.type === "enter" || p.type === "over") setDragging(inside(p.position));
+        else if (p.type === "drop") {
+          setDragging(false);
+          if (inside(p.position)) addPaths(p.paths);
+        }
+      })).then((u) => { if (cancelled) u(); else unlisten = u; }, () => {});
+    return () => { cancelled = true; unlisten?.(); };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const pickFiles = async () => {
+    try {
+      const paths = await api.pickFiles("Attach files");
+      addPaths(paths);
+    } catch (err) { setNote(errorText(err)); }
+    area.current?.focus();
+  };
+
+  const submit = async () => {
+    const msg = text.trim();
+    if ((!msg && !files.length) || sending) return;
+    setSending(true);
+    setNote(null);
+    const extras: SendExtras = {};
+    if (files.length) extras.attachments = files.map((f) => f.input);
+    if (choice.model) extras.model = choice.model;
+    if (choice.effort !== null) extras.effort = choice.effort;
+    const keep = { text, files };
+    setText("");
+    setFiles([]);
+    const ok = await onSend(msg, extras);
+    if (ok) setChoice({ model: null, effort: null });
+    else { setText(keep.text); setFiles(keep.files); }
+    setSending(false);
+    area.current?.focus();
+  };
+
+  // ---- @ mentions ----
+  const [caret, setCaret] = useState(0);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [dismissed, setDismissed] = useState<number | null>(null);
+  const repoFiles = useRepoFiles(repo, lane, text.includes("@"));
+  const mention = useMemo(() => {
+    const before = text.slice(0, caret);
+    const m = before.match(/(^|\s)@([^\s@]*)$/);
+    if (!m) return null;
+    const start = before.length - m[2].length - 1;
+    if (dismissed === start) return null;
+    const q = m[2].toLowerCase();
+    const list = (repoFiles ?? [])
+      .map((f) => ({ f, score: score(f.toLowerCase(), q) }))
+      .filter((x) => x.score >= 0)
+      .sort((a, b) => a.score - b.score || a.f.length - b.f.length)
+      .slice(0, MENTION_ROWS)
+      .map((x) => x.f);
+    return { start, query: m[2], list };
+  }, [text, caret, repoFiles, dismissed]);
+  useEffect(() => { setMentionIndex(0); }, [mention?.query]);
+
+  const insertMention = (path: string) => {
+    if (!mention) return;
+    const end = mention.start + 1 + mention.query.length;
+    const next = `${text.slice(0, mention.start)}@${path} ${text.slice(end)}`;
+    const at = mention.start + path.length + 2;
+    setText(next);
+    requestAnimationFrame(() => {
+      area.current?.setSelectionRange(at, at);
+      setCaret(at);
+    });
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mention && (repoFiles === null || mention.list.length)) {
+      const n = mention.list.length;
+      if (e.key === "ArrowDown" && n) { e.preventDefault(); setMentionIndex((i) => (i + 1) % n); return; }
+      if (e.key === "ArrowUp" && n) { e.preventDefault(); setMentionIndex((i) => (i - 1 + n) % n); return; }
+      if ((e.key === "Enter" || e.key === "Tab") && n && !e.shiftKey) {
+        e.preventDefault();
+        insertMention(mention.list[mentionIndex] ?? mention.list[0]);
+        return;
+      }
+      if (e.key === "Escape") { e.preventDefault(); setDismissed(mention.start); return; }
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void submit();
+    }
+  };
+
+  const canSend = (!!text.trim() || files.length > 0) && !sending;
+  const placeholder = running && status?.live
+    ? `Message ${noun} (it sees this at its next step)`
+    : running ? `Message ${noun} (queued until this turn ends)` : "Ask anything. @ files, / commands";
+
+  return (
+    <div ref={box} className={`chat-composer ${dragging ? "dragging" : ""}`}
+      onDragOver={(e) => { if (!inTauri && e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
+      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
+      onDrop={(e) => {
+        if (inTauri) return;
+        e.preventDefault();
+        setDragging(false);
+        void addFileObjects(Array.from(e.dataTransfer.files));
+      }}>
+      {mention && (repoFiles === null || mention.list.length > 0) && (
+        <div className="mention-menu" role="listbox">
+          {repoFiles === null && <div className="faint small-text mention-empty"><Spinner /> Loading files…</div>}
+          {mention.list.map((f, i) => (
+            <button key={f} type="button" role="option" aria-selected={i === mentionIndex}
+              className={`mention-row ${i === mentionIndex ? "active" : ""}`}
+              onMouseDown={(e) => { e.preventDefault(); insertMention(f); }}
+              onMouseEnter={() => setMentionIndex(i)}>
+              <span className="mono ellipsis">{f.split("/").pop()}</span>
+              <span className="faint small-text ellipsis mention-dir">{f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : ""}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {files.length > 0 && (
+        <div className="composer-files">
+          {files.map((f) => (
+            <span key={f.key} className="attachment-chip" title={f.input.path ?? f.name}>
+              {f.preview ? <img src={f.preview} alt="" className="attachment-thumb" /> : <PaperclipIcon size={12} />}
+              <span className="ellipsis">{f.name}</span>
+              {f.size !== null && <span className="faint">{size(f.size)}</span>}
+              <button type="button" className="chip-x" title={`Remove ${f.name}`}
+                onClick={() => setFiles((prev) => prev.filter((x) => x.key !== f.key))}>✕</button>
+            </span>
+          ))}
+        </div>
+      )}
+      <textarea
+        ref={area}
+        className="chat-input"
+        rows={1}
+        placeholder={placeholder}
+        value={text}
+        onChange={(e) => { setText(e.target.value); setCaret(e.target.selectionStart); setDismissed(null); }}
+        onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
+        onKeyDown={onKeyDown}
+        onPaste={(e) => {
+          const pasted = Array.from(e.clipboardData.files);
+          if (pasted.length) {
+            e.preventDefault();
+            void addFileObjects(pasted);
+          }
+        }}
+      />
+      {note && <div className="composer-note small-text">{note}</div>}
+      <div className="chat-composer-bar">
+        <button type="button" className="composer-tool icon" title="Attach files (or drop or paste them)"
+          onClick={() => void pickFiles()}>
+          <PaperclipIcon size={15} />
+        </button>
+        <span className="grow" />
+        {running && status && status.queued > 0 && (
+          <span className="faint small-text">{status.queued} queued</span>
+        )}
+        {running && canClearQueue && status && status.queued > 0 && (
+          <button type="button" className="btn ghost small" onClick={() => onStop(true)}>Stop and drop queue</button>
+        )}
+        <ModelPicker model={model} effort={effort}
+          onChange={(c) => setChoice((prev) => ({
+            model: c.model !== undefined ? c.model : prev.model,
+            effort: c.effort !== undefined ? c.effort : prev.effort,
+          }))} />
+        {running ? (
+          <button type="button" className="send-btn stop" title="Stop the running turn" aria-label="Stop" onClick={() => onStop(false)}>
+            <span className="stop-square" />
+          </button>
+        ) : (
+          <button type="button" className="send-btn" title="Send (Enter)" aria-label="Send" disabled={!canSend} onClick={() => void submit()}>
+            {sending ? <Spinner /> : (
+              <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 13V3.5M3.8 7.5 8 3.3l4.2 4.2" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            )}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function PaperclipIcon({ size: px = 14 }: { size?: number }) {
+  return (
+    <svg width={px} height={px} viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M13.2 7.6 8.1 12.7a3.3 3.3 0 0 1-4.7-4.7l5.4-5.4a2.2 2.2 0 0 1 3.1 3.1L6.6 11a1.1 1.1 0 0 1-1.6-1.6l4.8-4.8"
+        fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** The repo's (or lane's) files, loaded once `want` is true. */
+function useRepoFiles(repo: string, lane: string | null, want: boolean): string[] | null {
+  const [files, setFiles] = useState<string[] | null>(null);
+  const loaded = useRef<string | null>(null);
+  useEffect(() => {
+    const k = `${repo}\n${lane ?? ""}`;
+    if (!want || loaded.current === k) return;
+    loaded.current = k;
+    setFiles(null);
+    api.files(repo, lane).then((l) => setFiles(l.files), () => setFiles([]));
+  }, [repo, lane, want]);
+  return files;
+}
+
+/** Lower is better; -1 doesn't match. Name matches beat path matches. */
+function score(path: string, q: string): number {
+  if (!q) return path.split("/").length;
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  if (name.startsWith(q)) return 0;
+  if (name.includes(q)) return 1;
+  if (path.includes(q)) return 2;
+  let i = 0;
+  for (const c of path) if (c === q[i]) i++;
+  return i === q.length ? 3 : -1;
+}
+
+let counter = 0;
+function key() { return `a${Date.now()}-${counter++}`; }
+
+function dataUrl(f: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(f);
+  });
+}
+
+function mimeOf(name: string): string {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  return ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf" } as Record<string, string>)[ext]
+    ?? "application/octet-stream";
+}
+
+function mb(n: number) { return `${(n / (1024 * 1024)).toFixed(1)} MB`; }
+export function size(n: number) {
+  return n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : mb(n);
+}
+
+// An unsent draft survives switching tabs (per-viewer convenience only).
+function readDraft(key: string): string {
+  try { return sessionStorage.getItem(`pons.chat.draft:${key}`) ?? ""; } catch { return ""; }
+}
+function writeDraft(key: string, text: string) {
+  try { sessionStorage.setItem(`pons.chat.draft:${key}`, text); } catch { /* not remembered */ }
+}

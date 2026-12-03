@@ -1021,6 +1021,7 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
                 text: a.message,
                 from: a.from.filter(|f| !f.is_empty()),
                 from_lane: None,
+                ..Default::default()
             };
             to_json(pons_api::agent_send(&root, &a.lane, &options).await)
         }

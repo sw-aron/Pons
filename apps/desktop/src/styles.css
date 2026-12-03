@@ -28,6 +28,9 @@
   --acc-softer: #f6f9ff;
   --acc-border: #bfd3fe;
   --on-acc: #ffffff;
+
+  /* The one state colour outside the two: a running turn's Stop (#104). */
+  --stop: #e5484d;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -709,10 +712,68 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-tool-label { margin: 6px 0 4px; }
 .chat-tool-body .log { max-height: 260px; border-radius: 6px; background: var(--bg); font-size: 11.5px; }
 
-.chat-composer { border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg); padding: 8px 10px 8px 12px; }
-.chat-composer:focus-within { border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-soft); }
-.chat-input { display: block; width: 100%; min-height: 22px; max-height: 220px; border: 0; outline: none; resize: none; background: none; line-height: 1.5; padding: 2px 0; user-select: text; cursor: text; }
-.chat-composer-bar { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+.chat-composer { position: relative; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg-side); padding: 10px 10px 8px 12px; }
+.chat-composer:focus-within { border-color: var(--acc-border); }
+.chat-composer.dragging { border-color: var(--acc); border-style: dashed; background: var(--acc-softer); }
+.chat-input { display: block; width: 100%; min-height: 40px; max-height: 220px; border: 0; outline: none; resize: none; background: none; line-height: 1.5; padding: 2px 0; user-select: text; cursor: text; }
+.chat-input::placeholder { color: var(--text-3); }
+.chat-composer-bar { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.composer-note { color: var(--text-2); margin-top: 4px; }
+.composer-tool { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border: 0; border-radius: 8px; background: none; color: var(--text-2); font-size: 12.5px; min-width: 0; }
+.composer-tool:hover:not(:disabled) { background: var(--bg-active); color: var(--text); }
+.composer-tool.icon { width: 28px; padding: 0; justify-content: center; }
+.composer-tool .caret { font-size: 9px; color: var(--text-3); }
+.model-button { max-width: 240px; }
+.send-btn { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; border: 0; background: var(--acc); color: var(--on-acc); }
+.send-btn:hover:not(:disabled) { filter: brightness(1.08); }
+.send-btn:disabled { background: var(--bg-active); color: var(--text-3); }
+.send-btn.stop { background: var(--stop); color: #fff; }
+.stop-square { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
+.provider-mark { flex: none; }
+
+/* Attachments: chips in the composer and under sent messages. */
+.composer-files, .chat-attachments { display: flex; flex-wrap: wrap; gap: 6px; }
+.composer-files { margin-bottom: 8px; }
+.attachment-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; height: 26px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text-2); font-size: 12px; }
+.attachment-chip .chip-x { border: 0; background: none; padding: 0; color: inherit; }
+.attachment-thumb { width: 18px; height: 18px; object-fit: cover; border-radius: 4px; }
+
+/* @ file mentions: a list above the composer. */
+.mention-menu, .model-popover { position: absolute; bottom: calc(100% + 6px); z-index: 30; background: var(--bg); border: 1px solid var(--border-strong); border-radius: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); }
+.mention-menu { left: 0; right: 0; padding: 4px; max-height: 280px; overflow-y: auto; }
+.mention-row { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 5px 8px; border: 0; border-radius: 6px; background: none; text-align: left; color: var(--text); min-width: 0; }
+.mention-row.active { background: var(--bg-hover); }
+.mention-dir { min-width: 0; }
+.mention-empty { padding: 6px 8px; display: flex; gap: 6px; align-items: center; }
+
+/* Model and effort picker (ModelPicker.tsx). */
+.model-picker-wrap { position: relative; min-width: 0; }
+.model-popover { right: -46px; display: flex; width: 520px; max-width: calc(100vw - 32px); height: 300px; overflow: hidden; font-size: 13px; }
+.model-rail { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 8px 6px; border-right: 1px solid var(--border-strong); background: var(--bg-side); }
+.rail-btn { display: grid; place-items: center; width: 30px; height: 30px; border: 0; border-radius: 8px; background: none; color: var(--text-2); }
+.rail-btn:hover { background: var(--bg-hover); color: var(--text); }
+.rail-btn.active { background: var(--bg-active); color: var(--text); }
+.rail-btn.off { color: var(--text-3); }
+.model-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.model-search { margin: 8px 8px 4px; height: 28px; padding: 0 9px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg); outline: none; }
+.model-search:focus { border-color: var(--acc); }
+.model-list { flex: 1; overflow-y: auto; padding: 4px; }
+.model-empty { padding: 8px; }
+.model-row { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: 6px; cursor: pointer; color: var(--text); }
+.model-row:hover { background: var(--bg-hover); }
+.model-row.selected { background: var(--acc-soft); color: var(--acc-text); }
+.model-row.off { color: var(--text-3); cursor: not-allowed; }
+.model-row.off:hover { background: none; }
+.model-row kbd { font-family: var(--font); font-size: 11px; }
+.model-row .star { display: grid; place-items: center; width: 20px; height: 20px; border: 0; background: none; padding: 0; color: var(--text-3); opacity: 0; }
+.model-row:hover .star, .model-row .star.on { opacity: 1; }
+.model-row .star.on { color: var(--acc); }
+.model-efforts { flex: none; width: 128px; display: flex; flex-direction: column; gap: 2px; padding: 8px 6px; border-left: 1px solid var(--border-strong); }
+.model-col-head { padding: 2px 8px 6px; }
+.effort-row { height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: none; text-align: left; color: var(--text); }
+.effort-row:hover:not(:disabled) { background: var(--bg-hover); }
+.effort-row.selected { background: var(--acc-soft); color: var(--acc-text); }
+.effort-row:disabled { color: var(--text-3); }
 
 /* Markdown in chat text */
 .md { line-height: 1.6; word-break: break-word; }

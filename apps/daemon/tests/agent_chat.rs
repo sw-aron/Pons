@@ -193,6 +193,8 @@ async fn lane_agent_follow_ups_through_ponsd() {
                 text: "hello".into(),
                 from: None,
                 model: None,
+                effort: None,
+                attachments: Vec::new(),
             },
         )
         .await

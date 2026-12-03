@@ -112,6 +112,11 @@ pub struct ChatSendArgs {
     pub message: String,
     /// Claude model for this and later turns (e.g. "sonnet").
     pub model: Option<String>,
+    /// Effort for this and later turns: low, medium, high, xhigh or max ("" goes back to the default).
+    pub effort: Option<String>,
+    /// Files to attach (paths; at most 10 MB each). Images go to Claude as images, other files by path.
+    #[serde(default)]
+    pub attachments: Vec<String>,
     /// Who is sending: kind:name. Defaults to $PONS_ACTOR, else the local user.
     pub actor: Option<String>,
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
@@ -124,6 +129,13 @@ pub struct AgentSendArgs {
     pub lane: String,
     /// The message: steer the agent or answer its question.
     pub message: String,
+    /// Files to attach (paths; at most 10 MB each); the agent gets their paths.
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    /// Claude model for this and later follow-ups.
+    pub model: Option<String>,
+    /// Effort for this and later follow-ups: low, medium, high, xhigh or max.
+    pub effort: Option<String>,
     /// Who is sending: kind:name. Defaults to $PONS_ACTOR, else the local user.
     pub actor: Option<String>,
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
@@ -2497,6 +2509,9 @@ agents themselves. Returns the message id; follow the answer with pons_agent_cha
                     from,
                     // A lane agent's tools run with $PONS_LANE set.
                     from_lane: std::env::var("PONS_LANE").ok(),
+                    model: args.model,
+                    effort: args.effort,
+                    attachments: attachment_inputs(&repo, &args.attachments),
                 },
             )
             .await,
@@ -2642,12 +2657,16 @@ It runs as the next turn, queued behind a running one. Returns the message id; f
             },
             None => None,
         };
+        let base = self.repo(args.repo.clone());
+        let attachments = attachment_inputs(&base, &args.attachments);
         self.run(
             args.repo,
             Request::ChatSend {
                 text: args.message,
                 from,
                 model: args.model,
+                effort: args.effort,
+                attachments,
             },
         )
         .await
@@ -3549,4 +3568,17 @@ pub async fn serve(cwd: PathBuf) -> Result<()> {
     let service = PonsMcp::new(cwd).serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+/// Attachment paths as attachments: relative ones are taken from `base`
+/// (the repo), so `ponsd` finds them.
+fn attachment_inputs(base: &Path, paths: &[String]) -> Vec<pons_api::AttachmentInput> {
+    paths
+        .iter()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| pons_api::AttachmentInput {
+            path: Some(base.join(p).to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .collect()
 }

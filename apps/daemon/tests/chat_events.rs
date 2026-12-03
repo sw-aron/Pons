@@ -224,6 +224,8 @@ async fn pons_events_wake_the_main_chat() {
                 text: "hello".into(),
                 from: None,
                 model: None,
+                effort: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -279,6 +281,8 @@ async fn pons_events_wake_the_main_chat() {
                 text: "STOPLANE".into(),
                 from: None,
                 model: None,
+                effort: None,
+                attachments: Vec::new(),
             },
         )
         .await

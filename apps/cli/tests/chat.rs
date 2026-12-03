@@ -898,3 +898,116 @@ fn lane_agents_ask_through_pons() {
     );
     child.kill().unwrap();
 }
+
+#[test]
+fn attachments_and_effort_reach_claude() {
+    let env = Env::new();
+    let png = env.root.join("shot.png");
+    std::fs::write(&png, b"PNG").unwrap();
+    let notes = env.root.join("notes.txt");
+    std::fs::write(&notes, "some notes").unwrap();
+
+    // Live: the image goes in as an image block, the text file by path.
+    let sent = env.json(&[
+        "chat",
+        "send",
+        "look at these",
+        "--attach",
+        "shot.png",
+        "--attach",
+        "notes.txt",
+        "--effort",
+        "high",
+        "--wait",
+    ]);
+    let user = &sent["entries"][0];
+    assert_eq!(user["kind"], "user");
+    let files = user["attachments"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["name"], "shot.png");
+    assert_eq!(files[0]["mime"], "image/png");
+    assert_eq!(files[1]["mime"], "text/plain");
+    let id = user["seq"].as_u64().unwrap();
+    let stored = files[0]["path"].as_str().unwrap();
+    assert!(
+        stored.ends_with(&format!("attachments/{id}/shot.png")),
+        "{stored}"
+    );
+    assert!(stored.starts_with(env.home.join("chat").to_str().unwrap()));
+    assert_eq!(std::fs::read(stored).unwrap(), b"PNG");
+    assert_eq!(env.arg_after(0, "--effort").as_deref(), Some("high"));
+    assert_eq!(env.json(&["chat", "status"])["effort"], "high");
+
+    let stdin = std::fs::read_to_string(env.out.join("stdin-0.jsonl")).unwrap();
+    let line: Value = serde_json::from_str(stdin.lines().next().unwrap()).unwrap();
+    let content = line["message"]["content"].as_array().unwrap();
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["source"]["type"], "base64");
+    assert_eq!(content[0]["source"]["media_type"], "image/png");
+    assert_eq!(content[0]["source"]["data"], "UE5H");
+    let text = content[1]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with(&format!(
+            "look at these\n\nAttached files (read them from these paths):\n- {} (text/plain, 10)",
+            files[1]["path"].as_str().unwrap()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("shot.png"), "images aren't listed: {text}");
+
+    // A message with only an attachment is fine; a too-big one is refused.
+    let big = env.root.join("big.bin");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(10 * 1024 * 1024 + 1)
+        .unwrap();
+    let out = env.run(&["chat", "send", "--attach", "big.bin"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("at most 10.0 MB"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = env.run(&["chat", "send", "x", "--effort", "huge"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn per_turn_runs_reference_attachments_by_path() {
+    let env = Env::new();
+    std::fs::write(env.root.join("shot.png"), b"PNG").unwrap();
+    let out = env
+        .command()
+        .args([
+            "--json", "chat", "send", "see", "--attach", "shot.png", "--effort", "max", "--wait",
+        ])
+        .env("PONS_CHAT_LIVE", "0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let stored = sent["entries"][0]["attachments"][0]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prompt = env.prompt(0);
+    assert!(
+        prompt.ends_with(&format!(
+            "see\n\nAttached files (read them from these paths):\n- {stored} (image/png, 3)"
+        )),
+        "{prompt}"
+    );
+    assert!(env.arg_after(0, "--input-format").is_none());
+    assert_eq!(env.arg_after(0, "--effort").as_deref(), Some("max"));
+    // The transcript keeps the attachment for history.
+    let user = env
+        .entries()
+        .into_iter()
+        .find(|e| e["kind"] == "user")
+        .unwrap();
+    assert_eq!(user["attachments"][0]["name"], "shot.png");
+}
