@@ -22,6 +22,39 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.2",
+    date: "2026-12-02",
+    items: [
+      {
+        title: "Pons chat",
+        text: "Each project has a main chat that works through Pons: it makes lanes, starts agents, reviews and lands. Small fixes it does itself in its own lane, never in your checkout. Pons events (an agent finished, checks failed) wake it on their own.",
+        anchor: "chat",
+      },
+      {
+        title: "Approvals in the chat",
+        text: "When the chat or an agent wants to do something outside its lane, like running a shell command, an Allow / Deny card appears and it waits for you. Messages sent mid-turn reach it at its next step, and Stop interrupts it.",
+        anchor: "chat",
+      },
+      {
+        title: "Sessions and handoffs",
+        text: "End a session and the chat lands what's ready, leaves notes on unfinished lanes and writes a summary. The next session starts fresh from a briefing, so the chat doesn't bloat. A meter shows how full its memory is.",
+      },
+      {
+        title: "Agents you can talk to",
+        text: "Every lane agent is a chat now: steer it or answer its questions from the lane page, and it picks up where it left off in the same lane.",
+      },
+      {
+        title: "Search, Add and right-click",
+        text: "Search projects and lanes (Cmd+K). The + menu clones, creates or adds a repository. Right-click a project or lane for Show in Finder, New lane, collapse and remove. Each project says whether it's remote or local.",
+        anchor: "projects",
+      },
+      {
+        title: "The pons command comes with the app",
+        text: "Pons installs its command-line tool and background service from inside the app, so the app, CLI and daemon are always the same version. Costs are labelled as estimates: on a Claude subscription you aren't billed per turn.",
+      },
+    ],
+  },
+  {
     version: "0.2.1",
     date: "2026-12-02",
     items: [
