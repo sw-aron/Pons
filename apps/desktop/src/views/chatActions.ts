@@ -3,6 +3,7 @@
 // so results are parsed when they're whole and searched when they're not.
 
 import type { Route } from "../App";
+import { normalizeTab } from "./RepoView";
 
 export interface ActionLink {
   label: string;
@@ -76,8 +77,9 @@ export function describeTool(repo: string, rawName: string, input: unknown, resu
   const laneName = str(inp.lane) ?? str(inp.name) ?? str(o.lane) ?? str(o.name) ?? field(result, "lane") ?? field(result, "name");
   const laneLink = (name = laneName): ActionLink[] =>
     name ? [{ label: name, route: { kind: "lane", repo, lane: name } }] : [];
+  // Links name the pre-#91 tabs; normalizeTab maps them (cost → Activity › Usage, ...).
   const tab = (t: "landing" | "history" | "issues" | "agents" | "cost", label: string): ActionLink =>
-    ({ label, route: { kind: "repo", repo, tab: t } });
+    ({ label, route: { kind: "repo", repo, ...normalizeTab(t) } });
   const a = (verb: string, object?: string, links: ActionLink[] = []): ToolAction => ({ verb, object, links, pons: true });
 
   if (!tool.startsWith("pons_")) {

@@ -1,17 +1,20 @@
 // Landing: the landing queue (add, run, remove, results) and, in PR mode,
-// publishing landings through pull requests.
+// publishing landings through pull requests. Shown at the top of Activity ›
+// Landed (#91) only while there is something to do: queued or failed lanes,
+// a run's results, or (in PR mode) landings to publish. Lanes are added with
+// "Add to queue" on the lane.
 
 import { useState } from "react";
 import { api, short, timeAgo, type PublishOutcome, type QueueRun } from "../api";
 import type { Go } from "../App";
 import { ErrorBox, ExternalLink, PublishChip, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
 
-export function LandingTab({ repo, go }: { repo: string; go: Go }) {
+export function LandingSections({ repo, go }: { repo: string; go: Go }) {
   return (
-    <div className="page">
+    <>
       <QueueSection repo={repo} go={go} />
       <PublishSection repo={repo} go={go} />
-    </div>
+    </>
   );
 }
 
@@ -41,8 +44,9 @@ function QueueSection({ repo, go }: { repo: string; go: Go }) {
       await Promise.all([queue.reload(), lanes.reload()]);
     });
 
+  if (!entries.length && !run && !action.busy && !action.error && !queue.error) return null;
   return (
-    <>
+    <div className="section" style={{ marginTop: 0 }}>
       <div className="row" style={{ marginBottom: 10 }}>
         <div className="grow">
           <h3 className="section-title" style={{ margin: 0 }}>Landing queue</h3>
@@ -119,7 +123,7 @@ function QueueSection({ repo, go }: { repo: string; go: Go }) {
           )}
         </div>
       )}
-    </>
+    </div>
   );
 }
 
@@ -152,18 +156,10 @@ function PublishSection({ repo, go }: { repo: string; go: Go }) {
 
   if (!s) return status.error ? <div className="section"><ErrorBox error={status.error} /></div> : null;
 
-  if (s.land_via !== "pr") {
-    return (
-      <div className="section">
-        <h3 className="section-title">Publishing</h3>
-        <div className="faint small-text">
-          {s.authority === "git" && s.remote
-            ? `Landings are pushed straight to ${s.remote}/${s.trunk}. For a protected trunk, switch to pull requests with \`pons authority --land-via pr\`.`
-            : "Pons owns trunk here, so nothing is published. Push from the top bar when you want the remote to catch up."}
-        </div>
-      </div>
-    );
-  }
+  // Direct pushes (or Pons owning trunk) have nothing to publish here; in PR
+  // mode the section shows while landings wait or a result is on screen.
+  if (s.land_via !== "pr") return null;
+  if (!s.landings.length && !outcome && !action.busy && !action.error && !s.fetch_error) return null;
 
   const busy = action.busy === "publish" || action.busy === "wait";
   return (

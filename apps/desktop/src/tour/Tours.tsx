@@ -143,8 +143,8 @@ export function TourHost(props: { repos: RepoEntry[] | null; reposFailed: boolea
     const repo = cur && "repo" in cur && list.some((r) => r.path === cur.repo) ? cur.repo : list[0]?.path;
     if (!repo) return;
     if (place.kind === "repo") {
-      const tab = place.tab ?? (cur?.kind === "repo" && cur.repo === repo ? cur.tab : "code");
-      go({ kind: "repo", repo, tab });
+      const tab = place.tab ?? (cur?.kind === "repo" && cur.repo === repo ? cur.tab : "chat");
+      go({ kind: "repo", repo, tab, section: place.section });
       return;
     }
     if (cur?.kind === "lane" && cur.repo === repo) return;

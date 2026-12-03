@@ -30,28 +30,22 @@ export const FIRST_RUN_STEPS: TourStep[] = [
     place: { kind: "lane" },
   },
   {
-    title: "Landing queue",
-    text: "Lanes queued here land one at a time: sync, test, land, next. In PR mode you also publish landings as pull requests from here.",
-    anchor: "tab-landing",
-    place: { kind: "repo", tab: "landing" },
-  },
-  {
     title: "Issues",
     text: "Issues live in the repo, work offline and sync with GitHub Issues. Start work on one and its lane links back to it.",
     anchor: "tab-issues",
     place: { kind: "repo", tab: "issues" },
   },
   {
-    title: "History",
-    text: "Every landing with its intent, author (human or agent, which model), checks and conversation. Code shows the same for each line.",
-    anchor: "tab-history",
-    place: { kind: "repo", tab: "history" },
+    title: "Activity",
+    text: "Landed: every landing with its intent, author (human or agent, which model) and conversation, with Undo; the landing queue and pull-request publishing appear here while something waits. Usage: estimated cost per subscription, task and lane. Files shows who wrote each line.",
+    anchor: "tab-activity",
+    place: { kind: "repo", tab: "activity" },
   },
   {
     title: "Remote, Fetch and Push",
     text: "The chip says who owns trunk (the git remote or Pons) and whether you're in sync; click it to switch. Fetch brings trunk up to date, and Push appears when there's something to push.",
     anchor: "remote",
-    place: { kind: "repo", tab: "code" },
+    place: { kind: "repo", tab: "files" },
   },
   {
     title: "Shared assets and secrets",

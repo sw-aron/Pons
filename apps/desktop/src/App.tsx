@@ -3,7 +3,8 @@ import { api, inTauri, type AgentRun, type LaneView as Lane, type RepoEntry } fr
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
-import { RepoView, type RepoTab } from "./views/RepoView";
+import { normalizeTab, RepoView, type RepoTab } from "./views/RepoView";
+import type { ActivitySection } from "./views/ActivityTab";
 import { AssetsView } from "./views/AssetsView";
 import { AddRepo } from "./views/AddRepo";
 import { TourHost } from "./tour/Tours";
@@ -20,7 +21,7 @@ import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
 export type Route =
   | { kind: "lane"; repo: string; lane: string }
   | { kind: "new"; repo: string; issue?: string }
-  | { kind: "repo"; repo: string; tab: RepoTab; /** History: the commit to scroll to. */ focus?: string }
+  | { kind: "repo"; repo: string; tab: RepoTab; section?: ActivitySection; /** Activity › Landed: the commit to scroll to. */ focus?: string }
   | { kind: "assets" }
   | { kind: "settings" }
   | { kind: "add" };
@@ -28,7 +29,9 @@ export type Route =
 function loadRoute(): Route | null {
   try {
     const saved = localStorage.getItem("pons.route");
-    return saved ? (JSON.parse(saved) as Route) : null;
+    const route = saved ? (JSON.parse(saved) as Route) : null;
+    // A tab remembered from before #91 maps onto the new tabs.
+    return route?.kind === "repo" ? { ...route, ...normalizeTab(route.tab) } : route;
   } catch {
     return null;
   }
@@ -146,7 +149,7 @@ export function App() {
           <NewLane key={`${route.repo}/${route.issue ?? ""}`} repo={route.repo} issue={route.issue} go={go} onAgentsChanged={agents.reload} />
         )}
         {route?.kind === "repo" && (
-          <RepoView key={route.repo} repo={route.repo} tab={route.tab} focus={route.focus} go={go}
+          <RepoView key={route.repo} repo={route.repo} tab={route.tab} section={route.section} focus={route.focus} go={go}
             name={labels.get(route.repo) ?? route.repo}
             repos={repoPaths}
             agents={(agents.data ?? []).filter((a) => a.repo === route.repo)}

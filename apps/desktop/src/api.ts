@@ -1019,6 +1019,8 @@ export const api = {
   land: (repo: string, lane: string, allowSecrets: string[] = []) =>
     request<LandOutcome>(repo, "land", { lane, allow_secrets: allowSecrets }),
   log: (repo: string, limit = 100) => request<Landing[]>(repo, "log", { limit }),
+  /** Take a landing back off trunk into its lane; also `pons unland`, MCP pons_unland. */
+  unland: (repo: string, lane: string, changeId: string) => request<unknown>(repo, "unland", { lane, change_id: changeId }),
   why: (repo: string, path: string, lane: string | null) =>
     request<WhyOutcome>(repo, "why", { path, line: null, lane }),
   files: (repo: string, lane: string | null) => request<FileList>(repo, "files", { lane }),

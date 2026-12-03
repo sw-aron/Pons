@@ -1230,7 +1230,7 @@ the run would cost at Anthropic API prices. When Claude Code is logged in with
 a Claude subscription, nothing is charged per token; the number is still
 useful to compare runs. So every user-facing surface labels it as estimated
 API-equivalent cost (`pons cost`, `pons chat status`, agent and chat logs, MCP
-descriptions, the app's Cost tab); the JSON field stays `cost_usd`.
+descriptions, the app's Activity › Usage); the JSON field stays `cost_usd`.
 
 **Billing safety.** Claude Code bills an API key instead of the subscription
 when `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) is in its environment, so
@@ -1462,7 +1462,8 @@ entries, then long-polls `chat_log {since, wait_ms: 25000}`. Assistant text
 is rendered Markdown (built as elements, never raw HTML). Tool calls are one
 line each, expandable to the raw input and result: pons tools read as actions
 ("Created lane hello-txt", "Landed hello-txt") with links to the lane, the
-History/Landing/Issues/Agents tabs and PR URLs found in the result; other
+Activity and Issues tabs (#91; older Landing/History/Agents/Cost links map
+onto Activity) and PR URLs found in the result; other
 tools (Read, Write, ...) are muted. Pons events are a tinted card; notices
 are centered lines; `turn_end` shows how it ended, its duration and the cost
 marked "est." (API prices; subscriptions aren't billed per turn). Messages in
@@ -1708,7 +1709,7 @@ in one lane.
   queue" card under the run: waiting agents with Remove (confirmed), Resume
   when paused (with the reason), and a small form to queue the next agent
   with a role. The agent chat header shows the step and queue state; the
-  Agents tab shows each run's role and tier. `pons agent list` and `log`
+  Activity › Usage list of agent runs shows each run's role and tier. `pons agent list` and `log`
   tag runs `[tester · tier fast]`.
 
 ### Live turns and approvals (#68)
@@ -2479,7 +2480,8 @@ An early version exists already (started alongside M3):
   add/run/remove with results, and PR-mode publish status with Publish and
   Publish & wait), an Issues tab (filter, new, comment, labels, close/reopen,
   sync, "Start work on this"), a Cost tab, and publish state and cost on each
-  landing in History; secrets in Shared assets (names, scopes, grants, stale
+  landing in History (since #91 the Landing, History, Agents and Cost tabs
+  are one Activity tab; see "Project tabs"); secrets in Shared assets (names, scopes, grants, stale
   runs; set, rotate, grant, revoke, delete); and an issue picker and scope
   when starting work
 
@@ -2642,6 +2644,39 @@ Sidebar: tasks fold, problems are status rows (#81). Under each project
 - Search matches task goals too: a matching task shows with its ancestors.
 - Reading the tree is the existing `pons_tasks` MCP tool (`pons task tree`), so the parity
   rule adds nothing.
+
+Project tabs: Chat, Issues, Files, Activity (#91). The repo view's top bar
+is the project name, four tabs and the remote chip:
+
+- **Chat**: the main orchestrator; the sidebar's project row opens it.
+- **Issues**: second, as the most used after Chat.
+- **Files**: the file explorer with who-wrote-what on hover (was Code).
+- **Activity**: the project's metadata, merging History and Cost (the
+  owner's decision on #91 replaced its separate History and Cost tabs).
+  Two sections, switched in the page and kept in the route (`section`):
+  - **Landed**: every landing with its provenance, publish state and cost,
+    and **Undo** (`pons unland`, a confirmDialog first) on landings not yet
+    on the remote; the engine still refuses once trunk has moved past it.
+    Above it, only while there is something to do: the landing queue
+    (queued or failed lanes, Run queue, Retry, Remove, the last run's
+    results) and, in PR mode, landings waiting to publish (Publish, Publish
+    & wait, Refresh). Lanes join the queue with "Add to queue" on the lane.
+  - **Usage**, marked as estimates: totals, by subscription and model, by
+    task (a root task's lanes summed, #79) and by lane, the runs, and the
+    agents started from Pons or working through MCP (the old Agents tab).
+- **Removed**: the Landing tab (above), the Agents tab (live agents are the
+  sidebar's task and lane rows, #81; clicking one opens its lane with the
+  agent chat, log and stop; the run list is in Usage) and the top-bar New
+  lane button (#81).
+- **Remote chip**: "origin owns trunk · 2 to push ▾" opens a menu with
+  Fetch, Push, the authority switch and the git account (#97), replacing
+  the separate Fetch button, authority click and account chip. Push stays
+  out as a text button while there is something to push. No remote: "No
+  git remote" with Add remote… as before.
+- Old tabs in a remembered route, notification or chat link map onto the
+  new ones (`normalizeTab`: code → Files; history, landing → Activity ›
+  Landed; cost, agents → Activity › Usage). Tours point at the new tabs.
+- Undo is the existing `pons_unland` MCP tool; nothing new for parity.
 
 Open UI fixes are listed in
 `apps/desktop/FIXES.md`.
@@ -2936,3 +2971,4 @@ browser.
 | 2026-12-02 | Tasks (#79): a per-repo task tree in `~/.pons/tasks/<repo key>.json`, at most three agent layers (root → workers, or root → coordinators → workers; no "lead" naming, every node is a task labelled by its goal), with the rules enforced in pons-api from the caller's `$PONS_LANE` (workers can't create tasks or start agents; coordinators split only their own task into workers). Statuses are derived on every read from lanes, agent runs and children and stored, so the notification watcher reports changes as a new `task_status` kind. Task-level steps run in a combined lane made by syncing the sub-task lanes and copying their changed files (same-file edits refused), since the engine can't merge lanes; landing goes through a change set (the combined lane, else every sub-task lane in the same repo together), reusing `set_land`'s all-or-nothing landing. Attempt B is a fresh lane from trunk with the failure in its prompt. Tasks are pons-api functions and remote ops like change sets (they start agents in the caller's process), not `Request`s. |
 | 2026-12-02 | Chat composer (#104): attachments are copied into the chat's directory (not referenced in place) so history and resumed turns keep working; images go to live turns as base64 content blocks, everything else by path. The chat keeps its own `effort` beside `model` (orchestrator defaults otherwise); changing either restarts the live process. The picker offers only Claude models because the main chat and agent follow-ups resume Claude Code sessions. |
 | 2026-12-02 | Sidebar (#81): the project row is the main chat (no "Chat" row); tasks fold and problems are single rows with a status line, all labelled by goal. The desktop reads the tree through a `task_tree` Tauri command calling `pons_api::task_tree` directly (like `agent_queue`), polled with the lanes, rather than a new `Request`. Lanes used by a task show only under it. The top-bar New lane button moved to the project row's ＋ and right-click menu. |
+| 2026-12-02 | Project tabs (#91): Chat · Issues · Files · Activity. The owner merged History and Cost into one Activity tab (Landed with undo, Usage marked as estimates) instead of #91's original separate History and Cost tabs. The landing queue and PR publishing moved into Activity › Landed and show only while something waits, rather than into each task or lane view, so Run queue and Publish stay one place; lanes still join from the lane. Fetch, the authority switch and the git account fold into the remote chip's menu; Push stays visible while there is something to push. |
