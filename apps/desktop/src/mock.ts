@@ -627,6 +627,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     }
     case "cli_tools_status":
     case "cli_tools_install":
+    case "cli_tools_uninstall":
     case "daemon_service_install":
     case "daemon_service_restart":
       return mockCliTools(command);
@@ -1157,7 +1158,9 @@ if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
 // restart-failed | shadowed picks the starting state. cargo-daemon (the
 // service runs ~/.cargo/bin/ponsd 0.2.1) and restart-failed (our ponsd is
 // stale and the automatic restart failed) show the daemon banner; shadowed
-// has ~/.cargo/bin/pons ahead of the linked one on PATH.
+// has ~/.cargo/bin/pons ahead of the linked one on PATH. no-path has nothing
+// writable on the login PATH, so Install uses ~/.local/bin and adds a line to
+// ~/.zprofile (and Connect your agents says pons is missing).
 
 const APP_BIN = "/Applications/Pons.app/Contents/MacOS";
 const cliStart = new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("cli") ?? "missing";
@@ -1172,18 +1175,39 @@ const cliMock = {
     : cliStart === "cargo-daemon" ? "cargo"
     : "ok",
   restartFailed: cliStart === "restart-failed",
+  noPath: cliStart === "no-path",
 };
+if (cliMock.noPath) mockMcp.pons = false;
 
 async function mockCliTools(command: string): Promise<unknown> {
   await sleep(250);
   const v = pkg.version;
-  const link = "/usr/local/bin/pons";
-  if (command === "cli_tools_install") {
-    cliMock.linked = true;
+  const linkDir = cliMock.noPath ? "/Users/you/.local/bin" : "/usr/local/bin";
+  const link = `${linkDir}/pons`;
+  if (command === "cli_tools_uninstall") {
+    const removed = cliMock.linked ? [link] : [];
+    const profiles = cliMock.noPath && cliMock.linked ? ["/Users/you/.zprofile"] : [];
+    cliMock.linked = false;
+    mockMcp.pons = false;
     return {
-      path: link, target: `${APP_BIN}/pons`, on_path: true,
+      removed, profiles,
+      message: [...removed.map((l) => `Removed ${l}`), ...profiles.map(() => "Removed the Pons PATH line from ~/.zprofile")].join("\n")
+        || "Nothing to remove: no pons linked into Pons.app.",
+    };
+  }
+  if (command === "cli_tools_install") {
+    const first = cliMock.noPath && !cliMock.linked;
+    cliMock.linked = true;
+    mockMcp.pons = true;
+    const line = `export PATH="$HOME/.local/bin:$PATH" # added by Pons: command line tools`;
+    return {
+      path: link, target: `${APP_BIN}/pons`, on_path: !first,
       shadowed_by: cliMock.foreign ? "/Users/you/.cargo/bin/pons" : null, path_hint: null,
-      message: `Linked ${link} → ${APP_BIN}/pons` + (cliMock.foreign ? "\n/Users/you/.cargo/bin/pons comes first on your PATH, so `pons` still runs that one." : ""),
+      profile: first ? { profile: "/Users/you/.zprofile", line, added: true } : null,
+      new_terminal: first,
+      message: `Linked ${link} → ${APP_BIN}/pons`
+        + (cliMock.foreign ? "\n/Users/you/.cargo/bin/pons comes first on your PATH, so `pons` still runs that one." : "")
+        + (first ? `\nAdded ${linkDir} to your PATH in ~/.zprofile.\nOpen a new terminal window to use pons.` : ""),
     };
   }
   if (command === "daemon_service_install" || command === "daemon_service_restart") {
@@ -1205,7 +1229,11 @@ async function mockCliTools(command: string): Promise<unknown> {
     cli: {
       bundled: { dir: APP_BIN, pons: `${APP_BIN}/pons`, ponsd: `${APP_BIN}/ponsd`, version: v, in_app_bundle: true },
       installed,
-      link: { dir: "/usr/local/bin", path: link, on_path: true, existing: cliMock.linked ? "this_app" : null, path_hint: null },
+      link: cliMock.noPath && !cliMock.linked
+        ? { dir: linkDir, path: link, on_path: false, existing: null, profile: "/Users/you/.zprofile",
+            path_hint: `${linkDir} isn't on your PATH yet. Install adds it in ~/.zprofile (one line, removed on uninstall).` }
+        : { dir: linkDir, path: link, on_path: true, existing: cliMock.linked ? "this_app" : null, path_hint: null, profile: null },
+      profile_line: cliMock.noPath && cliMock.linked ? "/Users/you/.zprofile" : null,
       advice,
       shadow: cliMock.shadowed
         ? { path: `${CARGO_BIN}/pons`, version: "0.2.1", owner: "foreign", ours: link, fix: ["cargo uninstall pons-cli", `rm ${CARGO_BIN}/pons`] }

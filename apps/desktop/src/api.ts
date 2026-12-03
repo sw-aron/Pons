@@ -721,9 +721,11 @@ export interface CliToolsStatus {
     bundled: { dir: string; pons: string; ponsd: string; version: string | null; in_app_bundle: boolean; outside_applications?: boolean } | null;
     /** The first `pons` on PATH. */
     installed: { path: string; target: string; version: string | null; owner: CliOwner } | null;
-    /** Where Install would put the link. */
-    link: { dir: string; path: string; on_path: boolean; existing: CliOwner | null; path_hint: string | null } | null;
+    /** Where Install would put the link; `profile` is the shell profile it adds the directory to when it isn't on PATH. */
+    link: { dir: string; path: string; on_path: boolean; existing: CliOwner | null; path_hint: string | null; profile?: string | null } | null;
     advice: CliAdvice;
+    /** The shell profile holding the PATH line Install added, if any. */
+    profile_line?: string | null;
     /** A different `pons` that comes first on PATH, ahead of the one linked to this app. */
     shadow?: { path: string; version: string | null; owner: CliOwner; ours: string; fix: string[] } | null;
   };
@@ -755,6 +757,15 @@ export interface CliLinkOutcome {
   on_path: boolean;
   shadowed_by: string | null;
   path_hint: string | null;
+  /** The profile line that puts the link's directory on PATH (added: false when one was already there). */
+  profile?: { profile: string; line: string; added: boolean } | null;
+  /** `pons` works in a new terminal window, not in ones already open. */
+  new_terminal?: boolean;
+  message: string;
+}
+export interface CliUninstallOutcome {
+  removed: string[];
+  profiles: string[];
   message: string;
 }
 export interface McpAgentStatus {
@@ -1338,6 +1349,8 @@ export const api = {
   cliToolsStatus: () => call<CliToolsStatus>("cli_tools_status"),
   /** Link `pons` onto PATH into the app. `replace` only after a confirmDialog. */
   cliToolsInstall: (replace = false) => call<CliLinkOutcome>("cli_tools_install", { replace }),
+  /** Remove the links into Pons.app and the PATH line Install added. */
+  cliToolsUninstall: () => call<CliUninstallOutcome>("cli_tools_uninstall"),
   daemonServiceInstall: () => call<{ message: string }>("daemon_service_install"),
   daemonServiceRestart: () => call<{ message: string }>("daemon_service_restart"),
 

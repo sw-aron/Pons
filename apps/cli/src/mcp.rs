@@ -101,6 +101,12 @@ pub struct ApproveArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CliInstallArgs {
+    /// Replace an existing link to a pons that isn't from Pons.app (only after the person confirmed).
+    pub replace: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct DaemonInstallArgs {
     /// The ponsd binary the service runs (default: the one next to pons, else on PATH).
     pub ponsd: Option<String>,
@@ -3318,6 +3324,67 @@ on APFS/btrfs/XFS, including ignored build output so builds start warm; other fi
             },
         )
         .await
+    }
+
+    /// Changing the person's PATH and shell profile is theirs to do: the
+    /// main chat ($PONS_CHAT) and lane agents ($PONS_LANE) are refused; the
+    /// owner's own MCP clients (Claude Code, Codex, the app) are not.
+    fn refuse_owner_action(tool: &str) -> Option<CallToolResult> {
+        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        (set("PONS_CHAT") || set("PONS_LANE")).then(|| {
+            CallToolResult::error(vec![ContentBlock::text(format!(
+                "{tool} isn't available to the main chat or agents: it changes the owner's PATH and shell profile. \
+Ask the person to use Settings › Command line tools in the Pons app, or `pons cli install` in a terminal."
+            ))])
+        })
+    }
+
+    #[tool(
+        description = "The command line tools bundled in Pons.app: which `pons` is on the login shell's PATH (path, \
+version, whether it links into this app), where Install would link it, whether that needs a shell profile line, and \
+another pons shadowing it."
+    )]
+    async fn pons_cli_status(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(Ok::<_, String>(pons_api::cli_tools::status_from_here()))
+    }
+
+    #[tool(
+        description = "Put the `pons` inside Pons.app on the owner's PATH: link it into a writable directory already on \
+the login shell's PATH (/usr/local/bin, /opt/homebrew/bin), else ~/.local/bin plus one marked line in the shell's login \
+profile (~/.zprofile, ~/.bash_profile, fish conf.d), never twice. Then `pons` works in a new terminal. The server must \
+run from Pons.app's pons. An owner action: refused for the main chat and agents."
+    )]
+    async fn pons_cli_install(
+        &self,
+        Parameters(args): Parameters<CliInstallArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_owner_action("pons_cli_install") {
+            return Ok(refused);
+        }
+        let replace = args.replace.unwrap_or(false);
+        Self::reply(
+            tokio::task::spawn_blocking(move || pons_api::cli_tools::install_from_here(replace))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r),
+        )
+    }
+
+    #[tool(
+        description = "Remove the `pons` links into Pons.app from the PATH directories and the PATH line Pons added to \
+the shell profile (the person's own lines stay). An owner action: refused for the main chat and agents."
+    )]
+    async fn pons_cli_uninstall(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_owner_action("pons_cli_uninstall") {
+            return Ok(refused);
+        }
+        Self::reply(pons_api::cli_tools::uninstall_here())
     }
 
     #[tool(

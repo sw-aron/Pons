@@ -3214,16 +3214,48 @@ build before `tauri-action` and passes both overlays (sidecars, release).
   another, older / not older, Pons.app), `foreign_older` (your own, older
   than the bundled one: shown with an offer), `foreign` (your own, not
   older: shown, nothing offered), `up_to_date`, `no_bundle`.
-- *Install* makes a symlink, `/usr/local/bin/pons` if that's writable
-  without a password, else `~/.local/bin/pons` (created if needed);
-  among writable ones, a directory on PATH wins (`PONS_CLI_LINK_DIRS`
-  overrides the list). If the chosen directory isn't on PATH, it says what
-  to add to `~/.zshrc`. The link points into the bundle, so an app update
-  (which replaces Pons.app in place) updates the CLI. A link into a Pons
-  app is replaced; a link to anything else only after a confirmation; a
-  regular file never (move it yourself). The new link is made beside the
-  old and renamed over it. If another `pons` comes first on PATH, the
-  result says so. No sudo, ever.
+- *Install* (#145) is one click (and `pons cli install`, MCP
+  `pons_cli_install`) and leaves `pons` working in a new terminal. It reads
+  the **login shell's PATH** (`$SHELL -lc 'printf %s "$PATH"'`, 5 s limit,
+  else the process PATH), since that, not the app's PATH, is what a new
+  terminal gets. It makes a symlink in the first directory that is writable
+  without a password and already on that PATH, from `/usr/local/bin`,
+  `/opt/homebrew/bin` (Homebrew on Apple silicon), `~/.local/bin`
+  (`PONS_CLI_LINK_DIRS` overrides the list). If none is, it links into
+  `~/.local/bin` (created if needed) and appends one line, ending in
+  `# added by Pons: command line tools`, to the shell's login profile:
+  `~/.zprofile` (`$ZDOTDIR` honoured) for zsh; for bash the login file bash
+  reads (`~/.bash_profile`, `~/.bash_login`, else `~/.profile`; never a new
+  `~/.bash_profile` that would hide an existing `~/.profile`);
+  `~/.config/fish/conf.d/pons.fish` for fish; `~/.profile` otherwise. The
+  line is never added twice, and not at all when the profile already has a
+  live line putting that directory on PATH in any spelling (`$HOME/…`,
+  `${HOME}/…`, `~/…`, absolute, `fish_add_path`), such as a hand-written
+  `export PATH="$HOME/.local/bin:$PATH"`. The profile is appended to, not
+  rewritten, so a symlinked dotfile stays a symlink. The result then says
+  "Open a new terminal window to use pons." The link points into the
+  bundle, so an app update (which replaces Pons.app in place) updates the
+  CLI. A link into a Pons app is replaced; a link to anything else only
+  after a confirmation; a regular file never (move it yourself). The new
+  link is made beside the old and renamed over it. If another `pons` comes
+  first on PATH, the result says so. No sudo, ever. `ponsd` isn't linked
+  (the service runs it from the bundle), so only `pons` goes on PATH.
+- *Uninstall* (`pons cli uninstall`, MCP `pons_cli_uninstall`, the card's
+  Uninstall button) removes `pons` links in those directories that point
+  into a Pons app (dangling ones too) and every line carrying the marker
+  (an emptied `pons.fish` is deleted); the person's own lines stay.
+- *Status* (`pons cli status`, MCP `pons_cli_status`, the card) looks `pons`
+  up on the login shell's PATH, read fresh each time, so it shows as
+  installed right after Install; it also says which profile Install would
+  edit (`link.profile`) and which holds the Pons line (`profile_line`).
+  "Connect your agents" checks the same PATH and offers the same one-click
+  Install when `pons` is missing.
+- *Owner action*: install and uninstall change the person's PATH and shell
+  profile, so the MCP tools refuse when the server runs for the main chat
+  (`$PONS_CHAT`) or a lane agent (`$PONS_LANE`); the owner's own MCP clients
+  may call them. `pons cli install` and the MCP tool use the `pons` they
+  run from, which must be the one inside Pons.app (or
+  `PONS_BUNDLED_BIN_DIR`); a cargo-built `pons` is refused.
 - *Service*: Install service runs `pons_api::service::install` with the
   bundled ponsd (the same code as `pons daemon install --ponsd <path>`), so
   the plist's `ProgramArguments` points into the bundle. A service running
@@ -3588,3 +3620,4 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | Queued exit (#129): `ponsd` owns the state machine (`queued` → `waiting` → `finishing`/`pausing` → `done`/`failed`, cancellable until it starts), stored as `exit.json` in the chat's directory and surfaced in `ChatStatus.exit` and `exit` events, so clients need no new polling. Finish or pause is decided by Pons from facts (latest agent run failed, agent queue paused, lane conflict, checks failing when Pons tests the lane) rather than by the chat, and the mechanical steps (test and land, remove landed lanes, push trunk, save unfinished lanes, run the deploy command) run in Pons; the chat gets exactly one wrap-up turn for docs, issues, handoff notes and the report, from a prompt file next to the orchestrator's. Unfinished lanes go to `pons/wip/<lane>`, never forced: a checkpoint commit on top of the existing branch when the lane's rewritten commit doesn't descend from it. A person's lane with no agent run is never landed or saved by an exit. The deploy command is a per-checkout `.pons/config.toml` setting (owner-only remotely, never settable by the chat or agents) run by `sh -c` in the main checkout with a timeout. During the wrap-up turn the chat may comment on and close issues and remove lanes without asking, since the person queued the exit to run unattended; approvals otherwise still go to the person, and the exit waits for them. Exits are `Request`s handled with the chat requests (the phone uses `/v1/rpc` like `chat_end`), not `/v1/op` ops: they are per-repo state like the chat's, and `Request::action` gives the same scope rules (`land`, plus the chat's maintainer check for queueing). |
 | 2026-12-03 | Devices (#134): the owner's machines join the host two ways, over SSH (system `ssh`, BatchMode, the owner's keys and config; POSIX `sh` or PowerShell via `-EncodedCommand`; trees as incremental `git bundle`s on stdin) or paired over Tailscale (one-time, ten-minute join codes; the device mints an admin-scoped `device-runner` token that only `/v1/device/*` accepts, from tailnet peers and loopback, never through a proxy; trees by `git push` to a per-repo scratch repo with no remotes). Lane command checks route per repo by ordered targets (device, `label:<l>`, `local`) kept in `~/.pons/devices.toml`, not the tracked `pons.toml`; offline or failing-to-start machines fall back to local; results are recorded like local ones (tester `device:<name>`) and announced as `check` events for #135. Testing agents and checks needing secrets stay on the host. Machines live in Shared assets › Machines (Settings links there). Only the owner adds machines or changes routing; agents can list. ponsd on Windows is a follow-up (#150); Windows machines join over SSH. |
 | 2026-12-03 | Chat background tasks (#163): the live process's Claude Code background tasks are tracked from the stream and shown in the chat status (`background_tasks`); the idle timeout goes from 5 to 15 minutes, and idle exit still happens with tasks running (the owner's call: a forgotten dev server shouldn't keep a chat process forever) but says which background services it shut down. Other closes that stop tasks say so too; `chat_stop --background` stops them on purpose. |
+| 2026-12-03 | CLI tools on the PATH (#145): Install no longer ends with "add it to ~/.zshrc". It picks the link directory from the login shell's PATH (`$SHELL -lc`), preferring a writable directory already on it (`/usr/local/bin`, `/opt/homebrew/bin`), else `~/.local/bin` plus one marked, idempotent line in the shell's login profile (`~/.zprofile` for zsh, not `~/.zshrc`, because `-lc` and new terminals both read it; bash's actual login file; a fish `conf.d` file), skipped when an equivalent line is already there, and removed by Uninstall. Exposed as `pons cli status/install/uninstall` and `pons_cli_*` MCP tools; install/uninstall are owner actions refused for the main chat and lane agents. |

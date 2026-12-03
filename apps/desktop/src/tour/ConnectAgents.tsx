@@ -145,9 +145,37 @@ function HeadlessTab() {
   );
 }
 
+/**
+ * `pons` isn't on the login shell's PATH: one click installs it, the same
+ * as Settings › Command line tools › Install (links it from the app and, if
+ * needed, adds one line to the shell profile).
+ */
+function InstallPons({ onDone }: { onDone: (message: string) => void }) {
+  const action = useAction();
+  const install = () =>
+    void action.run("install", async () => {
+      const out = await api.cliToolsInstall(false);
+      onDone(out.new_terminal ? "Installed pons. Open a new terminal window to use it." : "Installed pons.");
+    });
+  return (
+    <div className="banner small-text" style={{ marginBottom: 12, flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+      <div className="row">
+        <span className="grow">
+          The <code>pons</code> command isn't on your PATH yet. Agents need it to run <code>pons mcp</code>.
+        </span>
+        <button className="btn primary small" disabled={!!action.busy} onClick={install}>
+          {action.busy === "install" && <Spinner />} Install pons
+        </button>
+      </div>
+      {action.error && <div className="selectable">{action.error} (Settings → Command line tools has the details.)</div>}
+    </div>
+  );
+}
+
 export function ConnectAgents(props: { inTour: boolean; onClose: () => void; onBack?: () => void; onNext?: () => void }) {
   const [tab, setTab] = useState<Tab>("claude");
   const status = usePoll(() => api.mcpStatus(), []);
+  const [installedNote, setInstalledNote] = useState<string | null>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !document.querySelector(".modal-backdrop")) props.onClose();
@@ -167,9 +195,10 @@ export function ConnectAgents(props: { inTour: boolean; onClose: () => void; onB
           land changes and read history.
         </p>
         {status.data && !status.data.pons && (
-          <div className="banner small-text" style={{ marginBottom: 12 }}>
-            The <code>pons</code> command isn't on your PATH yet. Install it first: Settings → Command line tools.
-          </div>
+          <InstallPons onDone={(message) => { setInstalledNote(message); void status.reload(); }} />
+        )}
+        {installedNote && (
+          <div className="banner small-text" style={{ marginBottom: 12 }}>{installedNote}</div>
         )}
         <div className="tabs" role="tablist" style={{ marginBottom: 12 }}>
           {TABS.map((t) => (

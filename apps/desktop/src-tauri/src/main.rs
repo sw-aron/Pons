@@ -750,12 +750,19 @@ fn codex_has_pons() -> bool {
     })
 }
 
-/// Which agent CLIs are installed and which already have Pons registered
-/// (cheap file reads; nothing is run).
+/// Which agent CLIs are installed and which already have Pons registered.
+/// `pons` is looked up on the login shell's PATH, read fresh, so it shows up
+/// right after Settings › Command line tools › Install.
 #[tauri::command]
-fn mcp_status() -> Reply {
+async fn mcp_status() -> Reply {
+    let pons = blocking(|| {
+        let shell = pons_api::cli_tools::ShellEnv::from_env();
+        let path = pons_api::cli_tools::login_path_or_env(shell.as_ref());
+        Ok(pons_api::cli_tools::which("pons", path.as_deref()).is_some())
+    })
+    .await?;
     Ok(serde_json::json!({
-        "pons": on_path("pons"),
+        "pons": pons,
         "claude": { "cli": on_path("claude"), "registered": claude_has_pons() },
         "codex": { "cli": on_path("codex"), "registered": codex_has_pons() },
     }))
@@ -912,6 +919,7 @@ fn main() {
             updates::update_restart,
             cli_tools::cli_tools_status,
             cli_tools::cli_tools_install,
+            cli_tools::cli_tools_uninstall,
             cli_tools::daemon_service_install,
             cli_tools::daemon_service_restart,
             remote_access_status,
