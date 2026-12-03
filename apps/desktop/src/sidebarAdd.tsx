@@ -133,7 +133,7 @@ export function SidebarTopRow(props: {
           className="icon-btn"
           title={everyCollapsed ? "Expand all projects" : "Collapse all projects"}
           aria-label={everyCollapsed ? "Expand all projects" : "Collapse all projects"}
-          onClick={() => (everyCollapsed ? collapse.none() : collapse.all(repos))}
+          onClick={() => (everyCollapsed ? collapse.none(repos) : collapse.all(repos))}
         >
           {everyCollapsed ? "⊞" : "⊟"}
         </button>

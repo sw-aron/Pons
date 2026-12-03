@@ -8,7 +8,7 @@ import { api, type GitAccountList, type RepoAccount } from "./api";
 import type { MenuItem } from "./contextMenu";
 import { confirmDialog } from "./ui";
 
-// ---------- collapsed projects ----------
+// ---------- collapsed projects and tasks ----------
 
 const KEY = "pons.collapsed";
 type Collapsed = Record<string, boolean>;
@@ -36,11 +36,14 @@ function setCollapsedState(next: Collapsed) {
   listeners.forEach((l) => l());
 }
 
+/** Keys are a project's path, or `taskKey(repo, id)` for a folded task
+ * (#81); "all"/"none" only touch projects, so folded tasks stay folded. */
 export const collapse = {
-  toggle: (repo: string) => setCollapsedState({ ...collapsed, [repo]: !collapsed[repo] }),
-  all: (repos: string[]) => setCollapsedState(Object.fromEntries(repos.map((r) => [r, true]))),
-  none: () => setCollapsedState({}),
+  toggle: (key: string) => setCollapsedState({ ...collapsed, [key]: !collapsed[key] }),
+  all: (repos: string[]) => setCollapsedState({ ...collapsed, ...Object.fromEntries(repos.map((r) => [r, true])) }),
+  none: (repos: string[]) => setCollapsedState(Object.fromEntries(Object.entries(collapsed).filter(([k]) => !repos.includes(k)))),
 };
+export const taskKey = (repo: string, id: string) => `task:${repo}\n${id}`;
 
 export function useCollapsed(): Collapsed {
   return useSyncExternalStore(
@@ -81,7 +84,7 @@ export function repoMenu(o: {
     ...(o.gitAccount ? [{ label: "Git account ▸", onSelect: o.gitAccount, title: "Which account commits, pushes and opens pull requests here" }] : []),
     { label: o.state[o.repo] ? "Expand" : "Collapse", onSelect: () => collapse.toggle(o.repo) },
     everything
-      ? { label: "Expand all projects", onSelect: collapse.none }
+      ? { label: "Expand all projects", onSelect: () => collapse.none(o.repos) }
       : { label: "Collapse all projects", onSelect: () => collapse.all(o.repos) },
     "divider",
     { label: "Remove from list…", onSelect: o.forget },

@@ -1177,7 +1177,7 @@ removed (their work is on trunk); every task in the subtree is marked
 landed. `pons task rm` forgets a subtree (lanes and landings kept; `--stop`
 stops its running agents first).
 
-**Not here** (separate issues): the sidebar UI (#81) and how the main chat
+**Not here** (separate issues): how the main chat
 sizes and splits work (#82); the coordinator and step prompts here are
 minimal. Retrying a failed coordinator or step is done by starting the step
 again or splitting anew; `retry` is for workers. A sub-task retried after
@@ -2567,7 +2567,7 @@ Sidebar search and Add menu (#85). The sidebar's top row (T3 Code-style,
 - **Search** filters the sidebar as you type: a project whose name matches
   shows with all its lanes; otherwise only its lanes whose intent or name
   match are shown (every word must match, case-insensitive), collapsed
-  projects open while searching, and "No projects or lanes match" when
+  projects open while searching, and "No projects, tasks or lanes match" when
   nothing does. Esc clears (a second Esc leaves the field); Cmd+K or Cmd+F
   (Ctrl elsewhere) focuses it from anywhere.
 - The collapse-all toggle, then an **Add** button opening a dropdown (the
@@ -2590,6 +2590,58 @@ Sidebar search and Add menu (#85). The sidebar's top row (T3 Code-style,
   called from Rust; no JS permission) and the default folder are app UI, not
   repository actions, so they have no MCP tools; clone and create do
   (`pons_clone`, `pons_create`).
+
+Sidebar: tasks fold, problems are status rows (#81). Under each project
+(`apps/desktop/src/sidebarTasks.tsx`), the live work:
+
+```
+▾ pons  remote  ●                ← project row = main chat
+  ▾ Payments v2                  ← task (folds)
+    tester · waiting on 2        ← the task's own status line
+    ▾ Refund API                 ← sub-task (folds)
+      reviewer · waiting on 1
+      • Refund endpoint          ← worker row (no fold)
+        done
+      • Refund webhooks
+        coder · running 3m
+    ▸ Checkout UI       2/3 done ← folded: a summary instead of the line
+  • Fix typo in README           ← a root's own small task
+    landed
+  • Document local setup         ← a lane outside every task
+    2 files changed
+```
+
+- **The project row is the main chat**: clicking it opens the project's
+  Chat tab (there is no separate "Chat" row). A pulsing dot shows the main
+  chat working and "N queued" its waiting messages. The ＋ on it and New
+  lane in its right-click menu start a lane; the repo view's top-bar "New
+  lane" button is gone.
+- **Tasks fold** (the tree from `pons task tree`, Tauri `task_tree`, polled
+  every 4 s): a task with sub-tasks has a fold arrow and its status line
+  under the title; folded, it shows "done/total done" instead. Folds are
+  remembered with the collapsed projects (`task:<repo>\n<id>` keys;
+  collapse-all only touches projects). Depth follows #79: at most three
+  agent layers.
+- **Problems don't fold**: a worker (or a task with no sub-tasks) is one row
+  with a dot (pulsing while running, blue when done or landed) and its status
+  line. Rows are labelled by their goal, never by a role ("lead" isn't used);
+  roles appear only in the status line.
+- **Status lines**: running workers show the step and time, `coder ·
+  running 3m`; a retry adds `attempt B ·`; a task waiting on sub-tasks shows
+  its next task-level step and how many sub-tasks aren't done, `tester ·
+  waiting on 2`; then `ready for tester`, `done`, `failed` (in the stronger
+  text color; the reason is in the tooltip), `landed`, `planning`.
+- **Clicking**: a worker opens its current attempt's lane; a task with
+  sub-tasks opens its coordinator's chat (its lane), or the main chat for a
+  root; a root's own small task opens its lane.
+- **Lanes outside every task** follow as the same rows, with a status line
+  from the lane's latest agent run (`coder · running 3m` with the run's queue
+  step role, else the agent's name; `done`, `failed`, `stopped`), else
+  `conflict` or how many files changed. Lanes used by a task (its lane,
+  attempts, combined lane, step lanes) only show under the task.
+- Search matches task goals too: a matching task shows with its ancestors.
+- Reading the tree is the existing `pons_tasks` MCP tool (`pons task tree`), so the parity
+  rule adds nothing.
 
 Open UI fixes are listed in
 `apps/desktop/FIXES.md`.
@@ -2883,3 +2935,4 @@ browser.
 | 2026-12-02 | Per-lane agent queue (#80): queued agents are a per-lane file next to the agent runs, moved along by the #67 agent worker and by every read of the lane's chat or queue, not by the daemon, so it works without `ponsd`. Pending follow-up messages for the running step run before the next queued agent (they're part of the step). A failed step pauses the queue by default (`--continue-on-failure` per step opts out) and reuses `agent_finished` (title "Agent failed", body says the queue paused) rather than a new notification kind, so the main chat's existing event switches cover it. Role and tier are free-form strings recorded on the run; tier is only recorded (agent settings presets, #90, pick models). With #90 there is one `role`: an agent settings role (orchestrator, coordinator, worker) is resolved as such, any other word is a queue step role that runs as a worker. A queued agent's subscription, model and effort are resolved by `resolve_agent` when it's queued, not when it starts, and kept on the queue item, so the agent that will run is known while it waits (remote permission checks for queue, unqueue and resume see it); balancing therefore uses the load at queue time. |
 | 2026-12-02 | Tasks (#79): a per-repo task tree in `~/.pons/tasks/<repo key>.json`, at most three agent layers (root → workers, or root → coordinators → workers; no "lead" naming, every node is a task labelled by its goal), with the rules enforced in pons-api from the caller's `$PONS_LANE` (workers can't create tasks or start agents; coordinators split only their own task into workers). Statuses are derived on every read from lanes, agent runs and children and stored, so the notification watcher reports changes as a new `task_status` kind. Task-level steps run in a combined lane made by syncing the sub-task lanes and copying their changed files (same-file edits refused), since the engine can't merge lanes; landing goes through a change set (the combined lane, else every sub-task lane in the same repo together), reusing `set_land`'s all-or-nothing landing. Attempt B is a fresh lane from trunk with the failure in its prompt. Tasks are pons-api functions and remote ops like change sets (they start agents in the caller's process), not `Request`s. |
 | 2026-12-02 | Chat composer (#104): attachments are copied into the chat's directory (not referenced in place) so history and resumed turns keep working; images go to live turns as base64 content blocks, everything else by path. The chat keeps its own `effort` beside `model` (orchestrator defaults otherwise); changing either restarts the live process. The picker offers only Claude models because the main chat and agent follow-ups resume Claude Code sessions. |
+| 2026-12-02 | Sidebar (#81): the project row is the main chat (no "Chat" row); tasks fold and problems are single rows with a status line, all labelled by goal. The desktop reads the tree through a `task_tree` Tauri command calling `pons_api::task_tree` directly (like `agent_queue`), polled with the lanes, rather than a new `Request`. Lanes used by a task show only under it. The top-bar New lane button moved to the project row's ＋ and right-click menu. |

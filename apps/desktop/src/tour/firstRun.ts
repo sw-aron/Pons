@@ -10,19 +10,18 @@ export const FIRST_RUN_STEPS: TourStep[] = [
   },
   {
     title: "Projects",
-    text: "Every repo Pons manages. Add one with ＋, or run `pons init` in a terminal. The ＋ on a project starts a new lane in it.",
+    text: "Every repo Pons manages. Add one with ＋, or run `pons init` in a terminal. Click a project to open its main chat; the ＋ on it starts a new lane.",
     anchor: "projects",
   },
   {
-    title: "Lanes",
-    text: "A lane is an isolated workspace (a copy-on-write clone and a git worktree) for one change. Agent lanes have a blue dot, and it pulses while the agent is working.",
+    title: "Tasks and lanes",
+    text: "Under each project: tasks fold open to show their sub-tasks, and each problem is one row with its status underneath (coder · running, tester, done). A lane is an isolated workspace (a copy-on-write clone and a git worktree) for one change; click a row to open it. The dot pulses while an agent is working.",
     anchor: "lanes",
   },
   {
     title: "Start work",
-    text: "Open a lane for a task, yourself or with Claude or Codex. Pick an issue to work on and limit which paths the lane may change.",
+    text: "The ＋ on a project (or New lane in its right-click menu) opens a lane, for yourself or with Claude or Codex. Pick an issue to work on and limit which paths the lane may change.",
     anchor: "new-lane",
-    place: { kind: "repo" },
   },
   {
     title: "Land, or Test & land",

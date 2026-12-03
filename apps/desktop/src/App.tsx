@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, inTauri, isAgent, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
+import { api, inTauri, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
@@ -13,7 +13,8 @@ import { UpdateToast } from "./updates";
 import { DaemonBanner } from "./cliTools";
 import { useNotificationClicks } from "./notifications";
 import { ContextMenuHost, openContextMenu, openMenuAt } from "./contextMenu";
-import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, laneMenu, repoMenu, useCollapsed } from "./menus";
+import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, repoMenu, useCollapsed } from "./menus";
+import { LaneRow, TaskRows, taskLanes } from "./sidebarTasks";
 import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
 
 export type Route =
@@ -54,7 +55,7 @@ export function App() {
     if (!repos.data) return;
     const known = (path: string) => repos.data!.some((r) => r.path === path);
     if (!route || ("repo" in route && !known(route.repo))) {
-      setRoute(repos.data.length ? { kind: "repo", repo: repos.data[0].path, tab: "code" } : { kind: "add" });
+      setRoute(repos.data.length ? { kind: "repo", repo: repos.data[0].path, tab: "chat" } : { kind: "add" });
     }
   }, [repos.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -62,9 +63,6 @@ export function App() {
   useNotificationClicks(go);
   const labels = repoLabels(repos.data ?? []);
   const repoPaths = (repos.data ?? []).map((r) => r.path);
-  const runningLanes = new Set(
-    (agents.data ?? []).filter((a) => a.running).map((a) => `${a.repo}\n${a.lane}`),
-  );
 
   return (
     <div className={`app ${overlayTitleBar ? "overlay-titlebar" : ""}`}>
@@ -85,7 +83,7 @@ export function App() {
           setQuery={setQuery}
           repos={repoPaths}
           collapsed={collapsed}
-          onAdded={async (repo) => { await repos.reload(); go({ kind: "repo", repo, tab: "code" }); }}
+          onAdded={async (repo) => { await repos.reload(); go({ kind: "repo", repo, tab: "chat" }); }}
           openAddPage={() => go({ kind: "add" })}
         />
         <div className="side-scroll" data-tour="projects">
@@ -100,14 +98,14 @@ export function App() {
               go={go}
               collapsed={collapsed}
               repos={repoPaths}
-              running={runningLanes}
+              agents={(agents.data ?? []).filter((a) => a.repo === repo.path).sort((a, b) => b.started_at - a.started_at)}
               query={query.trim()}
               onRemoved={() => void repos.reload()}
               onChanged={() => void repos.reload()}
             />
           ))}
           </div>
-          {query.trim() && <div className="side-no-match faint small-text">No projects or lanes match “{query.trim()}”.</div>}
+          {query.trim() && <div className="side-no-match faint small-text">No projects, tasks or lanes match “{query.trim()}”.</div>}
           {repos.error && <div className="side-sub faint">{repos.error}</div>}
         </div>
         <div className="side-bottom">
@@ -157,7 +155,7 @@ export function App() {
         {route?.kind === "assets" && <AssetsView />}
         {route?.kind === "settings" && <SettingsView />}
         {route?.kind === "add" && (
-          <AddRepo onAdded={async (repo) => { await repos.reload(); go({ kind: "repo", repo, tab: "code" }); }} />
+          <AddRepo onAdded={async (repo) => { await repos.reload(); go({ kind: "repo", repo, tab: "chat" }); }} />
         )}
       </main>
     </div>
@@ -171,15 +169,16 @@ function RepoGroup(props: {
   go: (r: Route) => void;
   collapsed: Record<string, boolean>;
   repos: string[];
-  running: Set<string>;
+  /** This repo's agent runs, newest first per lane. */
+  agents: AgentRun[];
   onRemoved: () => void;
   /** The repo's listing changed (e.g. its git account). */
   onChanged: () => void;
   first?: boolean;
-  /** Sidebar search: show the repo if its name matches, else only its matching lanes. */
+  /** Sidebar search: show the repo if its name matches, else only its matching tasks and lanes. */
   query: string;
 }) {
-  const { repo, label, route, go, running, first, query } = props;
+  const { repo, label, route, go, first, query } = props;
   const toggle = () => collapse.toggle(repo.path);
   const [error, setError] = useState<string | null>(null);
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
@@ -196,7 +195,7 @@ function RepoGroup(props: {
     if (!(await confirmRemoveLane(lane))) return;
     try {
       await api.laneRemove(repo.path, lane);
-      if (route?.kind === "lane" && route.repo === repo.path && route.lane === lane) go({ kind: "repo", repo: repo.path, tab: "code" });
+      if (route?.kind === "lane" && route.repo === repo.path && route.lane === lane) go({ kind: "repo", repo: repo.path, tab: "chat" });
       await lanes.reload();
     } catch (e) {
       fail(e);
@@ -231,20 +230,29 @@ function RepoGroup(props: {
     }));
   };
   const lanes = usePoll(() => api.lanes(repo.path), [repo.path], 4000);
+  const tasks = usePoll(() => api.taskTree(repo.path), [repo.path], 4000);
   const chat = usePoll(() => api.chatStatus(repo.path), [repo.path], 5000);
-  const chatHere = route?.kind === "repo" && route.repo === repo.path && route.tab === "chat";
-  const here = route && "repo" in route && route.repo === repo.path;
-  const allOpen = (lanes.data ?? []).filter((l: Lane) => l.status !== "abandoned");
+  // The project row is the main chat (#81); it stays lit on the project's other tabs.
+  const here = route?.kind === "repo" && route.repo === repo.path;
+  const inTasks = taskLanes(tasks.data ?? []);
+  const allOpen = (lanes.data ?? []).filter((l: Lane) => l.status !== "abandoned" && !inTasks.has(l.name));
   const repoHit = !query || matchesSearch(`${label} ${repo.name}`, query);
+  const taskQuery = repoHit ? "" : query;
   const open = repoHit ? allOpen : allOpen.filter((l) => matchesSearch(`${l.intent} ${l.name}`, query));
-  if (!repoHit && open.length === 0) return null;
+  const taskHit = repoHit || (tasks.data ?? []).some(function hit(t): boolean {
+    return matchesSearch(t.goal, query) || (t.tasks ?? []).some(hit);
+  });
+  if (!repoHit && !taskHit && open.length === 0) return null;
   const collapsed = !query && !!props.collapsed[repo.path];
+  const latestRun = (lane: string) => props.agents.find((a) => a.lane === lane);
+  const nothing = lanes.data && tasks.data && !query && open.length === 0 && tasks.data.length === 0;
   return (
     <div style={{ marginBottom: 6 }}>
       <button
-        className={`side-item repo-row ${here && route?.kind === "repo" && !chatHere ? "active" : ""}`}
-        onClick={() => go({ kind: "repo", repo: repo.path, tab: route?.kind === "repo" ? route.tab : "code" })}
-        title={repo.path}
+        className={`side-item repo-row ${here ? "active" : ""}`}
+        data-tour={first ? "chat" : undefined}
+        onClick={() => go({ kind: "repo", repo: repo.path, tab: "chat" })}
+        title={`${repo.path}\nOpens the project's main chat`}
         onContextMenu={onRepoMenu}
       >
         <span className="faint" onClick={(e) => { e.stopPropagation(); toggle(); }} style={{ width: 10 }}>
@@ -254,15 +262,17 @@ function RepoGroup(props: {
           {repo.name}
           <span className="faint" style={{ fontWeight: 400 }}>
             {label.slice(repo.name.length)}
-            <span title={repo.remote ? `${repo.remote}: ${repo.remote_url ?? ""}${repo.account ? `\nas git account ${repo.account}` : ""}` : "No git remote: changes stay on this Mac"}>
+            <span title={repo.remote ? `${repo.remote}: ${repo.remote_url ?? ""}` : "No git remote: changes stay on this Mac"}>
               {" "}{repo.remote ? "remote" : "local"}
-              {repo.remote && repo.account_login ? ` · @${repo.account_login}` : ""}
             </span>
           </span>
         </span>
+        {chat.data?.queued ? <span className="meta" title="Messages waiting for the main chat">{chat.data.queued} queued</span> : null}
+        {chat.data?.running && <span className="dot pulse" title="The main chat is working" />}
         <span
           className="icon-btn"
           title="New lane"
+          data-tour={first ? "new-lane" : undefined}
           onClick={(e) => { e.stopPropagation(); go({ kind: "new", repo: repo.path }); }}
         >
           ＋
@@ -271,47 +281,18 @@ function RepoGroup(props: {
       {error && (
         <div className="side-sub faint ellipsis" title={error} onClick={() => setError(null)}>{error}</div>
       )}
-      {!collapsed && repoHit && (
-        <button
-          className={`side-item lane-row ${chatHere ? "active" : ""}`}
-          data-tour={first ? "chat" : undefined}
-          onClick={() => go({ kind: "repo", repo: repo.path, tab: "chat" })}
-          title="The repo's main chat"
-        >
-          {chat.data?.running ? <span className="dot pulse" /> : <span className="faint chat-glyph">›</span>}
-          <span className="grow">Chat</span>
-          <span className="meta">{chat.data?.queued ? `${chat.data.queued} queued` : ""}</span>
-        </button>
-      )}
       {!collapsed && (
         <div data-tour={first ? "lanes" : undefined}>
           {lanes.error && <div className="side-sub faint ellipsis" title={lanes.error}>Can't open: {lanes.error}</div>}
-          {open.map((lane) => {
-            const active = route?.kind === "lane" && route.repo === repo.path && route.lane === lane.name;
-            const busy = running.has(`${repo.path}\n${lane.name}`);
-            return (
-              <button
-                key={lane.name}
-                className={`side-item lane-row ${active ? "active" : ""}`}
-                onClick={() => go({ kind: "lane", repo: repo.path, lane: lane.name })}
-                title={lane.intent || lane.name}
-                onContextMenu={(e) => openContextMenu(e, laneMenu({
-                  path: lane.path,
-                  open: () => go({ kind: "lane", repo: repo.path, lane: lane.name }),
-                  remove: () => void removeLane(lane.name),
-                }))}
-              >
-                {busy ? <span className="dot pulse" /> : <span className={`dot ${isAgent(lane.provenance.actor) ? "acc" : ""}`} style={{ opacity: busy ? 1 : 0.5 }} />}
-                <span className="grow">{lane.intent || lane.name}</span>
-                <span className="meta">
-                  {lane.has_conflict ? "conflict" : lane.files.length ? `${lane.files.length}` : ""}
-                </span>
-              </button>
-            );
-          })}
-          {lanes.data && !query && open.length === 0 && (
+          {tasks.error && <div className="side-sub faint ellipsis" title={tasks.error}>Tasks: {tasks.error}</div>}
+          <TaskRows repo={repo.path} tasks={tasks.data ?? []} route={route} go={go} collapsed={props.collapsed} query={taskQuery} runOf={latestRun} />
+          {open.map((lane) => (
+            <LaneRow key={lane.name} repo={repo.path} lane={lane} run={latestRun(lane.name)} route={route} go={go}
+              remove={() => void removeLane(lane.name)} />
+          ))}
+          {nothing && (
             <button className="side-item lane-row faint" onClick={() => go({ kind: "new", repo: repo.path })}>
-              <span className="grow">No lanes yet. Start one</span>
+              <span className="grow">Nothing running yet. Start a lane</span>
             </button>
           )}
         </div>

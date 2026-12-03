@@ -389,6 +389,12 @@ fn agent_unqueue(repo: String, lane: String, id: String) -> Reply {
     json(pons_api::agent_unqueue(Path::new(&repo), &lane, &id)?)
 }
 
+/// The repo's task tree (#79) for the sidebar (#81); `pons task tree`.
+#[tauri::command]
+async fn task_tree(repo: String) -> Reply {
+    json(pons_api::task_tree(Path::new(&repo)).await?)
+}
+
 #[tauri::command]
 fn agent_log(repo: String, lane: String) -> Reply {
     json(pons_api::agent_log(Path::new(&repo), &lane, 64 * 1024)?)
@@ -725,6 +731,7 @@ fn main() {
             agent_chat_log,
             agent_queue,
             agent_unqueue,
+            task_tree,
             previews,
             preview_status,
             preview_start,
