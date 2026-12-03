@@ -9,6 +9,175 @@ under "Phone app" and "Phone pushes".
 Expo SDK 58 with expo-router. Types and API calls come from
 `packages/pons-client`, shared with the desktop.
 
+## Install on your iPhone (no App Store)
+
+Build the app on your Mac and put it straight onto your iPhone over a USB
+cable. No App Store, no TestFlight. You need a Mac with Xcode and this repo,
+and the commands run from `apps/mobile`.
+
+Pick a bundle identifier you own, like `com.yourname.pons`. Apple won't let
+two teams use the same one, and `dev.pons.mobile` may already be taken.
+`PONS_BUNDLE_ID` sets it for the build.
+
+Get the phone ready (both paths):
+
+1. Plug the iPhone into the Mac and tap Trust on the phone.
+2. Open Xcode once with the phone plugged in, then on the phone turn on
+   Settings › Privacy & Security › Developer Mode. The phone restarts;
+   confirm Turn On after it comes back. (The switch only shows up after the
+   phone has been connected to Xcode.)
+
+### With a free Apple ID
+
+Free, but the install expires after 7 days and pushes don't work (a free
+"Personal Team" can't sign the push entitlement). `PONS_FREE_SIGNING=1`
+builds without it; the app works as usual and the push switch in Settings
+is greyed out.
+
+1. In Xcode › Settings › Accounts, press + and add your Apple ID.
+
+2. Generate the iOS project:
+
+   ```sh
+   cd apps/mobile
+   npm install
+   export PONS_FREE_SIGNING=1
+   export PONS_BUNDLE_ID=com.yourname.pons
+   npx expo prebuild --platform ios --clean
+   ```
+
+3. Open it in Xcode once to set up signing:
+
+   ```sh
+   xed ios
+   ```
+
+   Select the Pons project › Pons target › Signing & Capabilities, tick
+   Automatically manage signing, and pick your name (Personal Team) as the
+   Team. Xcode makes the signing certificate. Close Xcode.
+
+4. Build and install, from the same terminal (the two `export` lines must
+   still be set):
+
+   ```sh
+   npx expo run:ios --device --configuration Release
+   ```
+
+   Pick your iPhone from the list (and your team, if it asks). The Release build has the JavaScript
+   inside, so the app runs without the Mac's dev server.
+
+5. The first launch says "Untrusted Developer". On the phone, open
+   Settings › General › VPN & Device Management, tap your Apple ID under
+   Developer App and tap Trust.
+
+After 7 days the app stops opening. Plug the phone in and run step 4 again
+(with the same `export` lines) to reinstall; your pairing stays.
+
+### With a paid Apple Developer account ($99/year)
+
+Pushes work and the install lasts a year (until the provisioning profile
+expires). Same steps as the free path, without `PONS_FREE_SIGNING`:
+
+1. In Xcode › Settings › Accounts, add the Apple ID that's in the developer
+   program.
+
+2. Generate the iOS project. `unset` clears the free switch if you set it
+   earlier in this terminal.
+
+   ```sh
+   cd apps/mobile
+   npm install
+   unset PONS_FREE_SIGNING
+   export PONS_BUNDLE_ID=com.yourname.pons
+   npx expo prebuild --platform ios --clean
+   ```
+
+3. Set the team once:
+
+   ```sh
+   xed ios
+   ```
+
+   In Signing & Capabilities pick your developer team (not Personal Team).
+   Xcode registers the phone and the bundle identifier for you. Close Xcode.
+
+4. Build and install:
+
+   ```sh
+   npx expo run:ios --device --configuration Release
+   ```
+
+5. For pushes, the app needs an EAS project id and an APNs key (pushes go
+   through Expo's push service). Once:
+
+   ```sh
+   npm install --global eas-cli
+   eas login
+   eas init
+   eas credentials --platform ios
+   ```
+
+   `eas init` writes the project id into `app.json` (commit it); in
+   `eas credentials` say yes to the push key. Then repeat steps 2 to 4 and
+   turn pushes on in the app (Settings › Push notifications).
+
+Instead of building on the Mac, EAS can build an ad hoc install in the
+cloud. Register the phone first (open the link it gives you on the phone and
+install the profile), then build with the `preview` profile, which is ad hoc
+(internal distribution) for real devices. The `development` profile in
+`eas.json` builds for the simulator only.
+
+```sh
+eas device:create
+```
+
+```sh
+eas build --platform ios --profile preview
+```
+
+Open the build's link on the phone (or scan its QR code) to install it.
+
+## Pair the phone with your Mac
+
+1. Make ponsd reachable from the phone. With Tailscale (the phone and the
+   Mac on the same tailnet), have ponsd listen on the Mac's tailnet address:
+
+   ```sh
+   pons daemon serve-remote --listen 100.83.123.19:7878
+   ```
+
+   (Use your Mac's own address from `tailscale ip -4`; `serve-remote
+   --tailscale` from #107 will do this for you once it lands.) Plain
+   `http://` is fine over the tailnet: the app allows `*.ts.net` names and
+   raw IP addresses. For Cloudflare instead, point a tunnel at
+   `http://localhost:7878`, keep `--listen 127.0.0.1:7878`, and use the
+   tunnel's `https://` hostname as the address.
+
+2. Check the address answers (from any device on the tailnet):
+
+   ```sh
+   curl http://arons-mac-mini.tailfa0550.ts.net:7878/v1/health
+   ```
+
+3. On the Mac, open Pons › Settings › Pair a phone, check the address
+   (prefilled from what ponsd reports), choose Admin to answer approvals
+   from the phone, and press Create pairing code. On the phone, open Pons ›
+   Settings › Pair your Mac and scan the QR code. Without the desktop app:
+
+   ```sh
+   pons remote token create --name phone --scope admin
+   ```
+
+   and type the address and token into the phone's form.
+
+4. Pushes (paid account builds only): on the phone, Settings › Push
+   notifications, allow them, then send a test from the same screen. On the
+   Mac, this lists the phone:
+
+   ```sh
+   pons remote push list
+   ```
+
 ## Develop
 
 ```sh
@@ -26,11 +195,16 @@ Checks: `npm run typecheck`, `npx expo export --platform ios`, and in
 `packages/pons-client`, `npm test` (pairing links, the event stream's
 reconnects, push registration).
 
-## OWNER SETUP
+`app.config.js` wraps `app.json`. With `PONS_FREE_SIGNING` and
+`PONS_BUNDLE_ID` unset the config is exactly `app.json`; see the install
+section above for what they change. `npx expo prebuild` writes `ios/` and
+`android/`, which are gitignored: don't commit them.
 
-Things only the owner can do: accounts, credentials, the store. Run the
-commands from `apps/mobile` unless a step says otherwise. Each block is
-copy-pasteable as is.
+## Optional: App Store and TestFlight (EAS)
+
+Only if you want to ship through TestFlight or the App Store instead of
+installing over the cable. Needs a paid Apple developer account. Run the
+commands from `apps/mobile`. Each block is copy-pasteable as is.
 
 1. Install the tools and log in to Expo (make a free account at
    https://expo.dev/signup first if you don't have one).
@@ -56,8 +230,8 @@ copy-pasteable as is.
 
 4. Set up iOS credentials: the distribution certificate, the provisioning
    profile and the push key (APNs). Sign in with your Apple developer account
-   (paid membership needed) and let EAS generate everything. When it asks
-   about push notifications, say yes so it creates the APNs key.
+   and let EAS generate everything. When it asks about push notifications,
+   say yes so it creates the APNs key.
 
    ```sh
    eas credentials --platform ios
@@ -85,49 +259,13 @@ copy-pasteable as is.
    eas submit --platform ios --latest
    ```
 
-   Then in App Store Connect → your app → TestFlight, add yourself as an
+   Then in App Store Connect › your app › TestFlight, add yourself as an
    internal tester and install from the TestFlight app on the phone.
 
-7. Make ponsd reachable from the phone. With Tailscale (the phone and the
-   Mac on the same tailnet), have ponsd listen on the Mac's tailnet address:
+7. Pair the phone as above.
 
-   ```sh
-   pons daemon serve-remote --listen 100.83.123.19:7878
-   ```
-
-   (Use your Mac's own address from `tailscale ip -4`; `serve-remote
-   --tailscale` from #107 will do this for you once it lands.) Plain
-   `http://` is fine over the tailnet: the app allows `*.ts.net` names and
-   raw IP addresses. For Cloudflare instead, point a tunnel at
-   `http://localhost:7878`, keep `--listen 127.0.0.1:7878`, and use the
-   tunnel's `https://` hostname as the address.
-
-8. Check the address answers (from any device on the tailnet):
-
-   ```sh
-   curl http://arons-mac-mini.tailfa0550.ts.net:7878/v1/health
-   ```
-
-9. Pair the phone. On the Mac, open Pons → Settings → Pair a phone, check
-   the address (prefilled from what ponsd reports), choose Admin to answer
-   approvals from the phone, and press Create pairing code. On the phone,
-   open Pons → Settings → Pair your Mac and scan it. Without the desktop app:
-
-   ```sh
-   pons remote token create --name phone --scope admin
-   ```
-
-   and type the address and token into the phone's form.
-
-10. Turn on pushes on the phone (Settings → Push notifications), allow them,
-    then send a test from the same screen. On the Mac, this lists the phone:
-
-    ```sh
-    pons remote push list
-    ```
-
-11. Later updates: bump `version` in `app.json` when the native side changes
-    and repeat step 6. The build number increments itself.
+8. Later updates: bump `version` in `app.json` when the native side changes
+   and repeat step 6. The build number increments itself.
 
 ## Notes
 

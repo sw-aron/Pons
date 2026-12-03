@@ -13,7 +13,7 @@
         "NSCameraUsageDescription": "Pons uses the camera to scan the pairing code your Mac shows.",
         "ITSAppUsesNonExemptEncryption": false,
         "NSAppTransportSecurity": {
-          "NSAllowsLocalNetworking": true,
+          "NSAllowsArbitraryLoads": true,
           "NSExceptionDomains": {
             "ts.net": {
               "NSIncludesSubdomains": true,

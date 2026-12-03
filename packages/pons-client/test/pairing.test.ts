@@ -52,6 +52,23 @@ test("normalises typed-in addresses", () => {
   assert.throws(() => normalizeHostUrl("ftp://h.example"), PairingError);
 });
 
+test("plain http only for tailnet and local addresses", () => {
+  for (const ok of [
+    "http://100.83.123.19:7878",
+    "http://arons-mac.tail1234.ts.net:7878",
+    "http://[fd7a:115c:a1e0::1]:7878",
+    "http://localhost:7878",
+    "http://192.168.1.4:7878",
+    "http://mac.local:7878",
+  ]) {
+    assert.equal(normalizeHostUrl(ok), ok);
+  }
+  assert.throws(() => normalizeHostUrl("http://pons.example.com"), /tailnet or local/);
+  assert.throws(() => normalizeHostUrl("http://8.8.8.8:7878"), /tailnet or local/);
+  assert.throws(() => normalizeHostUrl("http://100.128.0.1"), /tailnet or local/);
+  assert.equal(normalizeHostUrl("https://pons.example.com"), "https://pons.example.com");
+});
+
 test("manual entry is checked the same way", () => {
   const p = checkPairing({ url: "h.example", token: ` ${TOKEN} `, name: "", cfId: "", cfSecret: " " });
   assert.deepEqual(p, { url: "https://h.example", token: TOKEN, name: null, cfId: null, cfSecret: null });

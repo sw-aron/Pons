@@ -13,6 +13,15 @@ export function easProjectId(): string | null {
   return extra?.eas?.projectId ?? Constants.easConfig?.projectId ?? null;
 }
 
+/**
+ * False in a free Apple ID build (`PONS_FREE_SIGNING=1`, see app.config.js):
+ * it has no push entitlement, so asking iOS for a token would only fail.
+ */
+export function pushAvailable(): boolean {
+  const extra = Constants.expoConfig?.extra as { pushUnavailable?: boolean } | undefined;
+  return !extra?.pushUnavailable;
+}
+
 const CHANNELS: [string, string, Notifications.AndroidImportance][] = [
   ["chat_approval", "Approvals the chat or agents ask for", Notifications.AndroidImportance.HIGH],
   ["approval_needed", "Lanes waiting for your approval", Notifications.AndroidImportance.HIGH],
@@ -45,6 +54,9 @@ export function configurePush() {
 const platform: PushPlatform = {
   isDevice: Device.isDevice,
   os: Platform.OS,
+  get supported() {
+    return pushAvailable();
+  },
   getPermission: async () => (await Notifications.getPermissionsAsync()).status as PushPermission,
   requestPermission: async () => (await Notifications.requestPermissionsAsync()).status as PushPermission,
   getExpoToken: async (projectId) => (await Notifications.getExpoPushTokenAsync({ projectId })).data,
@@ -58,15 +70,19 @@ export async function turnOnPush(client: PonsClient): Promise<PushSetup> {
   return enablePush(client, platform, easProjectId());
 }
 
-/** Turn pushes off for the active host (best effort). */
+/** Turn pushes off for the active host (best effort, never throws). */
 export async function turnOffPush(client: PonsClient): Promise<void> {
-  if (Platform.OS === "web") return;
+  if (Platform.OS === "web" || !pushAvailable()) return;
   const projectId = easProjectId();
   if (!projectId) return;
-  const { status } = await Notifications.getPermissionsAsync();
-  if (status !== "granted") return;
-  const token = (await Notifications.getExpoPushTokenAsync({ projectId })).data;
-  await client.pushUnregister(token);
+  try {
+    const { status } = await Notifications.getPermissionsAsync();
+    if (status !== "granted") return;
+    const token = (await Notifications.getExpoPushTokenAsync({ projectId })).data;
+    await client.pushUnregister(token);
+  } catch {
+    // No token or the host is unreachable: nothing to unregister from here.
+  }
 }
 
 /** Open what a tapped push is about. Returns the unsubscribe. */

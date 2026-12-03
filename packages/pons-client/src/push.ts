@@ -11,6 +11,11 @@ export interface PushPlatform {
   /** Real device? (Simulators can't get push tokens.) */
   isDevice: boolean;
   os: string;
+  /**
+   * False when this build can't receive pushes at all (a free Apple ID
+   * build has no push entitlement). Defaults to true.
+   */
+  supported?: boolean;
   getPermission(): Promise<PushPermission>;
   requestPermission(): Promise<PushPermission>;
   /** The Expo push token. Needs the EAS project id (owner setup). */
@@ -19,7 +24,7 @@ export interface PushPlatform {
 
 export type PushSetup =
   | { ok: true; device: PushDevice; expoToken: string }
-  | { ok: false; reason: "simulator" | "denied" | "no_project" | "token_failed" | "register_failed"; message: string };
+  | { ok: false; reason: "unsupported" | "simulator" | "denied" | "no_project" | "token_failed" | "register_failed"; message: string };
 
 /**
  * Ask for permission (only if not decided yet), get the Expo push token and
@@ -30,6 +35,13 @@ export async function enablePush(
   platform: PushPlatform,
   projectId: string | null | undefined,
 ): Promise<PushSetup> {
+  if (platform.supported === false) {
+    return {
+      ok: false,
+      reason: "unsupported",
+      message: "This build has no push notifications (installed with a free Apple ID). Everything else works.",
+    };
+  }
   if (!platform.isDevice) {
     return { ok: false, reason: "simulator", message: "Push notifications need a real phone, not a simulator." };
   }
@@ -37,7 +49,7 @@ export async function enablePush(
     return {
       ok: false,
       reason: "no_project",
-      message: "This build has no EAS project id, so it can't get a push token. See OWNER SETUP in apps/mobile/README.md (eas init).",
+      message: "This build has no EAS project id, so it can't get a push token. See the paid account install steps in apps/mobile/README.md (eas init).",
     };
   }
   let permission = await platform.getPermission();
