@@ -22,6 +22,39 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.3",
+    date: "2026-12-03",
+    items: [
+      {
+        title: "Work sized to the job",
+        text: "The main chat states a one-line plan first. Small jobs get one coder; medium ones add a reviewer; big ones split into problems with a tester, a reviewer and a second attempt if one fails. It picks the model and effort for each agent.",
+        anchor: "chat",
+      },
+      {
+        title: "Tasks in the sidebar",
+        text: "Click a project to open its chat. Tasks fold, and each problem is one row with what it's doing underneath (coder, tester, reviewer, attempt B, done).",
+        anchor: "projects",
+      },
+      {
+        title: "Chat · Issues · Files · Activity",
+        text: "Fewer tabs: Activity holds what landed (with undo) and estimated usage by model, task and lane. Fetch, push and the git account live in the remote chip's menu.",
+      },
+      {
+        title: "A composer like T3",
+        text: "Attach files with the paperclip, drag and drop or paste; type @ to mention a file; pick the model and reasoning effort; the send button turns into Stop while the chat works.",
+        anchor: "chat",
+      },
+      {
+        title: "Agent settings and git accounts",
+        text: "Settings choose which subscriptions agents may use, with models, effort and a soft cap. Each repo can push as its own git account, so work and personal repos don't mix.",
+      },
+      {
+        title: "Pons on your phone",
+        text: "Turn on remote access over Tailscale in Settings, then pair the Pons phone app with a QR code: chats, approvals, lanes, issues and push notifications. A cloud host you can deploy is in the repo too.",
+      },
+    ],
+  },
+  {
     version: "0.2.2",
     date: "2026-12-02",
     items: [
