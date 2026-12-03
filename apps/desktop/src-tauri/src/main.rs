@@ -538,6 +538,21 @@ async fn daemon_status() -> Reply {
     }
 }
 
+/// Remote access (Settings card): mode, the running daemon's listener and
+/// the URLs to give clients. Same as `pons remote status`.
+#[tauri::command]
+async fn remote_access_status() -> Reply {
+    json(pons_api::remote_access::status().await?)
+}
+
+/// Switch remote access to `off`, `tailscale` or `cloudflare` (127.0.0.1
+/// for Cloudflare Tunnel) and restart the background service if installed.
+/// Same as `pons daemon serve-remote`. Only on a confirmed click.
+#[tauri::command]
+async fn remote_access_set(mode: String) -> Reply {
+    blocking(move || pons_api::remote_access::set_mode(&mode)).await
+}
+
 /// The person using the app, as a Pons actor.
 #[tauri::command]
 fn whoami() -> String {
@@ -810,6 +825,8 @@ fn main() {
             cli_tools::cli_tools_install,
             cli_tools::daemon_service_install,
             cli_tools::daemon_service_restart,
+            remote_access_status,
+            remote_access_set,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Pons app");

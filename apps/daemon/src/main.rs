@@ -7,7 +7,9 @@
 //! - Watches each repo's main checkout and lanes and snapshots them shortly
 //!   after files change, so work is captured without anyone running `pons`.
 //! - Optionally serves the same protocol over authenticated HTTP for remote
-//!   clients (`--http`, or `listen` in `~/.pons/remote.toml`); see `remote`.
+//!   clients (`--http`, or `listen` / `tailscale` in `~/.pons/remote.toml`);
+//!   see `remote`. A listener that can't bind is retried in the background
+//!   and never stops the daemon.
 
 mod access;
 mod chat_events;
@@ -49,8 +51,8 @@ struct Args {
 pub(crate) struct Daemon {
     repos: Arc<Mutex<HashMap<PathBuf, RepoHandle>>>,
     debounce: Duration,
-    /// Where the HTTP listener is bound, if it's on.
-    http: Arc<Mutex<Option<String>>>,
+    /// The HTTP listener's state, if it's on.
+    remote: remote::Shared,
     /// Repos whose main chat this process is running turns for.
     chats: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -149,7 +151,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     let daemon = Daemon {
         repos: Arc::new(Mutex::new(HashMap::new())),
         debounce: Duration::from_millis(args.debounce_ms),
-        http: Arc::new(Mutex::new(None)),
+        remote: Arc::new(Mutex::new(None)),
         chats: Arc::new(Mutex::new(HashSet::new())),
     };
 
@@ -167,10 +169,22 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
             Default::default()
         }
     };
-    if let Some(listen) = args.http.clone().or(config.listen) {
-        let addr = remote::start(daemon.clone(), &listen, config.cf_access).await?;
-        *daemon.http.lock().expect("http address poisoned") = Some(addr.to_string());
-        log(&format!("remote: listening on http://{addr}"));
+    let target = match (args.http.clone(), config.tailscale, config.listen.clone()) {
+        (Some(listen), _, _) => Some(remote::Target::Addr(listen)),
+        (None, true, _) => Some(remote::Target::Tailscale {
+            port: config.tailscale_port(),
+        }),
+        (None, false, Some(listen)) => Some(remote::Target::Addr(listen)),
+        (None, false, None) => None,
+    };
+    if let Some(target) = target {
+        // Binds in the background and retries; never stops the daemon.
+        remote::start(
+            daemon.clone(),
+            target,
+            config.cf_access,
+            daemon.remote.clone(),
+        );
     }
 
     let notify_every = std::env::var("PONS_NOTIFY_INTERVAL_MS")
@@ -282,7 +296,14 @@ pub(crate) async fn handle(
             .map(|p| p.display().to_string())
             .collect();
         info["repos"] = serde_json::json!(repos);
-        info["http"] = serde_json::json!(*daemon.http.lock().expect("http address poisoned"));
+        let remote = daemon.remote.lock().expect("remote state poisoned").clone();
+        // `http`: the bound address while listening (kept for older clients).
+        let http = remote
+            .as_ref()
+            .filter(|r| r.state == "listening")
+            .and_then(|r| r.addrs.first().cloned());
+        info["http"] = serde_json::json!(http);
+        info["remote"] = serde_json::json!(remote);
         return Ok(info);
     }
     let root = pons_engine::find_root(&envelope.repo).map_err(|e| e.to_string())?;

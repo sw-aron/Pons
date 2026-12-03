@@ -50,7 +50,8 @@ use hyper_util::rt::TokioIo;
 use pons_api::{Envelope, Reply, Request};
 use pons_core::permissions::{Action, Decision, Principal};
 use pons_core::remote::{CfAccess, TokenRecord};
-use serde::Deserialize;
+use pons_core::tailscale;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -73,62 +74,288 @@ pub struct Remote {
     failures: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
-/// Bind the listener (so the caller can report the real port) and serve it
-/// in the background.
-pub async fn start(
-    daemon: Daemon,
-    listen: &str,
-    cf_access: Option<CfAccess>,
-) -> anyhow::Result<SocketAddr> {
-    let listener = TcpListener::bind(listen)
-        .await
-        .map_err(|e| anyhow::anyhow!("binding {listen}: {e}"))?;
-    let addr = listener.local_addr()?;
-    if !addr.ip().is_loopback() {
-        log(&format!(
-            "remote: WARNING: listening on non-loopback {addr}; anyone who can reach it can try tokens. Prefer 127.0.0.1 behind Cloudflare Tunnel."
-        ));
-    }
-    let access = cf_access
-        .map(Verifier::new)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!(e))?;
+/// Where to serve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A fixed address (`--http`, or `listen` in remote.toml).
+    Addr(String),
+    /// This machine's Tailscale addresses on this port, accepting only
+    /// tailnet peers and loopback.
+    Tailscale { port: u16 },
+}
+
+/// The listener's state, shared with `ping` so `pons remote status`,
+/// `pons daemon status` and the app can show it.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct State {
+    /// `listen` or `tailscale`.
+    pub mode: &'static str,
+    /// `starting`, `listening`, `waiting` (for Tailscale), `retrying` (the
+    /// bind failed) or `error` (bad config; not retried).
+    pub state: &'static str,
+    /// What went wrong, or what it's waiting for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Bound addresses, e.g. `127.0.0.1:7878`, `[fd7a:115c:a1e0::1]:7878`.
+    pub addrs: Vec<String>,
+    /// The URL to give clients: the MagicDNS one when known, else the IP one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magicdns_url: Option<String>,
+    /// Seconds until the next attempt while waiting or retrying.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_in_secs: Option<u64>,
+}
+
+pub type Shared = Arc<Mutex<Option<State>>>;
+
+/// Longest wait between bind attempts.
+const MAX_RETRY: Duration = Duration::from_secs(60);
+
+/// First wait between bind attempts (`$PONS_REMOTE_RETRY_MS` for tests).
+fn first_retry() -> Duration {
+    std::env::var("PONS_REMOTE_RETRY_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(1))
+}
+
+fn set_state(shared: &Shared, state: State) {
+    *shared.lock().expect("remote state poisoned") = Some(state);
+}
+
+/// Serve remote clients in the background. Never fails: a listener that
+/// can't bind yet (the address isn't up, Tailscale isn't running, the port
+/// is taken) is logged and retried with backoff, so ponsd keeps serving
+/// its socket whatever happens here.
+pub fn start(daemon: Daemon, target: Target, cf_access: Option<CfAccess>, shared: Shared) {
+    let mode = match target {
+        Target::Addr(_) => "listen",
+        Target::Tailscale { .. } => "tailscale",
+    };
+    let access = match cf_access.map(Verifier::new).transpose() {
+        Ok(access) => access,
+        Err(e) => {
+            // Fail closed: without a verifier, don't serve at all.
+            log(&format!(
+                "remote: not serving: Cloudflare Access config: {e}"
+            ));
+            set_state(
+                &shared,
+                State {
+                    mode,
+                    state: "error",
+                    detail: Some(format!("Cloudflare Access config: {e}")),
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+    };
     if let Some(v) = &access {
         log(&format!(
             "remote: Cloudflare Access assertions required (signing keys from {})",
             v.certs_url()
         ));
     }
+    set_state(
+        &shared,
+        State {
+            mode,
+            state: "starting",
+            ..Default::default()
+        },
+    );
     let remote = Arc::new(Remote {
         daemon,
         access,
         failures: Mutex::new(HashMap::new()),
     });
-    tokio::spawn(async move {
-        loop {
-            let (stream, peer) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(e) => {
-                    log(&format!("remote: accept failed: {e}"));
-                    continue;
-                }
-            };
-            let remote = remote.clone();
-            tokio::spawn(async move {
-                let service = service_fn(move |req| {
-                    let remote = remote.clone();
-                    async move { Ok::<_, Infallible>(remote.route(peer, req).await) }
-                });
-                if let Err(e) = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await
-                {
-                    log(&format!("remote: connection error: {e}"));
-                }
-            });
+    tokio::spawn(run(remote, target, shared));
+}
+
+/// Why a bind attempt didn't produce a listener.
+enum NotYet {
+    /// Tailscale isn't up (no address found).
+    Waiting(String),
+    /// Binding failed.
+    Bind(String),
+}
+
+/// Bound listeners and what to report about them.
+struct Bound {
+    listeners: Vec<TcpListener>,
+    state: State,
+}
+
+async fn bind_target(target: &Target) -> Result<Bound, NotYet> {
+    match target {
+        Target::Addr(listen) => {
+            let listener = TcpListener::bind(listen.as_str())
+                .await
+                .map_err(|e| NotYet::Bind(format!("binding {listen}: {e}")))?;
+            let addr = listener
+                .local_addr()
+                .map_err(|e| NotYet::Bind(e.to_string()))?;
+            let ip = addr.ip();
+            if ip.is_loopback() {
+                // The intended Cloudflare Tunnel setup; nothing to say.
+            } else if tailscale::is_tailscale_ip(ip) {
+                log(&format!(
+                    "remote: {addr} is a Tailscale address. `pons daemon serve-remote --tailscale` also waits for Tailscale to come up and accepts only tailnet peers."
+                ));
+            } else {
+                log(&format!(
+                    "remote: WARNING: listening on non-loopback {addr}; anyone who can reach it can try tokens. Prefer 127.0.0.1 behind Cloudflare Tunnel, or `pons daemon serve-remote --tailscale`."
+                ));
+            }
+            let url = Some(format!("http://{addr}"));
+            Ok(Bound {
+                listeners: vec![listener],
+                state: State {
+                    mode: "listen",
+                    state: "listening",
+                    addrs: vec![addr.to_string()],
+                    url: url.clone(),
+                    ip_url: url,
+                    ..Default::default()
+                },
+            })
         }
-    });
-    Ok(addr)
+        Target::Tailscale { port } => {
+            let port = *port;
+            let info = tokio::task::spawn_blocking(tailscale::discover)
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    NotYet::Waiting(
+                        "waiting for Tailscale (not running, signed out, or not installed)".into(),
+                    )
+                })?;
+            let mut listeners = Vec::new();
+            let mut addrs = Vec::new();
+            let mut errors = Vec::new();
+            for ip in info.addrs() {
+                let addr = SocketAddr::new(ip, port);
+                match TcpListener::bind(addr).await {
+                    Ok(l) => {
+                        addrs.push(l.local_addr().unwrap_or(addr).to_string());
+                        listeners.push(l);
+                    }
+                    Err(e) => errors.push(format!("binding {addr}: {e}")),
+                }
+            }
+            if listeners.is_empty() {
+                return Err(NotYet::Bind(errors.join("; ")));
+            }
+            for e in &errors {
+                log(&format!("remote: {e} (serving the other address)"));
+            }
+            let magicdns_url = info.magicdns_url(port);
+            let ip_url = info.ip_url(port);
+            log(&format!(
+                "remote: Tailscale mode: only tailnet peers and this machine may connect; device tokens are still required. Clients use {} (address from {}).",
+                magicdns_url.as_deref().or(ip_url.as_deref()).unwrap_or("?"),
+                info.source
+            ));
+            Ok(Bound {
+                listeners,
+                state: State {
+                    mode: "tailscale",
+                    state: "listening",
+                    addrs,
+                    url: magicdns_url.clone().or_else(|| ip_url.clone()),
+                    ip_url,
+                    magicdns_url,
+                    ..Default::default()
+                },
+            })
+        }
+    }
+}
+
+/// Bind (retrying until it works), then serve.
+async fn run(remote: Arc<Remote>, target: Target, shared: Shared) {
+    let mode = match target {
+        Target::Addr(_) => "listen",
+        Target::Tailscale { .. } => "tailscale",
+    };
+    let mut delay = first_retry();
+    let mut last = String::new();
+    let bound = loop {
+        let (state, detail) = match bind_target(&target).await {
+            Ok(bound) => break bound,
+            Err(NotYet::Waiting(why)) => ("waiting", why),
+            Err(NotYet::Bind(why)) => ("retrying", why),
+        };
+        // Say it once per new reason, not on every attempt.
+        if detail != last {
+            log(&format!(
+                "remote: {detail}; ponsd keeps running and retries in the background"
+            ));
+            last = detail.clone();
+        }
+        set_state(
+            &shared,
+            State {
+                mode,
+                state,
+                detail: Some(detail),
+                retry_in_secs: Some(delay.as_secs().max(1)),
+                ..Default::default()
+            },
+        );
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RETRY);
+    };
+    let tailnet_only = matches!(target, Target::Tailscale { .. });
+    for listener in bound.listeners {
+        if let Ok(addr) = listener.local_addr() {
+            log(&format!("remote: listening on http://{addr}"));
+        }
+        tokio::spawn(accept_loop(remote.clone(), listener, tailnet_only));
+    }
+    set_state(&shared, bound.state);
+}
+
+async fn accept_loop(remote: Arc<Remote>, listener: TcpListener, tailnet_only: bool) {
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                log(&format!("remote: accept failed: {e}"));
+                // e.g. out of file descriptors: don't spin.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        if tailnet_only && !tailscale::peer_allowed(peer.ip()) {
+            log(&format!(
+                "remote: refused {}: not a Tailscale peer",
+                peer.ip()
+            ));
+            drop(stream);
+            continue;
+        }
+        let remote = remote.clone();
+        tokio::spawn(async move {
+            let service = service_fn(move |req| {
+                let remote = remote.clone();
+                async move { Ok::<_, Infallible>(remote.route(peer, req).await) }
+            });
+            if let Err(e) = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                log(&format!("remote: connection error: {e}"));
+            }
+        });
+    }
 }
 
 fn full(status: StatusCode, content_type: &str, body: impl Into<Bytes>) -> HttpResponse {

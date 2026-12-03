@@ -4360,6 +4360,7 @@ dependencies = [
 name = "pons-core"
 version = "0.2.2"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

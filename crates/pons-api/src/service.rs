@@ -23,6 +23,11 @@ pub struct DaemonStatus {
     /// The running daemon's own executable, from the `version` handshake
     /// (None from daemons older than 0.2.2, or when it isn't running).
     pub running_binary: Option<PathBuf>,
+    /// Where the running daemon serves remote clients, once bound.
+    pub http: Option<String>,
+    /// The running daemon's remote listener (see
+    /// `remote_access::RemoteStatus::listener`), when remote access is on.
+    pub remote: Option<serde_json::Value>,
 }
 
 /// The running executable with symlinks resolved, so `/usr/local/bin/pons`
@@ -194,6 +199,8 @@ pub async fn status() -> DaemonStatus {
             running_binary: daemon.binary,
             service_file,
             binary,
+            http: daemon.info["http"].as_str().map(str::to_owned),
+            remote: Some(daemon.info["remote"].clone()).filter(|r| !r.is_null()),
         },
         None => DaemonStatus {
             running: false,
@@ -203,6 +210,8 @@ pub async fn status() -> DaemonStatus {
             service_file,
             binary,
             running_binary: None,
+            http: None,
+            remote: None,
         },
     }
 }
@@ -242,6 +251,12 @@ pub fn render_status(s: &DaemonStatus) -> String {
             "\n  note:    ponsd is v{v} but this pons is v{ours}; run `{}` to use the matching ponsd",
             crate::DAEMON_FIX_COMMAND
         ));
+    }
+    if s.running
+        && let Some(line) =
+            crate::remote_access::render_listener(s.remote.as_ref(), s.http.as_deref())
+    {
+        out.push_str(&format!("\n  remote:  {line}"));
     }
     if s.running {
         if s.repos.is_empty() {
