@@ -390,6 +390,25 @@ export interface FileList {
   commit_id: string;
   files: string[];
 }
+/** What `pons init` (and clone, create) returns. */
+export interface InitInfo {
+  root: string;
+  trunk: string;
+  lanes_dir: string;
+  cloned_from?: string;
+}
+/** The folder name `git clone` picks for a URL (`git@host:me/app.git` → `app`). Matches pons_api::clone_dir_name. */
+export function cloneDirName(url: string): string | null {
+  let t = url.trim().replace(/[/\\]+$/, "");
+  if (t.endsWith(".git")) t = t.slice(0, -4);
+  t = t.replace(/[/\\]+$/, "");
+  const name = t.split(/[/\\:]/).pop()?.trim() ?? "";
+  return name && name !== "." && name !== ".." ? name : null;
+}
+export function joinPath(dir: string, name: string): string {
+  return `${dir.replace(/\/+$/, "")}/${name}`;
+}
+
 export interface RepoEntry {
   path: string;
   name: string;
@@ -695,6 +714,15 @@ export const api = {
   repoAdd: (path: string) => call<RepoEntry>("repo_add", { path }),
   repoInit: (path: string) => call<unknown>("repo_init", { path }),
   repoRemove: (path: string) => call<boolean>("repo_remove", { path }),
+  /** `pons clone`: git clone into `dest` (the full path), start Pons, add it. */
+  repoClone: (url: string, dest: string) => call<InitInfo>("repo_clone", { url, dest }),
+  /** `pons create`: make the folder, git init, start Pons, add it. */
+  repoCreate: (path: string) => call<InitInfo>("repo_create", { path }),
+  /** Where new clones and repos go by default (~/Developer, else home). App UI, no MCP tool. */
+  defaultRepoDir: () => call<string>("default_repo_dir"),
+  /** The system folder picker; null when cancelled. App UI, no MCP tool. */
+  pickFolder: (start: string | null = null, title: string | null = null) =>
+    call<string | null>("pick_folder", { start, title }),
   daemon: () => call<DaemonStatus>("daemon_status"),
   assets: () => call<Asset[]>("assets"),
   reveal: (path: string) => call<void>("reveal", { path }),

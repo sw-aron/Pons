@@ -443,6 +443,21 @@ const files = [
   "src/config/parse.ts", "src/index.ts",
 ];
 
+// Repos added in the preview (clone, create, add existing), until reload.
+const addedRepos: { path: string; name: string; added_at: number }[] = [];
+const takenPaths = [REPO, NO_REMOTE, FORK, "/Users/you/Developer/demo"];
+
+function mockAddRepo(path: string, how: "add" | "new") {
+  const clean = path.trim().replace(/^~\//, "/Users/you/").replace(/\/+$/, "");
+  if (!clean) throw "pick a folder first";
+  const taken = takenPaths.includes(clean) || addedRepos.some((r) => r.path === clean);
+  if (how === "new" && taken) throw `${clean} already exists. Pick another folder or name.`;
+  if (how === "add" && taken) return addedRepos.find((r) => r.path === clean) ?? { path: clean, name: clean.split("/").pop()!, added_at: now };
+  const entry = { path: clean, name: clean.split("/").pop() || clean, added_at: Math.floor(Date.now() / 1000) };
+  addedRepos.push(entry);
+  return entry;
+}
+
 export async function mock(command: string, args: Record<string, unknown>): Promise<unknown> {
   await Promise.resolve();
   const req = (args.request ?? {}) as { method?: string; params?: Record<string, unknown> };
@@ -504,7 +519,33 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
         { path: REPO, name: "demo", added_at: now, remote: "origin", remote_url: "git@github.com:you/demo.git" },
         { path: NO_REMOTE, name: "flowform", added_at: now },
         { path: FORK, name: "demo", added_at: now, remote: "origin", remote_url: "git@github.com:you/demo.git" },
+        ...addedRepos,
       ];
+    case "default_repo_dir":
+      return "/Users/you/Developer";
+    case "pick_folder":
+      // No system picker in a browser: pretend the person chose a folder.
+      await sleep(150);
+      if (args.title === "Add Existing Repository") return "/Users/you/Developer/existing-app";
+      return args.start ? String(args.start) : "/Users/you/Developer";
+    case "repo_add":
+      return mockAddRepo(String(args.path ?? ""), "add");
+    case "repo_clone": {
+      const url = String(args.url ?? "").trim();
+      if (!url) throw "give the URL of a git repository to clone";
+      await sleep(900);
+      if (/private|secret/.test(url)) {
+        throw `couldn't sign in to clone ${url}. Set up git credentials (an SSH key or a credential helper) and try again.\ncould not read Username for 'https://github.com': terminal prompts disabled`;
+      }
+      if (/nope|missing/.test(url)) throw `git clone failed: repository '${url}' not found`;
+      const entry = mockAddRepo(String(args.dest ?? ""), "new");
+      return { root: entry.path, trunk: "main", lanes_dir: `~/.pons/lanes/${entry.name}`, cloned_from: url };
+    }
+    case "repo_create": {
+      await sleep(300);
+      const entry = mockAddRepo(String(args.path ?? ""), "new");
+      return { root: entry.path, trunk: "main", lanes_dir: `~/.pons/lanes/${entry.name}` };
+    }
     case "daemon_status":
       return { running: true, socket: "~/.pons/ponsd.sock", info: { version: "0.1.0", repos: [REPO] } };
     case "assets":

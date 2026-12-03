@@ -393,6 +393,8 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Operation | CLI | MCP tool |
 |---|---|---|
 | Initialize a repo | `pons init [path] [--lanes-dir]` | `pons_init` |
+| Clone a repo, start Pons, register it | `pons clone <url> [dest]` | `pons_clone` (`url`, `dest`) |
+| Make a folder, git init, start Pons, register it | `pons create <path>` | `pons_create` |
 | Create a lane | `pons lane new <name> -i <intent> [--issue <n>] [--actor] [--thread]` | `pons_lane_new` (`issue`) |
 | List lanes | `pons lanes` | `pons_lanes` |
 | Lane status | `pons status [lane]` | `pons_status` |
@@ -2135,10 +2137,39 @@ except text fields, which keep copy and paste.
 - A lane (its sidebar row or the lane view's title): Open, Show in Finder,
   and Remove lane… (asks first). This replaces the lane view's Reveal links.
 - Which projects are collapsed in the sidebar is remembered across launches
-  (localStorage), and the Projects header has a collapse-all/expand-all
-  toggle next to +.
+  (localStorage), and the sidebar's top row has a collapse-all/expand-all
+  toggle (shown with more than one project).
 - Every item is an existing MCP tool (`pons_repo_remove`, `pons_lane_rm`) or
   local UI, so the parity rule adds nothing.
+
+Sidebar search and Add menu (#85). The sidebar's top row (T3 Code-style,
+`apps/desktop/src/sidebarAdd.tsx`) replaces the "Projects +" header:
+- **Search** filters the sidebar as you type: a project whose name matches
+  shows with all its lanes; otherwise only its lanes whose intent or name
+  match are shown (every word must match, case-insensitive), collapsed
+  projects open while searching, and "No projects or lanes match" when
+  nothing does. Esc clears (a second Esc leaves the field); Cmd+K or Cmd+F
+  (Ctrl elsewhere) focuses it from anywhere.
+- The collapse-all toggle, then an **Add** button opening a dropdown (the
+  same custom menu as #77, anchored under the button) like GitHub Desktop's:
+  - **Clone Repository…**: URL and a parent folder (Choose… opens the system
+    folder picker; default `~/Developer` when it exists, else home). The repo
+    goes into `<folder>/<name from the URL>` (shown before cloning) via
+    `pons clone`: `git clone` with `GIT_TERMINAL_PROMPT=0` and ssh
+    `BatchMode`, so it never hangs on a password prompt; a destination that
+    exists and isn't empty is refused, a failed clone leaves no folder, and
+    sign-in failures say to set up git credentials. Then `pons init` and
+    registration, and the app opens the repo.
+  - **Create New Repository…**: name and parent folder → `pons create`
+    (make the folder, git init, start Pons, register).
+  - **Add Existing Repository…**: the folder picker → `pons repos add`; a
+    folder that isn't a Pons repo yet asks (confirmDialog) to start Pons
+    there (`pons init`). The full-page Add form stays for an empty project
+    list and as the fallback when no picker is available.
+- Errors show inline in the dialog. The folder picker (tauri-plugin-dialog,
+  called from Rust; no JS permission) and the default folder are app UI, not
+  repository actions, so they have no MCP tools; clone and create do
+  (`pons_clone`, `pons_create`).
 
 Open UI fixes are listed in
 `apps/desktop/FIXES.md`.
@@ -2407,3 +2438,4 @@ browser.
 | 2026-12-02 | Chat sessions (#69): `end` is a settle turn (land ready lanes, remove empty ones, handoff notes, a summary as its answer) followed by archiving to `sessions/<n>/`; `reset` stays as the hard version. A session's owned lanes are tracked from its own successful `pons_lane_new`/`pons_agent_start` calls, not provenance (the chat thread is shared across sessions and agent lanes carry the agent's thread). Fresh sessions get a briefing from Pons state prepended to the first prompt (it must stay in the resumed history; the system prompt is re-sent each turn). A context meter from the stream's per-message usage offers to end at 70%. Claude Code's `total_cost_usd` is labelled an estimated API-equivalent cost everywhere, and `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` are stripped from agent and chat processes unless `PONS_ALLOW_API_BILLING=1`, so a stray key can't turn subscription use into API charges. |
 | 2026-12-02 | Lane agent chats (#67): a follow-up message to a lane agent is a new agent run (kind `followup`) through the normal spawn path with `--resume <session>`, so cost, `agent log/stop`, notifications and main-chat events need nothing new; new Claude Code runs get `--session-id` so the session is known up front. The transcript is a separate store (`~/.pons/agents/chats/`) using the main chat's entry kinds and stream parser rather than generalizing `chat.rs` (kept additive while #68 reworks the main chat's process model), and it's brought up to date by whoever reads it plus a detached worker while messages queue, instead of a daemon runner. The chat is archived when its lane lands or is removed. Lane agents can't message agents at all, which rules out loops. |
 | 2026-12-02 | Repo listings (`pons repos list`, `pons_repos`, the app's sidebar) carry `remote` and `remote_url` (#84): the remote `.pons/config.toml` names, else `origin`, else the first git remote; both absent means the repo is local only. Computed per listing from git config (one `git config --get-regexp`, no network), never stored in `repos.toml`. The sidebar tags each project "remote" or "local" in faint gray, with the URL as the tooltip. |
+| 2026-12-02 | Clone and create (#85): `pons clone` and `pons create` are plain pons-api functions like `repo_add` (no repo exists yet for a `Request` envelope or the daemon), ending in the same in-process init and registration as `pons init`. Clones shell out to `git clone` (credentials, ssh config and protocols as the person's git has them) with prompts disabled, rather than cloning through jj-lib or gix. The CLI's default destination is `./<name>` like git; MCP's is beside the server's directory. |

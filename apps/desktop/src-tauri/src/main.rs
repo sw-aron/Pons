@@ -187,6 +187,53 @@ async fn repo_init(path: String) -> Reply {
     pons_api::dispatch(&expand(&path), Request::Init { lanes_dir: None }).await
 }
 
+/// `git clone`, start Pons there and add it to the list (`pons clone`).
+#[tauri::command]
+async fn repo_clone(url: String, dest: String) -> Reply {
+    pons_api::repo_clone(&url, &expand(&dest)).await
+}
+
+/// Make a folder, `git init`, start Pons there and add it (`pons create`).
+#[tauri::command]
+async fn repo_create(path: String) -> Reply {
+    pons_api::repo_create(&expand(&path)).await
+}
+
+/// Where new clones and repos go unless the person picks another folder:
+/// `~/Developer` when it exists (Xcode and GitHub Desktop use it), else home.
+#[tauri::command]
+fn default_repo_dir() -> String {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let developer = home.join("Developer");
+    let dir = if developer.is_dir() { developer } else { home };
+    dir.to_string_lossy().into_owned()
+}
+
+/// The system folder picker. `None` when the person cancels.
+#[tauri::command]
+async fn pick_folder(app: tauri::AppHandle, start: Option<String>, title: Option<String>) -> Reply {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file();
+    if let Some(start) = start.filter(|s| !s.is_empty()) {
+        dialog = dialog.set_directory(expand(&start));
+    }
+    if let Some(title) = title {
+        dialog = dialog.set_title(title);
+    }
+    dialog.pick_folder(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    match picked.map(|p| p.into_path()) {
+        Some(Ok(path)) => json(path.to_string_lossy()),
+        Some(Err(e)) => Err(e.to_string()),
+        None => Ok(Value::Null),
+    }
+}
+
 #[tauri::command]
 fn assets() -> Reply {
     json(pons_api::assets()?)
@@ -495,6 +542,7 @@ fn use_login_shell_path() {
 fn main() {
     use_login_shell_path();
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -522,6 +570,10 @@ fn main() {
             repo_add,
             repo_remove,
             repo_init,
+            repo_clone,
+            repo_create,
+            default_repo_dir,
+            pick_folder,
             assets,
             agents,
             agent_start,

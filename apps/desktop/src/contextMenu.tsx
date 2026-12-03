@@ -14,6 +14,8 @@ interface MenuRequest {
   x: number;
   y: number;
   items: MenuItem[];
+  /** Put the menu's right edge at x (a dropdown under a button on the right). */
+  alignRight?: boolean;
 }
 
 let showMenu: ((req: MenuRequest | null) => void) | null = null;
@@ -22,6 +24,12 @@ export function openContextMenu(e: ReactMouseEvent | MouseEvent, items: MenuItem
   e.preventDefault();
   e.stopPropagation();
   showMenu?.({ x: e.clientX, y: e.clientY, items });
+}
+
+/** A dropdown: the same menu, under a button (right edges lined up). */
+export function openMenuBelow(anchor: HTMLElement, items: MenuItem[]) {
+  const r = anchor.getBoundingClientRect();
+  showMenu?.({ x: r.right, y: r.bottom + 4, items, alignRight: true });
 }
 
 /** Text fields keep the native menu (copy, paste, spelling). */
@@ -76,7 +84,7 @@ export function ContextMenuHost() {
     const { width, height } = ref.current.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    let left = req.x;
+    let left = req.alignRight ? Math.max(EDGE, req.x - width) : req.x;
     let top = req.y;
     if (left + width > vw - EDGE) left = Math.max(EDGE, req.x - width);
     if (top + height > vh - EDGE) top = Math.max(EDGE, req.y - height);
