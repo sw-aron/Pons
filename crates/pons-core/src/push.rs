@@ -413,6 +413,7 @@ pub fn chat_approval_notification(
     let title = match category {
         "protected_paths" => format!("{who} wants to land protected files"),
         "secrets" => format!("{who} wants to land what look like secrets"),
+        "question" => format!("{who} has a question"),
         _ => format!("{who} wants to use {tool}"),
     };
     Notification {
@@ -421,7 +422,11 @@ pub fn chat_approval_notification(
         repo_name: repo_name.to_owned(),
         lane: lane.map(str::to_owned),
         title,
-        body: "Allow or deny it in Pons.".to_owned(),
+        body: if category == "question" {
+            "Answer it in Pons.".to_owned()
+        } else {
+            "Allow or deny it in Pons.".to_owned()
+        },
     }
 }
 
@@ -651,6 +656,26 @@ mod tests {
             None,
         );
         assert_eq!(a.title, "The chat wants to use pons_land");
+        // A question (#157): never the questions themselves.
+        let q = chat_approval_notification(
+            "/src/app",
+            "app",
+            "question",
+            "AskUserQuestion",
+            "chat",
+            None,
+        );
+        assert_eq!(q.title, "The chat has a question");
+        assert_eq!(q.body, "Answer it in Pons.");
+        let q = chat_approval_notification(
+            "/src/app",
+            "app",
+            "question",
+            "AskUserQuestion",
+            "agent",
+            Some("fix"),
+        );
+        assert_eq!(q.title, "The agent in fix has a question");
         assert!(chat_turn_notification("/src/app", "app", false, true).is_none());
         assert_eq!(
             chat_turn_notification("/src/app", "app", false, false)

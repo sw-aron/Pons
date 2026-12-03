@@ -202,7 +202,10 @@ fn claude_scope_settings(scope: &[String]) -> String {
                 .map(move |tool| format!("{tool}({glob})"))
         })
         .collect();
-    serde_json::json!({ "permissions": { "allow": allow } }).to_string()
+    // AskUserQuestion always goes to the permission prompt (the owner
+    // answers it in the agent's chat, #157).
+    serde_json::json!({ "permissions": { "allow": allow, "ask": [crate::chat::approvals::QUESTION_TOOL] } })
+        .to_string()
 }
 
 fn actor_for(agent: &str, model: Option<&str>) -> String {
