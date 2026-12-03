@@ -22,6 +22,16 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.5",
+    date: "2026-12-03",
+    items: [
+      {
+        title: "Easier Settings",
+        text: "Hover Settings in the sidebar to jump straight to a section. Inside Settings, a contents list stays beside you as you scroll, section titles are bigger and sit above their cards, and the cards stand out from the page.",
+      },
+    ],
+  },
+  {
     version: "0.2.4",
     date: "2026-12-03",
     items: [
