@@ -45,7 +45,17 @@ export function ChatTab({ repo, go }: { repo: string; go: Go }) {
             setGeneration((g) => g + 1);
           } catch (err) { setError(errorText(err)); }
         };
-        return <ChatHeader status={status} onReset={() => void reset()} />;
+        const stopBackground = async () => {
+          if (!(await confirmDialog(
+            "Stop the chat's background tasks? This closes its Claude Code process (a running turn stops too); the next message picks up the same conversation.",
+            "Stop background tasks",
+          ))) return;
+          setError(null);
+          try {
+            await api.chatStop(repo, false, true);
+          } catch (err) { setError(errorText(err)); }
+        };
+        return <ChatHeader status={status} onReset={() => void reset()} onStopBackground={() => void stopBackground()} />;
       }}
       empty={
         <div className="chat-empty">
@@ -62,7 +72,12 @@ export function ChatTab({ repo, go }: { repo: string; go: Go }) {
   );
 }
 
-function ChatHeader({ status, onReset }: { status: ChatStatus | null; onReset: () => void }) {
+function ChatHeader({ status, onReset, onStopBackground }: {
+  status: ChatStatus | null;
+  onReset: () => void;
+  onStopBackground: () => void;
+}) {
+  const background = status?.background_tasks ?? [];
   const parts: string[] = [];
   if (status?.model) parts.push(status.model);
   if (status?.turns) parts.push(`${status.turns} turn${status.turns === 1 ? "" : "s"}`);
@@ -82,6 +97,16 @@ function ChatHeader({ status, onReset }: { status: ChatStatus | null; onReset: (
           New session
         </button>
       </div>
+      {background.length > 0 && (
+        <div className="chat-column row">
+          <span className="grow faint small-text ellipsis"
+            title="Background tasks the chat started. They stop when the chat has been idle for 15 minutes or its process closes.">
+            {background.length === 1 ? "Background task" : `${background.length} background tasks`}:{" "}
+            {background.map((t) => t.description.trim() || t.id).join(" · ")}
+          </span>
+          <button className="btn ghost small" onClick={onStopBackground}>Stop</button>
+        </div>
+      )}
     </div>
   );
 }

@@ -3,6 +3,7 @@
 
 import type { PonsClient } from "./client";
 import type {
+  ChatBackgroundTask,
   AgentChatLog,
   AgentRun,
   ChatApproval,
@@ -74,6 +75,8 @@ interface ChatState {
   session: number;
   sessions: ChatSession[];
   cost: number;
+  /** The live process's background tasks (#163). */
+  background: ChatBackgroundTask[];
 }
 
 const DEFAULT_NOTIFY: NotifyKindSetting[] = [
@@ -105,7 +108,8 @@ export function createMockChats(ctx: Ctx): Extras {
   function chat(repo: string): ChatState {
     let c = chats.get(repo);
     if (c) return c;
-    c = { entries: [], seq: 0, turn: 0, running: null, queue: [], approvals: [], session: 2, sessions: [], cost: 0.84 };
+    c = { entries: [], seq: 0, turn: 0, running: null, queue: [], approvals: [], session: 2, sessions: [], cost: 0.84,
+      background: [{ id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 }] };
     const t = Date.now() - 3600_000;
     const name = repo.split("/").pop();
     c.sessions.push({
@@ -162,6 +166,7 @@ export function createMockChats(ctx: Ctx): Extras {
       context_tokens: 31_000,
       context_limit: 200_000,
       live: true,
+      background_tasks: c.background.map((t) => ({ ...t })),
       approvals: c.approvals.filter((a) => a.status === "pending").map((a) => ({ ...a })),
       session: c.session,
       session_turns: c.turn,
@@ -295,9 +300,13 @@ export function createMockChats(ctx: Ctx): Extras {
       startTurn(repo);
       return { id: e.seq, queued, status: status(repo) };
     },
-    async chatStop(repo, clearQueue = false) {
+    async chatStop(repo, clearQueue = false, background = false) {
       await delay(120);
       const c = chat(repo);
+      if (background && c.background.length) {
+        add(c, { kind: "notice", text: `stopped the chat's background tasks: ${c.background.map((t) => t.description).join("; ")}` });
+        c.background = [];
+      }
       if (c.running) {
         if (c.running.timer) clearTimeout(c.running.timer);
         add(c, {

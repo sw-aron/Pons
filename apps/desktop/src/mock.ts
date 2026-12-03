@@ -1242,6 +1242,10 @@ async function mockCliTools(command: string): Promise<unknown> {
 type MockChatEntry = Record<string, unknown> & { seq: number; ts: number; kind: string; turn?: number };
 const chatMock = {
   entries: [] as MockChatEntry[],
+  /** The live process's background tasks (#163). */
+  background: [
+    { id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 },
+  ],
   queue: [] as { id: number; text: string; from: string; source: string; at: number }[],
   running: null as null | { turn: number; started_at: number; timer: number | null },
   turns: 0,
@@ -1275,6 +1279,7 @@ function chatStatusMock() {
     last_seq: chatMock.entries.at(-1)?.seq ?? 0,
     context_tokens: chatMock.turns ? 38_000 + chatMock.turns * 3000 : null,
     context_limit: 200_000,
+    background_tasks: chatMock.background.map((t) => ({ ...t })),
     agent_started: chatMock.turns > 0 || !!chatMock.running,
     exit: exitMock[REPO] ?? null,
   };
@@ -1433,6 +1438,10 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
         if (r.timer) clearTimeout(r.timer);
         chatMock.running = null;
         chatPush({ kind: "turn_end", turn: r.turn, exit_code: 143, stopped: true, error: null, duration_ms: Date.now() - r.started_at, usage: { input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, cost_usd: 0.01, num_turns: null }, model: "claude-opus-5-5", result: null });
+      }
+      if (p.background && chatMock.background.length) {
+        chatPush({ kind: "notice", text: `stopped the chat's background tasks: ${chatMock.background.map((t) => t.description).join("; ")}` });
+        chatMock.background = [];
       }
       if (p.clear_queue && chatMock.queue.length) {
         chatPush({ kind: "notice", text: `dropped ${chatMock.queue.length} queued message(s)` });

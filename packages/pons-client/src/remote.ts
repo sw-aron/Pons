@@ -154,7 +154,11 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     },
     chatStatus: (repo) => request<ChatStatus>(repo, "chat_status"),
     chatSend: (repo, text) => request<ChatSent>(repo, "chat_send", { text, from: actor }),
-    chatStop: (repo, clearQueue = false) => request<ChatStatus>(repo, "chat_stop", clearQueue ? { clear_queue: true } : {}),
+    chatStop: (repo, clearQueue = false, background = false) =>
+      request<ChatStatus>(repo, "chat_stop", {
+        ...(clearQueue ? { clear_queue: true } : {}),
+        ...(background ? { background: true } : {}),
+      }),
     chatReset: (repo) => request<ChatStatus>(repo, "chat_reset"),
     chatEnd: (repo) => request<ChatEnded>(repo, "chat_end"),
     exitStatus: (repo) => request<ExitState | null>(repo, "exit_status"),

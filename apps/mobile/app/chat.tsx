@@ -48,6 +48,14 @@ export default function MainChat() {
     }
   };
 
+  const background = st?.background_tasks ?? [];
+  const stopBackground = async () => {
+    if (await confirm("Stop background tasks?", "This closes the chat's Claude Code process (a running turn stops too). Your next message picks up the same conversation.", "Stop")) {
+      chat.setStatus(await client.chatStop(repo, false, true));
+      await chat.refresh();
+    }
+  };
+
   const contextPct = st?.context_tokens && st.context_limit ? Math.round((100 * st.context_tokens) / st.context_limit) : null;
   return (
     <>
@@ -97,6 +105,19 @@ export default function MainChat() {
                 </Pressable>
               )}
             </View>
+            {background.length > 0 && (
+              <View style={[s.head, { borderBottomColor: t.border }]}>
+                <Text style={{ color: t.text3, fontSize: 12, flex: 1, marginRight: space.sm }} numberOfLines={2}>
+                  {background.length === 1 ? "Background task" : `${background.length} background tasks`}:{" "}
+                  {background.map((b) => b.description.trim() || b.id).join(" · ")}
+                </Text>
+                {canWrite(me, demo) && (
+                  <Pressable onPress={() => void stopBackground()} hitSlop={8}>
+                    <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>Stop</Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
             </>
           ) : null
         }
