@@ -515,6 +515,7 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_remote_status",
     "pons_remote_can",
     "pons_chat_log",
+    "pons_chat_open",
     "pons_chat_status",
     "pons_chat_sessions",
     "pons_chat_show",

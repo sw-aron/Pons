@@ -6,7 +6,7 @@ import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { ChatView } from "../components/Chat";
-import { Dot, ErrorBox, HeaderAction, Spinner } from "../components/ui";
+import { Dot, ErrorBox, headerAction, Spinner } from "../components/ui";
 import { useFollowChat } from "../lib/chat";
 import { confirm } from "../lib/confirm";
 import { usePoll } from "../lib/hooks";
@@ -59,9 +59,7 @@ export default function AgentChat() {
       <Stack.Screen
         options={{
           title: lane,
-          headerRight: () => (
-            <HeaderAction label="Review" onPress={() => router.push({ pathname: "/lane", params: { repo, lane } })} />
-          ),
+          ...headerAction(t, "Review", () => router.push({ pathname: "/lane", params: { repo, lane } })),
         }}
       />
       {st && (

@@ -412,6 +412,11 @@ pub struct ChatStatus {
     /// Approvals waiting for a person's answer.
     #[serde(default)]
     pub approvals: Vec<approvals::Approval>,
+    /// Whether the agent has run in the current session (#128): false for a
+    /// session that was only opened (`chat_open`), until its first message
+    /// starts Claude Code.
+    #[serde(default)]
+    pub agent_started: bool,
 }
 
 /// A chat session, archived or current (`pons chat sessions`).
@@ -481,6 +486,15 @@ pub struct ChatSent {
 /// `pons chat log`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatLog {
+    pub entries: Vec<ChatEntry>,
+    pub status: ChatStatus,
+}
+
+/// `pons chat open` (#128): the chat's current session, ready for a message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatOpened {
+    /// Whether this call created the chat's storage and first session.
+    pub created: bool,
     pub entries: Vec<ChatEntry>,
     pub status: ChatStatus,
 }
@@ -687,6 +701,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         context_limit: context_limit(state),
         live: state.live.is_some(),
         approvals: approvals::pending(state),
+        agent_started: state.session_started || state.running.is_some(),
     }
 }
 
@@ -705,6 +720,29 @@ fn context_limit(state: &ChatState) -> u64 {
 /// The chat's state now.
 pub fn status(root: &Path) -> ChatStatus {
     status_of(&read_state(&chat_dir(root), root))
+}
+
+/// Open the main chat (#128): make sure its storage and current session
+/// exist, so a client can show the session with a composer ready to type,
+/// and return the session's last `limit` entries (default 200). Idempotent.
+///
+/// Opening never starts the agent: Claude Code only runs when a message is
+/// queued ([`send`]), so opening a chat costs nothing. The rule lives here
+/// so every client (desktop, phone, CLI, MCP) gets it.
+pub fn open(root: &Path, limit: Option<usize>) -> Result<ChatOpened, String> {
+    let created = !chat_dir(root).join("chat.json").exists();
+    update(root, |chat| {
+        if chat.state.session_started_at == 0 {
+            chat.state.session_started_at = now_ms();
+        }
+        Ok(())
+    })?;
+    let log = log(root, None, limit, None);
+    Ok(ChatOpened {
+        created,
+        entries: log.entries,
+        status: log.status,
+    })
 }
 
 /// Queue a message (or a Pons event). A runner must then be started (see

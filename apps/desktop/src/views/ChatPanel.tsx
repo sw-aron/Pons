@@ -1,6 +1,6 @@
 // The chat panel shared by the repo's main chat (ChatTab, #66) and lane
 // agent chats (the lane view, #67): a transcript of `ChatEntry`s that loads
-// with `log {limit}` and follows with `log {since, waitMs}` long-polls, and a
+// with `log {limit}` (or `open`) and follows with `log {since, waitMs}` long-polls, and a
 // composer that sends (queued while a turn runs) and stops.
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -21,6 +21,8 @@ type ResultEntry = Extract<ChatEntry, { kind: "tool_result" }>;
 /** Where a chat panel's transcript comes from and goes to. */
 export interface ChatSource<S extends ChatStatus = ChatStatus> {
   log: (opts: { since?: number; limit?: number; waitMs?: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
+  /** The first load, when opening also makes the session (the main chat's `chat_open`, #128). */
+  open?: (opts: { limit: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
   send: (text: string, extras: SendExtras) => Promise<{ status: S }>;
   /** Stop the running turn; `clearQueue` also drops queued messages. */
   stop: (clearQueue: boolean) => Promise<S | void>;
@@ -92,7 +94,8 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     void (async () => {
       while (!cancelled) {
         try {
-          const first = await sourceRef.current.log({ limit: HISTORY });
+          const src = sourceRef.current;
+          const first = await (src.open ? src.open({ limit: HISTORY }) : src.log({ limit: HISTORY }));
           if (cancelled) return;
           setEntries([]);
           add(first.entries);

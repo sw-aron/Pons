@@ -3,7 +3,7 @@ import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Screen } from "../components/Screen";
-import { Card, Chip, Empty, ErrorBox, HeaderAction, Row, Spinner } from "../components/ui";
+import { Card, Chip, Empty, ErrorBox, headerAction, Row, Spinner } from "../components/ui";
 import { aboutRepo, usePoll } from "../lib/hooks";
 import { canWrite, useClient, useSession } from "../lib/session";
 import { space, useTheme } from "../lib/theme";
@@ -22,12 +22,9 @@ export default function Issues() {
     <Screen onRefresh={reload}>
       <Stack.Screen
         options={{
-          headerRight:
-            write || canWrite(me, demo)
-              ? () => (
-                  <HeaderAction label="New" onPress={() => router.push({ pathname: "/issue-new", params: { repo } })} />
-                )
-              : undefined,
+          ...(write || canWrite(me, demo)
+            ? headerAction(t, "New", () => router.push({ pathname: "/issue-new", params: { repo } }), { primary: true, a11y: "New issue" })
+            : {}),
         }}
       />
       <View style={s.tabs}>

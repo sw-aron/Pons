@@ -22,6 +22,7 @@ type Extras = Pick<
   | "agentChatLog"
   | "agentSend"
   | "chatLog"
+  | "chatOpen"
   | "chatStatus"
   | "chatSend"
   | "chatStop"
@@ -161,6 +162,7 @@ export function createMockChats(ctx: Ctx): Extras {
       session: c.session,
       session_turns: c.turn,
       session_cost_usd: c.cost,
+      agent_started: c.turn > 0 || !!c.running,
     };
   }
 
@@ -259,6 +261,12 @@ export function createMockChats(ctx: Ctx): Extras {
       let entries = c.entries.filter((e) => e.seq > since);
       if (opts.limit) entries = entries.slice(-opts.limit);
       return { entries: entries.map((e) => ({ ...e })), status: status(repo) };
+    },
+    async chatOpen(repo, opts = {}) {
+      await delay(100);
+      const c = chat(repo);
+      const entries = opts.limit ? c.entries.slice(-opts.limit) : c.entries;
+      return { created: false, entries: entries.map((e) => ({ ...e })), status: status(repo) };
     },
     async chatStatus(repo) {
       await delay(60);
