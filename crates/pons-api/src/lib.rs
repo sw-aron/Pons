@@ -503,6 +503,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<u64>,
     },
+    /// Choose the main chat's approval mode (#144): `ask`, `auto`, `full`,
+    /// or `default` to follow the agent settings. It also applies to the
+    /// repo's lane agents. Only a person (the owner, remotely) may; refused
+    /// for agent actors. Returns the chat's status.
+    ChatMode {
+        mode: String,
+        /// Who changes it, `human:<name>`; defaults to the local user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -539,6 +549,7 @@ impl Request {
                 | Request::ChatRun { .. }
                 | Request::ChatRunStop { .. }
                 | Request::ChatRunOutput { .. }
+                | Request::ChatMode { .. }
         )
     }
 }
@@ -648,6 +659,13 @@ pub fn execute_chat(
             id,
             offset,
         )?),
+        Request::ChatMode { mode, by } => {
+            let mode = match mode.trim() {
+                "default" | "" => None,
+                m => Some(m.parse::<chat::ApprovalMode>()?),
+            };
+            json(&chat::set_approval_mode(root, mode, by.as_deref())?)
+        }
         other => Err(format!("not a chat request: {other:?}")),
     }
 }
@@ -757,7 +775,9 @@ impl Request {
             | Request::Account { .. }
             | Request::LaneClone { .. }
             // The deploy command runs on the host: a setting, like authority.
-            | Request::Deploy { .. } => Action::Settings,
+            | Request::Deploy { .. }
+            // How much the chat and agents may do unasked: the owner's.
+            | Request::ChatMode { .. } => Action::Settings,
             Request::Land { .. }
             | Request::Unland { .. }
             | Request::CheckPrepare { .. }
@@ -854,7 +874,8 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ExitStatus
         | Request::ChatRun { .. }
         | Request::ChatRunStop { .. }
-        | Request::ChatRunOutput { .. }) => {
+        | Request::ChatRunOutput { .. }
+        | Request::ChatMode { .. }) => {
             execute_chat(repo.root(), request, &chat::ensure_local_runner)
         }
         Request::ChatBriefing => json(chat::briefing(repo).await?),

@@ -18,10 +18,11 @@
 // which file each token means.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, errorText, inTauri, type AttachmentInput, type ChatStatus, type SendExtras } from "../api";
+import { api, errorText, inTauri, type ApprovalMode, type AttachmentInput, type ChatStatus, type SendExtras } from "../api";
 import { Spinner } from "../ui";
 import { ModelPicker, type ModelChoice } from "./ModelPicker";
 import { insertTokens, removeAttachmentToken, renumber, syncAttachmentTokens } from "../../../../packages/pons-client/src/attachmentRefs";
+import { ApprovalModePicker } from "./ApprovalMode";
 
 /** The most one attachment may be (the backend checks too). */
 export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
@@ -54,10 +55,19 @@ export interface ComposerProps {
   onRun?: (command: string) => Promise<boolean>;
   /** Where `!` commands run, shown while typing one. */
   runDir?: string | null;
+  /** The approval mode chip (#144; the main chat only). */
+  mode?: ApprovalModeProps | null;
+}
+
+export interface ApprovalModeProps {
+  mode: ApprovalMode;
+  chosen: ApprovalMode | null;
+  fallback: ApprovalMode;
+  onChange: (mode: ApprovalMode | "default") => Promise<void>;
 }
 
 export function Composer(props: ComposerProps) {
-  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop, onRun, runDir } = props;
+  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop, onRun, runDir, mode } = props;
   const [text, setText] = useState(() => readDraft(draftKey));
   const [files, setFiles] = useState<Pending[]>([]);
   const [choice, setChoice] = useState<ModelChoice>({ model: null, effort: null });
@@ -347,6 +357,7 @@ export function Composer(props: ComposerProps) {
         {running && canClearQueue && status && status.queued > 0 && (
           <button type="button" className="btn ghost small" onClick={() => onStop(true)}>Stop and drop queue</button>
         )}
+        {mode && <ApprovalModePicker {...mode} />}
         <ModelPicker model={model} effort={effort}
           onChange={(c) => setChoice((prev) => ({
             model: c.model !== undefined ? c.model : prev.model,

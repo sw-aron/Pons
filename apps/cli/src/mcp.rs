@@ -248,6 +248,14 @@ pub struct ChatRunOutputArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatModeArgs {
+    /// "ask", "auto", "full" or "default" (follow the agent settings). Omit to read the current mode.
+    pub mode: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatAnswerArgs {
     /// The approval's id (from pons_chat_approvals or the transcript).
     pub id: u64,
@@ -2848,6 +2856,41 @@ refused for the main chat and agents."
     }
 
     #[tool(
+        description = "The main chat's approval mode, which also applies to the repo's lane agents (#144): ask (anything \
+the rules don't allow asks a person), auto (Claude Code's auto mode: safe actions run, risky ones become approval cards), \
+full (nothing asks), or default (follow approval_mode in the agent settings). Landing protected paths and secrets always \
+ask. Without mode, returns the chat status (approval_mode, approval_mode_chosen). Changing it is the OWNER's: only for \
+apps acting on a human's click; refused for the main chat and agents."
+    )]
+    async fn pons_chat_mode(
+        &self,
+        Parameters(args): Parameters<ChatModeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(mode) = args.mode.filter(|m| !m.trim().is_empty()) else {
+            return self.run(args.repo, Request::ChatStatus).await;
+        };
+        if Self::refuse_in_runs("pons_chat_mode").is_some()
+            || pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode").is_err()
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "pons_chat_mode isn't available to the main chat or agents; the owner chooses the approval mode",
+            )]));
+        }
+        let mode = mode.trim().to_lowercase();
+        if !["ask", "auto", "full", "default"].contains(&mode.as_str()) {
+            return Err(McpError::invalid_params(
+                format!("mode must be ask, auto, full or default, not {mode:?}"),
+                None,
+            ));
+        }
+        // The server's own identity wins (an agent harness sets it).
+        let by = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        self.run(args.repo, Request::ChatMode { mode, by }).await
+    }
+
+    #[tool(
         description = "Claude Code's permission prompt for Pons chat turns and lane agents (--permission-prompt-tool); \
 not for calling directly. Applies the Pons policy and, when it says ask, waits for a person's answer in the chat."
     )]
@@ -4146,6 +4189,12 @@ Validated before it's written; returns the settings in effect."
         &self,
         Parameters(args): Parameters<AgentConfigSetArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if pons_core::agent_settings::is_owner_only_key(&args.key)
+            && let Err(e) =
+                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(e)]));
+        }
         let repo = args.here.unwrap_or(false).then(|| self.repo(args.repo));
         Self::reply(pons_api::agent_config_set(
             repo.as_deref(),
@@ -4162,6 +4211,12 @@ presets.<name> removes a preset."
         &self,
         Parameters(args): Parameters<AgentConfigUnsetArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if pons_core::agent_settings::is_owner_only_key(&args.key)
+            && let Err(e) =
+                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(e)]));
+        }
         let repo = args.here.unwrap_or(false).then(|| self.repo(args.repo));
         Self::reply(pons_api::agent_config_unset(repo.as_deref(), &args.key))
     }

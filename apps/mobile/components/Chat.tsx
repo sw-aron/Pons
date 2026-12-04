@@ -10,6 +10,7 @@
 // (#156), kept in step with the chips like on the desktop. Sent messages
 // show their tokens in the accent color with the attachments' names below.
 import {
+  waitingMessages,
   insertTokens,
   removeAttachmentToken,
   splitAttachmentTokens,
@@ -396,6 +397,10 @@ export function ChatView(p: ChatViewProps) {
         }
       : undefined,
   }), [p.onRun]);
+  // Queued only behind a running turn; otherwise a message is starting one
+  // and shows as a normal bubble with a quiet "starting…" (#144).
+  const waiting = useMemo(() => waitingMessages(p.status), [p.status]);
+  const starting = useMemo(() => new Set(waiting.starting), [waiting]);
 
   // Ready to type: once the status is in, focus an empty session's composer (once).
   const loaded = !!p.status;
@@ -544,6 +549,7 @@ export function ChatView(p: ChatViewProps) {
                 </Text>
               ))}
             </View>
+            {starting.has(Number(item.key)) && <Text style={[s.meta, s.starting, { color: t.text3 }]}>starting…</Text>}
           </View>
         );
       }
@@ -588,7 +594,7 @@ export function ChatView(p: ChatViewProps) {
     }
   };
 
-  const queue = p.status?.queue ?? [];
+  const queue = (p.status?.queue ?? []).filter((q) => waiting.queued.includes(q.id));
   return (
     <KeyboardAvoidingView style={[s.fill, { backgroundColor: t.bg }]} behavior={Platform.OS === "ios" ? "padding" : undefined} keyboardVerticalOffset={90}>
       <FlatList
@@ -691,7 +697,8 @@ export function ChatView(p: ChatViewProps) {
 const s = StyleSheet.create({
   fill: { flex: 1 },
   content: { padding: space.lg, gap: space.md, paddingBottom: space.xl },
-  userRow: { flexDirection: "row", justifyContent: "flex-end" },
+  userRow: { flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap" },
+  starting: { width: "100%", textAlign: "right", marginTop: 2 },
   bubble: { maxWidth: "88%", borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingVertical: space.sm, gap: 2 },
   userText: { fontSize: 15, lineHeight: 21 },
   assistant: { paddingRight: space.lg },

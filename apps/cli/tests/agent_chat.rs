@@ -244,7 +244,8 @@ fn follow_up_resumes_the_same_session_in_the_same_lane() {
         "{second:?}"
     );
     assert!(after(&second, "--session-id").is_none());
-    assert_eq!(after(&second, "--permission-mode"), Some("acceptEdits"));
+    // Auto is the default approval mode (#144).
+    assert_eq!(after(&second, "--permission-mode"), Some("auto"));
     assert!(second.contains(&"stream-json".to_owned()));
     assert_eq!(env.file("prompt-1.txt"), "also add a test");
     assert_eq!(env.file("cwd-0.txt"), env.file("cwd-1.txt"));

@@ -55,6 +55,7 @@ use serde_json::{Value, json};
 
 use crate::agents::{self, parse_usage, pid_alive};
 pub use attachments::{AttachmentInput, ChatAttachment};
+pub use pons_core::agent_settings::ApprovalMode;
 
 pub mod approvals;
 pub mod attachments;
@@ -71,9 +72,10 @@ pub const CHAT_AGENT: &str = "main-chat";
 /// it never mixes with a real lane's runs.
 pub const CHAT_LANE: &str = "(main chat)";
 /// MCP tools the chat must not call on itself (messaging, stopping or
-/// resetting itself would loop), plus approvals, queued exits (and the
-/// deploy command they run) and `!` commands, which are a person's.
-pub const SELF_TOOLS: [&str; 13] = [
+/// resetting itself would loop), plus approvals, the approval mode, queued
+/// exits (and the deploy command they run) and `!` commands, which are a
+/// person's.
+pub const SELF_TOOLS: [&str; 14] = [
     "pons_chat_send",
     "pons_chat_stop",
     "pons_chat_reset",
@@ -81,6 +83,7 @@ pub const SELF_TOOLS: [&str; 13] = [
     "pons_chat_delete",
     "pons_approve",
     "pons_chat_answer",
+    "pons_chat_mode",
     "pons_permission_prompt",
     "pons_exit_queue",
     "pons_exit_cancel",
@@ -268,6 +271,10 @@ pub struct ChatState {
     /// Tools a person allowed for good for each lane's agents.
     #[serde(default)]
     pub lane_always: std::collections::BTreeMap<String, Vec<String>>,
+    /// The approval mode the owner chose for this chat and its lane agents
+    /// (#144); `None` follows the default in the agent settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<ApprovalMode>,
 }
 
 impl ChatState {
@@ -476,6 +483,13 @@ pub struct ChatStatus {
     /// `!` commands still running (#147).
     #[serde(default)]
     pub shells: Vec<shell::ShellCommand>,
+    /// The approval mode turns and the repo's lane agents run in (#144):
+    /// the chat's own choice, else the default from the agent settings.
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
+    /// The chat's own choice (`None`: it follows the default).
+    #[serde(default)]
+    pub approval_mode_chosen: Option<ApprovalMode>,
 }
 
 /// A chat session, archived or current (`pons chat sessions`).
@@ -779,6 +793,78 @@ fn status_of(state: &ChatState) -> ChatStatus {
         agent_started: state.session_started || state.running.is_some(),
         exit: crate::exit::status(Path::new(&state.repo)),
         shells: shell::running(&chat_dir(Path::new(&state.repo))),
+        approval_mode: effective_approval_mode(state),
+        approval_mode_chosen: state.approval_mode,
+    }
+}
+
+/// The default approval mode from the global agent settings (#144); Auto
+/// when they can't be read.
+pub fn default_approval_mode() -> ApprovalMode {
+    pons_core::agent_settings::load(None)
+        .map(|s| s.approval_mode)
+        .unwrap_or_default()
+}
+
+fn effective_approval_mode(state: &ChatState) -> ApprovalMode {
+    state.approval_mode.unwrap_or_else(default_approval_mode)
+}
+
+/// The approval mode the repo's chat turns and lane agents run in now.
+pub fn approval_mode(root: &Path) -> ApprovalMode {
+    effective_approval_mode(&read_state(&chat_dir(root), root))
+}
+
+/// Choose the chat's approval mode (`None`: follow the default). Only a
+/// person may: refused for agent actors, so neither the chat nor its agents
+/// can loosen their own approvals (#144). Applies from the next message (a
+/// live process restarts with it once idle) and to lane agents started
+/// from then on.
+pub fn set_approval_mode(
+    root: &Path,
+    mode: Option<ApprovalMode>,
+    by: Option<&str>,
+) -> Result<ChatStatus, String> {
+    let by = by.map(str::to_owned).unwrap_or_else(|| {
+        pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
+    });
+    let actor: pons_core::Actor = by.parse().map_err(|e: pons_core::ParseError| e.0)?;
+    if actor.kind != pons_core::ActorKind::Human {
+        return Err(format!(
+            "only a person can change the approval mode, not {by} (the chat and agents can't loosen their own approvals)"
+        ));
+    }
+    let (status, _) = update(root, |chat| {
+        let before = effective_approval_mode(&chat.state);
+        chat.state.approval_mode = mode;
+        let after = effective_approval_mode(&chat.state);
+        if before != after || mode.is_none() {
+            let how = match mode {
+                Some(m) => approval_mode_label(m).to_owned(),
+                None => format!("the default ({})", approval_mode_label(after)),
+            };
+            chat.push(
+                None,
+                None,
+                ChatEntryKind::Notice {
+                    text: format!(
+                        "approval mode: {how}, set by {} (applies from the next message)",
+                        actor.name
+                    ),
+                },
+            );
+        }
+        Ok(status_of(&chat.state))
+    })?;
+    Ok(status)
+}
+
+/// How people see a mode.
+pub fn approval_mode_label(mode: ApprovalMode) -> &'static str {
+    match mode {
+        ApprovalMode::Ask => "Ask",
+        ApprovalMode::Auto => "Auto",
+        ApprovalMode::Full => "Full access",
     }
 }
 
@@ -862,7 +948,8 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
             ),
         };
         let id = chat.push(None, None, entry);
-        let queued = chat.state.running.is_some() || !chat.state.queue.is_empty();
+        // Queued only behind a running turn; otherwise it starts one (#144).
+        let queued = chat.state.running.is_some();
         let context = shell::context_in(&chat.dir);
         chat.state.queue.push(QueuedMessage {
             id,
@@ -1658,7 +1745,8 @@ fn start_turn(
             first_line: 0,
             stop_at: None,
         };
-        match spawn_turn(root, &chat.dir, &turn, &prompt) {
+        let mode = effective_approval_mode(&chat.state);
+        match spawn_turn(root, &chat.dir, &turn, &prompt, mode) {
             Ok(pid) => turn.pid = pid,
             Err(e) => {
                 let _ = std::fs::write(turn_file(&chat.dir, n, "exit"), "127\n");
@@ -1761,8 +1849,10 @@ fn rule_path(dir: &Path) -> String {
 /// checkout and the chat's self-tools are denied outright (so allow rules in
 /// the user's own settings can't re-enable them); everything else (Bash,
 /// web, other Pons tools) goes to the permission prompt tool, which asks a
-/// person.
-pub(crate) fn claude_settings(root: &Path, lanes: &Path) -> Value {
+/// person. In Auto mode Claude Code's classifier decides those first and
+/// asks only about risky ones; in Full access nothing asks, but the deny
+/// rules still hold (#144).
+pub(crate) fn claude_settings(root: &Path, lanes: &Path, mode: ApprovalMode) -> Value {
     let mut allow: Vec<String> = ["Read", "Glob", "Grep", "LS", "TodoWrite"]
         .map(str::to_owned)
         .to_vec();
@@ -1787,9 +1877,12 @@ pub(crate) fn claude_settings(root: &Path, lanes: &Path) -> Value {
             deny.push(format!("{tool}({})", rule_path(root)));
         }
     }
+    // Pons's own state (the approval mode, chats' approvals, permissions)
+    // is never the chat's to edit, in any mode.
+    deny.extend(approvals::pons_state_denies());
     json!({
         "permissions": {
-            "defaultMode": "default",
+            "defaultMode": mode.claude_permission_mode(),
             "allow": allow,
             "deny": deny,
             "additionalDirectories": [lanes],
@@ -1807,7 +1900,7 @@ pub(crate) fn mcp_config(root: &Path, model: Option<&str>) -> Value {
 }
 
 /// The `claude` arguments for a turn (the prompt goes on stdin).
-pub(crate) fn claude_args(root: &Path, turn: &RunningTurn) -> Vec<String> {
+pub(crate) fn claude_args(root: &Path, turn: &RunningTurn, mode: ApprovalMode) -> Vec<String> {
     let lanes = lanes_dir(root);
     let prompt = PROMPT
         .replace("{{repo}}", &root_string(root))
@@ -1825,7 +1918,7 @@ pub(crate) fn claude_args(root: &Path, turn: &RunningTurn) -> Vec<String> {
         "stream-json",
         "--verbose",
         "--permission-mode",
-        "default",
+        mode.claude_permission_mode(),
         "--permission-prompt-tool",
         approvals::PROMPT_TOOL,
     ]
@@ -1835,7 +1928,7 @@ pub(crate) fn claude_args(root: &Path, turn: &RunningTurn) -> Vec<String> {
         args.extend(["--input-format", "stream-json", "--replay-user-messages"].map(str::to_owned));
     }
     args.push("--settings".into());
-    args.push(claude_settings(root, &lanes).to_string());
+    args.push(claude_settings(root, &lanes, mode).to_string());
     args.push("--append-system-prompt".into());
     args.push(prompt);
     // The chat's own model and effort win (#104); otherwise the orchestrator
@@ -1870,7 +1963,13 @@ pub(crate) fn claude_program() -> std::ffi::OsString {
 /// Start `claude` (or `$PONS_CLAUDE`) for a turn in the background, writing
 /// to the turn's log.
 /// Returns the wrapper's pid (its own process group).
-fn spawn_turn(root: &Path, dir: &Path, turn: &RunningTurn, prompt: &str) -> Result<u32, String> {
+fn spawn_turn(
+    root: &Path,
+    dir: &Path,
+    turn: &RunningTurn,
+    prompt: &str,
+    mode: ApprovalMode,
+) -> Result<u32, String> {
     let n = turn.turn;
     let log = turn_file(dir, n, "log");
     let exit = turn_file(dir, n, "exit");
@@ -1888,7 +1987,7 @@ fn spawn_turn(root: &Path, dir: &Path, turn: &RunningTurn, prompt: &str) -> Resu
         )
         .arg("sh")
         .arg(claude_program())
-        .args(claude_args(root, turn))
+        .args(claude_args(root, turn, mode))
         .current_dir(root)
         .env("PONS_CHAT_PROMPT", &prompt_file)
         .env("PONS_AGENT_EXIT", &exit)
@@ -2927,7 +3026,11 @@ warning: something on stderr
 
     #[test]
     fn settings_allow_lane_edits_and_deny_the_rest() {
-        let s = claude_settings(Path::new("/r/app"), Path::new("/home/.pons/lanes/x"));
+        let s = claude_settings(
+            Path::new("/r/app"),
+            Path::new("/home/.pons/lanes/x"),
+            ApprovalMode::Ask,
+        );
         let allow = s["permissions"]["allow"].as_array().unwrap();
         let deny = s["permissions"]["deny"].as_array().unwrap();
         assert!(allow.contains(&json!("mcp__pons__pons_lanes")));
@@ -2948,9 +3051,61 @@ warning: something on stderr
         assert_eq!(s["permissions"]["defaultMode"], "default");
         // Lanes inside the repo: don't deny edits to the repo (it would
         // cover the lanes too).
-        let s = claude_settings(Path::new("/r/app"), Path::new("/r/app/.lanes"));
+        let s = claude_settings(
+            Path::new("/r/app"),
+            Path::new("/r/app/.lanes"),
+            ApprovalMode::Ask,
+        );
         let deny = s["permissions"]["deny"].as_array().unwrap();
         assert!(!deny.contains(&json!("Edit(//r/app/**)")));
+    }
+
+    /// The approval mode picks Claude Code's permission mode; the deny rules
+    /// (self-tools, the main checkout, Pons's state) hold in every mode.
+    #[test]
+    fn approval_modes_map_to_permission_modes() {
+        let turn = RunningTurn {
+            turn: 1,
+            pid: 0,
+            started_at: 0,
+            messages: Vec::new(),
+            session_id: "s".into(),
+            resumed: false,
+            model: None,
+            effort: None,
+            stop_requested: false,
+            spawn_error: None,
+            task: String::new(),
+            live: None,
+            first_line: 0,
+            stop_at: None,
+        };
+        let root = Path::new("/r/app");
+        for (mode, flag) in [
+            (ApprovalMode::Ask, "default"),
+            (ApprovalMode::Auto, "auto"),
+            (ApprovalMode::Full, "bypassPermissions"),
+        ] {
+            let s = claude_settings(root, Path::new("/home/.pons/lanes/x"), mode);
+            assert_eq!(s["permissions"]["defaultMode"], flag);
+            let deny = s["permissions"]["deny"].as_array().unwrap();
+            assert!(deny.contains(&json!("Edit(//r/app/**)")), "{mode}");
+            assert!(
+                deny.contains(&json!("mcp__pons__pons_chat_answer")),
+                "{mode}"
+            );
+            assert!(deny.contains(&json!("mcp__pons__pons_chat_mode")), "{mode}");
+            assert!(
+                deny.iter().any(|d| d
+                    .as_str()
+                    .is_some_and(|d| d.starts_with("Edit(") && d.ends_with("/agents.toml)"))),
+                "{mode}: {deny:?}"
+            );
+            let args = claude_args(root, &turn, mode);
+            let i = args.iter().position(|a| a == "--permission-mode").unwrap();
+            assert_eq!(args[i + 1], flag);
+            assert!(args.contains(&approvals::PROMPT_TOOL.to_owned()), "{mode}");
+        }
     }
 
     /// Point `PONS_HOME` at a temp dir for the tests that store chats (only

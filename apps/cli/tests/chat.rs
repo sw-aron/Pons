@@ -253,9 +253,10 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     assert_eq!(session.len(), 36);
     assert!(env.arg_after(0, "--resume").is_none());
     assert_eq!(env.arg_after(0, "--model").as_deref(), Some("haiku"));
+    // Auto is the default approval mode (#144).
     assert_eq!(
         env.arg_after(0, "--permission-mode").as_deref(),
-        Some("default")
+        Some("auto")
     );
     assert_eq!(
         env.arg_after(0, "--permission-prompt-tool").as_deref(),
@@ -885,6 +886,103 @@ fn approvals_round_trip_through_the_permission_prompt_tool() {
     let (is_error, text) = mcp.call_tool("pons_chat_approvals", json!({ "all": true }));
     assert!(!is_error, "{text}");
     child.kill().unwrap();
+}
+
+/// The approval mode (#144): Auto by default, chosen per chat by a person,
+/// passed to Claude Code as its permission mode, and never changeable by
+/// the chat or its agents.
+#[test]
+fn approval_mode_is_the_owners() {
+    let env = Env::new();
+    let status = env.json(&["chat", "mode"]);
+    assert_eq!(status["approval_mode"], "auto", "{status}");
+    assert_eq!(status["approval_mode_chosen"], Value::Null);
+
+    // A person picks Ask: the next turn runs in Claude Code's default mode.
+    let status = env.json(&["chat", "mode", "ask"]);
+    assert_eq!(status["approval_mode"], "ask");
+    assert_eq!(status["approval_mode_chosen"], "ask");
+    assert!(env.ok(&["chat", "status"]).contains("mode:    Ask"));
+    env.ok(&["chat", "send", "hello", "--wait"]);
+    assert_eq!(
+        env.arg_after(0, "--permission-mode").as_deref(),
+        Some("default")
+    );
+    let settings: Value = serde_json::from_str(&env.arg_after(0, "--settings").unwrap()).unwrap();
+    assert_eq!(settings["permissions"]["defaultMode"], "default");
+    assert!(env.entries().iter().any(|e| {
+        e["kind"] == "notice"
+            && e["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("approval mode: Ask")
+    }));
+
+    // Full access restarts the live process with bypassPermissions; the
+    // deny rules still hold.
+    env.ok(&["chat", "mode", "full"]);
+    env.ok(&["chat", "send", "again", "--wait"]);
+    let last = env.processes() - 1;
+    assert_eq!(
+        env.arg_after(last, "--permission-mode").as_deref(),
+        Some("bypassPermissions")
+    );
+    let settings: Value =
+        serde_json::from_str(&env.arg_after(last, "--settings").unwrap()).unwrap();
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    assert!(deny.contains(&json!("mcp__pons__pons_chat_mode")));
+    assert!(deny.contains(&json!("mcp__pons__pons_chat_answer")));
+
+    // Back to the default, which the global agent settings choose.
+    env.ok(&["agent", "config", "set", "approval_mode", "ask"]);
+    let status = env.json(&["chat", "mode", "default"]);
+    assert_eq!(status["approval_mode"], "ask");
+    assert_eq!(status["approval_mode_chosen"], Value::Null);
+    // A repo's own agents.toml can't set it.
+    let out = env.run(&["agent", "config", "set", "approval_mode", "full", "--here"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("global"));
+
+    // The chat, its agents and anything they run can't change it.
+    for (k, v) in [
+        ("PONS_ACTOR", "agent:main-chat"),
+        ("PONS_CHAT", env.root.to_str().unwrap()),
+        ("PONS_LANE", "api"),
+    ] {
+        for args in [
+            &["chat", "mode", "full"][..],
+            &["agent", "config", "set", "approval_mode", "full"][..],
+            &["agent", "config", "unset", "approval_mode"][..],
+        ] {
+            let out = env.command().args(args).env(k, v).output().unwrap();
+            assert!(!out.status.success(), "{args:?} with {k}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("owner"),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    assert_eq!(env.json(&["chat", "mode"])["approval_mode"], "ask");
+    let root = env.root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    let (is_error, text) = mcp.call_tool("pons_chat_mode", json!({ "mode": "full" }));
+    assert!(is_error && text.contains("owner"), "{text}");
+    let (is_error, text) = mcp.call_tool(
+        "pons_agent_config_set",
+        json!({ "key": "approval_mode", "value": "full" }),
+    );
+    assert!(is_error && text.contains("owner"), "{text}");
+    // Reading is fine.
+    let (is_error, text) = mcp.call_tool("pons_chat_mode", json!({}));
+    assert!(!is_error && text.contains("\"approval_mode\""), "{text}");
+    child.kill().unwrap();
+    // A person's app (outside any run) can change it over MCP.
+    let (mut child, mut mcp) = start_mcp(&env, &[]);
+    let (is_error, text) = mcp.call_tool("pons_chat_mode", json!({ "mode": "auto" }));
+    assert!(!is_error, "{text}");
+    child.kill().unwrap();
+    assert_eq!(env.json(&["chat", "mode"])["approval_mode"], "auto");
 }
 
 #[test]

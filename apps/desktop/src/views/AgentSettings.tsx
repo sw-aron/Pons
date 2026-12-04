@@ -7,10 +7,11 @@
 import { useEffect, useState } from "react";
 import {
   api, splitList,
-  type AgentOptions, type AgentPreset, type AgentRole, type AgentSettings, type AgentSubscription, type SubscriptionStatus,
+  type AgentOptions, type AgentPreset, type AgentRole, type ApprovalMode, type AgentSettings, type AgentSubscription, type SubscriptionStatus,
 } from "../api";
 import { ErrorBox, Spinner, confirmDialog, useAction, usePoll } from "../ui";
 import { SettingsSection } from "./settingsSections";
+import { confirmMode, MODE_DESCRIPTIONS, MODE_LABELS, ModeIcon } from "./ApprovalMode";
 
 const SUB_LABEL: Record<string, string> = { claude: "Claude (claude.ai)", codex: "Codex (ChatGPT)" };
 const ROLE_LABEL: Record<AgentRole, string> = { orchestrator: "Orchestrator", coordinator: "Coordinator", worker: "Worker" };
@@ -87,6 +88,7 @@ export function AgentSettingsCard() {
             />
           ))}
           <OrchestratorRow draft={draft} efforts={o.efforts} edit={edit} />
+          <ApprovalModeRow draft={draft} edit={edit} />
           <SoftCapRow draft={draft} running={o.running} edit={edit} />
           <Presets draft={draft} efforts={o.efforts} edit={edit} />
           <div className="card-body small-text faint">
@@ -215,6 +217,35 @@ function OrchestratorRow({ draft, efforts, edit }: { draft: AgentSettings; effor
         {models.map((m) => <option key={m} value={m}>{m}</option>)}
       </select>
       <EffortSelect value={orch.effort} efforts={efforts} onChange={(v) => edit((d) => { d.orchestrator.effort = v; })} />
+    </div>
+  );
+}
+
+// The default approval mode (#144) for chats that haven't chosen their own
+// in the composer; it also applies to their lane agents.
+function ApprovalModeRow({ draft, edit }: { draft: AgentSettings; edit: (fn: (d: AgentSettings) => void) => void }) {
+  const mode: ApprovalMode = draft.approval_mode ?? "auto";
+  const pick = async (next: ApprovalMode) => {
+    if (next === mode || !(await confirmMode(next, next))) return;
+    edit((d) => { d.approval_mode = next; });
+  };
+  return (
+    <div className="setting-row" style={{ flexWrap: "wrap" }}>
+      <div className="grow">
+        <div>Approval mode</div>
+        <div className="small-text faint">
+          The default for the main chat and its lane agents; a chat can pick its own next to the model. {MODE_DESCRIPTIONS[mode]}{" "}
+          Landing protected paths and secrets always asks.
+        </div>
+      </div>
+      <div className="segmented" role="radiogroup" aria-label="Default approval mode">
+        {(["ask", "auto", "full"] as ApprovalMode[]).map((m) => (
+          <button key={m} type="button" role="radio" aria-checked={mode === m}
+            className={`btn small ${mode === m ? "" : "ghost"}`} title={MODE_DESCRIPTIONS[m]} onClick={() => void pick(m)}>
+            <ModeIcon mode={m} /> {MODE_LABELS[m]}
+          </button>
+        ))}
+      </div>
     </div>
   );
 }

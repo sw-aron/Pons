@@ -24,6 +24,7 @@ export function ChatTab({ repo, go }: { repo: string; go: Go }) {
     runStop: (id) => api.chatRunStop(repo, id),
     runOutput: (id) => api.chatRunOutput(repo, id),
     cwd: repo,
+    setMode: (mode) => api.chatMode(repo, mode),
   }), [repo]);
 
   return (

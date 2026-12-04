@@ -2,9 +2,11 @@
 // (see mock.ts). In memory; the main chat answers after a short "turn".
 
 import type { PonsClient } from "./client";
+import { approvalModeLabel } from "./format";
 import type {
   ChatBackgroundTask,
   AgentChatLog,
+  ApprovalMode,
   AgentRun,
   ChatApproval,
   ChatEntry,
@@ -42,6 +44,7 @@ type Extras = Pick<
   | "chatRun"
   | "chatRunStop"
   | "chatRunOutput"
+  | "chatMode"
   | "issues"
   | "issue"
   | "issueNew"
@@ -88,6 +91,7 @@ interface ChatState {
   background: ChatBackgroundTask[];
   /** `!` commands (#147): a few lines of output each, then exit 0. */
   shells: Map<number, { command: ShellCommand; output: string; timer: ReturnType<typeof setTimeout> | null }>;
+  mode: ApprovalMode | null;
 }
 
 const DEFAULT_NOTIFY: NotifyKindSetting[] = [
@@ -134,7 +138,7 @@ export function createMockChats(ctx: Ctx): Extras {
     if (c) return c;
     c = { entries: [], seq: 0, turn: 0, running: null, queue: [], approvals: [], session: 2, sessions: [], cost: 0.84,
       background: [{ id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 }],
-      shells: new Map() };
+      shells: new Map(), mode: null };
     const t = Date.now() - 3600_000;
     const name = repo.split("/").pop();
     c.sessions.push({
@@ -211,6 +215,8 @@ export function createMockChats(ctx: Ctx): Extras {
       agent_started: c.turn > 0 || !!c.running,
       exit: exits.get(repo) ? { ...exits.get(repo)! } : null,
       shells: [...c.shells.values()].filter((x) => x.command.running).map((x) => ({ ...x.command })),
+      approval_mode: c.mode ?? "auto",
+      approval_mode_chosen: c.mode,
     };
   }
 
@@ -520,6 +526,14 @@ export function createMockChats(ctx: Ctx): Extras {
       await delay(80);
       const sh = shellOf(repo, id);
       return { command: { ...sh.command }, output: sh.output, offset: 0, next_offset: sh.output.length, truncated: false };
+    },
+    async chatMode(repo, mode) {
+      await delay(120);
+      const c = chat(repo);
+      if (!["ask", "auto", "full", "default"].includes(mode)) throw new Error(`unknown approval mode "${mode}"`);
+      c.mode = mode === "default" ? null : mode;
+      add(c, { kind: "notice", text: `approval mode: ${approvalModeLabel(c.mode ?? "auto")}, set by phone (applies from the next message)` });
+      return status(repo);
     },
     async agentChatLog(repo, lane) {
       await delay(100);

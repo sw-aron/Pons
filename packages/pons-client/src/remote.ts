@@ -179,6 +179,7 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     chatRun: (repo, command, lane = null) => request<ShellCommand>(repo, "chat_run", defined({ command, lane, by: actor })),
     chatRunStop: (repo, id, lane = null) => request<ShellCommand>(repo, "chat_run_stop", defined({ id, lane })),
     chatRunOutput: (repo, id, lane = null) => request<ShellOutput>(repo, "chat_run_output", defined({ id, lane })),
+    chatMode: (repo, mode) => request<ChatStatus>(repo, "chat_mode", { mode }),
 
     issues: (repo, state) => request<Issue[]>(repo, "issue_list", { state, label: null, milestone: null }),
     issue: (repo, key) => request<Issue>(repo, "issue_show", { issue: key }),

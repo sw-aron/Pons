@@ -31,6 +31,9 @@ test("chat requests go to /v1/rpc with the envelope; ops to /v1/op", async () =>
 
   await c.devices();
   assert.equal(calls[3].url, "https://h.example/v1/op/devices");
+  await c.chatMode("/r", "auto");
+  assert.equal(calls[4].url, "https://h.example/v1/rpc");
+  assert.deepEqual(JSON.parse(String(calls[4].init.body)), { id: 3, repo: "/r", method: "chat_mode", params: { mode: "auto" } });
 
   await c.chatSend("/r", "look at [Image #1]", [{ name: "photo.jpg", mime: "image/jpeg", data: "UE5H" }]);
   assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)).params, {

@@ -18,6 +18,7 @@
 //! soft_cap = 8            # warn (or slow down) above 8 running agents; 0 = off
 //! soft_cap_mode = "warn"  # or "slow"
 //! max_attempts = 2        # attempts per problem in a task tree (attempt B on failure)
+//! approval_mode = "auto"  # ask, auto or full (#144); global file only
 //!
 //! [orchestrator]          # the main chat
 //! subscription = "claude"
@@ -55,6 +56,68 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Soft cap behaviours.
 pub const SOFT_CAP_MODES: [&str; 2] = ["warn", "slow"];
 
+/// How much the main chat and lane agents may do without asking the owner
+/// (#144). Pons's own approvals (landing protected paths, waiving what look
+/// like secrets) ask in every mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Anything the rules don't allow asks the owner (Claude Code's
+    /// `default` permission mode).
+    Ask,
+    /// Claude Code's `auto` permission mode: its classifier lets safe actions
+    /// run and sends risky ones to the owner as approval cards.
+    #[default]
+    Auto,
+    /// Everything runs without asking (`bypassPermissions`); deny rules and
+    /// Pons's own approvals still apply. Never the default.
+    Full,
+}
+
+/// The approval modes, as written in settings and on the command line.
+pub const APPROVAL_MODES: [&str; 3] = ["ask", "auto", "full"];
+
+impl ApprovalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalMode::Ask => "ask",
+            ApprovalMode::Auto => "auto",
+            ApprovalMode::Full => "full",
+        }
+    }
+
+    /// Claude Code's `--permission-mode` for it.
+    pub fn claude_permission_mode(self) -> &'static str {
+        match self {
+            ApprovalMode::Ask => "default",
+            ApprovalMode::Auto => "auto",
+            ApprovalMode::Full => "bypassPermissions",
+        }
+    }
+}
+
+impl std::fmt::Display for ApprovalMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ApprovalMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ask" => Ok(ApprovalMode::Ask),
+            "auto" => Ok(ApprovalMode::Auto),
+            "full" | "full_access" | "full-access" => Ok(ApprovalMode::Full),
+            other => Err(format!(
+                "unknown approval mode {other:?} (use {})",
+                APPROVAL_MODES.join(", ")
+            )),
+        }
+    }
+}
+
 /// Everything in `agents.toml`, after merging over the defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSettings {
@@ -70,6 +133,11 @@ pub struct AgentSettings {
     /// unless the task sets its own; at least 1.
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
+    /// The default approval mode for the main chat and lane agents (#144);
+    /// a chat may choose its own. Read from the global file only: a repo's
+    /// `.pons/agents.toml` can't loosen it.
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
     /// The main chat's subscription, model and effort.
     #[serde(default)]
     pub orchestrator: OrchestratorDefault,
@@ -183,6 +251,7 @@ impl Default for AgentSettings {
             soft_cap: 0,
             soft_cap_mode: warn(),
             max_attempts: DEFAULT_MAX_ATTEMPTS,
+            approval_mode: ApprovalMode::default(),
             orchestrator: OrchestratorDefault::default(),
             subscriptions,
             presets: BTreeMap::new(),
@@ -345,10 +414,22 @@ fn defaults_table() -> toml::Table {
     toml::Table::try_from(AgentSettings::default()).expect("defaults serialize")
 }
 
+/// Keys only the global file may set (a repo's file is in the repo, where
+/// an agent could write it).
+const GLOBAL_ONLY_KEYS: [&str; 1] = ["approval_mode"];
+
 fn from_layers(layers: &[toml::Table]) -> Result<AgentSettings, String> {
     let mut table = defaults_table();
-    for layer in layers {
-        merge(&mut table, layer);
+    for (i, layer) in layers.iter().enumerate() {
+        if i == 0 {
+            merge(&mut table, layer);
+        } else {
+            let mut layer = layer.clone();
+            for key in GLOBAL_ONLY_KEYS {
+                layer.remove(key);
+            }
+            merge(&mut table, &layer);
+        }
     }
     let settings: AgentSettings = toml::Value::Table(table)
         .try_into()
@@ -439,13 +520,13 @@ fn parse_value(field: &str, value: &str) -> Result<toml::Value, String> {
 }
 
 /// The keys `set`/`unset` accept, for help and errors.
-pub const KEYS_HELP: &str = "soft_cap, soft_cap_mode, max_attempts, orchestrator.{subscription,model,effort}, \
+pub const KEYS_HELP: &str = "soft_cap, soft_cap_mode, max_attempts, approval_mode (global only), orchestrator.{subscription,model,effort}, \
 subscriptions.<claude|codex>.{enabled,roles,models,default_model,default_effort,max_concurrent}, \
 presets.<name>.{subscription,model,effort,description}";
 
 fn check_key(parts: &[&str]) -> Result<(), String> {
     let ok = match parts {
-        ["soft_cap" | "soft_cap_mode" | "max_attempts"] => true,
+        ["soft_cap" | "soft_cap_mode" | "max_attempts" | "approval_mode"] => true,
         ["orchestrator", "subscription" | "model" | "effort"] => true,
         ["subscriptions", _, f] => [
             "enabled",
@@ -474,6 +555,21 @@ fn check_key(parts: &[&str]) -> Result<(), String> {
     }
 }
 
+fn check_layer(layer: Layer, parts: &[&str]) -> Result<(), String> {
+    match (layer, parts) {
+        (Layer::Repo(_), [key]) if GLOBAL_ONLY_KEYS.contains(key) => Err(format!(
+            "{key} is a global setting (~/.pons/agents.toml); a repo's file can't set it"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether changing `key` changes the approval mode, which only the owner
+/// (a person) may do (#144).
+pub fn is_owner_only_key(key: &str) -> bool {
+    GLOBAL_ONLY_KEYS.contains(&key.trim())
+}
+
 fn other_layers(layer: Layer) -> Result<(Vec<toml::Table>, usize), String> {
     // The layers below and above the one being changed, so validation sees
     // the merged result.
@@ -494,6 +590,12 @@ fn other_layers(layer: Layer) -> Result<(Vec<toml::Table>, usize), String> {
 pub fn set(layer: Layer, key: &str, value: &str) -> Result<AgentSettings, String> {
     let parts: Vec<&str> = key.split('.').collect();
     check_key(&parts)?;
+    check_layer(layer, &parts)?;
+    let value = if parts == ["approval_mode"] {
+        value.parse::<ApprovalMode>()?.as_str()
+    } else {
+        value
+    };
     if parts == ["presets", parts.get(1).copied().unwrap_or_default()] {
         return Err(format!(
             "set a preset's fields, e.g. presets.{}.model",
@@ -523,6 +625,7 @@ pub fn set(layer: Layer, key: &str, value: &str) -> Result<AgentSettings, String
 pub fn unset(layer: Layer, key: &str) -> Result<AgentSettings, String> {
     let parts: Vec<&str> = key.split('.').collect();
     check_key(&parts)?;
+    check_layer(layer, &parts)?;
     let (mut layers, index) = other_layers(layer)?;
     remove_path(&mut layers[index], &parts);
     let settings = from_layers(&layers)?;
@@ -1029,5 +1132,38 @@ mod tests {
         assert!(parse_value("soft_cap", "x").is_err());
         assert!(check_key(&["subscriptions", "claude", "colour"]).is_err());
         assert!(check_key(&["presets", "quick", "model"]).is_ok());
+    }
+
+    #[test]
+    fn approval_mode_defaults_to_auto_and_parses() {
+        assert_eq!(AgentSettings::default().approval_mode, ApprovalMode::Auto);
+        assert_eq!("Full".parse::<ApprovalMode>(), Ok(ApprovalMode::Full));
+        assert_eq!(
+            "full-access".parse::<ApprovalMode>(),
+            Ok(ApprovalMode::Full)
+        );
+        assert!("yolo".parse::<ApprovalMode>().is_err());
+        assert_eq!(ApprovalMode::Ask.claude_permission_mode(), "default");
+        assert_eq!(ApprovalMode::Auto.claude_permission_mode(), "auto");
+        assert_eq!(
+            ApprovalMode::Full.claude_permission_mode(),
+            "bypassPermissions"
+        );
+        assert!(is_owner_only_key("approval_mode"));
+        assert!(!is_owner_only_key("soft_cap"));
+    }
+
+    /// A repo's own agents.toml is in the repo, where an agent could write
+    /// it: it can't change the approval mode.
+    #[test]
+    fn approval_mode_comes_from_the_global_file_only() {
+        let global: toml::Table = toml::from_str("approval_mode = \"ask\"\n").unwrap();
+        let repo: toml::Table = toml::from_str("approval_mode = \"full\"\nsoft_cap = 3\n").unwrap();
+        let merged = from_layers(&[global, repo]).unwrap();
+        assert_eq!(merged.approval_mode, ApprovalMode::Ask);
+        assert_eq!(merged.soft_cap, 3);
+        let err = check_layer(Layer::Repo(Path::new("/r")), &["approval_mode"]).unwrap_err();
+        assert!(err.contains("global"), "{err}");
+        assert!(check_layer(Layer::Global, &["approval_mode"]).is_ok());
     }
 }
