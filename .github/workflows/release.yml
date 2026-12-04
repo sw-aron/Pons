@@ -114,10 +114,6 @@ jobs:
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      # Tauri skips the Finder window-styling AppleScript for the .dmg only
-      # when CI=true. Hosted images set it; the self-hosted Macs' runner
-      # services have no desktop session, so Finder times out there.
-      CI: "true"
     steps:
       - uses: actions/checkout@v4
 
@@ -161,6 +157,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # The .dmg's Finder window styling is an AppleScript that needs a
+          # desktop session. The self-hosted Macs run the runner as a
+          # background service with none, so Finder times out there; skip the
+          # styling on them (a plain .dmg). tauri-action defaults this to
+          # true, which always styles.
+          TAURI_BUNDLER_DMG_IGNORE_CI: ${{ runner.environment == 'github-hosted' }}
+          CI: "true"
         with:
           projectPath: apps/desktop
           tauriScript: npx tauri

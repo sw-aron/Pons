@@ -60,6 +60,10 @@ PRs and manual runs on `sw-aron/Pons` by `sw-aron` (155916248) or
 `aronNormal` (158400812), and PRs only from branches of the repo itself. It
 refuses scheduled runs, so a schedule can never use these machines.
 
+The `.dmg` built on a self-hosted Mac has no Finder window styling: that
+step is an AppleScript that needs a desktop session, and the runners are
+background services (`TAURI_BUNDLER_DMG_IGNORE_CI=false` there).
+
 Self-hosted runners keep `target/` between runs, so they skip
 `Swatinem/rust-cache` (its cleanup deleted rustup there, #148) and bootstrap
 rustup if it's missing.
