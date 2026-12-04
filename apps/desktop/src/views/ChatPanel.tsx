@@ -7,15 +7,15 @@
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  api, duration, errorText, inTauri, terminalApp, type ApprovalMode, type ApprovalStatus, type ChatEntry, type ChatStatus,
-  type SendExtras, type ShellOutput,
+  api, duration, errorText, inTauri, terminalApp, type ApprovalMode, type ApprovalStatus, type ChatEntry, type ChatQueued,
+  type ChatStatus, type SendExtras, type ShellOutput,
 } from "../api";
 import type { Go } from "../App";
 import { Markdown, type CodeActions } from "../markdown";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner } from "../ui";
 import { describeTool, toolName, type ActionLink } from "./chatActions";
 import { UserMessage } from "./ChatAttachments";
-import { Composer } from "./ChatComposer";
+import { Composer, type ComposerHandle } from "./ChatComposer";
 import { askQuestions, emptyPick, questionAnswers, togglePick, typeOther, type QuestionPick } from "../questions";
 import { useAgentOptions } from "./ModelPicker";
 
@@ -43,6 +43,8 @@ export interface ChatSource<S extends ChatStatus = ChatStatus> {
   cwd?: string | null;
   /** Choose the approval mode (#144; the main chat only). */
   setMode?: (mode: ApprovalMode | "default") => Promise<S>;
+  /** Take back a queued message (#183; the main chat only). */
+  unsend?: (id: number) => Promise<{ message: ChatQueued; status: S }>;
 }
 
 export interface ChatPanelProps<S extends ChatStatus> {
@@ -85,6 +87,9 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   const [error, setError] = useState<string | null>(null);
   const [connError, setConnError] = useState<string | null>(null);
   const lastSeq = useRef(0);
+  const composer = useRef<ComposerHandle | null>(null);
+  // Unsent here; hidden before the `message_unsent` entry comes back.
+  const [unsentHere, setUnsentHere] = useState<Set<number>>(new Set());
   const sourceRef = useRef(source);
   sourceRef.current = source;
 
@@ -185,6 +190,23 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     } catch (err) { setError(errorText(err)); }
   };
 
+  // Unsend, or Edit (unsend and put it back in the composer), a queued
+  // message (#183). The backend refuses one a turn has taken meanwhile.
+  const unsend = source.unsend;
+  const takeBack = unsend ? async (id: number, edit: boolean) => {
+    if (edit && composer.current && !composer.current.isEmpty() && !(await confirmDialog(
+      "Replace what you're writing with this message?",
+      "Replace",
+    ))) return;
+    setError(null);
+    try {
+      const r = await unsend(id);
+      setUnsentHere((prev) => new Set(prev).add(id));
+      setStatus(r.status);
+      if (edit) composer.current?.fill(r.message.text, r.message.attachments ?? []);
+    } catch (err) { setError(errorText(err)); }
+  } : undefined;
+
   const setMode = source.setMode;
   const fallbackMode: ApprovalMode = agentOptions?.settings.approval_mode ?? "auto";
   const mode = setMode && status ? {
@@ -202,7 +224,8 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     <div className="chat">
       {header?.({ status, setError, clear: () => setEntries([]) })}
       <Transcript repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={empty} historyHint={historyHint}
-        actions={codeActions} source={source} setError={setError} />
+        actions={codeActions} source={source} setError={setError} unsentHere={unsentHere}
+        takeBack={locked ? undefined : takeBack} onStop={() => void stop(false)} />
       <div className="chat-bottom">
         <div className="chat-column">
           <ErrorBox error={error ?? (connError ? `Can't reach the chat: ${connError}` : null)} />
@@ -212,7 +235,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
             <Composer repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
               canClearQueue={source.canClearQueue} defaults={defaults} mode={mode}
               onSend={send} onStop={(clear) => void stop(clear)}
-              onRun={source.run ? run : undefined} runDir={cwd} />
+              onRun={source.run ? run : undefined} runDir={cwd} handle={composer} />
           )}
         </div>
       </div>
@@ -229,8 +252,9 @@ function sleep(ms: number) {
 function Transcript(props: {
   repo: string; go: Go; entries: ChatEntry[]; status: ChatStatus | null; loaded: boolean; empty: ReactNode; historyHint: string;
   actions: CodeActions; source: ChatSource<ChatStatus>; setError: (error: string | null) => void;
+  unsentHere: Set<number>; takeBack?: (id: number, edit: boolean) => Promise<void>; onStop: () => void;
 }) {
-  const { repo, go, entries, status, loaded, empty, historyHint, actions, source, setError } = props;
+  const { repo, go, entries, status, loaded, empty, historyHint, actions, source, setError, unsentHere, takeBack, onStop } = props;
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
 
@@ -248,6 +272,22 @@ function Transcript(props: {
     }
     return map;
   }, [entries]);
+  // The turn that took each message in.
+  const takenBy = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const e of entries) {
+      if ((e.kind === "turn_start" || e.kind === "turn_input") && e.turn !== undefined) {
+        for (const m of e.messages ?? []) map.set(m, e.turn);
+      }
+    }
+    return map;
+  }, [entries]);
+  // Messages taken back before the chat saw them (#183) aren't shown.
+  const unsent = useMemo(() => {
+    const set = new Set(unsentHere);
+    for (const e of entries) if (e.kind === "message_unsent") set.add(e.id);
+    return set;
+  }, [entries, unsentHere]);
   // How each approval was answered (an answer entry follows every request).
   const answers = useMemo(() => {
     const map = new Map<number, AnswerEntry>();
@@ -280,6 +320,8 @@ function Transcript(props: {
   const pending = useMemo(() => (status?.queue ?? []).filter((q) => !q.sent).map((q) => q.id), [status]);
   const queued = useMemo(() => new Set(status?.running ? pending : []), [status?.running, pending]);
   const starting = useMemo(() => new Set(status?.running ? [] : pending), [status?.running, pending]);
+  // Handed to the live process: the running turn reads it at its next step.
+  const handedOver = useMemo(() => new Set((status?.queue ?? []).filter((q) => q.sent).map((q) => q.id)), [status]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -302,9 +344,22 @@ function Transcript(props: {
   const deferred = new Map<number, ReactNode[]>();
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
+    if (e.kind === "message_unsent") continue;
+    if (e.kind === "user" && unsent.has(e.seq)) continue;
     if (e.kind === "user" || e.kind === "event") {
+      // A person's message no turn has yet can be edited or unsent (#183);
+      // one the running turn has can't be taken back, only stopped.
+      let userActions: ReactNode = null;
+      if (e.kind === "user" && takeBack && e.from.startsWith("human:")) {
+        const inTurn = running && (handedOver.has(e.seq) || (liveTurn !== null && takenBy.get(e.seq) === liveTurn));
+        if (pending.includes(e.seq)) {
+          userActions = <MessageActions onEdit={() => takeBack(e.seq, true)} onUnsend={() => takeBack(e.seq, false)} />;
+        } else if (inTurn) {
+          userActions = <MessageActions taken onStop={onStop} />;
+        }
+      }
       const row = <EntryRow key={e.seq} repo={repo} go={go} entry={e} live={false} queued={queued.has(e.seq)}
-        starting={starting.has(e.seq)} spoke={false} />;
+        starting={starting.has(e.seq)} spoke={false} userActions={userActions} />;
       if (queued.has(e.seq)) { waiting.push(row); continue; }
       const at = answeredBy.get(e.seq);
       if (at !== undefined && at > e.seq + 1) {
@@ -375,6 +430,38 @@ function Transcript(props: {
         {running && <Working status={status!} />}
         {waiting}
       </div>
+    </div>
+  );
+}
+
+// Hover actions on a person's message (#183): Edit and Unsend while it's
+// queued; once the running turn has it, it can't be taken back, so Stop
+// (then send a corrected message) is all there is.
+function MessageActions(props:
+  | { taken?: false; onEdit: () => Promise<void>; onUnsend: () => Promise<void> }
+  | { taken: true; onStop: () => void }) {
+  const [busy, setBusy] = useState(false);
+  if (props.taken) {
+    return (
+      <div className="chat-user-actions small-text">
+        <span className="faint" title="The chat is already working on it, so it can't be unsent or edited. Stop the turn, then send a corrected message.">
+          Being worked on
+        </span>
+        <button type="button" className="btn ghost small" title="Stop the running turn; then send a corrected message"
+          onClick={props.onStop}>Stop</button>
+      </div>
+    );
+  }
+  const act = async (f: () => Promise<void>) => {
+    setBusy(true);
+    try { await f(); } finally { setBusy(false); }
+  };
+  return (
+    <div className="chat-user-actions small-text">
+      <button type="button" className="btn ghost small" disabled={busy}
+        title="Take it back and put it in the composer to change it" onClick={() => void act(props.onEdit)}>Edit</button>
+      <button type="button" className="btn ghost small" disabled={busy}
+        title="Take it back; the chat never sees it" onClick={() => void act(props.onUnsend)}>Unsend</button>
     </div>
   );
 }
@@ -553,8 +640,10 @@ function QuestionCard({ repo, entry: e, answer }: { repo: string; entry: Request
 function EntryRow(props: {
   repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; starting: boolean; spoke: boolean;
   actions?: CodeActions;
+  /** Edit / Unsend on a person's message (#183). */
+  userActions?: ReactNode;
 }) {
-  const { repo, go, entry: e, result, live, queued, starting, spoke, actions } = props;
+  const { repo, go, entry: e, result, live, queued, starting, spoke, actions, userActions } = props;
   switch (e.kind) {
     case "user":
       return (
@@ -567,6 +656,7 @@ function EntryRow(props: {
             </div>
           )}
           <UserMessage text={e.text} attachments={e.attachments ?? []} />
+          {userActions}
         </div>
       );
     case "event":
@@ -606,6 +696,8 @@ function EntryRow(props: {
       );
     case "notice":
       return <div className="chat-notice">{e.text}</div>;
+    case "message_unsent":
+      return null;
     default: {
       // A kind this app doesn't know yet.
       const other = e as { kind?: string; text?: string };

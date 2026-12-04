@@ -80,9 +80,12 @@ const secs = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Ma
 export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[] {
   const answers = new Map<number, { status: ApprovalStatus; by?: string | null; always?: boolean; answers?: Record<string, string> | null; message?: string | null }>();
   const results = new Map<string, boolean>();
+  // Messages taken back before the chat saw them (#183).
+  const unsent = new Set<number>();
   for (const e of entries) {
     if (e.kind === "approval_answer") answers.set(e.id, { status: e.status, by: e.by, always: e.always, answers: e.answers, message: e.message });
     if (e.kind === "tool_result") results.set(e.id, e.is_error);
+    if (e.kind === "message_unsent") unsent.add(e.id);
   }
   const out: Item[] = [];
   const shells = new Map<number, ShellItem>();
@@ -119,6 +122,7 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
         shellOf(e.id, key).end = e;
         break;
       case "user":
+        if (unsent.has(e.seq)) break;
         out.push({ key, kind: "user", text: e.text, from: e.from, ts: e.ts, attachments: e.attachments ?? [] });
         break;
       case "assistant":

@@ -1340,7 +1340,7 @@ const chatMock = {
   background: [
     { id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 },
   ],
-  queue: [] as { id: number; text: string; from: string; source: string; at: number }[],
+  queue: [] as { id: number; text: string; from: string; source: string; at: number; attachments?: { name: string; mime: string; path: string; size: number }[] }[],
   running: null as null | { turn: number; started_at: number; timer: number | null },
   turns: 0,
   cost: 0,
@@ -1584,10 +1584,18 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
         return { name, mime, path, size };
       });
       const id = chatPush({ kind: "user", text, from: "human:you", ...(attachments.length ? { attachments } : {}) });
-      chatMock.queue.push({ id, text, from: "human:you", source: "user", at: Date.now() });
+      chatMock.queue.push({ id, text, from: "human:you", source: "user", at: Date.now(), ...(attachments.length ? { attachments } : {}) });
       const queued = !!chatMock.running;
       setTimeout(chatRun, 300);
       return { id, queued, status: chatStatusMock() };
+    }
+    case "chat_unsend": {
+      const id = Number(p.id);
+      const i = chatMock.queue.findIndex((m) => m.id === id);
+      if (i < 0) throw `message ${id} isn't queued: it was answered or unsent already, or there's no such message`;
+      const [message] = chatMock.queue.splice(i, 1);
+      chatPush({ kind: "message_unsent", id, by: "human:you" });
+      return { id, message, status: chatStatusMock() };
     }
     case "chat_stop": {
       const r = chatMock.running;

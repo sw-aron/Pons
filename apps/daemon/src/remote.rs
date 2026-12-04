@@ -903,6 +903,11 @@ impl Remote {
                 caller.human_unless_agent(&mut actor);
                 *from = Some(actor);
             }
+            Request::ChatUnsend { by, .. } => {
+                let mut actor = by.take().unwrap_or_default();
+                caller.human_unless_agent(&mut actor);
+                *by = Some(actor);
+            }
             // Only a person queues an exit: always the principal.
             Request::ExitQueue { from } => *from = Some(caller.human()),
             _ => {}

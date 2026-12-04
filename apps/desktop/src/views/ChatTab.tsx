@@ -2,8 +2,9 @@
 // through Pons. Opening it runs `chat_open`, which makes the session if
 // there's none (the agent only starts with the first message, #128) and
 // returns the last entries; then it follows with
-// `chat_log {since, wait_ms}` long-polls; sending, Stop and Reset are
-// `chat_send`, `chat_stop` and `chat_reset` (also MCP tools). The transcript
+// `chat_log {since, wait_ms}` long-polls; sending, Stop, Reset and taking
+// back a queued message (Edit / Unsend, #183) are `chat_send`, `chat_stop`,
+// `chat_reset` and `chat_unsend` (also MCP tools). The transcript
 // and composer are the shared ChatPanel (lane agents use it too, #67).
 
 import { useMemo, useState } from "react";
@@ -25,6 +26,7 @@ export function ChatTab({ repo, go }: { repo: string; go: Go }) {
     runOutput: (id) => api.chatRunOutput(repo, id),
     cwd: repo,
     setMode: (mode) => api.chatMode(repo, mode),
+    unsend: (id) => api.chatUnsend(repo, id),
   }), [repo]);
 
   return (

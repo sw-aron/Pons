@@ -424,6 +424,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | The main chat's transcript | `pons chat log [--since <seq>] [--limit N] [-f]` | `pons_chat_log` (`since`, `limit`, `wait_ms`) |
 | Open the main chat (its session, created if none; the agent waits for the first message) | `pons chat open [--limit N]` | `pons_chat_open` (`limit`) |
 | Main chat state, stop, new session | `pons chat status\|stop [--clear-queue] [--background]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`, `background`), `pons_chat_reset` |
+| Take back a queued chat message (#183) | `pons chat unsend <id> [--actor]` | `pons_chat_unsend` (`id`, `actor`) |
 | End the chat session (settle lanes, summary, archive) | `pons chat end [--wait]` | `pons_chat_end` |
 | Chat sessions: list, show, delete | `pons chat sessions\|show <id>\|delete <id>` | `pons_chat_sessions`, `pons_chat_show` (`id`), `pons_chat_delete` (`id`) |
 | The briefing a fresh chat session gets | `pons chat briefing` | `pons_chat_briefing` |
@@ -1654,7 +1655,7 @@ still hold):
 - deny (wins over allow rules in the user's own settings): the edit tools on
   `//<repo>/**` (unless the lanes dir is inside the repo, where that would
   cover the lanes too), and the pons tools the chat must not call on itself:
-  `pons_chat_send`, `pons_chat_stop`, `pons_chat_reset`, `pons_chat_end`,
+  `pons_chat_send`, `pons_chat_unsend` (#183), `pons_chat_stop`, `pons_chat_reset`, `pons_chat_end`,
   `pons_chat_delete`, `pons_approve`, `pons_chat_answer`,
   `pons_permission_prompt`, `pons_chat_run`, `pons_chat_run_stop` (#147);
   `pons_chat_delete`, `pons_approve`, `pons_chat_answer`, `pons_chat_mode`,
@@ -1748,7 +1749,8 @@ missing; never starts the agent); `chat_status` → `ChatStatus {repo,
 running, turn, turn_started_at, queued, queue, session_id, model, turns,
 cost_usd, total_tokens, last_seq, session, session_lanes, ending,
 context_tokens, context_limit, effort, agent_started}`; `chat_stop {clear_queue?}` and
-`chat_reset` → `ChatStatus`; `chat_end` → `{id?, archived?, status}` (`id` is
+`chat_reset` → `ChatStatus`; `chat_unsend {id, by?}` → `{id, message, status}`
+(#183: takes back a queued message, see below); `chat_end` → `{id?, archived?, status}` (`id` is
 the settle message to follow like a sent one); `chat_sessions` →
 `[ChatSession {id, session_id, started_at, ended_at, ended_by, turns,
 cost_usd, lanes, summary, current}]`; `chat_show {id}` → `{session,
@@ -1762,6 +1764,27 @@ stopped); `pons chat log -f` follows forever. For the app (#66): load with
 `chat_log {limit}`, then follow with `chat_log {since: last seq, wait_ms}` (or
 `/v1/events` `chat` events remotely); send with `chat_send`, Stop with
 `chat_stop`; a message is queued until a `turn_start` lists its id.
+
+**Unsend (#183).** A person's message (`source` `user`) can be taken back
+while it's still in `chat.json`'s queue and not yet handed to the live
+process (`sent` unset): `chat_unsend` removes it from the queue under the
+chat's lock (the lock the runner takes the queue under, so the two can't
+both have it), appends a `message_unsent {id, by}` entry (clients hide the
+`user` entry with that `seq`), and returns the message (text and
+attachments; the stored files stay) so a client can put it back in its
+composer (Edit). A message the running turn took in (`turn_start` /
+`turn_input`), or one written to the live process (it's read at the turn's
+next step and can't be taken out of its input), is refused with "already
+taken by the running turn"; Stop, then send a corrected message. `!` command
+output the message carried moves to the next queued message (skipping settle
+turns, which use their own prompt), or the next one sent. Live delivery reads
+the message contents again under the lock, including any moved output.
+An agent actor can only unsend its own messages. In live mode a
+message sent mid-turn is handed over almost at once, so Unsend mostly
+applies while a stop is pending, during a settle turn, in per-turn mode, or
+in the moment before the runner picks it up. App: hovering a queued message
+or focusing its actions with the keyboard shows Edit and Unsend; one the
+running turn has shows "Being worked on" and Stop.
 
 **App view (#66).** Each repo has a Chat tab (first tab, and a Chat row under
 the repo in the sidebar, pulsing while a turn runs). It loads the last 200
@@ -1880,7 +1903,7 @@ else 200k. After a turn that leaves the context at 70% or more, a `notice`
 auto-compaction stays the safety net.
 
 **Remote permissions.** `chat_log`/`chat_open`/`chat_status`/`chat_sessions`/`chat_show`/
-`chat_briefing` are `read`. `chat_send`, `chat_stop`, `chat_reset` and
+`chat_briefing` are `read`. `chat_send`, `chat_stop`, `chat_unsend`, `chat_reset` and
 `chat_end` are `agent-start`, and `chat_send`/`chat_reset`/`chat_end`
 additionally need what an unscoped agent needs (maintainer), since the chat
 starts any agent and lands. `chat_delete` is `land` (maintainer). The chat
@@ -4034,3 +4057,4 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | Approval modes (#144): Ask / Auto / Full access map to Claude Code's own permission modes (`default`, `auto`, `bypassPermissions`) rather than to Pons's policy, so Auto gets Claude Code's classifier and its blocks still reach the person through `--permission-prompt-tool`; Pons's own approvals and the deny rules hold in every mode. Auto is the default (also for existing installs without a setting); Full access is never a default and needs a confirmation in the apps. One mode per repo chat that its lane agents follow, with the default in the global `agents.toml` only (a repo's file could be written by an agent). Codex gets `--approve-for-me` for Auto and `--dangerously-bypass-approvals-and-sandbox` for Full access. A mode change restarts the live process once idle instead of a stream-json `set_permission_mode` control request, which we can't test against a fake. Like a model change, that restart stops the process's background tasks (#163) and says so in a notice naming what changed: the owner changed the mode, not asked to stop the dev server, so only `chat_stop --background` closes quietly. Only people change it: the chat's and agents' environments refuse it (CLI and MCP), `chat_mode` refuses agent actors, remotely it's an owner action recorded as the device. "Queued" now means only "behind a running turn"; a message that starts a turn shows as a normal bubble with "starting…" (decided in the apps from `running` and `queue`, no new status field). |
 | 2026-12-03 | AskUserQuestion is a question, not an approval (#157). It already reaches `pons_permission_prompt`; instead of a new request type, a question is an approval with `category: question` plus `answers` on the answer, so storage, waiting, expiry, cancellation, events, pushes and the remote role check are shared with approvals. Answering reuses `chat_answer` (`allow` + `answers`; deny dismisses) and gets its own CLI command and MCP tool (`pons chat reply`, `pons_chat_reply`) for a usable shape. Answers go back as `updatedInput.answers` keyed by question text, multi-select labels joined with ", ", per Claude Code's `AskUserQuestionInput`/`Output` types. Questions bypass the policy, "always allow" (also filtered when read, for lists an older Pons stored it in) and approval modes, and the chat's and agents' settings list `AskUserQuestion` under `ask` so no mode auto-allows it before Pons sees it. An unanswered question denies with a message telling the agent the owner chose nothing, so it doesn't claim defaults were picked. The desktop keeps a copy of `pons-client`'s question helpers (`src/questions.ts`), as it does for client shapes. |
 | 2026-12-03 | Pons GitHub App (#135): created by the manifest flow through a short-lived loopback listener (no Pons-hosted service, no shared app); secrets only in the keychain (the key split into parts for `security -i`), non-secret fields in `~/.pons/github-app.toml`. JWTs signed with `ring` (already used for Access JWTs) rather than `jsonwebtoken`; one-repo installation tokens cached per process until 5 minutes before expiry, injected through the existing `Credentials` so every git and gh path gets them, falling back to the account on any failure. Check runs are posted only for pushed commits, one per device (`pons test (<device>)`, a `CheckReport` struct #134 can feed). Webhooks are optional (signature instead of a device token, Funnel or the cloud host to expose only that path); otherwise ponsd polls issue sync. Only the owner drives Pons: events are classified after the signature by sender id against the owner id stored at setup plus an allowlist (empty by default); outsiders' events are at most synced as data, re-runs need a trusted sender, our own check run, no fork, and a local lane whose tree is the commit's. Create/remove/trust are host-only owner actions with no MCP tool. |
+| 2026-12-03 | Chat unsend (#183): only messages no turn has are taken back, and "has" includes being written to the live process: Claude Code's stream-json input has no way to retract a line, and closing the process to drop it would also kill the running turn and its background tasks, which is Stop's job. So Edit/Unsend is a queue operation (`chat_unsend` under the chat lock, a `message_unsent` transcript entry rather than rewriting the append-only transcript), and a taken message offers Stop instead. |

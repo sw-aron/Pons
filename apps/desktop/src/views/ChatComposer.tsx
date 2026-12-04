@@ -17,8 +17,10 @@
 // drops its attachment, and the rest renumber. The daemon tells the agent
 // which file each token means.
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, errorText, inTauri, type ApprovalMode, type AttachmentInput, type ChatStatus, type SendExtras } from "../api";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import {
+  api, errorText, inTauri, type ApprovalMode, type AttachmentInput, type ChatAttachment, type ChatStatus, type SendExtras,
+} from "../api";
 import { Spinner } from "../ui";
 import { ModelPicker, type ModelChoice } from "./ModelPicker";
 import { insertTokens, removeAttachmentToken, renumber, syncAttachmentTokens } from "../../../../packages/pons-client/src/attachmentRefs";
@@ -57,6 +59,15 @@ export interface ComposerProps {
   runDir?: string | null;
   /** The approval mode chip (#144; the main chat only). */
   mode?: ApprovalModeProps | null;
+  /** Set to what the panel can do to the composer (Edit on a queued message, #183). */
+  handle?: MutableRefObject<ComposerHandle | null>;
+}
+
+/** Lets the panel put an unsent message back in the composer (#183). */
+export interface ComposerHandle {
+  isEmpty: () => boolean;
+  /** Replace the text and attachments (the message's own, already stored). */
+  fill: (text: string, attachments: ChatAttachment[]) => void;
 }
 
 export interface ApprovalModeProps {
@@ -67,7 +78,7 @@ export interface ApprovalModeProps {
 }
 
 export function Composer(props: ComposerProps) {
-  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop, onRun, runDir, mode } = props;
+  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop, onRun, runDir, mode, handle } = props;
   const [text, setText] = useState(() => readDraft(draftKey));
   const [files, setFiles] = useState<Pending[]>([]);
   const [choice, setChoice] = useState<ModelChoice>({ model: null, effort: null });
@@ -84,6 +95,35 @@ export function Composer(props: ComposerProps) {
   latest.current = { text, files };
 
   useEffect(() => { writeDraft(draftKey, text); }, [draftKey, text]);
+  if (handle) {
+    handle.current = {
+      isEmpty: () => !latest.current.text.trim() && !latest.current.files.length,
+      fill: (nextText, attachments) => {
+        // Its tokens ([Image #1]…) already match the attachments' order.
+        const nextFiles: Pending[] = attachments.map((a) => ({
+          key: key(), name: a.name, mime: a.mime, size: a.size, input: { path: a.path, name: a.name, mime: a.mime },
+        }));
+        latest.current = { text: nextText, files: nextFiles };
+        setText(nextText);
+        setFiles(nextFiles);
+        setNote(null);
+        for (const f of nextFiles) {
+          if (!f.mime.startsWith("image/") || !f.input.path) continue;
+          api.attachmentPreview(f.input.path).then(
+            (url) => setFiles((all) => all.map((x) => (x.key === f.key ? { ...x, preview: url } : x))),
+            () => {},
+          );
+        }
+        requestAnimationFrame(() => {
+          const el = area.current;
+          if (!el) return;
+          el.focus();
+          el.setSelectionRange(nextText.length, nextText.length);
+          setCaret(nextText.length);
+        });
+      },
+    };
+  }
   useLayoutEffect(() => {
     const el = area.current;
     if (!el) return;

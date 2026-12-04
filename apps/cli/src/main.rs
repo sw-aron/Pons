@@ -1390,6 +1390,16 @@ enum ChatCommand {
         #[arg(long)]
         background: bool,
     },
+    /// Take back a queued message (by its id, from `chat send` or `chat
+    /// status`) before any turn takes it in: the chat never sees it and it's
+    /// hidden from the transcript. Refused once the running turn has it.
+    Unsend {
+        id: u64,
+        /// Who is unsending, `kind:name` (default: you). An agent can only
+        /// unsend its own messages.
+        #[arg(long)]
+        actor: Option<String>,
+    },
     /// Start a new session without settling the old one (its transcript is
     /// archived). `pons chat end` settles lanes and writes a summary first.
     Reset,
@@ -6049,6 +6059,14 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                 n => format!("Stopped; {n} queued message(s) run next."),
             })
         }
+        ChatCommand::Unsend { id, actor } => {
+            let by = actor_or_user(actor.or_else(|| std::env::var("PONS_ACTOR").ok()))?;
+            let unsent: pons_api::ChatUnsent =
+                call(cwd, Request::ChatUnsend { id, by: Some(by) }).await?;
+            out.print(&unsent, || {
+                format!("Unsent message {}; the chat won't see it.", unsent.id)
+            })
+        }
         ChatCommand::Reset => {
             let status: pons_api::ChatStatus = call(cwd, Request::ChatReset).await?;
             out.print(&status, || "Started a new chat session.".to_owned())
@@ -6842,6 +6860,7 @@ mod tests {
             ("chat open", "pons_chat_open"),
             ("chat status", "pons_chat_status"),
             ("chat stop", "pons_chat_stop"),
+            ("chat unsend", "pons_chat_unsend"),
             ("chat reset", "pons_chat_reset"),
             ("chat events", "pons_chat_events"),
             ("chat end", "pons_chat_end"),
