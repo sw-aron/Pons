@@ -3,6 +3,7 @@
 
 import type { PonsClient } from "./client";
 import { approvalModeLabel } from "./format";
+import { GENERAL_CHAT } from "./types";
 import type {
   ChatBackgroundTask,
   AgentChatLog,
@@ -22,6 +23,7 @@ import type {
   PushDevice,
   QueueEntry,
   ShellCommand,
+  GeneralWatch,
 } from "./types";
 
 type Extras = Pick<
@@ -48,6 +50,7 @@ type Extras = Pick<
   | "chatRunStop"
   | "chatRunOutput"
   | "chatMode"
+  | "generalUnwatch"
   | "chatReply"
   | "issues"
   | "issue"
@@ -99,6 +102,8 @@ interface ChatState {
   mode: ApprovalMode | null;
   /** Bytes sent with each message (#199), by message id. */
   files: Map<number, { name: string; mime: string; data: string }[]>;
+  /** The general chat's watches (L112). */
+  watches: GeneralWatch[];
 }
 
 const DEFAULT_NOTIFY: NotifyKindSetting[] = [
@@ -147,7 +152,15 @@ export function createMockChats(ctx: Ctx): Extras {
     if (c) return c;
     c = { entries: [], seq: 0, turn: 0, running: null, queue: [], approvals: [], session: 2, sessions: [], cost: 0.84,
       background: [{ id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 }],
-      shells: new Map(), mode: null, files: new Map() };
+      shells: new Map(), mode: null, files: new Map(), watches: [] };
+    // The general chat (L112) isn't a repo: it starts empty.
+    if (repo === GENERAL_CHAT) {
+      c.background = [];
+      c.session = 1;
+      c.cost = 0;
+      chats.set(repo, c);
+      return c;
+    }
     const t = Date.now() - 3600_000;
     const name = repo.split("/").pop();
     c.sessions.push({
@@ -218,6 +231,8 @@ export function createMockChats(ctx: Ctx): Extras {
     const c = chat(repo);
     return {
       repo,
+      general: repo === GENERAL_CHAT,
+      ...(repo === GENERAL_CHAT ? { watches: c.watches.map((w) => ({ ...w })) } : {}),
       running: !!c.running,
       turn: c.running?.turn ?? null,
       turn_started_at: c.running?.started ?? null,
@@ -575,6 +590,13 @@ export function createMockChats(ctx: Ctx): Extras {
       await delay(80);
       const sh = shellOf(repo, id);
       return { command: { ...sh.command }, output: sh.output, offset: 0, next_offset: sh.output.length, truncated: false };
+    },
+    async generalUnwatch(opts) {
+      await delay(80);
+      const c = chat(GENERAL_CHAT);
+      c.watches = opts.all ? [] : c.watches.filter((w) => w.id !== opts.id).map((w) => ({ ...w, repos: w.repos.filter((r) => !opts.repos?.includes(r.name) && !opts.repos?.includes(r.path)) })).filter((w) => w.repos.length);
+      add(c, { kind: "notice", text: "watches changed" });
+      return c.watches.map((w) => ({ ...w }));
     },
     async chatMode(repo, mode) {
       await delay(120);

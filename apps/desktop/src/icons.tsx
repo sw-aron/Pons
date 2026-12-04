@@ -45,6 +45,15 @@ export function PlusIcon(props: IconProps) {
   );
 }
 
+/** A speech bubble: the general chat (L112). */
+export function ChatIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4.5 3h7A1.5 1.5 0 0 1 13 4.5v5a1.5 1.5 0 0 1-1.5 1.5H7.5L5 13v-2h-.5A1.5 1.5 0 0 1 3 9.5v-5A1.5 1.5 0 0 1 4.5 3z" />
+    </Svg>
+  );
+}
+
 /** Collapse all: a box with a minus. */
 export function CollapseAllIcon(props: IconProps) {
   return (

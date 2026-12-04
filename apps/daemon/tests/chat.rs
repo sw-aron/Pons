@@ -349,7 +349,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
 
     // The new daemon picks the turn up (the repo is registered) and the
     // transcript is all there.
-    let (_daemon, _) = setup.ponsd(false).await;
+    let (mut daemon, _) = setup.ponsd(false).await;
     let mut client = Client::connect(&setup.socket).await.unwrap();
     // The new runner adopts the live process and catches up on its output;
     // on a slow machine that can take a moment after startup.
@@ -443,4 +443,27 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
     client.call(&root, Request::ChatReset).await.unwrap();
     let status = client.call(&root, Request::ChatStatus).await.unwrap();
     assert_eq!(status["live"], false);
+
+    // The general chat isn't in the repo registry, but queued work must
+    // recover at startup just like a registered repo's chat.
+    daemon.kill().await.unwrap();
+    drop(client);
+    let general = pons_api::chat::general::ensure().unwrap();
+    pons_api::chat::send(
+        &general,
+        &pons_api::chat::ChatSendOptions {
+            text: "queued while the daemon was down".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_daemon, _) = setup.ponsd(false).await;
+    let mut client = Client::connect(&setup.socket).await.unwrap();
+    wait_for_entry(&mut client, &general, "the recovered general turn", |e| {
+        e["kind"] == "turn_end" && e["turn"] == 1
+    })
+    .await;
+    let status = client.call(&general, Request::ChatStatus).await.unwrap();
+    assert_eq!(status["general"], true);
+    client.call(&general, Request::ChatReset).await.unwrap();
 }

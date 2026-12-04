@@ -856,7 +856,13 @@ impl Remote {
                 "approval requests come only from runs on the host",
             );
         }
-        let root = if envelope.request.is_daemon_info() {
+        // The general chat (L112) is the host's, not a repo's: it is
+        // authorized with the caller's host-wide role.
+        let general = match pons_api::general_chat_root(&envelope.repo, &envelope.request) {
+            Ok(general) => general,
+            Err(why) => return error(StatusCode::BAD_REQUEST, &why),
+        };
+        let root = if envelope.request.is_daemon_info() || general.is_some() {
             None
         } else {
             match registered(&envelope.repo) {
@@ -882,11 +888,36 @@ impl Remote {
                 | Request::ChatReset
                 | Request::ChatEnd
                 | Request::ExitQueue { .. }
+                | Request::GeneralSend { .. }
+                | Request::GeneralWatch { .. }
         ) || chat_events_change)
             && let Err(why) =
                 pons_core::permissions::agent_start_allowed(decision.effective, "claude", &[])
         {
             return error(StatusCode::FORBIDDEN, &why);
+        }
+        // Sending directly or granting a watch permission to message a
+        // repo's chat needs the same unscoped-agent permission there as
+        // chat_send. A host-wide role must not override a lower repo role.
+        let targets = match &envelope.request {
+            Request::GeneralSend { repo, .. } => std::slice::from_ref(repo),
+            Request::GeneralWatch { repos, .. } => repos.as_slice(),
+            _ => &[],
+        };
+        for repo in targets {
+            let target = match pons_api::chat::general::registered(repo) {
+                Ok(repo) => PathBuf::from(repo.path),
+                Err(why) => return error(StatusCode::BAD_REQUEST, &why),
+            };
+            let decision = match authorize(caller, Some(&target), Action::AgentStart) {
+                Ok(decision) => decision,
+                Err(response) => return response,
+            };
+            if let Err(why) =
+                pons_core::permissions::agent_start_allowed(decision.effective, "claude", &[])
+            {
+                return error(StatusCode::FORBIDDEN, &why);
+            }
         }
         // Over remote, attachments are bytes the caller sends, never a path
         // on this machine: a path would let a phone read any file here (#156).
@@ -897,10 +928,11 @@ impl Remote {
         }
         // Answering an approval for a landing that changes protected paths
         // is approving it: that needs `approve` (owner), like `pons approve`.
-        if let (Request::ChatAnswer { answer }, Some(root)) = (&envelope.request, root.as_deref())
-            && pons_api::chat::approvals::get(root, answer.id)
+        if let Request::ChatAnswer { answer } = &envelope.request
+            && let Some(chat_root) = root.as_deref().or(general.as_deref())
+            && pons_api::chat::approvals::get(chat_root, answer.id)
                 .is_some_and(|a| a.category == "protected_paths")
-            && let Err(response) = authorize(caller, Some(root), Action::Approve)
+            && let Err(response) = authorize(caller, root.as_deref(), Action::Approve)
         {
             return response;
         }
@@ -925,6 +957,13 @@ impl Remote {
                 caller.human_unless_agent(&mut actor);
                 *from = Some(actor);
             }
+            Request::GeneralSend { from, .. } => {
+                let mut actor = from.take().unwrap_or_default();
+                caller.human_unless_agent(&mut actor);
+                *from = Some(actor);
+            }
+            // Watches are made on the owner's request: the principal.
+            Request::GeneralWatch { by, .. } => *by = Some(caller.human()),
             Request::ChatUnsend { by, .. } => {
                 let mut actor = by.take().unwrap_or_default();
                 caller.human_unless_agent(&mut actor);

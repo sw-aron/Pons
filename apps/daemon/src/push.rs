@@ -102,7 +102,12 @@ pub fn observe(event: &Value) {
 /// The push-worthy notification in a `chat` event, if any.
 pub fn chat_notification(event: &Value) -> Option<Notification> {
     let repo = event["repo"].as_str()?;
-    let name = repo_name(repo);
+    // The general chat (L112): phones open it by its reserved id.
+    let (repo, name) = if pons_api::chat::general::is_general(std::path::Path::new(repo)) {
+        (pons_api::chat::general::GENERAL_ID, "General".to_owned())
+    } else {
+        (repo, repo_name(repo))
+    };
     match event["event"].as_str()? {
         "entry" if event["entry"]["kind"] == "turn_end" => {
             let entry = &event["entry"];
@@ -546,5 +551,18 @@ mod tests {
         let m = expo_message("ExponentPushToken[a]", &pons_core::push::push_text(&n));
         assert_eq!(m["priority"], "high");
         assert_eq!(m["categoryId"], "approval");
+    }
+
+    /// The general chat's pushes (L112) name it, and open it by its id.
+    #[test]
+    fn general_chat_pushes_open_the_general_chat() {
+        let ws = pons_api::chat::general::dir();
+        let end = json!({
+            "type": "chat", "event": "entry", "repo": ws.to_string_lossy(),
+            "entry": { "kind": "turn_end", "exit_code": 0, "stopped": false },
+        });
+        let n = chat_notification(&end).unwrap();
+        assert_eq!(n.repo, pons_api::chat::general::GENERAL_ID);
+        assert_eq!(n.repo_name, "General");
     }
 }

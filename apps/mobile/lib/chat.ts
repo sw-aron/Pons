@@ -1,7 +1,7 @@
 // Following a chat transcript: the first page, then only what's new, from
 // `/v1/events` (main chat) and a since-cursor poll (both chats; the poll is
 // slower while the stream is up).
-import { errorText, type ChatEntry, type ChatStatus } from "@pons/client";
+import { errorText, GENERAL_CHAT, type ChatEntry, type ChatStatus } from "@pons/client";
 import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSession } from "./session";
@@ -69,7 +69,10 @@ export function useFollowChat<S extends ChatStatus>(
     void fetchNew(true);
   }, [key, client, fetchNew]);
 
-  const live = events.state === "open" && !!repoForEvents;
+  // General is addressed by an id, but chat events keep the host's
+  // workspace path, as returned in status (the same shape as repo chats).
+  const eventRepo = repoForEvents === GENERAL_CHAT ? status?.repo : repoForEvents;
+  const live = events.state === "open" && !!eventRepo;
   useFocusEffect(
     useCallback(() => {
       const id = setInterval(() => void fetchNew(), live ? pollMs * 4 : pollMs);
@@ -78,9 +81,9 @@ export function useFollowChat<S extends ChatStatus>(
   );
 
   useEffect(() => {
-    if (!repoForEvents) return;
+    if (!eventRepo) return;
     return subscribe((e) => {
-      if (e.type !== "chat" || (e as { repo?: string }).repo !== repoForEvents) return;
+      if (e.type !== "chat" || (e as { repo?: string }).repo !== eventRepo) return;
       const ev = e as { event: string; entry?: ChatEntry; status?: S };
       if (ev.event === "entry" && ev.entry) {
         const entry = ev.entry;
@@ -95,7 +98,7 @@ export function useFollowChat<S extends ChatStatus>(
         void fetchNew();
       }
     });
-  }, [repoForEvents, subscribe, fetchNew]);
+  }, [eventRepo, subscribe, fetchNew]);
 
   return { entries, status, error, loading, refresh: () => fetchNew(), setStatus };
 }

@@ -747,6 +747,19 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     // Red trunk (#166). A check may raise an alert, which only tells people.
     "pons_trunk_status",
     "pons_trunk_alerts",
+    // The general chat's read tools (L112).
+    "pons_general_status",
+    "pons_general_watches",
+];
+
+/// The general chat's own tools (L112) that change something: only it (or
+/// a person) may use them. Watching is on the owner's request, and visible
+/// and stoppable in the app; messaging a repo chat that no watch includes
+/// asks the owner (see [`decide`]).
+pub const GENERAL_TOOLS: &[&str] = &[
+    "pons_general_watch",
+    "pons_general_unwatch",
+    "pons_general_send",
 ];
 
 /// Pons MCP tools that only change lanes (their files, notes, scope,
@@ -876,7 +889,24 @@ pub fn decide(
     }
     if let Some(pons) = tool.strip_prefix("mcp__pons__") {
         let chat = matches!(requester, Requester::Chat { .. });
-        if PONS_NEVER.contains(&pons) || (chat && SELF_TOOLS.contains(&pons)) {
+        // The general chat's tools (L112): its own, never a repo chat's or
+        // an agent's. It messages a watched repo's chat without asking;
+        // any other repo's chat only with the owner's yes.
+        if GENERAL_TOOLS.contains(&pons) {
+            if !(chat && super::general::is_general(root)) {
+                return Decision::Deny(format!(
+                    "{pons} is the general chat's; repo chats and agents don't direct other chats"
+                ));
+            }
+            let unwatched = pons == "pons_general_send"
+                && !input
+                    .get("repo")
+                    .and_then(Value::as_str)
+                    .is_some_and(super::general::is_watched);
+            if !unwatched {
+                return Decision::Allow;
+            }
+        } else if PONS_NEVER.contains(&pons) || (chat && SELF_TOOLS.contains(&pons)) {
             return Decision::Deny(format!(
                 "{pons} isn't available to {}; a person does that",
                 if chat { "the main chat" } else { "agents" }
@@ -915,6 +945,13 @@ pub fn decide(
         };
         let root = resolve(root, ".");
         match requester {
+            // The general chat (L112): its workspace and every registered
+            // repo's lanes; never a registered main checkout.
+            Requester::Chat { .. } if super::general::is_general(&root) => {
+                if let Some(decision) = super::general::edit_decision(&root, &path) {
+                    return decision;
+                }
+            }
             Requester::Chat { lanes_dir } => {
                 let lanes = resolve(lanes_dir, ".");
                 if path.starts_with(&lanes) {
@@ -948,7 +985,7 @@ pub fn decide(
     Decision::Ask
 }
 
-fn main_checkout_denied() -> Decision {
+pub(crate) fn main_checkout_denied() -> Decision {
     Decision::Deny(
         "edits to the main checkout aren't allowed; work in a lane (pons_lane_new) and land it"
             .into(),

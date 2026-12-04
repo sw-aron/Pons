@@ -486,6 +486,72 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
         .await;
     assert_eq!(status, 403, "{body}");
 
+    // General chat uses host permissions and the same chat-start gate.
+    // Target overrides also apply to watches, which allow later sends.
+    let general = Path::new(pons_api::chat::general::GENERAL_ID);
+    let (status, opened) = c.rpc(&viewer, None, general, "chat_open", json!({})).await;
+    assert_eq!(status, 200, "{opened}");
+    assert_eq!(opened["result"]["status"]["general"], true);
+    for (method, params) in [
+        ("chat_send", json!({ "text": "hi" })),
+        ("general_send", json!({ "repo": root, "text": "hi" })),
+        (
+            "general_watch",
+            json!({ "repos": [root], "instructions": "watch" }),
+        ),
+    ] {
+        let (status, body) = c.rpc(&contrib, None, general, method, params).await;
+        assert_eq!(status, 403, "{method}: {body}");
+    }
+    for role in [Role::Viewer, Role::Contributor] {
+        set_role(&p("maint"), role, Some(&other)).unwrap();
+        for (method, params) in [
+            ("general_send", json!({ "repo": other, "text": "hi" })),
+            (
+                "general_watch",
+                json!({ "repos": ["other"], "instructions": "watch" }),
+            ),
+        ] {
+            let (status, body) = c.rpc(&maint, None, general, method, params).await;
+            assert_eq!(status, 403, "{role} in target repo, {method}: {body}");
+        }
+    }
+    set_role(&p("maint"), Role::Viewer, Some(&other)).unwrap();
+    let (status, watched) = c
+        .rpc(
+            &maint,
+            None,
+            general,
+            "general_watch",
+            json!({ "repos": [root], "instructions": "watch", "by": "human:spoofed" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{watched}");
+    assert_eq!(watched["result"]["by"], "human:maint");
+    let (status, body) = c
+        .rpc(
+            &maint,
+            None,
+            general,
+            "general_unwatch",
+            json!({ "all": true }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = c
+        .rpc(
+            &owner,
+            None,
+            general,
+            "chat_send",
+            json!({ "text": "file", "attachments": [{ "path": "/etc/passwd" }] }),
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "general chat refuses remote local-file paths: {body}"
+    );
+
     // A change set spanning both repos can't be used to land in `other`.
     let member = |repo: &Path, name: &str| pons_core::sets::SetMember {
         repo: repo.to_string_lossy().into_owned(),

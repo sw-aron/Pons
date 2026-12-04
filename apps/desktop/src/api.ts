@@ -1134,8 +1134,27 @@ export interface ChatBackgroundTask {
   /** Unix milliseconds. */
   started_at: number;
 }
+/** The general chat's reserved id (L112): a main chat not tied to a repo,
+ * working in ~/.pons/general. Sent wherever a repo path goes. */
+export const GENERAL_CHAT = "@general";
+
+/** A general-chat watch (L112): repos and the owner's instructions. */
+export interface GeneralWatch {
+  id: number;
+  repos: { name: string; path: string }[];
+  instructions: string;
+  by: string;
+  /** Unix milliseconds. */
+  created_at: number;
+}
+
 export interface ChatStatus {
+  /** The repo root, or the general chat's workspace. */
   repo: string;
+  /** The general chat (L112), not a repo's. */
+  general?: boolean;
+  /** The general chat's watches (L112): projects whose events it gets. */
+  watches?: GeneralWatch[];
   running: boolean;
   turn: number | null;
   /** Unix milliseconds. */
@@ -1596,6 +1615,9 @@ export const api = {
   chatReset: (repo: string) => request<ChatStatus>(repo, "chat_reset"),
   /** The owner's choice of approval mode (#144); "full" only after a confirmDialog. */
   chatMode: (repo: string, mode: ApprovalMode | "default") => request<ChatStatus>(repo, "chat_mode", { mode }),
+  /** Stop the general chat's watches (L112): one (`id`), some repos, or all. */
+  generalUnwatch: (opts: { id?: number; repos?: string[]; all?: boolean }) =>
+    request<GeneralWatch[]>(GENERAL_CHAT, "general_unwatch", opts),
   chatApprovals: (repo: string, all = false) =>
     request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
   /** A person's answer to an approval (only on their click). */

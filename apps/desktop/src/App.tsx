@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { FoldIcon, PlusIcon } from "./icons";
-import { api, inTauri, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
+import { ChatIcon, FoldIcon, PlusIcon } from "./icons";
+import { api, GENERAL_CHAT, inTauri, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
+import { GeneralChat } from "./views/ChatTab";
 import { normalizeTab, RepoView, type RepoTab } from "./views/RepoView";
 import type { ActivitySection } from "./views/ActivityTab";
 import { AssetsView } from "./views/AssetsView";
@@ -29,7 +30,9 @@ export type Route =
   | { kind: "repo"; repo: string; tab: RepoTab; section?: ActivitySection; /** Activity › Landed: the commit to scroll to. */ focus?: string }
   | { kind: "assets"; section?: "machines"; at?: number }
   | { kind: "settings"; section?: SettingsSectionId; /** Changes on each pick, so the same section scrolls again. */ at?: number }
-  | { kind: "add" };
+  | { kind: "add" }
+  /** The general chat (L112): not tied to a repo. */
+  | { kind: "general" };
 
 function loadRoute(): Route | null {
   try {
@@ -98,6 +101,7 @@ export function App() {
           openAddPage={() => go({ kind: "add" })}
         />
         <div className="side-scroll" data-tour="projects">
+          {!query.trim() && <GeneralRow active={route?.kind === "general"} go={go} />}
           <div className="side-results">
           {sorted.map((repo, i) => (
             <RepoGroup
@@ -161,6 +165,7 @@ export function App() {
             agents={(agents.data ?? []).filter((a) => a.repo === route.repo)}
             onRemoved={() => { void repos.reload(); setRoute(null); }} />
         )}
+        {route?.kind === "general" && <GeneralChat go={go} />}
         {route?.kind === "assets" && <AssetsView section={route.section} at={route.at} />}
         {route?.kind === "settings" && (
           <SettingsView section={route.section} at={route.at}
@@ -170,6 +175,31 @@ export function App() {
           <AddRepo onAdded={async (repo) => { await repos.reload(); go({ kind: "repo", repo, tab: "chat" }); }} />
         )}
       </main>
+    </div>
+  );
+}
+
+/** The general chat's row (L112), pinned above the projects: like a project
+ * row (running dot, queued count) but not draggable, with no lanes or + New lane. */
+function GeneralRow({ active, go }: { active: boolean; go: (r: Route) => void }) {
+  const chat = usePoll(() => api.chatStatus(GENERAL_CHAT), [], 5000);
+  return (
+    <div style={{ marginBottom: 6 }} className="repo-group general-group">
+      <button
+        className={`side-item repo-row ${active ? "active" : ""}`}
+        onClick={() => go({ kind: "general" })}
+        title={"A chat not tied to a project: general questions, looking across projects, starting work in a named repo.\nIt works in ~/.pons/general."}
+      >
+        <span className="side-icon faint"><ChatIcon /></span>
+        <span className="grow">General</span>
+        {chat.data?.watches?.length ? (
+          <span className="meta" title={chat.data.watches.map((w) => `${w.repos.map((r) => r.name).join(", ")}: ${w.instructions}`).join("\n")}>
+            watching {chat.data.watches.flatMap((w) => w.repos.map((r) => r.name)).join(", ")}
+          </span>
+        ) : null}
+        {chat.data?.queued ? <span className="meta" title="Messages waiting for the general chat">{chat.data.queued} queued</span> : null}
+        {chat.data?.running && <span className="dot pulse" title="The general chat is working" />}
+      </button>
     </div>
   );
 }

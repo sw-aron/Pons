@@ -1,4 +1,5 @@
 import type { PonsClient } from "./client";
+import { GENERAL_CHAT } from "./types";
 import type {
   AgentChatLog,
   GithubAppStatus,
@@ -39,6 +40,7 @@ import type {
   TestOutcome,
   TestedLanding,
   WhoAmI,
+  GeneralWatch,
 } from "./types";
 
 export interface RemoteOptions {
@@ -186,6 +188,7 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     chatRunStop: (repo, id, lane = null) => request<ShellCommand>(repo, "chat_run_stop", defined({ id, lane })),
     chatRunOutput: (repo, id, lane = null) => request<ShellOutput>(repo, "chat_run_output", defined({ id, lane })),
     chatMode: (repo, mode) => request<ChatStatus>(repo, "chat_mode", { mode }),
+    generalUnwatch: (opts) => request<GeneralWatch[]>(GENERAL_CHAT, "general_unwatch", opts),
     chatReply: (repo, id, answers) =>
       request<ChatApproval>(repo, "chat_answer", answers ? { id, allow: true, answers } : { id, allow: false }),
 

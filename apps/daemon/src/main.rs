@@ -235,6 +235,12 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     for repo in pons_api::registered_repos().unwrap_or_default() {
         daemon.ensure_chat_runner(&runtime, Path::new(&repo.path));
     }
+    let general = pons_api::chat::general::dir();
+    if general.is_dir()
+        && let Some(root) = pons_api::chat::general::resolve(&general)
+    {
+        daemon.ensure_chat_runner(&runtime, &root);
+    }
     // `!` commands left running by an earlier daemon (one that crashed) are
     // followed again; ones that ended meanwhile get their end recorded.
     for target in pons_api::chat::shell::unfinished() {
@@ -433,6 +439,10 @@ pub(crate) async fn handle(
         info["http"] = serde_json::json!(http);
         info["remote"] = serde_json::json!(remote);
         return Ok(info);
+    }
+    // The general chat (L112) isn't a repo: its workspace is its root.
+    if let Some(root) = pons_api::general_chat_root(&envelope.repo, &envelope.request)? {
+        return daemon.chat(root, envelope.request).await;
     }
     let root = pons_engine::find_root(&envelope.repo).map_err(|e| e.to_string())?;
     if envelope.request.is_chat() {

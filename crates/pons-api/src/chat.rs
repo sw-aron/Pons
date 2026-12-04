@@ -60,6 +60,7 @@ pub use pons_core::agent_settings::ApprovalMode;
 pub mod approvals;
 pub mod attachments;
 pub mod events;
+pub mod general;
 pub mod live;
 pub mod shell;
 
@@ -294,6 +295,20 @@ pub struct ChatState {
     /// next message sent gets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_context: Option<String>,
+    /// The general chat's watches (L112): projects whose events it gets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<general::Watch>,
+    /// The last watch id given out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_watch: u64,
+    /// The general chat's messages to repo chats still waiting for an
+    /// answer: repo root -> message id there.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub awaiting: std::collections::BTreeMap<String, u64>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl ChatState {
@@ -521,6 +536,14 @@ pub struct ChatStatus {
     /// The chat's own choice (`None`: it follows the default).
     #[serde(default)]
     pub approval_mode_chosen: Option<ApprovalMode>,
+    /// Whether this is the general chat (L112), not a repo's: `repo` is
+    /// then its workspace (`~/.pons/general`).
+    #[serde(default)]
+    pub general: bool,
+    /// The general chat's watches (L112): the projects whose events it
+    /// gets, with the owner's instructions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<general::Watch>,
 }
 
 /// A chat session, archived or current (`pons chat sessions`).
@@ -837,6 +860,8 @@ fn status_of(state: &ChatState) -> ChatStatus {
         shells: shell::running(&chat_dir(Path::new(&state.repo))),
         approval_mode: effective_approval_mode(state),
         approval_mode_chosen: state.approval_mode,
+        general: general::is_general(Path::new(&state.repo)),
+        watches: state.watches.clone(),
     }
 }
 
@@ -1375,7 +1400,17 @@ pub(crate) fn message_turn(root: &Path, id: u64) -> MessageTurn {
 }
 
 /// The settle turn's prompt.
-pub(crate) fn settle_prompt(lanes: &[String]) -> String {
+pub(crate) fn settle_prompt(root: &Path, lanes: &[String]) -> String {
+    if general::is_general(root) {
+        return "[Pons] The person is ending the general chat session. Summarize the work in your \
+workspace and across projects, decisions, and next steps. Name the repo for every lane or project \
+you mention, and pass an explicit repo to any Pons tool. Leave handoff notes on unfinished lanes \
+you created directly; do not settle other orchestrators' lanes. Don't start new work or agents. \
+Watches and pending replies end with this session; mention any watching the person may want to \
+restart. Running repo chats and agents continue. Answer with the session summary only, under \
+40 lines; Pons stores it for the next session."
+            .to_owned();
+    }
     let owned = if lanes.is_empty() {
         "none recorded (check `pons_lanes` for lanes you created this session)".to_owned()
     } else {
@@ -1547,6 +1582,24 @@ fn archive_session(
     state.context_tokens = 0;
     state.context_limit = None;
     state.context_noticed = false;
+    // Replies belong to this session even when it has no watches (L112).
+    state.awaiting.clear();
+    if general::is_general(Path::new(&state.repo)) {
+        // Reset carries people's queued messages forward, but the old
+        // session's watch instructions must not start new event turns.
+        state.queue.retain(|message| message.source != "event");
+    }
+    // The general chat's watches last a session (L112).
+    if !state.watches.is_empty() {
+        state.watches.clear();
+        chat.push(
+            None,
+            None,
+            ChatEntryKind::Notice {
+                text: "watches ended with the session".into(),
+            },
+        );
+    }
     Ok(session)
 }
 
@@ -1841,7 +1894,13 @@ pub(crate) fn next_turn_briefing(root: &Path) -> Option<String> {
     let state = read_state(&chat_dir(root), root);
     let fresh = state.running.is_none() && !state.session_started;
     let first = state.queue.first()?;
-    if !fresh || first.source == END_SOURCE || !root.join(".pons").is_dir() {
+    if !fresh || first.source == END_SOURCE {
+        return None;
+    }
+    if general::is_general(root) {
+        return Some(general::briefing(root).text);
+    }
+    if !root.join(".pons").is_dir() {
         return None;
     }
     let repo = root.to_owned();
@@ -1899,7 +1958,7 @@ fn start_turn(
         chat.state.session_id = Some(session_id.clone());
         let settling = messages.iter().any(|m| m.source == END_SOURCE);
         let mut prompt = if settling {
-            settle_prompt(&chat.state.session_lanes)
+            settle_prompt(root, &chat.state.session_lanes)
         } else {
             turn_prompt(&messages)
         };
@@ -1989,7 +2048,11 @@ pub fn pons_bin() -> PathBuf {
 }
 
 /// The repo's lanes directory (created, so Claude Code can be given it).
+/// The general chat (L112) has none: its workspace stands in.
 pub(crate) fn lanes_dir(root: &Path) -> PathBuf {
+    if general::is_general(root) {
+        return root.to_owned();
+    }
     let config = pons_core::config::RepoConfig::load(&root.join(".pons").join("config.toml")).ok();
     let dir = match config.as_ref().and_then(|c| c.lanes_dir.clone()) {
         Some(dir) => root.join(dir),
@@ -2005,10 +2068,15 @@ pub(crate) fn lanes_dir(root: &Path) -> PathBuf {
     std::fs::canonicalize(&dir).unwrap_or(dir)
 }
 
-pub(crate) fn chat_actor(model: Option<&str>) -> String {
+pub(crate) fn chat_actor(root: &Path, model: Option<&str>) -> String {
+    let name = if general::is_general(root) {
+        general::GENERAL_AGENT
+    } else {
+        CHAT_AGENT
+    };
     match model {
-        Some(m) => format!("agent:{CHAT_AGENT}@{m}"),
-        None => format!("agent:{CHAT_AGENT}"),
+        Some(m) => format!("agent:{name}@{m}"),
+        None => format!("agent:{name}"),
     }
 }
 
@@ -2047,16 +2115,47 @@ pub(crate) fn claude_settings(root: &Path, lanes: &Path, mode: ApprovalMode) -> 
             allow.push(format!("mcp__pons__{tool}"));
         }
     }
-    for tool in approvals::EDIT_TOOLS {
-        allow.push(format!("{tool}({})", rule_path(lanes)));
+    // The general chat (L112) edits in its workspace and any registered
+    // repo's lanes, never a registered main checkout.
+    let in_general = general::is_general(root);
+    let edit_dirs = if in_general {
+        general::edit_dirs(root)
+    } else {
+        vec![lanes.to_owned()]
+    };
+    for dir in &edit_dirs {
+        for tool in approvals::EDIT_TOOLS {
+            allow.push(format!("{tool}({})", rule_path(dir)));
+        }
     }
     let mut deny: Vec<String> = SELF_TOOLS
         .iter()
         .map(|t| format!("mcp__pons__{t}"))
         .collect();
-    if !lanes.starts_with(root) {
+    // The general chat's tools (L112): only it uses them. Its messages to
+    // repo chats always reach the prompt tool, which allows watched repos
+    // and asks the owner about the rest, whatever the mode.
+    let mut ask = vec![approvals::QUESTION_TOOL.to_owned()];
+    for tool in approvals::GENERAL_TOOLS {
+        let rule = format!("mcp__pons__{tool}");
+        if !in_general {
+            deny.push(rule);
+        } else if *tool == "pons_general_send" {
+            ask.push(rule);
+        } else {
+            allow.push(rule);
+        }
+    }
+    let checkouts = if in_general {
+        general::main_checkouts()
+    } else if !lanes.starts_with(root) {
+        vec![root.to_owned()]
+    } else {
+        Vec::new()
+    };
+    for checkout in &checkouts {
         for tool in approvals::EDIT_TOOLS {
-            deny.push(format!("{tool}({})", rule_path(root)));
+            deny.push(format!("{tool}({})", rule_path(checkout)));
         }
     }
     // Pons's own state (the approval mode, chats' approvals, permissions)
@@ -2069,8 +2168,8 @@ pub(crate) fn claude_settings(root: &Path, lanes: &Path, mode: ApprovalMode) -> 
             "deny": deny,
             // AskUserQuestion always reaches the prompt tool, so the owner
             // answers it in the chat whatever the mode (#157).
-            "ask": [approvals::QUESTION_TOOL],
-            "additionalDirectories": [lanes],
+            "ask": ask,
+            "additionalDirectories": edit_dirs,
         }
     })
 }
@@ -2078,7 +2177,7 @@ pub(crate) fn claude_settings(root: &Path, lanes: &Path, mode: ApprovalMode) -> 
 /// The MCP config that runs this machine's `pons mcp` for the repo.
 pub(crate) fn mcp_config(root: &Path, model: Option<&str>) -> Value {
     approvals::pons_mcp_config(&[
-        ("PONS_ACTOR", chat_actor(model)),
+        ("PONS_ACTOR", chat_actor(root, model)),
         ("PONS_THREAD", chat_thread(root)),
         ("PONS_CHAT", root_string(root)),
     ])
@@ -2087,16 +2186,20 @@ pub(crate) fn mcp_config(root: &Path, model: Option<&str>) -> Value {
 /// The `claude` arguments for a turn (the prompt goes on stdin).
 pub(crate) fn claude_args(root: &Path, turn: &RunningTurn, mode: ApprovalMode) -> Vec<String> {
     let lanes = lanes_dir(root);
-    let prompt = PROMPT
-        .replace("{{repo}}", &root_string(root))
-        .replace("{{lanes_dir}}", &lanes.to_string_lossy())
-        .replace(
-            "{{repo_name}}",
-            &root
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        );
+    let prompt = if general::is_general(root) {
+        general::prompt(root)
+    } else {
+        PROMPT
+            .replace("{{repo}}", &root_string(root))
+            .replace("{{lanes_dir}}", &lanes.to_string_lossy())
+            .replace(
+                "{{repo_name}}",
+                &root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+    };
     let mut args: Vec<String> = [
         "-p",
         "--output-format",
@@ -2176,7 +2279,7 @@ fn spawn_turn(
         .current_dir(root)
         .env("PONS_CHAT_PROMPT", &prompt_file)
         .env("PONS_AGENT_EXIT", &exit)
-        .env("PONS_ACTOR", chat_actor(turn.model.as_deref()))
+        .env("PONS_ACTOR", chat_actor(root, turn.model.as_deref()))
         .env("PONS_THREAD", chat_thread(root))
         .env("PONS_CHAT", root)
         // Started from inside a Claude Code session (the CLI run by an
@@ -3804,7 +3907,7 @@ warning: something on stderr
         assert_eq!(ids(&take_turn_messages(&mut queue)), vec![3]);
         assert_eq!(ids(&take_turn_messages(&mut queue)), vec![4]);
         assert!(queue.is_empty());
-        let prompt = settle_prompt(&["a".into(), "b".into()]);
+        let prompt = settle_prompt(Path::new("/repo"), &["a".into(), "b".into()]);
         assert!(prompt.contains("owns: a, b."), "{prompt}");
         assert!(prompt.contains("pons_note"));
     }
