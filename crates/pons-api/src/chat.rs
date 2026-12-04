@@ -131,10 +131,22 @@ pub struct QueuedMessage {
     /// its last turn, with their output (#147).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// Sent while a live turn runs (L103): Pons holds it, so it can still be
+    /// unsent or edited, until the running turn's current step ends (the
+    /// stream shows an assistant message, a tool call or a tool result),
+    /// then hands it to the process, which reads it at its next step. The
+    /// apps show it as "sends at the next step". Cleared when the step ends
+    /// or the turn does.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub next_step: bool,
 }
 
 fn user_source() -> String {
     "user".to_owned()
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// The turn in progress.
@@ -980,6 +992,14 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
         let id = chat.push(None, None, entry);
         // Queued only behind a running turn; otherwise it starts one (#144).
         let queued = chat.state.running.is_some();
+        // A person's message sent while a live turn runs waits for the
+        // turn's step to end (L103), so it can be unsent until then.
+        let next_step = source == "user"
+            && chat
+                .state
+                .running
+                .as_ref()
+                .is_some_and(|r| r.live.is_some());
         let context = join_context(chat.state.held_context.take(), shell::context_in(&chat.dir));
         chat.state.queue.push(QueuedMessage {
             id,
@@ -990,6 +1010,7 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
             sent: None,
             attachments: files,
             context,
+            next_step,
         });
         if let Some(model) = &options.model {
             chat.state.model = Some(model.clone()).filter(|m| !m.is_empty());
@@ -1375,6 +1396,7 @@ pub fn end(root: &Path) -> Result<ChatEnded, String> {
             sent: None,
             attachments: Vec::new(),
             context: None,
+            next_step: false,
         });
         chat.state.ending = Some(id);
         Ok((Some(id), None))
@@ -2304,6 +2326,10 @@ pub(crate) fn finish_in(
             chat.state.context_limit = Some(window);
         }
         chat.state.running = None;
+        // Messages waiting for the turn's next step go as the next turn.
+        for m in &mut chat.state.queue {
+            m.next_step = false;
+        }
         let record = AgentRunRecord {
             id: format!(
                 "chat-{}-{n}",
@@ -3168,6 +3194,7 @@ warning: something on stderr
             sent: None,
             attachments: Vec::new(),
             context: None,
+            next_step: false,
         };
         assert_eq!(turn_prompt(&[m(1, "one", "user")]), "one");
         let merged = turn_prompt(&[m(1, "one", "user"), m(2, "checks failed", "event")]);
@@ -3632,6 +3659,7 @@ warning: something on stderr
             sent: None,
             attachments: Vec::new(),
             context: None,
+            next_step: false,
         };
         let mut queue = vec![m(1, "user"), m(2, "event"), m(3, END_SOURCE), m(4, "user")];
         let ids = |v: &[QueuedMessage]| v.iter().map(|m| m.id).collect::<Vec<_>>();

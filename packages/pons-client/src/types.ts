@@ -321,7 +321,12 @@ export interface ChatQueued {
   from: string;
   source?: string;
   at: number;
+  /** Written to the live process and not yet taken in (its batch id). */
   sent?: string | null;
+  /** Sent mid-turn (L103): held, still editable and unsendable, until the
+   * running turn's current step ends; then it's read at the turn's next step. */
+  next_step?: boolean;
+  attachments?: ChatAttachment[];
 }
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
 /** A permission request from the chat or a lane agent, waiting for a person. */
@@ -538,6 +543,12 @@ export interface ChatLog {
 /** `chat_open` (#128): the current session, created if there was none. */
 export interface ChatOpened extends ChatLog {
   created: boolean;
+}
+/** `chatUnsend` (#183): the message taken back, e.g. to edit and send again. */
+export interface ChatUnsent {
+  id: number;
+  message: ChatQueued;
+  status: ChatStatus;
 }
 export interface ChatSent {
   id: number;

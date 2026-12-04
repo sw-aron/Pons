@@ -6,7 +6,11 @@
 # mid-turn joins the turn at its next step, an `interrupt` control request
 # ends the turn (queued messages then run). Otherwise it reads one prompt
 # from stdin. Live stdin lines are kept in stdin-<n>.jsonl; with
-# $FAKE_OUT/stall present, the next line read makes it stop reading (stuck). A prompt with SLOW waits mid-turn ($FAKE_SLOW_SECS, else 30s).
+# $FAKE_OUT/stall present, the next line read makes it stop reading (stuck).
+# A prompt with SLOW runs a slow tool mid-turn ($FAKE_SLOW_SECS, else 30s)
+# and its later steps take a moment ($FAKE_STEP_SECS, else 1s), as model
+# calls and tools do. Like Claude Code, input that arrives mid-turn is taken
+# in after a tool result, before the next model call.
 # Live, a prompt with BGTASK starts a background task (a `sleep` in the
 # process group, its pid in bgtask.pid) and reports it like Claude Code's
 # background Bash; BGDONE finishes it.
@@ -32,10 +36,14 @@ init() {
 }
 slow() {
   case "$1" in *SLOW*)
-    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"thinking slowly"}]},"parent_tool_use_id":null}'
-    sleep "${FAKE_SLOW_SECS:-30}";;
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"thinking slowly"},{"type":"tool_use","id":"toolu_slow","name":"Bash","input":{"command":"sleep"}}]},"parent_tool_use_id":null}'
+    sleep "${FAKE_SLOW_SECS:-30}"
+    echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_slow","content":"slept"}]},"parent_tool_use_id":null}'
+    step=1;;
   esac
 }
+# A model call or tool taking a moment (slow turns only).
+pause() { if [ -n "$step" ]; then sleep "${FAKE_STEP_SECS:-1}"; fi; }
 bg_event() {
   echo '{"type":"system","subtype":"'"$1"'","task_id":"bgtask1","run_id":"run1","tool_use_id":"toolu_bg"'"$2"',"uuid":"bg-'"$1"'","session_id":"'"$session"'"}'
 }
@@ -56,8 +64,11 @@ background() {
   esac
 }
 tools() {
+  pause
   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"on it"},{"type":"tool_use","id":"toolu_1","name":"mcp__pons__pons_lanes","input":{}}]},"parent_tool_use_id":null}'
+  pause
   echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"[]"}]},"parent_tool_use_id":null}'
+  if [ -n "$live" ]; then join; fi
   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]},"parent_tool_use_id":null}'
 }
 result() {
@@ -88,16 +99,20 @@ take_in() {
     printf '%s\n' "$c" >> "$1.text"
   done < "$1"
 }
+# Messages that came in meanwhile join this turn at its next step.
+join() {
+  lock; joined=""; if [ -s "$q" ]; then mv "$q" "$batch.join"; joined=1; fi; unlock
+  if [ -n "$joined" ]; then take_in "$batch.join"; fi
+}
 turn() {
   batch="$1"
   while :; do
+    step=""
     init
     take_in "$batch"
     slow "$(cat "$batch.text")"
     background "$(cat "$batch.text")"
-    # Messages that came in meanwhile join this turn at its next step.
-    lock; joined=""; if [ -s "$q" ]; then mv "$q" "$batch.join"; joined=1; fi; unlock
-    [ -n "$joined" ] && take_in "$batch.join"
+    join
     tools
     result success "$(cost)"
     # Anything later is the next turn.

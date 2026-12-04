@@ -13,6 +13,7 @@ import type {
   ChatLog,
   ChatOpened,
   ChatSent,
+  ChatUnsent,
   ChatSession,
   ChatSessionView,
   ChatStatus,
@@ -97,6 +98,13 @@ export interface PonsClient {
    * the text refer to them by position (#156, see `attachmentRefs`).
    */
   chatSend(repo: string, text: string, attachments?: AttachmentInput[]): Promise<ChatSent>;
+  /**
+   * Take back a queued message (#183) that no turn has yet, including one
+   * sent mid-turn that waits for the turn's next step (L103). The host
+   * refuses one the running turn already has. Returns the message (text and
+   * attachments) so it can go back in the composer (Edit).
+   */
+  chatUnsend(repo: string, id: number): Promise<ChatUnsent>;
   /** `background` also stops the chat's background tasks (#163). */
   chatStop(repo: string, clearQueue?: boolean, background?: boolean): Promise<ChatStatus>;
   /** Start over without a handoff (forgets the session). */

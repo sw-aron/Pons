@@ -1010,6 +1010,10 @@ export interface ChatQueued {
   at: number;
   /** Written to the live process and not yet taken in (its batch id). */
   sent?: string | null;
+  /** Sent mid-turn (L103): held in Pons, still editable and unsendable,
+   * until the running turn's current step ends; then it's handed over and
+   * read at the turn's next step. */
+  next_step?: boolean;
   attachments?: ChatAttachment[];
 }
 /** A permission request waiting for (or given) a person's answer. */

@@ -902,6 +902,7 @@ pub async fn agent_send(
             sent: None,
             attachments: files,
             context: chat::shell::context_in(&dir),
+            next_step: false,
         });
         if let Some(model) = options.model.as_deref().filter(|m| !m.is_empty()) {
             c.state.model = Some(model.to_owned());

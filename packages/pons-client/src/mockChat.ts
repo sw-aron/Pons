@@ -10,6 +10,7 @@ import type {
   AgentRun,
   ChatApproval,
   ChatEntry,
+  ChatQueued,
   ChatSession,
   ChatStatus,
   CostReport,
@@ -31,6 +32,7 @@ type Extras = Pick<
   | "chatOpen"
   | "chatStatus"
   | "chatSend"
+  | "chatUnsend"
   | "chatStop"
   | "chatReset"
   | "chatEnd"
@@ -84,7 +86,7 @@ interface ChatState {
   seq: number;
   turn: number;
   running: { turn: number; started: number; timer: ReturnType<typeof setTimeout> | null } | null;
-  queue: { id: number; text: string; from: string; at: number }[];
+  queue: ChatQueued[];
   approvals: ChatApproval[];
   session: number;
   sessions: ChatSession[];
@@ -382,10 +384,24 @@ export function createMockChats(ctx: Ctx): Extras {
         size: Math.floor((f.data.length * 3) / 4),
       }));
       const e = add(c, { kind: "user", text, from: "human:you", ...(attachments.length ? { attachments } : {}) });
-      c.queue.push({ id: e.seq, text, from: "human:you", at: Date.now() });
+      // Mid-turn it waits for the turn's next step (L103).
+      c.queue.push({
+        id: e.seq, text, from: "human:you", source: "user", at: Date.now(),
+        ...(c.running ? { next_step: true } : {}),
+        ...(attachments.length ? { attachments } : {}),
+      });
       const queued = !!c.running;
       startTurn(repo);
       return { id: e.seq, queued, status: status(repo) };
+    },
+    async chatUnsend(repo, id) {
+      await delay(80);
+      const c = chat(repo);
+      const i = c.queue.findIndex((m) => m.id === id);
+      if (i < 0) throw new Error(`message ${id} isn't queued: it was answered or unsent already, or there's no such message`);
+      const [message] = c.queue.splice(i, 1);
+      add(c, { kind: "message_unsent", id, by: "human:you" });
+      return { id, message: { ...message }, status: status(repo) };
     },
     async chatStop(repo, clearQueue = false, background = false) {
       await delay(120);

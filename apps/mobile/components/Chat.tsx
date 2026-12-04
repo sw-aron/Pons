@@ -10,6 +10,13 @@
 // button attaches pictures and puts an `[Image #n]` token at the cursor
 // (#156), kept in step with the chips like on the desktop. Sent messages
 // show their tokens in the accent color with the attachments' names below.
+//
+// A person's message no turn has yet (queued, or sent mid-turn and waiting
+// for the turn's next step, L103) can be taken back where the host allows it
+// (the main chat, #183): Edit and Unsend under its bubble, or long-press it.
+// Edit puts its text and photos back in the composer. Photos come back from
+// this phone's memory of what it sent; the host doesn't hand stored files to
+// other devices, so a message sent elsewhere comes back as text only.
 import {
   waitingMessages,
   askQuestions,
@@ -26,6 +33,7 @@ import {
   type ChatApproval,
   type ChatAttachment,
   type ChatEntry,
+  type ChatQueued,
   type ChatStatus,
   type QuestionPick,
   type ShellOutput,
@@ -34,7 +42,7 @@ import * as ImagePicker from "expo-image-picker";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { confirm } from "../lib/confirm";
+import { choose, confirm } from "../lib/confirm";
 import { mono, space, useTheme } from "../lib/theme";
 import { Markdown, type CodeActions } from "./Markdown";
 import { Button, ErrorBox } from "./ui";
@@ -469,7 +477,12 @@ export interface ChatViewProps {
   /** null: may send. Otherwise why not (shown instead of the composer). */
   cantSend: string | null;
   canAnswer: boolean;
-  onSend(text: string, attachments: AttachmentInput[]): Promise<void>;
+  /** Resolves to the sent message's id where known (to put its photos back on Edit). */
+  onSend(text: string, attachments: AttachmentInput[]): Promise<number | void>;
+  /** Take back a message no turn has yet (#183); unset where the host can't. */
+  onUnsend?(id: number): Promise<ChatQueued>;
+  /** Names this chat, to remember the photos sent from here for Edit. */
+  chatKey?: string;
   /** Show the photo button (the host takes attachments in this chat). */
   canAttach?: boolean;
   onStop?(): Promise<void>;
@@ -502,6 +515,17 @@ interface Picked extends AttachmentInput {
   key: string;
   mime: string;
   uri: string;
+}
+
+/** Photos sent from this phone, by `chatKey:id`, so Edit can put them back
+ * (the host keeps them, but doesn't hand files to other devices). Only the
+ * last few: only a message no turn has yet can be edited. */
+const sentFiles = new Map<string, Picked[]>();
+const SENT_FILES_KEPT = 12;
+function rememberSent(key: string, files: Picked[]) {
+  if (!files.length) return;
+  sentFiles.set(key, files);
+  while (sentFiles.size > SENT_FILES_KEPT) sentFiles.delete(sentFiles.keys().next().value!);
 }
 
 export function ChatView(p: ChatViewProps) {
@@ -647,7 +671,10 @@ export function ChatView(p: ChatViewProps) {
         if (!command) throw new Error("Type a command after the !");
         if (files.length) throw new Error("Attachments can't go with a ! command.");
         await p.onRun!(command);
-      } else await p.onSend(body, files.map(({ name, mime, data }) => ({ name, mime, data })));
+      } else {
+        const id = await p.onSend(body, files.map(({ name, mime, data }) => ({ name, mime, data })));
+        if (typeof id === "number") rememberSent(`${p.chatKey ?? ""}:${id}`, files);
+      }
       putText("", []);
       atBottom.current = true;
     } catch (e) {
@@ -656,6 +683,66 @@ export function ChatView(p: ChatViewProps) {
       setSending(false);
     }
   };
+
+  // Edit or Unsend a message no turn has yet (#183, L103). Edit asks before
+  // replacing a draft, and before dropping photos it can't put back.
+  const [takingBack, setTakingBack] = useState<number | null>(null);
+  const takeBack = async (id: number, edit: boolean, attachments: ChatAttachment[]) => {
+    if (!p.onUnsend || p.cantSend || takingBack !== null) return;
+    const cacheKey = `${p.chatKey ?? ""}:${id}`;
+    const kept = sentFiles.get(cacheKey);
+    const filesBack = kept && kept.length === attachments.length ? kept : null;
+    if (edit) {
+      const { text: cur, files: curFiles } = latest.current;
+      if ((cur.trim() || curFiles.length) && !(await confirm(
+        "Replace your draft?",
+        "Edit puts this message in the composer instead of what you're writing.",
+        "Replace",
+      ))) return;
+      if (attachments.length && !filesBack && !(await confirm(
+        "Edit the text only?",
+        `Its ${attachments.length === 1 ? "attachment isn't" : `${attachments.length} attachments aren't`} available on this phone. Attach ${attachments.length === 1 ? "it" : "them"} again if you still want ${attachments.length === 1 ? "it" : "them"}.`,
+        "Edit text",
+      ))) return;
+    }
+    setTakingBack(id);
+    setSendError(null);
+    try {
+      const message = await p.onUnsend(id);
+      sentFiles.delete(cacheKey);
+      if (edit) {
+        let body = message.text;
+        // Tokens of attachments that didn't come back would point at nothing.
+        if (!filesBack && attachments.length) {
+          body = splitAttachmentTokens(body).map((part) => (typeof part === "string" ? part : "")).join("").replace(/ {2,}/g, " ").trim();
+        }
+        putText(body, filesBack ?? [], body.length);
+        input.current?.focus();
+      }
+    } catch (e) {
+      setSendError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setTakingBack(null);
+    }
+  };
+  const ask = async (id: number, attachments: ChatAttachment[]) => {
+    const picked = await choose(
+      "Queued message",
+      "The chat hasn't read it yet. Edit puts it back in the composer; Unsend takes it back.",
+      [
+        { value: "edit", label: "Edit" },
+        { value: "unsend", label: "Unsend" },
+      ],
+    );
+    if (picked) await takeBack(id, picked === "edit", attachments);
+  };
+  // Messages no turn has, and which of them wait for the turn's next step.
+  const takeable = useMemo(() => new Set([...waiting.queued, ...waiting.starting]), [waiting]);
+  const nextStep = useMemo(
+    () => new Set(running ? (p.status?.queue ?? []).filter((q) => q.next_step && !q.sent).map((q) => q.id) : []),
+    [running, p.status],
+  );
+  const queuedIds = useMemo(() => new Set(waiting.queued), [waiting]);
 
   const stop = async () => {
     if (!p.onStop) return;
@@ -682,9 +769,17 @@ export function ChatView(p: ChatViewProps) {
     switch (item.kind) {
       case "user": {
         const mine = item.from.startsWith("human:");
+        const id = Number(item.key);
+        const canTake = !!p.onUnsend && !p.cantSend && mine && takeable.has(id);
+        const busy = takingBack === id;
         return (
           <View style={[s.userRow, !mine && { justifyContent: "flex-start" }]}>
-            <View style={[s.bubble, { backgroundColor: mine ? t.accSoft : t.raised, borderColor: mine ? t.accBorder : t.border }]}>
+            <Pressable
+              onLongPress={canTake ? () => void ask(id, item.attachments) : undefined}
+              disabled={!canTake || busy}
+              delayLongPress={350}
+              accessibilityHint={canTake ? "Long-press to edit or unsend" : undefined}
+              style={[s.bubble, { backgroundColor: mine ? t.accSoft : t.raised, borderColor: mine ? t.accBorder : t.border, opacity: busy ? 0.5 : 1 }]}>
               {!mine && <Text style={[s.meta, { color: t.text3 }]}>{item.from}</Text>}
               {!!item.text && (
                 <Text selectable style={[s.userText, { color: t.text }]}>
@@ -704,8 +799,27 @@ export function ChatView(p: ChatViewProps) {
                   #{i + 1} {a.name}
                 </Text>
               ))}
-            </View>
-            {starting.has(Number(item.key)) && <Text style={[s.meta, s.starting, { color: t.text3 }]}>starting…</Text>}
+            </Pressable>
+            {(canTake || starting.has(id) || queuedIds.has(id)) && (
+              <View style={s.userActions}>
+                {queuedIds.has(id) && (
+                  <Text style={[s.meta, { color: t.text3 }]}>{nextStep.has(id) ? "sends at the next step" : "queued"}</Text>
+                )}
+                {starting.has(id) && <Text style={[s.meta, { color: t.text3 }]}>starting…</Text>}
+                {canTake && (
+                  <>
+                    <Pressable onPress={() => void takeBack(id, true, item.attachments)} disabled={busy} hitSlop={8}
+                      accessibilityRole="button" accessibilityLabel="Edit this message">
+                      <Text style={[s.meta, s.action, { color: t.accText }]}>Edit</Text>
+                    </Pressable>
+                    <Pressable onPress={() => void takeBack(id, false, item.attachments)} disabled={busy} hitSlop={8}
+                      accessibilityRole="button" accessibilityLabel="Unsend this message">
+                      <Text style={[s.meta, s.action, { color: t.accText }]}>Unsend</Text>
+                    </Pressable>
+                  </>
+                )}
+              </View>
+            )}
           </View>
         );
       }
@@ -844,7 +958,7 @@ export function ChatView(p: ChatViewProps) {
             <TextInput
               ref={input}
               style={[s.input, shellMode && { fontFamily: mono, fontSize: 14 }, { color: t.text, backgroundColor: t.raised, borderColor: t.border }]}
-              placeholder={p.placeholder ?? (running ? (p.status?.live ? "It sees this at its next step" : "Queued until this turn ends") : p.onRun ? "Message, or ! to run a command" : "Message")}
+              placeholder={p.placeholder ?? (running ? (p.status?.live ? "Sends at its next step" : "Queued until this turn ends") : p.onRun ? "Message, or ! to run a command" : "Message")}
               placeholderTextColor={t.text3}
               value={text}
               onChangeText={onChangeText}
@@ -890,7 +1004,8 @@ const s = StyleSheet.create({
   },
   content: { padding: space.lg, gap: space.md, paddingBottom: space.xl },
   userRow: { flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap" },
-  starting: { width: "100%", textAlign: "right", marginTop: 2 },
+  userActions: { width: "100%", flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: space.md, marginTop: 3 },
+  action: { fontWeight: "600" },
   bubble: { maxWidth: "88%", borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingVertical: space.sm, gap: 2 },
   userText: { fontSize: 15, lineHeight: 21 },
   assistant: { paddingRight: space.lg },

@@ -1584,7 +1584,7 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
         return { name, mime, path, size };
       });
       const id = chatPush({ kind: "user", text, from: "human:you", ...(attachments.length ? { attachments } : {}) });
-      chatMock.queue.push({ id, text, from: "human:you", source: "user", at: Date.now(), ...(attachments.length ? { attachments } : {}) });
+      chatMock.queue.push({ id, text, from: "human:you", source: "user", at: Date.now(), ...(chatMock.running ? { next_step: true } : {}), ...(attachments.length ? { attachments } : {}) });
       const queued = !!chatMock.running;
       setTimeout(chatRun, 300);
       return { id, queued, status: chatStatusMock() };
