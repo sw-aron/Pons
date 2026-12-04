@@ -22,6 +22,38 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.7",
+    date: "2026-12-04",
+    items: [
+      {
+        title: "Edit or unsend a message",
+        text: "A message you send while the chat is working waits until the agent's next step. Until then, hover it to Edit or Unsend. On your phone, tap the actions under it or long-press it.",
+        anchor: "chat",
+      },
+      {
+        title: "Arrange your projects",
+        text: "Drag a project in the sidebar to move it. The order is remembered.",
+        anchor: "projects",
+      },
+      {
+        title: "Issues stay in sync",
+        text: "The Issues tab syncs with GitHub when you open it and every few minutes while it's open.",
+      },
+      {
+        title: "A quieter chat",
+        text: "Several calls to the same tool in a row show as one row, like Bash (3/5). Click it to see each call.",
+      },
+      {
+        title: "Phone chat",
+        text: "The chat opens at the newest message, and a button tells you when new ones arrive while you're scrolled up. Queue exit sits at the top right, Send is a round button, and deleting into an [Image #1] removes the whole reference.",
+      },
+      {
+        title: "Published as you",
+        text: "Pull requests from Pons are opened and merged as the project's git account, so commits on GitHub carry your name, not the Pons bot's.",
+      },
+    ],
+  },
+  {
     version: "0.2.6",
     date: "2026-12-03",
     items: [
