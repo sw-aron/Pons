@@ -336,6 +336,24 @@ function Transcript(props: {
       continue;
     }
     if (e.kind === "tool_result" && calls.has(e.id)) continue;
+    // A run of calls to the same plain tool (Bash, Read…) folds into one row,
+    // "Bash (3/5)"; Pons actions, which say what changed and link to it, stay
+    // on their own.
+    if (e.kind === "tool_call" && !isPonsTool(e.name)) {
+      const group: Extract<ChatEntry, { kind: "tool_call" }>[] = [e];
+      let j = i + 1;
+      for (; j < entries.length; j++) {
+        const x = entries[j];
+        if (x.kind === "tool_call" && x.name === e.name) group.push(x);
+        else if (!(x.kind === "tool_result" && calls.has(x.id))) break;
+      }
+      if (group.length > 1) {
+        i = j - 1;
+        const live = liveTurn !== null && e.turn === liveTurn;
+        rows.push(<WorkGroup key={e.seq} repo={repo} go={go} calls={group} results={results} live={live} />);
+        continue;
+      }
+    }
     rows.push(
       <Fragment key={e.seq}>
         <EntryRow repo={repo} go={go} entry={e} result={e.kind === "tool_call" ? results.get(e.id) : undefined}
@@ -697,6 +715,39 @@ function StderrRow({ lines }: { lines: string[] }) {
       <summary className="faint">{lines.length === 1 ? "1 line" : `${lines.length} lines`} of Claude Code output</summary>
       <pre className="log">{lines.join("\n")}</pre>
     </details>
+  );
+}
+
+const isPonsTool = (name: string) => toolName(name).startsWith("pons_");
+
+/** Several calls to one plain tool in a row, as one row: "Bash (3/5)" counts
+ * the finished ones. Open it for each call. */
+function WorkGroup(props: {
+  repo: string; go: Go; calls: Extract<ChatEntry, { kind: "tool_call" }>[]; results: Map<string, ResultEntry>; live: boolean;
+}) {
+  const { repo, go, calls, results, live } = props;
+  const [open, setOpen] = useState(false);
+  const done = calls.filter((c) => results.has(c.id)).length;
+  const running = live && done < calls.length;
+  const failed = calls.filter((c) => results.get(c.id)?.is_error).length;
+  const verb = describeTool(repo, calls[0].name, calls[0].input, undefined, false).verb;
+  return (
+    <div className={`chat-tool ${open ? "open" : ""}`}>
+      <div className="chat-tool-head" onClick={() => setOpen(!open)} title={toolName(calls[0].name)}>
+        {running ? <Spinner /> : failed ? <span className="status fail">✕</span> : <span className="status none">·</span>}
+        <span className="muted">{verb} <span className="faint">({live ? done : calls.length}/{calls.length})</span></span>
+        <span className="grow" />
+        {failed > 0 && <span className="faint small-text">{failed} failed</span>}
+        <span className="faint caret">{open ? "▾" : "▸"}</span>
+      </div>
+      {open && (
+        <div className="chat-work-body">
+          {calls.map((c) => (
+            <ToolRow key={c.seq} repo={repo} go={go} name={c.name} input={c.input} result={results.get(c.id)} live={live} />
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
