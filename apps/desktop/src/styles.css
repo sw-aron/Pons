@@ -766,6 +766,15 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-approval { padding: 9px 12px; border-radius: 10px; border: 1px solid var(--acc); background: var(--acc-softer); line-height: 1.5; margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .chat-approval.answered { border-color: var(--border); background: none; }
 .chat-approval-actions { display: flex; gap: 12px; align-items: center; }
+.chat-question-item { display: flex; flex-direction: column; gap: 4px; }
+.chat-question-item + .chat-question-item { border-top: 1px solid var(--border); padding-top: 8px; }
+.chat-question-header { text-transform: uppercase; letter-spacing: 0.04em; }
+.chat-question-options { display: flex; flex-direction: column; gap: 4px; }
+.chat-question-option { display: flex; gap: 8px; align-items: baseline; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
+.chat-question-option.on { border-color: var(--acc); }
+.chat-question-option input { accent-color: var(--acc); margin: 0; }
+.chat-question-other { padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: none; color: inherit; font: inherit; }
+.chat-question-other:focus { outline: none; border-color: var(--acc); }
 
 .chat-notice { align-self: center; text-align: center; font-size: 12px; color: var(--text-3); padding: 2px 0; max-width: 90%; }
 .chat-turn-end { display: flex; gap: 5px; align-items: baseline; color: var(--text-2); min-width: 0; }
@@ -819,12 +828,44 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .stop-square { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
 .provider-mark { flex: none; }
 
+/* Approval mode chip and menu (ApprovalMode.tsx, #144). Full access stands
+   out in the accent; the menu and a confirmation carry the warning. */
+.mode-button { max-width: 160px; }
+.mode-button.full { background: var(--acc-soft); color: var(--acc-text); }
+.mode-button.full .caret { color: var(--acc-text); }
+.mode-icon { flex: none; }
+.mode-popover { position: absolute; bottom: calc(100% + 6px); right: 0; z-index: 30; width: 300px; max-width: calc(100vw - 32px); padding: 4px; background: var(--bg); border: 1px solid var(--border-strong); border-radius: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); font-size: 13px; }
+.mode-row { display: flex; align-items: flex-start; gap: 9px; width: 100%; padding: 7px 8px; border: 0; border-radius: 7px; background: none; text-align: left; color: var(--text); }
+.mode-row:hover { background: var(--bg-hover); }
+.mode-row .mode-icon { margin-top: 2px; color: var(--text-2); }
+.mode-row.full .mode-icon, .mode-row.full .mode-name { color: var(--acc-text); }
+.mode-row .grow { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.mode-name { font-weight: 500; }
+.mode-desc { color: var(--text-2); line-height: 1.35; }
+.mode-check { color: var(--acc-text); }
+.mode-icon-space { flex: none; width: 15px; }
+.segmented { display: inline-flex; gap: 4px; }
+.mode-foot { padding: 6px 8px 4px; border-top: 1px solid var(--border); margin-top: 4px; line-height: 1.4; }
+
+/* Starting (#144): a message sent while no turn runs is a normal bubble
+   with a quiet status until its turn starts. */
+.chat-user-meta .starting { color: var(--text-3); }
+
 /* Attachments: chips in the composer and under sent messages. */
 .composer-files, .chat-attachments { display: flex; flex-wrap: wrap; gap: 6px; }
 .composer-files { margin-bottom: 8px; }
 .attachment-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; height: 26px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text-2); font-size: 12px; }
 .attachment-chip .chip-x { border: 0; background: none; padding: 0; color: inherit; }
 .attachment-thumb { width: 18px; height: 18px; object-fit: cover; border-radius: 4px; }
+button.attachment-chip { cursor: pointer; font: inherit; font-size: 12px; }
+button.attachment-chip:hover { color: var(--text); border-color: var(--text-3, var(--border-strong)); }
+/* Reference tokens in sent messages (#156): small links to the attachment. */
+.attachment-ref { display: inline; padding: 0 5px; margin: 0 1px; border: 0; border-radius: 5px; background: var(--acc-soft); color: var(--acc-text); font: inherit; font-size: 0.92em; line-height: inherit; cursor: pointer; }
+.attachment-ref:hover { text-decoration: underline; }
+.attachment-preview { display: flex; flex-direction: column; gap: 10px; max-width: min(960px, calc(100vw - 32px)); max-height: calc(100vh - 64px); padding: 12px; border-radius: 12px; background: var(--bg); border: 1px solid var(--border); box-shadow: 0 12px 40px rgba(0, 0, 0, 0.3); }
+.attachment-preview-head { display: flex; align-items: center; gap: 8px; min-width: 280px; }
+.attachment-preview img { display: block; max-width: 100%; max-height: calc(100vh - 140px); object-fit: contain; border-radius: 8px; align-self: center; }
+.attachment-preview-loading { display: flex; justify-content: center; padding: 40px; }
 
 /* @ file mentions: a list above the composer. */
 .mention-menu, .model-popover { position: absolute; bottom: calc(100% + 6px); z-index: 30; background: var(--bg); border: 1px solid var(--border-strong); border-radius: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); }

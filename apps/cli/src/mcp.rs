@@ -248,6 +248,14 @@ pub struct ChatRunOutputArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatModeArgs {
+    /// "ask", "auto", "full" or "default" (follow the agent settings). Omit to read the current mode.
+    pub mode: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatAnswerArgs {
     /// The approval's id (from pons_chat_approvals or the transcript).
     pub id: u64,
@@ -256,6 +264,24 @@ pub struct ChatAnswerArgs {
     /// With allow: also allow this tool from now on (for the chat's session, or the agent's lane).
     pub always: Option<bool>,
     /// A note for the run (e.g. why it was denied).
+    pub message: Option<String>,
+    /// The person answering as human:<name>. Defaults to the local user.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatReplyArgs {
+    /// The question's id (an approval with category "question", from pons_chat_approvals).
+    pub id: u64,
+    /// The answers: question (its full text, header or 1-based number) -> answer (an option's label,
+    /// several labels joined with ", " for a multiSelect question, or the person's own text).
+    /// Every question needs one. Omit with dismiss.
+    pub answers: Option<std::collections::BTreeMap<String, String>>,
+    /// true declines the question without answering (the run hears the person didn't answer).
+    pub dismiss: Option<bool>,
+    /// A note for the run (with dismiss).
     pub message: Option<String>,
     /// The person answering as human:<name>. Defaults to the local user.
     pub actor: Option<String>,
@@ -2841,10 +2867,86 @@ refused for the main chat and agents."
                     always: args.always.unwrap_or(false),
                     message: args.message,
                     by,
+                    answers: None,
                 },
             },
         )
         .await
+    }
+
+    #[tool(
+        description = "Answer a QUESTION the main chat or a lane agent asked (Claude Code's AskUserQuestion) as a PERSON: \
+answers maps each question to the chosen option label (labels joined with \", \" for multiSelect) or the person's own \
+text; dismiss=true declines it unanswered. The waiting run continues at once. Only for apps acting on a human's input; \
+refused for the main chat and agents."
+    )]
+    async fn pons_chat_reply(
+        &self,
+        Parameters(args): Parameters<ChatReplyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_in_runs("pons_chat_reply") {
+            return Ok(refused);
+        }
+        let dismiss = args.dismiss.unwrap_or(false);
+        if !dismiss && args.answers.as_ref().is_none_or(|a| a.is_empty()) {
+            return Err(McpError::invalid_params(
+                "give answers (question -> answer) or dismiss=true",
+                None,
+            ));
+        }
+        let by = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty())
+            .or(args.actor);
+        self.run(
+            args.repo,
+            Request::ChatAnswer {
+                answer: pons_api::ApprovalAnswer {
+                    id: args.id,
+                    allow: !dismiss,
+                    always: false,
+                    message: args.message,
+                    by,
+                    answers: if dismiss { None } else { args.answers },
+                },
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "The main chat's approval mode, which also applies to the repo's lane agents (#144): ask (anything \
+the rules don't allow asks a person), auto (Claude Code's auto mode: safe actions run, risky ones become approval cards), \
+full (nothing asks), or default (follow approval_mode in the agent settings). Landing protected paths and secrets always \
+ask. Without mode, returns the chat status (approval_mode, approval_mode_chosen). Changing it is the OWNER's: only for \
+apps acting on a human's click; refused for the main chat and agents."
+    )]
+    async fn pons_chat_mode(
+        &self,
+        Parameters(args): Parameters<ChatModeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(mode) = args.mode.filter(|m| !m.trim().is_empty()) else {
+            return self.run(args.repo, Request::ChatStatus).await;
+        };
+        if Self::refuse_in_runs("pons_chat_mode").is_some()
+            || pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode").is_err()
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "pons_chat_mode isn't available to the main chat or agents; the owner chooses the approval mode",
+            )]));
+        }
+        let mode = mode.trim().to_lowercase();
+        if !["ask", "auto", "full", "default"].contains(&mode.as_str()) {
+            return Err(McpError::invalid_params(
+                format!("mode must be ask, auto, full or default, not {mode:?}"),
+                None,
+            ));
+        }
+        // The server's own identity wins (an agent harness sets it).
+        let by = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        self.run(args.repo, Request::ChatMode { mode, by }).await
     }
 
     #[tool(
@@ -4146,6 +4248,12 @@ Validated before it's written; returns the settings in effect."
         &self,
         Parameters(args): Parameters<AgentConfigSetArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if pons_core::agent_settings::is_owner_only_key(&args.key)
+            && let Err(e) =
+                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(e)]));
+        }
         let repo = args.here.unwrap_or(false).then(|| self.repo(args.repo));
         Self::reply(pons_api::agent_config_set(
             repo.as_deref(),
@@ -4162,6 +4270,12 @@ presets.<name> removes a preset."
         &self,
         Parameters(args): Parameters<AgentConfigUnsetArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if pons_core::agent_settings::is_owner_only_key(&args.key)
+            && let Err(e) =
+                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(e)]));
+        }
         let repo = args.here.unwrap_or(false).then(|| self.repo(args.repo));
         Self::reply(pons_api::agent_config_unset(repo.as_deref(), &args.key))
     }

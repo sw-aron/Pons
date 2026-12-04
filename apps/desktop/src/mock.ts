@@ -4,7 +4,7 @@
 import type {
   PairedDevice,
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  AgentOptions, AgentSettings, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, TailscaleState, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, ApprovalMode, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, TailscaleState, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -804,6 +804,11 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return null;
     case "reveal":
       return null; // Finder isn't reachable from the browser preview.
+    case "chat_attachment_preview": {
+      const path = String(args.path ?? "");
+      if (!mockMime(path).startsWith("image/")) throw `${path.split("/").pop()} isn't an image`;
+      return mockAttachmentData.get(path) ?? MOCK_PICTURE;
+    }
     case "repo_remove":
       return true; // The sample list is fixed; the repo comes back on the next poll.
     case "repos":
@@ -1144,6 +1149,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
 let mockAgentSettings: AgentSettings = {
   soft_cap: 0,
   soft_cap_mode: "warn",
+  approval_mode: "auto",
   orchestrator: { subscription: "claude", model: "claude-opus-5-5", effort: "medium" },
   subscriptions: {
     claude: { enabled: true, roles: ["orchestrator", "coordinator", "worker"], models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], default_model: null, default_effort: null, max_concurrent: 0 },
@@ -1305,6 +1311,20 @@ async function mockCliTools(command: string): Promise<unknown> {
 // it "creates a lane", "lands" it and answers, a step every ~0.7 s.
 
 type MockChatEntry = Record<string, unknown> & { seq: number; ts: number; kind: string; turn?: number };
+const mockQuestion = {
+  id: 1, category: "question", tool: "AskUserQuestion", requester: "chat", lane: null,
+  summary: "ask: Where should the greeting live? (and 1 more)",
+  input: {
+    questions: [
+      { question: "Where should the greeting live?", header: "Location", multiSelect: false,
+        options: [{ label: "Repo root", description: "hello.txt next to README" }, { label: "docs/", description: "With the other docs" }] },
+      { question: "Which languages?", header: "Languages", multiSelect: true,
+        options: [{ label: "English", description: "" }, { label: "Spanish", description: "" }, { label: "Japanese", description: "" }] },
+    ],
+  },
+  created_at: Date.now(), expires_at: Date.now() + 1800_000, status: "pending" as string,
+  answered_by: null as string | null, answers: null as Record<string, string> | null,
+};
 const chatMock = {
   entries: [] as MockChatEntry[],
   /** The live process's background tasks (#163). */
@@ -1318,6 +1338,7 @@ const chatMock = {
   session: "4b1f0c2e-6d1a-4f53-9a57-3c1f2d7e8a90" as string | null,
   model: "claude-opus-5-5",
   effort: "medium" as string | null,
+  mode: null as ApprovalMode | null,
   waiters: [] as (() => void)[],
 };
 function chatPush(entry: Record<string, unknown>, ts = Date.now()) {
@@ -1348,6 +1369,8 @@ function chatStatusMock() {
     agent_started: chatMock.turns > 0 || !!chatMock.running,
     exit: exitMock[REPO] ?? null,
     shells: [...shellMock.keys()].filter((id) => !shellMock.get(id)!.done).map(shellCommandMock),
+    approval_mode: chatMock.mode ?? mockAgentSettings.approval_mode ?? "auto",
+    approval_mode_chosen: chatMock.mode,
   };
 }
 
@@ -1443,6 +1466,11 @@ function sampleTurn(turn: number, messages: number[], t0: number, slug: string, 
     text: "Start Metro from the repo root, then open the app on your phone:\n\n```sh\nnpx expo start --dev-client\n```\n\nWait for `Logs for your project will appear below.` before opening the app.",
   }, t1 + 64_000);
   chatPush({ kind: "turn_end", turn: 2, exit_code: 0, stopped: false, error: null, duration_ms: 4000, usage: { input_tokens: 12, output_tokens: 120, cache_read_tokens: 40_000, cache_write_tokens: 0, cost_usd: 0.02, num_turns: 1 }, model: "claude-opus-5-5", result: null }, t1 + 65_000);
+  // ?question shows a pending AskUserQuestion card (#157).
+  if (typeof location !== "undefined" && new URLSearchParams(location.search).has("question")) {
+    const q = mockQuestion;
+    chatPush({ kind: "approval_request", id: q.id, category: q.category, tool: q.tool, input: q.input, summary: q.summary, requester: q.requester, lane: null });
+  }
 })();
 
 // `!` commands in the preview: a few lines of output, then exit 0 (or
@@ -1541,7 +1569,10 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
         const name = f.name ?? f.path?.split("/").pop() ?? "attachment";
         const size = f.data ? Math.floor((f.data.length * 3) / 4) : 48_213;
         if (size > 10 * 1024 * 1024) throw `${name} is ${(size / 1048576).toFixed(1)} MB; attachments can be at most 10.0 MB`;
-        return { name, mime: f.mime ?? "application/octet-stream", path: `/Users/you/.pons/chat/demo-main/attachments/${seq}/${name}`, size };
+        const mime = f.mime ?? mockMime(name);
+        const path = `/Users/you/.pons/chat/demo-main/attachments/${seq}/${name}`;
+        if (f.data && mime.startsWith("image/")) mockAttachmentData.set(path, `data:${mime};base64,${f.data}`);
+        return { name, mime, path, size };
       });
       const id = chatPush({ kind: "user", text, from: "human:you", ...(attachments.length ? { attachments } : {}) });
       chatMock.queue.push({ id, text, from: "human:you", source: "user", at: Date.now() });
@@ -1589,9 +1620,26 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
       return { command: s ? shellCommandMock(Number(p.id)) : null, output, offset: 0, next_offset: output.length, truncated: false };
     }
     case "chat_approvals":
-      return [];
-    case "chat_answer":
-      throw `no approval #${String(p.id)} is waiting`;
+      return mockQuestion.status === "pending" && chatMock.entries.some((e) => e.kind === "approval_request") ? [mockQuestion] : [];
+    case "chat_answer": {
+      const q = mockQuestion;
+      if (p.id !== q.id || q.status !== "pending" || !chatMock.entries.some((e) => e.kind === "approval_request"))
+        throw `no approval #${String(p.id)} is waiting`;
+      if (p.allow && !p.answers) throw "answer every question";
+      q.status = p.allow ? "allowed" : "denied";
+      q.answered_by = "human:you";
+      q.answers = (p.answers as Record<string, string> | undefined) ?? null;
+      chatPush({ kind: "approval_answer", id: q.id, status: q.status, always: false, by: q.answered_by, message: null, answers: q.answers });
+      return { ...q };
+      }
+    case "chat_mode": {
+      const mode = String(p.mode ?? "");
+      if (!["ask", "auto", "full", "default"].includes(mode)) throw `unknown approval mode "${mode}" (use ask, auto, full)`;
+      chatMock.mode = mode === "default" ? null : (mode as ApprovalMode);
+      const label = { ask: "Ask", auto: "Auto", full: "Full access" }[chatMock.mode ?? mockAgentSettings.approval_mode ?? "auto"];
+      chatPush({ kind: "notice", text: `approval mode: ${chatMock.mode ? label : `the default (${label})`}, set by you (applies from the next message)` });
+      return chatStatusMock();
+    }
     case "chat_reset": {
       if (chatMock.running) throw "a turn is running; stop it first (`pons chat stop`)";
       chatMock.session = null;
@@ -1695,4 +1743,16 @@ async function mockRemoteAccess(command: string, args: Record<string, unknown>):
     magicdns_url: listening ? listener!.magicdns_url ?? null : known ? TS_DNS : null,
     tokens: [{ id: "a1b2c3", name: "phone", scope: "write", created_at: 1764600000 }],
   } satisfies RemoteAccessStatus;
+}
+
+// Chat attachments (#156): pasted images keep their bytes for the preview;
+// picked files (paths) show a stand-in picture.
+const mockAttachmentData = new Map<string, string>();
+const MOCK_PICTURE = `data:image/svg+xml;utf8,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" fill="#f4f4f5"/><rect x="40" y="40" width="560" height="44" rx="8" fill="#e4e4e7"/><rect x="40" y="110" width="360" height="250" rx="8" fill="#e4e4e7"/><rect x="420" y="110" width="180" height="250" rx="8" fill="#d4d4d8"/></svg>',
+)}`;
+function mockMime(name: string): string {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  return ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", pdf: "application/pdf" } as Record<string, string>)[ext]
+    ?? "application/octet-stream";
 }

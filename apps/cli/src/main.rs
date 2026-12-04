@@ -1415,6 +1415,35 @@ enum ChatCommand {
         #[arg(long)]
         lane: Option<String>,
     },
+    /// Show or choose the chat's approval mode (#144), which also applies to
+    /// the repo's lane agents: ask (anything the rules don't allow asks you),
+    /// auto (Claude Code's auto mode: safe actions run, risky ones ask), full
+    /// (nothing asks; use with care), or default (follow `approval_mode` in
+    /// the agent settings). Landing protected paths and secrets always ask.
+    /// Only you can change it: refused inside the chat and agents.
+    Mode {
+        #[arg(value_parser = ["ask", "auto", "full", "default"])]
+        mode: Option<String>,
+    },
+    /// Answer a question the chat or an agent asked (AskUserQuestion): the
+    /// waiting run continues with your answers. `--dismiss` declines it
+    /// (the run hears you didn't answer).
+    Reply {
+        /// The question's id (`pons chat approvals`).
+        id: u64,
+        /// An answer as `<question>=<answer>`, where `<question>` is its
+        /// number (1, 2, ...), header or full text, and `<answer>` an
+        /// option's label, several labels joined with ", " for a
+        /// pick-any question, or your own text. Repeat for each question.
+        #[arg(long = "pick", short = 'p', value_name = "QUESTION=ANSWER")]
+        picks: Vec<String>,
+        /// Decline the question without answering.
+        #[arg(long, conflicts_with = "picks")]
+        dismiss: bool,
+        /// A note for the run (with --dismiss).
+        #[arg(long, short)]
+        message: Option<String>,
+    },
     /// Run queued turns until the queue is empty (started in the background
     /// by `pons chat send` when ponsd isn't running).
     #[command(hide = true)]
@@ -2441,11 +2470,19 @@ async fn run(cli: Cli) -> Result<()> {
             out.print(&options, || render_agent_options(&options))
         }
         Command::Agent(AgentCommand::Config(AgentConfigCommand::Set { key, value, here })) => {
+            if pons_core::agent_settings::is_owner_only_key(&key) {
+                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+                    .map_err(|e| anyhow!(e))?;
+            }
             let settings = pons_api::agent_config_set(here.then_some(cwd.as_path()), &key, &value)
                 .map_err(|e| anyhow!(e))?;
             out.print(&settings, || format!("Set {key} = {value}"))
         }
         Command::Agent(AgentCommand::Config(AgentConfigCommand::Unset { key, here })) => {
+            if pons_core::agent_settings::is_owner_only_key(&key) {
+                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+                    .map_err(|e| anyhow!(e))?;
+            }
             let settings = pons_api::agent_config_unset(here.then_some(cwd.as_path()), &key)
                 .map_err(|e| anyhow!(e))?;
             out.print(&settings, || format!("Unset {key}"))
@@ -5707,13 +5744,14 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     None => "idle".to_owned(),
                 };
                 format!(
-                    "{state}{}, {} queued\n  session: {} ({})\n  context: {}\n  model:   {}\n  turns:   {} ({} tokens, est. ${:.2} at API prices; not billed on a subscription)",
+                    "{state}{}, {} queued\n  session: {} ({})\n  context: {}\n  model:   {}\n  mode:    {}\n  turns:   {} ({} tokens, est. ${:.2} at API prices; not billed on a subscription)",
                     if status.ending { ", ending the session" } else { "" },
                     status.queued,
                     status.session,
                     status.session_id.as_deref().unwrap_or("not started"),
                     context_line(&status),
                     status.model.as_deref().unwrap_or("(Claude Code's default)"),
+                    pons_api::chat::approval_mode_label(status.approval_mode),
                     status.turns,
                     pons_core::runs::human_count(status.total_tokens),
                     status.cost_usd,
@@ -5891,6 +5929,11 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                             _ => "main chat".to_owned(),
                         };
                         let state = match a.status {
+                            pons_api::ApprovalStatus::Pending
+                                if a.category == pons_api::chat::approvals::QUESTION =>
+                            {
+                                format!("waiting: pons chat reply {} --pick N=<answer>", a.id)
+                            }
                             pons_api::ApprovalStatus::Pending => {
                                 format!("waiting: pons chat answer {} allow|deny", a.id)
                             }
@@ -5931,6 +5974,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                         always,
                         message,
                         by,
+                        answers: None,
                     },
                 },
             )
@@ -5947,6 +5991,72 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                         String::new()
                     }
                 )
+            })
+        }
+        ChatCommand::Mode { mode } => {
+            let status: pons_api::ChatStatus = match mode {
+                None => call(cwd, Request::ChatStatus).await?,
+                Some(mode) => {
+                    pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+                        .map_err(|e| anyhow!(e))?;
+                    call(cwd, Request::ChatMode { mode, by: None }).await?
+                }
+            };
+            out.print(&status, || {
+                format!(
+                    "Approval mode: {}{}",
+                    pons_api::chat::approval_mode_label(status.approval_mode),
+                    if status.approval_mode_chosen.is_none() {
+                        " (the default; `pons agent config set approval_mode ...` changes it)"
+                    } else {
+                        ""
+                    }
+                )
+            })
+        }
+        ChatCommand::Reply {
+            id,
+            picks,
+            dismiss,
+            message,
+        } => {
+            if !dismiss && picks.is_empty() {
+                anyhow::bail!("give an answer per question with --pick N=<answer>, or --dismiss");
+            }
+            let mut answers = std::collections::BTreeMap::new();
+            for pick in &picks {
+                let Some((q, a)) = pick.split_once('=') else {
+                    anyhow::bail!("--pick takes <question>=<answer>, not {pick:?}");
+                };
+                answers.insert(q.trim().to_owned(), a.trim().to_owned());
+            }
+            let by = std::env::var("PONS_ACTOR")
+                .ok()
+                .filter(|a| !a.trim().is_empty());
+            let approval: pons_api::Approval = call(
+                cwd,
+                Request::ChatAnswer {
+                    answer: pons_api::ApprovalAnswer {
+                        id,
+                        allow: !dismiss,
+                        always: false,
+                        message,
+                        by,
+                        answers: (!dismiss).then_some(answers),
+                    },
+                },
+            )
+            .await?;
+            out.print(&approval, || {
+                if dismiss {
+                    format!("Dismissed question {}: {}", approval.id, approval.summary)
+                } else {
+                    let mut text = format!("Answered question {}", approval.id);
+                    for (q, a) in approval.answers.iter().flatten() {
+                        text.push_str(&format!("\n  {q} -> {a}"));
+                    }
+                    text
+                }
             })
         }
         ChatCommand::Worker => {
@@ -6470,6 +6580,8 @@ mod tests {
             ("chat run", "pons_chat_run"),
             ("chat run-stop", "pons_chat_run_stop"),
             ("chat run-output", "pons_chat_run_output"),
+            ("chat mode", "pons_chat_mode"),
+            ("chat reply", "pons_chat_reply"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
             ("preview start", "pons_preview_start"),

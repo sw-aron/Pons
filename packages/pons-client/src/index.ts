@@ -1,5 +1,6 @@
 export * from "./types";
 export * from "./format";
+export * from "./questions";
 export type { PonsClient } from "./client";
 export { createMockClient, mockClient } from "./mock";
 export { remoteClient, remoteHealth, RemoteError, type RemoteOptions } from "./remote";
@@ -23,3 +24,13 @@ export {
   type Transport,
 } from "./events";
 export { enablePush, pushTarget, type PushPermission, type PushPlatform, type PushSetup, type PushTarget } from "./push";
+export {
+  attachmentToken,
+  insertTokens,
+  removeAttachmentToken,
+  renumber as renumberAttachmentTokens,
+  splitAttachmentTokens,
+  syncAttachmentTokens,
+  type RefFile,
+  type TokenPart,
+} from "./attachmentRefs";

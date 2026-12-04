@@ -253,9 +253,10 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     assert_eq!(session.len(), 36);
     assert!(env.arg_after(0, "--resume").is_none());
     assert_eq!(env.arg_after(0, "--model").as_deref(), Some("haiku"));
+    // Auto is the default approval mode (#144).
     assert_eq!(
         env.arg_after(0, "--permission-mode").as_deref(),
-        Some("default")
+        Some("auto")
     );
     assert_eq!(
         env.arg_after(0, "--permission-prompt-tool").as_deref(),
@@ -887,6 +888,103 @@ fn approvals_round_trip_through_the_permission_prompt_tool() {
     child.kill().unwrap();
 }
 
+/// The approval mode (#144): Auto by default, chosen per chat by a person,
+/// passed to Claude Code as its permission mode, and never changeable by
+/// the chat or its agents.
+#[test]
+fn approval_mode_is_the_owners() {
+    let env = Env::new();
+    let status = env.json(&["chat", "mode"]);
+    assert_eq!(status["approval_mode"], "auto", "{status}");
+    assert_eq!(status["approval_mode_chosen"], Value::Null);
+
+    // A person picks Ask: the next turn runs in Claude Code's default mode.
+    let status = env.json(&["chat", "mode", "ask"]);
+    assert_eq!(status["approval_mode"], "ask");
+    assert_eq!(status["approval_mode_chosen"], "ask");
+    assert!(env.ok(&["chat", "status"]).contains("mode:    Ask"));
+    env.ok(&["chat", "send", "hello", "--wait"]);
+    assert_eq!(
+        env.arg_after(0, "--permission-mode").as_deref(),
+        Some("default")
+    );
+    let settings: Value = serde_json::from_str(&env.arg_after(0, "--settings").unwrap()).unwrap();
+    assert_eq!(settings["permissions"]["defaultMode"], "default");
+    assert!(env.entries().iter().any(|e| {
+        e["kind"] == "notice"
+            && e["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("approval mode: Ask")
+    }));
+
+    // Full access restarts the live process with bypassPermissions; the
+    // deny rules still hold.
+    env.ok(&["chat", "mode", "full"]);
+    env.ok(&["chat", "send", "again", "--wait"]);
+    let last = env.processes() - 1;
+    assert_eq!(
+        env.arg_after(last, "--permission-mode").as_deref(),
+        Some("bypassPermissions")
+    );
+    let settings: Value =
+        serde_json::from_str(&env.arg_after(last, "--settings").unwrap()).unwrap();
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    assert!(deny.contains(&json!("mcp__pons__pons_chat_mode")));
+    assert!(deny.contains(&json!("mcp__pons__pons_chat_answer")));
+
+    // Back to the default, which the global agent settings choose.
+    env.ok(&["agent", "config", "set", "approval_mode", "ask"]);
+    let status = env.json(&["chat", "mode", "default"]);
+    assert_eq!(status["approval_mode"], "ask");
+    assert_eq!(status["approval_mode_chosen"], Value::Null);
+    // A repo's own agents.toml can't set it.
+    let out = env.run(&["agent", "config", "set", "approval_mode", "full", "--here"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("global"));
+
+    // The chat, its agents and anything they run can't change it.
+    for (k, v) in [
+        ("PONS_ACTOR", "agent:main-chat"),
+        ("PONS_CHAT", env.root.to_str().unwrap()),
+        ("PONS_LANE", "api"),
+    ] {
+        for args in [
+            &["chat", "mode", "full"][..],
+            &["agent", "config", "set", "approval_mode", "full"][..],
+            &["agent", "config", "unset", "approval_mode"][..],
+        ] {
+            let out = env.command().args(args).env(k, v).output().unwrap();
+            assert!(!out.status.success(), "{args:?} with {k}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("owner"),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    assert_eq!(env.json(&["chat", "mode"])["approval_mode"], "ask");
+    let root = env.root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    let (is_error, text) = mcp.call_tool("pons_chat_mode", json!({ "mode": "full" }));
+    assert!(is_error && text.contains("owner"), "{text}");
+    let (is_error, text) = mcp.call_tool(
+        "pons_agent_config_set",
+        json!({ "key": "approval_mode", "value": "full" }),
+    );
+    assert!(is_error && text.contains("owner"), "{text}");
+    // Reading is fine.
+    let (is_error, text) = mcp.call_tool("pons_chat_mode", json!({}));
+    assert!(!is_error && text.contains("\"approval_mode\""), "{text}");
+    child.kill().unwrap();
+    // A person's app (outside any run) can change it over MCP.
+    let (mut child, mut mcp) = start_mcp(&env, &[]);
+    let (is_error, text) = mcp.call_tool("pons_chat_mode", json!({ "mode": "auto" }));
+    assert!(!is_error, "{text}");
+    child.kill().unwrap();
+    assert_eq!(env.json(&["chat", "mode"])["approval_mode"], "auto");
+}
+
 #[test]
 fn lane_agents_ask_through_pons() {
     let env = Env::new();
@@ -928,6 +1026,201 @@ fn lane_agents_ask_through_pons() {
     child.kill().unwrap();
 }
 
+fn ask_input() -> Value {
+    json!({
+        "questions": [
+            {
+                "question": "Which database?",
+                "header": "DB",
+                "multiSelect": false,
+                "options": [
+                    { "label": "Postgres", "description": "relational" },
+                    { "label": "SQLite", "description": "embedded" }
+                ]
+            },
+            {
+                "question": "Which features?",
+                "header": "Features",
+                "multiSelect": true,
+                "options": [
+                    { "label": "Auth", "description": "" },
+                    { "label": "Logs", "description": "" }
+                ]
+            }
+        ]
+    })
+}
+
+/// Wait until approval `id` is pending.
+fn wait_pending(env: &Env, id: u64) {
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(50));
+        let pending = env.json(&["chat", "approvals"]);
+        if pending
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"].as_u64() == Some(id))
+        {
+            return;
+        }
+    }
+    panic!("approval {id} never came");
+}
+
+/// Ask `input` through the prompt tool while `answer` answers approval `id`
+/// once it's pending. Returns the prompt's reply and the answer's result.
+fn ask_and_answer<T: Send>(
+    env: &Env,
+    mcp: &mut Mcp,
+    id: u64,
+    input: Value,
+    answer: impl FnOnce(&Env) -> T + Send,
+) -> (Value, T) {
+    std::thread::scope(|s| {
+        let answering = s.spawn(|| {
+            wait_pending(env, id);
+            answer(env)
+        });
+        let reply = prompt(mcp, "AskUserQuestion", input);
+        (reply, answering.join().unwrap())
+    })
+}
+
+#[test]
+fn ask_user_question_waits_for_the_owners_answers() {
+    let env = Env::new();
+    let root = env.root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+
+    // The question waits for the owner; bad answers are refused, agents
+    // can't answer, and "always" never sticks to a question.
+    let (reply, answered) = ask_and_answer(&env, &mut mcp, 1, ask_input(), |env| {
+        let out = env.run(&["chat", "reply", "1", "--pick", "1=Postgres"]);
+        assert!(!out.status.success(), "every question needs an answer");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Which features?"));
+        let out = env.run(&["chat", "reply", "1", "--pick", "7=x", "--pick", "2=Auth"]);
+        assert!(!out.status.success());
+        let out = env.run(&["chat", "answer", "1", "allow", "--always"]);
+        assert!(!out.status.success(), "allow without answers is refused");
+        let out = env
+            .command()
+            .args([
+                "chat",
+                "reply",
+                "1",
+                "--pick",
+                "1=Postgres",
+                "--pick",
+                "2=Auth",
+            ])
+            .env("PONS_ACTOR", "agent:claude@x")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains("only a person"));
+        env.ok(&[
+            "chat",
+            "reply",
+            "1",
+            "--pick",
+            "DB=Postgres",
+            "--pick",
+            "Which features?=Auth, Logs",
+        ])
+    });
+    assert_eq!(reply["behavior"], "allow", "{reply}");
+    assert_eq!(reply["updatedInput"]["questions"], ask_input()["questions"]);
+    assert_eq!(
+        reply["updatedInput"]["answers"],
+        json!({ "Which database?": "Postgres", "Which features?": "Auth, Logs" })
+    );
+    assert!(answered.contains("Answered question 1"));
+    let all = env.json(&["chat", "approvals", "--all"]);
+    let q = &all[0];
+    assert_eq!(q["category"], "question");
+    assert_eq!(q["tool"], "AskUserQuestion");
+    assert_eq!(q["always"], false);
+    assert_eq!(q["answers"]["Which database?"], "Postgres");
+    assert!(q["answered_by"].as_str().unwrap().starts_with("human:"));
+    let entries = env.entries();
+    let answer = entries
+        .iter()
+        .find(|e| e["kind"] == "approval_answer")
+        .unwrap();
+    assert_eq!(answer["answers"]["Which features?"], "Auth, Logs");
+    let log = env.ok(&["chat", "log"]);
+    assert!(log.contains("question 1: the chat asks"), "{log}");
+    assert!(
+        log.contains("1. Which database? [Postgres | SQLite]"),
+        "{log}"
+    );
+    assert!(log.contains("Which features? -> Auth, Logs"), "{log}");
+
+    // Asked again: it asks again (never auto-answered). Dismissed, the run
+    // hears the owner didn't answer.
+    let (reply, dismissed) = ask_and_answer(&env, &mut mcp, 2, ask_input(), |env| {
+        env.ok(&["chat", "reply", "2", "--dismiss", "-m", "later"])
+    });
+    assert_eq!(reply["behavior"], "deny", "{reply}");
+    let message = reply["message"].as_str().unwrap();
+    assert!(message.contains("The owner didn't answer"), "{message}");
+    assert!(message.contains("later"), "{message}");
+    assert!(dismissed.contains("Dismissed question 2"));
+
+    // The chat can't answer its own question, through MCP or the prompt.
+    let (is_error, text) = mcp.call_tool("pons_chat_reply", json!({ "id": 2, "dismiss": true }));
+    assert!(is_error && text.contains("a person answers"), "{text}");
+    let reply = prompt(&mut mcp, "mcp__pons__pons_chat_reply", json!({ "id": 2 }));
+    assert_eq!(reply["behavior"], "deny");
+    child.kill().unwrap();
+
+    // Nobody answers in time: denied as unanswered, not "no options".
+    let (mut child, mut mcp) = start_mcp(
+        &env,
+        &[("PONS_CHAT", &root), ("PONS_APPROVAL_TIMEOUT_SECS", "0.5")],
+    );
+    let reply = prompt(&mut mcp, "AskUserQuestion", ask_input());
+    assert_eq!(reply["behavior"], "deny");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap()
+            .contains("The owner didn't answer")
+    );
+    child.kill().unwrap();
+}
+
+#[test]
+fn lane_agents_ask_questions_and_owner_clients_answer_over_mcp() {
+    let env = Env::new();
+    env.ok(&["lane", "new", "api", "--intent", "API work"]);
+    let root = env.root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_LANE", "api"), ("PONS_AGENT_REPO", &root)]);
+    let (reply, ()) = ask_and_answer(&env, &mut mcp, 1, ask_input(), |env| {
+        // An owner client (the app's MCP server, outside any run).
+        let (mut child, mut owner) = start_mcp(env, &[]);
+        let (is_error, text) = owner.call_tool(
+            "pons_chat_reply",
+            json!({ "id": 1, "answers": { "1": "SQLite", "2": "Logs" } }),
+        );
+        child.kill().unwrap();
+        assert!(!is_error, "{text}");
+    });
+    assert_eq!(reply["behavior"], "allow", "{reply}");
+    assert_eq!(
+        reply["updatedInput"]["answers"]["Which database?"],
+        "SQLite"
+    );
+    let q = &env.json(&["chat", "approvals", "--all"])[0];
+    assert_eq!(q["requester"], "agent");
+    assert_eq!(q["lane"], "api");
+    assert!(
+        env.ok(&["chat", "log"])
+            .contains("question 1: agent in api asks")
+    );
+    child.kill().unwrap();
+}
+
 #[test]
 fn attachments_and_effort_reach_claude() {
     let env = Env::new();
@@ -936,7 +1229,8 @@ fn attachments_and_effort_reach_claude() {
     let notes = env.root.join("notes.txt");
     std::fs::write(&notes, "some notes").unwrap();
 
-    // Live: the image goes in as an image block, the text file by path.
+    // Live: the image goes in as an image block; the note names both by
+    // their reference tokens and paths (#156).
     let sent = env.json(&[
         "chat",
         "send",
@@ -977,12 +1271,12 @@ fn attachments_and_effort_reach_claude() {
     let text = content[1]["text"].as_str().unwrap();
     assert!(
         text.ends_with(&format!(
-            "look at these\n\nAttached files (read them from these paths):\n- {} (text/plain, 10)",
+            "look at these\n\nAttached files ([Image #n] and [File #n] in the message refer to these; read them from these paths):\n- [Image #1] {} (image/png, 3 bytes); also attached above as image 1\n- [File #2: notes.txt] {} (text/plain, 10 bytes)",
+            files[0]["path"].as_str().unwrap(),
             files[1]["path"].as_str().unwrap()
         )),
         "{text}"
     );
-    assert!(!text.contains("shot.png"), "images aren't listed: {text}");
 
     // A message with only an attachment is fine; a too-big one is refused.
     let big = env.root.join("big.bin");
@@ -1113,7 +1407,7 @@ fn per_turn_runs_reference_attachments_by_path() {
     let prompt = env.prompt(0);
     assert!(
         prompt.ends_with(&format!(
-            "see\n\nAttached files (read them from these paths):\n- {stored} (image/png, 3)"
+            "see\n\nAttached files ([Image #n] and [File #n] in the message refer to these; read them from these paths):\n- [Image #1] {stored} (image/png, 3 bytes)"
         )),
         "{prompt}"
     );

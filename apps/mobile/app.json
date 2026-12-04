@@ -48,6 +48,14 @@
         }
       ],
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "Pons attaches the photos you pick to your chat messages.",
+          "cameraPermission": false,
+          "microphonePermission": false
+        }
+      ],
+      [
         "expo-notifications",
         {
           "color": "#2563eb"

@@ -313,6 +313,8 @@ export interface IssueEdit {
 // ---------- chats (main chat M8, lane agent chats #67, approvals #68) ----------
 // Shapes from pons_api::chat (copied from apps/desktop/src/api.ts). Unknown
 // entry kinds may appear; show them as notices.
+/** How much the main chat and lane agents may do unasked (#144). */
+export type ApprovalMode = "ask" | "auto" | "full";
 export interface ChatQueued {
   id: number;
   text: string;
@@ -325,7 +327,7 @@ export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "can
 /** A permission request from the chat or a lane agent, waiting for a person. */
 export interface ChatApproval {
   id: number;
-  /** "tool", "protected_paths" or "secrets". */
+  /** "tool", "protected_paths", "secrets" or "question" (AskUserQuestion, #157). */
   category: string;
   tool: string;
   input: unknown;
@@ -342,6 +344,8 @@ export interface ChatApproval {
   answered_by?: string | null;
   answered_at?: number | null;
   message?: string | null;
+  /** A question's answers: question text -> answer (#157). */
+  answers?: Record<string, string> | null;
 }
 /** A background task the chat's live process started (#163), e.g. a dev
  * server. It stops when the process idles out (15 minutes) or closes. */
@@ -378,6 +382,10 @@ export interface ChatStatus {
   session_cost_usd?: number;
   /** Whether the agent has run in this session; false for one only opened (#128). */
   agent_started?: boolean;
+  /** The approval mode turns and lane agents run in (#144). */
+  approval_mode?: ApprovalMode;
+  /** The chat's own choice (null: it follows the default in the agent settings). */
+  approval_mode_chosen?: ApprovalMode | null;
   /** The project's queued exit (#129), active or the last one until dismissed. */
   exit?: ExitState | null;
   /** `!` commands still running in this chat (#147). */
@@ -443,6 +451,23 @@ export interface ShellOutput {
   next_offset: number;
   truncated: boolean;
 }
+/** A file sent with a chat message, as the host stored it (#104). */
+export interface ChatAttachment {
+  name: string;
+  mime: string;
+  /** Where the host stored it (a path on that machine). */
+  path: string;
+  size: number;
+}
+/**
+ * A file to send with a chat message. From a phone it carries its bytes
+ * (base64 `data`); the host refuses paths from other devices (#156).
+ */
+export interface AttachmentInput {
+  name: string;
+  mime?: string;
+  data: string;
+}
 interface ChatEntryBase {
   seq: number;
   /** Unix milliseconds. */
@@ -452,7 +477,7 @@ interface ChatEntryBase {
 }
 export type ChatEntry = ChatEntryBase &
   (
-    | { kind: "user"; text: string; from: string }
+    | { kind: "user"; text: string; from: string; attachments?: ChatAttachment[] }
     | { kind: "event"; text: string; source: string }
     | { kind: "turn_start"; messages: number[]; session_id: string; resumed: boolean; model?: string | null }
     | { kind: "assistant"; text: string }
@@ -481,7 +506,16 @@ export type ChatEntry = ChatEntryBase &
         requester: string;
         lane?: string | null;
       }
-    | { kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null }
+    | {
+        kind: "approval_answer";
+        id: number;
+        status: ApprovalStatus;
+        always?: boolean;
+        by?: string | null;
+        message?: string | null;
+        /** A question's answers: question text -> answer (#157). */
+        answers?: Record<string, string> | null;
+      }
     | { kind: "shell"; id: number; command: string; cwd: string; by: string; lane?: string | null }
     | { kind: "shell_output"; id: number; text: string; capped?: boolean }
     | {

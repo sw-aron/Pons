@@ -2,9 +2,11 @@
 // (see mock.ts). In memory; the main chat answers after a short "turn".
 
 import type { PonsClient } from "./client";
+import { approvalModeLabel } from "./format";
 import type {
   ChatBackgroundTask,
   AgentChatLog,
+  ApprovalMode,
   AgentRun,
   ChatApproval,
   ChatEntry,
@@ -42,6 +44,8 @@ type Extras = Pick<
   | "chatRun"
   | "chatRunStop"
   | "chatRunOutput"
+  | "chatMode"
+  | "chatReply"
   | "issues"
   | "issue"
   | "issueNew"
@@ -88,6 +92,7 @@ interface ChatState {
   background: ChatBackgroundTask[];
   /** `!` commands (#147): a few lines of output each, then exit 0. */
   shells: Map<number, { command: ShellCommand; output: string; timer: ReturnType<typeof setTimeout> | null }>;
+  mode: ApprovalMode | null;
 }
 
 const DEFAULT_NOTIFY: NotifyKindSetting[] = [
@@ -134,7 +139,7 @@ export function createMockChats(ctx: Ctx): Extras {
     if (c) return c;
     c = { entries: [], seq: 0, turn: 0, running: null, queue: [], approvals: [], session: 2, sessions: [], cost: 0.84,
       background: [{ id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 }],
-      shells: new Map() };
+      shells: new Map(), mode: null };
     const t = Date.now() - 3600_000;
     const name = repo.split("/").pop();
     c.sessions.push({
@@ -180,6 +185,22 @@ export function createMockChats(ctx: Ctx): Extras {
     if (repo === ctx.repos()[0]) {
       c.approvals.push(ap);
       add(c, { kind: "approval_request", id: ap.id, category: ap.category, tool: ap.tool, input: ap.input, summary: ap.summary, requester: ap.requester, lane: ap.lane, ts: ap.created_at });
+      // And a question from the chat (AskUserQuestion, #157).
+      const q: ChatApproval = {
+        id: ++approvalId, category: "question", tool: "AskUserQuestion",
+        input: {
+          questions: [
+            { question: "Cut the release after auth-refresh lands?", header: "Release", multiSelect: false,
+              options: [{ label: "Yes, cut 0.3.0", description: "Tag and publish right after landing" }, { label: "Wait", description: "Hold until parser-edge lands too" }] },
+            { question: "Which notes go in the changelog?", header: "Changelog", multiSelect: true,
+              options: [{ label: "Auth fix", description: "" }, { label: "Parser fix", description: "" }, { label: "Docs", description: "" }] },
+          ],
+        },
+        summary: "ask: Cut the release after auth-refresh lands? (and 1 more)", requester: "chat",
+        created_at: Date.now() - 30_000, expires_at: Date.now() + 1800_000, status: "pending",
+      };
+      c.approvals.push(q);
+      add(c, { kind: "approval_request", id: q.id, category: q.category, tool: q.tool, input: q.input, summary: q.summary, requester: q.requester, lane: null, ts: q.created_at });
     }
     chats.set(repo, c);
     return c;
@@ -211,6 +232,8 @@ export function createMockChats(ctx: Ctx): Extras {
       agent_started: c.turn > 0 || !!c.running,
       exit: exits.get(repo) ? { ...exits.get(repo)! } : null,
       shells: [...c.shells.values()].filter((x) => x.command.running).map((x) => ({ ...x.command })),
+      approval_mode: c.mode ?? "auto",
+      approval_mode_chosen: c.mode,
     };
   }
 
@@ -347,10 +370,17 @@ export function createMockChats(ctx: Ctx): Extras {
       await delay(60);
       return status(repo);
     },
-    async chatSend(repo, text) {
+    async chatSend(repo, text, files = []) {
       await delay(120);
       const c = chat(repo);
-      const e = add(c, { kind: "user", text, from: "human:you" });
+      const seq = c.seq + 1;
+      const attachments = files.map((f) => ({
+        name: f.name,
+        mime: f.mime ?? "application/octet-stream",
+        path: `/Users/you/.pons/chat/demo-main/attachments/${seq}/${f.name}`,
+        size: Math.floor((f.data.length * 3) / 4),
+      }));
+      const e = add(c, { kind: "user", text, from: "human:you", ...(attachments.length ? { attachments } : {}) });
       c.queue.push({ id: e.seq, text, from: "human:you", at: Date.now() });
       const queued = !!c.running;
       startTurn(repo);
@@ -513,6 +543,27 @@ export function createMockChats(ctx: Ctx): Extras {
       await delay(80);
       const sh = shellOf(repo, id);
       return { command: { ...sh.command }, output: sh.output, offset: 0, next_offset: sh.output.length, truncated: false };
+    },
+    async chatMode(repo, mode) {
+      await delay(120);
+      const c = chat(repo);
+      if (!["ask", "auto", "full", "default"].includes(mode)) throw new Error(`unknown approval mode "${mode}"`);
+      c.mode = mode === "default" ? null : mode;
+      add(c, { kind: "notice", text: `approval mode: ${approvalModeLabel(c.mode ?? "auto")}, set by phone (applies from the next message)` });
+      return status(repo);
+    },
+    async chatReply(repo, id, answers) {
+      await delay(150);
+      const c = chat(repo);
+      const a = c.approvals.find((x) => x.id === id);
+      if (!a) throw new Error(`no approval ${id}`);
+      if (a.status !== "pending") throw new Error(`approval ${id} is already ${a.status}`);
+      a.status = answers ? "allowed" : "denied";
+      a.answers = answers;
+      a.answered_by = "human:phone";
+      a.answered_at = Date.now();
+      add(c, { kind: "approval_answer", id, status: a.status, always: false, by: "human:phone", answers });
+      return { ...a };
     },
     async agentChatLog(repo, lane) {
       await delay(100);

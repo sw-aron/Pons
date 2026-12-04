@@ -1,9 +1,11 @@
 import type {
+  ApprovalMode,
   AgentChatLog,
   AgentLog,
   AgentName,
   AgentRun,
   AgentSent,
+  AttachmentInput,
   Approval,
   ChatApproval,
   ChatEnded,
@@ -89,7 +91,11 @@ export interface PonsClient {
    */
   chatOpen(repo: string, opts?: { limit?: number }): Promise<ChatOpened>;
   chatStatus(repo: string): Promise<ChatStatus>;
-  chatSend(repo: string, text: string): Promise<ChatSent>;
+  /**
+   * Send a message. Attachments' `[Image #n]` / `[File #n: name]` tokens in
+   * the text refer to them by position (#156, see `attachmentRefs`).
+   */
+  chatSend(repo: string, text: string, attachments?: AttachmentInput[]): Promise<ChatSent>;
   /** `background` also stops the chat's background tasks (#163). */
   chatStop(repo: string, clearQueue?: boolean, background?: boolean): Promise<ChatStatus>;
   /** Start over without a handoff (forgets the session). */
@@ -110,6 +116,8 @@ export interface PonsClient {
   chatRunStop(repo: string, id: number, lane?: string | null): Promise<ShellCommand>;
   /** A command's output (the last 1 MB) and state. */
   chatRunOutput(repo: string, id: number, lane?: string | null): Promise<ShellOutput>;
+  /** The owner's choice of approval mode (#144); "default" follows the agent settings. Needs owner. */
+  chatMode(repo: string, mode: ApprovalMode | "default"): Promise<ChatStatus>;
 
   /** The project's queued exit (#129), or null. Also in `chatStatus().exit`. */
   exitStatus(repo: string): Promise<ExitState | null>;
@@ -117,6 +125,8 @@ export interface PonsClient {
   exitQueue(repo: string): Promise<ExitState>;
   /** Cancel an exit that's still waiting, or dismiss one that ended (null). */
   exitCancel(repo: string): Promise<ExitState | null>;
+  /** Answer a question (AskUserQuestion, #157): question text -> answer; null dismisses it unanswered. */
+  chatReply(repo: string, id: number, answers: Record<string, string> | null): Promise<ChatApproval>;
 
   issues(repo: string, state: IssueState | null): Promise<Issue[]>;
   issue(repo: string, key: string): Promise<Issue>;

@@ -556,10 +556,14 @@ export interface AgentPreset {
   effort?: string | null;
   description?: string | null;
 }
+/** How much the main chat and lane agents may do unasked (#144). */
+export type ApprovalMode = "ask" | "auto" | "full";
 export interface AgentSettings {
   soft_cap: number;
   soft_cap_mode: "warn" | "slow";
   orchestrator: { subscription: string; model?: string | null; effort?: string | null };
+  /** The default approval mode for chats that haven't chosen one (#144). */
+  approval_mode?: ApprovalMode;
   subscriptions: Record<string, AgentSubscription>;
   presets: Record<string, AgentPreset>;
 }
@@ -944,7 +948,7 @@ export interface ChatQueued {
 /** A permission request waiting for (or given) a person's answer. */
 export interface ChatApproval {
   id: number;
-  /** "tool", "protected_paths" or "secrets". */
+  /** "tool", "protected_paths", "secrets" or "question" (AskUserQuestion, #157). */
   category: string;
   tool: string;
   input: unknown;
@@ -961,6 +965,8 @@ export interface ChatApproval {
   answered_by?: string | null;
   answered_at?: number | null;
   message?: string | null;
+  /** A question's answers: question text -> answer (#157). */
+  answers?: Record<string, string> | null;
 }
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
 /** A background task the chat's live process started (#163), e.g. a dev
@@ -999,6 +1005,10 @@ export interface ChatStatus {
   approvals?: ChatApproval[];
   /** Whether the agent has run in this session; false for one only opened (#128). */
   agent_started?: boolean;
+  /** The approval mode turns and the repo's lane agents run in (#144). */
+  approval_mode?: ApprovalMode;
+  /** The chat's own choice (null: it follows the default in Settings › Agents). */
+  approval_mode_chosen?: ApprovalMode | null;
   /** The project's queued exit (#129), active or the last one until dismissed. */
   exit?: ExitState | null;
   /** `!` commands still running in this chat (#147). */
@@ -1092,7 +1102,11 @@ export type ChatEntry = ChatEntryBase & (
     kind: "approval_request"; id: number; category: string; tool: string; input: unknown; summary: string;
     requester: string; lane?: string | null;
   }
-  | { kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null }
+  | {
+    kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null;
+    /** A question's answers: question text -> answer (#157). */
+    answers?: Record<string, string> | null;
+    }
   | { kind: "shell"; id: number; command: string; cwd: string; by: string; lane?: string | null }
   | { kind: "shell_output"; id: number; text: string; capped?: boolean }
   | {
@@ -1397,6 +1411,8 @@ export const api = {
       ...(extras.effort !== undefined ? { effort: extras.effort } : {}),
       ...(extras.attachments?.length ? { attachments: extras.attachments } : {}),
     }),
+  /** A sent image attachment as a data: URL (the transcript's preview, #156). */
+  attachmentPreview: (path: string) => call<string>("chat_attachment_preview", { path }),
   /** The system file picker (chat attachments); [] when cancelled. */
   pickFiles: (title: string | null = null) => call<string[]>("pick_files", { title }),
   /** `background` also stops the chat's background tasks (#163). */
@@ -1407,6 +1423,8 @@ export const api = {
     }),
   /** Starts a new session; only after a confirmDialog. */
   chatReset: (repo: string) => request<ChatStatus>(repo, "chat_reset"),
+  /** The owner's choice of approval mode (#144); "full" only after a confirmDialog. */
+  chatMode: (repo: string, mode: ApprovalMode | "default") => request<ChatStatus>(repo, "chat_mode", { mode }),
   chatApprovals: (repo: string, all = false) =>
     request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
   /** A person's answer to an approval (only on their click). */
@@ -1433,6 +1451,9 @@ export const api = {
   /** null clears it. */
   deploySet: (repo: string, command: string | null) =>
     request<DeploySettings>(repo, "deploy", command === null ? { clear: true } : { set: command }),
+  /** The owner's answers to a question (AskUserQuestion, #157), only on their Submit; null dismisses it. */
+  chatReply: (repo: string, id: number, answers: Record<string, string> | null) =>
+    request<ChatApproval>(repo, "chat_answer", answers ? { id, allow: true, answers } : { id, allow: false }),
 
   // App-only UI state and agent setup (not repository actions, so no MCP tools).
   tourState: () => call<{ version: string; state: TourState | null }>("tour_state_get"),

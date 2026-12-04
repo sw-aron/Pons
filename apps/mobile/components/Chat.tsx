@@ -1,19 +1,46 @@
 // A chat transcript and composer, shared by the main chat (orchestrator) and
 // lane agent chats. Mirrors the desktop's ChatPanel at phone size: replies as
 // text, tool calls folded into one line per run, approval cards inline with
-// Allow (filled) and Always allow / Deny (text), a working line, the queue,
+// Allow (filled) and Always allow / Deny (text), question cards for
+// AskUserQuestion (options, Other, Submit), a working line, the queue,
 // and Stop. A message starting with `!` runs a shell command on the Mac
 // (#147); its output streams back as a shell row.
-import type { ApprovalStatus, ChatApproval, ChatEntry, ChatStatus, ShellOutput } from "@pons/client";
+//
+// Where the host takes attachments (the main chat), the composer's photo
+// button attaches pictures and puts an `[Image #n]` token at the cursor
+// (#156), kept in step with the chips like on the desktop. Sent messages
+// show their tokens in the accent color with the attachments' names below.
+import {
+  waitingMessages,
+  askQuestions,
+  emptyPick,
+  questionAnswers,
+  togglePick,
+  typeOther,
+  insertTokens,
+  removeAttachmentToken,
+  splitAttachmentTokens,
+  syncAttachmentTokens,
+  type ApprovalStatus,
+  type AttachmentInput,
+  type ChatApproval,
+  type ChatAttachment,
+  type ChatEntry,
+  type ChatStatus,
+  type QuestionPick,
+  type ShellOutput,
+} from "@pons/client";
+import * as ImagePicker from "expo-image-picker";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { FlatList, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
+import { FlatList, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { confirm } from "../lib/confirm";
 import { mono, space, useTheme } from "../lib/theme";
 import { Markdown, type CodeActions } from "./Markdown";
 import { Button, ErrorBox } from "./ui";
 
 type Item =
-  | { key: string; kind: "user"; text: string; from: string; ts: number }
+  | { key: string; kind: "user"; text: string; from: string; ts: number; attachments: ChatAttachment[] }
   | { key: string; kind: "assistant"; text: string }
   | { key: string; kind: "tools"; calls: { name: string; error: boolean; detail: string }[] }
   | { key: string; kind: "line"; text: string; strong?: boolean }
@@ -51,10 +78,10 @@ const secs = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Ma
 
 /** Turn entries into display items. Approvals take their latest status. */
 export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[] {
-  const answers = new Map<number, { status: ApprovalStatus; by?: string | null; always?: boolean }>();
+  const answers = new Map<number, { status: ApprovalStatus; by?: string | null; always?: boolean; answers?: Record<string, string> | null; message?: string | null }>();
   const results = new Map<string, boolean>();
   for (const e of entries) {
-    if (e.kind === "approval_answer") answers.set(e.id, { status: e.status, by: e.by, always: e.always });
+    if (e.kind === "approval_answer") answers.set(e.id, { status: e.status, by: e.by, always: e.always, answers: e.answers, message: e.message });
     if (e.kind === "tool_result") results.set(e.id, e.is_error);
   }
   const out: Item[] = [];
@@ -92,7 +119,7 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
         shellOf(e.id, key).end = e;
         break;
       case "user":
-        out.push({ key, kind: "user", text: e.text, from: e.from, ts: e.ts });
+        out.push({ key, kind: "user", text: e.text, from: e.from, ts: e.ts, attachments: e.attachments ?? [] });
         break;
       case "assistant":
         if (e.text.trim()) out.push({ key, kind: "assistant", text: e.text });
@@ -137,6 +164,8 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
           status: answer?.status ?? "expired",
           answered_by: answer?.by,
           always: answer?.always,
+          answers: answer?.answers,
+          message: answer?.message,
         };
         out.push({ key, kind: "approval", approval });
         break;
@@ -152,10 +181,24 @@ export function approvalTitle(a: Pick<ChatApproval, "category" | "tool" | "reque
   const who = a.requester === "agent" ? `The agent in ${a.lane ?? "a lane"}` : "The chat";
   if (a.category === "protected_paths") return `${who} wants to land changes to protected files`;
   if (a.category === "secrets") return `${who} wants to land what look like secrets`;
+  if (a.category === "question") return `${who} has a question`;
   return `${who} wants to use ${toolLabel(a.tool)}`;
 }
 
-export function ApprovalCard({
+export function ApprovalCard(props: {
+  approval: ChatApproval;
+  onAnswer: (allow: boolean, always: boolean) => Promise<void>;
+  /** Answer a question (null dismisses it); without it, questions can't be answered here. */
+  onReply?: (answers: Record<string, string> | null) => Promise<void>;
+  canAnswer: boolean;
+  cantWhy?: string;
+  showRepo?: string;
+}) {
+  if (props.approval.category === "question") return <QuestionCard {...props} />;
+  return <PermissionCard {...props} />;
+}
+
+function PermissionCard({
   approval,
   onAnswer,
   canAnswer,
@@ -207,6 +250,113 @@ export function ApprovalCard({
       ) : (
         <Text style={[s.meta, { color: t.text2 }]}>
           {approval.status === "allowed" ? (approval.always ? "✓ Always allowed" : "✓ Allowed") : approval.status === "denied" ? "✕ Denied" : approval.status === "cancelled" ? "Cancelled" : "Expired"}
+          {approval.answered_by ? ` by ${approval.answered_by.replace(/^human:/, "")}` : ""}
+        </Text>
+      )}
+      {err && <ErrorBox message={err} />}
+    </View>
+  );
+}
+
+// A question from AskUserQuestion: each question's options (one, or any for
+// multi-select), an Other field, then Submit. Never answered for the owner;
+// Dismiss tells the run they didn't answer.
+function QuestionCard({
+  approval,
+  onReply,
+  canAnswer,
+  cantWhy,
+  showRepo,
+}: {
+  approval: ChatApproval;
+  onReply?: (answers: Record<string, string> | null) => Promise<void>;
+  canAnswer: boolean;
+  cantWhy?: string;
+  showRepo?: string;
+}) {
+  const t = useTheme();
+  const questions = useMemo(() => askQuestions(approval.input), [approval.input]);
+  const [picks, setPicks] = useState<QuestionPick[]>(() => questions.map(emptyPick));
+  const [busy, setBusy] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const pending = approval.status === "pending";
+  const answers = questionAnswers(questions, picks);
+  const setPick = (i: number, p: QuestionPick) => setPicks((all) => all.map((x, j) => (j === i ? p : x)));
+  const send = async (name: string, value: Record<string, string> | null) => {
+    if (!onReply) return;
+    if (!value && !(await confirm("Dismiss the question?", "The chat hears you didn't answer.", "Dismiss", true))) return;
+    setBusy(name);
+    setErr(null);
+    try {
+      await onReply(value);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const done = approval.answers ?? null;
+  return (
+    <View style={[s.card, { backgroundColor: pending ? t.accSoft : t.raised, borderColor: pending ? t.accBorder : t.border }]}>
+      {showRepo && <Text style={[s.meta, { color: t.text3 }]}>{showRepo}</Text>}
+      <Text style={[s.cardTitle, { color: t.text }]}>{approvalTitle(approval)}</Text>
+      {questions.map((q, i) => {
+        const pick = picks[i] ?? emptyPick();
+        const answered = done?.[q.question];
+        return (
+          <View key={i} style={s.question}>
+            {!!q.header && <Text style={[s.qHeader, { color: t.text3 }]}>{q.header.toUpperCase()}{q.multiSelect ? " · pick any" : ""}</Text>}
+            <Text selectable style={[s.qText, { color: t.text }]}>{q.question}</Text>
+            {pending && canAnswer && onReply ? (
+              <>
+                {q.options.map((o) => {
+                  const on = pick.labels.includes(o.label);
+                  return (
+                    <Pressable
+                      key={o.label}
+                      accessibilityRole={q.multiSelect ? "checkbox" : "radio"}
+                      accessibilityState={{ checked: on }}
+                      disabled={!!busy}
+                      onPress={() => setPick(i, togglePick(q, pick, o.label))}
+                      style={[s.option, { borderColor: on ? t.acc : t.border }]}
+                    >
+                      <Text style={[s.optionMark, { color: on ? t.acc : t.text3 }]}>{q.multiSelect ? (on ? "☑" : "☐") : on ? "◉" : "○"}</Text>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ color: t.text, fontSize: 15 }}>{o.label}</Text>
+                        {!!o.description && <Text style={[s.meta, { color: t.text2 }]}>{o.description}</Text>}
+                      </View>
+                    </Pressable>
+                  );
+                })}
+                <TextInput
+                  value={pick.other}
+                  onChangeText={(v) => setPick(i, typeOther(q, pick, v))}
+                  placeholder="Other…"
+                  placeholderTextColor={t.text3}
+                  editable={!busy}
+                  style={[s.other, { color: t.text, borderColor: pick.other.trim() ? t.acc : t.border }]}
+                />
+              </>
+            ) : (
+              <Text selectable style={[s.meta, { color: t.text2 }]}>
+                {answered ? `→ ${answered}` : q.options.map((o) => o.label).join(" · ")}
+              </Text>
+            )}
+          </View>
+        );
+      })}
+      {pending ? (
+        canAnswer && onReply ? (
+          <View style={s.answerRow}>
+            <Button title="Submit" kind="primary" busy={busy === "submit"} disabled={!!busy || !answers} onPress={() => void send("submit", answers)} />
+            <Button title="Dismiss" kind="ghost" busy={busy === "dismiss"} disabled={!!busy} onPress={() => void send("dismiss", null)} />
+          </View>
+        ) : (
+          <Text style={[s.meta, { color: t.text2 }]}>{onReply ? cantWhy ?? "Answering needs an admin token." : "Answer it in the chat."}</Text>
+        )
+      ) : (
+        <Text style={[s.meta, { color: t.text2 }]}>
+          {approval.status === "allowed" ? "✓ Answered" : approval.status === "denied" ? "Dismissed" : approval.status === "cancelled" ? "Cancelled" : "Expired, not answered"}
           {approval.answered_by ? ` by ${approval.answered_by.replace(/^human:/, "")}` : ""}
         </Text>
       )}
@@ -315,9 +465,13 @@ export interface ChatViewProps {
   /** null: may send. Otherwise why not (shown instead of the composer). */
   cantSend: string | null;
   canAnswer: boolean;
-  onSend(text: string): Promise<void>;
+  onSend(text: string, attachments: AttachmentInput[]): Promise<void>;
+  /** Show the photo button (the host takes attachments in this chat). */
+  canAttach?: boolean;
   onStop?(): Promise<void>;
   onAnswer(id: number, allow: boolean, always: boolean): Promise<void>;
+  /** Answer a question (AskUserQuestion); null dismisses it. */
+  onReply?(id: number, answers: Record<string, string> | null): Promise<void>;
   /** Above the transcript (session line, links). */
   header?: ReactNode;
   placeholder?: string;
@@ -335,11 +489,27 @@ export interface ChatViewProps {
   runWhere?: string;
 }
 
+/** The most attachments a message takes (the host's limit). */
+const MAX_FILES = 10;
+/** The host takes request bodies up to 4 MB; leave room for the rest. */
+const MAX_DATA_CHARS = 3_500_000;
+
+interface Picked extends AttachmentInput {
+  key: string;
+  mime: string;
+  uri: string;
+}
+
 export function ChatView(p: ChatViewProps) {
   const t = useTheme();
   const insets = useSafeAreaInsets();
   const list = useRef<FlatList<Item>>(null);
   const [text, setText] = useState(p.initialText ?? "");
+  const [files, setFiles] = useState<Picked[]>([]);
+  const latest = useRef({ text, files });
+  latest.current = { text, files };
+  const selection = useRef({ start: text.length, end: text.length });
+  const [caret, setCaret] = useState<{ start: number; end: number } | undefined>(undefined);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -360,6 +530,10 @@ export function ChatView(p: ChatViewProps) {
         }
       : undefined,
   }), [p.onRun]);
+  // Queued only behind a running turn; otherwise a message is starting one
+  // and shows as a normal bubble with a quiet "starting…" (#144).
+  const waiting = useMemo(() => waitingMessages(p.status), [p.status]);
+  const starting = useMemo(() => new Set(waiting.starting), [waiting]);
 
   // Ready to type: once the status is in, focus an empty session's composer (once).
   const loaded = !!p.status;
@@ -375,18 +549,85 @@ export function ChatView(p: ChatViewProps) {
     return () => clearInterval(id);
   }, [running]);
 
+  const putText = (next: string, nextFiles: Picked[], at?: number) => {
+    latest.current = { text: next, files: nextFiles };
+    setText(next);
+    setFiles(nextFiles);
+    if (at !== undefined) {
+      selection.current = { start: at, end: at };
+      setCaret({ start: at, end: at });
+    }
+  };
+
+  const attach = async () => {
+    setSendError(null);
+    const room = MAX_FILES - latest.current.files.length;
+    if (room <= 0) {
+      setSendError(`A message takes at most ${MAX_FILES} attachments.`);
+      return;
+    }
+    const picked = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ["images"],
+      allowsMultipleSelection: true,
+      selectionLimit: room,
+      base64: true,
+      quality: 0.6,
+      exif: false,
+    });
+    if (picked.canceled) return;
+    const stamp = Date.now();
+    const added: Picked[] = picked.assets
+      .filter((a) => !!a.base64)
+      .slice(0, room)
+      .map((a, i) => {
+        // The picker hands back JPEG data unless the photo is a GIF or PNG kept as is.
+        const mime = a.mimeType ?? "image/jpeg";
+        const ext = mime === "image/png" ? "png" : mime === "image/gif" ? "gif" : "jpg";
+        return { key: `${stamp}-${i}`, name: a.fileName || `photo-${stamp}${i ? `-${i}` : ""}.${ext}`, mime, data: a.base64!, uri: a.uri };
+      });
+    if (!added.length) return;
+    const { text: cur, files: prev } = latest.current;
+    const total = [...prev, ...added].reduce((n, f) => n + f.data.length, 0);
+    if (total > MAX_DATA_CHARS) {
+      setSendError("Those photos are too big to send from the phone together (about 2.5 MB at most). Pick fewer.");
+      return;
+    }
+    const next = insertTokens(cur, selection.current.start, added, prev.length + 1);
+    putText(next.text, [...prev, ...added], next.caret);
+  };
+
+  const removeFile = (key: string) => {
+    const { text: cur, files: prev } = latest.current;
+    const i = prev.findIndex((f) => f.key === key);
+    if (i < 0) return;
+    putText(removeAttachmentToken(cur, prev, i), prev.filter((f) => f.key !== key));
+  };
+
+  const onChangeText = (value: string) => {
+    const { text: prevText, files: prev } = latest.current;
+    const synced = prev.length ? syncAttachmentTokens(prevText, value, prev) : null;
+    if (!synced) {
+      latest.current = { text: value, files: prev };
+      setText(value);
+      setCaret(undefined);
+      return;
+    }
+    putText(synced.text, prev.filter((_, i) => synced.keep[i]));
+  };
+
   const send = async () => {
     const body = text.trim();
-    if (!body) return;
+    if (!body && !files.length) return;
     setSending(true);
     setSendError(null);
     try {
       if (shellMode) {
         const command = body.slice(1).trim();
         if (!command) throw new Error("Type a command after the !");
+        if (files.length) throw new Error("Attachments can't go with a ! command.");
         await p.onRun!(command);
-      } else await p.onSend(body);
-      setText("");
+      } else await p.onSend(body, files.map(({ name, mime, data }) => ({ name, mime, data })));
+      putText("", []);
       atBottom.current = true;
     } catch (e) {
       setSendError(e instanceof Error ? e.message : String(e));
@@ -410,7 +651,9 @@ export function ChatView(p: ChatViewProps) {
   const started = p.status?.turn_started_at ?? null;
   const working = running
     ? pending.length > 0
-      ? "Waiting for your approval"
+      ? pending.some((a) => a.category === "question")
+        ? "Waiting for your answer"
+        : "Waiting for your approval"
       : `Working${started ? ` · ${secs(Math.max(0, now - started))}` : "…"}`
     : null;
 
@@ -422,10 +665,26 @@ export function ChatView(p: ChatViewProps) {
           <View style={[s.userRow, !mine && { justifyContent: "flex-start" }]}>
             <View style={[s.bubble, { backgroundColor: mine ? t.accSoft : t.raised, borderColor: mine ? t.accBorder : t.border }]}>
               {!mine && <Text style={[s.meta, { color: t.text3 }]}>{item.from}</Text>}
-              <Text selectable style={[s.userText, { color: t.text }]}>
-                {item.text}
-              </Text>
+              {!!item.text && (
+                <Text selectable style={[s.userText, { color: t.text }]}>
+                  {splitAttachmentTokens(item.text).map((part, i) =>
+                    typeof part === "string" || !item.attachments[part.n - 1] ? (
+                      typeof part === "string" ? part : part.token
+                    ) : (
+                      <Text key={i} style={{ color: t.accText, fontWeight: "600" }}>
+                        {part.token}
+                      </Text>
+                    ),
+                  )}
+                </Text>
+              )}
+              {item.attachments.map((a, i) => (
+                <Text key={a.path} numberOfLines={1} style={[s.meta, { color: t.text2 }]}>
+                  #{i + 1} {a.name}
+                </Text>
+              ))}
             </View>
+            {starting.has(Number(item.key)) && <Text style={[s.meta, s.starting, { color: t.text3 }]}>starting…</Text>}
           </View>
         );
       }
@@ -465,12 +724,13 @@ export function ChatView(p: ChatViewProps) {
             approval={item.approval}
             canAnswer={p.canAnswer}
             onAnswer={(allow, always) => p.onAnswer(item.approval.id, allow, always)}
+            onReply={p.onReply ? (answers) => p.onReply!(item.approval.id, answers) : undefined}
           />
         );
     }
   };
 
-  const queue = p.status?.queue ?? [];
+  const queue = (p.status?.queue ?? []).filter((q) => waiting.queued.includes(q.id));
   return (
     <KeyboardAvoidingView style={[s.fill, { backgroundColor: t.bg }]} behavior={Platform.OS === "ios" ? "padding" : undefined} keyboardVerticalOffset={90}>
       <FlatList
@@ -510,23 +770,60 @@ export function ChatView(p: ChatViewProps) {
         {p.cantSend ? (
           <Text style={[s.meta, { color: t.text2, paddingVertical: space.sm }]}>{p.cantSend}</Text>
         ) : (
+          <>
+          {files.length > 0 && (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.chips} keyboardShouldPersistTaps="handled">
+              {files.map((f, i) => (
+                <View key={f.key} style={[s.chip, { borderColor: t.border, backgroundColor: t.raised }]}>
+                  <Image source={{ uri: f.uri }} style={s.thumb} />
+                  <Text style={[s.meta, { color: t.text2 }]}>#{i + 1}</Text>
+                  <Pressable onPress={() => removeFile(f.key)} hitSlop={8} accessibilityLabel={`Remove image ${i + 1}`}>
+                    <Text style={[s.meta, { color: t.text3 }]}>✕</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </ScrollView>
+          )}
           <View style={s.inputRow}>
+            {p.canAttach && (
+              <Pressable
+                onPress={() => void attach()}
+                disabled={sending}
+                hitSlop={6}
+                accessibilityLabel="Attach photos"
+                style={[s.attach, { borderColor: t.border }]}
+              >
+                <Text style={{ color: t.text2, fontSize: 20, lineHeight: 22 }}>+</Text>
+              </Pressable>
+            )}
             <TextInput
               ref={input}
               style={[s.input, shellMode && { fontFamily: mono, fontSize: 14 }, { color: t.text, backgroundColor: t.raised, borderColor: t.border }]}
               placeholder={p.placeholder ?? (running ? (p.status?.live ? "It sees this at its next step" : "Queued until this turn ends") : p.onRun ? "Message, or ! to run a command" : "Message")}
               placeholderTextColor={t.text3}
               value={text}
-              onChangeText={setText}
+              onChangeText={onChangeText}
+              selection={caret}
+              onSelectionChange={(e) => {
+                selection.current = e.nativeEvent.selection;
+                if (caret) setCaret(undefined);
+              }}
               multiline
               editable={!sending}
             />
-            {running && p.onStop && !text.trim() ? (
+            {running && p.onStop && !text.trim() && !files.length ? (
               <Button title="Stop" kind="ghost" busy={stopping} disabled={stopping} onPress={() => void stop()} />
             ) : (
-              <Button title={shellMode ? "Run" : "Send"} kind="primary" busy={sending} disabled={sending || !text.trim()} onPress={() => void send()} />
+              <Button
+                title={shellMode ? "Run" : "Send"}
+                kind="primary"
+                busy={sending}
+                disabled={sending || (shellMode ? !text.trim() : !text.trim() && !files.length)}
+                onPress={() => void send()}
+              />
             )}
           </View>
+          </>
         )}
       </View>
     </KeyboardAvoidingView>
@@ -536,7 +833,8 @@ export function ChatView(p: ChatViewProps) {
 const s = StyleSheet.create({
   fill: { flex: 1 },
   content: { padding: space.lg, gap: space.md, paddingBottom: space.xl },
-  userRow: { flexDirection: "row", justifyContent: "flex-end" },
+  userRow: { flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap" },
+  starting: { width: "100%", textAlign: "right", marginTop: 2 },
   bubble: { maxWidth: "88%", borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingVertical: space.sm, gap: 2 },
   userText: { fontSize: 15, lineHeight: 21 },
   assistant: { paddingRight: space.lg },
@@ -557,7 +855,17 @@ const s = StyleSheet.create({
   shellOut: { borderRadius: 8, padding: space.sm, maxHeight: 320 },
   shellText: { fontFamily: mono, fontSize: 12, lineHeight: 17 },
   shellActions: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", gap: space.xs },
+  question: { gap: space.xs },
+  qHeader: { fontSize: 11, fontWeight: "600", letterSpacing: 0.5 },
+  qText: { fontSize: 15, lineHeight: 21 },
+  option: { flexDirection: "row", alignItems: "flex-start", gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderRadius: 10, paddingHorizontal: space.md, paddingVertical: space.sm },
+  optionMark: { fontSize: 16, lineHeight: 21 },
+  other: { minHeight: 40, borderWidth: StyleSheet.hairlineWidth, borderRadius: 10, paddingHorizontal: space.md, fontSize: 15 },
   composer: { borderTopWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: space.sm, gap: space.xs },
   inputRow: { flexDirection: "row", alignItems: "flex-end", gap: space.sm },
+  attach: { width: 42, height: 42, borderRadius: 21, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center" },
+  chips: { gap: space.xs, paddingVertical: 2 },
+  chip: { flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, paddingLeft: 3, paddingRight: 8, height: 30 },
+  thumb: { width: 24, height: 24, borderRadius: 5 },
   input: { flex: 1, minHeight: 42, maxHeight: 140, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: 11, paddingBottom: 11, fontSize: 15 },
 });

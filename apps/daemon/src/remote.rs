@@ -851,6 +851,13 @@ impl Remote {
         {
             return error(StatusCode::FORBIDDEN, &why);
         }
+        // Over remote, attachments are bytes the caller sends, never a path
+        // on this machine: a path would let a phone read any file here (#156).
+        if let Request::ChatSend { attachments, .. } = &envelope.request
+            && names_local_path(attachments)
+        {
+            return error(StatusCode::BAD_REQUEST, REMOTE_ATTACHMENT_PATH);
+        }
         // Answering an approval for a landing that changes protected paths
         // is approving it: that needs `approve` (owner), like `pons approve`.
         if let (Request::ChatAnswer { answer }, Some(root)) = (&envelope.request, root.as_deref())
@@ -867,6 +874,8 @@ impl Remote {
             Request::ChatAnswer { answer } => answer.by = Some(caller.human()),
             // `!` commands run as the authenticated person, never an agent.
             Request::ChatRun { by, .. } => *by = Some(caller.human()),
+            // The approval mode is the owner's (Settings, checked above).
+            Request::ChatMode { by, .. } => *by = Some(caller.human()),
             Request::LaneNew { actor, .. } => caller.human_unless_agent(actor),
             Request::Note {
                 actor: Some(actor), ..
@@ -998,6 +1007,17 @@ impl Remote {
         }
         if name.starts_with("paired_device") {
             return device_op(caller, name, args).await;
+        }
+        // The default approval mode is the owner's (#144), not a
+        // maintainer's like the other agent settings.
+        if matches!(name, "agent_config_set" | "agent_config_unset")
+            && args
+                .get("key")
+                .and_then(Value::as_str)
+                .is_some_and(pons_core::agent_settings::is_owner_only_key)
+            && let Err(response) = authorize(caller, root.as_deref(), Action::Settings)
+        {
+            return response;
         }
         // A change set spans repos: the caller needs the action in every
         // member repo, so a per-repo role can't be bypassed through a set.
@@ -1439,6 +1459,16 @@ fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+const REMOTE_ATTACHMENT_PATH: &str =
+    "attachments sent from another device must carry their bytes (data), not a path";
+
+/// Whether any attachment names a file by path on this machine.
+fn names_local_path(attachments: &[pons_api::chat::AttachmentInput]) -> bool {
+    attachments
+        .iter()
+        .any(|a| a.path.as_deref().is_some_and(|p| !p.is_empty()))
 }
 
 async fn read_json<T: serde::de::DeserializeOwned>(req: HttpRequest) -> Result<T, HttpResponse> {
@@ -2309,6 +2339,23 @@ mod tests {
             cgi_response(b"garbage").status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn remote_attachments_cant_name_paths() {
+        use pons_api::chat::AttachmentInput;
+        let data = AttachmentInput {
+            name: Some("a.png".into()),
+            data: Some("UE5H".into()),
+            path: Some(String::new()),
+            ..Default::default()
+        };
+        let path = AttachmentInput {
+            path: Some("/etc/passwd".into()),
+            ..Default::default()
+        };
+        assert!(!names_local_path(std::slice::from_ref(&data)));
+        assert!(names_local_path(&[data, path]));
     }
 
     #[test]

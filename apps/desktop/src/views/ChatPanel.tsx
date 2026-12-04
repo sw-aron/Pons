@@ -7,14 +7,16 @@
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  api, duration, errorText, inTauri, terminalApp, type ApprovalStatus, type ChatEntry, type ChatStatus, type SendExtras,
-  type ShellOutput,
+  api, duration, errorText, inTauri, terminalApp, type ApprovalMode, type ApprovalStatus, type ChatEntry, type ChatStatus,
+  type SendExtras, type ShellOutput,
 } from "../api";
 import type { Go } from "../App";
 import { Markdown, type CodeActions } from "../markdown";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner } from "../ui";
 import { describeTool, toolName, type ActionLink } from "./chatActions";
-import { Composer, PaperclipIcon, size } from "./ChatComposer";
+import { UserMessage } from "./ChatAttachments";
+import { Composer } from "./ChatComposer";
+import { askQuestions, emptyPick, questionAnswers, togglePick, typeOther, type QuestionPick } from "../questions";
 import { useAgentOptions } from "./ModelPicker";
 
 const HISTORY = 200;
@@ -39,6 +41,8 @@ export interface ChatSource<S extends ChatStatus = ChatStatus> {
   runOutput?: (id: number) => Promise<ShellOutput>;
   /** The chat's directory (repo root, or the lane), for Open in Terminal. */
   cwd?: string | null;
+  /** Choose the approval mode (#144; the main chat only). */
+  setMode?: (mode: ApprovalMode | "default") => Promise<S>;
 }
 
 export interface ChatPanelProps<S extends ChatStatus> {
@@ -181,6 +185,18 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     } catch (err) { setError(errorText(err)); }
   };
 
+  const setMode = source.setMode;
+  const fallbackMode: ApprovalMode = agentOptions?.settings.approval_mode ?? "auto";
+  const mode = setMode && status ? {
+    mode: status.approval_mode ?? status.approval_mode_chosen ?? fallbackMode,
+    chosen: status.approval_mode_chosen ?? null,
+    fallback: fallbackMode,
+    onChange: async (next: ApprovalMode | "default") => {
+      setError(null);
+      try { setStatus(await setMode(next)); } catch (err) { setError(errorText(err)); }
+    },
+  } : null;
+
   const locked = status && readOnly ? readOnly(status) : null;
   return (
     <div className="chat">
@@ -194,7 +210,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
             <div className="chat-notice">{locked}</div>
           ) : (
             <Composer repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
-              canClearQueue={source.canClearQueue} defaults={defaults}
+              canClearQueue={source.canClearQueue} defaults={defaults} mode={mode}
               onSend={send} onStop={(clear) => void stop(clear)}
               onRun={source.run ? run : undefined} runDir={cwd} />
           )}
@@ -257,8 +273,13 @@ function Transcript(props: {
     return map;
   }, [entries]);
   const shown = new Set<number>();
-  // Messages already written to the live process show in place, not as queued.
-  const queued = useMemo(() => new Set((status?.queue ?? []).filter((q) => !q.sent).map((q) => q.id)), [status]);
+  // Messages waiting to be taken in. Behind a running turn they're queued;
+  // with no turn running they're starting one (a new session's process may
+  // take a moment), so they show as normal bubbles (#144). Messages already
+  // written to the live process show in place either way.
+  const pending = useMemo(() => (status?.queue ?? []).filter((q) => !q.sent).map((q) => q.id), [status]);
+  const queued = useMemo(() => new Set(status?.running ? pending : []), [status?.running, pending]);
+  const starting = useMemo(() => new Set(status?.running ? [] : pending), [status?.running, pending]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -282,7 +303,8 @@ function Transcript(props: {
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
     if (e.kind === "user" || e.kind === "event") {
-      const row = <EntryRow key={e.seq} repo={repo} go={go} entry={e} live={false} queued={queued.has(e.seq)} spoke={false} />;
+      const row = <EntryRow key={e.seq} repo={repo} go={go} entry={e} live={false} queued={queued.has(e.seq)}
+        starting={starting.has(e.seq)} spoke={false} />;
       if (queued.has(e.seq)) { waiting.push(row); continue; }
       const at = answeredBy.get(e.seq);
       if (at !== undefined && at > e.seq + 1) {
@@ -294,7 +316,9 @@ function Transcript(props: {
     if (e.kind === "turn_input") continue;
     if (e.kind === "approval_answer" && entries.some((x) => x.kind === "approval_request" && x.id === e.id)) continue;
     if (e.kind === "approval_request") {
-      rows.push(<ApprovalCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} />);
+      rows.push(e.category === "question"
+        ? <QuestionCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} />
+        : <ApprovalCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} />);
       continue;
     }
     if (e.kind === "stderr") {
@@ -315,8 +339,8 @@ function Transcript(props: {
     rows.push(
       <Fragment key={e.seq}>
         <EntryRow repo={repo} go={go} entry={e} result={e.kind === "tool_call" ? results.get(e.id) : undefined}
-          live={liveTurn !== null && e.turn === liveTurn} queued={queued.has(e.seq)} spoke={e.turn !== undefined && spoke.has(e.turn)}
-          actions={actions} />
+          live={liveTurn !== null && e.turn === liveTurn} queued={queued.has(e.seq)} starting={false}
+          spoke={e.turn !== undefined && spoke.has(e.turn)} actions={actions} />
       </Fragment>,
     );
   }
@@ -344,10 +368,13 @@ function Working({ status }: { status: ChatStatus }) {
     return () => clearInterval(id);
   }, []);
   const since = status.turn_started_at ? duration(Math.max(0, now - status.turn_started_at)) : null;
-  const asking = (status.approvals ?? []).filter((a) => a.status === "pending").length;
+  const pending = (status.approvals ?? []).filter((a) => a.status === "pending");
+  const asking = pending.length
+    ? pending.some((a) => a.category === "question") ? "Waiting for your answer" : "Waiting for your approval"
+    : "Working";
   return (
     <div className="chat-working faint small-text row">
-      <span className="dot pulse" /> {asking ? `Waiting for your approval` : "Working"}{since ? ` · ${since}` : ""}
+      <span className="dot pulse" /> {asking}{since ? ` · ${since}` : ""}
     </div>
   );
 }
@@ -412,32 +439,116 @@ function ApprovalCard({ repo, entry: e, answer }: { repo: string; entry: Request
   );
 }
 
+const QUESTION_OUTCOME: Record<ApprovalStatus, string> = {
+  pending: "Waiting",
+  allowed: "Answered",
+  denied: "Dismissed",
+  expired: "Expired, not answered",
+  cancelled: "Cancelled",
+};
+
+// A question the chat or one of its agents asked (AskUserQuestion, #157):
+// options (one, or any for multi-select), an Other field, then Submit. Only
+// the person answers; Dismiss tells the run they didn't.
+function QuestionCard({ repo, entry: e, answer }: { repo: string; entry: RequestEntry; answer?: AnswerEntry }) {
+  const questions = useMemo(() => askQuestions(e.input), [e.input]);
+  const [picks, setPicks] = useState<QuestionPick[]>(() => questions.map(emptyPick));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [mine, setMine] = useState<AnswerEntry | null>(null);
+  const done = answer ?? mine;
+  const who = e.requester === "agent" ? `The agent${e.lane ? ` in ${e.lane}` : ""}` : "The chat";
+  const answers = questionAnswers(questions, picks);
+  const setPick = (i: number, p: QuestionPick) => setPicks((all) => all.map((x, j) => (j === i ? p : x)));
+  const send = async (value: Record<string, string> | null) => {
+    if (!value && !(await confirmDialog(`Dismiss the question? ${who} hears you didn't answer.`, "Dismiss"))) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const a = await api.chatReply(repo, e.id, value);
+      setMine({ kind: "approval_answer", id: e.id, status: a.status, by: a.answered_by, message: a.message, answers: a.answers, seq: e.seq, ts: Date.now() } as AnswerEntry);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className={`chat-approval chat-question ${done ? "answered" : ""}`}>
+      <div className="chat-event-head small-text">
+        <span>{done ? QUESTION_OUTCOME[done.status] ?? done.status : `${who} has a question`}</span>
+        <span className="faint">#{e.id}</span>
+      </div>
+      {questions.map((q, i) => {
+        const pick = picks[i] ?? emptyPick();
+        const given = done?.answers?.[q.question];
+        return (
+          <div key={i} className="chat-question-item">
+            {q.header && <div className="chat-question-header faint small-text">{q.header}{q.multiSelect ? " · pick any" : ""}</div>}
+            <div className="selectable">{q.question}</div>
+            {done ? (
+              <div className="small-text selectable">{given ? `→ ${given}` : <span className="faint">{q.options.map((o) => o.label).join(" · ")}</span>}</div>
+            ) : (
+              <div className="chat-question-options" role={q.multiSelect ? "group" : "radiogroup"}>
+                {q.options.map((o) => {
+                  const on = pick.labels.includes(o.label);
+                  return (
+                    <label key={o.label} className={`chat-question-option ${on ? "on" : ""}`}>
+                      <input type={q.multiSelect ? "checkbox" : "radio"} name={`q${e.id}-${i}`} checked={on} disabled={busy}
+                        onChange={() => setPick(i, togglePick(q, pick, o.label))}
+                        onClick={() => { if (!q.multiSelect && on) setPick(i, togglePick(q, pick, o.label)); }} />
+                      <span>
+                        <span>{o.label}</span>
+                        {o.description && <span className="faint small-text"> · {o.description}</span>}
+                      </span>
+                    </label>
+                  );
+                })}
+                <input className="chat-question-other" placeholder="Other…" value={pick.other} disabled={busy}
+                  onChange={(ev) => setPick(i, typeOther(q, pick, ev.target.value))}
+                  onKeyDown={(ev) => { if (ev.key === "Enter" && answers) void send(answers); }} />
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {done ? (
+        (done.by || done.message) && (
+          <div className="faint small-text">
+            {done.by ? `by ${done.by.replace(/^human:/, "")}` : null}
+            {done.by && done.message ? " · " : null}
+            {done.message}
+          </div>
+        )
+      ) : (
+        <div className="chat-approval-actions">
+          <button className="btn small" disabled={busy || !answers} title={answers ? undefined : "Answer every question first"}
+            onClick={() => answers && void send(answers)}>{busy ? <Spinner /> : null} Submit</button>
+          <button className="btn ghost small" disabled={busy} onClick={() => void send(null)}>Dismiss</button>
+        </div>
+      )}
+      {error && <ErrorBox error={error} />}
+    </div>
+  );
+}
+
 function EntryRow(props: {
-  repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; spoke: boolean; actions?: CodeActions;
+  repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; starting: boolean; spoke: boolean;
+  actions?: CodeActions;
 }) {
-  const { repo, go, entry: e, result, live, queued, spoke, actions } = props;
+  const { repo, go, entry: e, result, live, queued, starting, spoke, actions } = props;
   switch (e.kind) {
     case "user":
       return (
         <div className={`chat-user ${queued ? "queued" : ""}`}>
-          {(queued || !e.from.startsWith("human:")) && (
+          {(queued || starting || !e.from.startsWith("human:")) && (
             <div className="chat-user-meta faint small-text">
               {!e.from.startsWith("human:") && <span>{e.from.replace(/^agent:/, "")}</span>}
               {queued && <span className="chip">queued</span>}
+              {starting && <span className="starting">starting…</span>}
             </div>
           )}
-          {e.text && <div className="chat-bubble selectable">{e.text}</div>}
-          {!!e.attachments?.length && (
-            <div className="chat-attachments">
-              {e.attachments.map((a) => (
-                <span key={a.path} className="attachment-chip" title={a.path}>
-                  <PaperclipIcon size={12} />
-                  <span className="ellipsis">{a.name}</span>
-                  <span className="faint">{size(a.size)}</span>
-                </span>
-              ))}
-            </div>
-          )}
+          <UserMessage text={e.text} attachments={e.attachments ?? []} />
         </div>
       );
     case "event":
@@ -447,6 +558,7 @@ function EntryRow(props: {
             <span>{e.source === "exit" ? "Queued exit" : "Pons event"}</span>
             <span className="faint">{e.source === "exit" ? "wrap-up for the main chat" : e.source.replace(/_/g, " ")}</span>
             {queued && <span className="chip">queued</span>}
+            {starting && <span className="starting">starting…</span>}
           </div>
           {e.source === "exit" ? (
             <details className="selectable">

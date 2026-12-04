@@ -3,14 +3,16 @@
 // manage sessions: end with a handoff (the chat writes a summary and notes),
 // start over, or read earlier sessions. Opening it opens the session
 // (`chat_open`, creating one if there's none) with the composer focused; the
-// agent only starts when the first message is sent (#128).
+// agent only starts when the first message is sent (#128). The header shows
+// the approval mode (#144), which the owner can change here.
+import { approvalModeLabel, type ApprovalMode } from "@pons/client";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ChatView } from "../components/Chat";
 import { ExitRow } from "../components/Exit";
 import { headerAction } from "../components/ui";
-import { confirm } from "../lib/confirm";
+import { choose, confirm } from "../lib/confirm";
 import { useFollowChat } from "../lib/chat";
 import { usePoll } from "../lib/hooks";
 import { canAdmin, canWrite, useClient, useSession } from "../lib/session";
@@ -39,6 +41,35 @@ export default function MainChat() {
   const st = chat.status;
   // Running agents, for Queue exit (#129).
   const agents = usePoll(() => client.agents(repo), [repo], 5000);
+  const [modeError, setModeError] = useState<string | null>(null);
+  const owner = canAdmin(me, demo);
+
+  const pickMode = async () => {
+    const picked = await choose(
+      "Approval mode",
+      "Ask: anything the rules don't allow asks you.\nAuto: safe actions run, risky ones ask.\nFull access: nothing asks.\n\nAlso applies to this project's lane agents. Landing protected paths and secrets always asks.",
+      [
+        { value: "ask", label: "Ask" },
+        { value: "auto", label: "Auto" },
+        { value: "full", label: "Full access" },
+        { value: "default", label: "Use the default" },
+      ],
+    );
+    if (!picked) return;
+    if (picked === "full" && !(await confirm(
+      "Use Full access?",
+      "The chat and its agents will run any command, fetch from the web and change files without asking you. Only landing protected paths and secrets still ask.",
+      "Use Full access",
+      true,
+    ))) return;
+    setModeError(null);
+    try {
+      chat.setStatus(await client.chatMode(repo, picked as ApprovalMode | "default"));
+      await chat.refresh();
+    } catch (e) {
+      setModeError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const menu = async () => {
     // Native action sheets differ per platform; three plain questions keep it simple.
@@ -68,11 +99,12 @@ export default function MainChat() {
       <ChatView
         entries={chat.entries}
         status={st}
-        error={chat.error}
+        error={chat.error ?? modeError}
         canAnswer={canAdmin(me, demo)}
         cantSend={canWrite(me, demo) ? null : "Talking to the chat needs a write token (it starts agents and lands)."}
-        onSend={async (text) => {
-          const sent = await client.chatSend(repo, text);
+        canAttach
+        onSend={async (text, attachments) => {
+          const sent = await client.chatSend(repo, text, attachments);
           chat.setStatus(sent.status);
           await chat.refresh();
         }}
@@ -96,6 +128,10 @@ export default function MainChat() {
               onRunOutput: (id: number) => client.chatRunOutput(repo, id),
             }
           : {})}
+        onReply={async (id, answers) => {
+          await client.chatReply(repo, id, answers);
+          await chat.refresh();
+        }}
         initialText={draft}
         autoFocus
         empty="Ask the chat to do something in this project. It works in its own lanes and lands through Pons. The agent starts when you send your first message."
@@ -105,13 +141,27 @@ export default function MainChat() {
             <ExitRow compact repo={repo} exit={st.exit} running={agents.data?.filter((a) => a.running).length ?? 0}
               canAct={canWrite(me, demo)} onChanged={() => void chat.refresh()} />
             <View style={[s.head, { borderBottomColor: t.border }]}>
-              <Text style={{ color: t.text3, fontSize: 12 }}>
+              <Text style={{ color: t.text3, fontSize: 12, flex: 1 }}>
                 Session {st.session ?? 1}
                 {st.model ? ` · ${st.model}` : ""}
                 {typeof st.session_cost_usd === "number" ? ` · est. $${st.session_cost_usd.toFixed(2)}` : ""}
                 {contextPct !== null ? ` · context ${contextPct}%` : ""}
                 {st.agent_started === false ? " · ready" : ""}
               </Text>
+              {st.approval_mode && (
+                <Pressable
+                  onPress={owner ? () => void pickMode() : undefined}
+                  disabled={!owner}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Approval mode: ${approvalModeLabel(st.approval_mode)}`}
+                  style={[s.mode, { borderColor: st.approval_mode === "full" ? t.accBorder : t.border, backgroundColor: st.approval_mode === "full" ? t.accSoft : "transparent" }]}
+                >
+                  <Text style={{ color: st.approval_mode === "full" ? t.accText : t.text2, fontSize: 12, fontWeight: "500" }}>
+                    {approvalModeLabel(st.approval_mode)}{owner ? " ▾" : ""}
+                  </Text>
+                </Pressable>
+              )}
               {canWrite(me, demo) && (
                 <Pressable onPress={() => void menu()} hitSlop={8}>
                   <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>End session</Text>
@@ -140,5 +190,6 @@ export default function MainChat() {
 }
 
 const s = StyleSheet.create({
-  head: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingBottom: space.sm, borderBottomWidth: StyleSheet.hairlineWidth, marginBottom: space.sm },
+  head: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: space.sm, paddingBottom: space.sm, borderBottomWidth: StyleSheet.hairlineWidth, marginBottom: space.sm },
+  mode: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 10, paddingHorizontal: 8, paddingVertical: 2 },
 });

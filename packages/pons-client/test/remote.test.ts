@@ -31,6 +31,24 @@ test("chat requests go to /v1/rpc with the envelope; ops to /v1/op", async () =>
 
   await c.devices();
   assert.equal(calls[3].url, "https://h.example/v1/op/devices");
+  await c.chatMode("/r", "auto");
+  assert.equal(calls[4].url, "https://h.example/v1/rpc");
+  assert.deepEqual(JSON.parse(String(calls[4].init.body)), { id: 3, repo: "/r", method: "chat_mode", params: { mode: "auto" } });
+
+  await c.chatSend("/r", "look at [Image #1]", [{ name: "photo.jpg", mime: "image/jpeg", data: "UE5H" }]);
+  assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)).params, {
+    text: "look at [Image #1]", from: "human:phone", attachments: [{ name: "photo.jpg", mime: "image/jpeg", data: "UE5H" }],
+  });
+  // Questions (#157): answers ride on chat_answer; null dismisses.
+  await c.chatReply("/r", 5, { "Which database?": "Postgres" });
+  assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)), {
+    id: JSON.parse(String(calls.at(-1)!.init.body)).id,
+    method: "chat_answer",
+    repo: "/r",
+    params: { id: 5, allow: true, answers: { "Which database?": "Postgres" } },
+  });
+  await c.chatReply("/r", 6, null);
+  assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)).params, { id: 6, allow: false });
 });
 
 test("chatOpen falls back to chat_log on a host without chat_open", async () => {

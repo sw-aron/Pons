@@ -10,11 +10,19 @@
 //
 // A message starting with `!` is a shell command (#147): Enter runs it as
 // the person in the chat's directory instead of sending it to the agent.
+//
+// Each attachment puts a reference token at the cursor (#156): `[Image #1]`
+// or `[File #2: name.pdf]`, numbered by its place in the message. Chips and
+// tokens stay in step: removing a chip deletes its token, deleting a token
+// drops its attachment, and the rest renumber. The daemon tells the agent
+// which file each token means.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, errorText, inTauri, type AttachmentInput, type ChatStatus, type SendExtras } from "../api";
+import { api, errorText, inTauri, type ApprovalMode, type AttachmentInput, type ChatStatus, type SendExtras } from "../api";
 import { Spinner } from "../ui";
 import { ModelPicker, type ModelChoice } from "./ModelPicker";
+import { insertTokens, removeAttachmentToken, renumber, syncAttachmentTokens } from "../../../../packages/pons-client/src/attachmentRefs";
+import { ApprovalModePicker } from "./ApprovalMode";
 
 /** The most one attachment may be (the backend checks too). */
 export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
@@ -47,10 +55,19 @@ export interface ComposerProps {
   onRun?: (command: string) => Promise<boolean>;
   /** Where `!` commands run, shown while typing one. */
   runDir?: string | null;
+  /** The approval mode chip (#144; the main chat only). */
+  mode?: ApprovalModeProps | null;
+}
+
+export interface ApprovalModeProps {
+  mode: ApprovalMode;
+  chosen: ApprovalMode | null;
+  fallback: ApprovalMode;
+  onChange: (mode: ApprovalMode | "default") => Promise<void>;
 }
 
 export function Composer(props: ComposerProps) {
-  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop, onRun, runDir } = props;
+  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop, onRun, runDir, mode } = props;
   const [text, setText] = useState(() => readDraft(draftKey));
   const [files, setFiles] = useState<Pending[]>([]);
   const [choice, setChoice] = useState<ModelChoice>({ model: null, effort: null });
@@ -61,6 +78,10 @@ export function Composer(props: ComposerProps) {
   const box = useRef<HTMLDivElement>(null);
   const running = !!status?.running;
   const shell = !!onRun && text.trimStart().startsWith("!");
+  // The latest text and files, for the async attach paths (paste reads files
+  // first) that must number tokens against what's there by then.
+  const latest = useRef({ text, files });
+  latest.current = { text, files };
 
   useEffect(() => { writeDraft(draftKey, text); }, [draftKey, text]);
   useLayoutEffect(() => {
@@ -78,12 +99,48 @@ export function Composer(props: ComposerProps) {
     setNote(null);
     const tooBig = incoming.find((f) => f.size !== null && f.size > ATTACHMENT_MAX_BYTES);
     if (tooBig) setNote(`${tooBig.name} is ${mb(tooBig.size!)}; attachments can be at most ${mb(ATTACHMENT_MAX_BYTES)}.`);
-    const ok = incoming.filter((f) => f.size === null || f.size <= ATTACHMENT_MAX_BYTES);
-    setFiles((prev) => {
-      const next = [...prev, ...ok];
-      if (next.length > MAX_FILES) setNote(`A message takes at most ${MAX_FILES} attachments.`);
-      return next.slice(0, MAX_FILES);
+    let ok = incoming.filter((f) => f.size === null || f.size <= ATTACHMENT_MAX_BYTES);
+    const prev = latest.current.files;
+    if (prev.length + ok.length > MAX_FILES) {
+      setNote(`A message takes at most ${MAX_FILES} attachments.`);
+      ok = ok.slice(0, Math.max(0, MAX_FILES - prev.length));
+    }
+    if (!ok.length) return;
+    const el = area.current;
+    const cur = latest.current.text;
+    const at = el ? el.selectionStart : cur.length;
+    const next = insertTokens(cur, at, ok, prev.length + 1);
+    const files = [...prev, ...ok];
+    latest.current = { text: next.text, files };
+    setFiles(files);
+    setText(next.text);
+    requestAnimationFrame(() => {
+      area.current?.setSelectionRange(next.caret, next.caret);
+      setCaret(next.caret);
     });
+  };
+  const removeFile = (k: string) => {
+    const { text: cur, files: prev } = latest.current;
+    const i = prev.findIndex((f) => f.key === k);
+    if (i < 0) return;
+    const nextText = removeAttachmentToken(cur, prev, i);
+    const nextFiles = prev.filter((f) => f.key !== k);
+    latest.current = { text: nextText, files: nextFiles };
+    setFiles(nextFiles);
+    setText(nextText);
+  };
+  const onTextChange = (value: string) => {
+    const { text: prevText, files: prev } = latest.current;
+    const synced = prev.length ? syncAttachmentTokens(prevText, value, prev) : null;
+    if (!synced) { setText(value); return; }
+    const nextFiles = prev.filter((_, i) => synced.keep[i]);
+    latest.current = { text: synced.text, files: nextFiles };
+    setFiles(nextFiles);
+    setText(synced.text);
+    // Renumbering can shift the text before the caret.
+    const before = value.slice(0, area.current?.selectionStart ?? value.length);
+    const at = renumber(before, prev, synced.keep).length;
+    requestAnimationFrame(() => { area.current?.setSelectionRange(at, at); setCaret(at); });
   };
   const addFileObjects = async (list: File[]) => {
     if (!list.length) return;
@@ -253,13 +310,14 @@ export function Composer(props: ComposerProps) {
       )}
       {files.length > 0 && (
         <div className="composer-files">
-          {files.map((f) => (
+          {files.map((f, i) => (
             <span key={f.key} className="attachment-chip" title={f.input.path ?? f.name}>
               {f.preview ? <img src={f.preview} alt="" className="attachment-thumb" /> : <PaperclipIcon size={12} />}
+              <span className="faint mono">#{i + 1}</span>
               <span className="ellipsis">{f.name}</span>
               {f.size !== null && <span className="faint">{size(f.size)}</span>}
               <button type="button" className="chip-x" title={`Remove ${f.name}`}
-                onClick={() => setFiles((prev) => prev.filter((x) => x.key !== f.key))}>✕</button>
+                onClick={() => removeFile(f.key)}>✕</button>
             </span>
           ))}
         </div>
@@ -270,7 +328,7 @@ export function Composer(props: ComposerProps) {
         rows={1}
         placeholder={placeholder}
         value={text}
-        onChange={(e) => { setText(e.target.value); setCaret(e.target.selectionStart); setDismissed(null); }}
+        onChange={(e) => { onTextChange(e.target.value); setCaret(e.target.selectionStart); setDismissed(null); }}
         onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
         onKeyDown={onKeyDown}
         onPaste={(e) => {
@@ -299,6 +357,7 @@ export function Composer(props: ComposerProps) {
         {running && canClearQueue && status && status.queued > 0 && (
           <button type="button" className="btn ghost small" onClick={() => onStop(true)}>Stop and drop queue</button>
         )}
+        {mode && <ApprovalModePicker {...mode} />}
         <ModelPicker model={model} effort={effort}
           onChange={(c) => setChoice((prev) => ({
             model: c.model !== undefined ? c.model : prev.model,
@@ -372,7 +431,7 @@ function dataUrl(f: Blob): Promise<string> {
 
 function mimeOf(name: string): string {
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
-  return ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf" } as Record<string, string>)[ext]
+  return ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", pdf: "application/pdf" } as Record<string, string>)[ext]
     ?? "application/octet-stream";
 }
 

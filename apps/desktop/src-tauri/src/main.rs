@@ -412,6 +412,16 @@ async fn pick_files(app: tauri::AppHandle, title: Option<String>) -> Reply {
     json(paths)
 }
 
+/// A stored image attachment as a `data:` URL, for the transcript's preview
+/// (#156). Only files under the chats' `attachments` folders are read.
+#[tauri::command]
+async fn chat_attachment_preview(path: String) -> Reply {
+    let url = tokio::task::spawn_blocking(move || pons_api::chat::attachments::preview(&path))
+        .await
+        .map_err(|e| e.to_string())??;
+    json(url)
+}
+
 #[tauri::command]
 fn assets() -> Reply {
     json(pons_api::assets()?)
@@ -906,6 +916,7 @@ fn main() {
             preview_logs,
             daemon_status,
             reveal,
+            chat_attachment_preview,
             whoami,
             tour_state_get,
             tour_state_set,

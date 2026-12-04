@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use pons_core::agent_settings::ApprovalMode;
 use pons_core::broker::{self, Injection, SecretRef};
 use pons_core::runs::{AgentRunRecord, RunUsage};
 use serde::{Deserialize, Serialize};
@@ -190,9 +191,11 @@ pub(crate) fn lane_scope(view: &pons_engine::LaneView) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Claude Code settings that allow file edits only inside the scope. With
-/// `--permission-mode default` in print mode, any edit not allowed here is
-/// refused instead of asked about.
+/// Claude Code settings for a lane agent: file edits allowed inside the
+/// scope (with `--permission-mode default` in print mode, any edit not
+/// allowed here goes to the prompt tool or is refused), and, in every
+/// approval mode, the Pons tools no run may use and Pons's own state denied
+/// (#144).
 fn claude_scope_settings(scope: &[String]) -> String {
     let allow: Vec<String> = scope
         .iter()
@@ -202,7 +205,45 @@ fn claude_scope_settings(scope: &[String]) -> String {
                 .map(move |tool| format!("{tool}({glob})"))
         })
         .collect();
-    serde_json::json!({ "permissions": { "allow": allow } }).to_string()
+    let mut deny: Vec<String> = crate::chat::approvals::PONS_NEVER
+        .iter()
+        .map(|t| format!("mcp__pons__{t}"))
+        .collect();
+    deny.extend(crate::chat::approvals::pons_state_denies());
+    // AskUserQuestion always goes to the permission prompt (the owner
+    // answers it in the agent's chat, #157).
+    serde_json::json!({
+        "permissions": {
+            "allow": allow,
+            "deny": deny,
+            "ask": [crate::chat::approvals::QUESTION_TOOL],
+        }
+    })
+    .to_string()
+}
+
+/// The approval flags for a lane agent in `mode` (#144).
+///
+/// - Claude Code: Ask keeps the old behaviour (`acceptEdits`, or `default`
+///   with the scope's allow rules when the lane is scoped); Auto is Claude
+///   Code's `auto` (its classifier runs safe actions, risky ones reach the
+///   prompt tool and so a person); Full access is `bypassPermissions`.
+/// - Codex (`codex exec` never asks a person): Ask is the
+///   `workspace-write` sandbox (anything outside it fails); Auto is
+///   `--approve-for-me` (approval requests go to Codex's automatic review,
+///   still in the workspace-write sandbox); Full access is
+///   `--dangerously-bypass-approvals-and-sandbox`.
+pub(crate) fn approval_flags(agent: &str, mode: ApprovalMode, scoped: bool) -> Vec<String> {
+    let flags: &[&str] = match (agent, mode) {
+        ("claude", ApprovalMode::Ask) if scoped => &["--permission-mode", "default"],
+        ("claude", ApprovalMode::Ask) => &["--permission-mode", "acceptEdits"],
+        ("claude", ApprovalMode::Auto) => &["--permission-mode", "auto"],
+        ("claude", ApprovalMode::Full) => &["--permission-mode", "bypassPermissions"],
+        (_, ApprovalMode::Ask) => &["--sandbox", "workspace-write"],
+        (_, ApprovalMode::Auto) => &["--approve-for-me"],
+        (_, ApprovalMode::Full) => &["--dangerously-bypass-approvals-and-sandbox"],
+    };
+    flags.iter().map(|f| (*f).to_owned()).collect()
 }
 
 fn actor_for(agent: &str, model: Option<&str>) -> String {
@@ -568,27 +609,27 @@ pub(crate) fn spawn_with(
     let model = spec.model.as_deref();
     let actor = actor_for(&spec.agent, model);
     let injection = agent_injection(&root, &actor, lane)?;
-    let mut argv: Vec<String> = match spec.agent.as_str() {
-        "claude" => [
-            "claude",
-            "--permission-mode",
-            "acceptEdits",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-        ]
-        .map(str::to_owned)
-        .to_vec(),
-        _ => ["codex", "exec", "--sandbox", "workspace-write", "--json"]
-            .map(str::to_owned)
-            .to_vec(),
-    };
     let scope = lane_scope(view);
-    if spec.agent == "claude" && !scope.is_empty() {
-        // Edits outside the scope must be refused, not auto-accepted.
-        argv[2] = "default".to_owned();
+    // The repo chat's approval mode (the owner's choice, else the default).
+    let mode = crate::chat::approval_mode(&root);
+    let agent_name = if spec.agent == "claude" {
+        "claude"
+    } else {
+        "codex"
+    };
+    let mut argv: Vec<String> = match agent_name {
+        "claude" => vec!["claude".to_owned()],
+        _ => vec!["codex".to_owned(), "exec".to_owned()],
+    };
+    // In Ask, a scoped lane's edits outside the scope must be refused, not
+    // auto-accepted (`default` with the scope's allow rules).
+    argv.extend(approval_flags(agent_name, mode, !scope.is_empty()));
+    if agent_name == "claude" {
+        argv.extend(["--output-format", "stream-json", "--verbose"].map(str::to_owned));
         argv.push("--settings".to_owned());
         argv.push(claude_scope_settings(&scope));
+    } else {
+        argv.push("--json".to_owned());
     }
     if let Some(m) = model {
         argv.push(
@@ -1521,6 +1562,42 @@ plain text from stderr
 {"type":"item.completed","item":{"id":"3","type":"agent_message","text":"Done."}}
 {"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}
 "#;
+
+    #[test]
+    fn approval_modes_pick_agent_flags() {
+        let f = |agent, mode, scoped| approval_flags(agent, mode, scoped).join(" ");
+        assert_eq!(
+            f("claude", ApprovalMode::Ask, false),
+            "--permission-mode acceptEdits"
+        );
+        assert_eq!(
+            f("claude", ApprovalMode::Ask, true),
+            "--permission-mode default"
+        );
+        assert_eq!(
+            f("claude", ApprovalMode::Auto, true),
+            "--permission-mode auto"
+        );
+        assert_eq!(
+            f("claude", ApprovalMode::Full, false),
+            "--permission-mode bypassPermissions"
+        );
+        assert_eq!(
+            f("codex", ApprovalMode::Ask, false),
+            "--sandbox workspace-write"
+        );
+        assert_eq!(f("codex", ApprovalMode::Auto, false), "--approve-for-me");
+        assert_eq!(
+            f("codex", ApprovalMode::Full, false),
+            "--dangerously-bypass-approvals-and-sandbox"
+        );
+        // Agents can't answer approvals or change the mode in any mode.
+        let settings: serde_json::Value =
+            serde_json::from_str(&claude_scope_settings(&[])).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.contains(&serde_json::json!("mcp__pons__pons_chat_answer")));
+        assert!(deny.contains(&serde_json::json!("mcp__pons__pons_chat_mode")));
+    }
 
     #[test]
     fn claude_settings_allow_edits_only_in_scope() {
