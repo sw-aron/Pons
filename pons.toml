@@ -1,0 +1,38 @@
+# Pons checks: quick ones on every land (`pons land --test`). Each runs in a
+# throwaway checkout of the lane. clippy and the full `cargo test --workspace`
+# stay out of here: they take minutes and run before publishing a batch (see
+# AGENTS.md › Checks).
+
+[land]
+require_checks = true
+
+[[check]]
+name = "fmt"
+run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo fmt --all --check"
+timeout_secs = 120
+
+[[check]]
+name = "versions"
+run = """
+cargo_version=$(sed -n '/^\\[workspace.package\\]/,/^\\[/s/^version = "\\(.*\\)"/\\1/p' Cargo.toml)
+tauri_version=$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)
+npm_version=$(jq -r .version apps/desktop/package.json)
+echo "Cargo.toml $cargo_version, tauri.conf.json $tauri_version, package.json $npm_version"
+[ "$cargo_version" = "$tauri_version" ] && [ "$cargo_version" = "$npm_version" ]
+"""
+timeout_secs = 30
+
+[[check]]
+name = "desktop-typecheck"
+run = "cd apps/desktop && npm ci --ignore-scripts --prefer-offline --no-audit --no-fund --silent && npx tsc --noEmit"
+timeout_secs = 300
+
+[[check]]
+name = "phone-typecheck"
+run = "cd apps/mobile && npm ci --ignore-scripts --prefer-offline --no-audit --no-fund --silent && npx tsc --noEmit"
+timeout_secs = 300
+
+[[check]]
+name = "client-tests"
+run = "cd packages/pons-client && npm ci --prefer-offline --no-audit --no-fund --silent && npm test"
+timeout_secs = 300
