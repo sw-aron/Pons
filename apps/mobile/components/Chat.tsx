@@ -515,10 +515,27 @@ export function ChatView(p: ChatViewProps) {
   const [sendError, setSendError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   const atBottom = useRef(true);
+  // Opening the chat lands on the latest message: until the list has settled
+  // (rows keep measuring in), every size change scrolls to the end.
+  const settling = useRef(true);
+  const settleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Scrolled up: how many items were shown when the reader left the bottom,
+  // so new ones below can be announced with a jump button.
+  const [away, setAway] = useState(false);
+  const seen = useRef(0);
   const input = useRef<TextInputInstance>(null);
   const focused = useRef(false);
   const pending = useMemo(() => (p.status?.approvals ?? []).filter((a) => a.status === "pending"), [p.status]);
   const items = useMemo(() => chatItems(p.entries, pending), [p.entries, pending]);
+  useEffect(() => { if (atBottom.current) seen.current = items.length; }, [items.length]);
+  useEffect(() => () => { if (settleTimer.current) clearTimeout(settleTimer.current); }, []);
+  const unseen = away ? Math.max(0, items.length - seen.current) : 0;
+  const toBottom = () => {
+    atBottom.current = true;
+    seen.current = items.length;
+    setAway(false);
+    list.current?.scrollToEnd({ animated: true });
+  };
   const running = !!p.status?.running;
   const shellRunning = useMemo(() => new Set((p.status?.shells ?? []).filter((x) => x.running).map((x) => x.id)), [p.status]);
   const shellMode = !!p.onRun && text.startsWith("!");
@@ -733,6 +750,7 @@ export function ChatView(p: ChatViewProps) {
   const queue = (p.status?.queue ?? []).filter((q) => waiting.queued.includes(q.id));
   return (
     <KeyboardAvoidingView style={[s.fill, { backgroundColor: t.bg }]} behavior={Platform.OS === "ios" ? "padding" : undefined} keyboardVerticalOffset={90}>
+      <View style={s.fill}>
       <FlatList
         ref={list}
         data={items}
@@ -748,13 +766,36 @@ export function ChatView(p: ChatViewProps) {
         ListEmptyComponent={<Text style={[s.line, { color: t.text3, marginTop: space.xl }]}>{p.empty ?? "No messages yet."}</Text>}
         ListFooterComponent={working ? <Text style={[s.working, { color: t.accText }]}>● {working}</Text> : undefined}
         onScroll={(e) => {
+          if (settling.current) return;
           const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-          atBottom.current = contentOffset.y + layoutMeasurement.height >= contentSize.height - 80;
+          const bottom = contentOffset.y + layoutMeasurement.height >= contentSize.height - 80;
+          atBottom.current = bottom;
+          if (bottom) seen.current = items.length;
+          setAway(!bottom);
         }}
+        // The reader dragging the list ends the settling scroll-to-end.
+        onScrollBeginDrag={() => { settling.current = false; }}
         scrollEventThrottle={100}
-        onContentSizeChange={() => atBottom.current && list.current?.scrollToEnd({ animated: false })}
+        initialNumToRender={Math.min(Math.max(items.length, 10), 60)}
+        onContentSizeChange={() => {
+          if (!(settling.current || atBottom.current)) return;
+          list.current?.scrollToEnd({ animated: false });
+          if (settling.current && items.length) {
+            if (settleTimer.current) clearTimeout(settleTimer.current);
+            settleTimer.current = setTimeout(() => { settling.current = false; }, 600);
+          }
+        }}
         keyboardShouldPersistTaps="handled"
       />
+      {unseen > 0 && (
+        <Pressable onPress={toBottom} style={[s.jump, { backgroundColor: t.raised, borderColor: t.border }]}
+          accessibilityRole="button" accessibilityLabel="Scroll to the latest message">
+          <Text style={{ color: t.accText, fontSize: 13, fontWeight: "600" }}>
+            {unseen === 1 ? "1 new message" : `${unseen} new messages`} ↓
+          </Text>
+        </Pressable>
+      )}
+      </View>
       <View style={[s.composer, { borderTopColor: t.border, backgroundColor: t.bg, paddingBottom: Math.max(insets.bottom, space.sm) }]}>
         {queue.length > 0 && (
           <Text numberOfLines={2} style={[s.meta, { color: t.text2 }]}>
@@ -832,6 +873,11 @@ export function ChatView(p: ChatViewProps) {
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
+  jump: {
+    position: "absolute", bottom: space.md, alignSelf: "center", borderRadius: 999, borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: space.md, paddingVertical: space.sm,
+    shadowColor: "#000", shadowOpacity: 0.25, shadowRadius: 8, shadowOffset: { width: 0, height: 2 }, elevation: 4,
+  },
   content: { padding: space.lg, gap: space.md, paddingBottom: space.xl },
   userRow: { flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap" },
   starting: { width: "100%", textAlign: "right", marginTop: 2 },

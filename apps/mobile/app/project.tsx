@@ -78,7 +78,9 @@ export default function Project() {
             </Row>
           </Card>
 
-          <ExitRow repo={repo} exit={chatStatus?.exit} running={running.length} canAct={canWrite(me, demo)} onChanged={() => void reload()} />
+          <View style={{ marginTop: space.md }}>
+            <ExitRow repo={repo} exit={chatStatus?.exit} running={running.length} canAct={canWrite(me, demo)} onChanged={() => void reload()} />
+          </View>
 
           {asks.length > 0 && (
             <>

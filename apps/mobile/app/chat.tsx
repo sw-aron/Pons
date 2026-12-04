@@ -10,7 +10,7 @@ import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ChatView } from "../components/Chat";
-import { ExitRow } from "../components/Exit";
+import { active as exitActive, ask as askExit, ExitRow } from "../components/Exit";
 import { headerAction } from "../components/ui";
 import { choose, confirm } from "../lib/confirm";
 import { useFollowChat } from "../lib/chat";
@@ -87,13 +87,34 @@ export default function MainChat() {
     }
   };
 
+  // The header's button is the queued exit (#129): Queue exit, or Cancel exit
+  // while one waits. Sessions moves to the session line below.
+  const exit = st?.exit && st.exit.phase !== "cancelled" ? st.exit : null;
+  const runningAgents = agents.data?.filter((a) => a.running).length ?? 0;
+  const [exitBusy, setExitBusy] = useState(false);
+  const exitAction = async (f: () => Promise<unknown>) => {
+    setExitBusy(true);
+    setModeError(null);
+    try { await f(); } catch (e) { setModeError(e instanceof Error ? e.message : String(e)); }
+    setExitBusy(false);
+    await chat.refresh();
+  };
+  const exitButton: { label: string; onPress: () => void } | null = !canWrite(me, demo) || exitBusy || !st
+    ? null
+    : exit && (exit.phase === "queued" || exit.phase === "waiting")
+      ? { label: "Cancel exit", onPress: () => void exitAction(() => client.exitCancel(repo)) }
+      : !exit || !exitActive(exit)
+        ? { label: "Queue exit", onPress: () => void (async () => { if (await askExit(runningAgents)) await exitAction(() => client.exitQueue(repo)); })() }
+        : null;
+  const openSessions = () => router.push({ pathname: "/sessions", params: { repo } });
+
   const contextPct = st?.context_tokens && st.context_limit ? Math.round((100 * st.context_tokens) / st.context_limit) : null;
   return (
     <>
       <Stack.Screen
         options={{
           title: name,
-          ...headerAction(t, "Sessions", () => router.push({ pathname: "/sessions", params: { repo } })),
+          ...(exitButton ? headerAction(t, exitButton.label, exitButton.onPress) : headerAction(t, "Sessions", openSessions)),
         }}
       />
       <ChatView
@@ -138,7 +159,7 @@ export default function MainChat() {
         header={
           st ? (
             <>
-            <ExitRow compact repo={repo} exit={st.exit} running={agents.data?.filter((a) => a.running).length ?? 0}
+            <ExitRow compact repo={repo} exit={st.exit} running={runningAgents}
               canAct={canWrite(me, demo)} onChanged={() => void chat.refresh()} />
             <View style={[s.head, { borderBottomColor: t.border }]}>
               <Text style={{ color: t.text3, fontSize: 12, flex: 1 }}>
@@ -160,6 +181,11 @@ export default function MainChat() {
                   <Text style={{ color: st.approval_mode === "full" ? t.accText : t.text2, fontSize: 12, fontWeight: "500" }}>
                     {approvalModeLabel(st.approval_mode)}{owner ? " ▾" : ""}
                   </Text>
+                </Pressable>
+              )}
+              {exitButton && (
+                <Pressable onPress={openSessions} hitSlop={8} accessibilityRole="button">
+                  <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>Sessions</Text>
                 </Pressable>
               )}
               {canWrite(me, demo) && (

@@ -29,11 +29,11 @@ function title(e: ExitState): string {
   }
 }
 
-const active = (e: ExitState | null | undefined) =>
+export const active = (e: ExitState | null | undefined) =>
   !!e && (e.phase === "queued" || e.phase === "waiting" || e.phase === "finishing" || e.phase === "pausing");
 
 /** Ask, then queue. */
-async function ask(running: number): Promise<boolean> {
+export async function ask(running: number): Promise<boolean> {
   return confirm(
     "Queue exit?",
     running
@@ -44,7 +44,8 @@ async function ask(running: number): Promise<boolean> {
 }
 
 /**
- * The exit row. `compact` is the one-line strip for the chat screen;
+ * The exit row. `compact` is the one-line strip for the chat screen, whose
+ * header button queues and cancels (only Dismiss stays in the strip);
  * otherwise a card for the project screen. Shows nothing when there's no
  * exit and nothing runs.
  */
@@ -105,7 +106,7 @@ export function ExitRow({
           {text}
           {error ? ` · ${error}` : ""}
         </Text>
-        {action && (
+        {action?.label === "Dismiss" && (
           <Pressable onPress={action.onPress} disabled={busy} hitSlop={8}>
             <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600", opacity: busy ? 0.5 : 1 }}>{action.label}</Text>
           </Pressable>
