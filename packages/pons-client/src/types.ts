@@ -496,6 +496,8 @@ export type ChatEntry = ChatEntryBase &
       }
     | { kind: "notice"; text: string }
     | { kind: "turn_input"; messages: number[] }
+    /** A queued message was taken back (#183): hide its `user` entry. */
+    | { kind: "message_unsent"; id: number; by?: string | null }
     | {
         kind: "approval_request";
         id: number;

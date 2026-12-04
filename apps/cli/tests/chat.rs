@@ -216,6 +216,61 @@ fn opening_makes_a_session_but_only_a_message_starts_the_agent() {
     assert_eq!(status["session"], 1);
 }
 
+/// Unsend removes a queued message from the real runner's next prompt,
+/// keeps its original transcript entry and attachments, and refuses a
+/// message the running turn already took (#183).
+#[test]
+fn unsend_keeps_a_queued_message_out_of_the_next_turn() {
+    let env = Env::new();
+    let out = env
+        .command()
+        .env("PONS_CHAT_LIVE", "0")
+        .args(["--json", "chat", "send", "SLOW: first turn"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let first: Value = serde_json::from_slice(&out.stdout).unwrap();
+    env.wait_until("the first turn to take its message", |s| {
+        s["running"] == true && env.out.join("prompt-0.txt").exists()
+    });
+
+    std::fs::write(env.root.join("note.txt"), "attachment to edit").unwrap();
+    let queued = env.json(&["chat", "send", "take this back", "--attach", "note.txt"]);
+    assert_eq!(queued["queued"], true);
+    let before = env.entries();
+    let original = before.iter().find(|e| e["seq"] == queued["id"]).unwrap();
+    let unsent = env.json(&["chat", "unsend", &queued["id"].to_string()]);
+    assert_eq!(unsent["id"], queued["id"]);
+    assert_eq!(unsent["message"]["text"], "take this back");
+    assert_eq!(unsent["message"]["attachments"], original["attachments"]);
+    let path = unsent["message"]["attachments"][0]["path"]
+        .as_str()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "attachment to edit");
+    assert_eq!(unsent["status"]["queued"], 0);
+    let after = env.entries();
+    assert_eq!(
+        after.iter().find(|e| e["seq"] == queued["id"]),
+        Some(original)
+    );
+    assert!(
+        after
+            .iter()
+            .any(|e| e["kind"] == "message_unsent" && e["id"] == queued["id"])
+    );
+
+    let refused = env.run(&["chat", "unsend", &first["id"].to_string()]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("already taken by the running turn"));
+
+    env.ok(&["chat", "send", "keep this message"]);
+    env.ok(&["chat", "stop"]);
+    env.wait_until("the remaining queued message to finish", |s| {
+        s["running"] == false && s["queued"] == 0 && s["turns"] == 2
+    });
+    assert_eq!(env.prompt(1), "keep this message");
+}
+
 #[test]
 fn first_turn_starts_a_session_and_the_next_resumes_it() {
     let env = Env::new();
@@ -654,6 +709,7 @@ fn chat_tools_over_mcp_and_no_self_messaging() {
     let (mut child, mut mcp) = start(true);
     for tool in [
         "pons_chat_send",
+        "pons_chat_unsend",
         "pons_chat_stop",
         "pons_chat_reset",
         "pons_chat_end",

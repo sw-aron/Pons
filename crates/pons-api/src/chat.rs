@@ -75,8 +75,9 @@ pub const CHAT_LANE: &str = "(main chat)";
 /// resetting itself would loop), plus approvals and questions, the approval
 /// mode, queued exits (and the deploy command they run) and `!` commands,
 /// which are a person's.
-pub const SELF_TOOLS: [&str; 15] = [
+pub const SELF_TOOLS: [&str; 16] = [
     "pons_chat_send",
+    "pons_chat_unsend",
     "pons_chat_stop",
     "pons_chat_reset",
     "pons_chat_end",
@@ -276,6 +277,11 @@ pub struct ChatState {
     /// (#144); `None` follows the default in the agent settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<ApprovalMode>,
+    /// `!` command context (see [`QueuedMessage::context`]) an unsent
+    /// message carried when nothing else was queued to take it (#183); the
+    /// next message sent gets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_context: Option<String>,
 }
 
 impl ChatState {
@@ -358,6 +364,15 @@ pub enum ChatEntryKind {
     Notice { text: String },
     /// Queued messages the running (live) turn took in mid-way.
     TurnInput { messages: Vec<u64> },
+    /// A person took back a queued message (#183) before any turn took it
+    /// in: the chat never sees it, and clients hide its `user` entry.
+    MessageUnsent {
+        /// The unsent message's id (its `user` entry's `seq`).
+        id: u64,
+        /// Who unsent it, `human:<name>`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
     /// A run asks a person for permission (see [`approvals`]).
     ApprovalRequest {
         /// The approval's id (`pons chat answer <id>`).
@@ -557,6 +572,17 @@ pub struct ChatSent {
     pub id: u64,
     /// Whether it waits behind a running turn.
     pub queued: bool,
+    pub status: ChatStatus,
+}
+
+/// `pons chat unsend` (#183).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatUnsent {
+    /// The unsent message's id.
+    pub id: u64,
+    /// The message as it was queued (its text and attachments, e.g. to put
+    /// back in a composer for editing; the attachment files are kept).
+    pub message: QueuedMessage,
     pub status: ChatStatus,
 }
 
@@ -954,7 +980,7 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
         let id = chat.push(None, None, entry);
         // Queued only behind a running turn; otherwise it starts one (#144).
         let queued = chat.state.running.is_some();
-        let context = shell::context_in(&chat.dir);
+        let context = join_context(chat.state.held_context.take(), shell::context_in(&chat.dir));
         chat.state.queue.push(QueuedMessage {
             id,
             text: text.to_owned(),
@@ -976,6 +1002,94 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
     Ok(ChatSent {
         id,
         queued,
+        status: status(root),
+    })
+}
+
+fn join_context(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Take back a queued message (#183): it leaves the queue, so no turn ever
+/// sees it, and a `message_unsent` entry tells clients to hide it. Only a
+/// person's message (`source` `user`) that no turn has taken yet can be
+/// unsent: not one the running turn took in, nor one already written to the
+/// live process (it takes it in at its next step; that can't be taken back
+/// without stopping the turn). Runs under the chat's lock, like the runner's
+/// own taking of the queue, so the two can't both have it.
+pub fn unsend(root: &Path, id: u64, by: Option<&str>) -> Result<ChatUnsent, String> {
+    let by = by.map(str::to_owned).unwrap_or_else(|| {
+        pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
+    });
+    let actor: pons_core::Actor = by.parse().map_err(|e: pons_core::ParseError| e.0)?;
+    let (message, _) = update(root, |chat| {
+        let Some(i) = chat.state.queue.iter().position(|m| m.id == id) else {
+            if chat
+                .state
+                .running
+                .as_ref()
+                .is_some_and(|r| r.messages.contains(&id))
+            {
+                return Err(format!(
+                    "message {id} was already taken by the running turn; it can't be unsent (stop the turn, then send a corrected message)"
+                ));
+            }
+            return Err(format!(
+                "message {id} isn't queued: it was answered or unsent already, or there's no such message"
+            ));
+        };
+        let m = &chat.state.queue[i];
+        if m.source != "user" {
+            return Err(format!(
+                "message {id} is from Pons ({}), not a person's message; only those can be unsent",
+                m.source
+            ));
+        }
+        // A person may take back anyone's message; an agent only its own.
+        if actor.kind != pons_core::ActorKind::Human && m.from != by {
+            return Err(format!(
+                "message {id} is from {}; {by} can only unsend its own messages",
+                m.from
+            ));
+        }
+        if m.sent.is_some() {
+            return Err(format!(
+                "message {id} was already taken by the running turn (it was handed to the chat, which reads it at its next step); it can't be unsent (stop the turn, then send a corrected message)"
+            ));
+        }
+        let message = chat.state.queue.remove(i);
+        // `!` command output it carried goes with the next message instead.
+        if let Some(context) = message.context.clone() {
+            // Settle turns use their own prompt, so they cannot carry it.
+            match chat
+                .state
+                .queue
+                .iter_mut()
+                .find(|m| m.sent.is_none() && m.source != END_SOURCE)
+            {
+                Some(next) => next.context = join_context(Some(context), next.context.take()),
+                None => {
+                    chat.state.held_context =
+                        join_context(Some(context), chat.state.held_context.take())
+                }
+            }
+        }
+        chat.push(
+            None,
+            None,
+            ChatEntryKind::MessageUnsent {
+                id,
+                by: Some(by.clone()),
+            },
+        );
+        Ok(message)
+    })?;
+    Ok(ChatUnsent {
+        id,
+        message,
         status: status(root),
     })
 }
@@ -2528,6 +2642,10 @@ pub fn render_entry(entry: &ChatEntry) -> String {
             )
         }
         ChatEntryKind::Notice { text } => format!("— {text}"),
+        ChatEntryKind::MessageUnsent { id, by } => match by {
+            Some(by) => format!("— message {id} unsent by {by}"),
+            None => format!("— message {id} unsent"),
+        },
         ChatEntryKind::TurnInput { messages } => format!(
             "  (took in message{} {} mid-turn)",
             if messages.len() == 1 { "" } else { "s" },
@@ -3153,6 +3271,137 @@ warning: something on stderr
             dir
         })
         .path()
+    }
+
+    /// #183: a queued message can be taken back; one a turn has (taken in,
+    /// or handed to the live process) can't.
+    #[test]
+    fn unsend_takes_back_only_what_no_turn_has() {
+        let root = temp_home().join("repo-unsend");
+        std::fs::create_dir_all(&root).unwrap();
+        let msg = |text: &str, from: &str| ChatSendOptions {
+            text: text.into(),
+            from: Some(from.into()),
+            ..Default::default()
+        };
+        let first = send(&root, &msg("first", "human:me")).unwrap();
+        // A turn takes the first message.
+        update(&root, |chat| {
+            let messages: Vec<u64> = chat.state.queue.drain(..).map(|m| m.id).collect();
+            chat.state.turns = 1;
+            chat.state.running = Some(RunningTurn {
+                turn: 1,
+                pid: 0,
+                started_at: now_ms(),
+                messages,
+                session_id: "s".into(),
+                resumed: false,
+                model: None,
+                effort: None,
+                stop_requested: false,
+                spawn_error: None,
+                task: "first".into(),
+                live: None,
+                first_line: 0,
+                stop_at: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let second = send(&root, &msg("second", "human:me")).unwrap();
+        let third = send(&root, &msg("third", "human:me")).unwrap();
+        assert!(second.queued && third.queued);
+        // The second carries `!` command output; the third was handed to the
+        // live process already.
+        update(&root, |chat| {
+            for m in &mut chat.state.queue {
+                if m.id == second.id {
+                    m.context = Some("$ ls".into());
+                }
+                if m.id == third.id {
+                    m.sent = Some("u".into());
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let err = unsend(&root, first.id, None).unwrap_err();
+        assert!(err.contains("already taken by the running turn"), "{err}");
+        let err = unsend(&root, third.id, None).unwrap_err();
+        assert!(err.contains("already taken by the running turn"), "{err}");
+
+        let unsent = unsend(&root, second.id, Some("human:me")).unwrap();
+        assert_eq!(unsent.id, second.id);
+        assert_eq!(unsent.message.text, "second");
+        let ids: Vec<u64> = unsent.status.queue.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![third.id], "only the unsent message left");
+        let entries = log(&root, None, None, None).entries;
+        assert!(entries.iter().any(|e| e.entry
+            == ChatEntryKind::MessageUnsent {
+                id: second.id,
+                by: Some("human:me".into()),
+            }));
+        let err = unsend(&root, second.id, None).unwrap_err();
+        assert!(err.contains("isn't queued"), "{err}");
+        let err = unsend(&root, 9999, None).unwrap_err();
+        assert!(err.contains("isn't queued"), "{err}");
+
+        // Its `!` context waits for the next message (the third was sent).
+        let fourth = send(&root, &msg("fourth", "agent:a@x")).unwrap();
+        let state = read_state(&chat_dir(&root), &root);
+        let queued = state.queue.iter().find(|m| m.id == fourth.id).unwrap();
+        assert!(
+            queued
+                .context
+                .as_deref()
+                .is_some_and(|c| c.starts_with("$ ls")),
+            "{:?}",
+            queued.context
+        );
+        assert!(state.held_context.is_none());
+
+        // An agent can only unsend its own messages; Pons events can't be.
+        let err = unsend(&root, fourth.id, Some("agent:b@x")).unwrap_err();
+        assert!(err.contains("only unsend its own"), "{err}");
+        unsend(&root, fourth.id, Some("agent:a@x")).unwrap();
+        let event = send(
+            &root,
+            &ChatSendOptions {
+                text: "checks failed".into(),
+                event: Some("checks_failed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err = unsend(&root, event.id, None).unwrap_err();
+        assert!(err.contains("not a person's message"), "{err}");
+    }
+
+    #[test]
+    fn unsend_moves_context_past_a_settle_turn() {
+        let root = temp_home().join("unsend-settle-context");
+        let msg = |text: &str| ChatSendOptions {
+            text: text.into(),
+            ..Default::default()
+        };
+        let first = send(&root, &msg("take back")).unwrap();
+        update(&root, |chat| {
+            chat.state.queue[0].context = Some("shell output to preserve".into());
+            Ok(())
+        })
+        .unwrap();
+        end(&root).unwrap();
+        let next = send(&root, &msg("keep")).unwrap();
+        let unsent = unsend(&root, first.id, None).unwrap();
+        let queue = unsent.status.queue;
+        assert_eq!(queue[0].source, END_SOURCE);
+        assert!(queue[0].context.is_none());
+        assert_eq!(queue[1].id, next.id);
+        assert_eq!(
+            queue[1].context.as_deref(),
+            Some("shell output to preserve")
+        );
     }
 
     #[test]

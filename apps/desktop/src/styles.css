@@ -768,6 +768,9 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-user-meta { display: flex; gap: 6px; align-items: center; }
 .chat-bubble { padding: 8px 12px; border-radius: 12px; background: var(--bg-raised); white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
 .chat-user.queued .chat-bubble { background: none; border: 1px dashed var(--border-strong); color: var(--text-2); }
+/* Edit / Unsend on a queued message (#183), shown on hover. */
+.chat-user-actions { display: flex; gap: 4px; align-items: center; opacity: 0; pointer-events: none; }
+.chat-user:hover .chat-user-actions, .chat-user-actions:focus-within { opacity: 1; pointer-events: auto; }
 
 .chat-event { padding: 9px 12px; border-radius: 10px; background: var(--acc-softer); border: 1px solid var(--acc-soft); line-height: 1.5; white-space: pre-wrap; margin-top: 8px; }
 .chat-event-head { display: flex; gap: 8px; align-items: center; margin-bottom: 2px; color: var(--acc-text); font-weight: 600; }

@@ -71,7 +71,8 @@ pub use chat::approvals::{Approval, ApprovalAnswer, ApprovalRequest, ApprovalSta
 pub use chat::live::BackgroundTask;
 pub use chat::{
     AttachmentInput, ChatAttachment, ChatBriefing, ChatEnded, ChatEntry, ChatEntryKind, ChatLog,
-    ChatOpened, ChatSendOptions, ChatSent, ChatSession, ChatSessionView, ChatStatus, render_entry,
+    ChatOpened, ChatSendOptions, ChatSent, ChatSession, ChatSessionView, ChatStatus, ChatUnsent,
+    render_entry,
 };
 pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
 pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
@@ -429,6 +430,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         background: bool,
     },
+    /// Take back a queued main-chat message (#183) before any turn takes it
+    /// in: it leaves the queue and a `message_unsent` entry hides it. Refused
+    /// for a message the running turn already has. `by` is who unsends it
+    /// (default: the local user).
+    ChatUnsend {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
     /// Start a new session for the main chat without settling it; the old
     /// transcript is archived as a session (see `ChatSessions`).
     ChatReset,
@@ -548,6 +558,7 @@ impl Request {
                 | Request::ChatOpen { .. }
                 | Request::ChatStatus
                 | Request::ChatStop { .. }
+                | Request::ChatUnsend { .. }
                 | Request::ChatReset
                 | Request::ChatEvents { .. }
                 | Request::ChatEnd
@@ -631,6 +642,7 @@ pub fn execute_chat(
             let _ = ensure_runner(root);
             json(&status)
         }
+        Request::ChatUnsend { id, by } => json(&chat::unsend(root, id, by.as_deref())?),
         Request::ChatReset => json(&chat::reset(root)?),
         Request::ChatEvents {
             on,
@@ -813,6 +825,7 @@ impl Request {
             // maintainer to send (see `agent_start_allowed`).
             Request::ChatSend { .. }
             | Request::ChatStop { .. }
+            | Request::ChatUnsend { .. }
             | Request::ChatReset
             | Request::ChatEvents { .. } => Action::AgentStart,
             Request::ChatEnd => Action::AgentStart,
@@ -875,6 +888,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatOpen { .. }
         | Request::ChatStatus
         | Request::ChatStop { .. }
+        | Request::ChatUnsend { .. }
         | Request::ChatReset
         | Request::ChatEvents { .. }
         | Request::ChatEnd

@@ -996,6 +996,12 @@ export interface SendExtras {
   /** For this and later turns; "" goes back to the default. */
   effort?: string;
 }
+/** `chat_unsend` (#183): the message taken back, e.g. to edit and send again. */
+export interface ChatUnsent {
+  id: number;
+  message: ChatQueued;
+  status: ChatStatus;
+}
 export interface ChatQueued {
   id: number;
   text: string;
@@ -1004,6 +1010,7 @@ export interface ChatQueued {
   at: number;
   /** Written to the live process and not yet taken in (its batch id). */
   sent?: string | null;
+  attachments?: ChatAttachment[];
 }
 /** A permission request waiting for (or given) a person's answer. */
 export interface ChatApproval {
@@ -1158,6 +1165,8 @@ export type ChatEntry = ChatEntryBase & (
   }
   | { kind: "notice"; text: string }
   | { kind: "turn_input"; messages: number[] }
+  /** A queued message was taken back (#183): its `user` entry is hidden. */
+  | { kind: "message_unsent"; id: number; by?: string | null }
   | {
     kind: "approval_request"; id: number; category: string; tool: string; input: unknown; summary: string;
     requester: string; lane?: string | null;
@@ -1491,6 +1500,8 @@ export const api = {
       ...(clearQueue ? { clear_queue: true } : {}),
       ...(background ? { background: true } : {}),
     }),
+  /** Take back a queued message (#183; `pons_chat_unsend`); refused once a turn has it. Only on the person's click. */
+  chatUnsend: (repo: string, id: number) => request<ChatUnsent>(repo, "chat_unsend", { id }),
   /** Starts a new session; only after a confirmDialog. */
   chatReset: (repo: string) => request<ChatStatus>(repo, "chat_reset"),
   /** The owner's choice of approval mode (#144); "full" only after a confirmDialog. */

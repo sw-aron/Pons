@@ -216,6 +216,16 @@ pub struct ChatStopArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatUnsendArgs {
+    /// The queued message's id (from pons_chat_send, or the queue in pons_chat_status).
+    pub id: u64,
+    /// Who is unsending: kind:name. Defaults to $PONS_ACTOR, else the local user. An agent can only unsend its own messages.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatApprovalsArgs {
     /// true also lists recently answered, expired and cancelled approvals.
     pub all: Option<bool>,
@@ -3240,6 +3250,29 @@ started; they stop when the process idles out or closes)."
             },
         )
         .await
+    }
+
+    #[tool(
+        description = "Take back a message sent to the main chat that's still queued (no turn has taken it in): it leaves \
+the queue, so the chat never sees it, and a message_unsent transcript entry hides it. Returns the message (text, \
+attachments) so it can be edited and sent again. Refused once the running turn has it (stop the turn instead)."
+    )]
+    async fn pons_chat_unsend(
+        &self,
+        Parameters(args): Parameters<ChatUnsendArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_in_chat("pons_chat_unsend") {
+            return Ok(refused);
+        }
+        let by = match args.actor.or_else(|| std::env::var("PONS_ACTOR").ok()) {
+            Some(actor) => match actor.parse::<Actor>() {
+                Ok(a) => Some(a.to_string()),
+                Err(e) => return Err(McpError::invalid_params(e.0, None)),
+            },
+            None => None,
+        };
+        self.run(args.repo, Request::ChatUnsend { id: args.id, by })
+            .await
     }
 
     #[tool(

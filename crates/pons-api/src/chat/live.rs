@@ -1089,6 +1089,9 @@ fn send(
         {
             return Ok((None, None));
         }
+        // Unsend can move shell context onto a surviving message without
+        // changing this batch's ids. Use the contents read under the lock.
+        let batch = fresh.unwrap();
         let dir = chat.dir.clone();
         let mut child = None;
         if chat.state.live.is_none() {
@@ -1415,6 +1418,44 @@ mod tests {
         let mut stopping = state.clone();
         stopping.running.as_mut().unwrap().stop_requested = true;
         assert_eq!(ids(sendable(&stopping)), None);
+    }
+
+    #[test]
+    fn unsend_preserves_context_when_a_live_batch_was_already_selected() {
+        let root = super::super::tests::temp_home().join("unsend-live-context");
+        let (batch, _) = update(&root, |chat| {
+            chat.state.queue = vec![
+                q(1, "user", false),
+                q(2, END_SOURCE, false),
+                q(3, "user", false),
+            ];
+            chat.state.queue[2].context = Some("shell output to preserve".into());
+            chat.state.last_seq = 3;
+            chat.state.live = Some(process());
+            Ok(sendable(&chat.state).unwrap())
+        })
+        .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].context.is_none());
+
+        // Before send reacquires the lock, unsend moves context from a
+        // message beyond the settle boundary onto the selected message.
+        super::super::unsend(&root, 3, Some("human:me")).unwrap();
+        let dir = chat_dir(&root);
+        std::fs::create_dir_all(live_dir(&dir)).unwrap();
+        // Capture stdin in a file; no agent process is needed.
+        std::fs::write(fifo_path(&dir, 1), "").unwrap();
+        assert!(send(&root, batch, None, &|_| {}).unwrap().is_none());
+        let line = std::fs::read_to_string(fifo_path(&dir, 1)).unwrap();
+        let input: Value = serde_json::from_str(&line).unwrap();
+        assert!(
+            input["message"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("shell output to preserve")
+        );
+        let err = super::super::unsend(&root, 1, Some("human:me")).unwrap_err();
+        assert!(err.contains("already taken by the running turn"), "{err}");
     }
 
     #[test]
