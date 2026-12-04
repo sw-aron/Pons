@@ -29,7 +29,7 @@ change anything in `.github/`. Checked end to end on 2026-12-04 (#175).
 | --- | --- | --- | --- |
 | `ci.yml` | PRs to `main` | `quick checks` (ubuntu, under a minute): versions match, actionlint, `cargo fmt --check`. | The PR shows red. `quick checks` is the required check ("up to date" is off). |
 | `test.yml` | Called by release and nightly; on demand | `pick macOS runner`, then `check (ubuntu-latest)` on GitHub and `check (macos-latest)` on the picked Mac: fmt, clippy, tests. | Reported by its caller. |
-| `release.yml` | `v*` tag push; on demand (untick **publish** for a build-only test run) | `prepare` (ubuntu): versions, signing setup, draft release, pick Mac. In parallel: `test` (test.yml) and `macos` (picked Mac: universal build, signs, uploads app + `latest.json` to the draft). `publish` (ubuntu) waits for both, publishes, checks `latest.json`. | Nothing ships; `tell-owner` opens an issue. Re-run the failed run: it reuses the draft. |
+| `release.yml` | `v*` tag push; on demand (untick **publish** for a build-only test run) | `prepare` (ubuntu): versions, updater key, code-signing certificate, draft release, pick Mac. In parallel: `test` (test.yml) and `macos` (picked Mac, one at a time: temporary keychain, universal build, code-signs, uploads app + `latest.json` to the draft, checks the signatures, removes the keychain). `publish` (ubuntu) waits for both, publishes, checks `latest.json`. | Nothing ships; `tell-owner` opens an issue. Re-run the failed run: it reuses the draft. |
 | `nightly.yml` | 10:00 UTC (midnight Hawaii); on demand | `changed` skips the night if main is the last release tag or the commit the previous nightly saw; else `test` (test.yml). | `tell-owner` opens a "Nightly test failed" issue. |
 | `windows.yml` | On demand only | `check (windows)` on the laptop (`pons-windows`). | Expected to fail until #150 makes ponsd build on Windows. Then it joins `test.yml` (releases and nightly), not PRs. |
 | `bench.yml` | On demand only | `pick macOS runner`, then bench on the picked Mac and on hosted Linux. | Nothing automatic; it's run by hand. |
@@ -85,6 +85,81 @@ the owner's own account. Workflows set `GIT_CONFIG_GLOBAL` to a file in
 `$RUNNER_TEMP` before any `git config --global`. Before #175, CI overwrote
 the owner's `~/.gitconfig` identity with `pons-ci`.
 
+## Code signing
+
+Releases sign Pons.app (`dev.pons.app`), `pons` (`dev.pons.cli`) and
+`ponsd` (`dev.pons.ponsd`) with one certificate and the hardened runtime, so
+macOS remembers ponsd's privacy grants (Documents, ...) across launches and
+updates (L111; details in docs/SPEC.md › Code signing).
+
+**Secrets** (the same three whichever certificate):
+
+| Secret | What |
+| --- | --- |
+| `APPLE_CERTIFICATE` | The certificate and its private key as a .p12, base64 (`base64 -i cert.p12 \| pbcopy`). |
+| `APPLE_CERTIFICATE_PASSWORD` | The .p12's export password. |
+| `APPLE_SIGNING_IDENTITY` | The certificate's name, e.g. `Developer ID Application: <Company> (<TEAMID>)`, or its SHA-1. |
+
+`prepare` checks all three in seconds (set, password opens the .p12, not
+expired, the name or SHA-1 matches the certificate).
+
+**Main path: a Developer ID Application certificate.** For now the
+company's Apple Developer account's; the owner's own will replace it later.
+On a Mac signed in to that account: Xcode › Settings › Accounts › Manage
+Certificates › + › Developer ID Application (or developer.apple.com ›
+Certificates, from a CSR), then Keychain Access › My Certificates › the
+"Developer ID Application: ..." entry (with its private key) › Export as
+.p12 with a password. Add the three secrets above. The workflow imports
+Apple's Developer ID intermediates itself, so the runners need nothing
+installed. A Developer ID signature also lets notarization be added (below).
+
+**Free fallback: self-signed.** `scripts/make-signing-cert.sh` on a Mac makes
+a 10-year self-signed certificate outside the repo and prints the `gh secret
+set` lines (`APPLE_SIGNING_IDENTITY` is then its SHA-1). Grants stick just
+as well; Gatekeeper treats the download like an unsigned one ("Open
+anyway"), and it can't be notarized.
+
+**Changing the certificate makes macOS ask once more.** A grant is stored
+against the signature's designated requirement (Developer ID: `anchor apple
+generic` plus the Team ID; self-signed: the certificate's hash). After the
+first release with a different team or certificate (company Developer ID to
+the owner's own, self-signed to Developer ID, a new self-signed one), every
+Mac asks for ponsd's Documents access once more, then never again. Renewing
+a Developer ID certificate of the **same** team keeps the grants. So switch
+rarely, and say so in that release's notes. Back the .p12 and its password
+up.
+
+**Keychain.** `apps/desktop/scripts/signing-keychain.sh import` creates
+`$RUNNER_TEMP/pons-signing.keychain-db` (plus Apple's intermediates) and
+puts it first in the runner user's keychain search list after saving the
+original list and default keychain. Failed imports roll back immediately;
+the `always()` cleanup step deletes it and restores both saved settings. It
+never imports into or unlocks the login keychain (the mini's runner is the
+owner's own account). Logs omit the certificate name and hash (the derived
+hash is also masked for Tauri's logs). A keychain left by a killed run is
+removed by the next import, or by hand: `security delete-keychain <path>`.
+The `macos` job runs one at a
+time (concurrency group `release-signing`).
+
+**Check.** `apps/desktop/scripts/check-signature.sh <Pons.app> [SHA-1]`
+(also handy on an installed app) fails the job when anything is unsigned,
+ad-hoc, has another identifier or certificate, or lacks the hardened
+runtime; for Developer ID also a missing or mismatched Team ID. It inspects
+every architecture and any additional Mach-O files, since deep verification
+alone accepts ad-hoc signatures. The workflow also requires the updater
+`.app.tar.gz` and `.sig` and compares the archived app with the verified
+bundle. These checks run with **publish** unticked too.
+
+**Notarization (not set up yet).** Ready in `release.yml` as the step
+"Notarization credentials (optional)", which does nothing until three more
+secrets exist: `APPLE_API_ISSUER`, `APPLE_API_KEY_ID` and `APPLE_API_KEY_P8`
+(an App Store Connect API key of the same team as the Developer ID:
+App Store Connect › Users and Access › Integrations › Keys; the .p8 file's
+contents). With them, Tauri notarizes and staples the app after signing it,
+and the check also runs `spctl --assess` and `xcrun stapler validate`.
+Expect a few extra minutes per release, and test it first with a
+build-only run (untick **publish**).
+
 ## When a release fails
 
 1. The "Release failed" issue links the run. Open the failing step's log.
@@ -95,7 +170,13 @@ the owner's `~/.gitconfig` identity with `pons-ci`.
    and that no ruleset or tag protection covers `v*` tags. Then re-run.
 3. Build failure on a self-hosted Mac: re-run. If the same Mac keeps failing,
    take it offline (stop its service) and the picker moves on to the next.
-4. `publish` fails at `latest.json`: the release is published, but the
+4. **`Check the code-signing certificate` fails in `prepare`**: a secret is
+   missing, the password doesn't open the .p12, it expired, or
+   `APPLE_SIGNING_IDENTITY` isn't the certificate's name or SHA-1. See Code
+   signing. **`Check the app, pons and ponsd are signed` fails**: the log
+   says which file and what's wrong; the draft has the bad build but is never
+   published, and a re-run replaces it.
+5. `publish` fails at `latest.json`: the release is published, but the
    updater file is missing or stale. Check the release's assets.
 
 ## Known flaky

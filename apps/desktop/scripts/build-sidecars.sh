@@ -11,7 +11,15 @@
 #                                  workflow; `tauri build --target
 #                                  universal-apple-darwin` needs all three)
 #
-# See "Bundled command line tools" in docs/SPEC.md.
+# With APPLE_SIGNING_IDENTITY set (the release workflow, after it imported the
+# certificate), the sidecars Tauri bundles are code-signed with it: fixed
+# identifiers dev.pons.cli / dev.pons.ponsd and the hardened runtime, from the
+# keychain in PONS_KEYCHAIN if set. Each binary also carries an embedded
+# Info.plist with that identifier (apps/cli/build.rs, apps/daemon/build.rs),
+# so Tauri's own re-signing of the sidecars keeps it.
+#
+# See "Bundled command line tools" and "Code signing" in docs/SPEC.md.
+set +x
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -33,6 +41,22 @@ done
 mkdir -p "$out"
 cd "$root"
 
+identifier() { # identifier <binary name>
+  case "$1" in
+    pons) echo dev.pons.cli ;;
+    ponsd) echo dev.pons.ponsd ;;
+  esac
+}
+
+sign() { # sign <file> <binary name>
+  [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || return 0
+  local args=(--force --sign "$APPLE_SIGNING_IDENTITY" --identifier "$(identifier "$2")" --options runtime)
+  [ -n "${PONS_KEYCHAIN:-}" ] && args+=(--keychain "$PONS_KEYCHAIN")
+  codesign "${args[@]}" "$1"
+  codesign --verify --strict "$1"
+  codesign -dr - "$1" >/dev/null 2>&1
+}
+
 build() { # build <triple or empty>
   local args=(build -p pons-cli -p pons-daemon)
   [ "$profile" = release ] && args+=(--release)
@@ -53,12 +77,14 @@ if [ "$mode" = universal ]; then
     lipo -create -output "$out/$b-universal-apple-darwin" \
       "$out/$b-aarch64-apple-darwin" "$out/$b-x86_64-apple-darwin"
     lipo -info "$out/$b-universal-apple-darwin"
+    sign "$out/$b-universal-apple-darwin" "$b"
   done
 else
   host="$(rustc -vV | sed -n 's/^host: //p')"
   build ""
   for b in "${bins[@]}"; do
     cp "$target_dir/$profile/$b" "$out/$b-$host"
+    sign "$out/$b-$host" "$b"
   done
 fi
 
