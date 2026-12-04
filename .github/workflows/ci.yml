@@ -1,13 +1,13 @@
 name: CI
 
-# Runs on pull requests (branch protection requires both `check` jobs). Not on
-# pushes to main or release tags: every change reaches main through a PR whose
-# checks already passed.
-# A PR that only touches docs still reports success but skips the work.
+# Runs on pull requests (branch protection requires both `check` jobs) and on
+# demand. Not on pushes to main (every change reaches main through a PR whose
+# checks already passed) and not before releases (#173). A PR that only
+# touches docs still reports success but skips the work. Machines and
+# triggers: docs/areas/ci.md.
 on:
   pull_request:
     branches: [main]
-  workflow_call:
   workflow_dispatch:
 
 concurrency:
@@ -18,13 +18,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Where the macOS check runs: Mac Studio, then Mac mini, then GitHub-hosted
+  # (fork PRs and anyone but the owner always GitHub-hosted).
+  route:
+    name: pick macOS runner
+    runs-on: ubuntu-latest
+    outputs:
+      mac: ${{ steps.pick.outputs.runs-on }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+      - id: pick
+        uses: ./.github/actions/pick-mac-runner
+        with:
+          token: ${{ secrets.PONS_RUNNERS_TOKEN }}
+
   check:
     name: check (${{ matrix.os }})
-    # macOS runs on the owner's Mac mini (self-hosted, label pons-mac) for
-    # pushes and same-repo PRs by the owner's accounts (sw-aron, aronNormal); fork PRs stay on GitHub's hosted runner so
-    # outside code never reaches the owner's machine. The runner also has a
-    # job-start guard that refuses anything not started by the owner.
-    runs-on: ${{ (matrix.os == 'macos-latest' && github.repository == 'sw-aron/Pons' && contains(fromJSON('["sw-aron","aronNormal"]'), github.actor) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","pons-mac"]') || matrix.os }}
+    needs: route
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(needs.route.outputs.mac) || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -97,6 +110,10 @@ jobs:
       - name: Configure git (the tests create real repos)
         if: steps.changes.outputs.code == 'true'
         run: |
+          # Never the runner user's own ~/.gitconfig: on a self-hosted Mac that
+          # is a real person's identity (#175).
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$GIT_CONFIG_GLOBAL" >> "$GITHUB_ENV"
           git config --global user.name "pons-ci"
           git config --global user.email "ci@example.invalid"
           git config --global init.defaultBranch main

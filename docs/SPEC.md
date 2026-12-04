@@ -3553,11 +3553,12 @@ and signed artifacts:
 
 **Releases.** `.github/workflows/release.yml` runs on `v*` tags (and by
 hand): it checks that the signing secret is set, the public key isn't the
-placeholder and the tag matches `tauri.conf.json`'s version, then
-`tauri-action` builds a universal macOS app (`--target
+placeholder and the tag matches `tauri.conf.json`'s version, creates a draft
+release, then `tauri-action` builds a universal macOS app (`--target
 universal-apple-darwin`, with `tauri.release.conf.json` turning on
-`createUpdaterArtifacts`), signs the `.app.tar.gz`, and publishes a
-non-draft release with `latest.json`. Local `tauri build`s don't need the
+`createUpdaterArtifacts`), signs the `.app.tar.gz` and uploads it with
+`latest.json`, and the draft is published. Machines, order and failure
+handling: [docs/areas/ci.md](areas/ci.md). Local `tauri build`s don't need the
 key.
 
 **Owner steps (once).** Done on 2026-12-02 (key id 965214BA7B8501AF); kept

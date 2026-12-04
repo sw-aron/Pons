@@ -1,0 +1,60 @@
+name: Pick a macOS runner
+description: >
+  Chooses where a macOS job runs, in this order: the Mac Studio (label
+  pons-mac), then the Mac mini (label pons-mac-mini), then GitHub's hosted
+  macos-latest. See docs/areas/ci.md.
+
+inputs:
+  token:
+    description: >
+      Token that can list the repo's self-hosted runners (fine-grained, repo
+      Administration: read-only; the PONS_RUNNERS_TOKEN secret). Without it
+      the job goes to the Studio label, as before.
+    required: false
+
+outputs:
+  runs-on:
+    description: JSON for runs-on, e.g. ["self-hosted","pons-mac"] or "macos-latest"
+    value: ${{ steps.pick.outputs.runs-on }}
+
+runs:
+  using: composite
+  steps:
+    - id: pick
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        ACTOR: ${{ github.actor }}
+        EVENT: ${{ github.event_name }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      run: |
+        studio='["self-hosted","pons-mac"]'
+        mini='["self-hosted","pons-mac-mini"]'
+        hosted='"macos-latest"'
+        pick() { echo "runs-on=$1" >> "$GITHUB_OUTPUT"; echo "macOS runner: $1 ($2)" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+
+        # Only the owner's own work runs on the owner's machines; fork PRs
+        # and anyone else stay on GitHub. (Each runner's pons-guard checks
+        # this again when the job starts.)
+        case "$ACTOR" in sw-aron|aronNormal) ;; *) pick "$hosted" "actor $ACTOR is not the owner" ;; esac
+        [ "$REPO" = sw-aron/Pons ] || pick "$hosted" "repo $REPO"
+        if [ "$EVENT" = pull_request ] && [ "$HEAD_REPO" != "$REPO" ]; then pick "$hosted" "fork pull request"; fi
+
+        if [ -z "$TOKEN" ]; then
+          pick "$studio" "no PONS_RUNNERS_TOKEN, so runner status is unknown"
+        fi
+        if ! runners=$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/actions/runners?per_page=100" 2>&1); then
+          echo "::warning::couldn't list runners: $runners"
+          pick "$studio" "runner list unavailable"
+        fi
+        # count <label> <only idle: true|false>: online runners with that label
+        count() {
+          jq --arg l "$1" --argjson idle "$2" \
+            '[.runners[] | select(.status == "online" and ($idle | not or .busy == false) and any(.labels[]; .name == $l))] | length' <<<"$runners"
+        }
+        [ "$(count pons-mac true)" -gt 0 ] && pick "$studio" "Studio idle"
+        [ "$(count pons-mac-mini true)" -gt 0 ] && pick "$mini" "Studio busy or offline, mini idle"
+        [ "$(count pons-mac false)" -gt 0 ] && pick "$studio" "all busy; queued for the Studio"
+        [ "$(count pons-mac-mini false)" -gt 0 ] && pick "$mini" "all busy; queued for the mini"
+        pick "$hosted" "no self-hosted Mac online"

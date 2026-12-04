@@ -60,3 +60,11 @@ cargo test --workspace
 ```
 
 The engine tests create real git repos in temp directories, so they need `git`.
+
+## Git from agents
+
+- Push with `git -C <absolute path> push …`, never `cd <dir> && git push …`.
+  The `cd … &&` form asks for approval that nobody is there to give, and the
+  thread sits stuck.
+- CI, release and the self-hosted runners are described in
+  [docs/areas/ci.md](docs/areas/ci.md). Read it before you change a workflow.

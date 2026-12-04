@@ -1,0 +1,2 @@
+self-hosted-runner:
+  labels: [pons-mac, pons-mac-mini, pons-windows]
