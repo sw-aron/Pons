@@ -321,6 +321,67 @@ async fn account_default(id: Option<String>) -> Reply {
     blocking(move || pons_api::account_default(id.as_deref())).await
 }
 
+// ---------- the Pons GitHub App (#135); never returns a secret ----------
+
+#[tauri::command]
+async fn github_app_status() -> Reply {
+    blocking(pons_api::github_app_status).await
+}
+
+#[tauri::command]
+async fn github_app_installations() -> Reply {
+    blocking(pons_api::github_app_installations).await
+}
+
+/// Start the manifest flow: a loopback page that posts the manifest to
+/// GitHub. The app opens the returned URL and polls.
+#[tauri::command(rename_all = "snake_case")]
+async fn github_app_create_start(
+    org: Option<String>,
+    name: Option<String>,
+    webhook_url: Option<String>,
+) -> Reply {
+    let nonempty = |s: Option<String>| s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let opts = pons_api::GithubAppSetupOptions {
+        org: nonempty(org),
+        name: nonempty(name),
+        webhook_url: nonempty(webhook_url),
+        host: None,
+    };
+    blocking(move || pons_api::github_app_create_start(opts)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn github_app_create_poll(setup_id: String) -> Reply {
+    blocking(move || pons_api::github_app_create_poll(&setup_id)).await
+}
+
+/// Forget the app (keys out of the keychain). Only sent from a click after
+/// an in-app confirmation.
+#[tauri::command(rename_all = "snake_case")]
+async fn github_app_remove(confirm_human: bool) -> Reply {
+    if !confirm_human {
+        return Err("removing the GitHub App needs confirm_human, set on a person's click".into());
+    }
+    blocking(pons_api::github_app_remove).await
+}
+
+#[tauri::command]
+async fn github_app_webhook(url: Option<String>) -> Reply {
+    let url = url.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    blocking(move || pons_api::github_app_webhook(url.as_deref())).await
+}
+
+#[tauri::command]
+async fn github_app_trust(login: String) -> Reply {
+    blocking(move || pons_api::github_app_trust(login.trim())).await
+}
+
+#[tauri::command]
+async fn github_app_untrust(login: String) -> Reply {
+    blocking(move || pons_api::github_app_untrust(&login)).await
+}
+
 #[tauri::command]
 fn repos() -> Reply {
     json(pons_api::repos()?)
@@ -884,6 +945,14 @@ fn main() {
             account_import_gh,
             account_login_start,
             account_login_poll,
+            github_app_status,
+            github_app_installations,
+            github_app_create_start,
+            github_app_create_poll,
+            github_app_remove,
+            github_app_webhook,
+            github_app_trust,
+            github_app_untrust,
             account_remove,
             account_default,
             open_url,

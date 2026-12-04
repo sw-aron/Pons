@@ -434,13 +434,18 @@ impl PonsRepo {
     }
 
     /// The repo's account's credentials, `None` for the global setup.
+    /// A GitHub App installation token (#135) replaces the account's token
+    /// when the app covers the repo's remote.
     pub(crate) fn credentials(&self) -> Result<Option<pons_core::accounts::Credentials>> {
-        match self.account()?.account {
-            Some(account) => pons_core::accounts::Credentials::load(&account)
-                .map(Some)
-                .map_err(Error::Invalid),
-            None => Ok(None),
-        }
+        let base = match self.account()?.account {
+            Some(account) => {
+                Some(pons_core::accounts::Credentials::load(&account).map_err(Error::Invalid)?)
+            }
+            None => None,
+        };
+        Ok(pons_core::accounts::Credentials::with_app_for_root(
+            base, &self.root,
+        ))
     }
 
     /// Before pushing to `remote` as the repo's account: refuse if GitHub
@@ -860,6 +865,7 @@ impl PonsRepo {
                 &status.trunk_commit_id,
             ],
         );
+        self.post_check_runs_after_push(&status.trunk_commit_id);
         Ok(PushOutcome {
             remote,
             pushed: true,

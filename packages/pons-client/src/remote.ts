@@ -1,6 +1,7 @@
 import type { PonsClient } from "./client";
 import type {
   AgentChatLog,
+  GithubAppStatus,
   AgentLog,
   AgentRun,
   AgentSent,
@@ -193,6 +194,8 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     notifyList: () => op<NotifyKindSetting[]>("notify_list"),
     devices: () => op<DeviceList>("devices"),
     notifySet: (kind, enabled) => op<NotifyKindSetting[]>("notify_set", { kind, enabled }),
+
+    githubAppStatus: () => op<GithubAppStatus>("github_app_status"),
 
     whoami: () => send<WhoAmI>("/v1/whoami", { headers: { ...options.headers, Authorization: `Bearer ${token}` } }),
     pushRegister: (expoToken, platform) => op<PushDevice>("push_register", { expo_token: expoToken, platform }),
