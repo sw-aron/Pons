@@ -220,8 +220,11 @@ fn effects(root: &Path, name: &str, input: &Value) -> (Vec<NotifyKind>, Option<V
         ),
         "pons_queue_add" => (vec![QueueFailed], lanes()),
         "pons_test" => (vec![ChecksFailed, LaneReady], lane()),
-        "pons_sync" => (vec![ChecksFailed, LaneReady, ApprovalNeeded], lane()),
-        "pons_snapshot" | "pons_undo" => (vec![LaneReady, ApprovalNeeded], lane()),
+        "pons_sync" => (
+            vec![ChecksFailed, LaneReady, ApprovalNeeded, LanesOverlap],
+            lane(),
+        ),
+        "pons_snapshot" | "pons_undo" => (vec![LaneReady, ApprovalNeeded, LanesOverlap], lane()),
         "pons_agent_stop" => (vec![AgentFinished], lane()),
         // Task changes the chat makes itself (#79); a worker finishing later
         // is not its doing.
@@ -239,7 +242,10 @@ fn effects(root: &Path, name: &str, input: &Value) -> (Vec<NotifyKind>, Option<V
                 .and_then(|rest| rest.components().next())
                 .map(|c| c.as_os_str().to_string_lossy().into_owned());
             match lane {
-                Some(lane) => (vec![LaneReady, ApprovalNeeded], Some(vec![lane])),
+                Some(lane) => (
+                    vec![LaneReady, ApprovalNeeded, LanesOverlap],
+                    Some(vec![lane]),
+                ),
                 None => (Vec::new(), None),
             }
         }

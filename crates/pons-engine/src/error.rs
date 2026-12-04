@@ -25,7 +25,7 @@ pub enum Error {
     #[error("lane {lane:?} has no changes to land")]
     NothingToLand { lane: String },
     #[error(
-        "lane {lane:?} conflicts with trunk after rebasing; resolve the conflicts in {path} and land again"
+        "lane {lane:?} conflicts with trunk after rebasing; resolve the conflicts in {path} and land again (or `pons land {lane} --fix` to have an agent resolve them)"
     )]
     LandConflict { lane: String, path: PathBuf },
     #[error("checks required before landing: {0}")]
@@ -45,6 +45,14 @@ pub enum Error {
         "{remote} has commits Pons doesn't have yet, so the push was refused; run `pons fetch` to bring them in"
     )]
     PushRejected { remote: String },
+    #[error(
+        "{remote}/{trunk} is protected and only accepts pull requests; switch to PR mode with `pons authority --land-via pr`, then run `pons publish` to publish your local landings. Remote refusal: {reason}"
+    )]
+    PushProtected {
+        remote: String,
+        trunk: String,
+        reason: String,
+    },
     #[error(
         "lane {lane:?} changes files outside its scope ({}): {}; undo those edits or widen the scope with `pons lane scope {lane} --set <glob>...`",
         .scope.join(", "),

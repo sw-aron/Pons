@@ -201,6 +201,16 @@ sync, new lane and land.
   business and are never adopted.
 - **Moving trunk with git itself** (`git pull` on a checked-out trunk) is
   picked up too.
+- **Trunk's tip replaced outside Pons** (re-authored or amended and the
+  branch moved with `git update-ref`, `git commit --amend` on a checked-out
+  trunk, `git reset`) is followed, not rebased onto (#180). Pons records the
+  old tip as rewritten into the new one, so lanes and the main checkout on it
+  move onto the new tip as they are (their unrecorded edits are captured
+  first), and git HEAD follows. With the same tree, nothing new is
+  committed. Git commits made on top of the old tip are rebased onto the new
+  one; the old tip itself is never carried over. If another local branch or
+  tag still contains the old tip, it is left alone and only the working
+  copies on it move.
 - **Merge commits** (`git merge feature`, `git pull` that merges, an octopus
   merge, a merge whose conflicts the user resolved) are adopted like any other
   commit, keeping all their parents. On an older trunk the merge is rebased
@@ -220,7 +230,7 @@ separately (git still has them).
 | | `git` (default) | `local` |
 |---|---|---|
 | Source of truth for trunk | the git remote (e.g. GitHub) | Pons |
-| Landing | fetch, land on the remote's trunk, push; a rejected push means fetch, rebase, retry (3 tries); with `land_via = "pr"`, lands locally and `pons publish` opens pull requests | lands locally only |
+| Landing | fetch, land on the remote's trunk, push; a non-fast-forward rejection means fetch, rebase, retry (3 tries); with `land_via = "pr"`, lands locally and `pons publish` opens pull requests | lands locally only |
 | `pons fetch` | fast-forwards trunk; unpushed landings are rebased onto new remote commits (lanes and the main checkout are carried along) | fast-forwards trunk only; never rewrites, reports divergence |
 | `pons push` | happens on every land | mirrors trunk when you ask; never forces |
 | Storage | can be a thin cache (later) | full history locally |
@@ -240,6 +250,16 @@ reach the remote: `push` (the default, above) or `pr` (pull requests, below).
 Switch with `pons authority --land-via push|pr` (MCP: `pons_authority` with
 `land_via`).
 
+Push refusals use Git's per-ref status and the remote's actual explanation
+(#198). Only a non-fast-forward rejection gets the "run `pons fetch`" message
+and landing retries. Protected-branch/rule refusals (`GH006`, `GH013`, protected
+branch or pull-request-required messages) retain the remote's reason and offer
+`pons authority --land-via pr`, then `pons publish`. The landing stays on local
+trunk with `publish_pending: true`; the mode isn't changed automatically.
+Other refusals preserve their reason without advising a fetch. A refusal after
+fetching with `behind: 0` is not itself evidence of missing remote commits;
+only Git reporting a new non-fast-forward warrants another fetch.
+
 ## Publishing through pull requests (PR mode)
 
 When the remote's trunk is protected (pull request required, CI must pass,
@@ -251,32 +271,69 @@ can sync onto it, the daemon's snapshots and undo are untouched) and doesn't
 push. The landing is *unpublished*: it's on local trunk but not on
 `<remote>/<trunk>`. `LandOutcome` says so with `publish_pending: true`.
 
-**`pons publish` sends unpublished landings to GitHub, one at a time, oldest
-first** (one PR per landing keeps every diff exactly one landing):
+**`pons publish` sends unpublished landings to GitHub oldest first, a batch
+at a time (#165).** When several landings are queued, the leading ones (up
+to `--batch`, default 10) go out as one pull request: one CI run tests them
+together and one squash commit lands them, instead of a CI run (and a rebase
+of everything behind it) per landing. `--batch 1` is one PR per landing,
+which keeps every diff exactly one landing. A batch never includes a landing
+that already has its own pull request (`pons set land` opens those), and a
+pull request's batch is fixed once opened: landings that queue up meanwhile
+go in the next one.
 
-1. Fetch. Take the oldest unpublished landing L.
-2. No pull request yet: push L's commit to `pons/<lane>-<first 8 of change
-   id>` (force-pushing that branch is fine; trunk is never pushed), then `gh pr
-   create --base <trunk> --head <branch>`. Title: the first line of L's
-   message. Body: the rest of it, which ends with L's trailers (`Pons-Change`,
-   `Pons-Lane`, `Pons-Actor`, `Pons-Thread`, `Pons-Check`). When the lane
-   was linked to a GitHub issue (`pons lane new --issue 42`), a `Closes #42`
-   line goes before the trailers, so merging the PR closes the issue
-   (`pons publish --status --json` shows it as `issue`).
-3. L was rebased since its branch was pushed (the remote moved on): push the
-   branch again, which updates the PR and re-runs CI.
-4. Otherwise ask `gh pr view --json state,mergeStateStatus,statusCheckRollup`:
-   - checks running (or none reported yet and GitHub doesn't say `CLEAN`):
-     "waiting on CI";
-   - a check failed: L is marked `checks_failed` with the failed check names
+1. Fetch. Take the next unit U: the leading landings recorded with the same
+   pull request as the oldest one, else up to `--batch` leading landings
+   that have none.
+2. No pull request yet: push U's newest commit to a branch (force-pushing
+   that branch is fine; trunk is never pushed): `pons/<lane>-<first 8 of
+   change id>` for one landing, `pons/batch-<first 8 of the oldest's change
+   id>` for several. Then `gh pr create --base <trunk> --head <branch>`.
+   For one landing L: title, the first line of L's message; body, the rest
+   of it, which ends with L's trailers (`Pons-Change`, `Pons-Lane`,
+   `Pons-Actor`, `Pons-Thread`, `Pons-Check`). When the lane was linked to
+   a GitHub issue (`pons lane new --issue 42`), a `Closes #42` line goes
+   before the trailers, so merging the PR closes the issue (`pons publish
+   --status --json` shows it as `issue`). For a batch: title, the landings'
+   titles joined with `; ` (or "<first> and N more" past 100 characters);
+   body, a numbered list of the titles, then each landing's own title and
+   body as above (its `Closes #n` and its own trailer paragraph). The PR is
+   recorded for every landing it carries.
+3. U was rebased since its branch was pushed (the remote moved on), or a
+   landing left it: push the branch again, which updates the PR and re-runs
+   CI (a batch's PR body is rewritten too). If what's left needs a
+   different branch (a batch shrank to one landing), the PR is closed and a
+   new one opened.
+4. Otherwise ask `gh pr view --json
+   state,mergeStateStatus,reviewDecision,statusCheckRollup` and the trunk's
+   required checks (`gh api repos/{owner}/{repo}/rules/branches/<trunk>`
+   for rulesets and `…/branches/<trunk>` for classic protection, read once
+   per run, best effort):
+   - a check failed: U is marked `checks_failed` with the failed check names
      and the PR URL, and publishing stops;
-   - all passed: `gh pr merge --squash --subject "<title> (#n)" --body "<body
-     with trailers>" --match-head-commit <sha>`, then delete the branch (Pons
-     deletes it with `git push --delete` rather than `gh --delete-branch`,
-     which also touches local branches and the checkout);
+   - a check is running or queued: "waiting on CI";
+   - a required check hasn't reported yet: "waiting for required checks to
+     start" (#196: Pons's own check run can finish before GitHub queues the
+     workflow's checks, and merging then is refused);
+   - no checks reported and GitHub doesn't say `CLEAN`: "waiting for checks
+     to start";
+   - GitHub says `BLOCKED`: a review is required or changes were requested:
+     `blocked` right away (a person has to act); otherwise wait, since gh
+     refuses to merge a `BLOCKED` PR ("the base branch policy prohibits the
+     merge") and that is what a required check that isn't queued yet looks
+     like. Still `BLOCKED` 10 minutes after the last check finished:
+     `blocked`, naming the likely causes (a required check that never runs,
+     conversation resolution, signed commits). `UNKNOWN` (GitHub still
+     computing) keeps waiting even when the checks are old; only a resolved
+     merge state permits a merge attempt;
+   - everything passed: `gh pr merge --squash --subject "<title> (#n)"
+     --body "<body with trailers>" --match-head-commit <sha>`, then delete
+     the branch (Pons deletes it with `git push --delete` rather than `gh
+     --delete-branch`, which also touches local branches and the checkout).
+     A merge refused because required checks are still pending or expected
+     goes back to waiting (`checks_pending`), not `blocked`;
    - merged outside Pons (on github.com): fine, the next fetch adopts it;
-     closed without merging: L is marked `blocked`.
-5. After a merge, fetch, and go on with the next landing.
+     closed without merging: U is marked `blocked`.
+5. After a merge, fetch, and go on with the next unit.
 
 **Who opens and merges (L105).** GitHub credits a squash commit to the
 pull request's author, so `gh pr create` and `gh pr merge` run as the
@@ -299,21 +356,31 @@ published, something fails, or `--timeout` (default 1800 s) passes.
 `pons publish --status` lists the unpublished landings and their state
 (`unpublished`, `checks_pending`, `checks_failed`, `blocked`, `merged`) without
 contacting GitHub; `pons log --json` has `published`, `publish_state`,
-`pr_url`, `pr_number` and `publish_detail` on every landing. MCP:
-`pons_publish` (`status`, `wait`, `timeout_secs`).
+`pr_url`, `pr_number` and `publish_detail` on every landing (a batch's
+landings share the PR). Each action in the outcome names the landing (a
+batch's oldest) as `change_id`, and a batch's landings in `batch`; actions
+are `opened_pr`, `pushed_branch`, `closed_pr`, `checks_pending`,
+`checks_failed`, `blocked` and `merged`. MCP: `pons_publish` (`status`,
+`wait`, `timeout_secs`, `batch`).
 
 **How provenance survives the squash merge.** GitHub's squash commit S is a
 new commit, so a plain fetch would rebase L onto S and leave an empty
 duplicate. Instead, when fetch finds local-only trunk commits it compares
 them with the remote's new commits: a landing whose `Pons-Change` trailer is
-in S's message (it is, because the squash body is the landing's message), or
-whose tree and base tree equal S's (if someone edited the message on GitHub),
-is *replaced* by S: jj records L as rewritten into S, so lanes and the main
-checkout on L move onto S, later unpublished landings are rebased onto the
-remote's tip, and the landing record keeps its change id, lane and actor with
-`commit_id` updated to S. `pons why` then attributes S's lines to the original
-landing. Only a leading run of landings is matched this way (publishing is
-serial, so that's always the case); anything else is rebased as before.
+in S's message (it is, because the squash body is the landing's message;
+every trailer paragraph counts, so a batch's S matches each of its
+landings), or whose tree and base tree equal S's (if someone edited the
+message on GitHub; for a batch, the newest landing's tree on the oldest
+one's base tree), is *replaced* by S: jj records L as rewritten into S, so
+lanes and the main checkout on L move onto S, later unpublished landings are
+rebased onto the remote's tip, and the landing record keeps its change id,
+lane and actor with `commit_id` updated to S. A batch's landings all point
+at S, so none is left behind as an empty duplicate. `pons why` then
+attributes S's lines to the original landing (for a batch's S, to its
+newest landing: the squash doesn't say which landing wrote which line).
+Another clone that fetches S records one landing per `Pons-Change` in it.
+Only a leading run of landings is matched this way (publishing is oldest
+first, so that's always the case); anything else is rebased as before.
 
 **Where state lives.** PR numbers, URLs, branches, the last pushed commit and
 the state are kept in `.pons/publish.json`, keyed by change id, not in SQLite,
@@ -322,17 +389,113 @@ never stored: it's computed from `<remote>/<trunk>..<trunk>`.
 
 **Where it runs.** `gh` runs in the caller's process (like checks), with the
 caller's login; repo changes go through small requests (`publish_status`,
-`publish_branch`, `publish_record`), so the daemon's repo thread never waits
+`publish_branch` with an optional `through` for a batch, `publish_record`),
+so the daemon's repo thread never waits
 on GitHub. `gh` missing or not logged in is a clear error. `$PONS_GH`
 overrides which `gh` binary is used.
 
 **Failure handling.** A failed check stops publishing at that landing; later
 landings wait behind it. Re-running CI on GitHub and then `pons publish` picks
-up the new result. A merge GitHub refuses (e.g. a required review) marks the
-landing `blocked` with GitHub's message; run `pons publish` again once it's
-resolved. Not yet handled: fixing a failed landing by landing a follow-up
+up the new result. A merge GitHub refuses for anything but pending checks
+(e.g. a required review) marks the landing `blocked` with GitHub's message;
+run `pons publish` again once it's resolved. A failed (or blocked) batch
+stops at the whole batch. Publishing again with a smaller `--batch` than
+the batch's PR carries (e.g. `--batch 1`) closes that PR (`closed_pr`) and
+publishes its landings in smaller pull requests, which finds the landing
+that broke it. Not yet handled: doing that bisection automatically. Not yet handled: fixing a failed landing by landing a follow-up
 (the follow-up queues behind the failed PR); for now fix it on the PR branch
 or with a new landing after removing the failed one by hand.
+
+## Red trunk after a merge (#166)
+
+With "require branches to be up to date" off, two pull requests that each
+pass can still break trunk together. Pons notices, tells every connected
+device, and offers the owner a revert.
+
+**Watching.** When `pons publish` merges a pull request it marks the repo's
+trunk as watched for two hours (`PONS_TRUNK_WATCH_SECS`); that one call is
+publish's only hook. ponsd checks each watched repo every minute
+(`PONS_TRUNK_INTERVAL_MS`): `gh api` (the repo's credentials) reads the
+remote trunk's tip (`repos/{o}/{r}/commits/{trunk}`), its check runs and its
+commit statuses. A failure makes it red, anything running pending,
+otherwise green; cancelled, skipped, neutral and stale runs count for
+nothing (a run cancelled by a newer push isn't a failure), and with none at
+all for 15 minutes the repo has no CI on trunk and the watch ends. Green
+ends the watch too. `pons trunk status --check` checks by hand.
+
+**Suspects and culprit.** When trunk goes red (once per red streak), Pons
+walks back from the tip (`repos/{o}/{r}/commits?sha=<tip>`), stopping at the
+last green commit it recorded or the first older commit whose own checks
+are green, looking at up to 8 older commits' checks. The commits passed on
+the way are the suspects, each with its title, PR number (from `(#n)`),
+lane and change id (from the `Pons-Lane` / `Pons-Change` trailers) and its
+own checks. The likely culprit is the oldest suspect whose own checks are
+red: the first commit to go red. It's *certain* when it sits right after a
+green commit; otherwise some suspect before it never finished its checks.
+(Re-running CI on intermediate commits to bisect is not done; with batching,
+#165, the batch's own results can name the culprit.)
+
+**The alert reaches every connected device.**
+- This machine: the alert goes into `~/.pons/trunk-alerts.json` (the last
+  100). The notification watchers (the app's and ponsd's) turn each new
+  alert into a `trunk_red` notification: an OS notification from the app,
+  a `notification` event on `/v1/events`, a phone push to every phone
+  paired with this ponsd, and an event message in the repo's main chat
+  (`trunk_red` is a chat event kind like the derived ones). ponsd also
+  emits a `{"type": "trunk", "repo", "alert"}` event at once.
+- Every Mac paired as a device (#134, ponsd over the tailnet): the host
+  `POST`s the alert to `/v1/device/alert` with its `device-runner` token.
+  The device stores it in its own inbox (with `from` set), so its app shows
+  it and its ponsd pushes it to the phones paired with it. SSH machines have
+  no ponsd and aren't told. A device doesn't forward alerts (no loops), and
+  a device's own trunk alerts don't reach its host: it holds no token for
+  the host.
+- Device delivery errors redact the bearer token before reaching command
+  output or daemon logs, including errors that echo the request header.
+- Text: the notification title is names only ("Trunk is red: tests failed
+  on main · likely rename-foo (#201)"), so pushes use it as is; the body
+  (app, chat, `/v1/events`) adds commit titles and the other suspects.
+  Pushes' body is "Open Pons to see the suspects and revert."
+- Clicking it in the app opens the repo's Activity › Landed, whose "Trunk
+  is red" section lists the suspects (culprit marked, with agents'
+  proposals) and a Revert button per suspect. A phone push opens the
+  repo's chat. Received alerts for repos not registered here open nothing
+  in particular (their repo is the host's).
+
+**Revert: proposed by agents, done by the owner.**
+- `pons trunk propose-revert [target] --reason` (MCP
+  `pons_trunk_propose_revert`) records who proposes reverting which suspect
+  and why, in `~/.pons/trunk.json`; it reverts nothing. The main chat and
+  lane agents may call it without asking (it's in `PONS_LANE_TOOLS`); the
+  chat's prompt tells it to look at `pons_trunk_status` and propose.
+- `pons trunk revert [target]` (MCP `pons_trunk_revert`, which needs
+  `confirm_human=true`; the app's Revert button) is the owner's: refused for
+  `agent:` actors (an agent harness's `$PONS_ACTOR`), and in `PONS_NEVER` so
+  no chat or agent run may call it. It needs PR mode (git authority with
+  `land_via = "pr"`): landing pushes trunk in push mode, even with
+  `--no-publish`, so before fetching or making a lane it refuses ("trunk
+  revert publishes through a pull request; this repo lands by pushing trunk.
+  Switch with `pons authority --land-via pr`, or revert by hand in a
+  lane."), as it does for local authority or no remote. It never changes the
+  repo's authority; the MCP tool and the app's button (which shows the
+  message) get the same refusal. Then it fetches, makes a `revert-<sha>` lane
+  ("Revert "<title>"", saying which checks failed and which commit it
+  reverts), applies the commit's diff in reverse (`git diff <sha>^ <sha> |
+  git apply -R`; if it doesn't apply cleanly the lane stays for a person to
+  finish), then tests and lands it like `pons land --test` (plain land when
+  no checks are configured, `--no-test` to skip) and publishes it without
+  waiting (`--no-publish` to skip). Target: a suspect's sha, change id, lane
+  or `#PR`, or any trunk commit's sha; default the culprit. The reverted
+  commit's proposals are cleared; the alert clears when trunk is green.
+- Publishing doesn't pause while trunk is red.
+
+**State.** `~/.pons/trunk.json`, keyed by repo root: the watch window, the
+last head, health and failed checks, the last green commit, the open alert,
+proposals, when it was last checked and the last error. `pons trunk
+status|alerts|propose-revert|revert` and the MCP tools `pons_trunk_status`
+(`check`), `pons_trunk_alerts`, `pons_trunk_propose_revert`,
+`pons_trunk_revert` cover it; `pons_trunk_status` and `pons_trunk_alerts` are
+reads.
 
 ## Issues
 
@@ -420,12 +583,14 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Set intent | `pons lane describe <name> -i <intent>` | `pons_lane_describe` |
 | Lane scope | `pons lane new … --scope <glob> [--exclusive]`, `pons lane scope <name> [--set <glob>…] [--clear] [--exclusive\|--shared]` | `pons_lane_new` (`scope`, `exclusive`), `pons_lane_scope` |
 | Approve protected changes (humans only) | `pons approve [lane] [--actor human:<name>]` | `pons_approve` (`confirm_human: true`) |
-| Land | `pons land [lane] [--test [--fix [--agent] [--model]]] [--allow-secret <file:line>]...` | `pons_land` (`test`, `fix`, `agent`, `model`, `allow_secrets`) |
+| Land | `pons land [lane] [--test] [--fix [--agent] [--model]] [--allow-secret <file:line>]...` | `pons_land` (`test`, `fix`, `agent`, `model`, `allow_secrets`) |
 | Remove a lane | `pons lane rm <name>` | `pons_lane_rm` |
 | Recent landings | `pons log [-n]` | `pons_log` |
 | Move onto the trunk tip | `pons sync [lane] [--main]` | `pons_sync` |
 | Why does this line exist | `pons why <file>[:<line>] [--lane\|--trunk]` | `pons_why` |
 | Review a change | `pons review [lane] [--stat]` | `pons_review` |
+| Lanes that change the same lines | `pons overlaps [lane]` | `pons_overlaps` |
+| What a conflicted lane collides with | `pons conflicts [lane] [--fix [--agent] [--model]]` | `pons_conflicts` (`fix`, `agent`, `model`) |
 | Run checks | `pons test [lane] [--fix [--agent] [--model]]` | `pons_test` (`fix`, `agent`, `model`) |
 | What agent runs used (tokens, time, estimated API-equivalent cost) | `pons cost [--lane] [--since <days>]` | `pons_cost` |
 | Ask about the code | `pons ask "<question>" [--lane] [--agent] [--model] [--context-only]` | `pons_ask` |
@@ -439,6 +604,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Open the main chat (its session, created if none; the agent waits for the first message) | `pons chat open [--limit N]` | `pons_chat_open` (`limit`) |
 | Main chat state, stop, new session | `pons chat status\|stop [--clear-queue] [--background]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`, `background`), `pons_chat_reset` |
 | Take back a queued chat message (#183) | `pons chat unsend <id> [--actor]` | `pons_chat_unsend` (`id`, `actor`) |
+| Read back a chat message's stored attachment (#199) | `pons chat attachment <message> [index] [--full] [--max N] [--out <file>]` | `pons_chat_attachment` (`message`, `index`, `full`, `max`) |
 | End the chat session (settle lanes, summary, archive) | `pons chat end [--wait]` | `pons_chat_end` |
 | Chat sessions: list, show, delete | `pons chat sessions\|show <id>\|delete <id>` | `pons_chat_sessions`, `pons_chat_show` (`id`), `pons_chat_delete` (`id`) |
 | The briefing a fresh chat session gets | `pons chat briefing` | `pons_chat_briefing` |
@@ -720,7 +886,7 @@ for owners who'd rather not run a tunnel or own a domain.
 | `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `devices` (read: the machines, routing rules and recent runs, never tokens; #134); `paired_devices`, `paired_device_rename` (`id`, `name`), `paired_device_remove` (`id`) (read on the caller itself, `tokens` on any other device), `paired_device_scope` (`id`, `scope`; tokens), see [Paired devices](#remote-access-m5-part-2); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
 | `POST /v1/devices/join` | a one-time join code (tailnet or loopback only) | a machine joining this host as a device; see [Devices](#devices-134) |
-| `/v1/device/info`, `/v1/device/run`, `/v1/device/jobs/<id>`, `/v1/device/leave`, `/v1/device/git/<key>/…` | the host's `device-runner` token (admin, owner; tailnet or loopback only) | a paired host running checks on this machine; see [Devices](#devices-134) |
+| `/v1/device/info`, `/v1/device/run`, `/v1/device/jobs/<id>`, `/v1/device/leave`, `/v1/device/git/<key>/…`, `/v1/device/alert` | the host's `device-runner` token (admin, owner; tailnet or loopback only) | a paired host running checks on this machine, or telling it trunk is red (#166); see [Devices](#devices-134) |
 | `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `github_app_status`, `github_app_installations` (read; no secrets, see [Pons GitHub App](#pons-github-app-135)); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
 | `POST /v1/github/webhook` | `X-Hub-Signature-256` (no device token) | GitHub App deliveries; see [Pons GitHub App](#pons-github-app-135) |
@@ -1227,6 +1393,66 @@ The fixer never lands anything. Review its work and land as usual (`pons
 land --test` again). The commands still exit non-zero, since the checks
 failed; the JSON gains `fix` (the agent run) or `fix_skipped` (why none was
 started, e.g. `max_attempts` reached).
+
+Conflicts get a fixer of their own (`pons land --fix`, `pons conflicts
+--fix`); see [Landing conflicts](#landing-conflicts-197).
+
+### Landing conflicts (#197)
+
+Parallel lanes that touch the same lines conflict when the second one lands
+(or syncs). Pons handles that in three ways.
+
+**Add-only files merge themselves.** Changelogs, decision tables and index
+lists only gain entries, yet two lanes appending at the same spot conflict.
+Mark them in trunk's `pons.toml`, or with git's own attribute in trunk's
+`.gitattributes` (both count; a `.gitattributes` pattern without a `/`
+matches the name in any folder):
+
+```toml
+[merge]
+union = ["CHANGELOG.md", "apps/desktop/src/whatsnew/index.ts"]
+```
+
+```
+CHANGELOG.md merge=union
+```
+
+After the rebase in `land` and `sync`, each conflicted region of such a file
+keeps every side's lines, trunk's first, then the lane's (identical text
+once), like git's `merge=union`. Files a side deleted, binary files and
+non-file conflicts still conflict. `land` and `sync` report the files as
+`union_merged`. Other files conflict as before, and union files merged in the
+same rebase stay merged. Read from trunk, like checks, so a lane can't mark
+the file it's landing.
+
+**Real conflicts go to an agent with context.** `pons conflicts <lane>`
+(`pons_conflicts`, request `ConflictContext`) shows a conflicted lane's
+context: each conflicted region as base / trunk / lane text, unified diffs
+of the file from the common base to each side, and the trunk commits that
+changed the file since the base (first-parent line, at most 200 back) with
+the landing's lane and intent. The base and both sides come from the
+conflict itself (jj records them), so nothing has to be stored when the
+conflict happens. `--fix` starts a fixer agent in the lane with all of
+that plus the lane's intent; it only resolves (keep both intents, remove
+every marker, no unrelated changes, don't edit `pons.toml`), never lands,
+and ends with a handoff note. `pons land <lane> --fix` (no longer needs
+`--test`) does the same when the landing stops on a conflict, and
+`pons land --test --fix` when the sync before testing conflicts; the
+error says which agent started. Conflict fixers are `kind: "fix"` runs with
+the task `resolve conflicts with trunk: <files>`, and `[fix] max_attempts`
+counts them apart from check fixers. Landing afterwards still goes through
+checks and review.
+
+**Warn early.** `pons overlaps [lane]` (`pons_overlaps`, request
+`Overlaps`) lists pairs of open lanes that change the same lines: each lane
+is moved onto trunk in memory, then the two are merged; a file that
+conflicts there (and in neither lane alone) is an overlap, reported with the
+line ranges in trunk's version where both lanes' changes touch. Add-only
+files don't count. That is finer than scopes, which only compare path
+globs. `pons review` shows the lane's overlaps (`overlaps`, a warning, not a
+blocker; other lanes as last snapshotted), and the notification kind
+`lanes_overlap` reports a pair when it starts overlapping, which reaches the
+desktop, the phone and the main chat like any other event.
 
 ## Change sets (multi-repo changes, M6)
 
@@ -1764,7 +1990,9 @@ running, turn, turn_started_at, queued, queue, session_id, model, turns,
 cost_usd, total_tokens, last_seq, session, session_lanes, ending,
 context_tokens, context_limit, effort, agent_started}`; `chat_stop {clear_queue?}` and
 `chat_reset` → `ChatStatus`; `chat_unsend {id, by?}` → `{id, message, status}`
-(#183: takes back a queued message, see below); `chat_end` → `{id?, archived?, status}` (`id` is
+(#183: takes back a queued message, see below); `chat_attachment {message,
+index?, full?, max?}` → `{message, index, name, mime, stored_mime, size,
+full, width?, height?, data}` (#199, see Composer details); `chat_end` → `{id?, archived?, status}` (`id` is
 the settle message to follow like a sent one); `chat_sessions` →
 `[ChatSession {id, session_id, started_at, ended_at, ended_by, turns,
 cost_usd, lanes, summary, current}]`; `chat_show {id}` → `{session,
@@ -1800,11 +2028,13 @@ step ends. App: hovering a queued message or focusing its actions with the
 keyboard shows Edit and Unsend (a mid-turn one is marked "sends at the next
 step"); one the running turn has shows "Being worked on" and Stop. Phone
 (L103): Edit and Unsend under a queued bubble, or long-press it for the
-same choice; Edit asks before replacing a draft. The host never hands
-stored attachment files to another device, so the phone puts back the
-photos it sent itself (kept in memory for its last few messages, keyed by
-host and chat); when those photos aren't available it restores text, after
-asking. Read-only phone connections don't offer Edit or Unsend.
+same choice; Edit asks before replacing a draft. Edit reads the message's
+attachments back from the host first (`chat_attachment` with `full`, #199),
+whichever device sent them, so they go back in the composer as they were;
+any that can't be read back or don't fit what the phone can send in one
+message (about 2.5 MB) are left out after asking, and their tokens removed
+(the rest renumbered). Read-only phone connections don't offer Edit or
+Unsend.
 
 **Mid-turn messages wait for the next step (L103).** A person's message
 (`source` `user`) sent while a live turn runs is queued with `next_step:
@@ -1878,6 +2108,32 @@ before it. Unknown entry kinds render as notices.
   has a photo button (`expo-image-picker`, JPEG at 0.6 quality, base64) that
   inserts the same tokens; over remote, `chat_send` attachments must carry
   `data`, and a `path` is refused (a phone must not name files on the Mac).
+- **Reading attachments back (#199).** Another device reads a stored
+  attachment with `chat_attachment {message, index, full?, max?}` (`pons chat
+  attachment`, `pons_chat_attachment`): by the message's id (its `user`
+  entry's `seq`) and the attachment's 0-based place, never by path. The host
+  finds the `user` entry in the current transcript, then in archived
+  sessions (attachments stay in `attachments/<id>/` across sessions, and
+  after an unsend), and reads only the file with the recorded name directly
+  in that folder (no `/`, no symlink out, including symlinks replacing the
+  message or attachments directory; the recorded absolute path isn't
+  trusted). Without `full`, an image (PNG, JPEG, GIF, WebP) comes back as a
+  thumbnail at most `max` px on its long edge (default 320, at most 1600):
+  turned upright by its EXIF orientation, re-encoded as JPEG at quality 70
+  (PNG if it has transparency; a GIF's first frame), or the stored bytes as
+  they are when already that small; other files are refused without
+  `full`. With `full`, the stored file of any type (at most 10 MB, base64).
+  The reply carries `mime` (of `data`), `stored_mime`, `size` (stored
+  bytes), `full` (whether `data` is the stored file) and the image's
+  `width`/`height`. It's a `read` request, so a read-only token may see the
+  photos it can already see named in the log. Thumbnails use the `image`
+  crate (no default features; jpeg, png, gif, webp), which also runs on
+  Linux hosts. The MCP tool returns images as an image block (and leaves
+  `data` out of its JSON text). The phone's main chat shows image
+  attachments as 96 pt thumbnails in the bubble (cached per host, repo,
+  message and index for the session, at most 200), with other files by
+  name; tapping one shows the thumbnail at once and swaps in the full image
+  when it arrives.
 - **@ files.** Typing `@` lists the repo's files (the lane's for an agent
   chat, from `files`), filtered as you type; Enter/Tab inserts `@path`.
 - **Model and effort.** The button shows the model and effort in effect
@@ -1942,7 +2198,7 @@ else 200k. After a turn that leaves the context at 70% or more, a `notice`
 auto-compaction stays the safety net.
 
 **Remote permissions.** `chat_log`/`chat_open`/`chat_status`/`chat_sessions`/`chat_show`/
-`chat_briefing` are `read`. `chat_send`, `chat_stop`, `chat_unsend`, `chat_reset` and
+`chat_briefing`/`chat_attachment` (#199) are `read`. `chat_send`, `chat_stop`, `chat_unsend`, `chat_reset` and
 `chat_end` are `agent-start`, and `chat_send`/`chat_reset`/`chat_end`
 additionally need what an unscoped agent needs (maintainer), since the chat
 starts any agent and lands. `chat_delete` is `land` (maintainer). The chat
@@ -2494,7 +2750,7 @@ approvals blocks until someone answers (or the timeout denies).
 
 `ponsd` feeds the repo's [notifications](#desktop-notifications-m7)
 (`agent_finished`, `checks_failed`, `lane_ready`, `approval_needed`, `landed`,
-`queue_failed`) into its main chat as `event` messages that start a turn, the
+`queue_failed`, `task_status`, `lanes_overlap`) into its main chat as `event` messages that start a turn, the
 way CI results wake an agent.
 
 - **Which chats.** Only repos whose chat has been used (`chat.json` exists)
@@ -2524,9 +2780,9 @@ way CI results wake an agent.
   `pons_land` → landed, checks_failed, lane_ready, approval_needed;
   `pons_set_land`, `pons_queue_run` → landed, checks_failed, lane_ready,
   queue_failed; `pons_queue_add` → queue_failed; `pons_test` → checks_failed,
-  lane_ready; `pons_sync` → checks_failed, lane_ready, approval_needed;
-  `pons_snapshot`, `pons_undo`, edit tools on a file under `<lanes
-  dir>/<lane>/` → lane_ready, approval_needed; `pons_agent_stop` →
+  lane_ready; `pons_sync` → checks_failed, lane_ready, approval_needed,
+  lanes_overlap; `pons_snapshot`, `pons_undo`, edit tools on a file under
+  `<lanes dir>/<lane>/` → lane_ready, approval_needed, lanes_overlap; `pons_agent_stop` →
   agent_finished; `pons_task_new`, `pons_task_split`, `pons_task_step`,
   `pons_task_retry`, `pons_task_land`, `pons_task_remove` → task_status,
   landed, agent_finished (any lane). An agent the chat *started* finishing is not self-caused:
@@ -2647,8 +2903,9 @@ account deletes its token.
 `.pons/config.toml`, which is per checkout and never committed (the
 registry would also work, but the engine already reads this file, and
 `.pons/` moves with the checkout). Unset means the default account;
-`account = "system"`, or no default, means the global git/gh setup exactly
-as before accounts existed. `pons account use` goes through `Request::Account`
+`account = "system"`, or no default, means the repo's own git/gh setup exactly
+as before accounts existed: the identity git itself would use in that repo
+(see Commit identity below). `pons account use` goes through `Request::Account`
 so the daemon's open repo picks it up at once.
 
 **What uses it.**
@@ -2656,6 +2913,24 @@ so the daemon's open repo picks it up at once.
   email, so lane commits and landings are authored and committed as the
   account (switching reloads them). Pons provenance trailers still say
   which agent and model made a change.
+- **Commit identity (#179).** Without an account in effect, the identity
+  is what git would use in the repo: `git -C <root> config --list
+  --show-origin --show-scope -z`, last `user.name`/`user.email` wins, so
+  the repo's `.git/config`, `includeIf` files, global and system config
+  all count (ponsd used to run `git config --get` in its own directory, so
+  every repo got the global identity). Neither set: `Pons
+  <pons@localhost>`. The engine keeps the answer with a stamp (mtime and
+  size) of every file it depends on: `~/.pons/accounts.toml`, each config
+  file git reported, plus `.git/config`, `.git/config.worktree`,
+  `$GIT_CONFIG_GLOBAL` or `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config`
+  even when missing. Every workspace load (so every operation) and
+  checkpoint commit stats those files and re-reads only when one changed,
+  so an edited gitconfig or a new default account applies to the next
+  operation without restarting ponsd. `pons account show`/`pons_account_show`
+  (and the app's account menu) report it as `identity`: `name`, `email`,
+  `source` (`account`, `repo-config`, `global-config`, `system-config`,
+  `command`, `fallback`) and `origin` (the account id, or the config file
+  the email came from).
 - `git fetch`/`git push` (trunk push, PR branch push, branch delete):
   `git -c credential.helper= -c credential.helper='!f() {…}; f' …`, the
   first clearing helpers from global/system config, the second answering
@@ -3397,6 +3672,13 @@ except text fields, which keep copy and paste.
   toggle (shown with more than one project).
 - Every item is an existing MCP tool (`pons_repo_remove`, `pons_lane_rm`) or
   local UI, so the parity rule adds nothing.
+- Submenus open to the side, like macOS (#185): hovering an item with a ›
+  opens its panel to the right (flipped left and clamped at the window's
+  edges) after a short delay, with a grace period so moving diagonally into
+  it doesn't switch to a sibling; the parent stays highlighted. ArrowRight or
+  Enter opens one, ArrowLeft or Escape closes one level and returns focus,
+  choosing a leaf closes them all. Lazily loaded submenus (the Git account
+  pickers) show loading and errors in place.
 
 Sidebar search and Add menu (#85). The sidebar's top row (T3 Code-style,
 `apps/desktop/src/sidebarAdd.tsx`) replaces the "Projects +" header:
@@ -3531,6 +3813,8 @@ app:
 | `task_status` | a task's status or step changed (done, failed, ready for its next step, landed; see [Tasks](#tasks-79)) |
 | `chat_reply` | a main-chat turn that ponsd ran ended (phone pushes only) |
 | `chat_approval` | the main chat or a lane agent asks to allow a tool (phone pushes only) |
+| `trunk_red` | CI failed on the remote trunk after a merge, seen here or sent by the paired host (see [Red trunk](#red-trunk-after-a-merge-166)) |
+| `lanes_overlap` | two open lanes start changing the same lines, so whichever lands second will conflict (see [Landing conflicts](#landing-conflicts-197)); reported once per pair, for the lane whose change caused it |
 
 **Derived by polling, not pushed.** Agents, checks and queue runs live in
 other processes, so there is no single place that sees these events happen.
@@ -3568,7 +3852,11 @@ or `notify-send` (`--dry-run` only builds it).
 - `ponsd` sends each notification as a phone push (below) while any phone
   is registered, and keeps the watcher running for that.
 
-The last two kinds aren't derived by the watcher: ponsd raises them from
+`trunk_red` isn't derived from snapshots either: the watcher reads the
+trunk alert inbox (`~/.pons/trunk-alerts.json`) and reports alerts it
+hasn't seen (its first poll only records). It can wake a main chat.
+
+The two chat kinds aren't derived by the watcher: ponsd raises them from
 its own chat events, so they only cover turns ponsd runs. They can't wake a
 main chat (`pons chat events` refuses them).
 
@@ -4189,6 +4477,12 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | AskUserQuestion is a question, not an approval (#157). It already reaches `pons_permission_prompt`; instead of a new request type, a question is an approval with `category: question` plus `answers` on the answer, so storage, waiting, expiry, cancellation, events, pushes and the remote role check are shared with approvals. Answering reuses `chat_answer` (`allow` + `answers`; deny dismisses) and gets its own CLI command and MCP tool (`pons chat reply`, `pons_chat_reply`) for a usable shape. Answers go back as `updatedInput.answers` keyed by question text, multi-select labels joined with ", ", per Claude Code's `AskUserQuestionInput`/`Output` types. Questions bypass the policy, "always allow" (also filtered when read, for lists an older Pons stored it in) and approval modes, and the chat's and agents' settings list `AskUserQuestion` under `ask` so no mode auto-allows it before Pons sees it. An unanswered question denies with a message telling the agent the owner chose nothing, so it doesn't claim defaults were picked. The desktop keeps a copy of `pons-client`'s question helpers (`src/questions.ts`), as it does for client shapes. |
 | 2026-12-03 | Pons GitHub App (#135): created by the manifest flow through a short-lived loopback listener (no Pons-hosted service, no shared app); secrets only in the keychain (the key split into parts for `security -i`), non-secret fields in `~/.pons/github-app.toml`. JWTs signed with `ring` (already used for Access JWTs) rather than `jsonwebtoken`; one-repo installation tokens cached per process until 5 minutes before expiry, injected through the existing `Credentials` so every git and gh path gets them, falling back to the account on any failure. Check runs are posted only for pushed commits, one per device (`pons test (<device>)`, a `CheckReport` struct #134 can feed). Webhooks are optional (signature instead of a device token, Funnel or the cloud host to expose only that path); otherwise ponsd polls issue sync. Only the owner drives Pons: events are classified after the signature by sender id against the owner id stored at setup plus an allowlist (empty by default); outsiders' events are at most synced as data, re-runs need a trusted sender, our own check run, no fork, and a local lane whose tree is the commit's. Create/remove/trust are host-only owner actions with no MCP tool. |
 | 2026-12-03 | Chat unsend (#183): only messages no turn has are taken back, and "has" includes being written to the live process: Claude Code's stream-json input has no way to retract a line, and closing the process to drop it would also kill the running turn and its background tasks, which is Stop's job. So Edit/Unsend is a queue operation (`chat_unsend` under the chat lock, a `message_unsent` transcript entry rather than rewriting the append-only transcript), and a taken message offers Stop instead. |
-| 2026-12-03 | Mid-turn messages wait for the next step (L103): a live turn's mid-turn message is held in Pons until the stream shows the running step ended (an assistant message, a tool call or a tool result on the main thread), then written. Writing it earlier gains nothing (Claude Code only reads input between steps) and makes it impossible to take back, since a line written to stream-json input can't be retracted. Releasing at the end of whichever step was running (model or tool) rather than only at tool results keeps the delay at most one step: a message released right after a tool result may miss the model call that follows and be read one step later or as the next turn, which is still delivery. No timer, so nothing depends on how fast the agent or the machine is. Clients see `next_step` on the queued message. The phone restores only photos it sent itself on Edit: the remote API refuses attachment paths and doesn't serve stored attachments, and adding a read of chat attachment files to the remote surface wasn't worth it for this. |
+| 2026-12-03 | Mid-turn messages wait for the next step (L103): a live turn's mid-turn message is held in Pons until the stream shows the running step ended (an assistant message, a tool call or a tool result on the main thread), then written. Writing it earlier gains nothing (Claude Code only reads input between steps) and makes it impossible to take back, since a line written to stream-json input can't be retracted. Releasing at the end of whichever step was running (model or tool) rather than only at tool results keeps the delay at most one step: a message released right after a tool result may miss the model call that follows and be read one step later or as the next turn, which is still delivery. No timer, so nothing depends on how fast the agent or the machine is. Clients see `next_step` on the queued message. The phone restores only photos it sent itself on Edit: the remote API refuses attachment paths and doesn't serve stored attachments, and adding a read of chat attachment files to the remote surface wasn't worth it for this (superseded by #199, below). |
 | 2026-12-04 | Releases are code-signed (L111) with a Developer ID Application certificate from repo secrets (a company account's for now, the owner's own later; a self-signed one from `scripts/make-signing-cert.sh` is the free fallback; each change of team or certificate costs users one more grant prompt; notarization prepared but off until its secrets exist): ponsd `dev.pons.ponsd` and pons `dev.pons.cli` with embedded Info.plists (so Tauri's re-signing keeps the identifiers, and ponsd's prompts have a name and usage strings), the app `dev.pons.app`, all hardened runtime, the app entitled for Apple events. Without a designated requirement macOS couldn't remember ponsd's Documents grant and asked on every poll. The certificate lives only in a per-job keychain in `$RUNNER_TEMP` (self-hosted runners are people's own accounts); the release fails if anything comes out unsigned. |
+| 2026-12-04 | Commit identity follows git per repo and is refreshed live (#179): ponsd once kept committing as a stale global identity until restarted, and ignored repo-local `user.email`. Without an assigned account the engine asks `git -C <root> config` (one `--list --show-origin` call, so includes count) instead of parsing config itself, and caches the answer keyed on the mtimes and sizes of the files it came from (plus the standard ones that may appear later), checked on every workspace load: a few `stat`s per operation instead of a git process. An assigned or default Pons account still wins. `RepoAccount` gains `identity` (added, not renamed). |
 | 2026-12-04 | Publish authors as the git account (L105): with the GitHub App set up, PRs #186–#192 were opened and squash-merged with the installation token, so `pons-aron[bot]` authored every commit on `main`. `gh pr create`/`gh pr merge` now use `Credentials::author_for_root` (the repo's account, or gh's own login for the system setup), and a missing login is an error rather than a silent fallback to the App. The App keeps the non-authoring calls (PR view/edit, branch push/delete, check runs, issue sync, comments). |
+| 2026-12-04 | A trunk branch moved outside Pons is followed (#180). When git moves trunk to a commit that doesn't contain the old tip, adopt records the old tip as rewritten into the new one (`set_rewritten_commit`) instead of letting jj's import abandon it, so working copies on it move onto the new tip unchanged rather than onto the old tip's parent, and a main checkout still on the old tip is no longer mistaken for a git commit to rebase (which stacked an empty duplicate). Only when another local branch or tag still holds the old tip is it kept, and then only working copies on it are moved, so Pons never rewrites the user's other branches. Adopt now always rebases descendants after importing refs (jj panicked when the import abandoned a commit under a working copy) and checks out the working copies it moved. |
+| 2026-12-04 | Publish waits for required checks (#196): the trunk's required checks (rulesets and classic protection, read through `gh api`) must all have reported and passed, and a `BLOCKED` PR waits unless a review is what blocks it (then `blocked`), up to 10 minutes after its last check finished. A merge refused for pending checks is waiting, not `blocked`. Publish batches queued landings (#165): up to `--batch` (default 10) leading landings in one PR and one CI run, squash-merged with every landing's trailers; fetch adopts every landing whose `Pons-Change` is in the squash message (any trailer paragraph), all pointing at the one squash commit. Chosen over #165's rebase-merge proposal: trunk keeps one commit per PR (the repo's squash-only rule) and the per-landing records keep provenance. `--batch 1` keeps one PR per landing; a smaller `--batch` than a failed batch's PR replaces that PR. Not yet: bisecting a failed batch automatically. |
+| 2026-12-04 | Red trunk (#166): watch trunk only after publish merges (a two-hour window, checked by ponsd every minute with `gh api`) rather than polling every repo all the time; one alert per red streak, culprit = the oldest suspect whose own checks are red (no CI re-runs to bisect). Every device is reached through the notification paths that already exist: alerts go into a per-machine inbox the app's and ponsd's notification watchers read (so OS notifications, `/v1/events`, phone pushes and the main chat need no new transport), and the host `POST`s them to its paired ponsd devices over the tailnet with the device-runner token it already holds (`/v1/device/alert`), widening that token from "run checks" to "run checks and tell about red trunk". Notification titles carry only names so phone pushes can use them. Agents may only propose a revert; reverting is a person's (CLI, `confirm_human` MCP call, or the app's button), done as a normal lane that is tested, landed and published, never a push to trunk. Publishing doesn't pause on red. |
+| 2026-12-04 | Landing conflicts (#197): add-only files are opted in per file (`[merge] union` in trunk's `pons.toml`, or `merge=union` in trunk's `.gitattributes`) and union-merged right after the rebase in `land`/`sync`, trunk's lines first, rather than resolving whole classes of files automatically. A conflict fixer reads the base and both sides from the jj conflict itself and walks trunk's first-parent line for the other side's intents, so nothing new is stored when a land conflicts. It is started by `--fix` (now valid without `--test`) or `pons conflicts --fix`, as a `kind: "fix"` run counted apart from check fixers by its task. Early warnings predict real conflicts by merging two lanes' changes in memory on top of trunk, not by comparing changed paths, so only edits git/jj would refuse to merge are reported (with line ranges in trunk's version); they show in `pons review`/`pons overlaps` and as a `lanes_overlap` notification (which also wakes the main chat), not as a land blocker. Lane agents see them through review rather than a message pushed into their session. |
+| 2026-12-04 | Chat attachments read back by message id and index (#199), not by path: the remote API still never takes a path, and the host resolves the file from the transcript's record inside the message's own `attachments/<id>/` folder, so the request can't name anything else on disk. It's `read` like `chat_log`, since the log already names the files. Thumbnails are made on the host (the `image` crate, pure Rust, so Linux hosts work too; `sips` would be macOS-only) at 320 px JPEG by default so a weak connection gets a few KB per photo; the phone caches them for the session. Full files are only fetched on tap or Edit. Thumbnails aren't cached on disk: decoding a ≤10 MB photo is fast and the phone's cache absorbs repeats. Only the main chat: lane agent chats don't take phone attachments. |

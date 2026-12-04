@@ -95,6 +95,33 @@ async fn publish(repo: String, wait: bool) -> Reply {
     json(pons_api::publish(Path::new(&repo), &options).await?)
 }
 
+/// Trunk's CI state after a merge and the open red alert (#166); `check`
+/// looks at GitHub now.
+#[tauri::command]
+async fn trunk_status(repo: String, check: bool) -> Reply {
+    json(pons_api::trunk_status(Path::new(&repo), check).await?)
+}
+
+/// The owner's click: revert a red trunk's culprit (or `target`) as a new
+/// landing, tested and published. The app acts for the person at the
+/// keyboard, so the actor is the local user.
+#[tauri::command]
+async fn trunk_revert(repo: String, target: Option<String>) -> Reply {
+    notifications::record_action(&repo, None);
+    let outcome = pons_api::revert(
+        Path::new(&repo),
+        target.as_deref(),
+        Some(
+            &pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into()))
+                .to_string(),
+        ),
+        &pons_api::RevertOptions::default(),
+    )
+    .await;
+    notifications::record_action(&repo, None);
+    json(outcome?)
+}
+
 /// Sync issues with GitHub both ways (runs `gh` here).
 #[tauri::command]
 async fn issue_sync(repo: String) -> Reply {
@@ -919,6 +946,8 @@ fn main() {
             approve,
             queue_run,
             publish,
+            trunk_status,
+            trunk_revert,
             issue_sync,
             secret_list,
             secret_set,

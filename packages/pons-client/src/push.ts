@@ -87,6 +87,9 @@ export function pushTarget(data: unknown): PushTarget {
   switch (d.kind) {
     case "chat_reply":
       return repo ? { screen: "chat", repo } : null;
+    // Red trunk (#166): the repo's chat has the event and the revert offer.
+    case "trunk_red":
+      return repo ? { screen: "chat", repo } : { screen: "inbox" };
     case "chat_approval":
     case "approval_needed":
       return { screen: "inbox" };

@@ -1,6 +1,10 @@
 //! Auto-fix lanes: when a lane's checks fail, start a fixer agent in that
 //! same lane with the failures in its prompt. It never lands anything; the
 //! human (or `pons land --test` again) lands after review.
+//!
+//! The same goes for conflicts (#197): when landing or syncing leaves a lane
+//! conflicted, `--fix` starts a fixer with both sides' intents, both diffs
+//! and the conflicted regions ([`fix_conflicts`]). It only resolves.
 
 use std::path::Path;
 use std::process::Command;
@@ -12,6 +16,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::{AgentRun, SpawnSpec, lane_prompt, lane_runs, lane_scope, spawn_in_lane};
 use crate::{Request, decode, dispatch};
+
+/// The task of every conflict-fixer run. They're `kind: "fix"` runs too,
+/// but `max_attempts` counts them apart from check fixers.
+pub const CONFLICT_TASK: &str = "resolve conflicts with trunk";
+/// Cap on the conflict context in a conflict fixer's prompt.
+const CONFLICT_TOTAL: usize = 48 * 1024;
 
 /// How much of each failing check's output goes into the prompt.
 const OUTPUT_PER_CHECK: usize = 6 * 1024;
@@ -62,41 +72,10 @@ pub async fn fix_lane(
     }
     let lane = test.lane.as_str();
     let project = trunk_project(repo).await;
-    let policy = &project.fix;
-    let agent = options
-        .agent
-        .clone()
-        .or_else(|| policy.agent.clone())
-        .unwrap_or_else(|| "claude".to_owned());
-    // A model from pons.toml only applies to the agent it was written for.
-    let model = options.model.clone().or_else(|| {
-        let policy_agent = policy.agent.as_deref().unwrap_or("claude");
-        (policy_agent == agent)
-            .then(|| policy.model.clone())
-            .flatten()
-    });
-    let max_attempts = policy.max_attempts.unwrap_or(1);
-
-    let view: pons_engine::LaneView = decode(
-        dispatch(
-            repo,
-            Request::Status {
-                lane: lane.to_owned(),
-            },
-        )
-        .await?,
-    )?;
-    let attempts = lane_runs(repo, lane)?
-        .iter()
-        .filter(|r| r.kind == "fix" && r.change_id.as_deref() == Some(&view.lane.change_id))
-        .count();
-    if attempts >= max_attempts as usize {
-        return Ok(FixStart {
-            fix: None,
-            fix_skipped: Some(format!(
-                "this change already had {attempts} auto-fix run(s) (max_attempts = {max_attempts} in [fix] of {PROJECT_FILE}); fix it by hand or raise the limit"
-            )),
-        });
+    let (agent, model) = fixer_agent(&project, options);
+    let view = lane_view(repo, lane).await?;
+    if let Some(skipped) = attempts_used(repo, &project, &view, false)? {
+        return Ok(skipped);
     }
 
     let failing: Vec<&str> = test
@@ -124,6 +103,262 @@ pub async fn fix_lane(
         fix: Some(run),
         fix_skipped: None,
     })
+}
+
+/// Start a fixer agent that resolves a conflicted lane (#197): its prompt
+/// has the lane's intent, the intents of the trunk changes it collides
+/// with, each conflicted region (base, trunk, lane) and both sides' diffs.
+/// It resolves only; landing still goes through checks and review. Nothing
+/// is started when the lane has no conflicts or used its attempts.
+pub async fn fix_conflicts(
+    repo: &Path,
+    lane: &str,
+    options: &FixOptions,
+) -> Result<FixStart, String> {
+    let context: pons_engine::ConflictContext = decode(
+        dispatch(
+            repo,
+            Request::ConflictContext {
+                lane: lane.to_owned(),
+            },
+        )
+        .await?,
+    )?;
+    if context.files.is_empty() && context.other.is_empty() {
+        return Ok(FixStart {
+            fix: None,
+            fix_skipped: Some(format!("lane {lane:?} has no conflicts to resolve")),
+        });
+    }
+    let project = trunk_project(repo).await;
+    let (agent, model) = fixer_agent(&project, options);
+    let view = lane_view(repo, lane).await?;
+    if let Some(skipped) = attempts_used(repo, &project, &view, true)? {
+        return Ok(skipped);
+    }
+    let paths: Vec<&str> = context
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .chain(context.other.iter().map(String::as_str))
+        .collect();
+    let body = conflict_prompt(&context);
+    let run = spawn_in_lane(
+        repo,
+        lane,
+        SpawnSpec {
+            prompt: lane_prompt(&body, &view.lane.path, &lane_scope(&view)),
+            task: format!("{CONFLICT_TASK}: {}", paths.join(", ")),
+            agent,
+            model,
+            kind: "fix".to_owned(),
+            effort: None,
+            step: Default::default(),
+        },
+    )
+    .await?;
+    Ok(FixStart {
+        fix: Some(run),
+        fix_skipped: None,
+    })
+}
+
+/// `pons conflicts`: a lane's conflict context, plus the fixer started
+/// for it with `fix`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictsReport {
+    #[serde(flatten)]
+    pub context: pons_engine::ConflictContext,
+    #[serde(flatten)]
+    pub fix: FixStart,
+}
+
+/// A lane's conflicts (see [`pons_engine::ConflictContext`]); with `fix`,
+/// also start a fixer agent that resolves them ([`fix_conflicts`]).
+pub async fn conflicts(
+    repo: &Path,
+    lane: &str,
+    fix: Option<&FixOptions>,
+) -> Result<ConflictsReport, String> {
+    let context: pons_engine::ConflictContext = decode(
+        dispatch(
+            repo,
+            Request::ConflictContext {
+                lane: lane.to_owned(),
+            },
+        )
+        .await?,
+    )?;
+    let conflicted = !context.files.is_empty() || !context.other.is_empty();
+    let fix = match fix {
+        Some(options) if conflicted => fix_conflicts(repo, lane, options).await?,
+        _ => FixStart::default(),
+    };
+    Ok(ConflictsReport { context, fix })
+}
+
+/// The fixer agent and model: options first, then `[fix]` in trunk's
+/// `pons.toml`, then claude.
+fn fixer_agent(project: &ProjectConfig, options: &FixOptions) -> (String, Option<String>) {
+    let policy = &project.fix;
+    let agent = options
+        .agent
+        .clone()
+        .or_else(|| policy.agent.clone())
+        .unwrap_or_else(|| "claude".to_owned());
+    // A model from pons.toml only applies to the agent it was written for.
+    let model = options.model.clone().or_else(|| {
+        let policy_agent = policy.agent.as_deref().unwrap_or("claude");
+        (policy_agent == agent)
+            .then(|| policy.model.clone())
+            .flatten()
+    });
+    (agent, model)
+}
+
+async fn lane_view(repo: &Path, lane: &str) -> Result<pons_engine::LaneView, String> {
+    decode(
+        dispatch(
+            repo,
+            Request::Status {
+                lane: lane.to_owned(),
+            },
+        )
+        .await?,
+    )
+}
+
+/// `Some(skipped)` when this change already had `max_attempts` fixer runs
+/// of the kind (conflict fixers and check fixers are counted apart).
+fn attempts_used(
+    repo: &Path,
+    project: &ProjectConfig,
+    view: &pons_engine::LaneView,
+    conflicts: bool,
+) -> Result<Option<FixStart>, String> {
+    let max_attempts = project.fix.max_attempts.unwrap_or(1);
+    let attempts = lane_runs(repo, &view.lane.name)?
+        .iter()
+        .filter(|r| {
+            r.kind == "fix"
+                && r.change_id.as_deref() == Some(&view.lane.change_id)
+                && r.task.starts_with(CONFLICT_TASK) == conflicts
+        })
+        .count();
+    if attempts < max_attempts as usize {
+        return Ok(None);
+    }
+    let what = if conflicts { "conflict" } else { "auto-fix" };
+    Ok(Some(FixStart {
+        fix: None,
+        fix_skipped: Some(format!(
+            "this change already had {attempts} {what} run(s) (max_attempts = {max_attempts} in [fix] of {PROJECT_FILE}); fix it by hand or raise the limit"
+        )),
+    }))
+}
+
+/// The conflict fixer's instructions and context (see [`fix_conflicts`]).
+pub(crate) fn conflict_prompt(context: &pons_engine::ConflictContext) -> String {
+    let intent = |text: &str| {
+        if text.trim().is_empty() {
+            "(none given)".to_owned()
+        } else {
+            text.trim().to_owned()
+        }
+    };
+    let mut text = format!(
+        "Pons lane {:?} conflicts with trunk (now at {}): both changed the same lines. \
+         Resolve the conflicts so the result does what both sides meant.\n\n\
+         This lane's intent: {}\n",
+        context.lane,
+        &context.trunk_commit_id[..12.min(context.trunk_commit_id.len())],
+        intent(&context.intent),
+    );
+    let mut changes: Vec<String> = Vec::new();
+    for file in &context.files {
+        for change in &file.trunk_changes {
+            let line = format!(
+                "- {}{} ({})",
+                change
+                    .lane
+                    .as_ref()
+                    .map(|l| format!("lane {l}: "))
+                    .unwrap_or_default(),
+                intent(&change.intent),
+                &change.commit_id[..12.min(change.commit_id.len())]
+            );
+            if !changes.contains(&line) {
+                changes.push(line);
+            }
+        }
+    }
+    if changes.is_empty() {
+        text.push_str("Trunk's side: changes that landed after this lane started.\n");
+    } else {
+        text.push_str("Trunk's side, the changes this lane collides with (newest first):\n");
+        text.push_str(&changes.join("\n"));
+        text.push('\n');
+    }
+    let mut budget = CONFLICT_TOTAL;
+    for file in &context.files {
+        let mut part = format!("\n## {}\n", file.path);
+        for (i, hunk) in file.hunks.iter().enumerate() {
+            part.push_str(&format!(
+                "\nConflict {} of {}:\n- base (before either change):\n```\n{}```\n- trunk:\n```\n{}```\n- this lane:\n```\n{}```\n",
+                i + 1,
+                file.hunks.len(),
+                fenced(&hunk.base),
+                fenced(&hunk.trunk),
+                fenced(&hunk.lane),
+            ));
+        }
+        if !file.trunk_diff.is_empty() {
+            part.push_str(&format!(
+                "\nTrunk's diff of this file since the base:\n```diff\n{}```\n",
+                fenced(&file.trunk_diff)
+            ));
+        }
+        if !file.lane_diff.is_empty() {
+            part.push_str(&format!(
+                "\nThis lane's diff of this file since the base:\n```diff\n{}```\n",
+                fenced(&file.lane_diff)
+            ));
+        }
+        if part.len() > budget {
+            text.push_str(&format!(
+                "\n## {}\n(context left out for length; read the file and `pons review {}`)\n",
+                file.path, context.lane
+            ));
+            budget = 0;
+            continue;
+        }
+        budget -= part.len();
+        text.push_str(&part);
+    }
+    if !context.other.is_empty() {
+        text.push_str(&format!(
+            "\nAlso conflicted (not plain text, or more than two sides): {}\n",
+            context.other.join(", ")
+        ));
+    }
+    text.push_str(
+        "\nThe files in the lane contain git-style markers (<<<<<<< ======= >>>>>>>) where the sides \
+         differ. Edit each conflicted region so it keeps both intents (or the right one, when they \
+         truly exclude each other, and say why), and remove every marker. Only resolve the conflicts: \
+         no unrelated changes, no refactoring, and don't edit pons.toml. Build or test what you \
+         touched if you can. Don't land anything; landing still goes through checks and review. \
+         Finish with a short handoff note: how you resolved each conflict and anything you weren't sure of.",
+    );
+    text
+}
+
+/// Text for a fenced block: always ends with a newline.
+fn fenced(text: &str) -> String {
+    if text.is_empty() || text.ends_with('\n') {
+        text.to_owned()
+    } else {
+        format!("{text}\n")
+    }
 }
 
 /// Trunk's `pons.toml` (empty if missing or invalid).
@@ -251,5 +486,40 @@ mod tests {
         assert!(p.contains("Output (end)"));
         assert!(p.len() < 8 * 1024, "output is truncated");
         assert!(p.contains("not the checks"));
+    }
+
+    #[test]
+    fn conflict_prompt_has_both_sides() {
+        let context = pons_engine::ConflictContext {
+            lane: "b".into(),
+            intent: "say B".into(),
+            lane_path: "/tmp/b".into(),
+            trunk_commit_id: "0123456789abcdef".into(),
+            files: vec![pons_engine::ConflictFile {
+                path: "app.txt".into(),
+                hunks: vec![pons_engine::ConflictHunk {
+                    base: "line two\n".into(),
+                    trunk: "A\n".into(),
+                    lane: "B".into(),
+                }],
+                trunk_diff: "-line two\n+A\n".into(),
+                lane_diff: "-line two\n+B\n".into(),
+                trunk_changes: vec![pons_engine::TrunkChange {
+                    commit_id: "fedcba9876543210".into(),
+                    lane: Some("a".into()),
+                    intent: "say A".into(),
+                }],
+            }],
+            other: vec!["logo.png".into()],
+        };
+        let p = conflict_prompt(&context);
+        assert!(p.contains("This lane's intent: say B"));
+        assert!(p.contains("- lane a: say A (fedcba987654)"));
+        assert!(p.contains("## app.txt"));
+        assert!(p.contains("- trunk:\n```\nA\n```"));
+        assert!(p.contains("- this lane:\n```\nB\n```"), "{p}");
+        assert!(p.contains("+B"));
+        assert!(p.contains("Also conflicted (not plain text, or more than two sides): logo.png"));
+        assert!(p.contains("Only resolve the conflicts"));
     }
 }

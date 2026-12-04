@@ -10,6 +10,7 @@
 
 mod bridge;
 mod checks;
+mod conflicts;
 mod cow;
 pub use cow::enabled as cow_enabled;
 mod error;
@@ -36,6 +37,9 @@ mod unland;
 pub use bridge::{AdoptOutcome, AdoptedMerge, FetchOutcome, PushOutcome, RemoteStatus, git_remote};
 pub use checks::{
     CheckPlan, TestOutcome, broker_prompt, discard_plan, run_checks, run_command_check,
+};
+pub use conflicts::{
+    ConflictContext, ConflictFile, ConflictHunk, LaneOverlap, LineRange, OverlapFile, TrunkChange,
 };
 pub use error::{Error, Result};
 pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};

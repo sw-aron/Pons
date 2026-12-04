@@ -5,7 +5,7 @@
 
 import { useSyncExternalStore } from "react";
 import { api, type GitAccountList, type RepoAccount } from "./api";
-import type { MenuItem } from "./contextMenu";
+import type { MenuItem, MenuSource } from "./contextMenu";
 import { confirmDialog } from "./ui";
 
 // ---------- collapsed projects and tasks ----------
@@ -74,8 +74,8 @@ export function repoMenu(o: {
   newLane: () => void;
   /** Ask, then remove from the list; the caller shows errors. */
   forget: () => void;
-  /** Open the git account picker (see `accountMenu`). */
-  gitAccount?: () => void;
+  /** Load the git account submenu (see `accountMenu`). */
+  gitAccount?: MenuSource;
   /** Ask, then queue an exit (#129); the caller shows errors. */
   queueExit?: () => void;
   /** Open the project's deploy command editor (#129). */
@@ -86,7 +86,7 @@ export function repoMenu(o: {
     { label: "Show in Finder", onSelect: () => void api.reveal(o.repo), title: o.repo },
     { label: "New lane", onSelect: o.newLane },
     ...(o.queueExit ? [{ label: "Queue exit…", onSelect: o.queueExit, title: "When running agents are done: finish (land, docs, push, deploy) or pause (handoff, save lanes)" }] : []),
-    ...(o.gitAccount ? [{ label: "Git account ▸", onSelect: o.gitAccount, title: "Which account commits, pushes and opens pull requests here" }] : []),
+    ...(o.gitAccount ? [{ label: "Git account", submenu: o.gitAccount, title: "Which account commits, pushes and opens pull requests here" }] : []),
     ...(o.deploy ? [{ label: "Deploy command…", onSelect: o.deploy, title: "What a finished exit runs after pushing trunk" }] : []),
     { label: o.state[o.repo] ? "Expand" : "Collapse", onSelect: () => collapse.toggle(o.repo) },
     everything
@@ -140,6 +140,23 @@ export function accountMenu(o: {
   ];
   if (o.list.accounts.length === 0) {
     items.push("divider", { label: "Add accounts in Settings › Git accounts", onSelect: () => {}, disabled: true });
+  }
+  const id = o.current.identity;
+  if (id) {
+    const from = {
+      account: "Pons git account",
+      "repo-config": "repo git config",
+      "global-config": "global git config",
+      "system-config": "system git config",
+      command: "GIT_CONFIG_PARAMETERS",
+      fallback: "no git identity set",
+    }[id.source] ?? id.source;
+    items.push("divider", {
+      label: `Commits as ${id.name} <${id.email}> · ${from}`,
+      title: id.origin,
+      onSelect: () => {},
+      disabled: true,
+    });
   }
   return items;
 }

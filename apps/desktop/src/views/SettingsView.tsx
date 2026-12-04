@@ -31,6 +31,8 @@ const LABEL: Record<NotifyKind, string> = {
   task_status: "Task status changed",
   chat_reply: "Chat replied",
   chat_approval: "Chat asks to allow something",
+  trunk_red: "Trunk is red after a merge",
+  lanes_overlap: "Lanes change the same lines",
 };
 
 /**

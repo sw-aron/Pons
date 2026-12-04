@@ -2,7 +2,8 @@
 //! to hear it.
 //!
 //! - [`NotifyKind`]: the kinds of event (an agent finished, checks failed, a
-//!   lane is ready, an approval is needed, a landing, a queue failure).
+//!   lane is ready, an approval is needed, a landing, a queue failure, two
+//!   lanes changing the same lines).
 //! - Settings: one on/off switch per kind in `~/.pons/notify.toml` (or
 //!   `$PONS_HOME/notify.toml`). Every kind is on unless switched off.
 //! - [`derive`]: compares two [`RepoSnapshot`]s of the same repo and returns
@@ -47,10 +48,16 @@ pub enum NotifyKind {
     /// The chat or a lane agent asks a person to allow something (#68).
     /// Phone pushes only: the app shows the card in the chat.
     ChatApproval,
+    /// CI failed on trunk after a merge (#166), on this machine or on a
+    /// paired device that told this one (`pons_core::trunk`).
+    TrunkRed,
+    /// Two open lanes now change the same lines, so whichever lands second
+    /// will conflict (#197).
+    LanesOverlap,
 }
 
 impl NotifyKind {
-    pub const ALL: [NotifyKind; 9] = [
+    pub const ALL: [NotifyKind; 11] = [
         NotifyKind::AgentFinished,
         NotifyKind::ChecksFailed,
         NotifyKind::LaneReady,
@@ -60,11 +67,15 @@ impl NotifyKind {
         NotifyKind::TaskStatus,
         NotifyKind::ChatReply,
         NotifyKind::ChatApproval,
+        NotifyKind::TrunkRed,
+        NotifyKind::LanesOverlap,
     ];
 
-    /// The kinds [`derive`] finds by comparing snapshots (and that can wake
-    /// a main chat). The chat kinds come from the chat itself.
-    pub const DERIVED: [NotifyKind; 7] = [
+    /// The kinds the notification watchers find (and that can wake a main
+    /// chat): [`derive`] compares snapshots, and `trunk_red` comes from the
+    /// trunk alert inbox (`pons_core::trunk`). The chat kinds come from the
+    /// chat itself.
+    pub const DERIVED: [NotifyKind; 9] = [
         NotifyKind::AgentFinished,
         NotifyKind::ChecksFailed,
         NotifyKind::LaneReady,
@@ -72,6 +83,8 @@ impl NotifyKind {
         NotifyKind::Landed,
         NotifyKind::QueueFailed,
         NotifyKind::TaskStatus,
+        NotifyKind::TrunkRed,
+        NotifyKind::LanesOverlap,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -85,6 +98,8 @@ impl NotifyKind {
             NotifyKind::TaskStatus => "task_status",
             NotifyKind::ChatReply => "chat_reply",
             NotifyKind::ChatApproval => "chat_approval",
+            NotifyKind::TrunkRed => "trunk_red",
+            NotifyKind::LanesOverlap => "lanes_overlap",
         }
     }
 
@@ -103,6 +118,12 @@ impl NotifyKind {
             NotifyKind::ChatReply => "The main chat replied (phone pushes)",
             NotifyKind::ChatApproval => {
                 "The chat or an agent asks you to allow something (phone pushes)"
+            }
+            NotifyKind::TrunkRed => {
+                "CI failed on trunk after a merge (here or on a paired machine)"
+            }
+            NotifyKind::LanesOverlap => {
+                "Two lanes change the same lines (whichever lands second will conflict)"
             }
         }
     }
@@ -251,6 +272,18 @@ pub struct LaneState {
     pub failed_checks: Vec<String>,
     /// Changed files under protected paths, without an approval of this version.
     pub awaiting_approval: Vec<String>,
+    /// Other open lanes that change the same lines as this one (#197).
+    #[serde(default)]
+    pub overlaps: Vec<OverlapState>,
+}
+
+/// Another lane that changes the same lines as a lane.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OverlapState {
+    /// The other lane.
+    pub lane: String,
+    /// Where, e.g. `src/app.rs:12-20, docs/SPEC.md:40`.
+    pub files: String,
 }
 
 impl LaneState {
@@ -493,6 +526,55 @@ pub fn derive(prev: &RepoSnapshot, next: &RepoSnapshot) -> Vec<Notification> {
         }
     }
 
+    // Overlaps: a pair of lanes that newly change the same lines. Reported
+    // once per pair, for the lane that changed to cause it (the first by
+    // name when both or neither did), so a chat's own edit in a lane is
+    // recognized as its own doing.
+    let mut overlap_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for lane in &next.lanes {
+        let Some(before) = prev_lanes.get(lane.lane.as_str()) else {
+            continue;
+        };
+        for overlap in &lane.overlaps {
+            if before.overlaps.iter().any(|o| o.lane == overlap.lane) {
+                continue;
+            }
+            let pair = if lane.lane <= overlap.lane {
+                (lane.lane.as_str(), overlap.lane.as_str())
+            } else {
+                (overlap.lane.as_str(), lane.lane.as_str())
+            };
+            if !overlap_pairs.insert(pair) {
+                continue;
+            }
+            let other_changed = next
+                .lanes
+                .iter()
+                .find(|l| l.lane == overlap.lane)
+                .zip(prev_lanes.get(overlap.lane.as_str()))
+                .is_some_and(|(now, then)| now.commit_id != then.commit_id);
+            let this_changed = lane.commit_id != before.commit_id;
+            let culprit = if this_changed != other_changed {
+                if this_changed {
+                    lane.lane.as_str()
+                } else {
+                    overlap.lane.as_str()
+                }
+            } else {
+                pair.0
+            };
+            out.push(make(
+                NotifyKind::LanesOverlap,
+                Some(culprit),
+                format!("{} and {} change the same lines", pair.0, pair.1),
+                format!(
+                    "{}. Whichever lands second will conflict: coordinate, or land one and sync the other.",
+                    overlap.files
+                ),
+            ));
+        }
+    }
+
     // Queue: a lane that newly failed (or failed again).
     let prev_failures: HashMap<&str, i64> = prev
         .queue_failures
@@ -581,6 +663,14 @@ pub fn sample(kind: NotifyKind) -> Notification {
         NotifyKind::TaskStatus => ("Task t2 done", "Fix the login redirect"),
         NotifyKind::ChatReply => ("The chat replied", "Open the chat to read it."),
         NotifyKind::ChatApproval => ("The chat wants to use Bash", "Allow or deny it in Pons."),
+        NotifyKind::TrunkRed => (
+            "Trunk is red: test failed on main · likely fix-login (#42)",
+            "test failed on main. Likely culprit: fix-login: Fix the login redirect (#42).",
+        ),
+        NotifyKind::LanesOverlap => (
+            "fix-login and auth-refresh change the same lines",
+            "src/login.rs:40-52. Whichever lands second will conflict: coordinate, or land one and sync the other.",
+        ),
     };
     Notification {
         kind,
@@ -616,6 +706,30 @@ mod tests {
 
     fn kinds(n: &[Notification]) -> Vec<NotifyKind> {
         n.iter().map(|n| n.kind).collect()
+    }
+
+    #[test]
+    fn overlaps_reported_once_per_pair_for_the_lane_that_changed() {
+        let before = snap(vec![lane("a"), lane("b"), lane("c")]);
+        let mut a = lane("a");
+        let mut b = lane("b");
+        b.commit_id = "c2".into();
+        a.overlaps = vec![OverlapState {
+            lane: "b".into(),
+            files: "x.rs:3".into(),
+        }];
+        b.overlaps = vec![OverlapState {
+            lane: "a".into(),
+            files: "x.rs:3".into(),
+        }];
+        let after = snap(vec![a, b, lane("c")]);
+        let n = derive(&before, &after);
+        assert_eq!(kinds(&n), vec![NotifyKind::LanesOverlap]);
+        assert_eq!(n[0].lane.as_deref(), Some("b"), "b's edit caused it");
+        assert_eq!(n[0].title, "a and b change the same lines");
+        assert!(n[0].body.starts_with("x.rs:3. "));
+        // Still overlapping: not again.
+        assert!(derive(&after, &after).is_empty());
     }
 
     #[test]

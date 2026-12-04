@@ -8,12 +8,12 @@
 //! each registered repo and compares it with the previous snapshot. The app
 //! and `ponsd` (for `/v1/events`) both run one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use pons_core::notify::{
-    self, AgentState, KindSetting, LandingState, LaneState, Notification, NotifyKind, QueueFailure,
-    RepoSnapshot,
+    self, AgentState, KindSetting, LandingState, LaneState, Notification, NotifyKind, OverlapState,
+    QueueFailure, RepoSnapshot,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -71,6 +71,15 @@ pub async fn snapshot(repo: &Path) -> Result<RepoSnapshot, String> {
             if review["approval"].is_null() {
                 state.awaiting_approval = strings(&review["protected_files"]);
             }
+            let overlaps: Vec<pons_engine::LaneOverlap> =
+                serde_json::from_value(review["overlaps"].clone()).unwrap_or_default();
+            state.overlaps = overlaps
+                .iter()
+                .map(|o| OverlapState {
+                    lane: o.other(&state.lane).to_owned(),
+                    files: o.describe_files(),
+                })
+                .collect();
         }
         lane_states.push(state);
     }
@@ -128,15 +137,7 @@ pub async fn snapshot(repo: &Path) -> Result<RepoSnapshot, String> {
         .collect();
 
     let root = repo.display().to_string();
-    let name = pons_core::registry::list()
-        .ok()
-        .and_then(|repos| repos.into_iter().find(|r| r.path == root))
-        .map(|r| r.name)
-        .unwrap_or_else(|| {
-            repo.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.clone())
-        });
+    let name = repo_display_name(repo);
     let tasks = crate::tasks::states(repo).await;
     Ok(RepoSnapshot {
         repo: root,
@@ -149,10 +150,27 @@ pub async fn snapshot(repo: &Path) -> Result<RepoSnapshot, String> {
     })
 }
 
+/// A repo's display name: the registry's name, else the folder name.
+pub(crate) fn repo_display_name(repo: &Path) -> String {
+    let root = repo.display().to_string();
+    pons_core::registry::list()
+        .ok()
+        .and_then(|repos| repos.into_iter().find(|r| r.path == root))
+        .map(|r| r.name)
+        .unwrap_or_else(|| {
+            repo.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or(root)
+        })
+}
+
 /// Watches every registered repo and reports what changed between polls.
 #[derive(Default)]
 pub struct NotifyWatcher {
     prev: HashMap<String, RepoSnapshot>,
+    /// Red-trunk alerts already seen (`pons_core::trunk`); `None` until the
+    /// first poll, which only records.
+    seen_alerts: Option<BTreeSet<String>>,
 }
 
 impl NotifyWatcher {
@@ -176,6 +194,7 @@ impl NotifyWatcher {
     /// has its own switches, see `chat::events`).
     pub async fn poll_all(&mut self) -> Vec<Notification> {
         let repos = pons_core::registry::list().unwrap_or_default();
+        let local: BTreeSet<String> = repos.iter().map(|r| r.path.clone()).collect();
         let mut out = Vec::new();
         let mut seen = HashMap::new();
         for entry in repos {
@@ -191,12 +210,29 @@ impl NotifyWatcher {
             seen.insert(entry.path.clone(), next);
         }
         self.prev = seen;
+        out.extend(self.new_alerts(&local));
         out
+    }
+
+    /// Red-trunk alerts (#166) that reached the inbox since the last poll:
+    /// raised here by `pons_api::trunk_check`, or sent by a paired device.
+    fn new_alerts(&mut self, local: &BTreeSet<String>) -> Vec<Notification> {
+        let alerts = pons_core::trunk::alerts();
+        let ids: BTreeSet<String> = alerts.iter().map(|a| a.id.clone()).collect();
+        let Some(seen) = self.seen_alerts.replace(ids) else {
+            return Vec::new();
+        };
+        alerts
+            .into_iter()
+            .filter(|a| !seen.contains(&a.id))
+            .map(|a| a.notification(a.from.is_none() && local.contains(&a.repo)))
+            .collect()
     }
 
     /// Forget every snapshot (the next poll only records).
     pub fn reset(&mut self) {
         self.prev.clear();
+        self.seen_alerts = None;
     }
 }
 

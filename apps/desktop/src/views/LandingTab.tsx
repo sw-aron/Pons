@@ -1,20 +1,115 @@
-// Landing: the landing queue (add, run, remove, results) and, in PR mode,
-// publishing landings through pull requests. Shown at the top of Activity ›
+// Landing: a red trunk after a merge (#166) with the owner's revert, the
+// landing queue (add, run, remove, results) and, in PR mode, publishing
+// landings through pull requests. Shown at the top of Activity ›
 // Landed (#91) only while there is something to do: queued or failed lanes,
 // a run's results, or (in PR mode) landings to publish. Lanes are added with
 // "Add to queue" on the lane.
 
 import { useState } from "react";
-import { api, short, timeAgo, type PublishOutcome, type QueueRun } from "../api";
+import { api, short, timeAgo, type PublishOutcome, type QueueRun, type RevertOutcome, type TrunkSuspect } from "../api";
 import type { Go } from "../App";
-import { ErrorBox, ExternalLink, PublishChip, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
+import { confirmDialog, ErrorBox, ExternalLink, PublishChip, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
 
 export function LandingSections({ repo, go }: { repo: string; go: Go }) {
   return (
     <>
+      <TrunkSection repo={repo} go={go} />
       <QueueSection repo={repo} go={go} />
       <PublishSection repo={repo} go={go} />
     </>
+  );
+}
+
+// ---------- red trunk ----------
+
+const suspectLabel = (s: TrunkSuspect) =>
+  [s.lane, s.pr ? `#${s.pr}` : null].filter(Boolean).join(" ") || short(s.sha, 8);
+
+/** Shown only while trunk is red (or a revert's result is on screen). */
+function TrunkSection({ repo, go }: { repo: string; go: Go }) {
+  const status = usePoll(() => api.trunkStatus(repo), [repo], 30000);
+  const action = useAction();
+  const [outcome, setOutcome] = useState<RevertOutcome | null>(null);
+  const alert = status.data?.alert ?? null;
+  if (!alert && !outcome) return null;
+
+  const revert = (s: TrunkSuspect) =>
+    action.run("revert", async () => {
+      const ok = await confirmDialog(
+        `Revert ${suspectLabel(s)} (${s.title || short(s.sha, 8)}) as a new landing? Pons makes a lane with its changes undone, runs the checks, lands it and publishes it.`,
+        "Revert",
+      );
+      if (!ok) return;
+      setOutcome(null);
+      setOutcome(await api.trunkRevert(repo, s.sha));
+      remoteChanged(repo);
+      await status.reload();
+    });
+  const recheck = () => action.run("check", async () => { await api.trunkStatus(repo, true); await status.reload(); });
+
+  return (
+    <div className="section">
+      {alert && (
+        <>
+          <div className="row" style={{ marginBottom: 10 }}>
+            <StatusMark status="fail" />
+            <div className="grow">
+              <h3 className="section-title" style={{ margin: 0 }}>Trunk is red</h3>
+              <div className="faint small-text">
+                {alert.failed_checks.join(", ") || "Checks"} failed on {alert.remote}/{alert.trunk} at{" "}
+                <span className="mono">{short(alert.head, 8)}</span> · {timeAgo(alert.at)}
+              </div>
+            </div>
+            <button className="btn ghost small" disabled={!!action.busy} onClick={() => void recheck()} title="Look at trunk's CI on GitHub now">
+              {action.busy === "check" && <Spinner />} Check again
+            </button>
+          </div>
+          <div className="list">
+            {alert.suspects.map((s) => {
+              const culprit = s.sha === alert.culprit;
+              const proposals = (status.data?.proposals ?? []).filter((p) => p.sha === s.sha);
+              return (
+                <div className="list-row" key={s.sha}>
+                  <div className="grow">
+                    <div className="ellipsis" style={{ fontWeight: 500 }}>
+                      {culprit && <span className="chip">{alert.certain ? "culprit" : "likely culprit"}</span>} {s.title || short(s.sha, 10)}
+                    </div>
+                    <div className="faint small-text">
+                      {s.lane ? (
+                        <a onClick={() => go({ kind: "lane", repo, lane: s.lane! })}>lane {s.lane}</a>
+                      ) : (
+                        "not from a Pons lane"
+                      )}
+                      {s.pr ? ` · #${s.pr}` : ""} · <span className="mono">{short(s.sha, 10)}</span> · its checks: {s.health.replace("_", " ")}
+                      {proposals.map((p) => (
+                        <div key={p.by}>{p.by} proposes reverting it{p.reason ? `: ${p.reason}` : ""}</div>
+                      ))}
+                    </div>
+                  </div>
+                  <button className={`btn small ${culprit ? "primary" : ""}`} disabled={!!action.busy} onClick={() => void revert(s)}
+                    title="Revert it as a new landing (tested, landed and published)">
+                    {action.busy === "revert" && <Spinner />} Revert
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+      <ErrorBox error={action.error} />
+      {outcome && (
+        <div className={`banner ${outcome.landed ? "acc" : ""}`} style={{ marginTop: 12 }}>
+          <StatusMark status={outcome.landed ? "pass" : "fail"} />
+          <div className="grow">
+            <b>{outcome.landed ? `Landed the revert of ${suspectLabel(outcome.reverted)}` : `The revert of ${suspectLabel(outcome.reverted)} didn't land`}</b>
+            <div className="small-text">
+              <a onClick={() => go({ kind: "lane", repo, lane: outcome.lane })}>lane {outcome.lane}</a>
+              {outcome.next ? ` · ${outcome.next}` : ""}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -12,6 +12,7 @@ import type {
   ChatOpened,
   ChatSent,
   ChatUnsent,
+  ChatAttachmentData,
   ChatSession,
   ChatSessionView,
   ChatStatus,
@@ -163,6 +164,8 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     chatSend: (repo, text, attachments = []) =>
       request<ChatSent>(repo, "chat_send", { text, from: actor, ...(attachments.length ? { attachments } : {}) }),
     chatUnsend: (repo, id) => request<ChatUnsent>(repo, "chat_unsend", { id, by: actor }),
+    chatAttachment: (repo, message, index, opts = {}) =>
+      request<ChatAttachmentData>(repo, "chat_attachment", defined({ message, index, full: opts.full || undefined, max: opts.max })),
     chatStop: (repo, clearQueue = false, background = false) =>
       request<ChatStatus>(repo, "chat_stop", {
         ...(clearQueue ? { clear_queue: true } : {}),

@@ -90,6 +90,15 @@ export interface Review extends LaneView {
   approval?: Approval | null;
   secrets?: SecretFinding[];
   runs?: RunTotals | null;
+  /** Other open lanes that change the same lines (#197). */
+  overlaps?: LaneOverlap[];
+}
+/** Two open lanes that change the same lines (#197): whichever lands second conflicts. */
+export interface LaneOverlap {
+  /** The two lanes, in name order. */
+  lanes: string[];
+  /** Where; `lines` are 1-based inclusive ranges in trunk's version (empty when it isn't about lines). */
+  files: { path: string; lines: { start: number; end: number }[] }[];
 }
 export interface Approval {
   lane: string;
@@ -321,6 +330,8 @@ export interface LandOutcome {
   push_error?: string | null;
   publish_pending?: boolean;
   issue?: IssueRef | null;
+  /** Add-only files (`[merge] union`) where both sides' lines were kept instead of conflicting (#197). */
+  union_merged?: string[];
 }
 export interface RemoteStatus {
   authority: "git" | "local";
@@ -348,6 +359,8 @@ export interface SyncOutcome {
   moved: boolean;
   has_conflict: boolean;
   trunk_commit_id: string;
+  /** Add-only files (`[merge] union`) where both sides' lines were kept instead of conflicting (#197). */
+  union_merged?: string[];
 }
 export interface Landing {
   change_id: string;
@@ -445,6 +458,16 @@ export interface RepoAccount {
   assigned: string | null;
   account: GitAccount | null;
   source: "repo" | "default" | "system";
+  /** Who the repo's commits are authored as right now, and where from
+   * (#179). Missing from older daemons. */
+  identity?: CommitIdentity;
+}
+export interface CommitIdentity {
+  name: string;
+  email: string;
+  source: "account" | "repo-config" | "global-config" | "system-config" | "command" | "fallback";
+  /** The account id, or the git config file the email came from. */
+  origin?: string;
 }
 export interface LoginStart {
   login_id: string;
@@ -856,7 +879,9 @@ export type NotifyKind =
   | "queue_failed"
   | "task_status"
   | "chat_reply"
-  | "chat_approval";
+  | "chat_approval"
+  | "trunk_red"
+  | "lanes_overlap";
 
 /** What a machine reported about itself (#134); its automatic labels come from this. */
 export interface DeviceInfo {
@@ -954,6 +979,65 @@ export interface NotifyKindSetting {
 export interface NotifyTarget {
   repo: string;
   lane: string | null;
+  /** Set for a red trunk: open Activity, where the revert is. */
+  tab?: "activity";
+}
+
+// ---------- red trunk (#166) ----------
+
+export type TrunkHealth = "green" | "red" | "pending" | "no_checks";
+export interface TrunkSuspect {
+  sha: string;
+  title: string;
+  pr?: number | null;
+  lane?: string | null;
+  change_id?: string | null;
+  health: TrunkHealth;
+}
+export interface TrunkAlert {
+  id: string;
+  repo: string;
+  repo_name: string;
+  remote: string;
+  trunk: string;
+  head: string;
+  failed_checks: string[];
+  /** Newest first. */
+  suspects: TrunkSuspect[];
+  culprit: string | null;
+  certain: boolean;
+  host: string;
+  at: number;
+  from?: string | null;
+}
+export interface RevertProposal {
+  sha: string;
+  label: string;
+  by: string;
+  reason?: string | null;
+  at: number;
+}
+export interface TrunkStatus {
+  repo: string;
+  remote: string | null;
+  trunk: string | null;
+  watching: boolean;
+  head: string | null;
+  health: TrunkHealth | null;
+  failed_checks: string[];
+  last_green: string | null;
+  alert: TrunkAlert | null;
+  proposals: RevertProposal[];
+  checked_at: number | null;
+  error: string | null;
+  new_alert: boolean;
+}
+export interface RevertOutcome {
+  lane: string;
+  reverted: TrunkSuspect;
+  landed: boolean;
+  publish?: PublishOutcome | null;
+  next?: string | null;
 }
 export interface UpdateInfo {
   version: string;
@@ -1374,6 +1458,8 @@ export const api = {
 
   publishStatus: (repo: string, fetch = false) => request<PublishStatus>(repo, "publish_status", { fetch }),
   publish: (repo: string, wait: boolean) => call<PublishOutcome>("publish", { repo, wait }),
+  trunkStatus: (repo: string, check = false) => call<TrunkStatus>("trunk_status", { repo, check }),
+  trunkRevert: (repo: string, target: string | null = null) => call<RevertOutcome>("trunk_revert", { repo, target }),
 
   issues: (repo: string, state: IssueState | null, label: string | null = null, milestone: string | null = null) =>
     request<Issue[]>(repo, "issue_list", { state, label, milestone }),

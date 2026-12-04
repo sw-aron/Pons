@@ -299,6 +299,20 @@ impl PonsRepo {
     /// (`pons/<lane>-<change>`), force-pushing over an older version of it.
     /// Never touches the remote's trunk.
     pub async fn publish_branch(&self, change_id: &str) -> Result<BranchPush> {
+        self.publish_batch_branch(change_id, None).await
+    }
+
+    /// Push a batch of unpublished landings, the oldest (`change_id`)
+    /// through `through`, to one PR branch: the branch is `through`'s commit,
+    /// so the pull request's diff is every landing in between. A batch of
+    /// one (`through` None or equal to `change_id`) is
+    /// [`publish_branch`](Self::publish_branch); a longer one goes to
+    /// `pons/batch-<first 8 of change id>`. Never touches the remote's trunk.
+    pub async fn publish_batch_branch(
+        &self,
+        change_id: &str,
+        through: Option<&str>,
+    ) -> Result<BranchPush> {
         self.require_pr_mode()?;
         let remote = self.remote().ok_or_else(|| {
             Error::Invalid(
@@ -316,8 +330,22 @@ impl PonsRepo {
                 first.intent.lines().next().unwrap_or("")
             )));
         }
-        let branch = pr_branch(&first.lane, &first.change_id);
-        let refspec = format!("{}:refs/heads/{branch}", first.commit_id);
+        let last = match through.filter(|t| *t != change_id) {
+            None => first,
+            Some(through) => status
+                .landings
+                .iter()
+                .find(|l| l.change_id == through)
+                .ok_or_else(|| {
+                    Error::Invalid(format!("{through} isn't waiting to be published"))
+                })?,
+        };
+        let branch = if last.change_id == first.change_id {
+            pr_branch(&first.lane, &first.change_id)
+        } else {
+            batch_branch(&first.change_id)
+        };
+        let refspec = format!("{}:refs/heads/{branch}", last.commit_id);
         let creds = self.credentials()?;
         self.check_push(creds.as_ref(), &remote)?;
         let out = pons_core::accounts::git_command(creds.as_ref())
@@ -336,11 +364,11 @@ impl PonsRepo {
                 stderr.trim()
             )));
         }
-        self.post_check_runs_after_push(&first.commit_id);
+        self.post_check_runs_after_push(&last.commit_id);
         Ok(BranchPush {
             remote,
             branch,
-            commit_id: first.commit_id.clone(),
+            commit_id: last.commit_id.clone(),
         })
     }
 
@@ -402,6 +430,45 @@ pub fn pr_branch(lane: &str, change_id: &str) -> String {
     format!("pons/{lane}-{short}")
 }
 
+/// The PR head branch for a batch of landings (#165), named after the
+/// oldest: `pons/batch-<first 8 of its change id>`.
+pub(crate) fn batch_branch(change_id: &str) -> String {
+    let short: String = change_id.chars().take(8).collect();
+    format!("pons/batch-{short}")
+}
+
+/// Every value of a trailer in any trailer paragraph of a commit message (a
+/// paragraph whose lines all look like `Key: value`), in order. A batch's
+/// squash commit (#165) has one trailer paragraph per landing; prose that
+/// merely mentions `Pons-Change: x` inside a sentence doesn't count.
+pub(crate) fn trailer_values(message: &str, key: &str) -> Vec<String> {
+    let is_trailer = |line: &str| {
+        line.split_once(": ").is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+    };
+    let mut values = Vec::new();
+    for paragraph in message.split("\n\n") {
+        let lines: Vec<&str> = paragraph
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() || !lines.iter().all(|l| is_trailer(l)) {
+            continue;
+        }
+        for line in lines {
+            if let Some((k, v)) = line.split_once(": ")
+                && k == key
+                && !values.iter().any(|x: &String| x == v.trim())
+            {
+                values.push(v.trim().to_owned());
+            }
+        }
+    }
+    values
+}
+
 /// The value of a trailer in a commit message's last paragraph.
 pub(crate) fn trailer(message: &str, key: &str) -> Option<String> {
     let last = message.trim_end().rsplit("\n\n").next().unwrap_or("");
@@ -431,5 +498,219 @@ mod tests {
         assert_eq!(trailer(msg, "Pons-Change").as_deref(), Some("abc"));
         assert_eq!(trailer(msg, "Pons-Actor"), None);
         assert_eq!(trailer("Pons-Change: x\n\nbody", "Pons-Change"), None);
+    }
+
+    #[test]
+    fn every_trailer_paragraph_counts_for_batches() {
+        let msg = "A; B (#9)\n\n2 landings, published together:\n\n1. A\n2. B\n\n1. A\n\n\
+                   Pons-Change: aaa\nPons-Lane: a\n\n2. B\n\nCloses #4\n\n\
+                   Pons-Change: bbb\nPons-Lane: b\n";
+        assert_eq!(trailer_values(msg, "Pons-Change"), ["aaa", "bbb"]);
+        assert_eq!(trailer_values(msg, "Pons-Lane"), ["a", "b"]);
+        // Prose mentioning a trailer isn't one.
+        assert!(trailer_values("Fix\n\nsee Pons-Change: x in the log", "Pons-Change").is_empty());
+        assert_eq!(
+            trailer_values("Fix\n\nPons-Change: x\nPons-Change: x", "Pons-Change"),
+            ["x"]
+        );
+        assert_eq!(batch_branch("kxyzabcdefgh"), "pons/batch-kxyzabcd");
+    }
+
+    mod batches {
+        //! #165: several landings published as one pull request come back
+        //! from the squash merge as one commit that every one of them adopts.
+
+        use std::path::Path;
+        use std::process::Command;
+
+        use pons_core::config::LandVia;
+        use pons_core::{Actor, Provenance};
+
+        use crate::PonsRepo;
+
+        fn git(dir: &Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+
+        async fn fixture() -> (tempfile::TempDir, PonsRepo) {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("repo");
+            std::fs::create_dir(&root).unwrap();
+            git(&root, &["init", "--quiet", "-b", "main"]);
+            std::fs::write(root.join("app.txt"), "one\n").unwrap();
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "--quiet", "-m", "initial"]);
+            let origin = tmp.path().join("origin.git");
+            let origin = origin.to_str().unwrap();
+            git(
+                tmp.path(),
+                &["init", "--quiet", "--bare", "-b", "main", origin],
+            );
+            git(&root, &["remote", "add", "origin", origin]);
+            git(&root, &["push", "--quiet", "-u", "origin", "main"]);
+            let mut repo = PonsRepo::init(&root).await.unwrap();
+            repo.set_lanes_dir(&tmp.path().join("lanes")).unwrap();
+            repo.set_authority_with(None, None, Some(LandVia::Pr))
+                .await
+                .unwrap();
+            (tmp, repo)
+        }
+
+        async fn land(repo: &PonsRepo, lane: &str) -> String {
+            let me = Provenance {
+                actor: Actor::agent("claude", Some("claude-opus-5-5".into())),
+                thread: None,
+            };
+            let view = repo
+                .lane_new(lane, &format!("add {lane}"), me)
+                .await
+                .unwrap();
+            std::fs::write(Path::new(&view.lane.path).join(format!("{lane}.txt")), lane).unwrap();
+            repo.land(lane).await.unwrap().change_id
+        }
+
+        /// GitHub's "squash and merge" of `branch` onto main.
+        fn squash_merge(origin: &Path, branch: &str, message: &str) -> String {
+            let tree = git(origin, &["rev-parse", &format!("{branch}^{{tree}}")]);
+            let squash = git(origin, &["commit-tree", &tree, "-p", "main", "-m", message]);
+            git(origin, &["update-ref", "refs/heads/main", &squash]);
+            squash
+        }
+
+        /// The landings' messages, the way `pons publish` writes a batch.
+        async fn batch_message(repo: &PonsRepo, n: usize) -> String {
+            let status = repo.publish_status(false).await.unwrap();
+            let mut message = String::from("Batch (#5)\n\n");
+            for (i, l) in status.landings.iter().take(n).enumerate() {
+                message.push_str(&format!("{}. {}\n\n", i + 1, l.message.trim()));
+            }
+            message
+        }
+
+        #[tokio::test]
+        async fn a_squashed_batch_is_adopted_by_every_landing() {
+            let (tmp, repo) = fixture().await;
+            let origin = tmp.path().join("origin.git");
+            let root = tmp.path().join("repo");
+            let a = land(&repo, "a").await;
+            let b = land(&repo, "b").await;
+            let c = land(&repo, "c").await;
+            let later = land(&repo, "d").await;
+
+            let pushed = repo.publish_batch_branch(&a, Some(&c)).await.unwrap();
+            assert_eq!(pushed.branch, super::super::batch_branch(&a));
+            let status = repo.publish_status(false).await.unwrap();
+            assert_eq!(
+                pushed.commit_id, status.landings[2].commit_id,
+                "the branch ends at c"
+            );
+            // Only the oldest landing starts a batch.
+            assert!(repo.publish_batch_branch(&b, Some(&c)).await.is_err());
+
+            let message = batch_message(&repo, 3).await;
+            let squash = squash_merge(&origin, &pushed.branch, &message);
+            let fetched = repo.fetch().await.unwrap();
+            let adopted: Vec<&str> = fetched
+                .adopted
+                .iter()
+                .map(|m| m.change_id.as_str())
+                .collect();
+            assert_eq!(adopted, [a.as_str(), b.as_str(), c.as_str()], "{fetched:?}");
+            assert!(fetched.adopted.iter().all(|m| m.commit_id == squash));
+            assert_eq!(fetched.rebased, 1, "only d is rebased");
+
+            // Trunk: the squash commit, then d. No empty duplicates of a-c.
+            assert_eq!(git(&root, &["rev-parse", "main^"]), squash);
+            assert_eq!(
+                git(&root, &["rev-list", "--count", "origin/main..main"]),
+                "1"
+            );
+            let status = repo.publish_status(false).await.unwrap();
+            assert_eq!(status.landings.len(), 1);
+            assert_eq!(status.landings[0].change_id, later);
+            assert_eq!(
+                git(&root, &["diff", "--name-only", "main^", "main"]),
+                "d.txt",
+                "d's commit has only d's change"
+            );
+
+            // Every landing keeps its provenance, pointing at the squash commit.
+            let log = repo.log(10).await.unwrap();
+            for change in [&a, &b, &c] {
+                let entry = log.iter().find(|l| &l.landing.change_id == change).unwrap();
+                assert_eq!(entry.landing.commit_id, squash);
+                assert_eq!(entry.published, Some(true));
+            }
+        }
+
+        #[tokio::test]
+        async fn a_batch_squashed_without_trailers_is_matched_by_tree() {
+            let (tmp, repo) = fixture().await;
+            let origin = tmp.path().join("origin.git");
+            let root = tmp.path().join("repo");
+            let a = land(&repo, "a").await;
+            let b = land(&repo, "b").await;
+            let pushed = repo.publish_batch_branch(&a, Some(&b)).await.unwrap();
+            // Someone rewrote the message on GitHub.
+            let squash = squash_merge(&origin, &pushed.branch, "a and b (#6)");
+            let fetched = repo.fetch().await.unwrap();
+            assert_eq!(fetched.adopted.len(), 2, "{fetched:?}");
+            assert_eq!(fetched.rebased, 0);
+            assert_eq!(git(&root, &["rev-parse", "main"]), squash);
+            assert!(
+                repo.publish_status(false)
+                    .await
+                    .unwrap()
+                    .landings
+                    .is_empty()
+            );
+        }
+
+        #[tokio::test]
+        async fn another_clone_records_each_landing_of_a_batch() {
+            let (tmp, repo) = fixture().await;
+            let origin = tmp.path().join("origin.git");
+            let a = land(&repo, "a").await;
+            let b = land(&repo, "b").await;
+            let pushed = repo.publish_batch_branch(&a, Some(&b)).await.unwrap();
+            let message = batch_message(&repo, 2).await;
+            let squash = squash_merge(&origin, &pushed.branch, &message);
+
+            let other = tmp.path().join("other");
+            git(
+                tmp.path(),
+                &[
+                    "clone",
+                    "--quiet",
+                    origin.to_str().unwrap(),
+                    other.to_str().unwrap(),
+                ],
+            );
+            git(&other, &["reset", "--quiet", "--hard", "HEAD^"]);
+            let mut other_repo = PonsRepo::init(&other).await.unwrap();
+            other_repo
+                .set_lanes_dir(&tmp.path().join("other-lanes"))
+                .unwrap();
+            other_repo.fetch().await.unwrap();
+            let log = other_repo.log(10).await.unwrap();
+            for change in [&a, &b] {
+                let entry = log.iter().find(|l| &l.landing.change_id == change);
+                assert_eq!(
+                    entry.map(|e| e.landing.commit_id.as_str()),
+                    Some(squash.as_str())
+                );
+            }
+        }
     }
 }

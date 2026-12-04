@@ -707,6 +707,7 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_why",
     "pons_ask",
     "pons_review",
+    "pons_overlaps",
     "pons_files",
     "pons_checkpoints",
     "pons_agents",
@@ -743,6 +744,9 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_chat_run_output",
     "pons_tasks",
     "pons_task_status",
+    // Red trunk (#166). A check may raise an alert, which only tells people.
+    "pons_trunk_status",
+    "pons_trunk_alerts",
 ];
 
 /// Pons MCP tools that only change lanes (their files, notes, scope,
@@ -756,6 +760,7 @@ pub const PONS_LANE_TOOLS: &[&str] = &[
     "pons_sync",
     "pons_undo",
     "pons_test",
+    "pons_conflicts",
     "pons_agent_start",
     "pons_agent_stop",
     "pons_agent_queue",
@@ -768,6 +773,9 @@ pub const PONS_LANE_TOOLS: &[&str] = &[
     "pons_task_split",
     "pons_task_retry",
     "pons_task_step",
+    // Proposing a revert of a red trunk's culprit (#166) only records it
+    // for the owner; reverting is theirs (pons_trunk_revert, below).
+    "pons_trunk_propose_revert",
 ];
 
 /// Pons MCP tools the main chat (not agents) may use without asking: its
@@ -797,6 +805,8 @@ pub const PONS_NEVER: &[&str] = &[
     // `!` commands are the person's own (#147).
     "pons_chat_run",
     "pons_chat_run_stop",
+    // Reverting trunk is the owner's decision (#166).
+    "pons_trunk_revert",
 ];
 
 /// Pons MCP tools the main chat may use without asking during a queued

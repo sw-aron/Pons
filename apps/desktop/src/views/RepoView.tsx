@@ -13,7 +13,7 @@ import { ActivityTab, type ActivitySection } from "./ActivityTab";
 import { RunningPreviews } from "./PreviewPanel";
 import { ChatTab } from "./ChatTab";
 import { DeployEditor, ExitBar, openDeployEditor, queueExit } from "./QueueExit";
-import { openContextMenu, openMenuAt, openMenuBelow } from "../contextMenu";
+import { openContextMenu, openMenuBelow } from "../contextMenu";
 import { accountMenu, confirmForgetRepo, repoMenu, useCollapsed } from "../menus";
 
 export type RepoTab = "chat" | "issues" | "files" | "activity";
@@ -64,7 +64,6 @@ export function RepoView(props: {
   return (
     <>
       <TopBar title={name} tip={repo} onContextMenu={(e) => {
-        const { clientX: x, clientY: y } = e;
         openContextMenu(e, repoMenu({
           repo,
           repos: props.repos,
@@ -75,12 +74,15 @@ export function RepoView(props: {
             if (err) action.setError(err);
           }),
           deploy: () => openDeployEditor(repo),
-          gitAccount: () => void Promise.all([api.accounts(), api.repoAccount(repo)]).then(([list, current]) =>
-            openMenuAt(x, y, accountMenu({
+          gitAccount: () => Promise.all([api.accounts(), api.repoAccount(repo)]).then(([list, current]) =>
+            accountMenu({
               list,
               current,
-              pick: (account) => void api.repoAccountUse(repo, account).then(() => remoteChanged(repo)),
-            }))),
+              pick: (account) => void action.run("account", async () => {
+                await api.repoAccountUse(repo, account);
+                remoteChanged(repo);
+              }),
+            })),
         }));
       }}>
         <div className="tabs">
@@ -148,11 +150,11 @@ function RemoteControls({ repo }: { repo: string }) {
         ? { label: "Let Pons own trunk…", onSelect: () => void flip(), title: `Now ${s.remote} is the source of truth` }
         : { label: `Let ${s.remote} own trunk…`, onSelect: () => void flip(), title: "Now Pons is the source of truth" },
       ...(account.data ? [{
-        label: `Git account: ${who} ▸`,
+        label: `Git account: ${who}`,
         title: "Which account commits, pushes and opens pull requests here",
-        onSelect: () => void action.run("accounts", async () => {
+        submenu: async () => {
           const list = await api.accounts();
-          openMenuBelow(el, accountMenu({
+          return accountMenu({
             list,
             current: account.data!,
             pick: (picked) => void action.run("use", async () => {
@@ -160,8 +162,8 @@ function RemoteControls({ repo }: { repo: string }) {
               void account.reload();
               remoteChanged(repo);
             }),
-          }));
-        }),
+          });
+        },
       }] : []),
     ]);
   return (

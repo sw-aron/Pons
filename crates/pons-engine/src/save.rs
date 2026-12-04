@@ -171,6 +171,7 @@ impl PonsRepo {
         lane: &str,
         intent: &str,
     ) -> Result<String> {
+        self.refresh_identity(false)?;
         let (name, email) = {
             let settings = self.settings.borrow();
             (

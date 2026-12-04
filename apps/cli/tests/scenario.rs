@@ -1259,9 +1259,10 @@ fn sets_pull_requests_and_remote_roles() {
         "gh wasn't asked to do anything"
     );
 
-    // 8. Publish the PR-mode landings, oldest first; the squash merges come
+    // 8. Publish the PR-mode landings, oldest first, one pull request each
+    //    (`--batch 1`; by default they'd share one); the squash merges come
     //    back on fetch and replace the local landings, keeping provenance.
-    let published = world.json_as(&web, &["publish"], &gh_env);
+    let published = world.json_as(&web, &["publish", "--batch", "1"], &gh_env);
     assert_eq!(published["merged"], 2, "{published}");
     assert_eq!(published["done"], true, "{published}");
     let body = std::fs::read_to_string(world.at("gh/pr-2.body")).unwrap();

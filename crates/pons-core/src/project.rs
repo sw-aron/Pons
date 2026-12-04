@@ -24,6 +24,8 @@
 //! [secrets]
 //! allow = ["tests/fixtures/**"]   # never flag secrets added under these paths
 //! needs = ["STRIPE_KEY"]          # brokered secrets the checks get injected
+//! [merge]
+//! union = ["CHANGELOG.md", "docs/decisions/**"]   # add-only files: keep both sides
 //! [fix]                   # optional: defaults for `pons test --fix`
 //! agent = "claude"
 //! max_attempts = 1
@@ -57,6 +59,89 @@ pub struct ProjectConfig {
     /// Lane previews: the dev server `pons preview start` runs in a lane.
     #[serde(default)]
     pub preview: PreviewPolicy,
+    /// How landing merges files that conflict (#197).
+    #[serde(default)]
+    pub merge: MergePolicy,
+}
+
+/// `[merge]`: how a lane's change is merged onto trunk when both changed
+/// the same lines (#197).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergePolicy {
+    /// Add-only files (path globs, see [`crate::scope`]): changelogs,
+    /// decision logs, index lists. When both sides add lines at the same
+    /// spot, keep both (trunk's first, then the lane's) instead of
+    /// conflicting, like git's `merge=union`. `.gitattributes` entries with
+    /// `merge=union` count too (see [`gitattributes_union`]).
+    #[serde(default)]
+    pub union: Vec<String>,
+}
+
+impl MergePolicy {
+    /// The normalized union globs, plus any from `.gitattributes` text.
+    pub fn union_globs(&self, gitattributes: Option<&str>) -> Vec<String> {
+        let mut globs: Vec<String> = self
+            .union
+            .iter()
+            .filter_map(|g| crate::scope::normalize_glob(g).ok())
+            .collect();
+        if let Some(text) = gitattributes {
+            for glob in gitattributes_union(text) {
+                if !globs.contains(&glob) {
+                    globs.push(glob);
+                }
+            }
+        }
+        globs
+    }
+}
+
+/// The patterns in a `.gitattributes` file that set `merge=union`, as
+/// normalized globs. A pattern without a `/` matches the name in any
+/// folder (`CHANGELOG.md` becomes `**/CHANGELOG.md`); one with a `/` is
+/// relative to the root. Later lines that unset the attribute (`-merge`,
+/// `!merge`, another `merge=` value) remove an identical pattern again.
+pub fn gitattributes_union(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(pattern) = parts.next() else {
+            continue;
+        };
+        // Quoted patterns and macros are rare here; leave them to git.
+        if pattern.starts_with('"') || pattern.starts_with('[') {
+            continue;
+        }
+        let mut union = None;
+        for attr in parts {
+            if attr == "merge=union" {
+                union = Some(true);
+            } else if attr == "-merge" || attr == "!merge" || attr.starts_with("merge=") {
+                union = Some(false);
+            }
+        }
+        let Some(union) = union else {
+            continue;
+        };
+        let glob = if pattern.trim_end_matches('/').contains('/') {
+            pattern.to_owned()
+        } else {
+            format!("**/{pattern}")
+        };
+        let Ok(glob) = crate::scope::normalize_glob(&glob) else {
+            continue;
+        };
+        out.retain(|g| *g != glob);
+        if union {
+            out.push(glob);
+        }
+    }
+    out
 }
 
 /// `[preview]`: how to run a lane's dev server (`pons preview start`). Read
@@ -224,6 +309,10 @@ impl ProjectConfig {
             crate::scope::normalize_glob(path)
                 .map_err(|e| ProjectConfigError(format!("{PROJECT_FILE}: [protect] {e}")))?;
         }
+        for path in &self.merge.union {
+            crate::scope::normalize_glob(path)
+                .map_err(|e| ProjectConfigError(format!("{PROJECT_FILE}: [merge] union: {e}")))?;
+        }
         let mut seen = std::collections::HashSet::new();
         for check in &self.checks {
             if check.name.trim().is_empty() {
@@ -321,6 +410,34 @@ mod tests {
             vec!["pons.toml", ".github/ci.yml", "migrations/1.sql"]
         );
         assert!(ProjectConfig::parse("[protect]\npaths = [\"../x\"]").is_err());
+    }
+
+    #[test]
+    fn union_merge_globs() {
+        let config =
+            ProjectConfig::parse("[merge]\nunion = [\"CHANGELOG.md\", \"docs/log/\"]\n").unwrap();
+        let attrs = "# comment\n\
+                     *.md text\n\
+                     whatsnew.ts merge=union\n\
+                     /apps/index.ts merge=union\n\
+                     docs/x.md merge=union\n\
+                     docs/x.md -merge\n";
+        assert_eq!(
+            config.merge.union_globs(Some(attrs)),
+            vec![
+                "CHANGELOG.md",
+                "docs/log/**",
+                "**/whatsnew.ts",
+                "apps/index.ts"
+            ]
+        );
+        assert!(crate::scope::glob_matches("**/whatsnew.ts", "whatsnew.ts"));
+        assert!(crate::scope::glob_matches(
+            "**/whatsnew.ts",
+            "a/b/whatsnew.ts"
+        ));
+        assert!(ProjectConfig::parse("[merge]\nunion = [\"../x\"]").is_err());
+        assert!(ProjectConfig::parse("[merge]\nours = [\"x\"]").is_err());
     }
 
     #[test]

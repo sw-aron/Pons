@@ -9,14 +9,18 @@
 // Where the host takes attachments (the main chat), the composer's photo
 // button attaches pictures and puts an `[Image #n]` token at the cursor
 // (#156), kept in step with the chips like on the desktop. Sent messages
-// show their tokens in the accent color with the attachments' names below.
+// show their tokens in the accent color with the attachments below: photos
+// as thumbnails read back from the Mac (#199, `chatAttachment` by message id
+// and index; small JPEGs, cached for the session), tap one for full size;
+// other files by name.
 //
 // A person's message no turn has yet (queued, or sent mid-turn and waiting
 // for the turn's next step, L103) can be taken back where the host allows it
 // (the main chat, #183): Edit and Unsend under its bubble, or long-press it.
-// Edit puts its text and photos back in the composer. Photos come back from
-// this phone's memory of what it sent; the host doesn't hand stored files to
-// other devices, so a message sent elsewhere comes back as text only.
+// Edit puts its text and attachments back in the composer, read back from
+// the Mac (#199), whichever device sent them. One that can't be read back,
+// or is too big to send from the phone, is left out (after asking) and its
+// token removed.
 import {
   waitingMessages,
   askQuestions,
@@ -31,7 +35,9 @@ import {
   type ApprovalStatus,
   type AttachmentInput,
   type ChatApproval,
+  renumberAttachmentTokens,
   type ChatAttachment,
+  type ChatAttachmentData,
   type ChatEntry,
   type ChatQueued,
   type ChatStatus,
@@ -40,7 +46,7 @@ import {
 } from "@pons/client";
 import * as ImagePicker from "expo-image-picker";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ActivityIndicator, FlatList, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
+import { ActivityIndicator, FlatList, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { choose, confirm } from "../lib/confirm";
 import { mono, space, useTheme } from "../lib/theme";
@@ -477,11 +483,14 @@ export interface ChatViewProps {
   /** null: may send. Otherwise why not (shown instead of the composer). */
   cantSend: string | null;
   canAnswer: boolean;
-  /** Resolves to the sent message's id where known (to put its photos back on Edit). */
+  /** Resolves to the sent message's id where known. */
   onSend(text: string, attachments: AttachmentInput[]): Promise<number | void>;
   /** Take back a message no turn has yet (#183); unset where the host can't. */
   onUnsend?(id: number): Promise<ChatQueued>;
-  /** Names this chat, to remember the photos sent from here for Edit. */
+  /** Read back a stored attachment (#199): a thumbnail, or `full` the
+   * stored file. Unset: attachments show by name and Edit can't restore them. */
+  onAttachment?(message: number, index: number, opts?: { full?: boolean }): Promise<ChatAttachmentData>;
+  /** Names this chat (host, repo), to key its cached thumbnails. */
   chatKey?: string;
   /** Show the photo button (the host takes attachments in this chat). */
   canAttach?: boolean;
@@ -517,15 +526,78 @@ interface Picked extends AttachmentInput {
   uri: string;
 }
 
-/** Photos sent from this phone, by `chatKey:id`, so Edit can put them back
- * (the host keeps them, but doesn't hand files to other devices). Only the
- * last few: only a message no turn has yet can be edited. */
-const sentFiles = new Map<string, Picked[]>();
-const SENT_FILES_KEPT = 12;
-function rememberSent(key: string, files: Picked[]) {
-  if (!files.length) return;
-  sentFiles.set(key, files);
-  while (sentFiles.size > SENT_FILES_KEPT) sentFiles.delete(sentFiles.keys().next().value!);
+/** Thumbnails read back from the Mac (#199), as `data:` URLs by
+ * `chatKey:message:index`, so scrolling and refreshes don't fetch them again.
+ * A failed fetch is forgotten, to retry on the next render. */
+const thumbs = new Map<string, Promise<string>>();
+const THUMBS_KEPT = 200;
+function thumbFor(key: string, load: () => Promise<ChatAttachmentData>): Promise<string> {
+  let hit = thumbs.get(key);
+  if (!hit) {
+    hit = load().then((d) => `data:${d.mime};base64,${d.data}`);
+    hit.catch(() => thumbs.delete(key));
+    thumbs.set(key, hit);
+    while (thumbs.size > THUMBS_KEPT) thumbs.delete(thumbs.keys().next().value!);
+  }
+  return hit;
+}
+const isImage = (mime: string) => /^image\/(png|jpeg|gif|webp)$/.test(mime);
+
+/** A stored photo in a sent message: its thumbnail, tap for full size. */
+function AttachmentThumb(props: { cacheKey: string; n: number; name: string; load: () => Promise<ChatAttachmentData>; onOpen(uri: string | null): void }) {
+  const t = useTheme();
+  const [uri, setUri] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let live = true;
+    thumbFor(props.cacheKey, props.load).then(
+      (u) => { if (live) setUri(u); },
+      () => { if (live) setFailed(true); },
+    );
+    return () => { live = false; };
+  }, [props.cacheKey]);
+  return (
+    <Pressable onPress={() => props.onOpen(uri)} accessibilityRole="imagebutton" accessibilityLabel={`Image ${props.n}: ${props.name}. Tap for full size`}
+      style={[s.photo, { borderColor: t.border, backgroundColor: t.raised }]}>
+      {uri ? <Image source={{ uri }} style={s.photoImg} resizeMode="cover" />
+        : failed ? <Text numberOfLines={3} style={[s.meta, { color: t.text3, padding: 4 }]}>{props.name}</Text>
+        : <ActivityIndicator size="small" color={t.text3} />}
+      <Text style={[s.photoNum, { color: "#fff" }]}>#{props.n}</Text>
+    </Pressable>
+  );
+}
+
+/** Full size (#199): the thumbnail at once, the stored image when it arrives. */
+function PhotoViewer(props: { photo: { name: string; thumb: string | null; load: () => Promise<ChatAttachmentData> } | null; onClose(): void }) {
+  const [full, setFull] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const insets = useSafeAreaInsets();
+  const photo = props.photo;
+  useEffect(() => {
+    setFull(null);
+    setError(null);
+    if (!photo) return;
+    let live = true;
+    photo.load().then(
+      (d) => { if (live) setFull(`data:${d.mime};base64,${d.data}`); },
+      (e) => { if (live) setError(e instanceof Error ? e.message : String(e)); },
+    );
+    return () => { live = false; };
+  }, [photo]);
+  const uri = full ?? photo?.thumb ?? null;
+  return (
+    <Modal visible={!!photo} transparent animationType="fade" onRequestClose={props.onClose} supportedOrientations={["portrait", "landscape"]}>
+      <Pressable onPress={props.onClose} accessibilityRole="button" accessibilityLabel="Close" style={s.viewer}>
+        {uri ? <Image source={{ uri }} style={s.viewerImg} resizeMode="contain" /> : null}
+        <View style={[s.viewerBar, { paddingTop: insets.top + space.sm }]}>
+          <Text numberOfLines={1} style={{ color: "#fff", fontSize: 14, flex: 1 }}>{photo?.name}</Text>
+          {!full && !error && <ActivityIndicator size="small" color="#fff" />}
+          <Text style={{ color: "#fff", fontSize: 14, fontWeight: "600" }}>Done</Text>
+        </View>
+        {error && <Text style={[s.viewerError, { paddingBottom: insets.bottom + space.md }]}>{error}</Text>}
+      </Pressable>
+    </Modal>
+  );
 }
 
 export function ChatView(p: ChatViewProps) {
@@ -672,8 +744,7 @@ export function ChatView(p: ChatViewProps) {
         if (files.length) throw new Error("Attachments can't go with a ! command.");
         await p.onRun!(command);
       } else {
-        const id = await p.onSend(body, files.map(({ name, mime, data }) => ({ name, mime, data })));
-        if (typeof id === "number") rememberSent(`${p.chatKey ?? ""}:${id}`, files);
+        await p.onSend(body, files.map(({ name, mime, data }) => ({ name, mime, data })));
       }
       putText("", []);
       atBottom.current = true;
@@ -684,14 +755,29 @@ export function ChatView(p: ChatViewProps) {
     }
   };
 
+  // Read a message's attachments back from the Mac for Edit (#199), as
+  // composer files, within what the phone can send in one message. `keep[i]`
+  // says whether attachment i came back.
+  const readBack = async (id: number, attachments: ChatAttachment[]) => {
+    const got = await Promise.all(
+      attachments.map((_, i) => (p.onAttachment ? p.onAttachment(id, i, { full: true }).catch(() => null) : Promise.resolve(null))),
+    );
+    let room = MAX_DATA_CHARS;
+    const files: Picked[] = [];
+    const keep = got.map((d, i) => {
+      if (!d || d.data.length > room) return false;
+      room -= d.data.length;
+      files.push({ key: `${id}-${i}-${Date.now()}`, name: d.name, mime: d.stored_mime, data: d.data, uri: `data:${d.stored_mime};base64,${d.data}` });
+      return true;
+    });
+    return { files, keep };
+  };
+
   // Edit or Unsend a message no turn has yet (#183, L103). Edit asks before
-  // replacing a draft, and before dropping photos it can't put back.
+  // replacing a draft, and before dropping attachments it can't put back.
   const [takingBack, setTakingBack] = useState<number | null>(null);
   const takeBack = async (id: number, edit: boolean, attachments: ChatAttachment[]) => {
     if (!p.onUnsend || p.cantSend || takingBack !== null) return;
-    const cacheKey = `${p.chatKey ?? ""}:${id}`;
-    const kept = sentFiles.get(cacheKey);
-    const filesBack = kept && kept.length === attachments.length ? kept : null;
     if (edit) {
       const { text: cur, files: curFiles } = latest.current;
       if ((cur.trim() || curFiles.length) && !(await confirm(
@@ -699,24 +785,25 @@ export function ChatView(p: ChatViewProps) {
         "Edit puts this message in the composer instead of what you're writing.",
         "Replace",
       ))) return;
-      if (attachments.length && !filesBack && !(await confirm(
-        "Edit the text only?",
-        `Its ${attachments.length === 1 ? "attachment isn't" : `${attachments.length} attachments aren't`} available on this phone. Attach ${attachments.length === 1 ? "it" : "them"} again if you still want ${attachments.length === 1 ? "it" : "them"}.`,
-        "Edit text",
-      ))) return;
     }
     setTakingBack(id);
     setSendError(null);
     try {
+      // Read the files back first: the host keeps them after unsending, but
+      // asking now lets the person keep the message if some won't come back.
+      const back = edit && attachments.length ? await readBack(id, attachments) : { files: [], keep: [] as boolean[] };
+      const missing = back.keep.filter((k) => !k).length;
+      if (missing && !(await confirm(
+        back.files.length ? `Edit without ${missing === 1 ? "one attachment" : `${missing} attachments`}?` : "Edit the text only?",
+        `${missing === 1 ? "One attachment" : `${missing} attachments`} couldn't be read back from your Mac, or ${missing === 1 ? "is" : "are"} too big to send from the phone. Attach ${missing === 1 ? "it" : "them"} again if you still want ${missing === 1 ? "it" : "them"}.`,
+        "Edit",
+      ))) return;
       const message = await p.onUnsend(id);
-      sentFiles.delete(cacheKey);
       if (edit) {
-        let body = message.text;
-        // Tokens of attachments that didn't come back would point at nothing.
-        if (!filesBack && attachments.length) {
-          body = splitAttachmentTokens(body).map((part) => (typeof part === "string" ? part : "")).join("").replace(/ {2,}/g, " ").trim();
-        }
-        putText(body, filesBack ?? [], body.length);
+        // Tokens of attachments that didn't come back would point at nothing;
+        // the rest are renumbered by their new place.
+        const body = missing ? renumberAttachmentTokens(message.text, attachments, back.keep).replace(/ {2,}/g, " ").trim() : message.text;
+        putText(body, back.files, body.length);
         input.current?.focus();
       }
     } catch (e) {
@@ -725,6 +812,7 @@ export function ChatView(p: ChatViewProps) {
       setTakingBack(null);
     }
   };
+  const [viewing, setViewing] = useState<{ name: string; thumb: string | null; load: () => Promise<ChatAttachmentData> } | null>(null);
   const ask = async (id: number, attachments: ChatAttachment[]) => {
     const picked = await choose(
       "Queued message",
@@ -794,11 +882,25 @@ export function ChatView(p: ChatViewProps) {
                   )}
                 </Text>
               )}
-              {item.attachments.map((a, i) => (
-                <Text key={a.path} numberOfLines={1} style={[s.meta, { color: t.text2 }]}>
-                  #{i + 1} {a.name}
-                </Text>
-              ))}
+              {p.onAttachment && item.attachments.some((a) => isImage(a.mime)) && (
+                <View style={s.photos}>
+                  {item.attachments.map((a, i) => {
+                    if (!isImage(a.mime)) return null;
+                    const load = () => p.onAttachment!(id, i);
+                    return (
+                      <AttachmentThumb key={a.path} cacheKey={`${p.chatKey ?? ""}:${id}:${i}`} n={i + 1} name={a.name} load={load}
+                        onOpen={(thumb) => setViewing({ name: a.name, thumb, load: () => p.onAttachment!(id, i, { full: true }) })} />
+                    );
+                  })}
+                </View>
+              )}
+              {item.attachments.map((a, i) =>
+                p.onAttachment && isImage(a.mime) ? null : (
+                  <Text key={a.path} numberOfLines={1} style={[s.meta, { color: t.text2 }]}>
+                    #{i + 1} {a.name}
+                  </Text>
+                ),
+              )}
             </Pressable>
             {(canTake || starting.has(id) || queuedIds.has(id)) && (
               <View style={s.userActions}>
@@ -934,7 +1036,8 @@ export function ChatView(p: ChatViewProps) {
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.chips} keyboardShouldPersistTaps="handled">
               {files.map((f, i) => (
                 <View key={f.key} style={[s.chip, { borderColor: t.border, backgroundColor: t.raised }]}>
-                  <Image source={{ uri: f.uri }} style={s.thumb} />
+                  {isImage(f.mime) ? <Image source={{ uri: f.uri }} style={s.thumb} />
+                    : <Text numberOfLines={1} style={[s.meta, { color: t.text2, maxWidth: 120 }]}>{f.name}</Text>}
                   <Text style={[s.meta, { color: t.text2 }]}>#{i + 1}</Text>
                   <Pressable onPress={() => removeFile(f.key)} hitSlop={8} accessibilityLabel={`Remove image ${i + 1}`}>
                     <Text style={[s.meta, { color: t.text3 }]}>✕</Text>
@@ -991,6 +1094,7 @@ export function ChatView(p: ChatViewProps) {
           </>
         )}
       </View>
+      <PhotoViewer photo={viewing} onClose={() => setViewing(null)} />
     </KeyboardAvoidingView>
   );
 }
@@ -1041,5 +1145,13 @@ const s = StyleSheet.create({
   chips: { gap: space.xs, paddingVertical: 2 },
   chip: { flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, paddingLeft: 3, paddingRight: 8, height: 30 },
   thumb: { width: 24, height: 24, borderRadius: 5 },
+  photos: { flexDirection: "row", flexWrap: "wrap", gap: space.xs, marginTop: 4 },
+  photo: { width: 96, height: 96, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, overflow: "hidden", alignItems: "center", justifyContent: "center" },
+  photoImg: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0 },
+  photoNum: { position: "absolute", left: 5, bottom: 3, fontSize: 11, fontWeight: "700", textShadowColor: "rgba(0,0,0,0.6)", textShadowRadius: 3 },
+  viewer: { flex: 1, backgroundColor: "rgba(0,0,0,0.94)", justifyContent: "center" },
+  viewerImg: { width: "100%", height: "100%" },
+  viewerBar: { position: "absolute", top: 0, left: 0, right: 0, flexDirection: "row", alignItems: "center", gap: space.md, paddingHorizontal: space.lg, paddingBottom: space.sm },
+  viewerError: { position: "absolute", bottom: 0, left: 0, right: 0, color: "#fca5a5", fontSize: 13, textAlign: "center", paddingHorizontal: space.lg },
   input: { flex: 1, minHeight: 42, maxHeight: 140, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: 11, paddingBottom: 11, fontSize: 15 },
 });

@@ -226,6 +226,22 @@ pub struct ChatUnsendArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatAttachmentArgs {
+    /// The message's id: the seq of its user entry in pons_chat_log.
+    pub message: u64,
+    /// Which attachment of the message, counting from 0. Defaults to 0.
+    #[serde(default)]
+    pub index: usize,
+    /// true: the stored file (any type). Default: an image as a small thumbnail.
+    #[serde(default)]
+    pub full: bool,
+    /// The thumbnail's longest edge in pixels (default 320, at most 1600).
+    pub max: Option<u32>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatApprovalsArgs {
     /// true also lists recently answered, expired and cancelled approvals.
     pub all: Option<bool>,
@@ -554,7 +570,7 @@ pub struct AgentConfigUnsetArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NotifySetArgs {
     /// agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, task_status,
-    /// chat_reply or chat_approval.
+    /// chat_reply, chat_approval, trunk_red or lanes_overlap.
     pub kind: String,
     /// true switches it on, false off.
     pub enabled: bool,
@@ -566,6 +582,47 @@ pub struct NotifyTestArgs {
     pub kind: Option<String>,
     /// true builds the notification without showing it.
     pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TrunkStatusArgs {
+    /// true looks at GitHub now (and raises the alert if trunk just went red); default false
+    /// shows the last recorded state.
+    pub check: Option<bool>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TrunkAlertsArgs {
+    /// How many, newest first (default 20).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TrunkProposeArgs {
+    /// A suspect's sha, change id, lane or #PR (default: the likely culprit).
+    pub target: Option<String>,
+    /// Why this one (shown to the owner).
+    pub reason: Option<String>,
+    /// Who proposes: agent:<name>@<model>. Defaults to $PONS_ACTOR, else agent:unknown.
+    pub actor: Option<String>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TrunkRevertArgs {
+    /// A suspect's sha, change id, lane or #PR, or any trunk commit's sha (default: the culprit).
+    pub target: Option<String>,
+    /// Sync, test and land only if the checks pass (default true).
+    pub test: Option<bool>,
+    /// Publish after landing (default true).
+    pub publish: Option<bool>,
+    /// Reverting trunk is the owner's decision: set only on a human's click in an app.
+    pub confirm_human: bool,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -614,7 +671,31 @@ pub struct LandArgs {
     pub test: Option<bool>,
     /// Secret-scan findings that are false positives, as "file:line" (or a whole file).
     pub allow_secrets: Option<Vec<String>>,
-    /// With test=true: if a check fails, start a fixer agent in the lane with the failures (it never lands).
+    /// Start a fixer agent in the lane when landing stops (it never lands): if the lane conflicts with trunk,
+    /// one that resolves the conflicts with both sides' intents and diffs; with test=true, also one that fixes
+    /// failing checks.
+    pub fix: Option<bool>,
+    /// Fixer agent, "claude" or "codex" (default: [fix] in pons.toml, else claude).
+    pub agent: Option<String>,
+    /// Fixer model (default: [fix] in pons.toml).
+    pub model: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OverlapsArgs {
+    /// Only pairs that include this lane. Omit for every pair of open lanes.
+    pub lane: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConflictsArgs {
+    /// Lane name.
+    pub lane: String,
+    /// Start a fixer agent in the lane that resolves the conflicts (it never lands).
     pub fix: Option<bool>,
     /// Fixer agent, "claude" or "codex" (default: [fix] in pons.toml, else claude).
     pub agent: Option<String>,
@@ -1034,6 +1115,9 @@ pub struct PublishArgs {
     pub wait: Option<bool>,
     /// With wait: give up after this many seconds (default 1800).
     pub timeout_secs: Option<u64>,
+    /// The most landings one pull request carries (default 10); 1 publishes each landing in its own
+    /// pull request.
+    pub batch: Option<usize>,
     /// Path inside the repo. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -1609,6 +1693,11 @@ If the repo requires checks, landing without passing checks is refused."
             return Self::reply(result);
         }
         let repo = self.repo(args.repo);
+        let options = pons_api::FixOptions {
+            agent: args.agent,
+            model: args.model,
+        };
+        let fix = (args.fix == Some(true)).then_some(&options);
         let result = pons_api::chat::approvals::land_with_approvals(
             run.as_ref(),
             &lane,
@@ -1616,17 +1705,7 @@ If the repo requires checks, landing without passing checks is refused."
             |allow_secrets| {
                 let repo = repo.clone();
                 let lane = lane.clone();
-                async move {
-                    dispatch(
-                        &repo,
-                        Request::Land {
-                            lane,
-                            allow_secrets,
-                            set: None,
-                        },
-                    )
-                    .await
-                }
+                async move { pons_api::land_fixing(&repo, &lane, &allow_secrets, fix).await }
             },
         )
         .await;
@@ -2042,6 +2121,36 @@ check results for exactly this version, and whether it's ready to land (with blo
     ) -> Result<CallToolResult, McpError> {
         self.run(args.repo, Request::Review { lane: args.lane })
             .await
+    }
+
+    #[tool(
+        description = "Open lanes that change the same lines, so whichever lands second will conflict: each pair with \
+the files and line ranges (in trunk's version). Add-only files ([merge] union in pons.toml) don't count. Check it before \
+landing parallel work; pons_review shows a lane's overlaps too."
+    )]
+    async fn pons_overlaps(
+        &self,
+        Parameters(args): Parameters<OverlapsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::Overlaps { lane: args.lane })
+            .await
+    }
+
+    #[tool(
+        description = "What a conflicted lane collides with: each conflicted region (base, trunk, this lane), both sides' \
+diffs, and the trunk changes with their intents. Use it to resolve the <<<<<<< ======= >>>>>>> markers. With fix=true, \
+start a fixer agent in the lane with all of that (it only resolves; land as usual after review)."
+    )]
+    async fn pons_conflicts(
+        &self,
+        Parameters(args): Parameters<ConflictsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let options = pons_api::FixOptions {
+            agent: args.agent,
+            model: args.model,
+        };
+        let fix = (args.fix == Some(true)).then_some(&options);
+        Self::reply(pons_api::conflicts(&self.repo(args.repo), &args.lane, fix).await)
     }
 
     #[tool(
@@ -3277,6 +3386,42 @@ in the queue) and can be taken back until then. Refused once the running turn ha
     }
 
     #[tool(
+        description = "Read back a file sent with a main-chat message, by the message's id and the attachment's \
+place in it (from 0); never by path. Images come as a small thumbnail (JPEG, at most `max` px, default 320) unless \
+full=true, which returns the stored file of any type. Returns name, mime, stored_mime, size (stored bytes), full, \
+width/height; images also come as an image block (and `data` is left out of the text), other files carry base64 `data`. Read-only."
+    )]
+    async fn pons_chat_attachment(
+        &self,
+        Parameters(args): Parameters<ChatAttachmentArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = Request::ChatAttachment {
+            message: args.message,
+            index: args.index,
+            full: args.full,
+            max: args.max,
+        };
+        let mut value = match dispatch(&self.repo(args.repo), request).await {
+            Ok(value) => value,
+            Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        };
+        let mime = value["mime"].as_str().unwrap_or_default().to_owned();
+        let image = mime.starts_with("image/") && mime != "image/svg+xml";
+        let data = if image {
+            value.as_object_mut().and_then(|o| o.remove("data"))
+        } else {
+            None
+        };
+        let mut content = vec![ContentBlock::text(
+            serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
+        )];
+        if let Some(serde_json::Value::String(data)) = data {
+            content.push(ContentBlock::image(data, mime));
+        }
+        Ok(CallToolResult::success(content))
+    }
+
+    #[tool(
         description = "Start a new Claude Code session for the main chat; the old transcript is archived. Refused while a turn runs."
     )]
     async fn pons_chat_reset(
@@ -3630,10 +3775,11 @@ through pull requests (pons_publish), for protected branches. Also shows ahead/b
     }
 
     #[tool(
-        description = "PR mode (land_via \"pr\"): publish local landings to GitHub through pull requests, one at a time, oldest first. \
-Pushes the landing to a pons/<lane>-<change> branch, opens a pull request, and squash-merges it once its checks pass; the squash \
-commit then replaces the local landing on trunk with the same change id and provenance. Without wait, goes as far as it can \
-without waiting on CI and reports \"waiting\"; call again later. status=true only lists unpublished landings and their PR state."
+        description = "PR mode (land_via \"pr\"): publish local landings to GitHub through pull requests, oldest first, a batch at a time. \
+Pushes the queued landings (up to batch, default 10; batch=1 is one pull request per landing) to one branch, opens a pull request, \
+and squash-merges it once every check, including the checks the trunk's branch rules require, has passed; the squash commit \
+then replaces those landings on trunk with the same change ids and provenance. Without wait, goes as far as it can without \
+waiting on CI and reports \"waiting\"; call again later. status=true only lists unpublished landings and their PR state."
     )]
     async fn pons_publish(
         &self,
@@ -3649,6 +3795,9 @@ without waiting on CI and reports \"waiting\"; call again later. status=true onl
         };
         if let Some(t) = args.timeout_secs {
             options.timeout_secs = t;
+        }
+        if let Some(b) = args.batch {
+            options.batch = b.max(1);
         }
         Self::reply(pons_api::publish(&repo, &options).await)
     }
@@ -4302,6 +4451,74 @@ The Pons app and ponsd's /v1/events follow these settings."
             args.kind.as_deref(),
             args.dry_run.unwrap_or(false),
         ))
+    }
+
+    #[tool(
+        description = "Red trunk (#166): trunk's CI state after pons_publish merged (ponsd watches it), the open red alert \
+(failed checks, suspects merged since the last green commit, the likely culprit) and revert proposals. check=true looks \
+at GitHub now and, if trunk just went red, alerts every connected device (this Mac's app, paired Macs, paired phones)."
+    )]
+    async fn pons_trunk_status(
+        &self,
+        Parameters(args): Parameters<TrunkStatusArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::trunk_status(&repo, args.check.unwrap_or(false)).await)
+    }
+
+    #[tool(
+        description = "Red-trunk alerts raised on this machine or received from paired machines, newest first."
+    )]
+    async fn pons_trunk_alerts(
+        &self,
+        Parameters(args): Parameters<TrunkAlertsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply::<_>(Ok(pons_api::trunk_alerts(args.limit.unwrap_or(20))))
+    }
+
+    #[tool(
+        description = "Propose (not perform) reverting a red trunk's culprit or another suspect. Records the proposal \
+with your reason for the owner, who reverts with pons_trunk_revert (or `pons trunk revert`). Agents use this; they \
+must never revert trunk themselves."
+    )]
+    async fn pons_trunk_propose_revert(
+        &self,
+        Parameters(args): Parameters<TrunkProposeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = self.repo(args.repo);
+        Self::reply(pons_api::propose_revert(
+            &repo,
+            args.target.as_deref(),
+            args.reason.as_deref(),
+            args.actor.as_deref(),
+        ))
+    }
+
+    #[tool(
+        description = "OWNER ONLY: revert a red trunk's culprit (or target) as a new landing: a revert-<sha> lane with \
+the commit's changes undone, tested, landed and published. Needs confirm_human=true (set only on a human's click) and is \
+refused when the server's $PONS_ACTOR is an agent, and unless the repo lands through pull requests (land_via=pr). \
+Agents use pons_trunk_propose_revert instead."
+    )]
+    async fn pons_trunk_revert(
+        &self,
+        Parameters(args): Parameters<TrunkRevertArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !args.confirm_human {
+            return Self::reply::<()>(Err(
+                "pons_trunk_revert is the owner's decision; it needs confirm_human=true, set only on a human's click. \
+Agents: propose it with pons_trunk_propose_revert"
+                    .into(),
+            ));
+        }
+        let repo = self.repo(args.repo);
+        let options = pons_api::RevertOptions {
+            test: args.test.unwrap_or(true),
+            publish: args.publish.unwrap_or(true),
+        };
+        // `None`: $PONS_ACTOR (an agent harness's identity, refused), else
+        // the local user.
+        Self::reply(pons_api::revert(&repo, args.target.as_deref(), None, &options).await)
     }
 
     #[tool(

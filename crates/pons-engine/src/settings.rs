@@ -1,31 +1,198 @@
 //! jj-lib needs `UserSettings` for everything (author, op metadata, defaults).
-//! Pons builds them from jj's defaults plus the user's git identity.
+//! Pons builds them from jj's defaults plus the repo's commit identity.
+//!
+//! The identity is the repo's Pons git account when one is in effect, else
+//! what git itself would use in the repo (`git -C <root> config`: the
+//! repo's `.git/config`, `includeIf`, global and system config). ponsd keeps
+//! repos open for days, so [`IdentityCache`] remembers which files that
+//! answer came from and the engine re-reads it when any of them changes
+//! (#179).
 
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
 use jj_lib::settings::UserSettings;
+use pons_core::accounts::CommitIdentity;
 
 use crate::error::{Context, Result};
 
-/// Settings for the repo whose config assigns `account` (see
-/// `pons_core::accounts`): its git account's name and email, else the
-/// default account's, else the user's git identity.
-pub(crate) fn user_settings_for(account: Option<&str>) -> Result<UserSettings> {
-    let identity = pons_core::accounts::resolve(account)
-        .ok()
-        .and_then(|r| r.account)
-        .map(|a| (a.name, a.email));
-    user_settings_as(identity)
+const FALLBACK_NAME: &str = "Pons";
+const FALLBACK_EMAIL: &str = "pons@localhost";
+
+/// The identity a repo commits as, plus what to watch to know it's still
+/// current.
+#[derive(Debug, Clone)]
+pub(crate) struct IdentityCache {
+    pub(crate) identity: CommitIdentity,
+    stamp: Stamp,
 }
 
-fn user_settings_as(identity: Option<(String, String)>) -> Result<UserSettings> {
-    let (name, email) = identity.unwrap_or_else(|| {
-        (
-            git_config("user.name").unwrap_or_else(|| "Pons".to_owned()),
-            git_config("user.email").unwrap_or_else(|| "pons@localhost".to_owned()),
+impl IdentityCache {
+    /// Work out the identity of the repo at `root`, whose config assigns
+    /// `account` (see `pons_core::accounts`): the account's name and email,
+    /// else git's identity in `root`, else a fallback.
+    pub(crate) fn resolve(root: &Path, account: Option<&str>) -> Self {
+        let mut watched = vec![pons_core::accounts::path()];
+        let account = pons_core::accounts::resolve(account)
+            .ok()
+            .and_then(|r| r.account);
+        let identity = match account {
+            Some(a) => CommitIdentity {
+                name: a.name,
+                email: a.email,
+                source: "account".to_owned(),
+                origin: Some(a.id),
+            },
+            None => {
+                let (identity, files) = git_identity(root);
+                watched.extend(files);
+                identity
+            }
+        };
+        Self {
+            identity,
+            stamp: Stamp::of(watched),
+        }
+    }
+
+    /// Whether none of the files the identity was read from changed since.
+    pub(crate) fn is_current(&self) -> bool {
+        self.stamp.is_current()
+    }
+
+    pub(crate) fn user_settings(&self) -> Result<UserSettings> {
+        user_settings_as(&self.identity.name, &self.identity.email)
+    }
+}
+
+/// Modification time and size of each file an answer depends on (`None`:
+/// it didn't exist). Creating, editing or deleting any of them makes the
+/// stamp stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp(Vec<(PathBuf, Option<(SystemTime, u64)>)>);
+
+impl Stamp {
+    fn of(mut paths: Vec<PathBuf>) -> Self {
+        paths.sort();
+        paths.dedup();
+        Self(
+            paths
+                .into_iter()
+                .map(|p| {
+                    let state = file_state(&p);
+                    (p, state)
+                })
+                .collect(),
         )
-    });
+    }
+
+    fn is_current(&self) -> bool {
+        self.0.iter().all(|(p, state)| file_state(p) == *state)
+    }
+}
+
+fn file_state(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// What `git config user.name` / `user.email` say in `root`, and every
+/// config file git read to answer (plus the usual ones that don't exist
+/// yet, so creating one is noticed).
+fn git_identity(root: &Path) -> (CommitIdentity, Vec<PathBuf>) {
+    let mut files = candidate_files(root);
+    let mut name: Option<(String, &'static str, Option<String>)> = None;
+    let mut email: Option<(String, &'static str, Option<String>)> = None;
+    let out = Command::new("git")
+        .args(["config", "--list", "--show-origin", "--show-scope", "-z"])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+    if let Some(out) = out {
+        // Entries are `scope\0origin\0key\nvalue\0`; later ones win, as
+        // with `git config --get`.
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut parts = text.split('\0');
+        while let (Some(scope), Some(origin), Some(entry)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            let origin_file = origin.strip_prefix("file:").map(|f| root.join(f));
+            if let Some(file) = &origin_file {
+                files.push(file.clone());
+            }
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            let slot = match key {
+                "user.name" => &mut name,
+                "user.email" => &mut email,
+                _ => continue,
+            };
+            let value = value.trim();
+            *slot = (!value.is_empty()).then(|| {
+                (
+                    value.to_owned(),
+                    scope_source(scope),
+                    origin_file.map(|f| f.display().to_string()),
+                )
+            });
+        }
+    }
+    // Report where the email came from (it is what GitHub attributes
+    // commits by), else the name.
+    let (source, origin) = match (&email, &name) {
+        (Some((_, s, o)), _) | (None, Some((_, s, o))) => (*s, o.clone()),
+        (None, None) => ("fallback", None),
+    };
+    let identity = CommitIdentity {
+        name: name.map_or_else(|| FALLBACK_NAME.to_owned(), |n| n.0),
+        email: email.map_or_else(|| FALLBACK_EMAIL.to_owned(), |e| e.0),
+        source: source.to_owned(),
+        origin,
+    };
+    (identity, files)
+}
+
+fn scope_source(scope: &str) -> &'static str {
+    match scope {
+        "local" | "worktree" => "repo-config",
+        "global" => "global-config",
+        "command" => "command",
+        // "system", and "unknown" for the installation's own config (e.g.
+        // Xcode's git on macOS).
+        _ => "system-config",
+    }
+}
+
+/// Config files git reads in `root` whether or not they exist yet.
+fn candidate_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = vec![
+        root.join(".git").join("config"),
+        root.join(".git").join("config.worktree"),
+    ];
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        Some(global) => files.push(global.into()),
+        None => {
+            if let Some(home) = &home {
+                files.push(home.join(".gitconfig"));
+            }
+            match std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+                Some(xdg) => files.push(PathBuf::from(xdg).join("git").join("config")),
+                None => {
+                    if let Some(home) = &home {
+                        files.push(home.join(".config").join("git").join("config"));
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
+fn user_settings_as(name: &str, email: &str) -> Result<UserSettings> {
     let hostname = Command::new("hostname")
         .output()
         .ok()
@@ -60,16 +227,4 @@ fn user_settings_as(identity: Option<(String, String)>) -> Result<UserSettings> 
     config.add_layer(layer);
     let home = std::env::var_os("HOME").map(Into::into);
     UserSettings::from_config_and_home_dir(config, home).ctx("loading jj settings")
-}
-
-fn git_config(key: &str) -> Option<String> {
-    let out = Command::new("git")
-        .args(["config", "--get", key])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!value.is_empty()).then_some(value)
 }

@@ -38,6 +38,7 @@ mod secrets;
 pub mod service;
 mod sets;
 mod tasks;
+pub mod trunk;
 
 use std::path::{Path, PathBuf};
 
@@ -75,7 +76,10 @@ pub use chat::{
     render_entry,
 };
 pub use cost::{CostGroup, CostReport, LandingRuns, ReviewRuns, WhyRuns};
-pub use fix::{FixOptions, FixStart, TestedFix, fix_lane, test_fix};
+pub use fix::{
+    CONFLICT_TASK, ConflictsReport, FixOptions, FixStart, TestedFix, conflicts, fix_conflicts,
+    fix_lane, test_fix,
+};
 pub use github_app::{
     GithubAppInstallations, GithubAppRepo, github_app_create_poll, github_app_create_start,
     github_app_installations, github_app_post_checks, github_app_remove, github_app_status,
@@ -111,8 +115,14 @@ pub use tasks::{
     task_retry, task_rm, task_split, task_status, task_step, task_tree,
 };
 
+pub use trunk::{
+    DeviceSend, RevertOptions, RevertOutcome, TrunkStatus, propose_revert, revert, trunk_alerts,
+    trunk_check, trunk_status,
+};
+
 pub use publish::{
-    PublishAction, PublishOptions, PublishOutcome, pr_text, publish, publish_status,
+    DEFAULT_BATCH, PublishAction, PublishOptions, PublishOutcome, pr_text, publish, publish_status,
+    unit_text,
 };
 
 use pons_core::{Actor, CheckResult, Provenance};
@@ -210,6 +220,15 @@ pub enum Request {
     },
     /// A lane's change, intent first, and whether it's ready to land.
     Review { lane: String },
+    /// Open lanes that change the same lines, so landing one makes the other
+    /// conflict (#197). `lane` limits it to pairs that include that lane.
+    Overlaps {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+    },
+    /// What resolving a conflicted lane needs: each conflicted region (base,
+    /// trunk, lane), both sides' diffs, and the trunk changes behind it.
+    ConflictContext { lane: String },
     /// Every tracked file in a lane's current change, or trunk (`lane: None`).
     Files { lane: Option<String> },
     /// Step 1 of testing: snapshot the lane and make a throwaway checkout.
@@ -277,8 +296,13 @@ pub enum Request {
         #[serde(default)]
         fetch: bool,
     },
-    /// PR mode: push the oldest unpublished landing to its `pons/...` branch.
-    PublishBranch { change_id: String },
+    /// PR mode: push the oldest unpublished landing to its `pons/...` branch;
+    /// with `through`, the batch from it through that landing (#165).
+    PublishBranch {
+        change_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        through: Option<String>,
+    },
     /// PR mode: remember (or forget, with `pr: None`) a landing's pull request.
     PublishRecord {
         change_id: String,
@@ -439,6 +463,20 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },
+    /// Read back a main-chat message's stored attachment (#199), by the
+    /// message's id and the attachment's 0-based `index` (never by path):
+    /// an image as a thumbnail at most `max` pixels on the long edge
+    /// (default 320), or with `full` the stored file. Read-only; only files
+    /// in the chat's `attachments/<id>/` folder are read.
+    ChatAttachment {
+        message: u64,
+        #[serde(default)]
+        index: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<u32>,
+    },
     /// Start a new session for the main chat without settling it; the old
     /// transcript is archived as a session (see `ChatSessions`).
     ChatReset,
@@ -559,6 +597,7 @@ impl Request {
                 | Request::ChatStatus
                 | Request::ChatStop { .. }
                 | Request::ChatUnsend { .. }
+                | Request::ChatAttachment { .. }
                 | Request::ChatReset
                 | Request::ChatEvents { .. }
                 | Request::ChatEnd
@@ -643,6 +682,12 @@ pub fn execute_chat(
             json(&status)
         }
         Request::ChatUnsend { id, by } => json(&chat::unsend(root, id, by.as_deref())?),
+        Request::ChatAttachment {
+            message,
+            index,
+            full,
+            max,
+        } => json(&chat::attachment(root, message, index, full, max)?),
         Request::ChatReset => json(&chat::reset(root)?),
         Request::ChatEvents {
             on,
@@ -734,6 +779,8 @@ impl Request {
                 | Request::Log { .. }
                 | Request::Why { .. }
                 | Request::Review { .. }
+                | Request::Overlaps { .. }
+                | Request::ConflictContext { .. }
                 | Request::Files { .. }
                 | Request::PublishStatus { fetch: false }
                 | Request::LaneScope {
@@ -773,6 +820,7 @@ impl Request {
                 | Request::ChatStatus
                 | Request::ChatSessions
                 | Request::ChatShow { .. }
+                | Request::ChatAttachment { .. }
                 | Request::ChatBriefing
                 | Request::ChatApprovals { .. }
                 | Request::ExitStatus
@@ -889,6 +937,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatStatus
         | Request::ChatStop { .. }
         | Request::ChatUnsend { .. }
+        | Request::ChatAttachment { .. }
         | Request::ChatReset
         | Request::ChatEvents { .. }
         | Request::ChatEnd
@@ -1103,6 +1152,8 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             let runs = repo.run_totals(&review.view.lane.change_id).map_err(err)?;
             json(ReviewRuns { review, runs })
         }
+        Request::Overlaps { lane } => json(repo.overlaps(lane.as_deref()).await.map_err(err)?),
+        Request::ConflictContext { lane } => json(repo.conflict_context(&lane).await.map_err(err)?),
         Request::Cost { lane, since_days } => {
             agents::sync_runs(repo);
             json(cost::report(repo, lane, since_days).map_err(err)?)
@@ -1146,9 +1197,11 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             repo.account().map_err(err)?
         }),
         Request::PublishStatus { fetch } => json(repo.publish_status(fetch).await.map_err(err)?),
-        Request::PublishBranch { change_id } => {
-            json(repo.publish_branch(&change_id).await.map_err(err)?)
-        }
+        Request::PublishBranch { change_id, through } => json(
+            repo.publish_batch_branch(&change_id, through.as_deref())
+                .await
+                .map_err(err)?,
+        ),
         Request::PublishRecord { change_id, pr } => {
             repo.record_pr(&change_id, pr).map_err(err)?;
             json(serde_json::json!({ "recorded": change_id }))
@@ -1557,9 +1610,13 @@ pub async fn land_tested_with(
         .await?,
     )?;
     if sync.has_conflict {
-        return Err(format!(
+        let mut message = format!(
             "lane {lane:?} conflicts with trunk after syncing; resolve the conflicts in the lane, then land again"
-        ));
+        );
+        if let Some(options) = fix {
+            message.push_str(&conflict_fix_note(fix_conflicts(repo, lane, options).await));
+        }
+        return Err(message);
     }
     let test = test(repo, lane).await?;
     let land = if test.passed {
@@ -1587,6 +1644,64 @@ pub async fn land_tested_with(
         land,
         fix,
     })
+}
+
+/// Land a lane (no checks run here); with `fix` set and the landing
+/// stopped by a conflict, start a fixer agent that resolves it (see
+/// [`fix_conflicts`]) and say so in the error. The reply is the
+/// [`pons_engine::LandOutcome`].
+pub async fn land_fixing(
+    repo: &Path,
+    lane: &str,
+    allow_secrets: &[String],
+    fix: Option<&FixOptions>,
+) -> Result<Value, String> {
+    let landed = dispatch(
+        repo,
+        Request::Land {
+            lane: lane.to_owned(),
+            allow_secrets: allow_secrets.to_vec(),
+            set: None,
+        },
+    )
+    .await;
+    let (Err(message), Some(options)) = (&landed, fix) else {
+        return landed;
+    };
+    let conflicted = dispatch(
+        repo,
+        Request::Status {
+            lane: lane.to_owned(),
+        },
+    )
+    .await
+    .ok()
+    .and_then(|view| view["has_conflict"].as_bool())
+    .unwrap_or(false);
+    if !conflicted {
+        return landed;
+    }
+    Err(format!(
+        "{message}{}",
+        conflict_fix_note(fix_conflicts(repo, lane, options).await)
+    ))
+}
+
+/// What starting a conflict fixer did, as a sentence to append to the
+/// conflict error.
+fn conflict_fix_note(started: Result<FixStart, String>) -> String {
+    match started {
+        Ok(FixStart { fix: Some(run), .. }) => format!(
+            ". Started {} (run {}) in the lane to resolve them; review its work, then land again",
+            run.agent, run.id
+        ),
+        Ok(FixStart {
+            fix_skipped: Some(why),
+            ..
+        }) => format!(". No conflict fixer started: {why}"),
+        Ok(_) => String::new(),
+        Err(e) => format!(". Couldn't start a conflict fixer: {e}"),
+    }
 }
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
@@ -1996,6 +2111,15 @@ mod tests {
         use pons_core::permissions::{Action, Role};
         assert_eq!(Request::ChatSessions.action(), Action::Read);
         assert_eq!(Request::ChatShow { id: 1 }.action(), Action::Read);
+        let photo = Request::ChatAttachment {
+            message: 1,
+            index: 0,
+            full: true,
+            max: None,
+        };
+        assert!(!photo.is_write());
+        assert!(photo.is_chat());
+        assert_eq!(photo.action(), Action::Read);
         assert_eq!(Request::ChatBriefing.action(), Action::Read);
         // Opening only makes an empty session; readers may open it (#128).
         assert_eq!(Request::ChatOpen { limit: None }.action(), Action::Read);

@@ -5,10 +5,13 @@
 //! small requests (`PublishStatus`, `PublishBranch`, `PublishRecord`), so the
 //! daemon's repo thread never waits on GitHub.
 //!
-//! One landing at a time, oldest first, so every pull request's diff is
-//! exactly one landing: push its branch, open the PR, wait for checks,
-//! squash-merge, fetch (which swaps the squash commit in for the local
-//! landing), then the next one.
+//! Oldest first, a batch at a time (#165): the leading unpublished landings
+//! (up to [`PublishOptions::batch`]) go to one branch and one pull request,
+//! so one CI run tests them together. Wait until every check, and every
+//! check the trunk's branch rules require, has passed (#196); squash-merge
+//! with every landing's trailers in the message; fetch (which swaps the
+//! squash commit in for all of them); then the next batch. `batch = 1` is
+//! one pull request per landing.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -30,6 +33,18 @@ pub struct PublishOptions {
     pub timeout_secs: u64,
     /// Seconds between polls while waiting on CI.
     pub interval_secs: u64,
+    /// The most landings one pull request carries (#165): queued landings
+    /// are published together, one CI run and one squash commit for all of
+    /// them. 1 is one pull request per landing.
+    #[serde(default = "default_batch")]
+    pub batch: usize,
+}
+
+/// [`PublishOptions::batch`]'s default.
+pub const DEFAULT_BATCH: usize = 10;
+
+fn default_batch() -> usize {
+    DEFAULT_BATCH
 }
 
 impl Default for PublishOptions {
@@ -38,6 +53,7 @@ impl Default for PublishOptions {
             wait: false,
             timeout_secs: 30 * 60,
             interval_secs: 10,
+            batch: DEFAULT_BATCH,
         }
     }
 }
@@ -45,14 +61,19 @@ impl Default for PublishOptions {
 /// One thing `publish` did.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishAction {
+    /// The landing, or a batch's oldest landing.
     pub change_id: String,
-    /// "opened_pr", "pushed_branch", "checks_pending", "checks_failed",
-    /// "blocked" or "merged".
+    /// "opened_pr", "pushed_branch", "closed_pr", "checks_pending",
+    /// "checks_failed", "blocked" or "merged".
     pub action: String,
     #[serde(default)]
     pub pr_url: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,
+    /// A batch's landings (change ids, oldest first) when the pull request
+    /// carries more than one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +106,8 @@ pub async fn publish(repo: &Path, options: &PublishOptions) -> Result<PublishOut
     let deadline = started + Duration::from_secs(options.timeout_secs);
     let mut actions = Vec::new();
     let mut merged = 0;
+    // The trunk's required checks, read from GitHub once per run.
+    let mut gate = Gate::default();
     // A ceiling on steps without waiting, against loops a bug could cause.
     let mut steps = 0;
     loop {
@@ -109,7 +132,8 @@ pub async fn publish(repo: &Path, options: &PublishOptions) -> Result<PublishOut
                 status,
             })
         };
-        let Some(landing) = status.landings.first().cloned() else {
+        let unit = next_unit(&status, options.batch);
+        let Some(landing) = unit.first() else {
             return finish(status, actions, false, false, None);
         };
         if steps > 200 {
@@ -118,7 +142,16 @@ pub async fn publish(repo: &Path, options: &PublishOptions) -> Result<PublishOut
                 landing.change_id
             ));
         }
-        match step(repo, &status, &landing).await? {
+        if let Some(pr) = &landing.pr
+            && unit.len() > options.batch.max(1)
+            && matches!(pr.state, PublishState::ChecksFailed | PublishState::Blocked)
+        {
+            // A failed batch, published again with a smaller --batch (e.g.
+            // 1, to find the landing that broke it): replace its PR.
+            actions.push(split_batch(repo, &status, &unit, pr).await?);
+            continue;
+        }
+        match step(repo, &status, &unit, &mut gate).await? {
             Step::Progress(action) => actions.push(action),
             Step::Pending(action) => {
                 actions.push(action);
@@ -136,6 +169,8 @@ pub async fn publish(repo: &Path, options: &PublishOptions) -> Result<PublishOut
             Step::Merged(action) => {
                 merged += 1;
                 actions.push(action);
+                // #166: watch trunk's CI after the merge.
+                crate::trunk::watch_after_merge(repo);
             }
             Step::Failed(action) => {
                 let why = action.detail.clone().unwrap_or_default();
@@ -174,9 +209,11 @@ pub(crate) async fn open_pr(repo: &Path, change_id: &str) -> Result<Option<Publi
             action: "opened_pr".into(),
             pr_url: Some(pr.url.clone()),
             detail: None,
+            batch: Vec::new(),
         }));
     }
-    match step(repo, &status, landing).await? {
+    let unit = std::slice::from_ref(landing);
+    match step(repo, &status, unit, &mut Gate::default()).await? {
         Step::Progress(action) | Step::Pending(action) | Step::Merged(action) => Ok(Some(action)),
         Step::Failed(action) => Err(action.detail.unwrap_or_else(|| action.action.clone())),
     }
@@ -192,21 +229,86 @@ enum Step {
     Failed(PublishAction),
 }
 
-async fn step(
-    repo: &Path,
-    status: &PublishStatus,
-    landing: &UnpublishedLanding,
-) -> Result<Step, String> {
-    let action = |kind: &str, pr: Option<&PrRecord>, detail: Option<String>| PublishAction {
-        change_id: landing.change_id.clone(),
+/// The landings the next pull request carries, oldest first: the PR the
+/// oldest landing already has (every leading landing recorded with the same
+/// pull request), else up to `max` leading landings that have none.
+fn next_unit(status: &PublishStatus, max: usize) -> Vec<UnpublishedLanding> {
+    let Some(first) = status.landings.first() else {
+        return Vec::new();
+    };
+    match &first.pr {
+        Some(pr) => status
+            .landings
+            .iter()
+            .take_while(|l| l.pr.as_ref().is_some_and(|p| p.number == pr.number))
+            .cloned()
+            .collect(),
+        None => status
+            .landings
+            .iter()
+            .take(max.max(1))
+            .take_while(|l| l.pr.is_none())
+            .cloned()
+            .collect(),
+    }
+}
+
+/// What publish learned about GitHub during one run.
+#[derive(Default)]
+struct Gate {
+    /// The checks the trunk's branch rules require, once read.
+    required: Option<Vec<String>>,
+}
+
+impl Gate {
+    async fn required(&mut self, root: &Path, trunk: &str) -> &[String] {
+        if self.required.is_none() {
+            self.required = Some(required_checks(root, trunk).await);
+        }
+        self.required.as_deref().unwrap_or_default()
+    }
+}
+
+fn act(
+    unit: &[UnpublishedLanding],
+    kind: &str,
+    pr: Option<&PrRecord>,
+    detail: Option<String>,
+) -> PublishAction {
+    PublishAction {
+        change_id: unit[0].change_id.clone(),
         action: kind.to_owned(),
         pr_url: pr.map(|p| p.url.clone()),
         detail,
-    };
-    let Some(mut pr) = landing.pr.clone() else {
+        batch: if unit.len() > 1 {
+            unit.iter().map(|l| l.change_id.clone()).collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+async fn step(
+    repo: &Path,
+    status: &PublishStatus,
+    unit: &[UnpublishedLanding],
+    gate: &mut Gate,
+) -> Result<Step, String> {
+    let last = unit.last().ok_or("nothing to publish")?;
+    let Some(mut pr) = unit[0].pr.clone() else {
         // No pull request yet: push the branch and open one.
-        let pushed = push_branch(repo, landing).await?;
-        let (title, body) = pr_text(landing);
+        let pushed = push_branch(repo, unit).await?;
+        // An older daemon pushes only the oldest landing: publish just that.
+        let unit = match unit.iter().position(|l| l.commit_id == pushed.commit_id) {
+            Some(i) => &unit[..=i],
+            None => {
+                return Err(format!(
+                    "pushed {} to {}, which isn't one of the landings being published",
+                    pushed.commit_id, pushed.branch
+                ));
+            }
+        };
+        let (title, body) = unit_text(unit);
         let url = gh_create(&status.root, &status.trunk, &pushed.branch, &title, &body).await?;
         let pr = PrRecord {
             number: pr_number(&url)?,
@@ -218,21 +320,26 @@ async fn step(
             merged_commit: None,
             updated_at: 0,
         };
-        record(repo, landing, &pr).await?;
-        return Ok(Step::Progress(action("opened_pr", Some(&pr), None)));
+        record(repo, unit, &pr).await?;
+        let detail =
+            (unit.len() > 1).then(|| format!("{} landings in one pull request", unit.len()));
+        return Ok(Step::Progress(act(unit, "opened_pr", Some(&pr), detail)));
     };
+    let action =
+        |kind: &str, pr: &PrRecord, detail: Option<String>| act(unit, kind, Some(pr), detail);
 
     let view = gh_view(&status.root, pr.number).await?;
     if pr.state == PublishState::Merged && view.state == "MERGED" {
         return Ok(Step::Failed(action(
             "blocked",
-            Some(&pr),
+            &pr,
             Some(format!(
                 "pull request #{} is merged, but fetch didn't find its squash commit on {}/{}; \
-                 check the merge commit kept the Pons-Change trailer",
+                 check the merge commit kept the Pons-Change trailer{}",
                 pr.number,
                 status.remote.as_deref().unwrap_or("the remote"),
-                status.trunk
+                status.trunk,
+                if unit.len() > 1 { "s" } else { "" }
             )),
         )));
     }
@@ -241,8 +348,8 @@ async fn step(
             // Merged outside Pons (e.g. on github.com): the next fetch adopts it.
             pr.state = PublishState::Merged;
             pr.detail = None;
-            record(repo, landing, &pr).await?;
-            return Ok(Step::Merged(action("merged", Some(&pr), None)));
+            record(repo, unit, &pr).await?;
+            return Ok(Step::Merged(action("merged", &pr, None)));
         }
         "CLOSED" => {
             pr.state = PublishState::Blocked;
@@ -250,36 +357,71 @@ async fn step(
                 "pull request #{} was closed without merging; reopen it, or remove the landing",
                 pr.number
             ));
-            record(repo, landing, &pr).await?;
-            return Ok(Step::Failed(action(
-                "blocked",
-                Some(&pr),
-                pr.detail.clone(),
-            )));
+            record(repo, unit, &pr).await?;
+            return Ok(Step::Failed(action("blocked", &pr, pr.detail.clone())));
         }
         _ => {}
     }
-    if pr.head_commit != landing.commit_id {
-        // The landing was rebased (the remote moved on): update the branch.
-        let pushed = push_branch(repo, landing).await?;
+    if pr.head_commit != last.commit_id {
+        // The landings were rebased (the remote moved on), or one left the
+        // batch: update the branch.
+        let pushed = push_branch(repo, unit).await?;
+        if pushed.branch != pr.branch {
+            // The branch the pull request is on no longer fits what it
+            // carries (a batch shrank to one landing): start a new one.
+            close_pr(
+                status,
+                &pr,
+                "Pons republishes these landings in a new pull request.",
+            )
+            .await;
+            for landing in unit {
+                forget(repo, landing).await?;
+            }
+            return Ok(Step::Progress(action(
+                "closed_pr",
+                &pr,
+                Some("the landings it carried changed; a new pull request follows".into()),
+            )));
+        }
         pr.head_commit = pushed.commit_id;
         pr.state = PublishState::ChecksPending;
         pr.detail = None;
-        record(repo, landing, &pr).await?;
+        record(repo, unit, &pr).await?;
+        if unit.len() > 1 {
+            // Best effort: the list of landings may have changed.
+            let (_, body) = unit_text(unit);
+            let _ = gh(
+                &status.root,
+                vec![
+                    "pr".into(),
+                    "edit".into(),
+                    pr.number.to_string(),
+                    "--body".into(),
+                    body,
+                ],
+            )
+            .await;
+        }
         return Ok(Step::Progress(action(
             "pushed_branch",
-            Some(&pr),
-            Some("the landing was rebased; its pull request was updated".into()),
+            &pr,
+            Some(if unit.len() > 1 {
+                "the landings were rebased; their pull request was updated".into()
+            } else {
+                "the landing was rebased; its pull request was updated".into()
+            }),
         )));
     }
-    match view.checks() {
+    let required = gate.required(&status.root, &status.trunk).await.to_vec();
+    match view.checks(&required, unix_now()) {
         Checks::Failed(names) => {
             pr.state = PublishState::ChecksFailed;
             pr.detail = Some(format!("checks failed: {}", names.join(", ")));
-            record(repo, landing, &pr).await?;
+            record(repo, unit, &pr).await?;
             Ok(Step::Failed(action(
                 "checks_failed",
-                Some(&pr),
+                &pr,
                 Some(format!(
                     "pull request #{} failed checks: {} ({})",
                     pr.number,
@@ -288,44 +430,46 @@ async fn step(
                 )),
             )))
         }
-        Checks::Pending(names) => {
-            let detail = if names.is_empty() {
-                "waiting for checks to start".to_owned()
-            } else {
-                format!("waiting on CI: {}", names.join(", "))
-            };
-            if pr.state != PublishState::ChecksPending || pr.detail.as_deref() != Some(&detail) {
-                pr.state = PublishState::ChecksPending;
-                pr.detail = Some(detail.clone());
-                record(repo, landing, &pr).await?;
-            }
-            Ok(Step::Pending(action(
-                "checks_pending",
-                Some(&pr),
-                Some(detail),
+        Checks::Pending(detail) => pending(repo, unit, &mut pr, detail).await,
+        Checks::Blocked(why) => {
+            pr.state = PublishState::Blocked;
+            pr.detail = Some(why.clone());
+            record(repo, unit, &pr).await?;
+            Ok(Step::Failed(action(
+                "blocked",
+                &pr,
+                Some(format!(
+                    "pull request #{} can't merge: {why} ({})",
+                    pr.number, pr.url
+                )),
             )))
         }
         Checks::Passed => {
-            let (title, body) = pr_text(landing);
+            let (title, body) = unit_text(unit);
             let subject = format!("{title} (#{})", pr.number);
             match gh_merge(&status.root, pr.number, &subject, &body, &pr.head_commit).await {
                 Ok(()) => {
                     pr.state = PublishState::Merged;
                     pr.detail = None;
-                    record(repo, landing, &pr).await?;
+                    record(repo, unit, &pr).await?;
                     if let Some(remote) = &status.remote {
                         // Best effort; GitHub may already delete merged branches.
                         delete_remote_branch(&status.root, remote, &pr.branch).await;
                     }
-                    Ok(Step::Merged(action("merged", Some(&pr), None)))
+                    Ok(Step::Merged(action("merged", &pr, None)))
+                }
+                // GitHub's view of the checks lagged ours (#196): wait, don't block.
+                Err(e) if refused_until_checks(&e) => {
+                    let detail = format!("GitHub won't merge until required checks pass: {e}");
+                    pending(repo, unit, &mut pr, detail).await
                 }
                 Err(e) => {
                     pr.state = PublishState::Blocked;
                     pr.detail = Some(e.clone());
-                    record(repo, landing, &pr).await?;
+                    record(repo, unit, &pr).await?;
                     Ok(Step::Failed(action(
                         "blocked",
-                        Some(&pr),
+                        &pr,
                         Some(format!("merging pull request #{} failed: {e}", pr.number)),
                     )))
                 }
@@ -334,28 +478,164 @@ async fn step(
     }
 }
 
-async fn push_branch(repo: &Path, landing: &UnpublishedLanding) -> Result<BranchPush, String> {
+/// Close a failed or blocked batch's pull request and forget it, so its
+/// landings are published again in smaller batches.
+async fn split_batch(
+    repo: &Path,
+    status: &PublishStatus,
+    unit: &[UnpublishedLanding],
+    pr: &PrRecord,
+) -> Result<PublishAction, String> {
+    close_pr(
+        status,
+        pr,
+        "Pons republishes these landings in smaller pull requests.",
+    )
+    .await;
+    for landing in unit {
+        forget(repo, landing).await?;
+    }
+    Ok(act(
+        unit,
+        "closed_pr",
+        Some(pr),
+        Some(format!(
+            "pull request #{} ({}) is replaced by smaller ones",
+            pr.number,
+            pr.state.as_str()
+        )),
+    ))
+}
+
+/// Best effort: GitHub may have closed it already.
+async fn close_pr(status: &PublishStatus, pr: &PrRecord, comment: &str) {
+    let _ = gh(
+        &status.root,
+        vec![
+            "pr".into(),
+            "close".into(),
+            pr.number.to_string(),
+            "--comment".into(),
+            comment.into(),
+        ],
+    )
+    .await;
+    if let Some(remote) = &status.remote {
+        delete_remote_branch(&status.root, remote, &pr.branch).await;
+    }
+}
+
+/// Keep waiting on a pull request's checks.
+async fn pending(
+    repo: &Path,
+    unit: &[UnpublishedLanding],
+    pr: &mut PrRecord,
+    detail: String,
+) -> Result<Step, String> {
+    if pr.state != PublishState::ChecksPending || pr.detail.as_deref() != Some(&detail) {
+        pr.state = PublishState::ChecksPending;
+        pr.detail = Some(detail.clone());
+        record(repo, unit, pr).await?;
+    }
+    Ok(Step::Pending(act(
+        unit,
+        "checks_pending",
+        Some(pr),
+        Some(detail),
+    )))
+}
+
+/// Whether `gh pr merge` refused only because checks GitHub requires
+/// haven't passed yet (gh says "the base branch policy prohibits the merge"
+/// while GitHub reports the PR `BLOCKED`).
+fn refused_until_checks(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("base branch policy prohibits")
+        || e.contains("required status check")
+        || (e.contains("status check")
+            && ["expected", "in progress", "pending", "queued"]
+                .iter()
+                .any(|w| e.contains(w)))
+}
+
+async fn push_branch(repo: &Path, unit: &[UnpublishedLanding]) -> Result<BranchPush, String> {
+    let first = &unit[0];
+    let through = unit
+        .last()
+        .filter(|l| l.change_id != first.change_id)
+        .map(|l| l.change_id.clone());
     decode(
         dispatch(
             repo,
             Request::PublishBranch {
-                change_id: landing.change_id.clone(),
+                change_id: first.change_id.clone(),
+                through,
             },
         )
         .await?,
     )
 }
 
-async fn record(repo: &Path, landing: &UnpublishedLanding, pr: &PrRecord) -> Result<(), String> {
+/// Remember the pull request for every landing it carries.
+async fn record(repo: &Path, unit: &[UnpublishedLanding], pr: &PrRecord) -> Result<(), String> {
+    for landing in unit {
+        dispatch(
+            repo,
+            Request::PublishRecord {
+                change_id: landing.change_id.clone(),
+                pr: Some(pr.clone()),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn forget(repo: &Path, landing: &UnpublishedLanding) -> Result<(), String> {
     dispatch(
         repo,
         Request::PublishRecord {
             change_id: landing.change_id.clone(),
-            pr: Some(pr.clone()),
+            pr: None,
         },
     )
     .await
     .map(|_| ())
+}
+
+/// A pull request's title and body: [`pr_text`] for one landing; for a
+/// batch, a list of its landings, then each landing's own text with its
+/// trailers, so the squash commit carries every `Pons-Change` (#165).
+pub fn unit_text(unit: &[UnpublishedLanding]) -> (String, String) {
+    if let [landing] = unit {
+        return pr_text(landing);
+    }
+    let texts: Vec<(String, String)> = unit.iter().map(pr_text).collect();
+    let titles: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+    let joined = titles.join("; ");
+    let title = if joined.chars().count() <= 100 {
+        joined
+    } else {
+        format!("{} and {} more", titles[0], titles.len() - 1)
+    };
+    let mut body = format!(
+        "{} landings, published together:\n\n{}",
+        unit.len(),
+        titles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("{}. {t}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    for (i, (title, text)) in texts.iter().enumerate() {
+        body.push_str(&format!("\n\n{}. {title}", i + 1));
+        if !text.is_empty() {
+            body.push_str("\n\n");
+            body.push_str(text);
+        }
+    }
+    (title, body)
 }
 
 /// The pull request's title and body: the landing's message, whose last
@@ -408,7 +688,18 @@ pub(crate) async fn relink_pr(repo: &Path, change_id: &str) -> Result<(), String
         .pr
         .as_ref()
         .ok_or_else(|| format!("{change_id} has no pull request yet"))?;
-    let (_, body) = pr_text(landing);
+    // A batch's body lists all its landings.
+    let unit: Vec<UnpublishedLanding> = status
+        .landings
+        .iter()
+        .take_while(|l| l.pr.as_ref().is_some_and(|p| p.number == pr.number))
+        .cloned()
+        .collect();
+    let (_, body) = if unit.iter().any(|l| l.change_id == change_id) {
+        unit_text(&unit)
+    } else {
+        pr_text(landing)
+    };
     gh(
         &status.root,
         vec![
@@ -599,21 +890,37 @@ struct PrView {
     state: String,
     #[serde(default, rename = "mergeStateStatus")]
     merge_state_status: String,
+    #[serde(default, rename = "reviewDecision")]
+    review_decision: Option<String>,
     #[serde(default, rename = "statusCheckRollup")]
     status_check_rollup: Vec<Value>,
 }
 
 enum Checks {
     Passed,
-    /// Names still running (empty: none reported yet).
-    Pending(Vec<String>),
+    /// Not ready yet: what it waits on.
+    Pending(String),
     Failed(Vec<String>),
+    /// GitHub won't merge it and waiting won't change that.
+    Blocked(String),
 }
 
+/// How long GitHub may keep a pull request `BLOCKED` after its last check
+/// finished before publish stops waiting for a required check to report.
+const BLOCKED_GRACE_SECS: i64 = 10 * 60;
+
 impl PrView {
-    fn checks(&self) -> Checks {
+    /// Whether the pull request can be merged now. Every reported check must
+    /// have passed, every check in `required` (the trunk's branch rules) must
+    /// have reported, and GitHub must not report the PR `BLOCKED`: gh refuses
+    /// to merge a `BLOCKED` PR ("the base branch policy prohibits the
+    /// merge"), which is what a required check that hasn't been queued yet
+    /// looks like (#196).
+    fn checks(&self, required: &[String], now: i64) -> Checks {
         let mut pending = Vec::new();
         let mut failed = Vec::new();
+        let mut seen = Vec::new();
+        let mut finished: Option<i64> = None;
         for check in &self.status_check_rollup {
             let field = |k: &str| check.get(k).and_then(Value::as_str).unwrap_or("");
             let name = [field("name"), field("context")]
@@ -621,6 +928,13 @@ impl PrView {
                 .find(|s| !s.is_empty())
                 .unwrap_or("check")
                 .to_owned();
+            if let Some(t) = ["completedAt", "startedAt"]
+                .iter()
+                .find_map(|k| parse_time(field(k)))
+            {
+                finished = Some(finished.map_or(t, |f| f.max(t)));
+            }
+            seen.push(name.clone());
             if check.get("context").is_some() && check.get("status").is_none() {
                 // A commit status (StatusContext).
                 match field("state") {
@@ -641,16 +955,123 @@ impl PrView {
             }
         }
         if !failed.is_empty() {
-            Checks::Failed(failed)
-        } else if !pending.is_empty() {
-            Checks::Pending(pending)
-        } else if self.status_check_rollup.is_empty() && self.merge_state_status != "CLEAN" {
+            return Checks::Failed(failed);
+        }
+        if !pending.is_empty() {
+            return Checks::Pending(format!("waiting on CI: {}", pending.join(", ")));
+        }
+        let missing: Vec<&str> = required
+            .iter()
+            .filter(|r| !seen.contains(r))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Checks::Pending(format!(
+                "waiting for required checks to start: {}",
+                missing.join(", ")
+            ));
+        }
+        if self.status_check_rollup.is_empty() && self.merge_state_status != "CLEAN" {
             // CI may not have started yet; a repo without CI reports CLEAN.
-            Checks::Pending(Vec::new())
-        } else {
-            Checks::Passed
+            return Checks::Pending("waiting for checks to start".into());
+        }
+        let stale = finished.is_some_and(|t| now - t > BLOCKED_GRACE_SECS);
+        match self.merge_state_status.as_str() {
+            "BLOCKED" => match self.review_decision.as_deref().unwrap_or("") {
+                "REVIEW_REQUIRED" => Checks::Blocked("it needs an approving review".into()),
+                "CHANGES_REQUESTED" => Checks::Blocked("a reviewer requested changes".into()),
+                _ if stale => Checks::Blocked(format!(
+                    "GitHub's branch rules still block the merge {} minutes after the last \
+                     check finished (a required check that never runs? required conversation \
+                     resolution or signed commits?)",
+                    BLOCKED_GRACE_SECS / 60
+                )),
+                _ => Checks::Pending(
+                    "GitHub's branch rules don't allow the merge yet; waiting for required checks"
+                        .into(),
+                ),
+            },
+            // GitHub is still working out mergeability; it settles in seconds.
+            "UNKNOWN" => {
+                Checks::Pending("waiting for GitHub to work out whether it can merge".into())
+            }
+            _ => Checks::Passed,
         }
     }
+}
+
+/// Unix seconds now.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Unix seconds from GitHub's `2026-12-04T10:00:00Z`.
+fn parse_time(text: &str) -> Option<i64> {
+    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let time = time.split('.').next()?;
+    let mut t = time.split(':').map(|p| p.parse::<i64>().ok());
+    let (h, min, sec) = (t.next()??, t.next()??, t.next()??);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + min * 60 + sec)
+}
+
+/// The checks the trunk's branch rules require (rulesets and classic branch
+/// protection), by name. Best effort: empty when GitHub won't say (no
+/// rules, or the token can't read them); the `BLOCKED` merge state still
+/// keeps publish from merging early.
+async fn required_checks(root: &Path, trunk: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: Option<&str>| {
+        if let Some(name) = name.filter(|n| !n.is_empty())
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_owned());
+        }
+    };
+    let api = |path: String| gh(root, vec!["api".into(), path]);
+    if let Ok(out) = api(format!("repos/{{owner}}/{{repo}}/rules/branches/{trunk}")).await
+        && let Ok(Value::Array(rules)) = serde_json::from_str::<Value>(&out)
+    {
+        for rule in rules
+            .iter()
+            .filter(|r| r.get("type").and_then(Value::as_str) == Some("required_status_checks"))
+        {
+            let checks = rule
+                .pointer("/parameters/required_status_checks")
+                .and_then(Value::as_array);
+            for check in checks.into_iter().flatten() {
+                add(check.get("context").and_then(Value::as_str));
+            }
+        }
+    }
+    if let Ok(out) = api(format!("repos/{{owner}}/{{repo}}/branches/{trunk}")).await
+        && let Ok(branch) = serde_json::from_str::<Value>(&out)
+        && let Some(rsc) = branch.pointer("/protection/required_status_checks")
+    {
+        let contexts = rsc.get("contexts").and_then(Value::as_array);
+        for context in contexts.into_iter().flatten() {
+            add(context.as_str());
+        }
+        let checks = rsc.get("checks").and_then(Value::as_array);
+        for check in checks.into_iter().flatten() {
+            add(check.get("context").and_then(Value::as_str));
+        }
+    }
+    names
 }
 
 async fn gh_view(root: &Path, number: u64) -> Result<PrView, String> {
@@ -661,7 +1082,8 @@ async fn gh_view(root: &Path, number: u64) -> Result<PrView, String> {
             "view".into(),
             number.to_string(),
             "--json".into(),
-            "state,mergeable,mergeStateStatus,statusCheckRollup,url,headRefOid".into(),
+            "state,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,url,headRefOid"
+                .into(),
         ],
     )
     .await?;
@@ -717,6 +1139,8 @@ mod tests {
 
     #[cfg(unix)]
     mod auth;
+    #[cfg(unix)]
+    mod flow;
 
     fn landing(message: &str) -> UnpublishedLanding {
         UnpublishedLanding {
@@ -754,49 +1178,237 @@ mod tests {
         );
     }
 
-    #[test]
-    fn check_rollups() {
-        let view = |rollup: Value, merge: &str| PrView {
+    fn view(rollup: Value, merge: &str) -> PrView {
+        PrView {
             state: "OPEN".into(),
             merge_state_status: merge.into(),
+            review_decision: None,
             status_check_rollup: serde_json::from_value(rollup).unwrap(),
-        };
-        let run = |name: &str, status: &str, conclusion: &str| serde_json::json!({"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion});
+        }
+    }
+
+    fn run(name: &str, status: &str, conclusion: &str) -> Value {
+        serde_json::json!({"__typename": "CheckRun", "name": name, "status": status,
+                           "conclusion": conclusion, "completedAt": "2026-12-04T10:00:00Z"})
+    }
+
+    const T: i64 = 1_796_378_400; // 2026-12-04T10:00:00Z
+
+    #[test]
+    fn check_rollups() {
+        let none: &[String] = &[];
         assert!(matches!(
             view(
                 serde_json::json!([run("ci", "COMPLETED", "SUCCESS")]),
-                "BLOCKED"
+                "CLEAN"
             )
-            .checks(),
+            .checks(none, T),
             Checks::Passed
         ));
         assert!(matches!(
-            view(serde_json::json!([run("ci", "IN_PROGRESS", "")]), "BLOCKED").checks(),
-            Checks::Pending(n) if n == ["ci"]
+            view(serde_json::json!([run("ci", "IN_PROGRESS", "")]), "BLOCKED").checks(none, T),
+            Checks::Pending(d) if d == "waiting on CI: ci"
         ));
         assert!(matches!(
             view(
                 serde_json::json!([run("ci", "COMPLETED", "SUCCESS"), run("lint", "COMPLETED", "FAILURE")]),
                 "BLOCKED"
             )
-            .checks(),
+            .checks(none, T),
             Checks::Failed(n) if n == ["lint"]
         ));
         assert!(matches!(
-            view(serde_json::json!([{"__typename": "StatusContext", "context": "ci/x", "state": "ERROR"}]), "").checks(),
+            view(serde_json::json!([{"__typename": "StatusContext", "context": "ci/x", "state": "ERROR"}]), "").checks(none, T),
             Checks::Failed(n) if n == ["ci/x"]
         ));
         assert!(matches!(
-            view(serde_json::json!([]), "UNKNOWN").checks(),
+            view(serde_json::json!([]), "UNKNOWN").checks(none, T),
+            Checks::Pending(_)
+        ));
+        // Old successful checks do not make an unknown merge state safe.
+        assert!(matches!(
+            view(
+                serde_json::json!([run("ci", "COMPLETED", "SUCCESS")]),
+                "UNKNOWN"
+            )
+            .checks(none, T + BLOCKED_GRACE_SECS + 1),
             Checks::Pending(_)
         ));
         assert!(matches!(
-            view(serde_json::json!([]), "CLEAN").checks(),
+            view(serde_json::json!([]), "CLEAN").checks(none, T),
             Checks::Passed
         ));
         assert_eq!(
             pr_number("https://github.com/o/r/pull/12\n".trim()).unwrap(),
             12
         );
+    }
+
+    /// #196: Pons's own check run had passed, the workflow's required check
+    /// wasn't queued yet, and publish merged (GitHub refused, and the landing
+    /// was marked blocked).
+    #[test]
+    fn a_required_check_that_hasnt_started_keeps_publish_waiting() {
+        let ours = serde_json::json!([run("pons test (mac)", "COMPLETED", "SUCCESS")]);
+        let required = ["quick checks".to_owned()];
+        assert!(matches!(
+            view(ours.clone(), "BLOCKED").checks(&required, T + 5),
+            Checks::Pending(d) if d == "waiting for required checks to start: quick checks"
+        ));
+        // Even when GitHub reports CLEAN (its view can lag), never merge
+        // before a required check reports.
+        assert!(matches!(
+            view(ours.clone(), "CLEAN").checks(&required, T + 5),
+            Checks::Pending(_)
+        ));
+        // The required list unknown: BLOCKED alone means wait...
+        assert!(matches!(
+            view(ours.clone(), "BLOCKED").checks(&[], T + 5),
+            Checks::Pending(d) if d.contains("branch rules")
+        ));
+        // ...but not forever once every check is long done.
+        assert!(matches!(
+            view(ours.clone(), "BLOCKED").checks(&[], T + BLOCKED_GRACE_SECS + 1),
+            Checks::Blocked(_)
+        ));
+        // A missing review is for a person, right away.
+        let mut needs_review = view(ours.clone(), "BLOCKED");
+        needs_review.review_decision = Some("REVIEW_REQUIRED".into());
+        assert!(matches!(
+            needs_review.checks(&[], T + 5),
+            Checks::Blocked(d) if d.contains("approving review")
+        ));
+        // Once the required check ran and passed: merge.
+        let both = serde_json::json!([
+            run("pons test (mac)", "COMPLETED", "SUCCESS"),
+            run("quick checks", "COMPLETED", "SUCCESS")
+        ]);
+        assert!(matches!(
+            view(both.clone(), "CLEAN").checks(&required, T + 5),
+            Checks::Passed
+        ));
+        // Queued, or running: wait.
+        let queued = serde_json::json!([
+            run("pons test (mac)", "COMPLETED", "SUCCESS"),
+            {"__typename": "CheckRun", "name": "quick checks", "status": "QUEUED", "conclusion": ""}
+        ]);
+        assert!(matches!(
+            view(queued, "BLOCKED").checks(&required, T + 5),
+            Checks::Pending(d) if d == "waiting on CI: quick checks"
+        ));
+    }
+
+    #[test]
+    fn merge_refusals_for_pending_checks_mean_wait() {
+        assert!(refused_until_checks(
+            "`gh pr merge` failed: X Pull request #194 is not mergeable: the base branch policy prohibits the merge."
+        ));
+        assert!(refused_until_checks(
+            "GraphQL: Required status check \"quick checks\" is expected. (mergePullRequest)"
+        ));
+        assert!(refused_until_checks(
+            "3 of 4 required status checks are in progress."
+        ));
+        assert!(!refused_until_checks(
+            "GraphQL: Head branch was modified. Review and try the merge again."
+        ));
+        assert!(!refused_until_checks(
+            "Pull request is not mergeable: the merge commit cannot be cleanly created"
+        ));
+    }
+
+    #[test]
+    fn github_times() {
+        assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_time("2026-12-04T10:00:00Z"), Some(T));
+        assert_eq!(parse_time("2026-12-04T10:00:00.123Z"), Some(T));
+        assert_eq!(parse_time("2000-03-01T00:00:01Z"), Some(951_868_801));
+        assert_eq!(parse_time(""), None);
+        assert_eq!(
+            parse_time("0001-01-01T00:00:00Z").map(|t| t < 0),
+            Some(true)
+        );
+    }
+
+    fn queued(id: &str, pr: Option<u64>) -> UnpublishedLanding {
+        let mut l = landing(&format!(
+            "Do {id}\n\nWhy {id}.\n\nPons-Change: {id}\nPons-Lane: {id}"
+        ));
+        l.change_id = id.into();
+        l.lane = id.into();
+        l.pr = pr.map(|number| PrRecord {
+            number,
+            url: format!("https://github.com/o/r/pull/{number}"),
+            branch: "b".into(),
+            head_commit: "h".into(),
+            state: PublishState::ChecksPending,
+            detail: None,
+            merged_commit: None,
+            updated_at: 0,
+        });
+        l
+    }
+
+    fn status_of(landings: Vec<UnpublishedLanding>) -> PublishStatus {
+        PublishStatus {
+            land_via: pons_core::config::LandVia::Pr,
+            authority: pons_core::config::Authority::Git,
+            remote: Some("origin".into()),
+            trunk: "main".into(),
+            root: "/r".into(),
+            landings,
+            fetch_error: None,
+        }
+    }
+
+    #[test]
+    fn batches_take_the_leading_landings_without_a_pull_request() {
+        let ids = |unit: Vec<UnpublishedLanding>| {
+            unit.into_iter().map(|l| l.change_id).collect::<Vec<_>>()
+        };
+        let s = status_of(vec![
+            queued("a", None),
+            queued("b", None),
+            queued("c", None),
+        ]);
+        assert_eq!(ids(next_unit(&s, 10)), ["a", "b", "c"]);
+        assert_eq!(ids(next_unit(&s, 2)), ["a", "b"]);
+        assert_eq!(ids(next_unit(&s, 1)), ["a"]);
+        assert_eq!(ids(next_unit(&s, 0)), ["a"]);
+        // A later landing with its own pull request (`pons set land`) ends the batch.
+        let s = status_of(vec![
+            queued("a", None),
+            queued("b", Some(4)),
+            queued("c", None),
+        ]);
+        assert_eq!(ids(next_unit(&s, 10)), ["a"]);
+        // An open batch is exactly the landings recorded with its pull request.
+        let s = status_of(vec![
+            queued("a", Some(3)),
+            queued("b", Some(3)),
+            queued("c", None),
+        ]);
+        assert_eq!(ids(next_unit(&s, 10)), ["a", "b"]);
+        assert!(next_unit(&status_of(Vec::new()), 10).is_empty());
+    }
+
+    #[test]
+    fn a_batch_body_carries_every_landing_and_its_trailers() {
+        let mut b = queued("b", None);
+        b.issue = Some(42);
+        let (title, body) = unit_text(&[queued("a", None), b]);
+        assert_eq!(title, "Do a; Do b");
+        assert_eq!(
+            body,
+            "2 landings, published together:\n\n1. Do a\n2. Do b\n\n\
+             1. Do a\n\nWhy a.\n\nPons-Change: a\nPons-Lane: a\n\n\
+             2. Do b\n\nWhy b.\n\nCloses #42\n\nPons-Change: b\nPons-Lane: b"
+        );
+        // One landing: exactly its own text, as before.
+        assert_eq!(unit_text(&[queued("a", None)]), pr_text(&queued("a", None)));
+        let long: Vec<_> = (0..12)
+            .map(|i| queued(&format!("landing-number-{i}"), None))
+            .collect();
+        assert_eq!(unit_text(&long).0, "Do landing-number-0 and 11 more");
     }
 }

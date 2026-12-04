@@ -321,6 +321,218 @@ pub fn preview(path: &str) -> Result<String, String> {
     Ok(format!("data:{mime};base64,{}", base64_encode(&bytes)))
 }
 
+/// The longest edge of a thumbnail when the caller doesn't say (#199).
+pub const THUMB_MAX: u32 = 320;
+/// The largest thumbnail edge a caller can ask for.
+pub const THUMB_LIMIT: u32 = 1600;
+/// JPEG quality of thumbnails: small over a weak connection, fine at
+/// thumbnail size.
+const THUMB_QUALITY: u8 = 70;
+
+/// A stored attachment read back (#199): a thumbnail of an image, or the
+/// stored file itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AttachmentData {
+    /// The message's id (its transcript `seq`).
+    pub message: u64,
+    /// The attachment's 0-based place in the message.
+    pub index: usize,
+    /// The stored file's name.
+    pub name: String,
+    /// The type of `data`: the stored file's, or `image/jpeg` / `image/png`
+    /// for a resized thumbnail.
+    pub mime: String,
+    /// The stored file's type (what the message was sent with).
+    pub stored_mime: String,
+    /// The stored file's size in bytes.
+    pub size: u64,
+    /// Whether `data` is the stored file itself (asked for with `full`, or
+    /// an image already within the thumbnail size); false for a resized
+    /// thumbnail.
+    pub full: bool,
+    /// The pixel size of `data`, for images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// The bytes, base64 (standard alphabet).
+    pub data: String,
+}
+
+/// Read attachment `index` of message `message` back from the chat at
+/// `chat_dir`, given the attachments its transcript recorded. Only the file
+/// under `attachments/<message>/` with the recorded name is read (the
+/// recorded absolute path isn't trusted), so this can't reach anything else
+/// on disk. Without `full`, images come back as a thumbnail at most `max`
+/// pixels on the long edge ([`THUMB_MAX`] by default) and other files are
+/// refused; with `full`, the stored file (any type).
+pub fn read_back(
+    chat_dir: &Path,
+    message: u64,
+    index: usize,
+    recorded: &[ChatAttachment],
+    full: bool,
+    max: Option<u32>,
+) -> Result<AttachmentData, String> {
+    let Some(a) = recorded.get(index) else {
+        return Err(format!(
+            "message {message} has {} attachment(s); there's no attachment {index} (they count from 0)",
+            recorded.len()
+        ));
+    };
+    if a.name.is_empty() || a.name != safe_name(&a.name) {
+        return Err(format!("{:?} isn't a stored attachment name", a.name));
+    }
+    let dir = dir_for(chat_dir, message);
+    let real_dir = dir
+        .canonicalize()
+        .map_err(|e| format!("message {message}'s attachments are gone: {e}"))?;
+    // Check the directory too: canonicalizing both the file and a symlinked
+    // attachments/<message> directory would otherwise approve an escape.
+    let real_chat = chat_dir
+        .canonicalize()
+        .map_err(|e| format!("can't read the chat's attachments: {e}"))?;
+    if real_dir != dir_for(&real_chat, message) {
+        return Err(format!(
+            "message {message}'s folder isn't a chat attachment folder"
+        ));
+    }
+    let real = dir
+        .join(&a.name)
+        .canonicalize()
+        .map_err(|e| format!("{} is gone: {e}", a.name))?;
+    if real.parent() != Some(real_dir.as_path()) {
+        return Err(format!("{} isn't a chat attachment", a.name));
+    }
+    let meta = std::fs::metadata(&real).map_err(|e| format!("can't read {}: {e}", a.name))?;
+    if !meta.is_file() {
+        return Err(format!("{} isn't a file", a.name));
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(too_big(&a.name, meta.len()));
+    }
+    let bytes = std::fs::read(&real).map_err(|e| format!("can't read {}: {e}", a.name))?;
+    let mut out = AttachmentData {
+        message,
+        index,
+        name: a.name.clone(),
+        mime: a.mime.clone(),
+        stored_mime: a.mime.clone(),
+        size: bytes.len() as u64,
+        full: true,
+        width: None,
+        height: None,
+        data: String::new(),
+    };
+    if full {
+        if is_image(&a.mime)
+            && let Ok((w, h)) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                .with_guessed_format()
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.into_dimensions().map_err(|e| e.to_string()))
+        {
+            out.width = Some(w);
+            out.height = Some(h);
+        }
+        out.data = base64_encode(&bytes);
+        return Ok(out);
+    }
+    if !is_image(&a.mime) {
+        return Err(format!(
+            "{} isn't an image ({}); ask for the full file instead",
+            a.name, a.mime
+        ));
+    }
+    let max = max.unwrap_or(THUMB_MAX).clamp(16, THUMB_LIMIT);
+    let thumb =
+        thumbnail(&bytes, max).map_err(|e| format!("can't read {} as an image: {e}", a.name))?;
+    match thumb {
+        Thumb::Original { width, height } => {
+            out.width = Some(width);
+            out.height = Some(height);
+            out.data = base64_encode(&bytes);
+        }
+        Thumb::Resized {
+            mime,
+            bytes: small,
+            width,
+            height,
+        } => {
+            out.mime = mime.to_owned();
+            out.full = false;
+            out.width = Some(width);
+            out.height = Some(height);
+            out.data = base64_encode(&small);
+        }
+    }
+    Ok(out)
+}
+
+enum Thumb {
+    /// Already small enough (and upright): send the stored bytes.
+    Original { width: u32, height: u32 },
+    Resized {
+        mime: &'static str,
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+}
+
+/// Shrink an image to fit `max`×`max`, turned upright by its EXIF
+/// orientation, as JPEG (PNG when it has transparency). GIFs give their
+/// first frame.
+fn thumbnail(bytes: &[u8], max: u32) -> Result<Thumb, String> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_decoder()
+        .map_err(|e| e.to_string())?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let (w, h) = decoder.dimensions();
+    let upright = orientation == image::metadata::Orientation::NoTransforms;
+    if upright && w <= max && h <= max {
+        return Ok(Thumb::Original {
+            width: w,
+            height: h,
+        });
+    }
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    img.apply_orientation(orientation);
+    let small = if img.width() > max || img.height() > max {
+        img.thumbnail(max, max)
+    } else {
+        img
+    };
+    let (width, height) = (small.width(), small.height());
+    let mut out = Vec::new();
+    let mime = if small.color().has_alpha() {
+        small
+            .to_rgba8()
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        "image/png"
+    } else {
+        small
+            .to_rgb8()
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut out,
+                THUMB_QUALITY,
+            ))
+            .map_err(|e| e.to_string())?;
+        "image/jpeg"
+    };
+    Ok(Thumb::Resized {
+        mime,
+        bytes: out,
+        width,
+        height,
+    })
+}
+
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(bytes: &[u8]) -> String {
@@ -372,6 +584,31 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn read_back_rejects_symlinked_storage_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let chat = temp.path().join("chat");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(chat.join("attachments")).unwrap();
+        std::fs::create_dir_all(outside.join("1")).unwrap();
+        std::fs::write(outside.join("secret.txt"), "private").unwrap();
+        std::fs::write(outside.join("1/secret.txt"), "private").unwrap();
+        let recorded = [ChatAttachment {
+            name: "secret.txt".into(),
+            mime: "text/plain".into(),
+            path: String::new(),
+            size: 7,
+        }];
+        let message_dir = dir_for(&chat, 1);
+        std::os::unix::fs::symlink(&outside, &message_dir).unwrap();
+        assert!(read_back(&chat, 1, 0, &recorded, true, None).is_err());
+        std::fs::remove_file(&message_dir).unwrap();
+        std::fs::remove_dir(chat.join("attachments")).unwrap();
+        std::os::unix::fs::symlink(&outside, chat.join("attachments")).unwrap();
+        assert!(read_back(&chat, 1, 0, &recorded, true, None).is_err());
+    }
 
     #[test]
     fn base64_round_trips() {

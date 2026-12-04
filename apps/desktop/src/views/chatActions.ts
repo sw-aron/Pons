@@ -114,6 +114,8 @@ export function describeTool(repo: string, rawName: string, input: unknown, resu
     }
     case "pons_unland": return a("Unlanded", str(inp.lane) ?? str(inp.change), [tab("history", "history")]);
     case "pons_review": return a("Reviewed", undefined, laneLink());
+    case "pons_overlaps": return laneName ? a("Checked which lanes overlap", undefined, laneLink()) : a("Checked which lanes overlap");
+    case "pons_conflicts": return a(inp.fix === true ? "Started a conflict fixer in" : "Looked at the conflicts in", undefined, laneLink());
     case "pons_test": {
       const passed = o.passed === true ? " (passed)" : o.passed === false ? " (failed)" : "";
       return a(`Ran checks${passed} on`, undefined, laneLink());
