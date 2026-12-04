@@ -447,9 +447,29 @@ fn gh_program() -> String {
         .unwrap_or_else(|| "gh".to_owned())
 }
 
+const PUBLISH: &str = "publishing through pull requests";
+
+/// Who a `gh` call acts as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GhAs {
+    /// The repo's credentials: the GitHub App's installation token when the
+    /// app covers the repo, else its git account's (reads, comments, issue
+    /// sync, PR edits).
+    Repo,
+    /// The repo's git account, or gh's own login for the system setup;
+    /// never the App. For `gh pr create` and `gh pr merge`, because GitHub
+    /// credits a squash commit to the pull request's author (L105).
+    Author,
+}
+
 /// Run `gh` in the repo (so it finds the GitHub repo from the git remote).
 async fn gh(root: &Path, args: Vec<String>) -> Result<String, String> {
-    gh_for(root, args, "publishing through pull requests").await
+    gh_as(root, args, PUBLISH, GhAs::Repo).await
+}
+
+/// [`gh`] as the repo's git account, for calls that author commits on trunk.
+async fn gh_author(root: &Path, args: Vec<String>) -> Result<String, String> {
+    gh_as(root, args, PUBLISH, GhAs::Author).await
 }
 
 /// [`gh`], naming what needs it (`purpose`) if `gh` isn't installed.
@@ -458,19 +478,42 @@ pub(crate) async fn gh_for(
     args: Vec<String>,
     purpose: &str,
 ) -> Result<String, String> {
+    gh_as(root, args, purpose, GhAs::Repo).await
+}
+
+async fn gh_as(root: &Path, args: Vec<String>, purpose: &str, who: GhAs) -> Result<String, String> {
     let root = root.to_owned();
     let purpose = purpose.to_owned();
-    let what = format!("gh {}", args.first().cloned().unwrap_or_default());
+    let what = format!(
+        "gh {}",
+        args.iter().take(2).cloned().collect::<Vec<_>>().join(" ")
+    );
     tokio::task::spawn_blocking(move || {
         let program = gh_program();
-        // The repo's git account, if it has one: its token for this call
-        // only (`GH_TOKEN`), never gh's stored login or config.
-        let creds = pons_core::accounts::Credentials::for_root(&root)?;
+        // The repo's credentials for this call only (`GH_TOKEN`), never
+        // gh's stored login or config, except for the system setup.
+        let creds = match who {
+            GhAs::Repo => pons_core::accounts::Credentials::for_root(&root)?,
+            GhAs::Author => pons_core::accounts::Credentials::author_for_root(&root)?,
+        };
         let redact = |text: String| match &creds {
             Some(c) => c.redact(&text),
             None => text,
         };
-        let out = Command::new(&program)
+        let mut command = Command::new(&program);
+        if who == GhAs::Author {
+            // An inherited token may itself belong to an App. Without an
+            // account token, use gh's stored login, not ambient credentials.
+            for key in [
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_ENTERPRISE_TOKEN",
+                "GITHUB_ENTERPRISE_TOKEN",
+            ] {
+                command.env_remove(key);
+            }
+        }
+        let out = command
             .args(&args)
             .current_dir(&root)
             .env("GH_PROMPT_DISABLED", "1")
@@ -493,6 +536,7 @@ pub(crate) async fn gh_for(
         }
         let stderr = redact(String::from_utf8_lossy(&out.stderr).trim().to_owned());
         if let Some(c) = &creds
+            && !c.is_app()
             && (stderr.contains("HTTP 401") || stderr.contains("Bad credentials"))
         {
             return Err(format!(
@@ -501,7 +545,17 @@ pub(crate) async fn gh_for(
                 c.account().id
             ));
         }
-        if stderr.contains("gh auth login") || stderr.contains("not logged in") {
+        let logged_out = stderr.contains("gh auth login") || stderr.contains("not logged in");
+        if logged_out && who == GhAs::Author {
+            // Never fall back to the App: its name would author trunk.
+            return Err(format!(
+                "`{what}` needs a GitHub login to act as: pull requests are opened and \
+                 merged as the repo's git account (not the Pons GitHub App) so it authors \
+                 the commits on trunk. Assign an account with a token \
+                 (`pons account login`, then `pons account use <id>`) or run `gh auth login` ({stderr})"
+            ));
+        }
+        if logged_out {
             return Err(format!(
                 "the GitHub CLI isn't logged in; run `gh auth login` ({stderr})"
             ));
@@ -522,7 +576,7 @@ async fn gh_create(
     let args = [
         "pr", "create", "--base", base, "--head", head, "--title", title, "--body", body,
     ];
-    match gh(root, args.iter().map(|s| s.to_string()).collect()).await {
+    match gh_author(root, args.iter().map(|s| s.to_string()).collect()).await {
         Ok(out) => out
             .lines()
             .rev()
@@ -621,7 +675,7 @@ async fn gh_merge(
     body: &str,
     head: &str,
 ) -> Result<(), String> {
-    gh(
+    gh_author(
         root,
         vec![
             "pr".into(),
@@ -660,6 +714,9 @@ async fn delete_remote_branch(root: &Path, remote: &str, branch: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod auth;
 
     fn landing(message: &str) -> UnpublishedLanding {
         UnpublishedLanding {
