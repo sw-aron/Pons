@@ -1,5 +1,6 @@
 // The project's main chat: the orchestrator that works only through Pons.
-// Read, send (queued while a turn runs), stop, answer approvals inline, and
+// Read, send (queued while a turn runs; Edit or Unsend one no turn has yet,
+// #183), stop, answer approvals inline, and
 // manage sessions: end with a handoff (the chat writes a summary and notes),
 // start over, or read earlier sessions. Opening it opens the session
 // (`chat_open`, creating one if there's none) with the composer focused; the
@@ -22,7 +23,7 @@ export default function MainChat() {
   const t = useTheme();
   const router = useRouter();
   const client = useClient();
-  const { me, demo } = useSession();
+  const { me, demo, host } = useSession();
   const { repo, draft } = useLocalSearchParams<{ repo: string; draft?: string }>();
   const name = repo.split("/").pop() ?? repo;
   // The first load opens the session; later ones (even before any entry) only read.
@@ -124,10 +125,18 @@ export default function MainChat() {
         canAnswer={canAdmin(me, demo)}
         cantSend={canWrite(me, demo) ? null : "Talking to the chat needs a write token (it starts agents and lands)."}
         canAttach
+        chatKey={JSON.stringify([demo ? "demo" : host?.id, "main", repo])}
         onSend={async (text, attachments) => {
           const sent = await client.chatSend(repo, text, attachments);
           chat.setStatus(sent.status);
           await chat.refresh();
+          return sent.id;
+        }}
+        onUnsend={async (id) => {
+          const unsent = await client.chatUnsend(repo, id);
+          chat.setStatus(unsent.status);
+          await chat.refresh();
+          return unsent.message;
         }}
         onStop={async () => {
           chat.setStatus(await client.chatStop(repo));

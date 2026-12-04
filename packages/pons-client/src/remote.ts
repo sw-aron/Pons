@@ -11,6 +11,7 @@ import type {
   ChatLog,
   ChatOpened,
   ChatSent,
+  ChatUnsent,
   ChatSession,
   ChatSessionView,
   ChatStatus,
@@ -161,6 +162,7 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     chatStatus: (repo) => request<ChatStatus>(repo, "chat_status"),
     chatSend: (repo, text, attachments = []) =>
       request<ChatSent>(repo, "chat_send", { text, from: actor, ...(attachments.length ? { attachments } : {}) }),
+    chatUnsend: (repo, id) => request<ChatUnsent>(repo, "chat_unsend", { id, by: actor }),
     chatStop: (repo, clearQueue = false, background = false) =>
       request<ChatStatus>(repo, "chat_stop", {
         ...(clearQueue ? { clear_queue: true } : {}),

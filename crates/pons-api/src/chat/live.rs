@@ -10,6 +10,12 @@
 //!   Code's `result`. A message sent mid-turn is seen at the turn's next
 //!   step instead of waiting for it to end. Until echoed, a message stays in
 //!   the queue (marked sent).
+//! - **Mid-turn messages wait for a step boundary** (L103): a person's
+//!   message sent while a turn runs stays in Pons's queue (`next_step`), so
+//!   it can still be unsent or edited, until the stream shows the current
+//!   step ended (an assistant message, a tool call or a tool result); then
+//!   it's written, in time for the next step. No timer: a turn that ends
+//!   first sends it as the next turn.
 //! - **stdin is a FIFO** (`live/<n>.in`) that the process's `sh` wrapper
 //!   holds open, so the process outlives the runner (a `ponsd` restart) and
 //!   the next runner reattaches: it opens the FIFO to write and follows the
@@ -498,9 +504,12 @@ fn sendable(state: &ChatState) -> Option<Vec<QueuedMessage>> {
     {
         return None;
     }
+    // A message sent mid-turn waits for the turn's step to end (L103), and
+    // so does everything after it (they go in order).
+    let held = |m: &QueuedMessage| m.next_step && state.running.is_some();
     let batch: Vec<QueuedMessage> = unsent
         .iter()
-        .take_while(|m| m.source != END_SOURCE)
+        .take_while(|m| m.source != END_SOURCE && !held(m))
         .map(|m| (*m).clone())
         .collect();
     (!batch.is_empty()).then_some(batch)
@@ -848,11 +857,35 @@ fn line_in(
         (Some(event), Some(p)) => track_tasks(p, event),
         _ => false,
     };
+    // The running turn's step ended (L103): messages held for it go now,
+    // in time for its next step.
+    let step_ended = live_turn.is_some() && kinds.iter().any(ends_step);
+    let mut released = false;
+    if step_ended {
+        for m in &mut chat.state.queue {
+            released |= std::mem::take(&mut m.next_step);
+        }
+    }
     let turn = live_turn.map(|r| r.turn);
     for k in kinds {
         chat.push(turn, Some(no), k);
     }
-    Ok(tasks_changed)
+    Ok(tasks_changed || released)
+}
+
+/// Whether a stream entry marks the end of one of the turn's steps: the
+/// model finished a message (text or a tool call) or a tool returned. The
+/// parser drops subagent traffic, so a subagent's steps don't count (its
+/// parent tool is still running). Claude Code reads input written after this
+/// before its next model call (after the running tools, if any), so a held
+/// message is handed over here, not earlier.
+fn ends_step(kind: &ChatEntryKind) -> bool {
+    matches!(
+        kind,
+        ChatEntryKind::Assistant { .. }
+            | ChatEntryKind::ToolCall { .. }
+            | ChatEntryKind::ToolResult { .. }
+    )
 }
 
 /// Claude Code took in batch `uuid`: start a turn with it, or add it to the
@@ -1367,6 +1400,7 @@ mod tests {
             sent: sent.then(|| "u".to_owned()),
             attachments: Vec::new(),
             context: None,
+            next_step: false,
         }
     }
 
@@ -1393,7 +1427,7 @@ mod tests {
         assert_eq!(ids(sendable(&state)), Some(vec![2]));
         state.queue[0].sent = Some("u".into());
         assert_eq!(ids(sendable(&state)), None, "3 waits for the settle turn");
-        // Mid-turn messages go straight away.
+        // Mid-turn messages that aren't held for the step go straight away.
         let state = ChatState {
             queue: vec![q(4, "user", false), q(5, "event", false)],
             running: Some(RunningTurn {
@@ -1418,6 +1452,248 @@ mod tests {
         let mut stopping = state.clone();
         stopping.running.as_mut().unwrap().stop_requested = true;
         assert_eq!(ids(sendable(&stopping)), None);
+        // One held for the step holds what's after it too (L103).
+        let mut held = state.clone();
+        held.queue[1].next_step = true;
+        assert_eq!(ids(sendable(&held)), Some(vec![4]));
+        held.queue[0].next_step = true;
+        assert_eq!(ids(sendable(&held)), None);
+        // With no turn running it goes.
+        held.running = None;
+        assert_eq!(ids(sendable(&held)), Some(vec![4, 5]));
+    }
+
+    fn live_turn() -> RunningTurn {
+        RunningTurn {
+            turn: 1,
+            pid: 1,
+            started_at: 0,
+            messages: vec![1],
+            session_id: "s".into(),
+            resumed: false,
+            model: None,
+            effort: None,
+            stop_requested: false,
+            spawn_error: None,
+            task: "x".into(),
+            live: Some(1),
+            first_line: 0,
+            stop_at: None,
+        }
+    }
+
+    /// L103: a person's message sent while a live turn runs is held in Pons
+    /// until the stream shows the turn's step ended, can be unsent until
+    /// then, and is written to the process after it.
+    #[test]
+    fn mid_turn_messages_wait_for_the_step_boundary() {
+        let root = super::super::tests::temp_home().join("mid-turn-step");
+        let dir = chat_dir(&root);
+        update(&root, |chat| {
+            chat.state.running = Some(live_turn());
+            chat.state.live = Some(process());
+            Ok(())
+        })
+        .unwrap();
+        let send_text = |text: &str| {
+            super::super::send(
+                &root,
+                &super::super::ChatSendOptions {
+                    text: text.into(),
+                    from: Some("human:me".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let oops = send_text("oops");
+        let keep = send_text("keep");
+        assert!(oops.queued);
+        assert!(
+            keep.status
+                .queue
+                .iter()
+                .all(|m| m.next_step && m.sent.is_none())
+        );
+        assert!(
+            sendable(&read_state(&dir, &root)).is_none(),
+            "held for the step"
+        );
+
+        // Lines that don't end a step (system events, thinking, subagent
+        // traffic) don't release it.
+        let mut t = Tail::new(1);
+        let quiet = [
+            json!({"type":"system","subtype":"status"}),
+            json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm"}]}}),
+            json!({"type":"assistant","parent_tool_use_id":"toolu_task","message":{"content":[{"type":"text","text":"subagent"}]}}),
+            json!({"type":"user","parent_tool_use_id":"toolu_task","message":{"content":[{"type":"tool_result","tool_use_id":"x","content":"sub"}]}}),
+        ];
+        let feed = |t: &mut Tail, line: &Value| {
+            let no = t.line_no;
+            t.line_no += 1;
+            update(&root, |chat| line_in(chat, t, &line.to_string(), no, false))
+                .unwrap()
+                .0
+        };
+        for line in &quiet {
+            assert!(!feed(&mut t, line), "{line}");
+        }
+        assert!(sendable(&read_state(&dir, &root)).is_none());
+
+        // Before the step ends it can be taken back.
+        super::super::unsend(&root, oops.id, Some("human:me")).unwrap();
+
+        // A replayed line (an earlier runner recorded it) doesn't count again.
+        let result = json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},"parent_tool_use_id":null});
+        let no = t.line_no;
+        update(&root, |chat| {
+            line_in(chat, &mut t, &result.to_string(), no, true)
+        })
+        .unwrap();
+        assert!(sendable(&read_state(&dir, &root)).is_none());
+
+        // The tool result ends the step: it's released (the status changed)
+        // and goes to the process.
+        t.line_no = no;
+        assert!(feed(&mut t, &result));
+        let state = read_state(&dir, &root);
+        assert!(state.queue.iter().all(|m| !m.next_step));
+        let batch = sendable(&state).expect("released");
+        assert_eq!(
+            batch.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![keep.id]
+        );
+        std::fs::create_dir_all(live_dir(&dir)).unwrap();
+        std::fs::write(fifo_path(&dir, 1), "").unwrap();
+        send(&root, batch, None, &|_| {}).unwrap();
+        let written = std::fs::read_to_string(fifo_path(&dir, 1)).unwrap();
+        assert!(
+            written.contains("keep") && !written.contains("oops"),
+            "{written}"
+        );
+        let err = super::super::unsend(&root, keep.id, Some("human:me")).unwrap_err();
+        assert!(err.contains("already taken by the running turn"), "{err}");
+
+        // An assistant message ends a step too; a turn that ends first
+        // releases what's held, to go as the next turn.
+        let next = send_text("next");
+        assert!(
+            read_state(&dir, &root)
+                .queue
+                .iter()
+                .any(|m| m.id == next.id && m.next_step)
+        );
+        assert!(feed(
+            &mut t,
+            &json!({"type":"assistant","message":{"content":[{"type":"text","text":"done"}]},"parent_tool_use_id":null})
+        ));
+        let after = send_text("after");
+        assert!(feed(
+            &mut t,
+            &json!({"type":"result","subtype":"success","total_cost_usd":0.01})
+        ));
+        let state = read_state(&dir, &root);
+        assert!(state.running.is_none());
+        assert!(state.queue.iter().any(|m| m.id == after.id && !m.next_step));
+    }
+
+    #[test]
+    fn boundary_delivery_rechecks_unsend_and_reserves_each_message_once() {
+        let root = super::super::tests::temp_home().join("boundary-unsend");
+        let dir = chat_dir(&root);
+        let mut tail = Tail::new(1);
+        let (batch, _) = update(&root, |chat| {
+            chat.state.running = Some(live_turn());
+            chat.state.live = Some(process());
+            chat.state.turns = 1;
+            chat.state.last_seq = 4;
+            chat.state.queue = vec![q(2, "user", false), q(3, "user", false), q(4, "event", false)];
+            for m in &mut chat.state.queue {
+                m.text = format!("message-{}", m.id);
+                m.next_step = m.source == "user";
+            }
+            assert!(sendable(&chat.state).is_none(), "the event cannot overtake held messages");
+            let boundary = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}});
+            assert!(line_in(chat, &mut tail, &boundary.to_string(), 0, false)?);
+            Ok(sendable(&chat.state).unwrap())
+        }).unwrap();
+        std::fs::create_dir_all(live_dir(&dir)).unwrap();
+        std::fs::write(fifo_path(&dir, 1), "").unwrap();
+
+        // Unsend wins after selection but before the runner reserves the batch.
+        super::super::unsend(&root, 2, Some("human:me")).unwrap();
+        send(&root, batch, None, &|_| {}).unwrap();
+        assert!(
+            std::fs::read_to_string(fifo_path(&dir, 1))
+                .unwrap()
+                .is_empty()
+        );
+        let batch = sendable(&read_state(&dir, &root)).unwrap();
+        assert_eq!(batch.iter().map(|m| m.id).collect::<Vec<_>>(), vec![3, 4]);
+        send(&root, batch.clone(), None, &|_| {}).unwrap();
+        let written = std::fs::read_to_string(fifo_path(&dir, 1)).unwrap();
+        assert!(!written.contains("message-2"));
+        assert!(written.find("message-3").unwrap() < written.find("message-4").unwrap());
+        // Delivery wins the opposite ordering: neither Unsend nor a stale
+        // selection can take or write the reserved messages again.
+        assert!(super::super::unsend(&root, 3, Some("human:me")).is_err());
+        send(&root, batch, None, &|_| {}).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fifo_path(&dir, 1)).unwrap(),
+            written
+        );
+        let input: Value = serde_json::from_str(&written).unwrap();
+        let echo = json!({"type":"user","isReplay":true,"uuid":input["uuid"]});
+        update(&root, |chat| {
+            line_in(chat, &mut tail, &echo.to_string(), 1, false)?;
+            line_in(chat, &mut tail, &echo.to_string(), 2, false)?;
+            assert_eq!(chat.state.running.as_ref().unwrap().messages, vec![1, 3, 4]);
+            assert!(chat.state.queue.is_empty());
+            assert!(chat.state.live.as_ref().unwrap().sent.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn held_messages_start_a_followup_when_the_turn_has_no_more_steps() {
+        let root = super::super::tests::temp_home().join("held-followup");
+        let dir = chat_dir(&root);
+        let mut tail = Tail::new(1);
+        let (batch, _) = update(&root, |chat| {
+            chat.state.running = Some(live_turn());
+            chat.state.live = Some(process());
+            chat.state.turns = 1;
+            chat.state.last_seq = 3;
+            chat.state.queue = vec![q(2, "user", false), q(3, "user", false)];
+            for m in &mut chat.state.queue {
+                m.next_step = true;
+            }
+            assert!(sendable(&chat.state).is_none());
+            let result = json!({"type":"result","subtype":"success"});
+            assert!(line_in(chat, &mut tail, &result.to_string(), 0, false)?);
+            assert!(chat.state.running.is_none());
+            assert!(chat.state.queue.iter().all(|m| !m.next_step));
+            Ok(sendable(&chat.state).unwrap())
+        })
+        .unwrap();
+        std::fs::create_dir_all(live_dir(&dir)).unwrap();
+        std::fs::write(fifo_path(&dir, 1), "").unwrap();
+        send(&root, batch, None, &|_| {}).unwrap();
+        let input: Value =
+            serde_json::from_str(&std::fs::read_to_string(fifo_path(&dir, 1)).unwrap()).unwrap();
+        let echo = json!({"type":"user","isReplay":true,"uuid":input["uuid"]});
+        update(&root, |chat| {
+            assert!(line_in(chat, &mut tail, &echo.to_string(), 1, false)?);
+            let turn = chat.state.running.as_ref().unwrap();
+            assert_eq!(turn.turn, 2);
+            assert_eq!(turn.messages, vec![2, 3]);
+            assert!(chat.state.queue.is_empty());
+            assert!(chat.state.live.as_ref().unwrap().sent.is_empty());
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

@@ -3255,7 +3255,8 @@ started; they stop when the process idles out or closes)."
     #[tool(
         description = "Take back a message sent to the main chat that's still queued (no turn has taken it in): it leaves \
 the queue, so the chat never sees it, and a message_unsent transcript entry hides it. Returns the message (text, \
-attachments) so it can be edited and sent again. Refused once the running turn has it (stop the turn instead)."
+attachments) so it can be edited and sent again. A message sent mid-turn waits for the turn's next step (next_step \
+in the queue) and can be taken back until then. Refused once the running turn has it (stop the turn instead)."
     )]
     async fn pons_chat_unsend(
         &self,

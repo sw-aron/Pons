@@ -1711,8 +1711,8 @@ message to the transcript and the queue; when the running turn ends,
 **everything queued runs as one follow-up turn** (merged: "N messages arrived
 while you were busy; answer them together: 1. … 2. …", events prefixed
 `[Pons event]`), so a burst costs one turn and the model sees it whole.
-(In live mode a message sent mid-turn goes to the running turn instead; see
-#68 below.) A message is shown as **queued** only while a turn is running
+(In live mode a message sent mid-turn goes to the running turn instead, at
+its next step; see #68 and L103 below.) A message is shown as **queued** only while a turn is running
 (`ChatSent.queued` likewise); one sent with no turn running is starting
 one, so the apps show it as a normal message with a quiet "starting…" until
 its turn begins (#144). `stop` interrupts a live turn (below); a per-turn run gets
@@ -1779,12 +1779,36 @@ taken by the running turn"; Stop, then send a corrected message. `!` command
 output the message carried moves to the next queued message (skipping settle
 turns, which use their own prompt), or the next one sent. Live delivery reads
 the message contents again under the lock, including any moved output.
-An agent actor can only unsend its own messages. In live mode a
-message sent mid-turn is handed over almost at once, so Unsend mostly
-applies while a stop is pending, during a settle turn, in per-turn mode, or
-in the moment before the runner picks it up. App: hovering a queued message
-or focusing its actions with the keyboard shows Edit and Unsend; one the
-running turn has shows "Being worked on" and Stop.
+An agent actor can only unsend its own messages. In live mode a person's
+message sent mid-turn waits in the queue for the turn's next step (L103,
+`next_step` below), so it can be unsent or edited until the turn's current
+step ends. App: hovering a queued message or focusing its actions with the
+keyboard shows Edit and Unsend (a mid-turn one is marked "sends at the next
+step"); one the running turn has shows "Being worked on" and Stop. Phone
+(L103): Edit and Unsend under a queued bubble, or long-press it for the
+same choice; Edit asks before replacing a draft. The host never hands
+stored attachment files to another device, so the phone puts back the
+photos it sent itself (kept in memory for its last few messages, keyed by
+host and chat); when those photos aren't available it restores text, after
+asking. Read-only phone connections don't offer Edit or Unsend.
+
+**Mid-turn messages wait for the next step (L103).** A person's message
+(`source` `user`) sent while a live turn runs is queued with `next_step:
+true` and is not written to the process until the turn's output shows its
+current step ended: the model finished a message (an `assistant` text or a
+`tool_call` entry) or a tool returned (`tool_result`). Subagent traffic
+doesn't count (its parent tool is still running). Then the runner clears
+`next_step` on everything queued (under the chat lock) and writes it as
+usual; Claude Code reads input that arrived before its next model call, so
+it joins the turn there (`turn_input`), or, if the turn ends first, starts
+the next one. There's no timer: a turn that ends first clears `next_step`
+and the message goes as the next turn. A held message holds the ones after
+it (they go in order). Pons events aren't held. The window is the rest of
+the step that was running when it was sent: sent while a tool runs, it can
+be edited until the tool returns; sent while the model writes, until it
+finishes that message. Per-turn runs (live off) were already queued until
+the turn ends; the main chat runs only Claude Code, so there's no agent
+without a detectable boundary.
 
 **App view (#66).** Each repo has a Chat tab (first tab, and a Chat row under
 the repo in the sidebar, pulsing while a turn runs). It loads the last 200
@@ -1797,7 +1821,8 @@ onto Activity) and PR URLs found in the result; other
 tools (Read, Write, ...) are muted. Pons events are a tinted card; notices
 are centered lines; `turn_end` shows how it ended, its duration and the cost
 marked "est." (API prices; subscriptions aren't billed per turn). Messages in
-`status.queue` show as queued below the running turn, and a message sent
+`status.queue` show as queued below the running turn (a `next_step` one
+as "sends at the next step", L103), and a message sent
 mid-turn is placed before the `turn_start` that answers it. Composer (#104,
 shared with lane agent chats, like T3 Code's): a textarea ("Ask anything. @
 files, / commands"; Enter sends, Shift+Enter is a new line), attachment chips,
@@ -2262,7 +2287,8 @@ per-turn runs.
   turn. `total_cost_usd` is cumulative per process, so a turn's cost is the
   difference from the last one (still an API-price estimate: "est.").
 - **Queue.** A message stays in `queue` with `sent: <uuid>` until it is taken
-  in. A settle (`end`) message is sent alone, after the rest. Changing the
+  in. A person's message sent mid-turn is first held for the turn's next
+  step (`next_step`, L103). A settle (`end`) message is sent alone, after the rest. Changing the
   model, `reset` and `end` close the process (the next message `--resume`s).
 - **Idle exit.** After `PONS_CHAT_IDLE_SECS` (default 900, 15 minutes) with
   no turn, the runner closes stdin and the process exits; the next message
@@ -4058,3 +4084,4 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | AskUserQuestion is a question, not an approval (#157). It already reaches `pons_permission_prompt`; instead of a new request type, a question is an approval with `category: question` plus `answers` on the answer, so storage, waiting, expiry, cancellation, events, pushes and the remote role check are shared with approvals. Answering reuses `chat_answer` (`allow` + `answers`; deny dismisses) and gets its own CLI command and MCP tool (`pons chat reply`, `pons_chat_reply`) for a usable shape. Answers go back as `updatedInput.answers` keyed by question text, multi-select labels joined with ", ", per Claude Code's `AskUserQuestionInput`/`Output` types. Questions bypass the policy, "always allow" (also filtered when read, for lists an older Pons stored it in) and approval modes, and the chat's and agents' settings list `AskUserQuestion` under `ask` so no mode auto-allows it before Pons sees it. An unanswered question denies with a message telling the agent the owner chose nothing, so it doesn't claim defaults were picked. The desktop keeps a copy of `pons-client`'s question helpers (`src/questions.ts`), as it does for client shapes. |
 | 2026-12-03 | Pons GitHub App (#135): created by the manifest flow through a short-lived loopback listener (no Pons-hosted service, no shared app); secrets only in the keychain (the key split into parts for `security -i`), non-secret fields in `~/.pons/github-app.toml`. JWTs signed with `ring` (already used for Access JWTs) rather than `jsonwebtoken`; one-repo installation tokens cached per process until 5 minutes before expiry, injected through the existing `Credentials` so every git and gh path gets them, falling back to the account on any failure. Check runs are posted only for pushed commits, one per device (`pons test (<device>)`, a `CheckReport` struct #134 can feed). Webhooks are optional (signature instead of a device token, Funnel or the cloud host to expose only that path); otherwise ponsd polls issue sync. Only the owner drives Pons: events are classified after the signature by sender id against the owner id stored at setup plus an allowlist (empty by default); outsiders' events are at most synced as data, re-runs need a trusted sender, our own check run, no fork, and a local lane whose tree is the commit's. Create/remove/trust are host-only owner actions with no MCP tool. |
 | 2026-12-03 | Chat unsend (#183): only messages no turn has are taken back, and "has" includes being written to the live process: Claude Code's stream-json input has no way to retract a line, and closing the process to drop it would also kill the running turn and its background tasks, which is Stop's job. So Edit/Unsend is a queue operation (`chat_unsend` under the chat lock, a `message_unsent` transcript entry rather than rewriting the append-only transcript), and a taken message offers Stop instead. |
+| 2026-12-03 | Mid-turn messages wait for the next step (L103): a live turn's mid-turn message is held in Pons until the stream shows the running step ended (an assistant message, a tool call or a tool result on the main thread), then written. Writing it earlier gains nothing (Claude Code only reads input between steps) and makes it impossible to take back, since a line written to stream-json input can't be retracted. Releasing at the end of whichever step was running (model or tool) rather than only at tool results keeps the delay at most one step: a message released right after a tool result may miss the model call that follows and be read one step later or as the next turn, which is still delivery. No timer, so nothing depends on how fast the agent or the machine is. Clients see `next_step` on the queued message. The phone restores only photos it sent itself on Edit: the remote API refuses attachment paths and doesn't serve stored attachments, and adding a read of chat attachment files to the remote surface wasn't worth it for this. |

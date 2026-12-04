@@ -320,6 +320,9 @@ function Transcript(props: {
   const pending = useMemo(() => (status?.queue ?? []).filter((q) => !q.sent).map((q) => q.id), [status]);
   const queued = useMemo(() => new Set(status?.running ? pending : []), [status?.running, pending]);
   const starting = useMemo(() => new Set(status?.running ? [] : pending), [status?.running, pending]);
+  // Sent mid-turn and held until the running turn's step ends (L103): it
+  // joins this turn at its next step, and can be edited or unsent until then.
+  const nextStep = useMemo(() => new Set(status?.running ? (status.queue ?? []).filter((q) => q.next_step && !q.sent).map((q) => q.id) : []), [status]);
   // Handed to the live process: the running turn reads it at its next step.
   const handedOver = useMemo(() => new Set((status?.queue ?? []).filter((q) => q.sent).map((q) => q.id)), [status]);
 
@@ -359,7 +362,7 @@ function Transcript(props: {
         }
       }
       const row = <EntryRow key={e.seq} repo={repo} go={go} entry={e} live={false} queued={queued.has(e.seq)}
-        starting={starting.has(e.seq)} spoke={false} userActions={userActions} />;
+        nextStep={nextStep.has(e.seq)} starting={starting.has(e.seq)} spoke={false} userActions={userActions} />;
       if (queued.has(e.seq)) { waiting.push(row); continue; }
       const at = answeredBy.get(e.seq);
       if (at !== undefined && at > e.seq + 1) {
@@ -435,7 +438,8 @@ function Transcript(props: {
 }
 
 // Hover actions on a person's message (#183): Edit and Unsend while it's
-// queued; once the running turn has it, it can't be taken back, so Stop
+// queued (including one sent mid-turn until the turn's step ends, L103);
+// once the running turn has it, it can't be taken back, so Stop
 // (then send a corrected message) is all there is.
 function MessageActions(props:
   | { taken?: false; onEdit: () => Promise<void>; onUnsend: () => Promise<void> }
@@ -639,11 +643,16 @@ function QuestionCard({ repo, entry: e, answer }: { repo: string; entry: Request
 
 function EntryRow(props: {
   repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; starting: boolean; spoke: boolean;
+  /** Queued for the running turn's next step (L103) rather than the next turn. */
+  nextStep?: boolean;
   actions?: CodeActions;
   /** Edit / Unsend on a person's message (#183). */
   userActions?: ReactNode;
 }) {
-  const { repo, go, entry: e, result, live, queued, starting, spoke, actions, userActions } = props;
+  const { repo, go, entry: e, result, live, queued, starting, spoke, actions, userActions, nextStep } = props;
+  const queuedChip = queued && (nextStep
+    ? <span className="chip" title="The chat reads it when its current step ends (a tool finishes or it finishes a message). Until then you can edit or unsend it.">sends at the next step</span>
+    : <span className="chip">queued</span>);
   switch (e.kind) {
     case "user":
       return (
@@ -651,7 +660,7 @@ function EntryRow(props: {
           {(queued || starting || !e.from.startsWith("human:")) && (
             <div className="chat-user-meta faint small-text">
               {!e.from.startsWith("human:") && <span>{e.from.replace(/^agent:/, "")}</span>}
-              {queued && <span className="chip">queued</span>}
+              {queuedChip}
               {starting && <span className="starting">starting…</span>}
             </div>
           )}

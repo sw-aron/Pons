@@ -5945,8 +5945,8 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                 return out.print(&sent, || {
                     if sent.queued && sent.status.live && sent.status.running {
                         format!(
-                            "Sent (message {}); the running turn sees it at its next step.\n  watch: pons chat log -f",
-                            sent.id
+                            "Sent (message {}); the running turn sees it at its next step (until then: pons chat unsend {}).\n  watch: pons chat log -f",
+                            sent.id, sent.id
                         )
                     } else if sent.queued {
                         format!(

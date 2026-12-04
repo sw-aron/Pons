@@ -558,6 +558,8 @@ fn messages_reach_a_live_turn_and_stop_interrupts_it() {
     let slow = env.json(&["chat", "send", "SLOW: take your time"]);
     assert_eq!(slow["queued"], false);
     env.wait_until("the slow turn to start", |s| s["running"] == true);
+    // Wait for the slow turn to be mid-way (its slow tool running).
+    wait_for_text(&env, "thinking slowly");
     let two = env.json(&["chat", "send", "second"]);
     let three = env.json(&["chat", "send", "third"]);
     assert_eq!(two["queued"], true);
@@ -565,18 +567,13 @@ fn messages_reach_a_live_turn_and_stop_interrupts_it() {
     // Reset is refused mid-turn.
     assert!(!env.run(&["chat", "reset"]).status.success());
 
-    // Wait for the slow turn to be mid-way, then stop it.
-    for _ in 0..100 {
-        if env.entries().iter().any(|e| e["text"] == "thinking slowly") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    // Both wait in Pons for the running step to end (L103), which it
+    // doesn't before the stop.
+    let status = env.json(&["chat", "status"]);
+    for m in status["queue"].as_array().unwrap() {
+        assert_eq!(m["next_step"], true, "{status}");
+        assert!(m["sent"].is_null(), "{status}");
     }
-    // Both are written to the live process right away, but it hasn't taken
-    // them in yet (the turn is between steps): still queued.
-    env.wait_until("both messages to be written", |s| {
-        s["queue"][0]["sent"].is_string() && s["queue"][1]["sent"].is_string()
-    });
     let stopped = env.json(&["chat", "stop"]);
     assert_eq!(stopped["queued"], 2, "queued messages are kept");
 
@@ -611,24 +608,46 @@ fn messages_reach_a_live_turn_and_stop_interrupts_it() {
     assert_eq!(env.processes(), 1, "stopping doesn't end the process");
 }
 
+fn wait_for_text(env: &Env, text: &str) {
+    for _ in 0..300 {
+        if env.entries().iter().any(|e| e["text"] == text) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("no entry with text {text:?}");
+}
+
+/// A message sent mid-turn waits in Pons until the running step ends
+/// (L103): it can be unsent until then, and is handed over after it, in
+/// time to join the turn at its next step.
 #[test]
 fn a_message_sent_mid_turn_joins_it() {
     let env = Env::new();
     let out = env
         .command()
         .args(["--json", "chat", "send", "SLOW: take your time"])
-        .env("FAKE_SLOW_SECS", "3")
+        .env("FAKE_SLOW_SECS", "4")
         .output()
         .unwrap();
     assert!(out.status.success());
-    for _ in 0..100 {
-        if env.entries().iter().any(|e| e["text"] == "thinking slowly") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    // The fake takes it in at the turn's next step, after its wait.
+    wait_for_text(&env, "thinking slowly");
+    // The slow tool is running: both messages are held.
+    let oops = env.json(&["chat", "send", "oops, wrong message"]);
     let later = env.json(&["chat", "send", "one more thing"]);
+    let status = env.json(&["chat", "status"]);
+    let queue = status["queue"].as_array().unwrap();
+    assert_eq!(queue.len(), 2, "{status}");
+    for m in queue {
+        assert_eq!(m["next_step"], true, "{status}");
+        assert!(m["sent"].is_null(), "{status}");
+    }
+    // Held, so it can be taken back.
+    let unsent = env.json(&["chat", "unsend", &oops["id"].to_string()]);
+    assert_eq!(unsent["message"]["text"], "oops, wrong message");
+    assert_eq!(unsent["status"]["queued"], 1);
+
+    // The slow tool returns; the other message goes then and joins the turn.
     let status = env.wait_until("the turn to finish", |s| {
         s["running"] == false && s["queued"] == 0
     });
@@ -640,6 +659,18 @@ fn a_message_sent_mid_turn_joins_it() {
         .expect("the message joined the running turn");
     assert_eq!(input["turn"], 1);
     assert_eq!(input["messages"], json!([later["id"]]));
+    let boundary = entries
+        .iter()
+        .find(|e| e["kind"] == "tool_result" && e["id"] == "toolu_slow")
+        .expect("the slow tool's result");
+    assert!(
+        input["seq"].as_u64() > boundary["seq"].as_u64(),
+        "taken in after the step ended"
+    );
+    // Written to the process only after the step ended.
+    let stdin = std::fs::read_to_string(env.out.join("stdin-0.jsonl")).unwrap();
+    assert_eq!(stdin.lines().count(), 2, "{stdin}");
+    assert!(!stdin.contains("oops"), "{stdin}");
     assert_eq!(env.prompt(1), "one more thing");
     let text = env.ok(&["chat", "log"]);
     assert!(text.contains("took in message"), "{text}");
