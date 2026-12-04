@@ -508,6 +508,97 @@ fn credentials_use_the_installation_token_for_covered_repos() {
 }
 
 #[test]
+fn publish_authors_as_the_git_account_not_the_app() {
+    // L105: with the app covering the repo and an account assigned, git
+    // and the app's own work use the installation token, but the pull
+    // requests `pons publish` opens and merges use the account's token.
+    let home = home();
+    let http = FakeHttp::default().on(
+        "POST",
+        "https://api.github.com/app-manifests/code123/conversions",
+        201,
+        &conversion_reply(),
+    );
+    configured(&http);
+    token_cache().lock().unwrap().insert(
+        "owner/repo".into(),
+        InstallationToken {
+            token: "ghs_cachedtoken".into(),
+            expires_at: now() + 3600,
+            installation_id: 42,
+        },
+    );
+    let root = home.dir.path().join("repo");
+    std::fs::create_dir_all(root.join(crate::PONS_DIR)).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/repo.git",
+    ]);
+    let assign = |account: &str| {
+        let mut config = crate::config::RepoConfig::new("r".into(), "main".into());
+        config.account = Some(account.into());
+        config
+            .save(&root.join(crate::PONS_DIR).join("config.toml"))
+            .unwrap();
+    };
+    assign("work");
+    crate::accounts::add(
+        crate::accounts::Account {
+            id: "work".into(),
+            label: None,
+            name: "Work".into(),
+            email: "work@example.com".into(),
+            login: Some("work-gh".into()),
+            host: DEFAULT_HOST.into(),
+            ssh_key: None,
+            has_token: false,
+            created_at: 0,
+        },
+        Some("ghp_worktoken123"),
+    )
+    .unwrap();
+
+    let repo = crate::accounts::Credentials::for_root(&root)
+        .unwrap()
+        .unwrap();
+    assert!(repo.is_app());
+    assert_eq!(
+        repo.gh_env(),
+        vec![("GH_TOKEN".into(), "ghs_cachedtoken".into())]
+    );
+    let author = crate::accounts::Credentials::author_for_root(&root)
+        .unwrap()
+        .unwrap();
+    assert!(!author.is_app());
+    assert_eq!(author.account().id, "work");
+    assert_eq!(
+        author.gh_env(),
+        vec![("GH_TOKEN".into(), "ghp_worktoken123".into())]
+    );
+
+    // The system setup: gh's own login, never the app.
+    assign(crate::accounts::SYSTEM);
+    assert!(
+        crate::accounts::Credentials::author_for_root(&root)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn installations_list_with_repos() {
     let _home = home();
     let http = FakeHttp::default()

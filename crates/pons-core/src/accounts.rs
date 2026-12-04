@@ -380,11 +380,19 @@ impl Credentials {
     /// token when the app covers its remote, else its account's (`None`
     /// for the global setup).
     pub fn for_root(root: &Path) -> Result<Option<Self>, String> {
-        let base = match resolve_for_root(root)?.account {
-            Some(account) => Some(Self::load(&account)?),
-            None => None,
-        };
-        Ok(Self::with_app_for_root(base, root))
+        Ok(Self::with_app_for_root(Self::author_for_root(root)?, root))
+    }
+
+    /// The credentials that author work on GitHub for the repo at `root`:
+    /// its git account's (`None` for the global setup, i.e. gh's own
+    /// login), never the GitHub App's. GitHub credits a squash merge to the
+    /// pull request's author, so `pons publish` opens and merges pull
+    /// requests with these (L105).
+    pub fn author_for_root(root: &Path) -> Result<Option<Self>, String> {
+        match resolve_for_root(root)?.account {
+            Some(account) => Ok(Some(Self::load(&account)?)),
+            None => Ok(None),
+        }
     }
 
     /// `base`, or an installation token for the repo at `root`'s remote

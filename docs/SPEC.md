@@ -278,6 +278,20 @@ first** (one PR per landing keeps every diff exactly one landing):
      closed without merging: L is marked `blocked`.
 5. After a merge, fetch, and go on with the next landing.
 
+**Who opens and merges (L105).** GitHub credits a squash commit to the
+pull request's author, so `gh pr create` and `gh pr merge` run as the
+repo's git account (its token as `GH_TOKEN`), or with gh's own login for
+the system setup (or an account without a token), never with the Pons
+GitHub App's installation token: the commits on trunk are authored by a
+person, not `<app>[bot]`. Everything else publish does on GitHub (`gh pr
+view`, `gh pr edit`, pushing and deleting the PR branch) keeps using the
+repo's credentials, the App's when it covers the repo. If gh has no login
+to act as, publish says so (assign an account with a token, or `gh auth
+login`) instead of falling back to the App.
+Create and merge clear inherited GitHub token environment variables before
+applying the account's token, so the system fallback uses gh's stored login
+even when the calling process has an App token in its environment.
+
 Without `--wait`, publish goes as far as it can without waiting on CI (merge,
 adopt, open the next PR) and returns `waiting: true`; run it again later.
 `--wait` polls every `--interval` seconds (default 10) until everything is
@@ -2655,7 +2669,9 @@ so the daemon's open repo picks it up at once.
   passes on.
 - When the Pons GitHub App covers the repo, a short-lived installation
   token replaces the account's token for git and gh (see [Pons GitHub
-  App](#pons-github-app-135)); the account still signs commits.
+  App](#pons-github-app-135)); the account still signs commits, and still
+  opens and merges publish's pull requests (`Credentials::author_for_root`,
+  L105).
 
 **Sign-in.** GitHub's device flow (`POST /login/device/code`, then
 `/login/oauth/access_token` every `interval` s; scopes `repo workflow
@@ -2702,7 +2718,8 @@ the same picker.
 
 An app of the owner's own, created from Pons in one click, so Pons works on
 GitHub with short-lived tokens limited to chosen repos instead of a personal
-token: comments and PRs come from the Pons bot, and Pons check results land
+token: comments come from the Pons bot (pull requests don't: publish opens
+and merges them as the repo's git account, L105), and Pons check results land
 on commits as check runs branch protection can require. Optional: without
 it, everything uses git accounts as before.
 
@@ -2758,6 +2775,10 @@ the same per-invocation credential helper; `gh` gets it as `GH_TOKEN`.
 The account still sets commit author and committer; the push-permission
 check is skipped (the installation has contents: write). Any failure
 (offline, not installed, another host) falls back to the account's token.
+The exception is authorship: `gh pr create` and `gh pr merge` in `pons
+publish` use `Credentials::author_for_root` (the account's token, or gh's
+own login), never the installation token, because GitHub credits the
+squash commit to the PR's author (L105).
 Tokens never reach agents, MCP replies, logs or the phone: they live only
 in the child process's environment and are redacted from errors. Under the
 test kit the real HTTP client refuses anything but loopback, so no test
@@ -4085,3 +4106,4 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | Pons GitHub App (#135): created by the manifest flow through a short-lived loopback listener (no Pons-hosted service, no shared app); secrets only in the keychain (the key split into parts for `security -i`), non-secret fields in `~/.pons/github-app.toml`. JWTs signed with `ring` (already used for Access JWTs) rather than `jsonwebtoken`; one-repo installation tokens cached per process until 5 minutes before expiry, injected through the existing `Credentials` so every git and gh path gets them, falling back to the account on any failure. Check runs are posted only for pushed commits, one per device (`pons test (<device>)`, a `CheckReport` struct #134 can feed). Webhooks are optional (signature instead of a device token, Funnel or the cloud host to expose only that path); otherwise ponsd polls issue sync. Only the owner drives Pons: events are classified after the signature by sender id against the owner id stored at setup plus an allowlist (empty by default); outsiders' events are at most synced as data, re-runs need a trusted sender, our own check run, no fork, and a local lane whose tree is the commit's. Create/remove/trust are host-only owner actions with no MCP tool. |
 | 2026-12-03 | Chat unsend (#183): only messages no turn has are taken back, and "has" includes being written to the live process: Claude Code's stream-json input has no way to retract a line, and closing the process to drop it would also kill the running turn and its background tasks, which is Stop's job. So Edit/Unsend is a queue operation (`chat_unsend` under the chat lock, a `message_unsent` transcript entry rather than rewriting the append-only transcript), and a taken message offers Stop instead. |
 | 2026-12-03 | Mid-turn messages wait for the next step (L103): a live turn's mid-turn message is held in Pons until the stream shows the running step ended (an assistant message, a tool call or a tool result on the main thread), then written. Writing it earlier gains nothing (Claude Code only reads input between steps) and makes it impossible to take back, since a line written to stream-json input can't be retracted. Releasing at the end of whichever step was running (model or tool) rather than only at tool results keeps the delay at most one step: a message released right after a tool result may miss the model call that follows and be read one step later or as the next turn, which is still delivery. No timer, so nothing depends on how fast the agent or the machine is. Clients see `next_step` on the queued message. The phone restores only photos it sent itself on Edit: the remote API refuses attachment paths and doesn't serve stored attachments, and adding a read of chat attachment files to the remote surface wasn't worth it for this. |
+| 2026-12-04 | Publish authors as the git account (L105): with the GitHub App set up, PRs #186–#192 were opened and squash-merged with the installation token, so `pons-aron[bot]` authored every commit on `main`. `gh pr create`/`gh pr merge` now use `Credentials::author_for_root` (the repo's account, or gh's own login for the system setup), and a missing login is an error rather than a silent fallback to the App. The App keeps the non-authoring calls (PR view/edit, branch push/delete, check runs, issue sync, comments). |
