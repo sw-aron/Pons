@@ -36,7 +36,10 @@ remove_keychain() {
   fi
   if [ -f "$state/ready" ]; then
     original_default="$(cat "$state/default")"
-    security default-keychain -d user -s "$original_default" || result=1
+    # Empty: the user had no default keychain; import never set one, so leave it.
+    if [ -n "$original_default" ]; then
+      security default-keychain -d user -s "$original_default" || result=1
+    fi
     while IFS= read -r k; do [ -n "$k" ] && rest+=("$k"); done <"$state/search-list"
     security list-keychains -d user -s ${rest[@]+"${rest[@]}"} || result=1
     # Keep the snapshot if restoration fails so the always() step can retry.
@@ -53,7 +56,11 @@ case "${1:-}" in
     remove_keychain # a stale one from a run that didn't clean up
     mkdir -p "$state"
     search_list_without "$keychain" >"$state/search-list"
-    security default-keychain -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' >"$state/default"
+    # A runner that runs as a background user with no login session (the
+    # Studio's LaunchDaemons) has no default keychain at all: save "none"
+    # (an empty file) rather than fail, and cleanup then leaves it unset.
+    { security default-keychain -d user 2>/dev/null || true; } \
+      | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' >"$state/default"
     touch "$state/ready" # all recovery state exists before create-keychain
     password="$(openssl rand -hex 24)"
     echo "::add-mask::$password"
