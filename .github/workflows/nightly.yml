@@ -1,0 +1,62 @@
+name: Nightly
+
+# The maintenance test: the full suite (test.yml) at midnight Hawaii time,
+# only if main changed since the last release tag and since the last nightly
+# that ran. A failure opens (or comments on) a "Nightly test failed" issue.
+# docs/areas/ci.md.
+on:
+  schedule:
+    - cron: "0 10 * * *" # 00:00 HST
+  workflow_dispatch:
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: check
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          if [ -n "$tag" ] && [ "$(git rev-list -n1 "$tag")" = "$GITHUB_SHA" ]; then
+            echo "main is the release $tag, which was tested; skipping."; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # A skipped night has the same commit as the one before it, so the
+          # previous nightly's commit is the last one tested (or skipped as a
+          # release).
+          previous=$(gh run list --workflow nightly.yml --branch main --json headSha,databaseId \
+            --jq "map(select(.databaseId != $GITHUB_RUN_ID))[0].headSha // empty")
+          if [ "$previous" = "$GITHUB_SHA" ]; then
+            echo "main hasn't changed since the last nightly; skipping."; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+
+  tell-owner:
+    needs: [changed, test]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - run: |
+          title="Nightly test failed"
+          body="The nightly test of main at $GITHUB_SHA failed: $RUN"
+          n=$(gh issue list --state open --search "in:title \"$title\"" --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "$title" --body "$body" --assignee sw-aron; fi

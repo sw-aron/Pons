@@ -106,8 +106,11 @@ jobs:
         with:
           token: ${{ secrets.PONS_RUNNERS_TOKEN }}
 
-  # No test run here: every commit on main came through a PR whose required
-  # checks passed, so the release builds straight away.
+  # The full suite, in parallel with the build; publish waits for both.
+  test:
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+
   macos:
     needs: prepare
     runs-on: ${{ fromJSON(needs.prepare.outputs.mac) }}
@@ -185,7 +188,7 @@ jobs:
   # /releases/latest/download/latest.json only resolves to a published,
   # non-prerelease release; this is the moment installed apps see it.
   publish:
-    needs: [prepare, macos]
+    needs: [prepare, macos, test]
     if: needs.prepare.outputs.release-id != ''
     runs-on: ubuntu-latest
     env:
@@ -207,7 +210,7 @@ jobs:
   # A release that fails must not fail quietly (0.2.5 did): open an issue for
   # the owner, or comment on the one already open.
   tell-owner:
-    needs: [prepare, macos, publish]
+    needs: [prepare, test, macos, publish]
     if: failure()
     runs-on: ubuntu-latest
     permissions:

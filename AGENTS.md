@@ -28,7 +28,8 @@ Work is tracked in GitHub Issues (https://github.com/sw-aron/Pons/issues).
 - **One branch per issue**, named `<issue number>-<short-slug>`, e.g.
   `10-pr-mode`. Never commit to `main` directly.
 - **Pull request** titled like the change, body starting with `Closes #<n>`.
-  CI (fmt, clippy, tests on macOS and Linux) must pass.
+  The PR's quick checks (under a minute) must pass. Tests are yours to run
+  before you push; see Checks.
 - **Squash merge** only, so `main` has one commit per issue. The squash
   message is the PR title and body; keep them clean. Head branches are
   deleted after merging.
@@ -53,9 +54,20 @@ Work is tracked in GitHub Issues (https://github.com/sw-aron/Pons/issues).
 
 ## Checks
 
+GitHub doesn't test pull requests (only formatting and other one-minute
+checks); it runs the full suite on releases and nightly. Testing is part of
+the work:
+
+- **Agents** run, before they report, the checks for what they changed:
+  `cargo fmt --all`, `cargo clippy` and `cargo test` for the crates they
+  touched (`-p <crate>`), and the desktop build if they touched
+  `apps/desktop`. Say in the report what you ran and what passed.
+- **The orchestrator** runs the full suite locally on the integrated batch
+  before it pushes the batch's PR.
+
 ```sh
 cargo fmt --all
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 

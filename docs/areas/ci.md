@@ -7,21 +7,31 @@ change anything in `.github/`. Checked end to end on 2026-12-04 (#175).
 
 - **No check that fails by design.** A check that can't pass yet is on demand
   only (Windows, until #150). Red must always mean something.
-- **No duplicate runs.** CI runs once per pull request. Not again on main,
-  not again before a release.
+- **Testing is the agents' job, not GitHub's.** Agents test what they
+  changed before they report; the orchestrator runs the full suite locally on
+  the integrated batch before it pushes (AGENTS.md › Checks). GitHub runs the
+  full suite only on releases and nightly.
+- **Per-PR checks stay under a minute** and only catch obvious mistakes
+  (formatting, mismatched versions, broken workflow files). No build, no
+  tests. Anything slower doesn't go on PRs.
+- **No duplicate runs.** Each commit is fully tested by GitHub at most once:
+  in its release or in the nightly run.
 - **Owner's code only on the owner's machines.** Fork PRs and anyone but
   `sw-aron` / `aronNormal` run on GitHub's hosted runners. Each self-hosted
   runner also refuses such jobs when they start (`pons-guard`).
-- **A failed release tells the owner.** It opens (or comments on) a
-  "Release failed" issue assigned to `sw-aron`.
+- **Failures tell the owner.** A failed release or nightly opens (or
+  comments on) a "Release failed" / "Nightly test failed" issue assigned to
+  `sw-aron`.
 
 ## Workflows
 
 | Workflow | Triggers | Jobs and machines | On failure |
 | --- | --- | --- | --- |
-| `ci.yml` | PRs to `main`; on demand | `pick macOS runner` (ubuntu), then `check (ubuntu-latest)` on GitHub and `check (macos-latest)` on the picked Mac. fmt, clippy, tests. PRs that only touch docs skip the work but still pass. | The PR shows red. Both `check` jobs are required by branch protection ("up to date" is off). |
-| `release.yml` | `v*` tag push; on demand (untick **publish** for a build-only test run) | `prepare` (ubuntu): versions, signing setup, draft release, pick Mac. `macos` (picked Mac): universal build, signs, uploads app + `latest.json` to the draft. `publish` (ubuntu): publishes, checks `latest.json`. | `tell-owner` opens an issue. Re-run the failed run: it reuses the draft. |
-| `windows.yml` | On demand only | `check (windows)` on the laptop (`pons-windows`). | Expected to fail until #150 makes ponsd build on Windows. Then it goes back on for main and PRs. |
+| `ci.yml` | PRs to `main` | `quick checks` (ubuntu, under a minute): versions match, actionlint, `cargo fmt --check`. | The PR shows red. `quick checks` is the required check ("up to date" is off). |
+| `test.yml` | Called by release and nightly; on demand | `pick macOS runner`, then `check (ubuntu-latest)` on GitHub and `check (macos-latest)` on the picked Mac: fmt, clippy, tests. | Reported by its caller. |
+| `release.yml` | `v*` tag push; on demand (untick **publish** for a build-only test run) | `prepare` (ubuntu): versions, signing setup, draft release, pick Mac. In parallel: `test` (test.yml) and `macos` (picked Mac: universal build, signs, uploads app + `latest.json` to the draft). `publish` (ubuntu) waits for both, publishes, checks `latest.json`. | Nothing ships; `tell-owner` opens an issue. Re-run the failed run: it reuses the draft. |
+| `nightly.yml` | 10:00 UTC (midnight Hawaii); on demand | `changed` skips the night if main is the last release tag or the commit the previous nightly saw; else `test` (test.yml). | `tell-owner` opens a "Nightly test failed" issue. |
+| `windows.yml` | On demand only | `check (windows)` on the laptop (`pons-windows`). | Expected to fail until #150 makes ponsd build on Windows. Then it joins `test.yml` (releases and nightly), not PRs. |
 | `bench.yml` | On demand only | `pick macOS runner`, then bench on the picked Mac and on hosted Linux. | Nothing automatic; it's run by hand. |
 
 A tag push and a manual run of `release.yml` from `main` both publish to the
@@ -56,9 +66,11 @@ the Studio label.
 Each runner has its own `_tools` (`CARGO_HOME`, `RUSTUP_HOME` set in the
 runner's `.env`) and a job-start hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`)
 pointing at `pons-guard.sh` / `pons-guard.ps1`. The guard allows only pushes,
-PRs and manual runs on `sw-aron/Pons` by `sw-aron` (155916248) or
-`aronNormal` (158400812), and PRs only from branches of the repo itself. It
-refuses scheduled runs, so a schedule can never use these machines.
+PRs, manual runs and scheduled runs on `sw-aron/Pons` by `sw-aron`
+(155916248) or `aronNormal` (158400812), and PRs only from branches of the
+repo itself. Scheduled runs (the nightly) have no sender to check; they only
+run code already on `main`. (The Windows guard doesn't allow scheduled runs;
+nothing scheduled runs there.)
 
 The `.dmg` built on a self-hosted Mac has no Finder window styling: that
 step is an AppleScript that needs a desktop session, and the runners are

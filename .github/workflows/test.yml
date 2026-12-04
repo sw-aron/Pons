@@ -1,0 +1,103 @@
+name: Test
+
+# The full test suite: fmt, clippy and tests on Linux and macOS. Not on every
+# PR (agents and the orchestrator test locally; see AGENTS.md). Runs when a
+# version is released (called from release.yml, in parallel with the build;
+# publishing waits for it), every night if main changed (nightly.yml), and on
+# demand. docs/areas/ci.md.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Where the macOS check runs: Mac Studio, then Mac mini, then GitHub-hosted
+  # (fork PRs and anyone but the owner always GitHub-hosted).
+  route:
+    name: pick macOS runner
+    runs-on: ubuntu-latest
+    outputs:
+      mac: ${{ steps.pick.outputs.runs-on }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+      - id: pick
+        uses: ./.github/actions/pick-mac-runner
+        with:
+          token: ${{ secrets.PONS_RUNNERS_TOKEN }}
+
+  check:
+    name: check (${{ matrix.os }})
+    needs: route
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(needs.route.outputs.mac) || matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux packages for Tauri
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        run: |
+          # Self-hosted runners keep their own CARGO_HOME; bootstrap rustup
+          # there if it's missing instead of failing.
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+            echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+            export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          fi
+          rustup show active-toolchain || rustup toolchain install
+
+      # Hosted runners only: on self-hosted runners the target dir persists
+      # between runs, and rust-cache's cleanup of CARGO_HOME/bin deleted
+      # rustup there (#148).
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Build the desktop frontend (Tauri embeds apps/desktop/dist)
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Configure git (the tests create real repos)
+        run: |
+          # Never the runner user's own ~/.gitconfig: on a self-hosted Mac that
+          # is a real person's identity (#175).
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$GIT_CONFIG_GLOBAL" >> "$GITHUB_ENV"
+          git config --global user.name "pons-ci"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
