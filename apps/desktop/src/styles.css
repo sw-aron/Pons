@@ -934,13 +934,19 @@ button.attachment-chip:hover { color: var(--text); border-color: var(--text-3, v
 .md hr { border: 0; border-top: 1px solid var(--border-strong); margin: 12px 0; }
 .md-code { background: var(--bg-raised); border-radius: 4px; padding: 0 4px; font-size: 11.5px; }
 .md-pre { padding: 10px 12px; border-radius: 8px; background: var(--bg-side); overflow-x: auto; white-space: pre; line-height: 1.5; }
-/* Code block actions (#147): Copy, Run here, Open in Terminal, on hover. */
-.md-code-block { position: relative; margin: 0 0 8px; }
+/* Code blocks (#147): a header (language, then Copy / Run here / Open in
+   Terminal on the right) over a divider, then the code. */
+.md-code-block { margin: 0 0 8px; border-radius: 8px; background: var(--bg-side); overflow: hidden; }
 .md-code-block:last-child { margin-bottom: 0; }
-.md .md-code-block .md-pre { margin: 0; }
-.md-code-actions { position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; opacity: 0; transition: opacity 0.12s; }
-.md-code-block:hover .md-code-actions, .md-code-actions:focus-within { opacity: 1; }
-.btn.code-action { background: var(--bg); font-family: var(--font); }
+.md-code-head {
+  display: flex; align-items: center; gap: 6px; min-height: 30px; padding: 3px 6px 3px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.md-code-lang { font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); font-family: var(--font); }
+.md-code-actions { display: flex; gap: 2px; }
+.md .md-code-block .md-pre { margin: 0; border-radius: 0; background: none; }
+.btn.code-action { background: none; border-color: transparent; color: var(--text-2); font-family: var(--font); }
+.btn.code-action:hover { background: var(--bg-hover); color: var(--text); }
 .md-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
 .md-table td, .md-table th { padding: 5px 10px; }
 .md-link-text { text-decoration: underline; text-decoration-color: var(--text-3); }

@@ -52,10 +52,15 @@ function CodeBlock({ lang, text, actions }: { lang: string; text: string; action
       setTimeout(() => setCopied(false), 1200);
     } catch { /* clipboard unavailable: the text is selectable */ }
   };
+  // A header row (language left, actions right) over a divider, then the code,
+  // so the buttons never cover it.
+  const label = lang || (shell ? "shell" : "code");
   return (
     <div className="md-code-block">
-      <pre className="md-pre" data-lang={lang || undefined}>{text}</pre>
-      <div className="md-code-actions">
+      <div className="md-code-head">
+        <span className="md-code-lang">{label}</span>
+        <span className="grow" />
+        <div className="md-code-actions">
         <button type="button" className="btn small code-action" onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</button>
         {shell && actions?.run && (
           <button type="button" className="btn small code-action" title="Run it here as you, in this chat's directory"
@@ -65,7 +70,9 @@ function CodeBlock({ lang, text, actions }: { lang: string; text: string; action
           <button type="button" className="btn small code-action" title="Open your terminal in this chat's directory and run it there"
             onClick={() => actions.openInTerminal!(commandOf(text))}>Open in Terminal</button>
         )}
+        </div>
       </div>
+      <pre className="md-pre" data-lang={lang || undefined}>{text}</pre>
     </div>
   );
 }
