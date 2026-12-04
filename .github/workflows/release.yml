@@ -10,6 +10,14 @@
 #      TAURI_SIGNING_PRIVATE_KEY_PASSWORD.
 #   3. Replace the placeholder `plugins.updater.pubkey` in
 #      apps/desktop/src-tauri/tauri.conf.json with the .key.pub contents.
+#   4. Code signing (L111): secrets APPLE_CERTIFICATE (base64 .p12),
+#      APPLE_CERTIFICATE_PASSWORD and APPLE_SIGNING_IDENTITY ("Developer ID
+#      Application: <Company> (<TEAMID>)"). A Developer ID Application
+#      certificate is the main path; scripts/make-signing-cert.sh makes a
+#      free self-signed fallback. The app, pons and ponsd are signed with it;
+#      a stable signature is what lets macOS remember ponsd's privacy grants,
+#      and changing the certificate makes every Mac ask once more. See
+#      "Code signing" in docs/areas/ci.md (also: optional notarization).
 # Then bump the version (Cargo.toml [workspace.package], tauri.conf.json and
 # apps/desktop/package.json: they must match), merge, and push tag v<version>.
 
@@ -79,6 +87,55 @@ jobs:
             exit 1
           fi
 
+      # Before the 40-minute build: the secrets are there, the password opens
+      # the certificate and it hasn't expired. Unsigned, macOS forgets
+      # ponsd's privacy grants and asks on every access (L111).
+      - name: Check the code-signing certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          missing=()
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
+            [ -n "${!v}" ] || missing+=("$v")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Code signing isn't set up: ${missing[*]} not set. Run scripts/make-signing-cert.sh on a Mac and add the secrets it prints (docs/areas/ci.md, Code signing)."
+            exit 1
+          fi
+          p12=$(mktemp)
+          trap 'rm -f "$p12"' EXIT
+          if ! printf %s "$APPLE_CERTIFICATE" | base64 --decode >"$p12" 2>/dev/null; then
+            echo "::error::APPLE_CERTIFICATE isn't base64 (use the .p12.base64 file scripts/make-signing-cert.sh wrote)."
+            exit 1
+          fi
+          # -clcerts: the identity's own certificate, not the chain a
+          # Keychain Access export may include.
+          cert() { openssl pkcs12 -in "$p12" -nokeys -clcerts -passin env:APPLE_CERTIFICATE_PASSWORD "$@" 2>/dev/null | openssl x509 2>/dev/null; }
+          if ! pem=$(cert) && ! pem=$(cert -legacy); then
+            echo "::error::APPLE_CERTIFICATE_PASSWORD doesn't open APPLE_CERTIFICATE (or it isn't a .p12)."
+            exit 1
+          fi
+          openssl x509 -noout -enddate <<<"$pem"
+          if ! openssl x509 -noout -checkend 0 <<<"$pem" >/dev/null; then
+            echo "::error::The code-signing certificate has expired. Renew it (docs/areas/ci.md, Code signing); every Mac will ask for its privacy grants once more."
+            exit 1
+          fi
+          # A name ("Developer ID Application: <Company> (<TEAMID>)") must be
+          # the certificate's common name; a 40-hex SHA-1 must be its hash.
+          cn=$(openssl x509 -noout -subject -nameopt sep_multiline,utf8 <<<"$pem" | sed -n 's/^ *CN=//p')
+          sha1=$(openssl x509 -noout -fingerprint -sha1 <<<"$pem" | sed 's/.*=//; s/://g')
+          if [[ "$APPLE_SIGNING_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+            if [ "$(tr a-f A-F <<<"$APPLE_SIGNING_IDENTITY")" != "$sha1" ]; then
+              echo "::error::APPLE_SIGNING_IDENTITY is a SHA-1 that doesn't match APPLE_CERTIFICATE."
+              exit 1
+            fi
+          elif [ "$APPLE_SIGNING_IDENTITY" != "$cn" ]; then
+            echo "::error::APPLE_SIGNING_IDENTITY doesn't match APPLE_CERTIFICATE's name."
+            exit 1
+          fi
+
       # A draft isn't "latest", so installed apps don't see it until publish.
       - name: Create the draft release
         id: draft
@@ -119,6 +176,12 @@ jobs:
     needs: prepare
     runs-on: ${{ fromJSON(needs.prepare.outputs.mac) }}
     timeout-minutes: 90
+    # One signing job at a time: the Studio's two runners share a user, and
+    # two temporary keychains holding the same certificate in one search list
+    # make codesign's identity ambiguous.
+    concurrency:
+      group: release-signing
+      cancel-in-progress: false
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -147,11 +210,53 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
+      # A temporary keychain in $RUNNER_TEMP with the release certificate,
+      # first in the search list until the cleanup step at the end (never the
+      # login keychain: the mini's runner is the owner's own account). Sets
+      # PONS_KEYCHAIN and PONS_SIGNING_SHA1 for the steps below.
+      - name: Import the code-signing certificate (temporary keychain)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: bash apps/desktop/scripts/signing-keychain.sh import
+
       # pons and ponsd ship inside Pons.app as Tauri sidecars
       # (bundle.externalBin in tauri.sidecars.conf.json): built for both
       # arches and lipo'd into src-tauri/binaries/<name>-universal-apple-darwin.
-      - name: Build the bundled command line tools (pons, ponsd; universal)
+      # Signed as dev.pons.cli / dev.pons.ponsd with the hardened runtime;
+      # each has an embedded Info.plist naming the same identifier.
+      - name: Build the bundled command line tools (pons, ponsd; universal, signed)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ env.PONS_SIGNING_SHA1 }}
         run: apps/desktop/scripts/build-sidecars.sh --universal
+
+      # OPTIONAL, off until the owner adds these three secrets (none exist
+      # yet): notarization, so Gatekeeper opens a download without "Open
+      # anyway". Needs a Developer ID certificate and an App Store Connect
+      # API key from the same team (Users and Access > Integrations >
+      # Keys): APPLE_API_ISSUER (issuer id), APPLE_API_KEY_ID (key id),
+      # APPLE_API_KEY_P8 (the .p8 file's contents). With all three, Tauri
+      # notarizes and staples the app after signing it, and the signature
+      # check also runs Gatekeeper and stapler. See docs/areas/ci.md.
+      - name: Notarization credentials (optional)
+        env:
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ -z "$APPLE_API_ISSUER" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_KEY_P8" ]; then
+            echo "Notarization is off (APPLE_API_ISSUER, APPLE_API_KEY_ID, APPLE_API_KEY_P8 not all set)."
+            exit 0
+          fi
+          dir="$RUNNER_TEMP/pons-notary"
+          mkdir -p "$dir" && chmod 700 "$dir"
+          key="$dir/AuthKey_$APPLE_API_KEY_ID.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" >"$key" && chmod 600 "$key"
+          # Tauri reads these and notarizes when they're set.
+          { echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"; echo "APPLE_API_KEY=$APPLE_API_KEY_ID"
+            echo "APPLE_API_KEY_PATH=$key"; echo "PONS_NOTARIZED=1"; } >>"$GITHUB_ENV"
+          echo "Notarization is on."
 
       - name: Install app dependencies
         working-directory: apps/desktop
@@ -164,6 +269,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Tauri code-signs the sidecars and then the app (dev.pons.app, the
+          # hardened runtime and src-tauri/Entitlements.plist) with the
+          # identity from the imported keychain. No APPLE_CERTIFICATE here:
+          # with it Tauri would make a keychain of its own.
+          APPLE_SIGNING_IDENTITY: ${{ env.PONS_SIGNING_SHA1 }}
           # The .dmg's Finder window styling is an AppleScript that needs a
           # desktop session. The self-hosted Macs run the runner as a
           # background service with none, so Finder times out there; skip the
@@ -181,13 +291,43 @@ jobs:
           tagName: ${{ needs.prepare.outputs.release-id && format('v{0}', env.VERSION) || '' }}
           includeUpdaterJson: true
 
+      # Fails the release (publish needs this job) if the app, pons or ponsd
+      # is unsigned, ad-hoc, has another identifier or certificate, or lacks
+      # the hardened runtime. tauri-action has uploaded to the draft by now,
+      # but a draft never reaches installed apps.
+      - name: Check the app, pons and ponsd are signed
+        run: |
+          app=target/universal-apple-darwin/release/bundle/macos/Pons.app
+          bash apps/desktop/scripts/check-signature.sh "$app" "$PONS_SIGNING_SHA1"
+          # Verify the updater ships this exact signed bundle, including its
+          # sealed sidecars, in build-only runs as well as published releases.
+          for artifact in "$app.tar.gz" "$app.tar.gz.sig"; do
+            [ -s "$artifact" ] || { echo "::error::Missing updater artifact: $artifact"; exit 1; }
+          done
+          unpacked=$(mktemp -d)
+          trap 'rm -rf "$unpacked"' EXIT
+          tar -xzf "$app.tar.gz" -C "$unpacked"
+          diff -qr "$app" "$unpacked/Pons.app" || { echo "::error::Updater bundle differs from the verified signed app"; exit 1; }
+
       - name: Keep the build (build-only run)
         if: needs.prepare.outputs.release-id == ''
         uses: actions/upload-artifact@v4
         with:
           name: Pons-${{ env.VERSION }}-dmg
-          path: target/universal-apple-darwin/release/bundle/dmg/Pons_${{ env.VERSION }}_universal.dmg
+          path: |
+            target/universal-apple-darwin/release/bundle/dmg/Pons_${{ env.VERSION }}_universal.dmg
+            target/universal-apple-darwin/release/bundle/macos/Pons.app.tar.gz*
           retention-days: 3
+
+      # Always, even after a failure or cancel: the keychain goes, and the
+      # search list is left as it was.
+      - name: Remove the temporary keychain (and the notarization key)
+        if: always()
+        run: |
+          cleanup_status=0
+          rm -rf "$RUNNER_TEMP/pons-notary" || cleanup_status=1
+          bash apps/desktop/scripts/signing-keychain.sh cleanup || cleanup_status=1
+          exit "$cleanup_status"
 
   # /releases/latest/download/latest.json only resolves to a published,
   # non-prerelease release; this is the moment installed apps see it.

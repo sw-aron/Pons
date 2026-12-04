@@ -3643,8 +3643,92 @@ here for a key rotation.
    `tauri.conf.json` and `apps/desktop/package.json` (they must match),
    merge, push tag `v<version>`.
 
-Apple code signing and notarization are separate (Gatekeeper warns on first
-open without them) and not set up yet.
+Code signing (Developer ID) is separate from the updater's minisign
+signature: see [Code signing](#code-signing-l111). Notarization isn't on yet
+(Gatekeeper warns on first open without it).
+
+## Code signing (L111)
+
+**Why.** macOS stores a privacy grant (Documents, Desktop, removable
+volumes, ...) with the designated requirement of the process that asked. Up
+to 0.2.7 the release was unsigned (only the linker's ad-hoc signature, no
+requirement to match), so ponsd, polling repos in `~/Documents` every few
+seconds, got "ponsd would like to access files in your Documents folder" on
+every access, Allow or not. A stable signature fixes it: one Allow, kept
+across launches and updates.
+
+**What's signed.** With one certificate, in `release.yml`:
+- `ponsd` as `dev.pons.ponsd` and `pons` as `dev.pons.cli`, hardened
+  runtime. Each binary embeds an Info.plist (`-sectcreate __TEXT
+  __info_plist`, written by `apps/daemon/build.rs` / `apps/cli/build.rs` on
+  macOS targets) with that `CFBundleIdentifier` and its version; ponsd's
+  also has `CFBundleName` "Pons daemon" (the name in the prompt) and the
+  usage strings (`NSDocumentsFolderUsageDescription`, Desktop, Downloads,
+  removable and network volumes). The embedded identifier matters because
+  Tauri re-signs sidecars without `--identifier`, and codesign then takes
+  the identifier from the embedded plist (otherwise the file name).
+- `Pons.app` as `dev.pons.app` (Tauri, from `tauri.conf.json`'s
+  identifier), hardened runtime, `src-tauri/Entitlements.plist`
+  (`com.apple.security.automation.apple-events`: the hardened runtime
+  blocks Apple events otherwise, and Open in Terminal drives iTerm through
+  `osascript`, #147). Tauri applies the same entitlements to the sidecars.
+
+The designated requirement is then, for Developer ID, `identifier
+"dev.pons.ponsd" and anchor apple generic and ... certificate
+leaf[subject.OU] = <TEAMID>` (the same for every certificate of that team),
+for self-signed `identifier "dev.pons.ponsd" and certificate leaf =
+H"<SHA-1>"`: the same in every release while the team (or self-signed
+certificate) stays.
+
+**Certificate.** Three secrets: `APPLE_CERTIFICATE` (base64 .p12),
+`APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` (the name,
+`Developer ID Application: <Company> (<TEAMID>)`, or the SHA-1). The main
+path is a **Developer ID Application** certificate: for now a company Apple
+Developer account's, later the owner's own. The free fallback is self-signed:
+`scripts/make-signing-cert.sh` makes one (RSA 3072, 10 years, code-signing
+EKU) outside any repo, checks it by signing a probe in a throwaway keychain
+and prints the secrets; grants stick just as well, but Gatekeeper treats the
+download like an unsigned one ("Open anyway") and it can't be notarized.
+**Changing the certificate makes macOS ask once more**: after the first
+release signed by another team or certificate (company Developer ID to the
+owner's own, self-signed to Developer ID), every Mac asks for ponsd's grants
+once more, then never again; renewing within the same team keeps them.
+Owner steps: docs/areas/ci.md › Code signing.
+
+**In the workflow.** `prepare` fails in seconds if a secret is missing, the
+password doesn't open the .p12 or the certificate has expired. The `macos`
+job (one at a time, concurrency group `release-signing`) imports it with
+`apps/desktop/scripts/signing-keychain.sh import`: a keychain in
+`$RUNNER_TEMP` with a random password, no auto-lock for 6 h, key partition
+list set for codesign, Apple's Developer ID intermediates (so the chain
+builds on a Mac without Xcode), put first in the user's search list (codesign, and
+so Tauri, only finds identities there); never imported into the login
+keychain. The original search list and default keychain are saved before
+creation and restored during cleanup, including failed imports. Signing
+diagnostics do not print the secret's name or hash; the derived hash is
+masked for Tauri's own logs. `build-sidecars.sh` signs the sidecars when
+`APPLE_SIGNING_IDENTITY` is set, tauri-action gets the same identity (the
+SHA-1), `apps/desktop/scripts/check-signature.sh` then checks the built app
+(`codesign --verify --deep --strict`; for the app, pons and ponsd: the
+identifier, not ad-hoc, an Authority, hardened runtime, a designated
+requirement naming the identifier, the leaf certificate's SHA-1; for
+Developer ID one Team ID on all three and Apple's anchor; ponsd's
+Info.plist bound) for every architecture, including any additional Mach-O
+files, and fails the job, so the draft is never published. The updater
+archive and signature must exist, and the archived app must match the
+verified signed app. Build-only runs sign and verify these artifacts too.
+An `always()` step deletes the keychain and restores the saved settings.
+
+Local builds (`npm run app:build`) stay unsigned unless
+`APPLE_SIGNING_IDENTITY` is set.
+
+**Notarization: not yet, prepared.** `release.yml`'s step "Notarization
+credentials (optional)" does nothing until the secrets `APPLE_API_ISSUER`,
+`APPLE_API_KEY_ID`, `APPLE_API_KEY_P8` (an App Store Connect API key of the
+Developer ID's team) exist; then it exports Tauri's `APPLE_API_ISSUER`,
+`APPLE_API_KEY`, `APPLE_API_KEY_PATH`, Tauri notarizes and staples the app,
+and the check adds `spctl --assess` and `xcrun stapler validate`
+(`PONS_NOTARIZED=1`). Untried: test with a build-only run first.
 
 ## Bundled command line tools (#62)
 
@@ -4106,4 +4190,5 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | Pons GitHub App (#135): created by the manifest flow through a short-lived loopback listener (no Pons-hosted service, no shared app); secrets only in the keychain (the key split into parts for `security -i`), non-secret fields in `~/.pons/github-app.toml`. JWTs signed with `ring` (already used for Access JWTs) rather than `jsonwebtoken`; one-repo installation tokens cached per process until 5 minutes before expiry, injected through the existing `Credentials` so every git and gh path gets them, falling back to the account on any failure. Check runs are posted only for pushed commits, one per device (`pons test (<device>)`, a `CheckReport` struct #134 can feed). Webhooks are optional (signature instead of a device token, Funnel or the cloud host to expose only that path); otherwise ponsd polls issue sync. Only the owner drives Pons: events are classified after the signature by sender id against the owner id stored at setup plus an allowlist (empty by default); outsiders' events are at most synced as data, re-runs need a trusted sender, our own check run, no fork, and a local lane whose tree is the commit's. Create/remove/trust are host-only owner actions with no MCP tool. |
 | 2026-12-03 | Chat unsend (#183): only messages no turn has are taken back, and "has" includes being written to the live process: Claude Code's stream-json input has no way to retract a line, and closing the process to drop it would also kill the running turn and its background tasks, which is Stop's job. So Edit/Unsend is a queue operation (`chat_unsend` under the chat lock, a `message_unsent` transcript entry rather than rewriting the append-only transcript), and a taken message offers Stop instead. |
 | 2026-12-03 | Mid-turn messages wait for the next step (L103): a live turn's mid-turn message is held in Pons until the stream shows the running step ended (an assistant message, a tool call or a tool result on the main thread), then written. Writing it earlier gains nothing (Claude Code only reads input between steps) and makes it impossible to take back, since a line written to stream-json input can't be retracted. Releasing at the end of whichever step was running (model or tool) rather than only at tool results keeps the delay at most one step: a message released right after a tool result may miss the model call that follows and be read one step later or as the next turn, which is still delivery. No timer, so nothing depends on how fast the agent or the machine is. Clients see `next_step` on the queued message. The phone restores only photos it sent itself on Edit: the remote API refuses attachment paths and doesn't serve stored attachments, and adding a read of chat attachment files to the remote surface wasn't worth it for this. |
+| 2026-12-04 | Releases are code-signed (L111) with a Developer ID Application certificate from repo secrets (a company account's for now, the owner's own later; a self-signed one from `scripts/make-signing-cert.sh` is the free fallback; each change of team or certificate costs users one more grant prompt; notarization prepared but off until its secrets exist): ponsd `dev.pons.ponsd` and pons `dev.pons.cli` with embedded Info.plists (so Tauri's re-signing keeps the identifiers, and ponsd's prompts have a name and usage strings), the app `dev.pons.app`, all hardened runtime, the app entitled for Apple events. Without a designated requirement macOS couldn't remember ponsd's Documents grant and asked on every poll. The certificate lives only in a per-job keychain in `$RUNNER_TEMP` (self-hosted runners are people's own accounts); the release fails if anything comes out unsigned. |
 | 2026-12-04 | Publish authors as the git account (L105): with the GitHub App set up, PRs #186–#192 were opened and squash-merged with the installation token, so `pons-aron[bot]` authored every commit on `main`. `gh pr create`/`gh pr merge` now use `Credentials::author_for_root` (the repo's account, or gh's own login for the system setup), and a missing login is an error rather than a silent fallback to the App. The App keeps the non-authoring calls (PR view/edit, branch push/delete, check runs, issue sync, comments). |
