@@ -23,13 +23,15 @@
 //!   `paired_device_rename`, `paired_device_scope`, `paired_device_remove` (#146));
 //!   reply `{"result"}` or `{"error"}`.
 //! - `GET /v1/events`: Server-Sent Events, one `data:` line per event.
+//! - `POST /v1/github/webhook`: GitHub App deliveries (#135), authenticated
+//!   by their `X-Hub-Signature-256` instead of a device token.
 //! - `GET /v1/whoami`: the calling token, principal, role and scope.
 //! - `/v1/git/<repo name>/...`: git's smart HTTP protocol for a registered
 //!   repo (clone and fetch need read; push needs approve, since it moves
 //!   trunk without checks), served by `git http-backend`. The cloud tier
 //!   (#15): local Pons repos clone from and push to a host this way.
 //!
-//! Every route but health needs `Authorization: Bearer <device token>`, and a
+//! Every route but health and the webhook needs `Authorization: Bearer <device token>`, and a
 //! Cloudflare Access assertion with a valid signature when that's configured.
 //! Each request and op is then checked against `~/.pons/permissions.toml`
 //! (`pons_core::permissions`): the principal (the Access email when there is
@@ -487,6 +489,19 @@ impl Remote {
         }
         if method == Method::POST && path == "/v1/devices/join" {
             return self.device_join(peer.ip(), req).await;
+        }
+        // GitHub can't send a device token: deliveries are authenticated by
+        // their HMAC signature instead (see `github::webhook`).
+        if method == Method::POST && path == pons_core::github_app::WEBHOOK_PATH {
+            let headers = req.headers().clone();
+            let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+                Ok(b) => b.to_bytes(),
+                Err(e) => {
+                    return error(StatusCode::PAYLOAD_TOO_LARGE, &format!("reading body: {e}"));
+                }
+            };
+            let (status, value) = crate::github::webhook(&headers, body).await;
+            return json_response(status, &value);
         }
         let caller = match self.authenticate(peer.ip(), req.headers()).await {
             Ok(caller) => caller,
@@ -1552,6 +1567,10 @@ fn op_action(name: &str) -> Option<Action> {
         "account_default" | "account_remove" => Some(Action::Secrets),
         // Cloning a new repo onto the host is a host setting (owner).
         "repo_clone" => Some(Action::Settings),
+        // The GitHub App (#135): status and installations are reads (no
+        // secrets in either). Creating, removing and trusting senders are
+        // host-only, so they're not ops at all.
+        "github_app_status" | "github_app_installations" => Some(Action::Read),
         _ => None,
     }
 }
@@ -1979,6 +1998,12 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
         "devices" => blocking(|| to_json(pons_api::devices::device_list(false)))
             .await
             .and_then(|r| r),
+        "github_app_status" => to_json(pons_api::github_app_status()),
+        "github_app_installations" => to_json(
+            tokio::task::spawn_blocking(pons_api::github_app_installations)
+                .await
+                .unwrap_or_else(|e| Err(e.to_string())),
+        ),
         "accounts" => to_json(pons_api::account_list()),
         "account_default" => {
             let a: AccountDefaultArgs = args(value)?;
@@ -2397,6 +2422,10 @@ mod tests {
         assert_eq!(op_action("accounts"), Some(Action::Read));
         assert_eq!(op_action("account_remove"), Some(Action::Secrets));
         assert_eq!(op_action("account_default"), Some(Action::Secrets));
+        assert_eq!(op_action("github_app_status"), Some(Action::Read));
+        assert_eq!(op_action("github_app_installations"), Some(Action::Read));
+        assert_eq!(op_action("github_app_create"), None, "host only");
+        assert_eq!(op_action("github_app_remove"), None, "host only");
     }
 
     /// A read-scoped or viewer caller can list git accounts but gets a 403

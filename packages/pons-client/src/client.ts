@@ -1,6 +1,7 @@
 import type {
   ApprovalMode,
   AgentChatLog,
+  GithubAppStatus,
   AgentLog,
   AgentName,
   AgentRun,
@@ -138,6 +139,9 @@ export interface PonsClient {
   /** The host's machines and their check runs (#134). Read only: adding, removing and routing are host-only. */
   devices(): Promise<DeviceList>;
   notifySet(kind: NotifyKind, enabled: boolean): Promise<NotifyKindSetting[]>;
+
+  /** The host's Pons GitHub App, read-only (#135). */
+  githubAppStatus(): Promise<GithubAppStatus>;
 
   /** Who this device is (token name, scope, role). */
   whoami(): Promise<WhoAmI>;

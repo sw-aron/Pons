@@ -458,6 +458,66 @@ export interface LoginPoll {
   account?: GitAccount | null;
   interval: number;
 }
+/** The Pons GitHub App (#135). Never carries a secret or token. */
+export interface GithubApp {
+  id: number;
+  slug: string;
+  name: string;
+  host: string;
+  owner_login: string;
+  owner_id: number;
+  owner_type: "User" | "Organization" | string;
+  html_url: string;
+  client_id: string;
+  webhook_url?: string | null;
+  trusted?: { id: number; login: string }[];
+  poll_secs?: number | null;
+  created_at: number;
+}
+export interface GithubAppActivityEntry {
+  at: number;
+  ok: boolean;
+  detail: string;
+}
+export interface GithubAppStatus {
+  configured: boolean;
+  app?: GithubApp | null;
+  /** Which secrets are in the keychain (booleans only). */
+  secrets: { private_key: boolean; webhook_secret: boolean; client_secret: boolean };
+  install_url?: string | null;
+  settings_url?: string | null;
+  /** Whether anyone's events may re-run checks (false: an org app with an empty allowlist). */
+  trusted_sender: boolean;
+  events: "webhook" | "poll" | string;
+  activity: {
+    last_check_post?: GithubAppActivityEntry | null;
+    last_webhook?: GithubAppActivityEntry | null;
+    last_poll?: GithubAppActivityEntry | null;
+  };
+}
+export interface GithubAppInstallation {
+  id: number;
+  account: string;
+  account_type: string;
+  repository_selection: "all" | "selected" | string;
+  html_url: string;
+  suspended: boolean;
+  repos: string[];
+}
+export interface GithubAppInstallations {
+  installations: GithubAppInstallation[];
+  repos: { name: string; path: string; github_repo?: string | null; installation?: number | null }[];
+}
+export interface GithubAppSetupStart {
+  setup_id: string;
+  url: string;
+  expires_in: number;
+}
+export interface GithubAppSetupPoll {
+  status: "pending" | "done" | "failed" | "expired";
+  app?: GithubApp | null;
+  error?: string | null;
+}
 export interface AgentRun {
   repo: string;
   lane: string;
@@ -1237,6 +1297,16 @@ export const api = {
   accountLoginPoll: (loginId: string) => call<LoginPoll>("account_login_poll", { login_id: loginId }),
   accountRemove: (id: string) => call<boolean>("account_remove", { id }),
   accountDefault: (id: string | null) => call<string | null>("account_default", { id }),
+  githubAppStatus: () => call<GithubAppStatus>("github_app_status"),
+  githubAppInstallations: () => call<GithubAppInstallations>("github_app_installations"),
+  githubAppCreateStart: (org: string | null, webhookUrl: string | null) =>
+    call<GithubAppSetupStart>("github_app_create_start", { org, name: null, webhook_url: webhookUrl }),
+  githubAppCreatePoll: (setupId: string) => call<GithubAppSetupPoll>("github_app_create_poll", { setup_id: setupId }),
+  /** Only after an in-app confirmation. Returns the app's GitHub settings page (to delete it there). */
+  githubAppRemove: () => call<string | null>("github_app_remove", { confirm_human: true }),
+  githubAppWebhook: (url: string | null) => call<GithubApp>("github_app_webhook", { url }),
+  githubAppTrust: (login: string) => call<GithubApp>("github_app_trust", { login }),
+  githubAppUntrust: (login: string) => call<GithubApp>("github_app_untrust", { login }),
   /** Which account a repo uses. */
   repoAccount: (repo: string) => request<RepoAccount>(repo, "account", {}),
   /** Assign an account (`"system"`: global git setup; null: the default). */

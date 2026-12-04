@@ -4,7 +4,7 @@
 import type {
   PairedDevice,
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  AgentOptions, AgentSettings, ApprovalMode, GitAccount, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, TailscaleState, RunTotals, SecretInfo, TaskView, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, ApprovalMode, GitAccount, GithubApp, GithubAppStatus, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, RunTotals, SecretInfo, TailscaleState, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -651,6 +651,15 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "tailscale_state":
     case "tailscale_open":
       return mockTailscale(command);
+    case "github_app_status":
+    case "github_app_installations":
+    case "github_app_create_start":
+    case "github_app_create_poll":
+    case "github_app_remove":
+    case "github_app_webhook":
+    case "github_app_trust":
+    case "github_app_untrust":
+      return mockGithubApp(command, args);
     case "notify_list":
       return notifySettings;
     case "pair_phone": {
@@ -1755,4 +1764,99 @@ function mockMime(name: string): string {
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
   return ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", pdf: "application/pdf" } as Record<string, string>)[ext]
     ?? "application/octet-stream";
+}
+
+// ---------- the Pons GitHub App (Settings card, #135) ----------
+// ?githubapp=none (default) | installed | org picks the starting state.
+// "Create app" finishes on the second poll; "Install" adds an installation
+// the next time the list loads.
+
+const ghStart = new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("githubapp") ?? "none";
+const ghSample = (org: boolean): GithubApp => ({
+  id: 123456,
+  slug: org ? "pons-acme" : "pons-studio-mac",
+  name: org ? "Pons (Acme)" : "Pons (Studio Mac)",
+  host: "github.com",
+  owner_login: org ? "acme" : "you",
+  owner_id: org ? 900 : 1000,
+  owner_type: org ? "Organization" : "User",
+  html_url: `https://github.com/apps/${org ? "pons-acme" : "pons-studio-mac"}`,
+  client_id: "Iv23liExample",
+  webhook_url: null,
+  trusted: [],
+  created_at: now - 3600,
+});
+let ghApp: GithubApp | null = ghStart === "none" ? null : ghSample(ghStart === "org");
+let ghInstalled = ghStart === "installed";
+let ghPolls = 0;
+let ghListCalls = 0;
+
+function ghStatus(): GithubAppStatus {
+  const app = ghApp;
+  return {
+    configured: !!app,
+    app,
+    secrets: { private_key: !!app, webhook_secret: !!app, client_secret: !!app },
+    install_url: app ? `https://github.com/apps/${app.slug}/installations/new` : null,
+    settings_url: app ? `https://github.com/settings/apps/${app.slug}` : null,
+    trusted_sender: !!app && (app.owner_type === "User" || (app.trusted ?? []).length > 0),
+    events: app?.webhook_url ? "webhook" : "poll",
+    activity: app && ghInstalled
+      ? {
+        last_check_post: { at: now - 600, ok: true, detail: "demo 3f9c2a1b: 1 check run posted" },
+        last_poll: { at: now - 120, ok: true, detail: "synced issues of 1 repo(s)" },
+      }
+      : {},
+  };
+}
+
+async function mockGithubApp(command: string, args: Record<string, unknown>): Promise<unknown> {
+  await sleep(250);
+  switch (command) {
+    case "github_app_status":
+      return ghStatus();
+    case "github_app_installations":
+      if (!ghApp) throw "no Pons GitHub App yet: create one in Settings › GitHub App, or run `pons github-app create`";
+      // The preview "installs" the app by the time the list is re-checked.
+      if (++ghListCalls >= 2) ghInstalled = true;
+      return {
+        installations: ghInstalled
+          ? [{ id: 42, account: ghApp.owner_login, account_type: ghApp.owner_type, repository_selection: "selected", html_url: "https://github.com/settings/installations/42", suspended: false, repos: [`${ghApp.owner_login}/demo`] }]
+          : [],
+        repos: [
+          { name: "demo", path: REPO, github_repo: "you/demo", installation: ghInstalled ? 42 : null },
+          { name: "flowform", path: NO_REMOTE, github_repo: null, installation: null },
+          { name: "demo", path: FORK, github_repo: "acme/demo", installation: null },
+        ],
+      };
+    case "github_app_create_start":
+      if (ghApp) throw "a Pons GitHub App is already set up; remove it first";
+      ghPolls = 0;
+      return { setup_id: "mock-setup", url: "about:blank", expires_in: 900 };
+    case "github_app_create_poll":
+      ghPolls++;
+      if (ghPolls < 2) return { status: "pending" };
+      ghApp = ghSample(false);
+      return { status: "done", app: ghApp };
+    case "github_app_remove": {
+      const url = ghApp ? `https://github.com/settings/apps/${ghApp.slug}` : null;
+      ghApp = null;
+      ghInstalled = false;
+      ghListCalls = 0;
+      return url;
+    }
+    case "github_app_webhook":
+      if (!ghApp) throw "no app";
+      ghApp = { ...ghApp, webhook_url: (args.url as string | null) ?? null };
+      return ghApp;
+    case "github_app_trust":
+      if (!ghApp) throw "no app";
+      ghApp = { ...ghApp, trusted: [...(ghApp.trusted ?? []), { id: 4242, login: String(args.login) }] };
+      return ghApp;
+    case "github_app_untrust":
+      if (!ghApp) throw "no app";
+      ghApp = { ...ghApp, trusted: (ghApp.trusted ?? []).filter((t) => t.login !== args.login) };
+      return ghApp;
+  }
+  return null;
 }

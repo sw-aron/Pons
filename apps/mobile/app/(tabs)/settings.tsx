@@ -1,6 +1,7 @@
 // Hosts (pair, switch, remove), this device's access, paired devices
-// (devices.tsx, #146), push notifications and
-// the host's notification switches (`pons notify`, admin only).
+// (devices.tsx, #146), push notifications, the host's notification switches
+// (`pons notify`, admin only) and the host's GitHub App status (read-only:
+// it's set up on the Mac).
 import type { NotifyKindSetting } from "@pons/client";
 import Constants from "expo-constants";
 import { useRouter } from "expo-router";
@@ -36,6 +37,7 @@ export default function Settings() {
   const action = useAction();
   const [kinds, setKinds] = useState<NotifyKindSetting[] | null>(null);
   const notify = usePoll(() => client.notifyList(), [], 0);
+  const ghApp = usePoll(() => client.githubAppStatus(), [], 0);
   const shownKinds = kinds ?? notify.data;
   const canPush = pushAvailable();
 
@@ -196,6 +198,34 @@ export default function Settings() {
       <Text style={[s.hint, { color: t.text3 }]}>
         The host's switches (pons notify): they apply to the Mac, this phone and every other device.{admin ? "" : " Changing them needs an admin token."}
       </Text>
+
+      <Label>GitHub App</Label>
+      <Card>
+        <Row last>
+          <View style={{ flex: 1, gap: 4 }}>
+            {ghApp.data?.configured && ghApp.data.app ? (
+              <>
+                <Text style={{ color: t.text, fontSize: 16 }}>{ghApp.data.app.name}</Text>
+                <View style={s.chips}>
+                  <Chip accent>{ghApp.data.events === "webhook" ? "webhooks" : "polling"}</Chip>
+                  <Chip>owner: {ghApp.data.app.owner_login}</Chip>
+                </View>
+                {ghApp.data.activity.last_check_post && (
+                  <Text style={{ color: t.text2, fontSize: 12 }}>Check runs: {ghApp.data.activity.last_check_post.detail}</Text>
+                )}
+                {ghApp.data.activity.last_webhook && (
+                  <Text style={{ color: t.text2, fontSize: 12 }}>Last event: {ghApp.data.activity.last_webhook.detail}</Text>
+                )}
+              </>
+            ) : (
+              <Text style={{ color: t.text2, fontSize: 13 }}>
+                {ghApp.error ?? (ghApp.data ? "Not set up. Create it on the Mac in Settings › GitHub App." : "…")}
+              </Text>
+            )}
+          </View>
+        </Row>
+      </Card>
+      <Text style={[s.hint, { color: t.text3 }]}>Read-only here: creating, installing and removing the app happen on the Mac.</Text>
 
       <Label>About</Label>
       <Text style={[s.hint, { color: t.text3 }]}>Pons {Constants.expoConfig?.version ?? ""}. The phone is a remote control: repos stay on your Mac.</Text>

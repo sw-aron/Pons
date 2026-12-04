@@ -58,6 +58,7 @@ type Extras = Pick<
   | "cost"
   | "notifyList"
   | "notifySet"
+  | "githubAppStatus"
   | "whoami"
   | "pushRegister"
   | "pushUnregister"
@@ -683,6 +684,18 @@ export function createMockChats(ctx: Ctx): Extras {
       const removed = devices.length;
       devices.splice(0);
       return { removed };
+    },
+    async githubAppStatus() {
+      await delay(60);
+      return {
+        configured: true,
+        app: { id: 123456, slug: "pons-studio-mac", name: "Pons (Studio Mac)", owner_login: "you", owner_type: "User", webhook_url: null },
+        secrets: { private_key: true, webhook_secret: true, client_secret: true },
+        install_url: "https://github.com/apps/pons-studio-mac/installations/new",
+        trusted_sender: true,
+        events: "poll",
+        activity: { last_poll: { at: nowSec() - 120, ok: true, detail: "synced issues of 1 repo(s)" } },
+      };
     },
     async pushDevices() {
       await delay(60);
