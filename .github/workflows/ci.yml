@@ -1,8 +1,8 @@
 name: CI
 
-# Runs on pull requests (branch protection requires both `check` jobs) and,
-# called from release.yml, on release tags before the build. Not on pushes to
-# main: every change reaches main through a PR whose checks already passed.
+# Runs on pull requests (branch protection requires both `check` jobs). Not on
+# pushes to main or release tags: every change reaches main through a PR whose
+# checks already passed.
 # A PR that only touches docs still reports success but skips the work.
 on:
   pull_request:
