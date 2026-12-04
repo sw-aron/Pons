@@ -52,7 +52,7 @@ export function SettingsMenu({ active, open: openSettings }: { active: boolean; 
       )}
       <button className={`side-item ${active || open ? "active" : ""}`} aria-haspopup="menu" aria-expanded={open}
         onClick={() => { window.clearTimeout(timer.current); setOpen(false); openSettings(); }}>
-        <span className="faint">⚙</span>
+        <span className="faint side-icon">⚙</span>
         <span className="grow">Settings</span>
       </button>
     </div>

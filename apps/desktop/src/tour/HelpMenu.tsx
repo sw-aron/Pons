@@ -43,7 +43,7 @@ export function HelpMenu() {
       )}
       <button data-tour="help" className={`side-item ${open ? "active" : ""}`} aria-haspopup="menu" aria-expanded={open}
         onClick={() => setOpen(!open)}>
-        <span className="faint">?</span>
+        <span className="faint side-icon">?</span>
         <span className="grow">Help</span>
       </button>
     </div>

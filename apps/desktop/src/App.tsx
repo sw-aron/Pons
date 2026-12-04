@@ -21,6 +21,7 @@ import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, repoMenu, 
 import { LaneRow, TaskRows, taskLanes } from "./sidebarTasks";
 import { exitLabel, openDeployEditor, queueExit } from "./views/QueueExit";
 import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
+import { sortByOrder, useRepoDrag, useRepoOrder, type DropTarget } from "./repoOrder";
 
 export type Route =
   | { kind: "lane"; repo: string; lane: string }
@@ -69,7 +70,10 @@ export function App() {
   const go = (r: Route) => setRoute(r);
   useNotificationClicks(go);
   const labels = repoLabels(repos.data ?? []);
-  const repoPaths = (repos.data ?? []).map((r) => r.path);
+  const order = useRepoOrder();
+  const sorted = sortByOrder(repos.data ?? [], (r) => r.path, order);
+  const repoPaths = sorted.map((r) => r.path);
+  const drag = useRepoDrag(repoPaths);
 
   return (
     <div className={`app ${overlayTitleBar ? "overlay-titlebar" : ""}`}>
@@ -95,8 +99,11 @@ export function App() {
         />
         <div className="side-scroll" data-tour="projects">
           <div className="side-results">
-          {(repos.data ?? []).map((repo, i) => (
+          {sorted.map((repo, i) => (
             <RepoGroup
+              dragging={drag.dragging === repo.path}
+              drop={drag.target?.path === repo.path ? drag.target : null}
+              onDragStart={drag.start(repo.path)}
               first={i === 0}
               key={repo.path}
               repo={repo}
@@ -121,7 +128,7 @@ export function App() {
             className={`side-item ${route?.kind === "assets" ? "active" : ""}`}
             onClick={() => go({ kind: "assets" })}
           >
-            <span className="faint">◇</span>
+            <span className="faint side-icon">◇</span>
             <span className="grow">Shared assets</span>
           </button>
           <HelpMenu />
@@ -131,7 +138,7 @@ export function App() {
             className="side-item"
             title={daemon.data?.running ? `ponsd ${daemon.data.info?.version ?? ""} at ${daemon.data.socket}` : "Without ponsd, Pons runs each request in-process. Start it with `pons daemon install`."}
           >
-            <span className={`dot ${daemon.data?.running ? "acc" : ""}`} />
+            <span className="side-icon"><span className={`dot ${daemon.data?.running ? "acc" : ""}`} /></span>
             <span className="grow faint small-text">
               {daemon.data?.running ? "Daemon running" : "Daemon off (running in-process)"}
             </span>
@@ -180,6 +187,11 @@ function RepoGroup(props: {
   /** The repo's listing changed (e.g. its git account). */
   onChanged: () => void;
   first?: boolean;
+  /** Being dragged to a new place in the list. */
+  dragging: boolean;
+  /** The dragged project would land just before or after this one. */
+  drop: DropTarget | null;
+  onDragStart: (e: React.PointerEvent) => void;
   /** Sidebar search: show the repo if its name matches, else only its matching tasks and lanes. */
   query: string;
 }) {
@@ -259,12 +271,14 @@ function RepoGroup(props: {
   const latestRun = (lane: string) => props.agents.find((a) => a.lane === lane);
   const nothing = lanes.data && tasks.data && !query && open.length === 0 && tasks.data.length === 0;
   return (
-    <div style={{ marginBottom: 6 }}>
+    <div style={{ marginBottom: 6 }} data-repo-path={repo.path}
+      className={`repo-group ${props.dragging ? "dragging" : ""} ${props.drop ? (props.drop.before ? "drop-before" : "drop-after") : ""}`}>
       <button
         className={`side-item repo-row ${here ? "active" : ""}`}
+        onPointerDown={props.onDragStart}
         data-tour={first ? "chat" : undefined}
         onClick={() => go({ kind: "repo", repo: repo.path, tab: "chat" })}
-        title={`${repo.path}\nOpens the project's main chat`}
+        title={`${repo.path}\nOpens the project's main chat. Drag to reorder.`}
         onContextMenu={onRepoMenu}
       >
         <span className="fold-btn faint" title={collapsed ? "Expand" : "Collapse"} onClick={(e) => { e.stopPropagation(); toggle(); }}>
@@ -274,8 +288,9 @@ function RepoGroup(props: {
           {repo.name}
           <span className="faint" style={{ fontWeight: 400 }}>
             {label.slice(repo.name.length)}
+            {" · "}
             <span title={repo.remote ? `${repo.remote}: ${repo.remote_url ?? ""}` : "No git remote: changes stay on this Mac"}>
-              {" "}{repo.remote ? "remote" : "local"}
+              {repo.remote ? "remote" : "local"}
             </span>
           </span>
         </span>

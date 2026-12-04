@@ -1,10 +1,13 @@
 // Issues: the repo's issues (kept locally, synced both ways with GitHub).
 // List and filter, open one to comment, close or reopen, start work on it.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, actorLabel, isAgent, splitList, timeAgo, type Issue, type IssueState, type IssueSyncOutcome } from "../api";
 import type { Go } from "../App";
 import { confirmDialog, Empty, ErrorBox, ExternalLink, Spinner, useAction, usePoll } from "../ui";
+
+/** How often the open Issues tab syncs with GitHub on its own. */
+const AUTO_SYNC_MS = 3 * 60 * 1000;
 
 export function IssuesTab({ repo, go }: { repo: string; go: Go }) {
   const [state, setState] = useState<IssueState | "all">("open");
@@ -39,6 +42,31 @@ export function IssuesTab({ repo, go }: { repo: string; go: Go }) {
     });
   const reload = async () => { await Promise.all([issues.reload(), all.reload()]); };
 
+  // Keep in step with GitHub without a click: sync quietly when the tab opens
+  // and every few minutes while it's open. Only problems are shown.
+  const [autoSyncing, setAutoSyncing] = useState(false);
+  const [autoError, setAutoError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    const quiet = async () => {
+      if (!live || document.hidden) return;
+      setAutoSyncing(true);
+      try {
+        const out = await api.issueSync(repo);
+        if (!live) return;
+        setAutoError(out.errors.length ? out.errors.join("; ") : null);
+        await Promise.all([issues.reload(), all.reload()]);
+      } catch (e) {
+        if (live) setAutoError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (live) setAutoSyncing(false);
+      }
+    };
+    void quiet();
+    const timer = window.setInterval(() => void quiet(), AUTO_SYNC_MS);
+    return () => { live = false; window.clearInterval(timer); };
+  }, [repo]); // eslint-disable-line react-hooks/exhaustive-deps
+
   if (selected) {
     return <IssueDetail repo={repo} issue={selected} go={go} onBack={() => { setSelected(null); void reload(); }} />;
   }
@@ -65,13 +93,19 @@ export function IssuesTab({ repo, go }: { repo: string; go: Go }) {
         <span className="grow" />
         <button className="btn small" disabled={!!sync.busy} onClick={() => void doSync()}
           title="Pull from and push to GitHub Issues (uses your gh login)">
-          {sync.busy ? <Spinner /> : null} Sync with GitHub{pending ? ` (${pending} to send)` : ""}
+          {sync.busy || autoSyncing ? <Spinner /> : null} Sync with GitHub{pending ? ` (${pending} to send)` : ""}
         </button>
         <button className="btn primary small" onClick={() => setCreating(true)}>New issue</button>
       </div>
 
       {sync.busy && <div className="banner acc small-text" style={{ marginBottom: 10 }}><Spinner /> Syncing with GitHub…</div>}
       <ErrorBox error={sync.error} />
+      {autoError && !sync.busy && !synced && (
+        <div className="banner small-text" style={{ marginBottom: 10 }}>
+          <div className="grow">Couldn't sync with GitHub: {autoError}</div>
+          <button className="icon-btn" onClick={() => setAutoError(null)}>✕</button>
+        </div>
+      )}
       {synced && (
         <div className={`banner ${synced.errors.length ? "" : "acc"} small-text`} style={{ marginBottom: 10 }}>
           <div className="grow">
