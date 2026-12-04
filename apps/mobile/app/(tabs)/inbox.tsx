@@ -83,9 +83,13 @@ export default function Inbox() {
             approval={approval}
             showRepo={repo.name}
             canAnswer={admin}
-            cantWhy="Answering approvals needs an admin token. Pair again with Admin access."
+            cantWhy="Answering needs an admin token. Pair again with Admin access."
             onAnswer={async (allow, always) => {
               await client.chatAnswer(repo.path, approval.id, allow, always);
+              await reload();
+            }}
+            onReply={async (answers) => {
+              await client.chatReply(repo.path, approval.id, answers);
               await reload();
             }}
           />

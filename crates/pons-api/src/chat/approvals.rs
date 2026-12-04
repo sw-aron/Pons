@@ -20,6 +20,15 @@
 //!   and the chat's and agents' MCP servers refuse `pons_chat_answer`.
 //! - A pending approval expires (and the tool call is denied) after
 //!   [`timeout`], or as soon as the process waiting for it is gone.
+//! - **Questions** (#157): Claude Code's `AskUserQuestion` goes through the
+//!   permission prompt too. Pons records it as a pending approval of
+//!   category `question` (never decided by the policy, "always allow" or an
+//!   approval mode), the chat shows its questions and options, and the
+//!   owner's [`ApprovalAnswer::answers`] go back to Claude Code as
+//!   `updatedInput.answers`. Unanswered (dismissed, expired, cancelled), the
+//!   tool call is denied with a message saying the owner didn't answer.
+
+use std::collections::BTreeMap;
 
 use std::path::{Component, Path, PathBuf};
 
@@ -30,6 +39,10 @@ use super::{Chat, ChatEntryKind, ChatState, SELF_TOOLS, chat_dir, now_ms, read_s
 
 /// The MCP tool Claude Code asks for permission (`--permission-prompt-tool`).
 pub const PROMPT_TOOL: &str = "mcp__pons__pons_permission_prompt";
+/// Claude Code's tool for asking the user multiple-choice questions.
+pub const QUESTION_TOOL: &str = "AskUserQuestion";
+/// The approval category of an `AskUserQuestion` call.
+pub const QUESTION: &str = "question";
 /// How long a request waits for an answer before it's denied.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30 * 60;
 /// Answered approvals kept in the chat state (the transcript has them all).
@@ -64,8 +77,9 @@ pub enum ApprovalStatus {
 pub struct Approval {
     pub id: u64,
     /// `tool` (Claude Code wants to use a tool), `protected_paths` (landing
-    /// a change to protected paths) or `secrets` (landing what look like
-    /// secrets).
+    /// a change to protected paths), `secrets` (landing what look like
+    /// secrets) or `question` (`AskUserQuestion`: the input's questions
+    /// wait for the owner's answers).
     pub category: String,
     /// The tool as Claude Code names it (`Bash`, `mcp__pons__pons_land`), or
     /// the Pons action for Pons approvals (`pons_land`).
@@ -105,6 +119,10 @@ pub struct Approval {
     /// The process waiting for the answer (`pons mcp`); 0 if none.
     #[serde(default)]
     pub waiter_pid: u32,
+    /// A question's answers: question text -> the chosen label (labels
+    /// joined with ", " for multi-select) or the owner's own text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<BTreeMap<String, String>>,
 }
 
 /// What a run asks for (`Request::ChatApprovalRequest`).
@@ -142,6 +160,11 @@ pub struct ApprovalAnswer {
     /// Who answers, `human:<name>`; defaults to the local user. Agents can't.
     #[serde(default)]
     pub by: Option<String>,
+    /// For a `question` with allow: the answers, keyed by the question's
+    /// text (or its header, or its 1-based number). Every question needs
+    /// one. Deny dismisses the question unanswered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<BTreeMap<String, String>>,
 }
 
 impl Approval {
@@ -206,6 +229,7 @@ pub fn request(root: &Path, req: &ApprovalRequest) -> Result<Approval, String> {
             answered_at: None,
             message: None,
             waiter_pid: req.waiter_pid,
+            answers: None,
         };
         chat.push(
             turn,
@@ -290,6 +314,7 @@ pub(crate) fn expire_stale(chat: &mut Chat) {
             None,
             Some(why.into()),
             false,
+            None,
         );
     }
 }
@@ -302,16 +327,20 @@ fn close(
     by: Option<String>,
     message: Option<String>,
     always: bool,
+    answers: Option<BTreeMap<String, String>>,
 ) -> Option<Approval> {
     let approval = chat.state.approvals.iter_mut().find(|a| a.id == id)?;
     if approval.status != ApprovalStatus::Pending {
         return None;
     }
+    // A question is never "always" answered (#157).
+    let always = always && approval.category != QUESTION && approval.tool != QUESTION_TOOL;
     approval.status = status;
     approval.answered_by = by.clone();
     approval.answered_at = Some(now_ms());
     approval.message = message.clone();
     approval.always = always;
+    approval.answers = answers.clone();
     let approval = approval.clone();
     if always && status == ApprovalStatus::Allowed {
         let list = match (&approval.requester[..], &approval.lane) {
@@ -331,6 +360,7 @@ fn close(
             always,
             by,
             message,
+            answers,
         },
     );
     // Keep pending ones and the latest answered.
@@ -384,6 +414,20 @@ pub fn answer(root: &Path, answer: &ApprovalAnswer) -> Result<Approval, String> 
             ApprovalStatus::Denied
         };
         let message = answer.message.clone().filter(|m| !m.trim().is_empty());
+        let answers = if current.category == QUESTION {
+            if answer.allow {
+                Some(question_answers(&current.input, answer.answers.as_ref())?)
+            } else {
+                None
+            }
+        } else if answer.answers.as_ref().is_some_and(|a| !a.is_empty()) {
+            return Err(format!(
+                "approval {} isn't a question; answer it with allow or deny",
+                answer.id
+            ));
+        } else {
+            None
+        };
         close(
             chat,
             answer.id,
@@ -391,6 +435,7 @@ pub fn answer(root: &Path, answer: &ApprovalAnswer) -> Result<Approval, String> 
             Some(actor.to_string()),
             message,
             answer.always && answer.allow,
+            answers,
         )
         .ok_or_else(|| format!("approval {} is no longer pending", answer.id))
     })?;
@@ -407,6 +452,7 @@ pub fn expire(root: &Path, id: u64, why: &str) -> Option<Approval> {
             None,
             Some(why.into()),
             false,
+            None,
         ))
     })
     .ok()
@@ -435,6 +481,7 @@ pub(crate) fn cancel_in(chat: &mut Chat, lane: Option<&str>, why: &str) {
             None,
             Some(why.into()),
             false,
+            None,
         );
     }
 }
@@ -470,12 +517,183 @@ fn status_word(status: ApprovalStatus) -> &'static str {
 }
 
 /// "Always allow" tools for the chat (`lane: None`) or a lane's agent.
+/// Never `AskUserQuestion`, even if an older Pons stored it (#157).
 pub fn always_allowed(root: &Path, lane: Option<&str>) -> Vec<String> {
     let state = read_state(&chat_dir(root), root);
-    match lane {
+    let mut tools = match lane {
         None => state.always_allow,
         Some(lane) => state.lane_always.get(lane).cloned().unwrap_or_default(),
+    };
+    tools.retain(|t| t != QUESTION_TOOL);
+    tools
+}
+
+// ---------- questions (AskUserQuestion, #157) ----------
+
+/// One question of an `AskUserQuestion` input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    pub question: String,
+    pub header: String,
+    pub labels: Vec<String>,
+    pub multi_select: bool,
+}
+
+/// The questions in an `AskUserQuestion` input.
+pub fn questions(input: &Value) -> Vec<Question> {
+    input
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|qs| {
+            qs.iter()
+                .filter_map(|q| {
+                    let question = q.get("question")?.as_str()?.to_owned();
+                    Some(Question {
+                        header: q
+                            .get("header")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        labels: q
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .map(|os| {
+                                os.iter()
+                                    .filter_map(|o| o.get("label")?.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        multi_select: q
+                            .get("multiSelect")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        question,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The owner's answers keyed by each question's text, as Claude Code reads
+/// them. Keys may name a question by its text, its header (any case) or its
+/// 1-based number; every question needs a non-empty answer.
+pub fn question_answers(
+    input: &Value,
+    given: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>, String> {
+    let qs = questions(input);
+    if qs.is_empty() {
+        return Err("this question has no questions to answer".into());
     }
+    let mut out = BTreeMap::new();
+    for (key, value) in given.into_iter().flatten() {
+        let key = key.trim();
+        let value = value.trim();
+        let found = qs
+            .iter()
+            .enumerate()
+            .find(|(_, q)| q.question == key)
+            .or_else(|| {
+                qs.iter()
+                    .enumerate()
+                    .find(|(_, q)| !q.header.is_empty() && q.header.eq_ignore_ascii_case(key))
+            })
+            .or_else(|| {
+                key.parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| qs.get(i).map(|q| (i, q)))
+            });
+        let Some((_, q)) = found else {
+            return Err(format!("no question {key:?} in this request"));
+        };
+        if value.is_empty() {
+            return Err(format!("the answer to {:?} is empty", q.question));
+        }
+        out.insert(q.question.clone(), value.to_owned());
+    }
+    if let Some(missing) = qs.iter().find(|q| !out.contains_key(&q.question)) {
+        return Err(format!(
+            "answer every question; {:?} has no answer",
+            missing.question
+        ));
+    }
+    Ok(out)
+}
+
+/// One line for a question's card and notification.
+fn question_summary(input: &Value) -> String {
+    let qs = questions(input);
+    match qs.as_slice() {
+        [] => "ask you a question".into(),
+        [q] => format!("ask: {}", crate::agents::clip(&q.question, 200)),
+        [q, rest @ ..] => format!(
+            "ask: {} (and {} more)",
+            crate::agents::clip(&q.question, 160),
+            rest.len()
+        ),
+    }
+}
+
+/// What the run hears when the owner didn't answer a question.
+fn unanswered_message(a: &Approval) -> String {
+    let why = match a.status {
+        ApprovalStatus::Denied => "they dismissed it".to_owned(),
+        ApprovalStatus::Cancelled => format!(
+            "it was cancelled: {}",
+            a.message.as_deref().unwrap_or("the run stopped")
+        ),
+        _ => a.message.clone().unwrap_or_else(|| "no answer".into()),
+    };
+    let note = match (a.status, &a.message) {
+        (ApprovalStatus::Denied, Some(m)) => format!(" Their note: {m}"),
+        _ => String::new(),
+    };
+    format!(
+        "The owner didn't answer this question ({why}).{note} They chose nothing: don't assume an answer or pick defaults for them; ask in your reply instead."
+    )
+}
+
+/// `AskUserQuestion` from a run: record it as a question, wait for the
+/// owner, and reply with their answers (or a denial saying they didn't).
+async fn ask_question(ctx: &RunContext, input: &Value, tool_use_id: Option<String>) -> Value {
+    if questions(input).is_empty() {
+        return prompt_reply(false, input, "AskUserQuestion needs at least one question");
+    }
+    let req = ApprovalRequest {
+        category: QUESTION.into(),
+        tool: QUESTION_TOOL.into(),
+        input: input.clone(),
+        summary: question_summary(input),
+        tool_use_id,
+        ..Default::default()
+    };
+    match ask(ctx, req).await {
+        Ok(a) => match (&a.status, &a.answers) {
+            (ApprovalStatus::Allowed, Some(answers)) => question_reply(input, answers),
+            _ => prompt_reply(false, input, &unanswered_message(&a)),
+        },
+        Err(e) => prompt_reply(
+            false,
+            input,
+            &format!(
+                "Pons couldn't ask the owner: {e}. They haven't answered; don't assume an answer."
+            ),
+        ),
+    }
+}
+
+/// Allow with the input plus `answers`, how Claude Code's permission prompt
+/// fills in `AskUserQuestion` (question text -> answer).
+pub fn question_reply(input: &Value, answers: &BTreeMap<String, String>) -> Value {
+    let mut updated = input.clone();
+    if let Some(obj) = updated.as_object_mut() {
+        obj.insert("answers".into(), json!(answers));
+    } else {
+        updated = json!({ "answers": answers });
+    }
+    json!({ "behavior": "allow", "updatedInput": updated })
 }
 
 // ---------- policy ----------
@@ -563,13 +781,14 @@ pub const CHAT_ONLY_TOOLS: &[&str] = &[
     "pons_task_land",
 ];
 
-/// Pons MCP tools no chat or agent run may use: answering approvals,
-/// queueing or cancelling an exit, setting the deploy command it runs,
+/// Pons MCP tools no chat or agent run may use: answering approvals and
+/// questions, queueing or cancelling an exit, setting the deploy command it runs,
 /// `!` commands and the approval mode (#144) are a person's, and the prompt
 /// tool is Claude Code's.
 pub const PONS_NEVER: &[&str] = &[
     "pons_approve",
     "pons_chat_answer",
+    "pons_chat_reply",
     "pons_chat_mode",
     "pons_permission_prompt",
     "pons_exit_queue",
@@ -641,6 +860,10 @@ pub fn decide(
     input: &Value,
     always: &[String],
 ) -> Decision {
+    // Questions are the owner's to answer, never allowed by policy (#157).
+    if tool == QUESTION_TOOL {
+        return Decision::Ask;
+    }
     if let Some(pons) = tool.strip_prefix("mcp__pons__") {
         let chat = matches!(requester, Requester::Chat { .. });
         if PONS_NEVER.contains(&pons) || (chat && SELF_TOOLS.contains(&pons)) {
@@ -948,6 +1171,11 @@ pub async fn permission_prompt(
     input: &Value,
     tool_use_id: Option<String>,
 ) -> Value {
+    // Questions are always the owner's: no policy, "always allow" or
+    // approval mode answers them (#157).
+    if tool == QUESTION_TOOL {
+        return ask_question(ctx, input, tool_use_id).await;
+    }
     let requester = match ctx.requester().await {
         Ok(r) => r,
         Err(e) => return prompt_reply(false, input, &format!("Pons couldn't check this: {e}")),
@@ -1251,6 +1479,99 @@ mod tests {
             d("mcp__pons__pons_chat_answer", json!({})),
             Decision::Deny(_)
         ));
+    }
+
+    fn ask_input() -> Value {
+        json!({
+            "questions": [
+                {
+                    "question": "Which database?",
+                    "header": "DB",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "Postgres", "description": "relational"},
+                        {"label": "SQLite", "description": "embedded"}
+                    ]
+                },
+                {
+                    "question": "Which features?",
+                    "header": "Features",
+                    "multiSelect": true,
+                    "options": [
+                        {"label": "Auth", "description": ""},
+                        {"label": "Logs", "description": ""}
+                    ]
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn questions_are_never_allowed_by_policy() {
+        let root = Path::new("/nowhere/repo");
+        let always = vec![QUESTION_TOOL.to_owned()];
+        assert_eq!(
+            decide(root, &chat(), QUESTION_TOOL, &ask_input(), &always),
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn question_answers_are_keyed_by_question_text() {
+        let input = ask_input();
+        let qs = questions(&input);
+        assert_eq!(qs.len(), 2);
+        assert!(qs[1].multi_select);
+        assert_eq!(qs[0].labels, vec!["Postgres", "SQLite"]);
+        let given: BTreeMap<String, String> = [
+            ("1".to_owned(), "Postgres".to_owned()),
+            ("features".to_owned(), "Auth, Logs".to_owned()),
+        ]
+        .into();
+        let answers = question_answers(&input, Some(&given)).unwrap();
+        assert_eq!(answers["Which database?"], "Postgres");
+        assert_eq!(answers["Which features?"], "Auth, Logs");
+        // By full text too, and free text is fine.
+        let given: BTreeMap<String, String> = [
+            ("Which database?".to_owned(), "MySQL, honestly".to_owned()),
+            ("2".to_owned(), "Auth".to_owned()),
+        ]
+        .into();
+        assert!(question_answers(&input, Some(&given)).is_ok());
+        // Every question needs an answer; unknown questions are refused.
+        let one: BTreeMap<String, String> = [("1".to_owned(), "SQLite".to_owned())].into();
+        assert!(
+            question_answers(&input, Some(&one))
+                .unwrap_err()
+                .contains("Which features?")
+        );
+        let bad: BTreeMap<String, String> = [("9".to_owned(), "x".to_owned())].into();
+        assert!(question_answers(&input, Some(&bad)).is_err());
+        let empty: BTreeMap<String, String> = [
+            ("1".to_owned(), " ".to_owned()),
+            ("2".to_owned(), "Auth".to_owned()),
+        ]
+        .into();
+        assert!(question_answers(&input, Some(&empty)).is_err());
+        assert!(question_answers(&json!({}), None).is_err());
+    }
+
+    #[test]
+    fn question_reply_adds_answers_to_the_input() {
+        let input = ask_input();
+        let answers: BTreeMap<String, String> =
+            [("Which database?".to_owned(), "Postgres".to_owned())].into();
+        let reply = question_reply(&input, &answers);
+        assert_eq!(reply["behavior"], "allow");
+        assert_eq!(reply["updatedInput"]["questions"], input["questions"]);
+        assert_eq!(
+            reply["updatedInput"]["answers"],
+            json!({"Which database?": "Postgres"})
+        );
+        assert_eq!(
+            question_summary(&input),
+            "ask: Which database? (and 1 more)"
+        );
     }
 
     #[test]

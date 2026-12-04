@@ -210,7 +210,16 @@ fn claude_scope_settings(scope: &[String]) -> String {
         .map(|t| format!("mcp__pons__{t}"))
         .collect();
     deny.extend(crate::chat::approvals::pons_state_denies());
-    serde_json::json!({ "permissions": { "allow": allow, "deny": deny } }).to_string()
+    // AskUserQuestion always goes to the permission prompt (the owner
+    // answers it in the agent's chat, #157).
+    serde_json::json!({
+        "permissions": {
+            "allow": allow,
+            "deny": deny,
+            "ask": [crate::chat::approvals::QUESTION_TOOL],
+        }
+    })
+    .to_string()
 }
 
 /// The approval flags for a lane agent in `mode` (#144).

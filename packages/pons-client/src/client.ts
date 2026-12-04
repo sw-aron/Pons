@@ -125,6 +125,8 @@ export interface PonsClient {
   exitQueue(repo: string): Promise<ExitState>;
   /** Cancel an exit that's still waiting, or dismiss one that ended (null). */
   exitCancel(repo: string): Promise<ExitState | null>;
+  /** Answer a question (AskUserQuestion, #157): question text -> answer; null dismisses it unanswered. */
+  chatReply(repo: string, id: number, answers: Record<string, string> | null): Promise<ChatApproval>;
 
   issues(repo: string, state: IssueState | null): Promise<Issue[]>;
   issue(repo: string, key: string): Promise<Issue>;

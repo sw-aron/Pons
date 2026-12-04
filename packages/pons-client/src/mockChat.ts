@@ -45,6 +45,7 @@ type Extras = Pick<
   | "chatRunStop"
   | "chatRunOutput"
   | "chatMode"
+  | "chatReply"
   | "issues"
   | "issue"
   | "issueNew"
@@ -184,6 +185,22 @@ export function createMockChats(ctx: Ctx): Extras {
     if (repo === ctx.repos()[0]) {
       c.approvals.push(ap);
       add(c, { kind: "approval_request", id: ap.id, category: ap.category, tool: ap.tool, input: ap.input, summary: ap.summary, requester: ap.requester, lane: ap.lane, ts: ap.created_at });
+      // And a question from the chat (AskUserQuestion, #157).
+      const q: ChatApproval = {
+        id: ++approvalId, category: "question", tool: "AskUserQuestion",
+        input: {
+          questions: [
+            { question: "Cut the release after auth-refresh lands?", header: "Release", multiSelect: false,
+              options: [{ label: "Yes, cut 0.3.0", description: "Tag and publish right after landing" }, { label: "Wait", description: "Hold until parser-edge lands too" }] },
+            { question: "Which notes go in the changelog?", header: "Changelog", multiSelect: true,
+              options: [{ label: "Auth fix", description: "" }, { label: "Parser fix", description: "" }, { label: "Docs", description: "" }] },
+          ],
+        },
+        summary: "ask: Cut the release after auth-refresh lands? (and 1 more)", requester: "chat",
+        created_at: Date.now() - 30_000, expires_at: Date.now() + 1800_000, status: "pending",
+      };
+      c.approvals.push(q);
+      add(c, { kind: "approval_request", id: q.id, category: q.category, tool: q.tool, input: q.input, summary: q.summary, requester: q.requester, lane: null, ts: q.created_at });
     }
     chats.set(repo, c);
     return c;
@@ -534,6 +551,19 @@ export function createMockChats(ctx: Ctx): Extras {
       c.mode = mode === "default" ? null : mode;
       add(c, { kind: "notice", text: `approval mode: ${approvalModeLabel(c.mode ?? "auto")}, set by phone (applies from the next message)` });
       return status(repo);
+    },
+    async chatReply(repo, id, answers) {
+      await delay(150);
+      const c = chat(repo);
+      const a = c.approvals.find((x) => x.id === id);
+      if (!a) throw new Error(`no approval ${id}`);
+      if (a.status !== "pending") throw new Error(`approval ${id} is already ${a.status}`);
+      a.status = answers ? "allowed" : "denied";
+      a.answers = answers;
+      a.answered_by = "human:phone";
+      a.answered_at = Date.now();
+      add(c, { kind: "approval_answer", id, status: a.status, always: false, by: "human:phone", answers });
+      return { ...a };
     },
     async agentChatLog(repo, lane) {
       await delay(100);

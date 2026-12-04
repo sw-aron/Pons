@@ -72,10 +72,10 @@ pub const CHAT_AGENT: &str = "main-chat";
 /// it never mixes with a real lane's runs.
 pub const CHAT_LANE: &str = "(main chat)";
 /// MCP tools the chat must not call on itself (messaging, stopping or
-/// resetting itself would loop), plus approvals, the approval mode, queued
-/// exits (and the deploy command they run) and `!` commands, which are a
-/// person's.
-pub const SELF_TOOLS: [&str; 14] = [
+/// resetting itself would loop), plus approvals and questions, the approval
+/// mode, queued exits (and the deploy command they run) and `!` commands,
+/// which are a person's.
+pub const SELF_TOOLS: [&str; 15] = [
     "pons_chat_send",
     "pons_chat_stop",
     "pons_chat_reset",
@@ -84,6 +84,7 @@ pub const SELF_TOOLS: [&str; 14] = [
     "pons_approve",
     "pons_chat_answer",
     "pons_chat_mode",
+    "pons_chat_reply",
     "pons_permission_prompt",
     "pons_exit_queue",
     "pons_exit_cancel",
@@ -361,7 +362,7 @@ pub enum ChatEntryKind {
     ApprovalRequest {
         /// The approval's id (`pons chat answer <id>`).
         id: u64,
-        /// `tool`, `protected_paths` or `secrets`.
+        /// `tool`, `protected_paths`, `secrets` or `question`.
         category: String,
         tool: String,
         input: Value,
@@ -382,6 +383,9 @@ pub enum ChatEntryKind {
         by: Option<String>,
         #[serde(default)]
         message: Option<String>,
+        /// A question's answers (question text -> answer), #157.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<std::collections::BTreeMap<String, String>>,
     },
     /// A person ran a shell command in the chat (`!`, #147); `id` is this
     /// entry's `seq`.
@@ -1885,6 +1889,9 @@ pub(crate) fn claude_settings(root: &Path, lanes: &Path, mode: ApprovalMode) -> 
             "defaultMode": mode.claude_permission_mode(),
             "allow": allow,
             "deny": deny,
+            // AskUserQuestion always reaches the prompt tool, so the owner
+            // answers it in the chat whatever the mode (#157).
+            "ask": [approvals::QUESTION_TOOL],
             "additionalDirectories": [lanes],
         }
     })
@@ -2532,6 +2539,8 @@ pub fn render_entry(entry: &ChatEntry) -> String {
         ),
         ChatEntryKind::ApprovalRequest {
             id,
+            category,
+            input,
             summary,
             requester,
             lane,
@@ -2541,7 +2550,24 @@ pub fn render_entry(entry: &ChatEntry) -> String {
                 ("agent", Some(lane)) => format!("agent in {lane}"),
                 _ => "the chat".to_owned(),
             };
-            format!("? approval {id}: {who} wants to {summary} (pons chat answer {id} allow|deny)")
+            if category == approvals::QUESTION {
+                let mut line =
+                    format!("? question {id}: {who} asks (pons chat reply {id} --pick N=<answer>)");
+                for (n, q) in approvals::questions(input).iter().enumerate() {
+                    line.push_str(&format!(
+                        "\n  {}. {}{} [{}]",
+                        n + 1,
+                        q.question,
+                        if q.multi_select { " (pick any)" } else { "" },
+                        q.labels.join(" | ")
+                    ));
+                }
+                line
+            } else {
+                format!(
+                    "? approval {id}: {who} wants to {summary} (pons chat answer {id} allow|deny)"
+                )
+            }
         }
         ChatEntryKind::ApprovalAnswer {
             id,
@@ -2549,6 +2575,7 @@ pub fn render_entry(entry: &ChatEntry) -> String {
             always,
             by,
             message,
+            answers,
         } => {
             let how = match status {
                 approvals::ApprovalStatus::Allowed if *always => "allowed (always)",
@@ -2564,6 +2591,13 @@ pub fn render_entry(entry: &ChatEntry) -> String {
             }
             if let Some(m) = message {
                 line.push_str(&format!(": {}", agents::clip(m, 160)));
+            }
+            for (q, a) in answers.iter().flatten() {
+                line.push_str(&format!(
+                    "\n    {} -> {}",
+                    agents::clip(q, 120),
+                    agents::clip(a, 160)
+                ));
             }
             line
         }

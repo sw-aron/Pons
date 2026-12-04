@@ -948,7 +948,7 @@ export interface ChatQueued {
 /** A permission request waiting for (or given) a person's answer. */
 export interface ChatApproval {
   id: number;
-  /** "tool", "protected_paths" or "secrets". */
+  /** "tool", "protected_paths", "secrets" or "question" (AskUserQuestion, #157). */
   category: string;
   tool: string;
   input: unknown;
@@ -965,6 +965,8 @@ export interface ChatApproval {
   answered_by?: string | null;
   answered_at?: number | null;
   message?: string | null;
+  /** A question's answers: question text -> answer (#157). */
+  answers?: Record<string, string> | null;
 }
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
 /** A background task the chat's live process started (#163), e.g. a dev
@@ -1100,7 +1102,11 @@ export type ChatEntry = ChatEntryBase & (
     kind: "approval_request"; id: number; category: string; tool: string; input: unknown; summary: string;
     requester: string; lane?: string | null;
   }
-  | { kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null }
+  | {
+    kind: "approval_answer"; id: number; status: ApprovalStatus; always?: boolean; by?: string | null; message?: string | null;
+    /** A question's answers: question text -> answer (#157). */
+    answers?: Record<string, string> | null;
+    }
   | { kind: "shell"; id: number; command: string; cwd: string; by: string; lane?: string | null }
   | { kind: "shell_output"; id: number; text: string; capped?: boolean }
   | {
@@ -1445,6 +1451,9 @@ export const api = {
   /** null clears it. */
   deploySet: (repo: string, command: string | null) =>
     request<DeploySettings>(repo, "deploy", command === null ? { clear: true } : { set: command }),
+  /** The owner's answers to a question (AskUserQuestion, #157), only on their Submit; null dismisses it. */
+  chatReply: (repo: string, id: number, answers: Record<string, string> | null) =>
+    request<ChatApproval>(repo, "chat_answer", answers ? { id, allow: true, answers } : { id, allow: false }),
 
   // App-only UI state and agent setup (not repository actions, so no MCP tools).
   tourState: () => call<{ version: string; state: TourState | null }>("tour_state_get"),

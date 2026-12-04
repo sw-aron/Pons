@@ -1657,6 +1657,10 @@ still hold):
   `pons_chat_delete`, `pons_approve`, `pons_chat_answer`, `pons_chat_mode`,
   `pons_permission_prompt`; and the file tools on Pons's own state
   (`~/.pons/agents.toml`, `permissions.toml`, `chat/**`);
+  `pons_chat_delete`, `pons_approve`, `pons_chat_answer`, `pons_chat_reply`,
+  `pons_permission_prompt`;
+- ask: `AskUserQuestion`, so it always reaches the permission prompt and the
+  owner answers it (#157);
 - everything else (`Bash`, `WebFetch`, `pons_land`, `pons_publish`, issue
   writes, ...) asks;
 - `--strict-mcp-config`: only the pons server, never the user's other MCP
@@ -2278,8 +2282,9 @@ ask, it calls that tool, which `pons mcp` serves only inside a run
    (`pons_sync`/`pons_snapshot` only with a lane), Claude Code's read tools,
    and edits inside the lanes dir (chat) or the agent's lane, within its scope
    if it has one; deny edits to the main checkout, `pons_approve`,
-   `pons_chat_answer`, `pons_permission_prompt` and (for the chat) the chat
-   self-tools; a tool on the chat's (or lane's) "always allow" list is
+   `pons_chat_answer`, `pons_chat_reply`, `pons_permission_prompt` and (for the
+   chat) the chat self-tools; `AskUserQuestion` is always a question for
+   the owner (below); a tool on the chat's (or lane's) "always allow" list is
    allowed; the main chat (not agents) may also `pons_land`, `pons_agent_send`,
    `pons_agent_chat_log`, `pons_task_new` and `pons_task_land` without asking
    (checks, protected paths and secret scanning still gate a landing);
@@ -2375,6 +2380,44 @@ mode.
   confirmation for Full access.
 - **Caveat.** If Claude Code can't use auto mode (plan, model, or an admin
   setting), it starts in its default mode, which behaves like Ask.
+**Questions (#157).** Claude Code's `AskUserQuestion` reaches the permission
+prompt like any tool (the chat's and agents' settings list it under `ask`).
+`pons_permission_prompt` never runs the policy, "always allow" or an
+approval mode on it: it records a pending approval with `category:
+question`, `tool: AskUserQuestion`, the tool's input (`questions`, each with
+`question`, `header`, `options` of `{label, description}`, `multiSelect`)
+and a summary (`ask: <first question>`), and waits like any approval.
+- **Answer.** `chat_answer {id, allow: true, answers}` where `answers` maps
+  each question (its text, header or 1-based number) to an option's label,
+  labels joined with ", " for multi-select, or the owner's own text. Every
+  question needs a non-empty answer; Pons stores them keyed by the
+  question's text (`Approval.answers`, and `answers` on the
+  `approval_answer` entry) and the tool returns `{"behavior": "allow",
+  "updatedInput": {...input, "answers": {...}}}`, which is how Claude Code's
+  permission prompt fills in `AskUserQuestion` (its SDK types: question text
+  -> answer string; multi-select answers comma-separated). `allow` without
+  answers is refused, and `always` never applies to a question (nor is
+  `AskUserQuestion` ever read from an "always allow" list).
+- **Not answered.** `allow: false` dismisses it; expiry, a gone waiter or a
+  cancelled run end it too. Then the tool denies with "The owner didn't
+  answer this question (...). They chose nothing: don't assume an answer or
+  pick defaults for them; ask in your reply instead."
+- **Only the owner.** As for approvals: a `human:` actor answers;
+  `pons_chat_reply` and `pons_chat_answer` are refused inside runs and
+  denied by the policy. CLI: `pons chat reply <id> --pick <q>=<answer>...`
+  or `--dismiss [-m <note>]`. MCP: `pons_chat_reply {id, answers?,
+  dismiss?, message?}`. Remote: `chat_answer` with `answers` (same role as
+  approvals). Lane agents' questions work the same and show in the main
+  chat (requester `agent`, with the lane).
+- **App and phone.** A `question` request renders as a question card
+  ("The chat has a question", or "The agent in <lane> …"): per question its
+  header, text, the options as radio buttons (checkboxes for multi-select)
+  with their descriptions, and an "Other…" field (for a single choice it
+  replaces the picked option; for multi-select it's added); Submit (filled,
+  enabled once every question has an answer) and Dismiss (text, after a
+  confirm). Answered cards show each answer. The working line says
+  "Waiting for your answer". The push is "<who> has a question" / "Answer
+  it in Pons." (never the questions).
 
 **Caveats.** Claude Code decides some things before asking: read-only shell
 commands (`echo`, `ls`, ...) are auto-allowed by Claude Code itself, and the
@@ -3838,3 +3881,4 @@ old scratch repos; an `org` network provider.
 | 2026-12-03 | `!` commands and code block actions (#147): commands run as the owner with `$SHELL -lc` in the chat's directory (repo root or lane), detached in their own process group and tracked under the chat dir, so they outlive turns and clients; `ponsd` follows them under a lock (readers catch up when it isn't running) and stops them all on shutdown. Owner-only (refused for `agent:` actors, in runs, in the chat's and agents' deny lists; remote `shell` action needs the owner role), never through approvals. Transcript output is cleaned of ANSI and capped at 64 KB with a 4000-char tail; the full log (1 MB per read) is behind Show all. The output reaches the chat as context on the next queued message, not as a turn of its own. Open in Terminal hands each terminal only a self-deleting quoted script's path; the terminal choice is a desktop setting. The phone uses `expo-clipboard` with a share-sheet fallback. |
 | 2026-12-03 | Attachment reference tokens (#156): the composers put `[Image #n]` / `[File #n: name]` in the text, numbered by position in the message, and the daemon labels each attachment with the same token in the prompt rather than rewriting the text, so the transcript keeps what the person typed and numbering needs no extra field on the message. Tokens and chips stay in sync client-side (one shared helper module in `@pons/client`). The transcript's image preview reads files through pons-api only from the chats' `attachments/` folders. Remote `chat_send` refuses attachment paths (they'd let a paired device read any file on the host); phones send base64 photos, kept under the 4 MB remote body limit. |
 | 2026-12-03 | Approval modes (#144): Ask / Auto / Full access map to Claude Code's own permission modes (`default`, `auto`, `bypassPermissions`) rather than to Pons's policy, so Auto gets Claude Code's classifier and its blocks still reach the person through `--permission-prompt-tool`; Pons's own approvals and the deny rules hold in every mode. Auto is the default (also for existing installs without a setting); Full access is never a default and needs a confirmation in the apps. One mode per repo chat that its lane agents follow, with the default in the global `agents.toml` only (a repo's file could be written by an agent). Codex gets `--approve-for-me` for Auto and `--dangerously-bypass-approvals-and-sandbox` for Full access. A mode change restarts the live process once idle instead of a stream-json `set_permission_mode` control request, which we can't test against a fake. Like a model change, that restart stops the process's background tasks (#163) and says so in a notice naming what changed: the owner changed the mode, not asked to stop the dev server, so only `chat_stop --background` closes quietly. Only people change it: the chat's and agents' environments refuse it (CLI and MCP), `chat_mode` refuses agent actors, remotely it's an owner action recorded as the device. "Queued" now means only "behind a running turn"; a message that starts a turn shows as a normal bubble with "starting…" (decided in the apps from `running` and `queue`, no new status field). |
+| 2026-12-03 | AskUserQuestion is a question, not an approval (#157). It already reaches `pons_permission_prompt`; instead of a new request type, a question is an approval with `category: question` plus `answers` on the answer, so storage, waiting, expiry, cancellation, events, pushes and the remote role check are shared with approvals. Answering reuses `chat_answer` (`allow` + `answers`; deny dismisses) and gets its own CLI command and MCP tool (`pons chat reply`, `pons_chat_reply`) for a usable shape. Answers go back as `updatedInput.answers` keyed by question text, multi-select labels joined with ", ", per Claude Code's `AskUserQuestionInput`/`Output` types. Questions bypass the policy, "always allow" (also filtered when read, for lists an older Pons stored it in) and approval modes, and the chat's and agents' settings list `AskUserQuestion` under `ask` so no mode auto-allows it before Pons sees it. An unanswered question denies with a message telling the agent the owner chose nothing, so it doesn't claim defaults were picked. The desktop keeps a copy of `pons-client`'s question helpers (`src/questions.ts`), as it does for client shapes. |

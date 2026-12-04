@@ -333,5 +333,54 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
     );
     let notice = log["entries"][4]["text"].as_str().unwrap();
     assert!(notice.contains("Ask, set by ipad"), "{notice}");
+
+    // A question (AskUserQuestion, #157): the phone answers it with
+    // chat_answer + answers; allow without answers is refused.
+    let mut ask = request("question", "AskUserQuestion", "ask: Which database?");
+    ask.input = json!({ "questions": [{
+        "question": "Which database?", "header": "DB", "multiSelect": false,
+        "options": [{ "label": "Postgres", "description": "" }, { "label": "SQLite", "description": "" }]
+    }] });
+    let question = client
+        .call(&root, Request::ChatApprovalRequest { request: ask })
+        .await
+        .unwrap();
+    let qid = question["id"].as_u64().unwrap();
+    let (status, body) = rpc(
+        &addr,
+        &maintainer.token,
+        &root,
+        "chat_answer",
+        json!({ "id": qid, "allow": true }),
+    )
+    .await;
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("answer every question")),
+        "{status} {body}"
+    );
+    let (status, body) = rpc(
+        &addr,
+        &contributor.token,
+        &root,
+        "chat_answer",
+        json!({ "id": qid, "allow": true, "answers": { "1": "SQLite" } }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = rpc(
+        &addr,
+        &maintainer.token,
+        &root,
+        "chat_answer",
+        json!({ "id": qid, "allow": true, "always": true, "answers": { "1": "SQLite" } }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["status"], "allowed");
+    assert_eq!(body["result"]["always"], false);
+    assert_eq!(body["result"]["answers"]["Which database?"], "SQLite");
+    assert_eq!(body["result"]["answered_by"], "human:laptop");
     let _ = daemon.kill().await;
 }

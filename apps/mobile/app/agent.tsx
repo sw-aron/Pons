@@ -110,6 +110,10 @@ export default function AgentChat() {
                 runWhere: "the lane",
               }
             : {})}
+          onReply={async (id, answers) => {
+            await client.chatReply(repo, id, answers);
+            await chat.refresh();
+          }}
           placeholder={st?.running ? "Queued until it's done with this step" : "Follow up"}
         />
       )}

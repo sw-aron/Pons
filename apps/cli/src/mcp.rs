@@ -272,6 +272,24 @@ pub struct ChatAnswerArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatReplyArgs {
+    /// The question's id (an approval with category "question", from pons_chat_approvals).
+    pub id: u64,
+    /// The answers: question (its full text, header or 1-based number) -> answer (an option's label,
+    /// several labels joined with ", " for a multiSelect question, or the person's own text).
+    /// Every question needs one. Omit with dismiss.
+    pub answers: Option<std::collections::BTreeMap<String, String>>,
+    /// true declines the question without answering (the run hears the person didn't answer).
+    pub dismiss: Option<bool>,
+    /// A note for the run (with dismiss).
+    pub message: Option<String>,
+    /// The person answering as human:<name>. Defaults to the local user.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct PermissionPromptArgs {
     /// The tool Claude Code wants to use.
     pub tool_name: String,
@@ -2849,6 +2867,47 @@ refused for the main chat and agents."
                     always: args.always.unwrap_or(false),
                     message: args.message,
                     by,
+                    answers: None,
+                },
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Answer a QUESTION the main chat or a lane agent asked (Claude Code's AskUserQuestion) as a PERSON: \
+answers maps each question to the chosen option label (labels joined with \", \" for multiSelect) or the person's own \
+text; dismiss=true declines it unanswered. The waiting run continues at once. Only for apps acting on a human's input; \
+refused for the main chat and agents."
+    )]
+    async fn pons_chat_reply(
+        &self,
+        Parameters(args): Parameters<ChatReplyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_in_runs("pons_chat_reply") {
+            return Ok(refused);
+        }
+        let dismiss = args.dismiss.unwrap_or(false);
+        if !dismiss && args.answers.as_ref().is_none_or(|a| a.is_empty()) {
+            return Err(McpError::invalid_params(
+                "give answers (question -> answer) or dismiss=true",
+                None,
+            ));
+        }
+        let by = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty())
+            .or(args.actor);
+        self.run(
+            args.repo,
+            Request::ChatAnswer {
+                answer: pons_api::ApprovalAnswer {
+                    id: args.id,
+                    allow: !dismiss,
+                    always: false,
+                    message: args.message,
+                    by,
+                    answers: if dismiss { None } else { args.answers },
                 },
             },
         )

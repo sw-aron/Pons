@@ -39,6 +39,16 @@ test("chat requests go to /v1/rpc with the envelope; ops to /v1/op", async () =>
   assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)).params, {
     text: "look at [Image #1]", from: "human:phone", attachments: [{ name: "photo.jpg", mime: "image/jpeg", data: "UE5H" }],
   });
+  // Questions (#157): answers ride on chat_answer; null dismisses.
+  await c.chatReply("/r", 5, { "Which database?": "Postgres" });
+  assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)), {
+    id: JSON.parse(String(calls.at(-1)!.init.body)).id,
+    method: "chat_answer",
+    repo: "/r",
+    params: { id: 5, allow: true, answers: { "Which database?": "Postgres" } },
+  });
+  await c.chatReply("/r", 6, null);
+  assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)).params, { id: 6, allow: false });
 });
 
 test("chatOpen falls back to chat_log on a host without chat_open", async () => {

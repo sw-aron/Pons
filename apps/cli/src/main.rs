@@ -1425,6 +1425,25 @@ enum ChatCommand {
         #[arg(value_parser = ["ask", "auto", "full", "default"])]
         mode: Option<String>,
     },
+    /// Answer a question the chat or an agent asked (AskUserQuestion): the
+    /// waiting run continues with your answers. `--dismiss` declines it
+    /// (the run hears you didn't answer).
+    Reply {
+        /// The question's id (`pons chat approvals`).
+        id: u64,
+        /// An answer as `<question>=<answer>`, where `<question>` is its
+        /// number (1, 2, ...), header or full text, and `<answer>` an
+        /// option's label, several labels joined with ", " for a
+        /// pick-any question, or your own text. Repeat for each question.
+        #[arg(long = "pick", short = 'p', value_name = "QUESTION=ANSWER")]
+        picks: Vec<String>,
+        /// Decline the question without answering.
+        #[arg(long, conflicts_with = "picks")]
+        dismiss: bool,
+        /// A note for the run (with --dismiss).
+        #[arg(long, short)]
+        message: Option<String>,
+    },
     /// Run queued turns until the queue is empty (started in the background
     /// by `pons chat send` when ponsd isn't running).
     #[command(hide = true)]
@@ -5910,6 +5929,11 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                             _ => "main chat".to_owned(),
                         };
                         let state = match a.status {
+                            pons_api::ApprovalStatus::Pending
+                                if a.category == pons_api::chat::approvals::QUESTION =>
+                            {
+                                format!("waiting: pons chat reply {} --pick N=<answer>", a.id)
+                            }
                             pons_api::ApprovalStatus::Pending => {
                                 format!("waiting: pons chat answer {} allow|deny", a.id)
                             }
@@ -5950,6 +5974,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                         always,
                         message,
                         by,
+                        answers: None,
                     },
                 },
             )
@@ -5987,6 +6012,51 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                         ""
                     }
                 )
+            })
+        }
+        ChatCommand::Reply {
+            id,
+            picks,
+            dismiss,
+            message,
+        } => {
+            if !dismiss && picks.is_empty() {
+                anyhow::bail!("give an answer per question with --pick N=<answer>, or --dismiss");
+            }
+            let mut answers = std::collections::BTreeMap::new();
+            for pick in &picks {
+                let Some((q, a)) = pick.split_once('=') else {
+                    anyhow::bail!("--pick takes <question>=<answer>, not {pick:?}");
+                };
+                answers.insert(q.trim().to_owned(), a.trim().to_owned());
+            }
+            let by = std::env::var("PONS_ACTOR")
+                .ok()
+                .filter(|a| !a.trim().is_empty());
+            let approval: pons_api::Approval = call(
+                cwd,
+                Request::ChatAnswer {
+                    answer: pons_api::ApprovalAnswer {
+                        id,
+                        allow: !dismiss,
+                        always: false,
+                        message,
+                        by,
+                        answers: (!dismiss).then_some(answers),
+                    },
+                },
+            )
+            .await?;
+            out.print(&approval, || {
+                if dismiss {
+                    format!("Dismissed question {}: {}", approval.id, approval.summary)
+                } else {
+                    let mut text = format!("Answered question {}", approval.id);
+                    for (q, a) in approval.answers.iter().flatten() {
+                        text.push_str(&format!("\n  {q} -> {a}"));
+                    }
+                    text
+                }
             })
         }
         ChatCommand::Worker => {
@@ -6511,6 +6581,7 @@ mod tests {
             ("chat run-stop", "pons_chat_run_stop"),
             ("chat run-output", "pons_chat_run_output"),
             ("chat mode", "pons_chat_mode"),
+            ("chat reply", "pons_chat_reply"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
             ("preview start", "pons_preview_start"),
