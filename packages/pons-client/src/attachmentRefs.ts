@@ -81,7 +81,43 @@ export function syncAttachmentTokens(prev: string, next: string, files: RefFile[
     return !prev.includes(t) || next.includes(t);
   });
   if (keep.every(Boolean)) return null;
-  return { keep, text: renumber(next, files, keep) };
+  return { keep, text: renumber(wholeTokens(prev, next, files), files, keep) };
+}
+
+/**
+ * A token is one unit: an edit that cuts into one (a backspace after
+ * `[Image #1]`) removes all of it, along with one of the spaces around it,
+ * instead of leaving `[Image #1` behind. The edit is found as the one changed
+ * span between `prev` and `next`.
+ */
+function wholeTokens(prev: string, next: string, files: RefFile[]): string {
+  let start = 0;
+  const max = Math.min(prev.length, next.length);
+  while (start < max && prev[start] === next[start]) start++;
+  let end = 0;
+  while (end < max - start && prev[prev.length - 1 - end] === next[next.length - 1 - end]) end++;
+  let from = start;
+  let to = prev.length - end;
+  const inserted = next.slice(start, next.length - end);
+  const tokens = files.map((f, i) => attachmentToken(f, i + 1));
+  let cut = false;
+  for (const t of tokens) {
+    for (let at = prev.indexOf(t); at >= 0; at = prev.indexOf(t, at + 1)) {
+      const tokEnd = at + t.length;
+      // Overlaps the edit, or the edit sits strictly inside it.
+      if (at < to && tokEnd > from || (from === to && at < from && from < tokEnd)) {
+        from = Math.min(from, at);
+        to = Math.max(to, tokEnd);
+        cut = true;
+      }
+    }
+  }
+  if (!cut) return next;
+  let before = prev.slice(0, from);
+  const after = prev.slice(to);
+  if (!inserted && (/\s$/.test(before) || !before) && /^\s/.test(after)) before = before.replace(/\s$/, "");
+  const joined = before + inserted + (!inserted && !before ? after.replace(/^\s/, "") : after);
+  return joined;
 }
 
 /** A piece of a message: plain text, or a token naming attachment `n`. */
