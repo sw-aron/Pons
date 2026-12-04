@@ -86,19 +86,23 @@ jobs:
         env:
           TAG: v${{ steps.version.outputs.version }}
         run: |
-          find_release() { gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "map(select(.tag_name == \"$TAG\"))[0] // empty"; }
-          release=$(find_release)
+          # The id comes from the create call itself: the release list can lag
+          # a few seconds behind a new draft (#181).
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "map(select(.tag_name == \"$TAG\"))[0] // empty")
           if [ -z "$release" ]; then
-            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Pons $TAG" \
-              --notes "See the commits since the previous release. The app updates itself; restart when it offers."
-            release=$(find_release)
+            release=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+              -f name="Pons $TAG" -F draft=true \
+              -f body="See the commits since the previous release. The app updates itself; restart when it offers.")
           elif [ "$(jq -r .draft <<<"$release")" = true ]; then
             echo "Reusing the draft for $TAG (an earlier run stopped)."
           else
             echo "::error::$TAG is already published. Bump the version for a new release."
             exit 1
           fi
-          echo "id=$(jq -r .id <<<"$release")" >> "$GITHUB_OUTPUT"
+          id=$(jq -r '.id // empty' <<<"$release")
+          if [ -z "$id" ]; then echo "::error::no release id for $TAG"; exit 1; fi
+          echo "Draft release $id for $TAG"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
       # Mac Studio, then Mac mini, then GitHub-hosted.
       - id: pick
@@ -189,7 +193,6 @@ jobs:
   # non-prerelease release; this is the moment installed apps see it.
   publish:
     needs: [prepare, macos, test]
-    if: needs.prepare.outputs.release-id != ''
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -197,6 +200,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - name: Publish and check latest.json
+        if: github.event_name != 'workflow_dispatch' || inputs.publish
         run: |
           gh release edit "v$VERSION" --draft=false --latest
           for _ in 1 2 3 4 5 6; do
