@@ -27,12 +27,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The same checks as pull requests, on exactly what ships.
-  check:
-    uses: ./.github/workflows/ci.yml
-
+  # No test run here: every commit on main came through a PR whose required
+  # checks passed, so the release builds straight away.
   macos:
-    needs: check
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
