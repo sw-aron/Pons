@@ -3,12 +3,11 @@ name: Windows
 # Builds and tests Pons on Windows on the owner's laptop (self-hosted runner,
 # label pons-windows). The runner's job-start guard refuses anything not
 # started by the owner's accounts on sw-aron/Pons. Until ponsd builds on
-# Windows (#150) this runs on demand and on main only, not on PRs, and isn't
-# a required check; #150 turns it on for pull requests.
+# Windows (#150) it fails, so it runs on demand only (Actions › Windows › Run
+# workflow), never on its own: a check that always fails just teaches everyone
+# to ignore red. #150 turns it on for main and pull requests.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
 
 concurrency:
   group: windows-${{ github.ref }}
