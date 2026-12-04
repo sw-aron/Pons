@@ -32,7 +32,7 @@ import {
 } from "@pons/client";
 import * as ImagePicker from "expo-image-picker";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { FlatList, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
+import { ActivityIndicator, FlatList, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { confirm } from "../lib/confirm";
 import { mono, space, useTheme } from "../lib/theme";
@@ -853,16 +853,22 @@ export function ChatView(p: ChatViewProps) {
               editable={!sending}
             />
             {running && p.onStop && !text.trim() && !files.length ? (
-              <Button title="Stop" kind="ghost" busy={stopping} disabled={stopping} onPress={() => void stop()} />
-            ) : (
-              <Button
-                title={shellMode ? "Run" : "Send"}
-                kind="primary"
-                busy={sending}
-                disabled={sending || (shellMode ? !text.trim() : !text.trim() && !files.length)}
-                onPress={() => void send()}
-              />
-            )}
+              <Pressable onPress={() => void stop()} disabled={stopping} hitSlop={6} accessibilityRole="button" accessibilityLabel="Stop"
+                style={[s.round, { borderWidth: StyleSheet.hairlineWidth, borderColor: t.border, opacity: stopping ? 0.5 : 1 }]}>
+                {stopping ? <ActivityIndicator size="small" color={t.text2} /> : <View style={[s.stopMark, { backgroundColor: t.text }]} />}
+              </Pressable>
+            ) : (() => {
+              // Round, like the + and the field's ends.
+              const off = sending || (shellMode ? !text.trim() : !text.trim() && !files.length);
+              return (
+                <Pressable onPress={() => void send()} disabled={off} hitSlop={6} accessibilityRole="button"
+                  accessibilityLabel={shellMode ? "Run" : "Send"}
+                  style={[s.round, { backgroundColor: t.acc, opacity: off && !sending ? 0.4 : 1 }]}>
+                  {sending ? <ActivityIndicator size="small" color="#fff" />
+                    : <Text style={s.sendMark}>{shellMode ? "▶" : "↑"}</Text>}
+                </Pressable>
+              );
+            })()}
           </View>
           </>
         )}
@@ -909,6 +915,9 @@ const s = StyleSheet.create({
   other: { minHeight: 40, borderWidth: StyleSheet.hairlineWidth, borderRadius: 10, paddingHorizontal: space.md, fontSize: 15 },
   composer: { borderTopWidth: StyleSheet.hairlineWidth, paddingHorizontal: space.md, paddingTop: space.sm, gap: space.xs },
   inputRow: { flexDirection: "row", alignItems: "flex-end", gap: space.sm },
+  round: { width: 42, height: 42, borderRadius: 21, alignItems: "center", justifyContent: "center" },
+  sendMark: { color: "#fff", fontSize: 20, fontWeight: "700", lineHeight: 22 },
+  stopMark: { width: 12, height: 12, borderRadius: 2 },
   attach: { width: 42, height: 42, borderRadius: 21, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center" },
   chips: { gap: space.xs, paddingVertical: 2 },
   chip: { flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, paddingLeft: 3, paddingRight: 8, height: 30 },

@@ -41,11 +41,25 @@ test("deleting a token drops its attachment and renumbers", () => {
   const next = "a [Image #1 b [Image #2]";
   const r = syncAttachmentTokens(prev, next, files);
   assert.deepEqual(r?.keep, [false, true]);
-  assert.equal(r?.text, "a [Image #1 b [Image #1]");
+  // The rest of the cut token goes too, with one of its spaces.
+  assert.equal(r?.text, "a b [Image #1]");
   // Typing elsewhere drops nothing.
   assert.equal(syncAttachmentTokens(prev, `${prev}!`, files), null);
   // A token that was never in the text doesn't drop its attachment.
   assert.equal(syncAttachmentTokens("hi", "h", files), null);
+});
+
+test("backspacing into a token removes all of it", () => {
+  const files = [img];
+  // Backspace at the end of the token.
+  assert.equal(syncAttachmentTokens("look [Image #1]", "look [Image #1", files)?.text, "look ");
+  assert.equal(syncAttachmentTokens("[Image #1] hi", "[Image #1 hi", files)?.text, "hi");
+  assert.equal(syncAttachmentTokens("[Image #1]", "[Image #1", files)?.text, "");
+  // Deleting from the middle, or typing inside it, also takes the whole token.
+  assert.equal(syncAttachmentTokens("a [Image #1] b", "a [Imae #1] b", files)?.text, "a b");
+  assert.equal(syncAttachmentTokens("a [Image #1] b", "a [Imxage #1] b", files)?.text, "a x b");
+  // Selecting across text and part of the token: the text and the token go.
+  assert.equal(syncAttachmentTokens("abc [Image #1] d", "ab #1] d", files)?.text, "ab d");
 });
 
 test("messages split into text and tokens", () => {
