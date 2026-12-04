@@ -42,8 +42,8 @@ seconds), in this order:
 
 It reads runner status with the `PONS_RUNNERS_TOKEN` secret (fine-grained
 token, repo `sw-aron/Pons`, **Administration: read-only**; `GITHUB_TOKEN`
-can't list runners). Without the secret, every macOS job goes to the Studio
-label, as before.
+can't list runners; set up 2026-12-04). Without it, every macOS job goes to
+the Studio label.
 
 ## Machines
 
@@ -81,13 +81,6 @@ the owner's `~/.gitconfig` identity with `pons-ci`.
    take it offline (stop its service) and the picker moves on to the next.
 4. `publish` fails at `latest.json`: the release is published, but the
    updater file is missing or stale. Check the release's assets.
-
-## Owner setup still needed
-
-- Secret `PONS_RUNNERS_TOKEN` (see above).
-- The mini runner's labels: replace `pons-mac` with `pons-mac-mini`
-  (Settings › Actions › Runners › mac-mini). It was registered with
-  `pons-mac`, which would make it compete with the Studio on equal terms.
 
 ## Known flaky
 
