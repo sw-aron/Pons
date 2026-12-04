@@ -22,6 +22,45 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.6",
+    date: "2026-12-03",
+    items: [
+      {
+        title: "Choose how much the chat asks",
+        text: "A chip next to the model picker sets the approval mode for the chat and its agents: Ask, Auto (safe actions run, risky ones ask you) or Full access. Auto is the new default. Landing protected files and secrets always asks.",
+        anchor: "chat",
+      },
+      {
+        title: "Questions you answer",
+        text: "When the chat or an agent needs a decision, it shows a question card with options, an Other field, Submit and Dismiss, on the desktop and your phone.",
+      },
+      {
+        title: "Run commands from the chat",
+        text: "Start a message with ! to run it as a shell command in the chat's folder. Its output shows in the chat and goes with your next message. Code blocks get Copy, Run here and Open in Terminal.",
+      },
+      {
+        title: "Attachments in your message",
+        text: "Each attachment puts a reference like [Image #1] where you're typing, so you can say which picture you mean. The phone can attach photos too.",
+      },
+      {
+        title: "Your devices",
+        text: "Connect your other machines and choose where checks run. Settings › Paired devices lists the phones and computers that can reach Pons, and lets you rename or remove them.",
+      },
+      {
+        title: "Queue an exit",
+        text: "Tell Pons you're leaving: it finishes and lands the agents' work when they're done, or pauses and saves it if something needs you.",
+      },
+      {
+        title: "Background tasks stay visible",
+        text: "The chat's status shows tasks it started, like a dev server. After 15 minutes of quiet the chat stops and says which tasks it shut down.",
+      },
+      {
+        title: "pons in your terminal",
+        text: "Installing the CLI tools now puts pons on your PATH, with no shell setup.",
+      },
+    ],
+  },
+  {
     version: "0.2.5",
     date: "2026-12-03",
     items: [
