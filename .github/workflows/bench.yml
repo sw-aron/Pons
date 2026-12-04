@@ -1,5 +1,10 @@
 name: Bench
 
+# On demand only (Actions › Bench › Run workflow). macOS runs on the routed
+# Mac (Studio, then mini, then hosted) so numbers come from the same hardware;
+# Linux on GitHub. No schedule: nobody reads a weekly run, and the runners'
+# guard refuses scheduled events. See docs/areas/ci.md.
+
 on:
   workflow_dispatch:
     inputs:
@@ -9,16 +14,29 @@ on:
       depth:
         description: Clone depth (0 for a full clone)
         default: "1"
-  schedule:
-    - cron: "17 4 * * 1"
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  route:
+    name: pick macOS runner
+    runs-on: ubuntu-latest
+    outputs:
+      mac: ${{ steps.pick.outputs.runs-on }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+      - id: pick
+        uses: ./.github/actions/pick-mac-runner
+        with:
+          token: ${{ secrets.PONS_RUNNERS_TOKEN }}
+
   bench:
     name: bench (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    needs: route
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(needs.route.outputs.mac) || matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -31,9 +49,14 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
 
       - name: Configure git
         run: |
+          # Never the runner user's own ~/.gitconfig: on a self-hosted Mac that
+          # is a real person's identity (#175).
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$GIT_CONFIG_GLOBAL" >> "$GITHUB_ENV"
           git config --global user.name "pons-bench"
           git config --global user.email "bench@example.invalid"
           git config --global init.defaultBranch main

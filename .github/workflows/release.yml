@@ -15,10 +15,16 @@
 
 name: Release
 
+# Machines, triggers and what happens on failure: docs/areas/ci.md.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release (off = build only, to test the pipeline)
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -27,15 +33,25 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # No test run here: every commit on main came through a PR whose required
-  # checks passed, so the release builds straight away.
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 90
+  # Before any Mac is involved: check the version and signing setup, create
+  # the draft release (so a token or permission problem fails in seconds;
+  # 0.2.5 failed there only after a 40-minute build) and pick the Mac.
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      mac: ${{ steps.pick.outputs.runs-on }}
+      version: ${{ steps.version.outputs.version }}
+      release-id: ${{ steps.draft.outputs.id }}
+    env:
+      # Tag pushes always publish; a manual run publishes unless unticked.
+      # (Not `inputs.publish != false`: a missing input equals false.)
+      PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Check the signing setup and version
+        id: version
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
@@ -48,12 +64,12 @@ jobs:
             echo "::error::plugins.updater.pubkey in $conf is still the placeholder; installed apps couldn't verify this release."
             exit 1
           fi
-          version=$(node -p "require('./$conf').version")
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+          version=$(jq -r .version "$conf")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           # One version: the Cargo workspace (pons --version, ponsd), the app
           # and package.json must agree (also a test: one_version_everywhere).
           cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          npm_version=$(node -p "require('./apps/desktop/package.json').version")
+          npm_version=$(jq -r .version apps/desktop/package.json)
           if [ "$cargo_version" != "$version" ] || [ "$npm_version" != "$version" ]; then
             echo "::error::versions differ: Cargo.toml $cargo_version, $conf $version, package.json $npm_version"
             exit 1
@@ -63,12 +79,63 @@ jobs:
             exit 1
           fi
 
+      # A draft isn't "latest", so installed apps don't see it until publish.
+      - name: Create the draft release
+        id: draft
+        if: env.PUBLISH == 'true'
+        env:
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          find_release() { gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "map(select(.tag_name == \"$TAG\"))[0] // empty"; }
+          release=$(find_release)
+          if [ -z "$release" ]; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Pons $TAG" \
+              --notes "See the commits since the previous release. The app updates itself; restart when it offers."
+            release=$(find_release)
+          elif [ "$(jq -r .draft <<<"$release")" = true ]; then
+            echo "Reusing the draft for $TAG (an earlier run stopped)."
+          else
+            echo "::error::$TAG is already published. Bump the version for a new release."
+            exit 1
+          fi
+          echo "id=$(jq -r .id <<<"$release")" >> "$GITHUB_OUTPUT"
+
+      # Mac Studio, then Mac mini, then GitHub-hosted.
+      - id: pick
+        uses: ./.github/actions/pick-mac-runner
+        with:
+          token: ${{ secrets.PONS_RUNNERS_TOKEN }}
+
+  # The full suite, in parallel with the build; publish waits for both.
+  test:
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+
+  macos:
+    needs: prepare
+    runs-on: ${{ fromJSON(needs.prepare.outputs.mac) }}
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Install Rust toolchain (from rust-toolchain.toml) and both macOS targets
         run: |
+          # Self-hosted runners keep their own CARGO_HOME; bootstrap rustup
+          # there if it's missing.
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+            echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+            export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          fi
           rustup show active-toolchain || rustup toolchain install
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
+      # Hosted runners only: self-hosted ones keep target/ between runs, and
+      # rust-cache's cleanup deleted rustup there (#148).
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
 
       - uses: actions/setup-node@v4
         with:
@@ -86,20 +153,75 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
+      # Uploads the app, the updater bundle, its signature and latest.json to
+      # the draft. With no release id (build-only run) it uploads nothing.
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # The .dmg's Finder window styling is an AppleScript that needs a
+          # desktop session. The self-hosted Macs run the runner as a
+          # background service with none, so Finder times out there; skip the
+          # styling on them (a plain .dmg). tauri-action defaults this to
+          # true, which always styles.
+          TAURI_BUNDLER_DMG_IGNORE_CI: ${{ runner.environment == 'github-hosted' }}
+          CI: "true"
         with:
           projectPath: apps/desktop
           tauriScript: npx tauri
           args: --target universal-apple-darwin --config src-tauri/tauri.sidecars.conf.json --config src-tauri/tauri.release.conf.json
-          tagName: v__VERSION__
-          releaseName: Pons v__VERSION__
-          releaseBody: See the commits since the previous release. The app updates itself; restart when it offers.
-          # Not a draft or prerelease: /releases/latest/download/latest.json
-          # only resolves to a published release.
-          releaseDraft: false
-          prerelease: false
+          releaseId: ${{ needs.prepare.outputs.release-id }}
+          # Names the download URLs in latest.json; with a release id set,
+          # tauri-action doesn't create a release.
+          tagName: ${{ needs.prepare.outputs.release-id && format('v{0}', env.VERSION) || '' }}
           includeUpdaterJson: true
+
+      - name: Keep the build (build-only run)
+        if: needs.prepare.outputs.release-id == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pons-${{ env.VERSION }}-dmg
+          path: target/universal-apple-darwin/release/bundle/dmg/Pons_${{ env.VERSION }}_universal.dmg
+          retention-days: 3
+
+  # /releases/latest/download/latest.json only resolves to a published,
+  # non-prerelease release; this is the moment installed apps see it.
+  publish:
+    needs: [prepare, macos, test]
+    if: needs.prepare.outputs.release-id != ''
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Publish and check latest.json
+        run: |
+          gh release edit "v$VERSION" --draft=false --latest
+          for _ in 1 2 3 4 5 6; do
+            got=$(curl -fsSL "https://github.com/$GH_REPO/releases/latest/download/latest.json" | jq -r .version) \
+              && [ "$got" = "$VERSION" ] && { echo "latest.json says $got"; exit 0; }
+            sleep 10
+          done
+          echo "::error::latest.json doesn't say $VERSION (got: ${got:-nothing})"
+          exit 1
+
+  # A release that fails must not fail quietly (0.2.5 did): open an issue for
+  # the owner, or comment on the one already open.
+  tell-owner:
+    needs: [prepare, test, macos, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - run: |
+          title="Release failed"
+          body="The release run for \`$GITHUB_REF_NAME\` failed: $RUN. Fix the cause, then re-run it from that page; it reuses the draft release. See docs/areas/ci.md (When a release fails)."
+          n=$(gh issue list --state open --search "in:title \"$title\"" --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "$title" --body "$body" --assignee sw-aron; fi
