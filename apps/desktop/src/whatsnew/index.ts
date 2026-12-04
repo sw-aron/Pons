@@ -55,6 +55,10 @@ export const WHATS_NEW: WhatsNewEntry[] = [
         text: "The chat's status shows tasks it started, like a dev server. After 15 minutes of quiet the chat stops and says which tasks it shut down.",
       },
       {
+        title: "Your own GitHub App",
+        text: "Settings › GitHub App creates a Pons app on your GitHub account in one click. Repos it's installed on use short-lived tokens instead of your personal one, and Pons check results show on commits as GitHub checks.",
+      },
+      {
         title: "pons in your terminal",
         text: "Installing the CLI tools now puts pons on your PATH, with no shell setup.",
       },
