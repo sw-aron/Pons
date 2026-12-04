@@ -114,6 +114,10 @@ jobs:
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      # Tauri skips the Finder window-styling AppleScript for the .dmg only
+      # when CI=true. Hosted images set it; the self-hosted Macs' runner
+      # services have no desktop session, so Finder times out there.
+      CI: "true"
     steps:
       - uses: actions/checkout@v4
 
