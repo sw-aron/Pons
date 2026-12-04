@@ -19,7 +19,10 @@ Callers outside `pons-engine` must not use jj-lib directly. Go through
 
 Work is tracked in GitHub Issues (https://github.com/sw-aron/Pons/issues).
 
-- **Issue first.** Every change starts from an issue. Labels say priority
+- **Issues for real work.** Features, bugs and anything worth tracking or
+  discussing get an issue, and the lane links to it. Small, self-explanatory
+  fixes (copy, spacing, a quick UI tweak) can go straight to a lane; the
+  lane's intent says why. Labels say priority
   (`P0: critical` to `P3: low`), type (`type: feature|bug|perf|ux|chore`) and
   area (`area: engine|cli-mcp|daemon|desktop|mobile|cloud|agents`); milestones
   group them. Add `status: in progress` when you start, `status: blocked` when
@@ -27,7 +30,8 @@ Work is tracked in GitHub Issues (https://github.com/sw-aron/Pons/issues).
   accounts, signing keys, secrets).
 - **One branch per issue**, named `<issue number>-<short-slug>`, e.g.
   `10-pr-mode`. Never commit to `main` directly.
-- **Pull request** titled like the change, body starting with `Closes #<n>`.
+- **Pull request** titled like the change, body starting with `Closes #<n>`
+  for each issue it finishes.
   The PR's quick checks (under a minute) must pass. Tests are yours to run
   before you push; see Checks.
 - **Squash merge** only, so `main` has one commit per issue. The squash
