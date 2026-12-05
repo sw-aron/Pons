@@ -138,6 +138,7 @@ export default function MainChat() {
           await chat.refresh();
           return unsent.message;
         }}
+        onAttachment={(message, index, opts) => client.chatAttachment(repo, message, index, opts)}
         onStop={async () => {
           chat.setStatus(await client.chatStop(repo));
         }}

@@ -84,9 +84,11 @@ enum Command {
         /// file:line (or a whole file). Repeatable.
         #[arg(long = "allow-secret", value_name = "FILE:LINE")]
         allow_secret: Vec<String>,
-        /// With --test: if a check fails, start a fixer agent in the lane with
-        /// the failures. It never lands; land again after reviewing its work.
-        #[arg(long, requires = "test")]
+        /// Start a fixer agent in the lane when landing stops: on a conflict
+        /// with trunk, one that resolves it (it gets both sides' intents and
+        /// diffs); with --test, also one that fixes failing checks. It never
+        /// lands; land again after reviewing its work.
+        #[arg(long)]
         fix: bool,
         /// Fixer agent: "claude" or "codex" (default: [fix] in pons.toml, else claude).
         #[arg(long, requires = "fix")]
@@ -163,6 +165,28 @@ enum Command {
         /// Leave out the diff.
         #[arg(long)]
         stat: bool,
+    },
+    /// Open lanes that change the same lines, so whichever lands second
+    /// will conflict. Add-only files (`[merge] union` in pons.toml) don't
+    /// count. Default: every pair; with a lane, only pairs with it.
+    Overlaps { lane: Option<String> },
+    /// Show what a conflicted lane collides with: each conflicted region
+    /// (base, trunk, this lane), both sides' diffs, and the trunk changes
+    /// (with their intents) behind the other side.
+    ///
+    /// With --fix, start a fixer agent in the lane with all of that. It only
+    /// resolves the conflicts; land as usual after reviewing its work.
+    Conflicts {
+        lane: Option<String>,
+        /// Start a fixer agent that resolves the conflicts.
+        #[arg(long)]
+        fix: bool,
+        /// Fixer agent: "claude" or "codex" (default: [fix] in pons.toml, else claude).
+        #[arg(long, requires = "fix")]
+        agent: Option<String>,
+        /// Fixer model (default: [fix] in pons.toml).
+        #[arg(long, requires = "fix")]
+        model: Option<String>,
     },
     /// Approve a lane's current change as a human, so it can land changes to
     /// protected paths (`[protect] paths` in trunk's pons.toml).
@@ -342,12 +366,14 @@ enum Command {
     },
     /// Publish local landings through pull requests (`--land-via pr`).
     ///
-    /// One landing at a time, oldest first: push it to a `pons/<lane>-<change>`
-    /// branch, open a pull request (`gh pr create`), and once its checks pass,
-    /// squash-merge it. The squash commit replaces the local landing on
-    /// trunk (same change id and provenance), and the next landing is
-    /// rebased onto it. Without --wait, goes as far as it can without
-    /// waiting on CI; run it again later. Needs the GitHub CLI (`gh`).
+    /// Oldest first, a batch at a time: the queued landings (up to --batch)
+    /// go to one branch and one pull request (`gh pr create`), and once every
+    /// check, including every check the trunk's branch rules require, has
+    /// passed, it's squash-merged with each landing's trailers in the
+    /// message. The squash commit replaces those landings on trunk (same
+    /// change ids and provenance), and later landings are rebased onto it.
+    /// Without --wait, goes as far as it can without waiting on CI; run it
+    /// again later. Needs the GitHub CLI (`gh`).
     Publish {
         /// Keep polling CI until everything is published or something fails.
         #[arg(long, conflicts_with = "status")]
@@ -361,6 +387,11 @@ enum Command {
         /// Only show what's waiting to be published (doesn't contact GitHub).
         #[arg(long)]
         status: bool,
+        /// The most landings one pull request carries; 1 publishes each
+        /// landing in its own pull request.
+        #[arg(long, default_value_t = pons_api::DEFAULT_BATCH, value_name = "N",
+              value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+        batch: usize,
     },
     /// Show or change copy-on-write lanes.
     ///
@@ -432,6 +463,58 @@ enum Command {
     /// /v1/events follow these settings (~/.pons/notify.toml).
     #[command(subcommand)]
     Notify(NotifyCommand),
+    /// Red trunk after a merge (#166): after `pons publish` merges, ponsd
+    /// watches CI on the remote trunk; when it goes red, every connected
+    /// device (this Mac's app, paired Macs, paired phones) is told which
+    /// checks failed and which landings are suspects, and the owner can
+    /// revert the culprit as a new landing. Agents can only propose.
+    #[command(subcommand)]
+    Trunk(TrunkCommand),
+}
+
+#[derive(Subcommand)]
+enum TrunkCommand {
+    /// Trunk's last known CI state, the open red alert (failed checks,
+    /// suspects, likely culprit) and revert proposals.
+    Status {
+        /// Look at GitHub now (and raise the alert if trunk just went red).
+        #[arg(long)]
+        check: bool,
+    },
+    /// Red-trunk alerts raised here or received from paired machines,
+    /// newest first.
+    Alerts {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Propose reverting a red trunk's culprit (or TARGET). Records the
+    /// proposal for the owner; reverts nothing.
+    ProposeRevert {
+        /// A suspect's sha, change id, lane or #PR (default: the culprit).
+        target: Option<String>,
+        /// Why (shown to the owner).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Who proposes: kind:name[@model]. Defaults to $PONS_ACTOR.
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Owner only: revert the culprit (or TARGET) as a new landing: a
+    /// `revert-<sha>` lane with its changes undone, tested, landed and
+    /// published. Refused for agents, and unless the repo lands through
+    /// pull requests (`pons authority --land-via pr`).
+    Revert {
+        /// A suspect's sha, change id, lane or #PR, or any trunk commit's
+        /// sha (default: the culprit).
+        target: Option<String>,
+        /// Land without running the checks (refused when the repo
+        /// requires them).
+        #[arg(long)]
+        no_test: bool,
+        /// Land only; publish later with `pons publish`.
+        #[arg(long)]
+        no_publish: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -559,8 +642,8 @@ enum NotifyCommand {
     /// Every notification kind and whether it's on.
     List,
     /// Switch a kind on or off: agent_finished, checks_failed, lane_ready,
-    /// approval_needed, landed, queue_failed, task_status, chat_reply or
-    /// chat_approval.
+    /// approval_needed, landed, queue_failed, task_status, chat_reply,
+    /// chat_approval, trunk_red or lanes_overlap.
     Set {
         kind: String,
         #[arg(value_enum)]
@@ -1400,6 +1483,26 @@ enum ChatCommand {
         #[arg(long)]
         actor: Option<String>,
     },
+    /// Read back a file sent with a message (#199), by the message's id and
+    /// the attachment's place in it (from 0): an image as a small JPEG
+    /// thumbnail, or the stored file with --full. --out writes the bytes to
+    /// a file; --json returns them base64 in `data`.
+    Attachment {
+        /// The message's id (its `seq` in `pons chat log`).
+        message: u64,
+        /// Which attachment of the message, from 0.
+        #[arg(default_value_t = 0)]
+        index: usize,
+        /// The stored file instead of a thumbnail (any file type).
+        #[arg(long)]
+        full: bool,
+        /// The thumbnail's longest edge in pixels (default 320, at most 1600).
+        #[arg(long, conflicts_with = "full")]
+        max: Option<u32>,
+        /// Write the bytes to this file.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
     /// Start a new session without settling the old one (its transcript is
     /// archived). `pons chat end` settles lanes and writes a summary first.
     Reset,
@@ -2094,15 +2197,23 @@ async fn run(cli: Cli) -> Result<()> {
             let outcome: SyncOutcome = call(&cwd, Request::Sync { lane }).await?;
             out.print(&outcome, || {
                 let tip = short(&outcome.trunk_commit_id);
-                match (outcome.moved, outcome.has_conflict) {
+                let text = match (outcome.moved, outcome.has_conflict) {
                     (false, _) => {
                         format!("{} is already on the latest trunk ({tip})", outcome.target)
                     }
                     (true, false) => format!("Moved {} onto trunk {tip}", outcome.target),
                     (true, true) => format!(
-                        "Moved {} onto trunk {tip}, with conflicts to resolve (see `pons status`)",
+                        "Moved {} onto trunk {tip}, with conflicts to resolve (see `pons conflicts`, or `pons conflicts --fix` for an agent)",
                         outcome.target
                     ),
+                };
+                if outcome.union_merged.is_empty() {
+                    text
+                } else {
+                    format!(
+                        "{text}\n  kept both sides in add-only files: {}",
+                        outcome.union_merged.join(", ")
+                    )
                 }
             })
         }
@@ -2110,18 +2221,29 @@ async fn run(cli: Cli) -> Result<()> {
             lane,
             test: false,
             allow_secret,
-            ..
+            fix,
+            agent,
+            model,
         } => {
             let lane = resolve_lane(&cwd, lane)?;
-            let landed: LandOutcome = call(
-                &cwd,
-                Request::Land {
-                    lane,
-                    allow_secrets: allow_secret,
-                    set: None,
-                },
-            )
-            .await?;
+            let landed: LandOutcome = if fix {
+                let options = pons_api::FixOptions { agent, model };
+                serde_json::from_value(
+                    pons_api::land_fixing(&cwd, &lane, &allow_secret, Some(&options))
+                        .await
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            } else {
+                call(
+                    &cwd,
+                    Request::Land {
+                        lane,
+                        allow_secrets: allow_secret,
+                        set: None,
+                    },
+                )
+                .await?
+            };
             out.print(&landed, || render_landed(&landed))?;
             report_landed_issue(&cwd, &landed).await;
             Ok(())
@@ -2177,6 +2299,29 @@ async fn run(cli: Cli) -> Result<()> {
             let lane = resolve_lane(&cwd, lane)?;
             let review: pons_api::ReviewRuns = call(&cwd, Request::Review { lane }).await?;
             out.print(&review, || render_review(&review, !stat))
+        }
+        Command::Overlaps { lane } => {
+            let lane = lane.or_else(|| current_lane(&cwd));
+            let overlaps: Vec<pons_engine::LaneOverlap> =
+                call(&cwd, Request::Overlaps { lane }).await?;
+            out.print(&overlaps, || render_overlaps(&overlaps))
+        }
+        Command::Conflicts {
+            lane,
+            fix,
+            agent,
+            model,
+        } => {
+            let lane = resolve_lane(&cwd, lane)?;
+            let options = pons_api::FixOptions { agent, model };
+            let report = pons_api::conflicts(&cwd, &lane, fix.then_some(&options))
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&report, || {
+                let mut text = render_conflicts(&report.context);
+                text.push_str(&render_fix(&report.fix));
+                text
+            })
         }
         Command::Test {
             lane, fix: false, ..
@@ -2943,11 +3088,13 @@ async fn run(cli: Cli) -> Result<()> {
             timeout,
             interval,
             status: false,
+            batch,
         } => {
             let options = pons_api::PublishOptions {
                 wait,
                 timeout_secs: timeout,
                 interval_secs: interval,
+                batch,
             };
             let outcome = pons_api::publish(&cwd, &options)
                 .await
@@ -3223,6 +3370,96 @@ async fn run(cli: Cli) -> Result<()> {
                 format!("Revoked token {} ({})", revoked.id, revoked.name)
             })
         }
+        Command::Trunk(TrunkCommand::Status { check }) => {
+            let status = pons_api::trunk_status(&cwd, check)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&status, || render_trunk_status(&status))
+        }
+        Command::Trunk(TrunkCommand::Alerts { limit }) => {
+            let alerts = pons_api::trunk_alerts(limit);
+            out.print(&alerts, || {
+                if alerts.is_empty() {
+                    return "No red-trunk alerts.".to_owned();
+                }
+                alerts
+                    .iter()
+                    .map(|a| {
+                        let from = a
+                            .from
+                            .as_ref()
+                            .map(|_| format!(" (from {})", a.host))
+                            .unwrap_or_default();
+                        format!(
+                            "{} {}{from}\n  {}",
+                            a.repo_name,
+                            short(&a.head),
+                            a.summary()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        Command::Trunk(TrunkCommand::ProposeRevert {
+            target,
+            reason,
+            actor,
+        }) => {
+            let proposal = pons_api::propose_revert(
+                &cwd,
+                target.as_deref(),
+                reason.as_deref(),
+                actor.as_deref(),
+            )
+            .map_err(|e| anyhow!(e))?;
+            out.print(&proposal, || {
+                format!(
+                    "Proposed reverting {} ({}). The owner reverts it with `pons trunk revert {}`.",
+                    proposal.label,
+                    short(&proposal.sha),
+                    short(&proposal.sha)
+                )
+            })
+        }
+        Command::Trunk(TrunkCommand::Revert {
+            target,
+            no_test,
+            no_publish,
+        }) => {
+            let options = pons_api::RevertOptions {
+                test: !no_test,
+                publish: !no_publish,
+            };
+            let outcome = pons_api::revert(&cwd, target.as_deref(), None, &options)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&outcome, || {
+                let mut text = format!(
+                    "{} revert of {} in lane {}",
+                    if outcome.landed {
+                        "Landed the"
+                    } else {
+                        "Started a"
+                    },
+                    outcome.reverted.label(),
+                    outcome.lane
+                );
+                if let Some(p) = &outcome.publish
+                    && p.merged > 0
+                {
+                    text.push_str(&format!("; published ({} merged)", p.merged));
+                }
+                if let Some(next) = &outcome.next {
+                    text.push_str(&format!("\nNext: {next}"));
+                }
+                text
+            })?;
+            if !outcome.landed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Command::Notify(NotifyCommand::List) => {
             let kinds = pons_api::notify_list().map_err(|e| anyhow!(e))?;
             out.print(&kinds, || render_notify(&kinds))
@@ -3251,6 +3488,81 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
+fn render_trunk_status(s: &pons_api::TrunkStatus) -> String {
+    let mut lines = Vec::new();
+    let what = match (&s.remote, &s.trunk) {
+        (Some(remote), Some(trunk)) => format!("{remote} {trunk}"),
+        _ => "trunk".to_owned(),
+    };
+    let health = s
+        .state
+        .health
+        .map(|h| h.as_str())
+        .unwrap_or("not checked yet");
+    let mut head = format!("{what}: {health}");
+    if let Some(sha) = &s.state.head {
+        head.push_str(&format!(" at {}", short(sha)));
+    }
+    if s.watching {
+        head.push_str(" (watching CI after a merge)");
+    }
+    lines.push(head);
+    if let Some(e) = &s.state.error {
+        lines.push(format!("  last check failed: {e}"));
+    }
+    if let Some(alert) = &s.state.alert {
+        lines.push(format!("  {}", alert.summary()));
+        for suspect in &alert.suspects {
+            let mark = if Some(&suspect.sha) == alert.culprit.as_ref() {
+                "*"
+            } else {
+                " "
+            };
+            lines.push(format!(
+                "  {mark} {} {} ({})",
+                short(&suspect.sha),
+                suspect.label(),
+                suspect.health.as_str()
+            ));
+        }
+        if alert.culprit.is_some() {
+            lines.push("  Revert the culprit (owner only): pons trunk revert".to_owned());
+        }
+    }
+    for p in &s.state.proposals {
+        let reason = p
+            .reason
+            .as_deref()
+            .map(|r| format!(": {r}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  {} proposes reverting {} ({}){reason}",
+            p.by,
+            p.label,
+            short(&p.sha)
+        ));
+    }
+    if s.new_alert {
+        let told: Vec<String> = s
+            .sent
+            .iter()
+            .map(|d| {
+                if d.ok {
+                    d.device.clone()
+                } else {
+                    format!("{} (failed)", d.device)
+                }
+            })
+            .collect();
+        lines.push(if told.is_empty() {
+            "  New alert; no paired machines to tell.".to_owned()
+        } else {
+            format!("  New alert; told {}.", told.join(", "))
+        });
+    }
+    lines.join("\n")
+}
+
 fn render_account(a: &pons_core::accounts::Account) -> String {
     let mut line = format!("{:<16} {} <{}>", a.id, a.name, a.email);
     if let Some(login) = &a.login {
@@ -3269,11 +3581,31 @@ fn render_account(a: &pons_core::accounts::Account) -> String {
 }
 
 fn render_repo_account(r: &pons_core::accounts::RepoAccount) -> String {
-    match (&r.account, r.source.as_str()) {
+    let mut text = match (&r.account, r.source.as_str()) {
         (Some(a), "repo") => format!("This repo uses {}", render_account(a)),
         (Some(a), _) => format!("This repo uses the default account: {}", render_account(a)),
         (None, _) => "This repo uses your global git and gh setup".to_owned(),
+    };
+    if let Some(id) = &r.identity {
+        let from = match id.source.as_str() {
+            "account" => "its Pons git account".to_owned(),
+            "repo-config" => "the repo's git config".to_owned(),
+            "global-config" => "your global git config".to_owned(),
+            "system-config" => "git's system config".to_owned(),
+            "command" => "GIT_CONFIG_PARAMETERS".to_owned(),
+            "fallback" => "Pons's fallback; git has no user.name/user.email".to_owned(),
+            other => other.to_owned(),
+        };
+        let origin = match (id.source.as_str(), &id.origin) {
+            ("account", _) | (_, None) => String::new(),
+            (_, Some(file)) => format!(", {file}"),
+        };
+        text.push_str(&format!(
+            "\nCommits as {} <{}> (from {from}{origin})",
+            id.name, id.email
+        ));
     }
+    text
 }
 
 async fn run_account(cwd: &Path, out: &Output, cmd: AccountCommand) -> Result<()> {
@@ -5001,6 +5333,12 @@ fn render_landed(landed: &LandOutcome) -> String {
     if landed.publish_pending {
         text.push_str("\n  not published yet: `pons publish` opens its pull request");
     }
+    if !landed.union_merged.is_empty() {
+        text.push_str(&format!(
+            "\n  kept both sides in add-only files: {}",
+            landed.union_merged.join(", ")
+        ));
+    }
     if let Some(issue) = &landed.issue {
         text.push_str(&format!(
             "\n  issue {}: commented{}",
@@ -5069,12 +5407,25 @@ fn render_publish(o: &pons_api::PublishOutcome) -> String {
             "checks_failed" => "checks failed on",
             "blocked" => "blocked:",
             "merged" => "squash-merged",
+            "closed_pr" => "closed pull request",
             other => other,
         };
+        let changes = if a.batch.is_empty() {
+            format!("change {}", short(&a.change_id))
+        } else {
+            format!(
+                "{} landings: {}",
+                a.batch.len(),
+                a.batch
+                    .iter()
+                    .map(|c| short(c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         out.push_str(&format!(
-            "{what} {} (change {})\n",
-            a.pr_url.as_deref().unwrap_or(""),
-            short(&a.change_id)
+            "{what} {} ({changes})\n",
+            a.pr_url.as_deref().unwrap_or("")
         ));
     }
     if o.done {
@@ -5251,6 +5602,16 @@ fn render_review(with_runs: &pons_api::ReviewRuns, with_diff: bool) -> String {
                 )),
                 None => out.push_str(&format!("    ----  {name}: not run on this version\n")),
             }
+        }
+    }
+    if !r.overlaps.is_empty() {
+        out.push_str("\n  overlaps (whichever lands second will conflict):\n");
+        for o in &r.overlaps {
+            out.push_str(&format!(
+                "    - lane {}: {}\n",
+                o.other(&v.lane.name),
+                o.describe_files()
+            ));
         }
     }
     out.push('\n');
@@ -5697,6 +6058,77 @@ fn ago(time: i64) -> String {
     }
 }
 
+fn render_overlaps(overlaps: &[pons_engine::LaneOverlap]) -> String {
+    if overlaps.is_empty() {
+        return "No open lanes change the same lines.".to_owned();
+    }
+    let mut out =
+        String::from("Lanes that change the same lines (whichever lands second will conflict):\n");
+    for o in overlaps {
+        out.push_str(&format!(
+            "  {} and {}: {}\n",
+            o.lanes[0],
+            o.lanes[1],
+            o.describe_files()
+        ));
+    }
+    out.push_str("\nCoordinate, or land one and sync the other (`pons land <lane> --fix` hands a conflict to an agent).");
+    out
+}
+
+fn render_conflicts(c: &pons_engine::ConflictContext) -> String {
+    if c.files.is_empty() && c.other.is_empty() {
+        return format!("Lane {} has no conflicts.", c.lane);
+    }
+    let mut out = format!(
+        "Lane {} conflicts with trunk {}\n  intent: {}\n",
+        c.lane,
+        short(&c.trunk_commit_id),
+        if c.intent.trim().is_empty() {
+            "(none yet)"
+        } else {
+            first_line(c.intent.trim())
+        }
+    );
+    let indent = |text: &str, mark: &str| -> String {
+        text.lines()
+            .map(|l| format!("      {mark} {l}\n"))
+            .collect::<String>()
+    };
+    for file in &c.files {
+        out.push_str(&format!("\n  {}\n", file.path));
+        for change in &file.trunk_changes {
+            out.push_str(&format!(
+                "    trunk side: {}{} ({})\n",
+                change
+                    .lane
+                    .as_ref()
+                    .map(|l| format!("lane {l}: "))
+                    .unwrap_or_default(),
+                first_line(&change.intent),
+                short(&change.commit_id)
+            ));
+        }
+        for (i, hunk) in file.hunks.iter().enumerate() {
+            out.push_str(&format!("    conflict {}:\n", i + 1));
+            out.push_str("      base:\n");
+            out.push_str(&indent(&hunk.base, "|"));
+            out.push_str("      trunk:\n");
+            out.push_str(&indent(&hunk.trunk, "|"));
+            out.push_str("      this lane:\n");
+            out.push_str(&indent(&hunk.lane, "|"));
+        }
+    }
+    if !c.other.is_empty() {
+        out.push_str(&format!("\n  also conflicted: {}\n", c.other.join(", ")));
+    }
+    out.push_str(&format!(
+        "\nResolve the <<<<<<< ======= >>>>>>> markers in {} and land again, or `pons conflicts {} --fix` for an agent.",
+        c.lane_path, c.lane
+    ));
+    out
+}
+
 fn render_fix(fix: &pons_api::FixStart) -> String {
     match (&fix.fix, &fix.fix_skipped) {
         (Some(run), _) => format!(
@@ -6065,6 +6497,47 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                 call(cwd, Request::ChatUnsend { id, by: Some(by) }).await?;
             out.print(&unsent, || {
                 format!("Unsent message {}; the chat won't see it.", unsent.id)
+            })
+        }
+        ChatCommand::Attachment {
+            message,
+            index,
+            full,
+            max,
+            out: file,
+        } => {
+            let data: pons_api::chat::attachments::AttachmentData = call(
+                cwd,
+                Request::ChatAttachment {
+                    message,
+                    index,
+                    full,
+                    max,
+                },
+            )
+            .await?;
+            if let Some(file) = &file {
+                let bytes = pons_api::chat::attachments::base64_decode(&data.data)
+                    .ok_or_else(|| anyhow::anyhow!("the attachment's data isn't base64"))?;
+                std::fs::write(file, bytes)
+                    .map_err(|e| anyhow::anyhow!("writing {}: {e}", file.display()))?;
+            }
+            out.print(&data, || {
+                let kind = if data.full { "file" } else { "thumbnail" };
+                let dims = match (data.width, data.height) {
+                    (Some(w), Some(h)) => format!(", {w}x{h}"),
+                    _ => String::new(),
+                };
+                let bytes = data.data.len() / 4 * 3;
+                let mut text = format!(
+                    "{} (message {} #{}): {kind}, {}{dims}, ~{bytes} bytes (stored: {}, {} bytes)",
+                    data.name, data.message, data.index, data.mime, data.stored_mime, data.size
+                );
+                match &file {
+                    Some(file) => text.push_str(&format!("\nwrote {}", file.display())),
+                    None => text.push_str("\n  save it: --out <file>; base64: --json"),
+                }
+                text
             })
         }
         ChatCommand::Reset => {
@@ -6811,6 +7284,8 @@ mod tests {
             ("land", "pons_land"),
             ("why", "pons_why"),
             ("review", "pons_review"),
+            ("overlaps", "pons_overlaps"),
+            ("conflicts", "pons_conflicts"),
             ("test", "pons_test"),
             ("log", "pons_log"),
             ("files", "pons_files"),
@@ -6861,6 +7336,7 @@ mod tests {
             ("chat status", "pons_chat_status"),
             ("chat stop", "pons_chat_stop"),
             ("chat unsend", "pons_chat_unsend"),
+            ("chat attachment", "pons_chat_attachment"),
             ("chat reset", "pons_chat_reset"),
             ("chat events", "pons_chat_events"),
             ("chat end", "pons_chat_end"),
@@ -6956,6 +7432,10 @@ mod tests {
             ("remote can", "pons_remote_can"),
             ("remote push list", "pons_remote_push_list"),
             ("remote push rm", "pons_remote_push_remove"),
+            ("trunk status", "pons_trunk_status"),
+            ("trunk alerts", "pons_trunk_alerts"),
+            ("trunk propose-revert", "pons_trunk_propose_revert"),
+            ("trunk revert", "pons_trunk_revert"),
             ("account list", "pons_account_list"),
             ("account show", "pons_account_show"),
             ("account add", "pons_account_add"),

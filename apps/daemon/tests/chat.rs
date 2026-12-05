@@ -23,6 +23,10 @@ use tokio::net::TcpStream;
 /// `$FAKE_SLOW_SECS`).
 const FAKE_CLAUDE: &str = include_str!("../../cli/tests/fixtures/fake_claude.sh");
 
+/// A 1x1 PNG, base64.
+const DOT_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
@@ -223,11 +227,43 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
         &admin.token,
         &root,
         "chat_send",
-        json!({ "text": "hello from the ipad", "from": "human:spoofed" }),
+        json!({
+            "text": "hello from the ipad [Image #1]",
+            "from": "human:spoofed",
+            "attachments": [{ "name": "dot.png", "data": DOT_PNG }],
+        }),
     )
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["result"]["id"], 1);
+
+    // Another device reads the photo back by message id and index (#199),
+    // with read access: the contributor's phone may.
+    let (status, body) = rpc(
+        &addr,
+        &phone.token,
+        &root,
+        "chat_attachment",
+        json!({ "message": 1, "index": 0 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["name"], "dot.png");
+    assert_eq!(body["result"]["mime"], "image/png");
+    assert_eq!(body["result"]["width"], 1);
+    assert_eq!(body["result"]["data"], DOT_PNG);
+    let (_, body) = rpc(
+        &addr,
+        &phone.token,
+        &root,
+        "chat_attachment",
+        json!({ "message": 1, "index": 1 }),
+    )
+    .await;
+    assert!(
+        body["error"].as_str().unwrap().contains("no attachment 1"),
+        "{body}"
+    );
 
     // The turn streams as chat events.
     let mut kinds = Vec::new();
@@ -339,7 +375,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
         .await
         .unwrap();
     let entries = log["entries"].as_array().unwrap();
-    assert_eq!(entries[0]["text"], "hello from the ipad");
+    assert_eq!(entries[0]["text"], "hello from the ipad [Image #1]");
     assert_eq!(
         entries
             .iter()

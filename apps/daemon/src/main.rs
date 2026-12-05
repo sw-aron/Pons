@@ -19,6 +19,7 @@ mod github;
 mod push;
 mod remote;
 mod repo_actor;
+mod trunk;
 mod watch;
 
 use std::collections::{HashMap, HashSet};
@@ -275,6 +276,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     tokio::spawn(exit::watch(daemon.clone()));
     tokio::spawn(poll_devices());
     tokio::spawn(github::poll());
+    tokio::spawn(trunk::watch());
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing SIGTERM handler")?;

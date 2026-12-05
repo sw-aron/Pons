@@ -59,6 +59,15 @@ export interface Review extends LaneView {
   /** The person's approval of this version, when protected files need one. */
   approval?: Approval | null;
   note?: HandoffNote | null;
+  /** Other open lanes that change the same lines (#197). */
+  overlaps?: LaneOverlap[];
+}
+/** Two open lanes that change the same lines (#197): whichever lands second conflicts. */
+export interface LaneOverlap {
+  /** The two lanes, in name order. */
+  lanes: string[];
+  /** Where; `lines` are 1-based inclusive ranges in trunk's version (empty when it isn't about lines). */
+  files: { path: string; lines: { start: number; end: number }[] }[];
 }
 export interface TestOutcome {
   lane: string;
@@ -77,6 +86,8 @@ export interface LandOutcome {
   push_error?: string | null;
   /** PR mode: landed locally, waiting for `pons publish`. */
   publish_pending?: boolean;
+  /** Add-only files (`[merge] union`) where both sides' lines were kept instead of conflicting (#197). */
+  union_merged?: string[];
 }
 export interface RemoteStatus {
   authority: "git" | "local";
@@ -98,6 +109,8 @@ export interface SyncOutcome {
   moved: boolean;
   has_conflict: boolean;
   trunk_commit_id: string;
+  /** Add-only files (`[merge] union`) where both sides' lines were kept instead of conflicting (#197). */
+  union_merged?: string[];
 }
 export interface Landing {
   change_id: string;
@@ -465,6 +478,29 @@ export interface ChatAttachment {
   size: number;
 }
 /**
+ * A stored chat attachment read back from the host (#199, `chatAttachment`):
+ * an image's thumbnail, or the stored file (`full`).
+ */
+export interface ChatAttachmentData {
+  /** The message's id (its `user` entry's `seq`). */
+  message: number;
+  /** The attachment's place in the message, from 0. */
+  index: number;
+  name: string;
+  /** The type of `data`: `image/jpeg` (or `image/png`) for a resized thumbnail. */
+  mime: string;
+  /** The stored file's type, as the message was sent. */
+  stored_mime: string;
+  /** The stored file's size in bytes. */
+  size: number;
+  /** `data` is the stored file itself, not a resized thumbnail. */
+  full: boolean;
+  width?: number;
+  height?: number;
+  /** The bytes, base64. */
+  data: string;
+}
+/**
  * A file to send with a chat message. From a phone it carries its bytes
  * (base64 `data`); the host refuses paths from other devices (#156).
  */
@@ -608,7 +644,9 @@ export type NotifyKind =
   | "queue_failed"
   | "task_status"
   | "chat_reply"
-  | "chat_approval";
+  | "chat_approval"
+  | "trunk_red"
+  | "lanes_overlap";
 export interface NotifyKindSetting {
   kind: NotifyKind;
   enabled: boolean;

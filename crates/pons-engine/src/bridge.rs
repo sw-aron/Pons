@@ -4,7 +4,9 @@
 //!   HEAD Pons keeps detached) are brought onto trunk: fast-forwarded when
 //!   they sit on top of it, rebased when trunk has moved on, and left alone
 //!   (and reported) if that rebase conflicts. Moving the trunk branch with
-//!   git (`git pull`, a commit on a checked-out trunk) is picked up too.
+//!   git (`git pull`, a commit on a checked-out trunk) is picked up too, and
+//!   a trunk tip replaced outside Pons (re-authored, amended, reset) is
+//!   followed: what sat on it moves to the new tip, nothing is rebased onto it.
 //!   Merge commits are adopted like any other commit: trunk's history is its
 //!   first-parent line, so a merge is one landing, and rebasing it keeps the
 //!   branches it merged as its other parents.
@@ -128,6 +130,21 @@ impl PonsRepo {
             self.trunk_commit(&repo).await.ok().map(|c| c.id().hex())
         };
 
+        // Trunk moved by git somewhere that doesn't contain its old tip (the
+        // tip re-authored or amended, or the branch reset): Pons follows the
+        // move, carrying lanes and the main checkout over. Their working
+        // copies get rewritten below, so capture unrecorded edits first.
+        let moved = match &old_trunk {
+            Some(old) => self.trunk_moved_outside(old),
+            None => None,
+        };
+        if moved.is_some() {
+            self.snapshot_path(&self.root).await?;
+            for lane in self.meta.list_lanes()? {
+                self.snapshot_path(Path::new(&lane.path)).await?;
+            }
+        }
+
         // Phase 1: import git's refs and HEAD, and put the main checkout's
         // working-copy commit on top of whatever git HEAD now is.
         let mut ws = self.load_workspace(&self.root)?;
@@ -136,10 +153,41 @@ impl PonsRepo {
             .load_at_head(None)
             .await
             .ctx("loading repo")?;
+        let before: BTreeMap<WorkspaceNameBuf, CommitId> = repo.view().wc_commit_ids().clone();
+        let parent_before = match before.get(WorkspaceName::DEFAULT) {
+            Some(id) => repo
+                .store()
+                .get_commit_async(id)
+                .await
+                .ctx("reading working copy")?
+                .parent_ids()
+                .first()
+                .cloned(),
+            None => None,
+        };
         let mut tx = repo.start_transaction();
         git::import_refs(tx.repo_mut(), &import_options())
             .await
             .ctx("importing git refs")?;
+        if let Some(moved) = &moved {
+            let imported = tx
+                .repo_mut()
+                .view()
+                .get_local_bookmark(RefName::new(&trunk_name))
+                .as_normal()
+                .cloned();
+            if imported.as_ref() == Some(&moved.new) {
+                follow_moved_trunk(&mut tx, moved).await?;
+            }
+        }
+        // Commits git no longer reaches are abandoned by the import; anything
+        // on them (working copies) must be rebased before committing.
+        if tx.repo_mut().has_rewrites() {
+            tx.repo_mut()
+                .rebase_descendants()
+                .await
+                .ctx("rebasing after import")?;
+        }
         git::import_head(tx.repo_mut(), WorkspaceName::DEFAULT, &self.root)
             .await
             .ctx("importing git HEAD")?;
@@ -150,8 +198,16 @@ impl PonsRepo {
             .as_normal()
             .cloned();
         let old_wc = default_wc(&tx).await?;
+        // git HEAD still where Pons left it while the import rewrote the
+        // commit under the main checkout: HEAD follows the rewrite.
+        let followed = before
+            .get(WorkspaceName::DEFAULT)
+            .is_some_and(|id| id != old_wc.id())
+            && head.is_some()
+            && head == parent_before;
         let mut new_wc = None;
         if let Some(head_id) = head
+            && !followed
             && old_wc.parent_ids().first() != Some(&head_id)
         {
             let head_commit = tx
@@ -191,11 +247,20 @@ impl PonsRepo {
                 .ctx("rebasing descendants")?;
             new_wc = Some(wc);
         }
+        // Working copies the import rewrote: point their git HEADs at the new
+        // commits and update their files after committing. The main checkout
+        // is recorded below instead when it followed git HEAD itself.
+        let mut rewritten = before;
+        if new_wc.is_some() {
+            rewritten.remove(WorkspaceName::DEFAULT);
+        }
+        let rewritten = self.move_workspaces(&mut tx, &rewritten).await?;
         if tx.repo_mut().has_changes() {
             let repo = tx
                 .commit("pons: import git changes")
                 .await
                 .ctx("committing git import")?;
+            self.check_out_moved(&repo, rewritten).await?;
             if let Some(wc) = &new_wc {
                 let mut locked = ws
                     .start_working_copy_mutation()
@@ -251,9 +316,15 @@ impl PonsRepo {
         };
         // Merges count once: trunk's history is its first-parent line, and
         // the branches they merge ride along as the merges' other parents.
+        // A trunk tip just replaced outside Pons isn't one of them: only git
+        // commits made on top of it are carried over.
+        let replaced = moved
+            .as_ref()
+            .map(|m| format!(" ^{}", m.old.hex()))
+            .unwrap_or_default();
         let pending = rev_list(
             &self.root,
-            &format!("--first-parent {}..{parent}", trunk.id().hex()),
+            &format!("--first-parent {}..{parent}{replaced}", trunk.id().hex()),
         )?;
         if pending.is_empty() {
             outcome.trunk_commit_id = trunk.id().hex();
@@ -365,34 +436,28 @@ impl PonsRepo {
             }
             let info = git_output(&self.root, &["log", "-1", "--format=%an%x00%s", id])?;
             let (author, subject) = info.trim_end().split_once('\0').unwrap_or(("unknown", ""));
-            // Commits Pons landed elsewhere carry their own change id; plain
-            // git commits get jj's.
-            let change = git_output(
-                &self.root,
-                &[
-                    "log",
-                    "-1",
-                    "--format=%(trailers:key=Pons-Change,valueonly)",
-                    id,
-                ],
-            )
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-            self.meta.insert_landing(&Landing {
-                change_id: if change.is_empty() {
-                    id.clone()
-                } else {
-                    change
-                },
-                lane: lane.to_owned(),
-                commit_id: id.clone(),
-                intent: subject.to_owned(),
-                provenance: Provenance {
-                    actor: Actor::human(author),
-                    thread: None,
-                },
-                landed_at: now(),
-            })?;
+            // Commits Pons landed elsewhere carry their own change id (a
+            // batch's squash commit one per landing, #165); plain git commits
+            // get the commit id.
+            let message =
+                git_output(&self.root, &["show", "-s", "--format=%B", id]).unwrap_or_default();
+            let mut changes = crate::publish::trailer_values(&message, "Pons-Change");
+            if changes.is_empty() {
+                changes.push(id.clone());
+            }
+            for change_id in changes {
+                self.meta.insert_landing(&Landing {
+                    change_id,
+                    lane: lane.to_owned(),
+                    commit_id: id.clone(),
+                    intent: subject.to_owned(),
+                    provenance: Provenance {
+                        actor: Actor::human(author),
+                        thread: None,
+                    },
+                    landed_at: now(),
+                })?;
+            }
         }
         Ok(())
     }
@@ -415,8 +480,10 @@ impl PonsRepo {
 
     /// Which git account this repo uses (`pons account use`), and why.
     pub fn account(&self) -> Result<pons_core::accounts::RepoAccount> {
-        pons_core::accounts::resolve(self.config.borrow().account.as_deref())
-            .map_err(Error::Invalid)
+        let mut resolved = pons_core::accounts::resolve(self.config.borrow().account.as_deref())
+            .map_err(Error::Invalid)?;
+        resolved.identity = Some(self.commit_identity()?);
+        Ok(resolved)
     }
 
     /// Assign a git account to this repo (`Some("system")`: the global git
@@ -426,10 +493,11 @@ impl PonsRepo {
         let account = account
             .map(|a| a.trim().to_owned())
             .filter(|a| !a.is_empty());
-        let resolved = pons_core::accounts::resolve(account.as_deref()).map_err(Error::Invalid)?;
+        let mut resolved =
+            pons_core::accounts::resolve(account.as_deref()).map_err(Error::Invalid)?;
         self.update_config(|c| c.account = account)?;
-        *self.settings.borrow_mut() =
-            crate::settings::user_settings_for(self.config.borrow().account.as_deref())?;
+        self.refresh_identity(true)?;
+        resolved.identity = Some(self.identity.borrow().identity.clone());
         Ok(resolved)
     }
 
@@ -621,6 +689,7 @@ impl PonsRepo {
     /// (matched by its `Pons-Change` trailer, or by the same tree on the same
     /// base tree) is not rebased: that would leave an empty duplicate.
     /// Instead it is replaced by the squash commit, so lanes on it move there.
+    /// A batch's landings (#165) are all replaced by its one squash commit.
     async fn rebase_trunk_onto(
         &self,
         onto: &str,
@@ -742,37 +811,68 @@ impl PonsRepo {
         let mut by_trees = BTreeMap::new();
         for id in &theirs {
             let message = git_output(&self.root, &["show", "-s", "--format=%B", id])?;
-            if let Some(change) = crate::publish::trailer(&message, "Pons-Change") {
+            // Every trailer: a batch's squash commit carries one per landing (#165).
+            for change in crate::publish::trailer_values(&message, "Pons-Change") {
                 by_change.entry(change).or_insert_with(|| id.clone());
             }
             if let Some(trees) = trees_of(&self.root, id) {
                 by_trees.entry(trees).or_insert_with(|| id.clone());
             }
         }
-        let mut matched = Vec::new();
-        for id in ours {
-            let message = git_output(&self.root, &["show", "-s", "--format=%B", id])?;
-            let change = match self.meta.landing_for_commit(id)? {
+        let change_of = |id: &str| -> Result<Option<String>> {
+            Ok(match self.meta.landing_for_commit(id)? {
                 Some(l) => Some(l.change_id),
-                None => crate::publish::trailer(&message, "Pons-Change"),
-            };
-            let squash = change
-                .as_ref()
-                .and_then(|c| by_change.get(c))
-                .or_else(|| trees_of(&self.root, id).and_then(|t| by_trees.get(&t)));
-            match squash {
-                Some(squash) => matched.push((
-                    id.clone(),
-                    AdoptedMerge {
-                        change_id: change.unwrap_or_else(|| id.clone()),
-                        old_commit_id: id.clone(),
-                        commit_id: squash.clone(),
-                    },
-                )),
+                None => {
+                    let message = git_output(&self.root, &["show", "-s", "--format=%B", id])?;
+                    crate::publish::trailer(&message, "Pons-Change")
+                }
+            })
+        };
+        let adopted = |id: &str, change: Option<String>, squash: &str| {
+            (
+                id.to_owned(),
+                AdoptedMerge {
+                    change_id: change.unwrap_or_else(|| id.to_owned()),
+                    old_commit_id: id.to_owned(),
+                    commit_id: squash.to_owned(),
+                },
+            )
+        };
+        let mut matched = Vec::new();
+        let mut i = 0;
+        while i < ours.len() {
+            let id = &ours[i];
+            let change = change_of(id)?;
+            if let Some(squash) = change.as_ref().and_then(|c| by_change.get(c)) {
+                matched.push(adopted(id, change, squash));
+                i += 1;
+                continue;
+            }
+            // No trailer (someone edited the squash message on GitHub): the
+            // same tree on the same base tree. A batch's squash commit has
+            // the tree of its newest landing on the base of its oldest, so
+            // look for the shortest run ours[i..=j] that ends on S's trees.
+            let base = trees_of(&self.root, id)
+                .map(|(_, base)| base)
+                .filter(|base| by_trees.keys().any(|(_, b)| b == base));
+            let run = base.and_then(|base| {
+                (i..ours.len()).find_map(|j| {
+                    let (tree, _) = trees_of(&self.root, &ours[j])?;
+                    by_trees
+                        .get(&(tree, base.clone()))
+                        .map(|squash| (j, squash.clone()))
+                })
+            });
+            let Some((j, squash)) = run else {
                 // Only a leading run can be swapped in; later landings are
                 // rebased as usual.
-                None => break,
+                break;
+            };
+            for id in &ours[i..=j] {
+                let change = change_of(id)?;
+                matched.push(adopted(id, change, &squash));
             }
+            i = j + 1;
         }
         Ok(matched)
     }
@@ -834,27 +934,23 @@ impl PonsRepo {
         self.check_push(creds.as_ref(), &remote)?;
         let env = cloud_env(&self.root, &remote)?;
         let out = pons_core::accounts::git_command(creds.as_ref())
-            .args(["push", "--quiet", &remote, &refspec])
+            .args(["push", "--quiet", "--porcelain", &remote, &refspec])
+            .env("LC_ALL", "C")
             .envs(env)
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .output()
             .map_err(crate::error::io_err("running git push"))?;
         if !out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stdout = creds
+                .as_ref()
+                .map_or(stdout.to_string(), |c| c.redact(&stdout));
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stderr = creds
                 .as_ref()
                 .map_or(stderr.to_string(), |c| c.redact(&stderr));
-            if stderr.contains("rejected")
-                || stderr.contains("non-fast-forward")
-                || stderr.contains("fetch first")
-            {
-                return Err(Error::PushRejected { remote });
-            }
-            return Err(Error::Invalid(format!(
-                "pushing to {remote} failed: {}",
-                stderr.trim()
-            )));
+            return Err(push_failure(remote, status.trunk, &stdout, &stderr));
         }
         // Keep the remote-tracking ref current without another fetch.
         let _ = git_output(
@@ -934,6 +1030,176 @@ impl PonsRepo {
         }
         self.remote_status().await
     }
+}
+
+/// Git's porcelain status distinguishes a local non-fast-forward rejection
+/// from a server hook/rule refusal. Remote prose alone isn't evidence that
+/// fetching will help (even when a hook happens to mention "fetch first").
+fn push_failure(remote: String, trunk: String, stdout: &str, stderr: &str) -> Error {
+    let summary = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("!\t"))
+        .find_map(|line| line.split_once('\t').map(|(_, summary)| summary))
+        .unwrap_or_default();
+    if matches!(
+        summary,
+        "[rejected] (non-fast-forward)" | "[rejected] (fetch first)"
+    ) {
+        return Error::PushRejected { remote };
+    }
+
+    // Keep both the ref's rejection reason and the remote's explanation,
+    // already redacted with the credentials used for the push.
+    let reason = [summary.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lower = reason.to_ascii_lowercase();
+    if [
+        "gh006",
+        "gh013",
+        "protected branch",
+        "repository rule violation",
+        "changes must be made through a pull request",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return Error::PushProtected {
+            remote,
+            trunk,
+            reason,
+        };
+    }
+    Error::Invalid(format!("pushing to {remote} failed: {reason}"))
+}
+
+/// Trunk's branch moved by git to a commit that doesn't contain its old tip.
+struct MovedTrunk {
+    old: CommitId,
+    new: CommitId,
+    /// Another local branch or tag still contains the old tip, so it stays.
+    kept: bool,
+}
+
+impl PonsRepo {
+    /// Whether git moved trunk's branch somewhere other than forward from
+    /// `old` (Pons's trunk tip): re-authored or amended outside Pons, or
+    /// reset. Forward moves (`git pull`, a commit on trunk) are adopted as
+    /// landings instead.
+    fn trunk_moved_outside(&self, old: &str) -> Option<MovedTrunk> {
+        let trunk = self.trunk_name();
+        let new = git_output(
+            &self.root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{trunk}^{{commit}}"),
+            ],
+        )
+        .ok()?
+        .trim()
+        .to_owned();
+        if new.is_empty() || new == old || is_ancestor(&self.root, old, &new) {
+            return None;
+        }
+        let own = format!("refs/heads/{trunk}");
+        let kept = git_output(
+            &self.root,
+            &[
+                "for-each-ref",
+                "--contains",
+                old,
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/tags",
+            ],
+        )
+        .map(|out| out.lines().any(|r| !r.is_empty() && r != own))
+        .unwrap_or(true);
+        Some(MovedTrunk {
+            old: cid(old).ok()?,
+            new: cid(&new).ok()?,
+            kept,
+        })
+    }
+
+    /// Check out the working copies `move_workspaces` moved, once the
+    /// transaction that moved them is committed.
+    async fn check_out_moved(
+        &self,
+        repo: &std::sync::Arc<jj_lib::repo::ReadonlyRepo>,
+        moved: Vec<(PathBuf, Commit)>,
+    ) -> Result<()> {
+        for (path, commit) in moved {
+            // Each workspace's own store (jj requires one store per comparison).
+            let mut ws = self.load_workspace(&path)?;
+            let ws_repo = ws
+                .repo_loader()
+                .load_at_head(None)
+                .await
+                .ctx("loading repo")?;
+            let commit = ws_repo
+                .store()
+                .get_commit_async(commit.id())
+                .await
+                .ctx("reading working copy")?;
+            ws.check_out(repo.op_id().clone(), None, &commit)
+                .await
+                .ctx("updating working copy")?;
+        }
+        Ok(())
+    }
+}
+
+/// Follow trunk's tip being replaced outside Pons: whatever sat on the old
+/// tip moves onto the new one as is, so a same-tree rewrite changes nothing
+/// but the commit underneath. Without this, jj's import drops it onto the
+/// old tip's parent, and a main checkout still on the old tip looks like a
+/// git commit to rebase, which stacks an empty duplicate on the new tip
+/// (#180). When another branch or tag still holds the old tip it stays, and
+/// only the working copies on it move.
+async fn follow_moved_trunk(tx: &mut Transaction, moved: &MovedTrunk) -> Result<()> {
+    if !moved.kept {
+        tx.repo_mut()
+            .set_rewritten_commit(moved.old.clone(), moved.new.clone());
+        return Ok(());
+    }
+    let wcs: Vec<CommitId> = tx
+        .repo_mut()
+        .view()
+        .wc_commit_ids()
+        .values()
+        .cloned()
+        .collect();
+    for id in wcs {
+        let wc = tx
+            .repo_mut()
+            .store()
+            .get_commit_async(&id)
+            .await
+            .ctx("reading working copy")?;
+        if !wc.parent_ids().contains(&moved.old) {
+            continue;
+        }
+        let parents = wc
+            .parent_ids()
+            .iter()
+            .map(|p| {
+                if *p == moved.old {
+                    moved.new.clone()
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        rebase_commit(tx.repo_mut(), wc, parents)
+            .await
+            .ctx("moving working copy onto the new trunk")?;
+    }
+    Ok(())
 }
 
 async fn default_wc(tx: &Transaction) -> Result<Commit> {

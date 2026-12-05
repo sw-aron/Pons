@@ -385,6 +385,17 @@ pub fn push_text(n: &Notification) -> PushMessage {
         // the task's goal, which stays on the host like lane intents.
         NotifyKind::TaskStatus => (n.title.clone(), "Open Pons to see the task.".to_owned()),
         NotifyKind::ChatReply | NotifyKind::ChatApproval => (n.title.clone(), n.body.clone()),
+        // The title is check, branch and lane names (`TrunkAlert::title`);
+        // the body quotes commit titles, which stay on the host.
+        NotifyKind::TrunkRed => (
+            n.title.clone(),
+            "Open Pons to see the suspects and revert.".to_owned(),
+        ),
+        // derive's title names the two lanes; the files stay on the host.
+        NotifyKind::LanesOverlap => (
+            n.title.clone(),
+            "Whichever lands second will conflict. Open Pons to see where.".to_owned(),
+        ),
     };
     PushMessage {
         kind: n.kind,

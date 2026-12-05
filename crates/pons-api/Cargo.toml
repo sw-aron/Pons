@@ -10,6 +10,7 @@ rust-version.workspace = true
 pons-core.workspace = true
 pons-engine.workspace = true
 libc.workspace = true
+image.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true

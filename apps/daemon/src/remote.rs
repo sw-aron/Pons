@@ -513,8 +513,9 @@ impl Remote {
             }
             Err(Denied::Unauthorized(why)) => return error(StatusCode::UNAUTHORIZED, &why),
         };
-        // A paired host's token runs checks here and does nothing else; the
-        // device endpoints take nothing else.
+        // A paired host's token runs checks here (and tells this device
+        // when its trunk goes red, #166) and does nothing else; the device
+        // endpoints take nothing else.
         if caller.token.is_device_runner() != path.starts_with("/v1/device/") {
             return error(
                 StatusCode::FORBIDDEN,
@@ -674,6 +675,27 @@ impl Remote {
                         &serde_json::to_value(view).unwrap_or_default(),
                     ),
                     Err(e) => error(StatusCode::NOT_FOUND, &e),
+                }
+            }
+            // #166: the host's trunk went red; tell this machine's app and
+            // phones (through the alert inbox and the notification watcher).
+            (Method::POST, "alert") => {
+                let alert = match read_json::<pons_core::trunk::TrunkAlert>(req).await {
+                    Ok(a) => a,
+                    Err(response) => return response,
+                };
+                let from = caller.token.name.clone();
+                match blocking(move || pons_api::trunk::receive_alert(alert, &from))
+                    .await
+                    .and_then(|r| r)
+                {
+                    Ok(added) => {
+                        if added {
+                            log(&format!("devices: {} says trunk is red", caller.token.name));
+                        }
+                        json_response(StatusCode::OK, &json!({ "added": added }))
+                    }
+                    Err(e) => error(StatusCode::BAD_REQUEST, &e),
                 }
             }
             (Method::POST, "leave") => match pons_api::devices::runner_leave(&caller.token.id) {

@@ -96,6 +96,10 @@ pub struct Review {
     /// Added lines that look like secrets (not waived by `[secrets] allow`).
     #[serde(default)]
     pub secrets: Vec<crate::SecretFinding>,
+    /// Other open lanes that change the same lines as this one, so
+    /// whichever lands second conflicts (#197). A warning, not a blocker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<crate::LaneOverlap>,
 }
 
 impl PonsRepo {
@@ -356,9 +360,19 @@ impl PonsRepo {
                 crate::secrets::describe(&secrets)
             ));
         }
+        // Other lanes are compared as last snapshotted: cheap, and a
+        // warning doesn't need their very latest keystroke. Best effort.
+        let overlaps = if view.files.is_empty() {
+            Vec::new()
+        } else {
+            self.overlaps_in(&repo, Some(lane_name))
+                .await
+                .unwrap_or_default()
+        };
         Ok(Review {
             rules,
             secrets,
+            overlaps,
             ready: blockers.is_empty(),
             blockers,
             base_commit_id: base,

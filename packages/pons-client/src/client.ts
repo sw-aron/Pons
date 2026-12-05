@@ -14,6 +14,7 @@ import type {
   ChatOpened,
   ChatSent,
   ChatUnsent,
+  ChatAttachmentData,
   ChatSession,
   ChatSessionView,
   ChatStatus,
@@ -105,6 +106,18 @@ export interface PonsClient {
    * attachments) so it can go back in the composer (Edit).
    */
   chatUnsend(repo: string, id: number): Promise<ChatUnsent>;
+  /**
+   * Read back a file stored with message `message` (#199), by its place in
+   * the message (from 0), never by path: an image as a small thumbnail (at
+   * most `max` px on the long edge, default 320), or with `full` the stored
+   * file (any type, e.g. to put it back in the composer on Edit).
+   */
+  chatAttachment(
+    repo: string,
+    message: number,
+    index: number,
+    opts?: { full?: boolean; max?: number },
+  ): Promise<ChatAttachmentData>;
   /** `background` also stops the chat's background tasks (#163). */
   chatStop(repo: string, clearQueue?: boolean, background?: boolean): Promise<ChatStatus>;
   /** Start over without a handoff (forgets the session). */

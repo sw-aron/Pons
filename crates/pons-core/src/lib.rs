@@ -25,6 +25,7 @@ pub mod runs;
 pub mod scope;
 pub mod sets;
 pub mod tailscale;
+pub mod trunk;
 mod types;
 mod workflow;
 

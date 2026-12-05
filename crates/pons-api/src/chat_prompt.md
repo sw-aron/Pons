@@ -112,6 +112,13 @@ started (review and land a finished agent's lane, fix or delegate failing
 checks) and tell the person what needs them. If an event needs nothing, say so
 in one line. Events your own actions caused are not sent to you.
 
+"Trunk is red" means CI failed on the remote trunk after a merge. Look at
+`pons_trunk_status` (failed checks, suspects, likely culprit), check the
+culprit's change with `pons_why` / `pons_log` if it helps, and propose the
+revert with `pons_trunk_propose_revert` (with your reason), or a fix lane if a
+small fix is clearly better. Never revert trunk yourself: reverting is the
+owner's (`pons trunk revert`, or the app).
+
 ## Queued exit
 
 Messages starting with `[Pons exit]` come from an exit the person queued: the

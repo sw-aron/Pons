@@ -248,6 +248,26 @@ fn unsend_keeps_a_queued_message_out_of_the_next_turn() {
         .unwrap();
     assert_eq!(std::fs::read_to_string(path).unwrap(), "attachment to edit");
     assert_eq!(unsent["status"]["queued"], 0);
+    // Edit on another device reads it back by message id and index (#199).
+    let id = queued["id"].to_string();
+    let back = env.json(&[
+        "chat",
+        "attachment",
+        &id,
+        "0",
+        "--full",
+        "--out",
+        "back.txt",
+    ]);
+    assert_eq!(back["name"], "note.txt");
+    assert_eq!(back["full"], true);
+    assert_eq!(
+        std::fs::read_to_string(env.root.join("back.txt")).unwrap(),
+        "attachment to edit"
+    );
+    let thumb = env.run(&["chat", "attachment", &id]);
+    assert!(!thumb.status.success());
+    assert!(String::from_utf8_lossy(&thumb.stderr).contains("isn't an image"));
     let after = env.entries();
     assert_eq!(
         after.iter().find(|e| e["seq"] == queued["id"]),

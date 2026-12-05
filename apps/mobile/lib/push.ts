@@ -25,6 +25,7 @@ export function pushAvailable(): boolean {
 const CHANNELS: [string, string, Notifications.AndroidImportance][] = [
   ["chat_approval", "Approvals the chat or agents ask for", Notifications.AndroidImportance.HIGH],
   ["approval_needed", "Lanes waiting for your approval", Notifications.AndroidImportance.HIGH],
+  ["trunk_red", "Trunk is red after a merge", Notifications.AndroidImportance.HIGH],
   ["agent_finished", "Agents finished", Notifications.AndroidImportance.DEFAULT],
   ["chat_reply", "Chat replies", Notifications.AndroidImportance.DEFAULT],
   ["checks_failed", "Checks failed", Notifications.AndroidImportance.DEFAULT],
@@ -32,6 +33,7 @@ const CHANNELS: [string, string, Notifications.AndroidImportance][] = [
   ["landed", "Landed", Notifications.AndroidImportance.LOW],
   ["queue_failed", "Landing queue failures", Notifications.AndroidImportance.DEFAULT],
   ["task_status", "Task status changes", Notifications.AndroidImportance.DEFAULT],
+  ["lanes_overlap", "Lanes changing the same lines", Notifications.AndroidImportance.DEFAULT],
 ];
 
 let configured = false;

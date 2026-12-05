@@ -112,6 +112,28 @@ pub struct RepoAccount {
     pub account: Option<Account>,
     /// "repo", "default" or "system".
     pub source: String,
+    /// Who the repo's commits are authored as right now, and where that
+    /// comes from (#179). Filled in by the engine; absent from replies of
+    /// older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<CommitIdentity>,
+}
+
+/// The name and email a repo's commits use, and where they come from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitIdentity {
+    pub name: String,
+    pub email: String,
+    /// "account" (a Pons git account), "repo-config" (the repo's own git
+    /// config, `.git/config` or a file it includes), "global-config"
+    /// (`~/.gitconfig`, `~/.config/git/config`), "system-config" (git's
+    /// system or installation config), "command" (`GIT_CONFIG_PARAMETERS`
+    /// in ponsd's environment) or "fallback" (git has none: `Pons
+    /// <pons@localhost>`).
+    pub source: String,
+    /// The account id, or the config file the email (else name) came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 // ---------- the store ----------
@@ -322,6 +344,7 @@ pub fn resolve(assigned: Option<&str>) -> Result<RepoAccount, String> {
         assigned,
         account,
         source: source.to_owned(),
+        identity: None,
     })
 }
 

@@ -35,6 +35,9 @@ schemars = "1.2"
 jj-lib = { version = "=0.47.1", features = ["git"] }
 # Same version jj-lib uses, so it adds no extra build. Only for writing a
 # lane's git index with stat info (see crates/pons-engine/src/lane_index.rs).
+# Only for the phone's chat photo thumbnails (#199): decode the stored image,
+# resize it and re-encode as JPEG. No default features: just these formats.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 gix = { version = "=0.90.0", default-features = false, features = ["index", "sha1"] }
 # Only for ponsd's Cloudflare Access JWT checks: RS256 verification (ring) and
 # fetching the team's JWKS over HTTPS (ureq with rustls on ring, webpki roots).

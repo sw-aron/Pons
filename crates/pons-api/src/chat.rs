@@ -1115,6 +1115,48 @@ pub fn unsend(root: &Path, id: u64, by: Option<&str>) -> Result<ChatUnsent, Stri
     })
 }
 
+/// Read back attachment `index` (0-based) of message `message` (its id, the
+/// `seq` of its `user` entry) for another device (#199): a thumbnail of an
+/// image, or with `full` the stored file. The message is looked up in the
+/// current transcript, then in archived sessions (attachments stay in the
+/// chat's `attachments/<id>/` across sessions); unsent messages keep their
+/// files, so Edit can put them back. Read-only.
+pub fn attachment(
+    root: &Path,
+    message: u64,
+    index: usize,
+    full: bool,
+    max: Option<u32>,
+) -> Result<attachments::AttachmentData, String> {
+    let dir = chat_dir(root);
+    let find = |d: &Path| {
+        read_entries(d).into_iter().find_map(|e| match e.entry {
+            ChatEntryKind::User { attachments, .. } if e.seq == message => Some(attachments),
+            _ => None,
+        })
+    };
+    let recorded = find(&dir).or_else(|| {
+        let mut archives: Vec<PathBuf> = std::fs::read_dir(sessions_dir(&dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        archives.sort();
+        archives.reverse();
+        archives.iter().find_map(|a| find(a))
+    });
+    let Some(recorded) = recorded else {
+        return Err(format!(
+            "no message {message} with attachments in this chat"
+        ));
+    };
+    if recorded.is_empty() {
+        return Err(format!("message {message} has no attachments"));
+    }
+    attachments::read_back(&dir, message, index, &recorded, full, max)
+}
+
 /// An effort level, checked (`Some("")` clears the chat's own).
 pub(crate) fn check_effort(effort: Option<&str>) -> Result<Option<String>, String> {
     match effort.map(str::trim) {
@@ -3603,6 +3645,101 @@ warning: something on stderr
         let sneaky = format!("{}/../../../repo-tokens/secret.png", png.path);
         assert!(attachments::preview(&sneaky).is_err());
         reset(&root).unwrap();
+    }
+
+    #[test]
+    fn attachments_read_back_by_message_and_index() {
+        let root = temp_home().join("repo-read-back");
+        std::fs::create_dir_all(&root).unwrap();
+        // A real 800x400 PNG and a PDF.
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(800, 400)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let sent = send(
+            &root,
+            &ChatSendOptions {
+                text: "look at [Image #1]".into(),
+                attachments: vec![
+                    AttachmentInput {
+                        name: Some("photo.png".into()),
+                        data: Some(attachments::base64_encode(&png)),
+                        ..Default::default()
+                    },
+                    AttachmentInput {
+                        name: Some("spec.pdf".into()),
+                        data: Some(attachments::base64_encode(b"%PDF")),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = sent.id;
+
+        let thumb = attachment(&root, id, 0, false, None).unwrap();
+        assert_eq!((thumb.message, thumb.index), (id, 0));
+        assert_eq!(thumb.name, "photo.png");
+        assert_eq!(thumb.mime, "image/jpeg");
+        assert_eq!(thumb.stored_mime, "image/png");
+        assert_eq!(thumb.size, png.len() as u64);
+        assert!(!thumb.full);
+        assert_eq!((thumb.width, thumb.height), (Some(320), Some(160)));
+        let jpeg = attachments::base64_decode(&thumb.data).unwrap();
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "a JPEG");
+
+        let bigger = attachment(&root, id, 0, false, Some(400)).unwrap();
+        assert_eq!(bigger.width, Some(400));
+        // Small enough already: the stored bytes come back as they are.
+        let same = attachment(&root, id, 0, false, Some(1000)).unwrap();
+        assert!(same.full);
+        assert_eq!(same.mime, "image/png");
+        assert_eq!(attachments::base64_decode(&same.data).unwrap(), png);
+
+        let full = attachment(&root, id, 0, true, None).unwrap();
+        assert!(full.full);
+        assert_eq!((full.width, full.height), (Some(800), Some(400)));
+        assert_eq!(attachments::base64_decode(&full.data).unwrap(), png);
+
+        // Other files: only in full.
+        let pdf = attachment(&root, id, 1, true, None).unwrap();
+        assert_eq!(pdf.mime, "application/pdf");
+        assert_eq!(attachments::base64_decode(&pdf.data).unwrap(), b"%PDF");
+        let err = attachment(&root, id, 1, false, None).unwrap_err();
+        assert!(err.contains("isn't an image"), "{err}");
+        let err = attachment(&root, id, 2, false, None).unwrap_err();
+        assert!(err.contains("no attachment 2"), "{err}");
+        assert!(attachment(&root, id + 100, 0, false, None).is_err());
+
+        // A transcript naming a file outside the message's folder is refused.
+        let dir = chat_dir(&root);
+        let secret = dir.join("attachments").join("secret.png");
+        std::fs::write(&secret, &png).unwrap();
+        let recorded = vec![ChatAttachment {
+            name: "../secret.png".into(),
+            mime: "image/png".into(),
+            path: secret.to_string_lossy().into_owned(),
+            size: png.len() as u64,
+        }];
+        assert!(attachments::read_back(&dir, id, 0, &recorded, true, None).is_err());
+        #[cfg(unix)]
+        {
+            let link = attachments::dir_for(&dir, id).join("link.png");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let recorded = vec![ChatAttachment {
+                name: "link.png".into(),
+                ..recorded[0].clone()
+            }];
+            let err = attachments::read_back(&dir, id, 0, &recorded, true, None).unwrap_err();
+            assert!(err.contains("isn't a chat attachment"), "{err}");
+        }
+
+        // Unsent (for Edit) and archived sessions still read back.
+        unsend(&root, id, None).unwrap();
+        assert!(attachment(&root, id, 0, false, None).is_ok());
+        reset(&root).unwrap();
+        assert!(attachment(&root, id, 0, true, None).is_ok());
     }
 
     #[test]

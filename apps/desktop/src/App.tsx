@@ -16,7 +16,7 @@ import { SettingsMenu } from "./settingsMenu";
 import { UpdateToast } from "./updates";
 import { DaemonBanner } from "./cliTools";
 import { useNotificationClicks } from "./notifications";
-import { ContextMenuHost, openContextMenu, openMenuAt } from "./contextMenu";
+import { ContextMenuHost, openContextMenu } from "./contextMenu";
 import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, repoMenu, useCollapsed } from "./menus";
 import { LaneRow, TaskRows, taskLanes } from "./sidebarTasks";
 import { exitLabel, openDeployEditor, queueExit } from "./views/QueueExit";
@@ -218,32 +218,27 @@ function RepoGroup(props: {
       fail(e);
     }
   };
-  const pickAccount = async (x: number, y: number) => {
-    try {
-      const [list, current] = await Promise.all([api.accounts(), api.repoAccount(repo.path)]);
-      openMenuAt(x, y, accountMenu({
-        list,
-        current,
-        pick: (account) => {
-          api.repoAccountUse(repo.path, account).then(() => {
-            props.onChanged();
-            remoteChanged(repo.path);
-          }, fail);
-        },
-      }));
-    } catch (e) {
-      fail(e);
-    }
+  const pickAccount = async () => {
+    const [list, current] = await Promise.all([api.accounts(), api.repoAccount(repo.path)]);
+    return accountMenu({
+      list,
+      current,
+      pick: (account) => {
+        api.repoAccountUse(repo.path, account).then(() => {
+          props.onChanged();
+          remoteChanged(repo.path);
+        }, fail);
+      },
+    });
   };
   const onRepoMenu = (e: React.MouseEvent) => {
-    const { clientX: x, clientY: y } = e;
     openContextMenu(e, repoMenu({
       repo: repo.path,
       repos: props.repos,
       state: props.collapsed,
       newLane: () => go({ kind: "new", repo: repo.path }),
       forget: () => void forget(),
-      gitAccount: () => void pickAccount(x, y),
+      gitAccount: pickAccount,
       queueExit: () => void queueExit(repo.path, props.agents.filter((a) => a.running && a.repo === repo.path).length)
         .then((err) => { if (err) setError(err); else void chat.reload(); }),
       deploy: () => {

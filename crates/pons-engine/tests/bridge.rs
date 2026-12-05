@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pons_core::config::Authority;
+use pons_core::config::{Authority, LandVia};
 use pons_core::{Actor, Provenance};
 use pons_engine::PonsRepo;
 
@@ -55,6 +55,21 @@ impl Fixture {
 
     fn origin_main(&self) -> String {
         git(self.origin.as_ref().unwrap(), &["rev-parse", "main"])
+    }
+
+    #[cfg(unix)]
+    fn refuse_push(&self, reason: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = self.origin.as_ref().unwrap().join("hooks/pre-receive");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\necho attempt >> \"$0.attempts\"\ncat >&2 <<'REFUSAL'\n{reason}\nREFUSAL\nexit 1\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        hook.with_extension("attempts")
     }
 }
 
@@ -276,6 +291,91 @@ async fn git_authority_fetches_before_and_pushes_after_landing() {
 
     let status = repo.remote_status().await.unwrap();
     assert_eq!((status.ahead, status.behind), (0, 0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_push_keeps_landing_for_pr_mode_without_fetch_retries() {
+    for refusal in [
+        "error: GH006: Protected branch update failed for refs/heads/main.",
+        "error: GH013: Repository rule violations found for refs/heads/main.",
+        "This is a protected branch.",
+        "Changes must be made through a pull request.",
+    ] {
+        let (f, repo) = fixture(true).await;
+        let remote_tip = f.origin_main();
+        let attempts = f.refuse_push(refusal);
+        let landed = land_edit(&repo, "a", "a.txt", "a\n").await;
+        let error = landed.push_error.as_deref().unwrap();
+        assert!(error.contains("origin/main"), "{error}");
+        assert!(error.contains("only accepts pull requests"), "{error}");
+        assert!(error.contains("pons authority --land-via pr"), "{error}");
+        assert!(error.contains("pons publish"), "{error}");
+        assert!(error.contains(refusal), "{error}");
+        assert!(!error.contains("pons fetch"), "{error}");
+        assert!(landed.pushed_to.is_none() && landed.publish_pending);
+        assert_eq!(std::fs::read_to_string(&attempts).unwrap(), "attempt\n");
+        assert_eq!(f.origin_main(), remote_tip);
+        assert_eq!(git(&f.root, &["rev-parse", "main"]), landed.commit_id);
+
+        // Fetching changes nothing: the next push must still explain the
+        // protection, not send the user back into a fetch loop.
+        let fetched = repo.fetch().await.unwrap();
+        assert_eq!((fetched.status.ahead, fetched.status.behind), (1, 0));
+        let error = repo.push().await.unwrap_err().to_string();
+        assert!(error.contains("only accepts pull requests"), "{error}");
+        assert!(!error.contains("pons fetch"), "{error}");
+
+        repo.set_authority_with(None, None, Some(LandVia::Pr))
+            .await
+            .unwrap();
+        let pending = repo.publish_status(false).await.unwrap();
+        assert_eq!(pending.landings.len(), 1);
+        assert_eq!(pending.landings[0].change_id, landed.change_id);
+        assert_eq!(pending.landings[0].commit_id, landed.commit_id);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn other_remote_refusals_preserve_the_reason_without_fetch_advice() {
+    let (f, repo) = fixture(true).await;
+    // A hook's arbitrary prose must not be confused with Git's per-ref status.
+    let refusal = "custom policy rejected: non-fast-forward updates are forbidden";
+    let attempts = f.refuse_push(refusal);
+    let landed = land_edit(&repo, "a", "a.txt", "a\n").await;
+    let error = landed.push_error.unwrap();
+    assert!(error.contains(refusal), "{error}");
+    assert!(!error.contains("pons fetch"), "{error}");
+    assert!(!error.contains("pull requests"), "{error}");
+    assert_eq!(std::fs::read_to_string(attempts).unwrap(), "attempt\n");
+    assert_eq!(repo.fetch().await.unwrap().status.behind, 0);
+    assert!(
+        !repo
+            .push()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pons fetch")
+    );
+}
+
+#[tokio::test]
+async fn real_non_fast_forward_keeps_the_fetch_message() {
+    let (f, repo) = fixture(true).await;
+    repo.set_authority(Some(Authority::Local), None)
+        .await
+        .unwrap();
+    land_edit(&repo, "a", "a.txt", "a\n").await;
+    f.teammate_pushes("t.txt", "t\n");
+    let expected = "origin has commits Pons doesn't have yet, so the push was refused; run `pons fetch` to bring them in";
+    // The remote advanced after our last fetch. Git reports "fetch first"
+    // even though our cached remote status still says behind 0.
+    assert_eq!(repo.push().await.unwrap_err().to_string(), expected);
+    let fetched = repo.fetch().await.unwrap();
+    assert_eq!((fetched.status.ahead, fetched.status.behind), (1, 1));
+    // With the remote objects available Git reports "non-fast-forward".
+    assert_eq!(repo.push().await.unwrap_err().to_string(), expected);
 }
 
 #[tokio::test]
@@ -687,4 +787,177 @@ async fn adding_a_remote_makes_fetch_and_push_work() {
     let pushed = repo.push().await.unwrap();
     assert!(pushed.pushed);
     assert_eq!(git(&origin, &["rev-parse", "main"]), pushed.commit_id);
+}
+
+/// Re-author `rev` with git (same tree, parents and message, new author) the
+/// way `git commit-tree` does, and return the new commit.
+fn reauthor(root: &Path, rev: &str) -> String {
+    let tree = git(root, &["rev-parse", &format!("{rev}^{{tree}}")]);
+    let message = git(root, &["show", "-s", "--format=%B", rev]);
+    let mut args = vec![
+        "-c".to_owned(),
+        "user.name=Fixed".to_owned(),
+        "-c".to_owned(),
+        "user.email=fixed@example.com".to_owned(),
+        "commit-tree".to_owned(),
+        tree,
+        "-m".to_owned(),
+        message,
+    ];
+    for parent in git(root, &["rev-list", "--parents", "-n1", rev])
+        .split_whitespace()
+        .skip(1)
+    {
+        args.push("-p".to_owned());
+        args.push(parent.to_owned());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    git(root, &args)
+}
+
+/// #180: the trunk's tip is re-authored outside Pons (same tree and parent)
+/// and the branch moved to it. Pons follows: no duplicate commit, lanes and
+/// the main checkout move onto the new tip.
+async fn trunk_moved_outside_pons(detached: bool, kept_by_branch: bool) {
+    let (f, repo) = fixture(false).await;
+    std::fs::write(f.root.join("app.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    git(&f.root, &["commit", "--quiet", "-am", "add four"]);
+    let old = git(&f.root, &["rev-parse", "HEAD"]);
+    assert_eq!(repo.adopt().await.unwrap().trunk_commit_id, old);
+    let lane = repo.lane_new("work", "work", me()).await.unwrap();
+    std::fs::write(Path::new(&lane.lane.path).join("w.txt"), "w\n").unwrap();
+    // Unrecorded work in the main checkout rides along too.
+    std::fs::write(f.root.join("scratch.txt"), "scratch\n").unwrap();
+    if kept_by_branch {
+        git(&f.root, &["branch", "keep", &old]);
+    }
+
+    let new = reauthor(&f.root, &old);
+    assert_ne!(new, old);
+    if detached {
+        git(&f.root, &["checkout", "--quiet", "--detach"]);
+    }
+    git(&f.root, &["update-ref", "refs/heads/main", &new]);
+
+    let adopted = repo.adopt().await.unwrap();
+    assert!(adopted.pending.is_none(), "{adopted:?}");
+    assert!(!adopted.rebased, "nothing to carry over: {adopted:?}");
+    assert!(adopted.adopted.is_empty(), "{adopted:?}");
+    assert_eq!(adopted.trunk_commit_id, new);
+    assert_eq!(git(&f.root, &["rev-parse", "main"]), new, "no duplicate");
+    assert_eq!(git(&f.root, &["rev-parse", "HEAD"]), new, "HEAD follows");
+    // (jj shows files it tracks to git as added.)
+    let status = git(&f.root, &["status", "--porcelain"]);
+    assert!(
+        status.lines().count() == 1 && status.ends_with("scratch.txt"),
+        "the main checkout's own edits survive: {status}"
+    );
+    // The lane's working copy moved with it and is still usable.
+    let view = repo.lane("work").await.unwrap();
+    assert!(view.on_trunk_tip, "{view:?}");
+    assert_eq!(view.files.len(), 1, "only the lane's own file: {view:?}");
+    assert_eq!(
+        git(Path::new(&view.lane.path), &["rev-parse", "HEAD"]),
+        new,
+        "the lane sits on the new tip"
+    );
+    // Nothing more happens on later passes.
+    for _ in 0..2 {
+        let again = repo.adopt().await.unwrap();
+        assert!(again.adopted.is_empty() && !again.rebased, "{again:?}");
+        assert_eq!(git(&f.root, &["rev-parse", "main"]), new);
+    }
+    if kept_by_branch {
+        assert_eq!(
+            git(&f.root, &["rev-parse", "keep"]),
+            old,
+            "branch untouched"
+        );
+    }
+
+    // Landing the lane stacks only its own change.
+    let landed = repo.land("work").await.unwrap();
+    assert_eq!(parents(&f.root, &landed.commit_id), vec![new]);
+    assert_eq!(
+        git(&f.root, &["log", "--format=%s", "-3", "main"]),
+        "work\nadd four\ninitial"
+    );
+}
+
+#[tokio::test]
+async fn a_trunk_branch_moved_outside_pons_is_followed() {
+    trunk_moved_outside_pons(false, false).await;
+}
+
+#[tokio::test]
+async fn a_trunk_branch_moved_outside_pons_is_followed_from_a_detached_head() {
+    trunk_moved_outside_pons(true, false).await;
+}
+
+#[tokio::test]
+async fn a_moved_trunk_whose_old_tip_another_branch_keeps_is_followed() {
+    trunk_moved_outside_pons(true, true).await;
+}
+
+#[tokio::test]
+async fn git_commits_on_a_trunk_moved_outside_pons_are_carried_over() {
+    let (f, repo) = fixture(false).await;
+    std::fs::write(f.root.join("app.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    git(&f.root, &["commit", "--quiet", "-am", "add four"]);
+    let old = git(&f.root, &["rev-parse", "HEAD"]);
+    repo.adopt().await.unwrap();
+
+    // A new git commit on a detached HEAD in the main checkout, then the old
+    // tip is rewritten and the branch moved before Pons sees either.
+    git(&f.root, &["checkout", "--quiet", "--detach"]);
+    std::fs::write(f.root.join("five.txt"), "five\n").unwrap();
+    git(&f.root, &["add", "five.txt"]);
+    git(&f.root, &["commit", "--quiet", "-m", "add five"]);
+    let new = reauthor(&f.root, &old);
+    git(&f.root, &["update-ref", "refs/heads/main", &new]);
+    assert_ne!(
+        git(&f.root, &["rev-parse", "HEAD"]),
+        new,
+        "HEAD is detached"
+    );
+
+    let adopted = repo.adopt().await.unwrap();
+    assert!(adopted.pending.is_none(), "{adopted:?}");
+    assert_eq!(adopted.adopted.len(), 1, "only the new commit: {adopted:?}");
+    let main = git(&f.root, &["rev-parse", "main"]);
+    assert_eq!(parents(&f.root, &main), vec![new]);
+    assert_eq!(
+        git(&f.root, &["log", "--format=%s", "-3", "main"]),
+        "add five\nadd four\ninitial"
+    );
+}
+
+#[tokio::test]
+async fn a_trunk_rewritten_and_force_pushed_outside_pons_lands_without_a_duplicate() {
+    let (f, repo) = fixture(true).await;
+    let first = land_edit(&repo, "a", "a.txt", "a\n").await;
+    assert_eq!(f.origin_main(), first.commit_id);
+    let old = first.commit_id;
+    let lane = repo.lane_new("work", "work", me()).await.unwrap();
+    std::fs::write(Path::new(&lane.lane.path).join("w.txt"), "w\n").unwrap();
+
+    let new = reauthor(&f.root, &old);
+    git(&f.root, &["update-ref", "refs/heads/main", &new]);
+    // Pons notices before the force-push reaches the remote...
+    let adopted = repo.adopt().await.unwrap();
+    assert!(
+        adopted.adopted.is_empty() && !adopted.rebased,
+        "{adopted:?}"
+    );
+    assert_eq!(adopted.trunk_commit_id, new);
+    // ...and after it.
+    git(&f.root, &["push", "--quiet", "--force", "origin", "main"]);
+    let fetched = repo.fetch().await.unwrap();
+    assert_eq!(fetched.rebased, 0, "{fetched:?}");
+    assert_eq!(git(&f.root, &["rev-parse", "main"]), new);
+
+    let landed = repo.land("work").await.unwrap();
+    assert!(landed.push_error.is_none(), "{landed:?}");
+    assert_eq!(f.origin_main(), landed.commit_id);
+    assert_eq!(parents(&f.root, &landed.commit_id), vec![new]);
 }

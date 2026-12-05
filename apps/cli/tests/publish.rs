@@ -40,13 +40,15 @@ create)
 view)
   n="$1"
   state=$(cat "$dir/pr-$n.state" 2>/dev/null || echo OPEN)
+  # GitHub reports BLOCKED until the checks its branch rules require pass.
+  merge_state=BLOCKED
   case "$(cat "$dir/checks" 2>/dev/null || echo pass)" in
-    pass) rollup='[{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]' ;;
+    pass) rollup='[{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]'; merge_state=CLEAN ;;
     fail) rollup='[{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"CheckRun","name":"tests","status":"COMPLETED","conclusion":"FAILURE"}]' ;;
     *) rollup='[{"__typename":"CheckRun","name":"ci","status":"IN_PROGRESS","conclusion":""}]' ;;
   esac
   sha=$(git -C "$origin" rev-parse "$(cat "$dir/pr-$n.head")" 2>/dev/null || echo "")
-  printf '{"state":"%s","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","statusCheckRollup":%s,"url":"https://github.com/o/r/pull/%s","headRefOid":"%s"}\n' "$state" "$rollup" "$n" "$sha"
+  printf '{"state":"%s","mergeable":"MERGEABLE","mergeStateStatus":"%s","statusCheckRollup":%s,"url":"https://github.com/o/r/pull/%s","headRefOid":"%s"}\n' "$state" "$merge_state" "$rollup" "$n" "$sha"
   ;;
 merge)
   n="$1"; shift

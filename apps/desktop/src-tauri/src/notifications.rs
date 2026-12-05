@@ -1,5 +1,5 @@
 //! Desktop notifications (agent finished, checks failed, lane ready,
-//! approval needed, landed, queue failed).
+//! approval needed, landed, queue failed, trunk red).
 //!
 //! A background task runs `pons_api::NotifyWatcher` every few seconds (Pons
 //! has no push channel: agents, checks and queue runs live in other
@@ -63,6 +63,10 @@ fn quiet(n: &Notification) -> bool {
 pub struct Target {
     pub repo: String,
     pub lane: Option<String>,
+    /// The repo tab to open when it isn't about a lane (default: the
+    /// chat). A red trunk (#166) opens Activity, where the revert is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<&'static str>,
 }
 
 fn targets() -> &'static Mutex<HashMap<i32, Target>> {
@@ -89,6 +93,7 @@ pub fn show<R: Runtime>(app: &AppHandle<R>, n: &Notification) -> Result<(), Stri
             Target {
                 repo: n.repo.clone(),
                 lane: n.lane.clone(),
+                tab: (n.kind == pons_core::notify::NotifyKind::TrunkRed).then_some("activity"),
             },
         );
     }
@@ -135,6 +140,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
                 Target {
                     repo: String::new(),
                     lane: None,
+                    tab: None,
                 },
             ),
         }

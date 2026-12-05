@@ -680,7 +680,7 @@ pub(crate) fn tree_of(root: &Path, commit: &str) -> Result<String> {
     git_output(root, &["rev-parse", &format!("{commit}^{{tree}}")]).map(|s| s.trim().to_owned())
 }
 
-fn git_ok(dir: &Path, args: &[&str]) -> bool {
+pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> bool {
     Command::new("git")
         .args(args)
         .current_dir(dir)

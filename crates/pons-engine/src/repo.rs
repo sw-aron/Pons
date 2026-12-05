@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Context, Error, Result, io_err};
 use crate::fsmonitor::{FsMonitor, fsmonitor_paths, tree_key};
-use crate::settings::user_settings_for;
+use crate::settings::IdentityCache;
 
 /// New untracked files larger than this are left untracked (jj's default).
 const MAX_NEW_FILE_SIZE: u64 = 1 << 20;
@@ -46,9 +46,12 @@ pub struct PonsRepo {
     /// daemon has the repo open.
     pub(crate) config: std::cell::RefCell<RepoConfig>,
     pub(crate) meta: MetaStore,
-    /// Behind a RefCell so switching the repo's git account takes effect
-    /// while the daemon has the repo open.
+    /// Behind a RefCell so switching the repo's git account, or editing
+    /// its git config, takes effect while the daemon has the repo open.
+    /// Rebuilt by [`PonsRepo::refresh_identity`].
     pub(crate) settings: std::cell::RefCell<UserSettings>,
+    /// Who `settings` commits as, and the files that answer came from.
+    pub(crate) identity: std::cell::RefCell<IdentityCache>,
     /// The daemon's file watcher, when there is one: it lets snapshots look
     /// only at changed paths. See [`crate::fsmonitor`].
     pub(crate) fsmonitor: Option<Arc<dyn FsMonitor>>,
@@ -116,6 +119,10 @@ pub struct SyncOutcome {
     /// Conflicts were written into the working copy and need resolving.
     pub has_conflict: bool,
     pub trunk_commit_id: String,
+    /// Add-only files (`[merge] union`) where both sides' lines were kept
+    /// instead of conflicting (#197).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub union_merged: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,13 +140,17 @@ pub struct LandOutcome {
     /// Why pushing failed; the change is still landed locally.
     #[serde(default)]
     pub push_error: Option<String>,
-    /// PR mode: landed locally, waiting for `pons publish`.
+    /// Landed locally, waiting for `pons publish` (PR mode or a protected-branch refusal).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub publish_pending: bool,
     /// The issue the lane worked on: commented on, and closed unless the
     /// landing waits on a pull request (`pons issue sync` sends both).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<pons_core::issues::IssueRef>,
+    /// Add-only files (`[merge] union`) where both sides' lines were kept
+    /// instead of conflicting (#197).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub union_merged: Vec<String>,
 }
 
 impl PonsRepo {
@@ -165,7 +176,8 @@ impl PonsRepo {
             )));
         }
 
-        let settings = user_settings_for(None)?;
+        let identity = IdentityCache::resolve(&root, None);
+        let settings = identity.user_settings()?;
         let (mut workspace, repo) =
             Workspace::init_external_git(&settings, &root, WorkspaceName::DEFAULT, &git_dir)
                 .await
@@ -247,6 +259,7 @@ impl PonsRepo {
             config: config.into(),
             meta,
             settings: settings.into(),
+            identity: identity.into(),
             fsmonitor: None,
         };
         // `reset` above records the files without stat data, so the first
@@ -267,12 +280,14 @@ impl PonsRepo {
         let pons_dir = root.join(PONS_DIR);
         let config = RepoConfig::load(&pons_dir.join("config.toml"))?;
         let meta = MetaStore::open(&pons_dir.join("pons.db"))?;
-        let settings = user_settings_for(config.account.as_deref())?;
+        let identity = IdentityCache::resolve(&root, config.account.as_deref());
+        let settings = identity.user_settings()?;
         Ok(Self {
             root,
             config: config.into(),
             meta,
             settings: settings.into(),
+            identity: identity.into(),
             fsmonitor: None,
         })
     }
@@ -285,6 +300,31 @@ impl PonsRepo {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Re-read the commit identity when the account store or a git config
+    /// file it came from changed since it was last read (`force`: always),
+    /// and rebuild jj's settings if it is different now. Every workspace
+    /// load runs this, so an edited `~/.gitconfig` or `git config user.email`
+    /// in the repo applies to the next operation without restarting ponsd
+    /// (#179).
+    pub(crate) fn refresh_identity(&self, force: bool) -> Result<()> {
+        if !force && self.identity.borrow().is_current() {
+            return Ok(());
+        }
+        let fresh = IdentityCache::resolve(&self.root, self.config.borrow().account.as_deref());
+        if fresh.identity != self.identity.borrow().identity {
+            *self.settings.borrow_mut() = fresh.user_settings()?;
+        }
+        *self.identity.borrow_mut() = fresh;
+        Ok(())
+    }
+
+    /// Who this repo's commits are authored and committed as right now,
+    /// and where that comes from.
+    pub fn commit_identity(&self) -> Result<pons_core::accounts::CommitIdentity> {
+        self.refresh_identity(false)?;
+        Ok(self.identity.borrow().identity.clone())
     }
 
     /// A copy of the current repo config.
@@ -742,6 +782,9 @@ impl PonsRepo {
                         }
                     }
                     Err(e) => {
+                        if matches!(e, Error::PushProtected { .. }) {
+                            outcome.publish_pending = true;
+                        }
                         outcome.push_error = Some(e.to_string());
                         break;
                     }
@@ -805,6 +848,8 @@ impl PonsRepo {
                 .await
                 .ctx("rebasing descendants")?;
         }
+        // Add-only files keep both sides instead of conflicting.
+        let (commit, union_merged) = self.union_rewrite(&mut tx, commit, &trunk).await?;
         if commit.tree().has_conflict() {
             // Keep the rebase so the lane can resolve the conflicts in place.
             git::reset_head(
@@ -924,6 +969,7 @@ impl PonsRepo {
             push_error: None,
             publish_pending: false,
             issue: None,
+            union_merged,
         })
     }
 
@@ -1050,6 +1096,7 @@ impl PonsRepo {
                 moved: false,
                 has_conflict: wc_commit.tree().has_conflict(),
                 trunk_commit_id: trunk.id().hex(),
+                union_merged: Vec::new(),
             });
         }
         let mut tx = repo.start_transaction();
@@ -1060,6 +1107,8 @@ impl PonsRepo {
             .rebase_descendants()
             .await
             .ctx("rebasing descendants")?;
+        // Add-only files keep both sides instead of conflicting.
+        let (rebased, union_merged) = self.union_rewrite(&mut tx, rebased, &trunk).await?;
         git::reset_head(tx.repo_mut(), &ws_name, &path, (Some(&wc_commit), &rebased))
             .await
             .ctx("setting git HEAD")?;
@@ -1078,6 +1127,7 @@ impl PonsRepo {
             moved: true,
             has_conflict: rebased.tree().has_conflict(),
             trunk_commit_id: trunk.id().hex(),
+            union_merged,
         })
     }
 
@@ -1161,6 +1211,7 @@ impl PonsRepo {
     }
 
     pub(crate) fn load_workspace(&self, path: &Path) -> Result<Workspace> {
+        self.refresh_identity(false)?;
         let loader = DefaultWorkspaceLoaderFactory
             .create(path)
             .ctx("finding workspace")?;

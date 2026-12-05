@@ -933,6 +933,13 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return { repo: REPO, lane: args.lane, items: [], paused: null, current: agents.find((r) => r.lane === args.lane) ?? null };
     case "whoami":
       return "human:you";
+    case "trunk_status":
+      return {
+        repo: args.repo, remote: "you/demo", trunk: "main", watching: false, head: null, health: "green",
+        failed_checks: [], last_green: null, alert: null, proposals: [], checked_at: null, error: null, new_alert: false,
+      };
+    case "trunk_revert":
+      throw "The browser preview can't revert trunk.";
     case "land_tested": {
       await sleep(1200);
       const test = { lane: args.lane, commit_id: "6007ef09", config_source: "trunk", results: review(String(args.lane)).checks, passed: true };
@@ -1189,6 +1196,8 @@ const notifySettings: NotifyKindSetting[] = [
   { kind: "task_status", enabled: true, description: "A task's status changed (done, failed, ready for its next step, landed)" },
   { kind: "chat_reply", enabled: true, description: "The main chat replied (phone pushes)" },
   { kind: "chat_approval", enabled: true, description: "The chat or an agent asks you to allow something (phone pushes)" },
+  { kind: "trunk_red", enabled: true, description: "CI failed on trunk after a merge (here or on a paired machine)" },
+  { kind: "lanes_overlap", enabled: true, description: "Two lanes change the same lines (whichever lands second will conflict)" },
 ];
 
 let simulatedUpdate: UpdateInfo | null = null;

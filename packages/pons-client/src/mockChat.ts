@@ -33,6 +33,7 @@ type Extras = Pick<
   | "chatStatus"
   | "chatSend"
   | "chatUnsend"
+  | "chatAttachment"
   | "chatStop"
   | "chatReset"
   | "chatEnd"
@@ -96,6 +97,8 @@ interface ChatState {
   /** `!` commands (#147): a few lines of output each, then exit 0. */
   shells: Map<number, { command: ShellCommand; output: string; timer: ReturnType<typeof setTimeout> | null }>;
   mode: ApprovalMode | null;
+  /** Bytes sent with each message (#199), by message id. */
+  files: Map<number, { name: string; mime: string; data: string }[]>;
 }
 
 const DEFAULT_NOTIFY: NotifyKindSetting[] = [
@@ -108,6 +111,8 @@ const DEFAULT_NOTIFY: NotifyKindSetting[] = [
   { kind: "task_status", enabled: true, description: "A task's status changed (done, failed, ready for its next step, landed)" },
   { kind: "chat_reply", enabled: true, description: "The main chat replied (phone pushes)" },
   { kind: "chat_approval", enabled: true, description: "The chat or an agent asks you to allow something (phone pushes)" },
+  { kind: "trunk_red", enabled: true, description: "CI failed on trunk after a merge (here or on a paired machine)" },
+  { kind: "lanes_overlap", enabled: true, description: "Two lanes change the same lines (whichever lands second will conflict)" },
 ];
 
 export function createMockChats(ctx: Ctx): Extras {
@@ -142,7 +147,7 @@ export function createMockChats(ctx: Ctx): Extras {
     if (c) return c;
     c = { entries: [], seq: 0, turn: 0, running: null, queue: [], approvals: [], session: 2, sessions: [], cost: 0.84,
       background: [{ id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 }],
-      shells: new Map(), mode: null };
+      shells: new Map(), mode: null, files: new Map() };
     const t = Date.now() - 3600_000;
     const name = repo.split("/").pop();
     c.sessions.push({
@@ -384,6 +389,7 @@ export function createMockChats(ctx: Ctx): Extras {
         size: Math.floor((f.data.length * 3) / 4),
       }));
       const e = add(c, { kind: "user", text, from: "human:you", ...(attachments.length ? { attachments } : {}) });
+      if (files.length) c.files.set(e.seq, files.map((f, i) => ({ name: attachments[i].name, mime: attachments[i].mime, data: f.data })));
       // Mid-turn it waits for the turn's next step (L103).
       c.queue.push({
         id: e.seq, text, from: "human:you", source: "user", at: Date.now(),
@@ -402,6 +408,15 @@ export function createMockChats(ctx: Ctx): Extras {
       const [message] = c.queue.splice(i, 1);
       add(c, { kind: "message_unsent", id, by: "human:you" });
       return { id, message: { ...message }, status: status(repo) };
+    },
+    async chatAttachment(repo, message, index, opts = {}) {
+      await delay(60);
+      const f = chat(repo).files.get(message)?.[index];
+      if (!f) throw new Error(`message ${message} has no attachment ${index}`);
+      if (!opts.full && !f.mime.startsWith("image/")) throw new Error(`${f.name} isn't an image (${f.mime}); ask for the full file instead`);
+      // The mock doesn't resize: the stored bytes stand in for the thumbnail.
+      const size = Math.floor((f.data.length * 3) / 4);
+      return { message, index, name: f.name, mime: f.mime, stored_mime: f.mime, size, full: true, data: f.data };
     },
     async chatStop(repo, clearQueue = false, background = false) {
       await delay(120);

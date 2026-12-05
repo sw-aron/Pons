@@ -59,6 +59,8 @@ test("a tapped push opens the right screen", () => {
   assert.deepEqual(pushTarget({ kind: "approval_needed", repo: "/r", lane: "x" }), { screen: "inbox" });
   assert.deepEqual(pushTarget({ kind: "landed", repo: "/r", lane: "x" }), { screen: "lane", repo: "/r", lane: "x" });
   assert.deepEqual(pushTarget({ kind: "agent_finished", repo: "/r", lane: null }), { screen: "project", repo: "/r" });
+  assert.deepEqual(pushTarget({ kind: "trunk_red", repo: "/r", lane: null }), { screen: "chat", repo: "/r" });
+  assert.deepEqual(pushTarget({ kind: "trunk_red", repo: "" }), { screen: "inbox" });
   assert.equal(pushTarget(null), null);
   assert.equal(pushTarget({ kind: "landed" }), null);
 });
