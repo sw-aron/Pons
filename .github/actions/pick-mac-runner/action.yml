@@ -2,7 +2,9 @@ name: Pick a macOS runner
 description: >
   Chooses where a macOS job runs, in this order: the Mac Studio (label
   pons-mac), then the Mac mini (label pons-mac-mini), then GitHub's hosted
-  macos-latest. See docs/areas/ci.md.
+  macos-latest. With `signing`, the Studio is skipped: its runners are
+  LaunchDaemons without a login session, where macOS treats no code-signing
+  identity as valid. See docs/areas/ci.md.
 
 inputs:
   token:
@@ -11,6 +13,12 @@ inputs:
       Administration: read-only; the PONS_RUNNERS_TOKEN secret). Without it
       the job goes to the Studio label, as before.
     required: false
+  signing:
+    description: >
+      "true" for a job that code-signs: the Mac mini (a runner in the owner's
+      login session) if it's online, else GitHub-hosted; never the Studio.
+    required: false
+    default: "false"
 
 outputs:
   runs-on:
@@ -28,6 +36,7 @@ runs:
         ACTOR: ${{ github.actor }}
         EVENT: ${{ github.event_name }}
         HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        SIGNING: ${{ inputs.signing }}
       run: |
         studio='["self-hosted","pons-mac"]'
         mini='["self-hosted","pons-mac-mini"]'
@@ -42,10 +51,12 @@ runs:
         if [ "$EVENT" = pull_request ] && [ "$HEAD_REPO" != "$REPO" ]; then pick "$hosted" "fork pull request"; fi
 
         if [ -z "$TOKEN" ]; then
+          [ "$SIGNING" = true ] && pick "$hosted" "signing, and runner status is unknown (no PONS_RUNNERS_TOKEN)"
           pick "$studio" "no PONS_RUNNERS_TOKEN, so runner status is unknown"
         fi
         if ! runners=$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/actions/runners?per_page=100" 2>&1); then
           echo "::warning::couldn't list runners: $runners"
+          [ "$SIGNING" = true ] && pick "$hosted" "signing, and the runner list is unavailable"
           pick "$studio" "runner list unavailable"
         fi
         # count <label> <only idle: true|false>: online runners with that label
@@ -53,6 +64,11 @@ runs:
           jq --arg l "$1" --argjson idle "$2" \
             '[.runners[] | select(.status == "online" and ($idle | not or .busy == false) and any(.labels[]; .name == $l))] | length' <<<"$runners"
         }
+        # Code signing needs a login session: the mini, else GitHub-hosted.
+        if [ "$SIGNING" = true ]; then
+          [ "$(count pons-mac-mini false)" -gt 0 ] && pick "$mini" "signing: the mini (Studio runners have no login session)"
+          pick "$hosted" "signing, and the mini is offline"
+        fi
         [ "$(count pons-mac true)" -gt 0 ] && pick "$studio" "Studio idle"
         [ "$(count pons-mac-mini true)" -gt 0 ] && pick "$mini" "Studio busy or offline, mini idle"
         [ "$(count pons-mac false)" -gt 0 ] && pick "$studio" "all busy; queued for the Studio"

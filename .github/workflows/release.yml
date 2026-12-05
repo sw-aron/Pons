@@ -166,6 +166,8 @@ jobs:
         uses: ./.github/actions/pick-mac-runner
         with:
           token: ${{ secrets.PONS_RUNNERS_TOKEN }}
+          # The build signs: not on the Studio (see the action).
+          signing: "true"
 
   # The full suite, in parallel with the build; publish waits for both.
   test:

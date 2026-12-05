@@ -55,6 +55,14 @@ token, repo `sw-aron/Pons`, **Administration: read-only**; `GITHUB_TOKEN`
 can't list runners; set up 2026-12-04). Without it, every macOS job goes to
 the Studio label.
 
+**Signed builds skip the Studio** (`signing: "true"`, used by the release's
+`macos` job). The Studio's runners are LaunchDaemons with no login session,
+and there macOS treats no code-signing identity as valid ("1 found, 0 valid",
+then `codesign`: "no identity found"), even with the full chain installed.
+Signed builds go to the **Mac mini** (its runner runs in the owner's login
+session) if it's online, idle or busy, else to **GitHub-hosted**
+`macos-latest`. Tests still prefer the Studio.
+
 ## Machines
 
 | Machine | Runners | Label | Runs as | Service |
