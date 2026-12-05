@@ -111,6 +111,9 @@ case "${1:-}" in
       exit 1
     fi
     sha1="$(awk '{print $2}' <<<"$line")"
+    # Diagnostics without the identity: how many identities macOS trusts for
+    # signing here (0 means the chain doesn't verify on this machine).
+    echo "Signing identities in the temporary keychain: $(grep -c ')' <<<"$identities" || true) found, $(security find-identity -v -p codesigning "$keychain" | grep -c ')' || true) valid"
     # Tauri logs the resolved identity; mask the derived hash as well as the
     # original GitHub secret (which may have been the certificate's name).
     echo "::add-mask::$sha1"

@@ -50,7 +50,12 @@ identifier() { # identifier <binary name>
 
 sign() { # sign <file> <binary name>
   [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || return 0
-  local args=(--force --sign "$APPLE_SIGNING_IDENTITY" --identifier "$(identifier "$2")" --options runtime)
+  # Sign by the certificate's SHA-1 when the import step found it: a name only
+  # resolves through macOS's identity lookup, which says "no identity found"
+  # on a runner without a login session (the Studio's) even though the
+  # identity is in PONS_KEYCHAIN. The SHA-1 names it exactly.
+  local who="${PONS_SIGNING_SHA1:-$APPLE_SIGNING_IDENTITY}"
+  local args=(--force --sign "$who" --identifier "$(identifier "$2")" --options runtime)
   [ -n "${PONS_KEYCHAIN:-}" ] && args+=(--keychain "$PONS_KEYCHAIN")
   codesign "${args[@]}" "$1"
   codesign --verify --strict "$1"
