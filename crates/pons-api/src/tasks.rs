@@ -45,6 +45,7 @@
 //! change sets, everything here runs in the caller's process; each repo
 //! request goes through [`dispatch`].
 
+use crate::titles::short_intent;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -954,7 +955,7 @@ pub async fn task_new(repo: &Path, options: &TaskNewOptions) -> Result<TaskView,
                 &root,
                 Request::LaneNew {
                     name: lane.clone(),
-                    intent: goal.to_owned(),
+                    intent: short_intent(goal),
                     actor: actor.clone(),
                     thread: pons_core::thread_from_env(),
                     scope: options.scope.clone(),
@@ -1189,7 +1190,7 @@ async fn start_attempt(
         root,
         Request::LaneDescribe {
             lane: lane.to_owned(),
-            intent: task.goal.clone(),
+            intent: short_intent(&task.goal),
         },
     )
     .await;
@@ -1795,7 +1796,7 @@ pub async fn task_step(
                 &root,
                 Request::LaneNew {
                     name: name.clone(),
-                    intent: task.goal.clone(),
+                    intent: short_intent(&task.goal),
                     actor: actor.clone(),
                     thread: pons_core::thread_from_env(),
                     scope: task.scope.clone(),

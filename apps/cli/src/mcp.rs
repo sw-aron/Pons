@@ -951,7 +951,8 @@ pub struct SecretRunArgs {
 pub struct AgentStartArgs {
     /// Name for the new lane the agent works in.
     pub lane: String,
-    /// What the agent should do; also the lane's intent. May be omitted with `issue`.
+    /// What the agent should do. The lane's intent is the task, or for a long or multi-line
+    /// one its first sentence. May be omitted with `issue`.
     pub task: Option<String>,
     /// Work on this issue ("42", "#42" or "L3"): the agent's prompt gets its title and body,
     /// and the lane is linked to it.

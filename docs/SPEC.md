@@ -281,6 +281,13 @@ that already has its own pull request (`pons set land` opens those), and a
 pull request's batch is fixed once opened: landings that queue up meanwhile
 go in the next one.
 
+**Titles are short (L114).** GitHub refuses a title over 256 characters, and
+an intent can be an agent's whole task. A pull request title (a batch's too)
+and the squash subject, number included, are the intent's first line cut
+after the last whole word that fits in 200 characters, with "…"; a single
+longer word is cut hard. A cut first line is kept whole at the top of the
+body, and the landing's commit message is unchanged.
+
 1. Fetch. Take the next unit U: the leading landings recorded with the same
    pull request as the oldest one, else up to `--batch` leading landings
    that have none.
@@ -1679,6 +1686,12 @@ again or splitting anew; `retry` is for workers. A sub-task retried after
 its parent's combined lane exists isn't recombined automatically.
 
 ## Agent runs and cost (M5)
+
+A task that is one line of at most 200 characters is the lane's intent as
+written. A longer or multi-line one gives the first sentence of its first
+line, cut the same way as a pull request title (L114); the run's `task` is
+the same short form, and the agent's prompt still has the whole task. Task
+lanes (workers, `--lane`, combined) shorten their goal the same way.
 
 `pons agent start` creates a lane and starts the agent in it; auto-fix starts
 one in an existing lane. Both go through one spawn path. Claude Code runs as

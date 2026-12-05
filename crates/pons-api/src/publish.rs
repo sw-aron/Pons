@@ -21,6 +21,7 @@ use pons_engine::{BranchPush, PrRecord, PublishState, PublishStatus, Unpublished
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::titles::{MAX_TITLE, short_title};
 use crate::{Request, decode, dispatch};
 
 /// How `publish` runs.
@@ -446,7 +447,7 @@ async fn step(
         }
         Checks::Passed => {
             let (title, body) = unit_text(unit);
-            let subject = format!("{title} (#{})", pr.number);
+            let subject = squash_subject(&title, pr.number);
             match gh_merge(&status.root, pr.number, &subject, &body, &pr.head_commit).await {
                 Ok(()) => {
                     pr.state = PublishState::Merged;
@@ -603,6 +604,13 @@ async fn forget(repo: &Path, landing: &UnpublishedLanding) -> Result<(), String>
     .map(|_| ())
 }
 
+/// The squash commit's subject: the title and the pull request's number,
+/// together no longer than a title may be.
+fn squash_subject(title: &str, number: u64) -> String {
+    let suffix = format!(" (#{number})");
+    format!("{}{suffix}", short_title(title, MAX_TITLE - suffix.len()))
+}
+
 /// A pull request's title and body: [`pr_text`] for one landing; for a
 /// batch, a list of its landings, then each landing's own text with its
 /// trailers, so the squash commit carries every `Pons-Change` (#165).
@@ -616,7 +624,11 @@ pub fn unit_text(unit: &[UnpublishedLanding]) -> (String, String) {
     let title = if joined.chars().count() <= 100 {
         joined
     } else {
-        format!("{} and {} more", titles[0], titles.len() - 1)
+        let suffix = format!(" and {} more", titles.len() - 1);
+        format!(
+            "{}{suffix}",
+            short_title(titles[0], MAX_TITLE - suffix.len())
+        )
     };
     let mut body = format!(
         "{} landings, published together:\n\n{}",
@@ -640,19 +652,26 @@ pub fn unit_text(unit: &[UnpublishedLanding]) -> (String, String) {
 
 /// The pull request's title and body: the landing's message, whose last
 /// paragraph is the Pons trailers. The squash commit gets the same body, so
-/// provenance survives the merge.
+/// provenance survives the merge. A first line too long for a title is cut
+/// there and kept whole at the top of the body (L114).
 pub fn pr_text(landing: &UnpublishedLanding) -> (String, String) {
     let message = landing.message.trim();
     let (title, rest) = match message.split_once('\n') {
         Some((title, rest)) => (title.trim().to_owned(), rest.trim().to_owned()),
         None => (message.to_owned(), String::new()),
     };
-    let title = if title.is_empty() {
-        format!("Changes from lane {}", landing.lane)
+    let (title, mut body) = if title.is_empty() {
+        (format!("Changes from lane {}", landing.lane), rest)
     } else {
-        title
+        let short = short_title(&title, MAX_TITLE);
+        if short == title {
+            (title, rest)
+        } else if rest.is_empty() {
+            (short, title)
+        } else {
+            (short, format!("{title}\n\n{rest}"))
+        }
     };
-    let mut body = rest;
     // Change sets (`pons set land`): link the other repos' pull requests.
     if let Some(section) = crate::sets::pr_set_section(message, &landing.change_id) {
         body = before_trailers(&body, &section);
@@ -1165,6 +1184,28 @@ mod tests {
             body,
             "More detail.\n\nPons-Change: abc\nPons-Lane: l\nPons-Actor: agent:claude"
         );
+    }
+
+    #[test]
+    fn a_long_intent_is_cut_in_the_title_and_whole_in_the_body() {
+        let intent = format!("{}end", "word ".repeat(100));
+        let trailers = "Pons-Change: abc\nPons-Lane: l";
+        let l = landing(&format!("{intent}\n\n{trailers}"));
+        let (title, body) = pr_text(&l);
+        assert!(title.chars().count() <= MAX_TITLE);
+        assert!(title.ends_with("word…"));
+        assert_eq!(body, format!("{intent}\n\n{trailers}"));
+        assert_eq!(pr_text(&landing(&intent)).1, intent);
+
+        let subject = squash_subject(&title, 1234);
+        assert!(subject.chars().count() <= MAX_TITLE);
+        assert!(subject.ends_with("word… (#1234)"));
+        assert_eq!(squash_subject("Add login", 7), "Add login (#7)");
+
+        let (batch, body) = unit_text(&[l, queued("b", None)]);
+        assert!(batch.chars().count() <= MAX_TITLE);
+        assert!(batch.ends_with("word… and 1 more"));
+        assert!(body.contains(&intent));
     }
 
     #[test]

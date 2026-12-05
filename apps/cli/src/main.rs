@@ -1264,7 +1264,8 @@ enum AgentCommand {
     Start {
         /// Name for the new lane.
         lane: String,
-        /// What the agent should do. Also becomes the lane's intent.
+        /// What the agent should do. Also the lane's intent (a long or multi-line
+        /// task: its first sentence).
         #[arg(short, long, required_unless_present = "issue")]
         task: Option<String>,
         /// Work on this issue (`42`, `#42` or `L3`): the agent gets its title

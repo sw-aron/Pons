@@ -38,6 +38,7 @@ mod secrets;
 pub mod service;
 mod sets;
 mod tasks;
+mod titles;
 pub mod trunk;
 
 use std::path::{Path, PathBuf};
