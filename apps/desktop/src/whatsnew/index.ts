@@ -22,6 +22,40 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.8",
+    date: "2026-12-05",
+    items: [
+      {
+        title: "Signed, so permissions stick",
+        text: "Pons and its background service are now properly code-signed. macOS asks for access to your Documents folder once more, then remembers your answer, including through later updates.",
+      },
+      {
+        title: "Batch publishing",
+        text: "Several landings waiting to publish now go to GitHub as one pull request with one CI run. Publishing also waits for every required check before it merges, and pull requests are opened as the project's git account.",
+      },
+      {
+        title: "Know when main goes red",
+        text: "After a merge, Pons watches main's CI. If it fails, every connected device gets a notification naming the failed checks and the likely change, with a Revert you can start from Activity › Landed.",
+      },
+      {
+        title: "Fewer conflicts",
+        text: "Files that only gain entries can merge both sides automatically, Pons warns when two lanes edit the same lines, and a conflict can be handed to an agent that knows what both changes were for.",
+      },
+      {
+        title: "Photos on your phone",
+        text: "Photos in the chat show on your phone too, and Edit brings them back for any message.",
+      },
+      {
+        title: "Tidier menus and code blocks",
+        text: "Submenus open to the side as you hover, like the rest of macOS. Code blocks in the chat have a header with Copy, Run here and Open in Terminal, so the buttons no longer cover the code.",
+      },
+      {
+        title: "Under the hood",
+        text: "Commits use the identity git would use in each project and pick up changes without a restart. A branch moved outside Pons is followed instead of getting a duplicate commit, and a push refused by a protected branch now says to publish through pull requests.",
+      },
+    ],
+  },
+  {
     version: "0.2.7",
     date: "2026-12-04",
     items: [
