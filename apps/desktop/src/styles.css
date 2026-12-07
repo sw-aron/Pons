@@ -165,6 +165,9 @@ body.dragging-repo, body.dragging-repo * { cursor: grabbing !important; user-sel
 .task-status { font-size: 11px; line-height: 15px; color: var(--text-3); }
 .task-status.strong { color: var(--text); }
 .task-row .meta { line-height: 18px; }
+/* The fold for finished lanes and tasks, under the active ones. */
+.inactive-row { font-size: 12px; }
+.inactive-row:focus-visible { outline: 2px solid var(--acc-border); outline-offset: -2px; }
 .side-bottom {
   padding: 8px;
   display: flex;

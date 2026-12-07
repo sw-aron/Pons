@@ -179,8 +179,13 @@ function taskLane(name: string, intent: string, actor: typeof claude, ago: numbe
     has_conflict: false, on_trunk_tip: true, scope: null, note: null, issue: null,
   };
 }
+const landedLane = (name: string): LaneView => ({ ...taskLane(name, "", claude, 90000, []), status: "landed" });
 const TASK_LANES = new Set<string>();
 lanes.push(
+  // Landed with nothing new: under "Inactive" in the sidebar.
+  landedLane("login-copy"), landedLane("greeting"), landedLane("release-notes"),
+  // Landed, then changed again: stays visible.
+  { ...landedLane("footer-links"), files: [{ path: "web/footer.tsx", kind: "modified" }] },
   taskLane("logout-race", "Close the logout race in session.ts", claude, 1500, ["src/auth/session.ts"]),
   taskLane("logout-race-b", "Close the logout race in session.ts", codex, 400, ["src/auth/session.ts"]),
   taskLane("refund-api", "Refund API", claude, 3600, []),
@@ -513,6 +518,8 @@ const agents: AgentRun[] = [
   { repo: REPO, lane: "auth-refresh", lane_path: lanes[0].path, agent: "claude", model: "claude-opus-5-5",
     task: "Fix the token refresh race when two tabs refresh at once", pid: 4100, log: "", started_at: now - 1800,
     running: false, exit_code: 0 },
+  { repo: REPO, lane: "greeting", lane_path: "/Users/you/.pons/lanes/demo/greeting", agent: "claude", model: "claude-opus-5-5",
+    task: "Add a greeting line", pid: 4000, log: "", started_at: now - 90000, running: false, exit_code: 0, change_id: "lskznypqrlns" },
 ];
 
 const assets: Asset[] = [

@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { ChatIcon, FoldIcon, PlusIcon } from "./icons";
-import { api, GENERAL_CHAT, inTauri, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
+import { api, GENERAL_CHAT, inTauri, type AgentQueue, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
@@ -18,8 +18,9 @@ import { UpdateToast } from "./updates";
 import { DaemonBanner } from "./cliTools";
 import { useNotificationClicks } from "./notifications";
 import { ContextMenuHost, openContextMenu } from "./contextMenu";
-import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, repoMenu, useCollapsed } from "./menus";
+import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, inactiveKey, repoMenu, useCollapsed } from "./menus";
 import { LaneRow, TaskRows, taskLanes } from "./sidebarTasks";
+import { inactiveRows } from "./sidebarInactive";
 import { exitLabel, openDeployEditor, queueExit } from "./views/QueueExit";
 import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
 import { sortByOrder, useRepoDrag, useRepoOrder, type DropTarget } from "./repoOrder";
@@ -117,6 +118,7 @@ export function App() {
               collapsed={collapsed}
               repos={repoPaths}
               agents={(agents.data ?? []).filter((a) => a.repo === repo.path).sort((a, b) => b.started_at - a.started_at)}
+              agentsKnown={agents.data !== null && !agents.error}
               query={query.trim()}
               onRemoved={() => void repos.reload()}
               onChanged={() => void repos.reload()}
@@ -213,6 +215,8 @@ function RepoGroup(props: {
   repos: string[];
   /** This repo's agent runs, newest first per lane. */
   agents: AgentRun[];
+  /** Agents have been listed, so a lane missing from `agents` has none. */
+  agentsKnown: boolean;
   onRemoved: () => void;
   /** The repo's listing changed (e.g. its git account). */
   onChanged: () => void;
@@ -278,13 +282,28 @@ function RepoGroup(props: {
       },
     }));
   };
-  const lanes = usePoll(() => api.lanes(repo.path), [repo.path], 4000);
+  const inactiveId = useId();
   const tasks = usePoll(() => api.taskTree(repo.path), [repo.path], 4000);
+  // The lanes, with what else decides whether one is inactive. Those extras
+  // failing must not hide the lanes: null means "not known".
+  const lanes = usePoll(async () => {
+    const [list, landingQueue] = await Promise.all([
+      api.lanes(repo.path),
+      api.queue(repo.path).catch(() => null),
+    ]);
+    // Only for lanes that could be inactive: asking also moves a queue along.
+    const finished = taskLanes((tasks.data ?? []).filter((t) => t.status === "done" || t.status === "landed"));
+    const agentQueues: Record<string, AgentQueue | null> = {};
+    await Promise.all(list
+      .filter((l) => l.files.length === 0 && !l.has_conflict && (l.status === "landed" || finished.has(l.name)))
+      .map(async (l) => { agentQueues[l.name] = await api.agentQueue(repo.path, l.name).catch(() => null); }));
+    return { list, landingQueue, agentQueues };
+  }, [repo.path], 4000);
   const chat = usePoll(() => api.chatStatus(repo.path), [repo.path], 5000);
   // The project row is the main chat (#81); it stays lit on the project's other tabs.
   const here = route?.kind === "repo" && route.repo === repo.path;
   const inTasks = taskLanes(tasks.data ?? []);
-  const allOpen = (lanes.data ?? []).filter((l: Lane) => l.status !== "abandoned" && !inTasks.has(l.name));
+  const allOpen = (lanes.data?.list ?? []).filter((l: Lane) => l.status !== "abandoned" && !inTasks.has(l.name));
   const repoHit = !query || matchesSearch(`${label} ${repo.name}`, query);
   const taskQuery = repoHit ? "" : query;
   const open = repoHit ? allOpen : allOpen.filter((l) => matchesSearch(`${l.intent} ${l.name}`, query));
@@ -294,6 +313,31 @@ function RepoGroup(props: {
   if (!repoHit && !taskHit && open.length === 0) return null;
   const collapsed = !query && !!props.collapsed[repo.path];
   const latestRun = (lane: string) => props.agents.find((a) => a.lane === lane);
+  // Inactive rows fold under "Inactive · N". A search looks through all of them.
+  const showInactive = !!props.collapsed[inactiveKey(repo.path)];
+  const inactive = inactiveRows({
+    lanes: lanes.error || tasks.error ? null : lanes.data?.list ?? null,
+    tasks: tasks.data ?? [],
+    runs: props.agentsKnown ? props.agents : null,
+    agentQueues: lanes.data?.agentQueues ?? {},
+    landingQueue: lanes.data?.landingQueue ?? null,
+    approvals: chat.data && !chat.error ? chat.data.approvals ?? [] : null,
+    openLane: route?.kind === "lane" && route.repo === repo.path ? route.lane : null,
+  });
+  const rows = (wantInactive: boolean) => {
+    const pick = (isInactive: boolean) => !!query || isInactive === wantInactive;
+    return (
+      <>
+        <TaskRows repo={repo.path} tasks={(tasks.data ?? []).filter((t) => pick(inactive.tasks.has(t.id)))} route={route} go={go}
+          collapsed={props.collapsed} query={taskQuery} runOf={latestRun} />
+        {open.filter((l) => pick(inactive.lanes.has(l.name))).map((lane) => (
+          <LaneRow key={lane.name} repo={repo.path} lane={lane} run={latestRun(lane.name)} route={route} go={go}
+            remove={() => void removeLane(lane.name)} />
+        ))}
+      </>
+    );
+  };
+  const inactiveCount = query ? 0 : inactive.tasks.size + open.filter((l) => inactive.lanes.has(l.name)).length;
   const nothing = lanes.data && tasks.data && !query && open.length === 0 && tasks.data.length === 0;
   return (
     <div style={{ marginBottom: 6 }} data-repo-path={repo.path}
@@ -342,11 +386,20 @@ function RepoGroup(props: {
         <div data-tour={first ? "lanes" : undefined}>
           {lanes.error && <div className="side-sub faint ellipsis" title={lanes.error}>Can't open: {lanes.error}</div>}
           {tasks.error && <div className="side-sub faint ellipsis" title={tasks.error}>Tasks: {tasks.error}</div>}
-          <TaskRows repo={repo.path} tasks={tasks.data ?? []} route={route} go={go} collapsed={props.collapsed} query={taskQuery} runOf={latestRun} />
-          {open.map((lane) => (
-            <LaneRow key={lane.name} repo={repo.path} lane={lane} run={latestRun(lane.name)} route={route} go={go}
-              remove={() => void removeLane(lane.name)} />
-          ))}
+          {rows(false)}
+          {inactiveCount > 0 && (
+            <>
+              <button className="side-item lane-row inactive-row" aria-expanded={showInactive} aria-controls={inactiveId}
+                title={`${showInactive ? "Hide" : "Show"} finished work: landed, with nothing new`}
+                onClick={() => collapse.toggle(inactiveKey(repo.path))}>
+                <span className="task-mark faint"><FoldIcon folded={!showInactive} /></span>
+                <span className="grow">Inactive · {inactiveCount}</span>
+              </button>
+              <div id={inactiveId} role="group" aria-label="Inactive lanes and tasks" hidden={!showInactive}>
+                {showInactive && rows(true)}
+              </div>
+            </>
+          )}
           {nothing && (
             <button className="side-item lane-row side-empty faint" title="Opens the project's main chat"
               onClick={() => go({ kind: "repo", repo: repo.path, tab: "chat" })}>

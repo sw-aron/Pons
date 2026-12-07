@@ -3896,6 +3896,27 @@ Sidebar: tasks fold, problems are status rows (#81). Under each project
   step role, else the agent's name; `done`, `failed`, `stopped`), else
   `conflict` or how many files changed. Lanes used by a task (its lane,
   attempts, combined lane, step lanes) only show under the task.
+- **Inactive rows fold away**: an expanded project lists its active lanes and
+  tasks, then one "Inactive · N" row (collapsed by default; the choice is
+  remembered per project under `inactive:<repo>` with the folds above). With
+  nothing active, only that row shows. The rule is `inactiveRows` in
+  `apps/desktop/src/sidebarInactive.ts`:
+  - A lane is inactive only when it has landed and has no new changes. It
+    stays visible with a running or queued agent, an agent run since the
+    landing (by change id, however it ended), a paused agent queue, a
+    conflict, a landing-queue entry, a pending approval or question, or while
+    it's open on screen. Runs from before the landing are settled by it.
+    An open lane (never landed, or given a new intent) always stays, so
+    "done" with unlanded changes does too.
+  - A task is inactive only when it and its sub-tasks are `done` or `landed`
+    and each of its lanes is removed, or has landed with no changes and
+    nothing above going on. Empty open lanes do not establish completion.
+    Worker lanes whose changes were integrated by hand in another lane still
+    hold them, so that task stays until those lanes are removed.
+  - Whatever the app can't tell stays visible: a failed refresh unfolds rows
+    rather than relying on stale facts.
+  - Nothing is archived, and a row returns when it becomes active. Search
+    ignores the fold.
 - Search matches task goals too: a matching task shows with its ancestors.
 - Reading the tree is the existing `pons_tasks` MCP tool (`pons task tree`), so the parity
   rule adds nothing.
