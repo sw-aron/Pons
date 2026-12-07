@@ -6,6 +6,9 @@
 //! One test per file on purpose: it points `$PONS_HOME` at a temp dir for
 //! this process and for ponsd.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 mod support;
 
 use std::path::{Path, PathBuf};

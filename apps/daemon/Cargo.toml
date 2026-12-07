@@ -14,6 +14,7 @@ path = "src/main.rs"
 pons-api.workspace = true
 pons-core.workspace = true
 pons-engine.workspace = true
+pons-platform.workspace = true
 
 anyhow.workspace = true
 clap.workspace = true

@@ -1630,9 +1630,7 @@ server's actor ($PONS_ACTOR) or the given actor is an agent."
             .ok()
             .filter(|a| !a.trim().is_empty())
             .or(args.actor)
-            .unwrap_or_else(|| {
-                Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
-            });
+            .unwrap_or_else(|| Actor::human(pons_platform::user_name()).to_string());
         if let Err(e) = actor.parse::<Actor>() {
             return Err(McpError::invalid_params(e.0, None));
         }

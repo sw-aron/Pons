@@ -2,6 +2,9 @@
 //! keeps serving its socket, reports the listener as retrying or waiting,
 //! and binds once it can.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;

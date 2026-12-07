@@ -30,7 +30,6 @@ fn script(dir: &Path, command: &str, shell: &Path) -> String {
 }
 
 fn write_script(dir: &Path, command: &str) -> Result<PathBuf, String> {
-    use std::os::unix::fs::PermissionsExt as _;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -40,8 +39,12 @@ fn write_script(dir: &Path, command: &str) -> Result<PathBuf, String> {
     let shell = pons_api::chat::shell::login_shell();
     std::fs::write(&path, script(dir, command, &shell))
         .map_err(|e| format!("writing {}: {e}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("making {} executable: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("making {} executable: {e}", path.display()))?;
+    }
     Ok(path)
 }
 
@@ -71,6 +74,9 @@ fn run(mut command: Command) -> Result<(), String> {
 /// and run `command` there. Only on the person's click.
 #[tauri::command]
 pub fn open_in_terminal(dir: String, command: String, app: Option<String>) -> Result<(), String> {
+    if cfg!(windows) {
+        return Err("opening a terminal isn't supported on Windows yet; copy the command".into());
+    }
     let dir = PathBuf::from(dir);
     if !dir.is_dir() {
         return Err(format!("{} isn't a folder", dir.display()));
@@ -150,6 +156,7 @@ mod tests {
         assert!(text.ends_with("exec '/bin/zsh' -l\n"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_script_runs_the_command_in_the_directory() {
         let tmp = std::env::temp_dir().join(format!("pons-term-test-{}", std::process::id()));

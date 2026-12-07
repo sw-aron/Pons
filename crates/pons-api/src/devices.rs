@@ -1116,7 +1116,7 @@ pub fn runner_start(request: RunRequest) -> Result<String, String> {
     std::fs::create_dir_all(&log_dir)
         .map_err(|e| format!("creating {}: {e}", log_dir.display()))?;
     let log = log_dir.join(format!("{id}.log"));
-    std::fs::write(&log, "").map_err(|e| format!("creating {}: {e}", log.display()))?;
+    pons_platform::private::create(&log).map_err(|e| format!("creating {}: {e}", log.display()))?;
     jobs().lock().expect("jobs").insert(
         id.clone(),
         Job {
@@ -1145,7 +1145,7 @@ pub fn runner_start(request: RunRequest) -> Result<String, String> {
 
 fn append(log: &Path, text: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
+    if let Ok(mut f) = pons_platform::private::append(log) {
         let _ = f.write_all(text.as_bytes());
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! - `~/.pons/remote.toml` (or `$PONS_HOME/remote.toml`): whether `ponsd`
 //!   serves HTTP, where, and optional Cloudflare Access settings.
-//! - `~/.pons/remote-tokens.toml` (mode 0600): device tokens. Only a SHA-256
+//! - `~/.pons/remote-tokens.toml` (mode 0600, or an owner-only access list on
+//!   Windows): device tokens. Only a SHA-256
 //!   hash of each token is stored; the token itself is shown once, when it's
 //!   created.
 //!
@@ -10,8 +11,6 @@
 //! token revoke` takes effect immediately without a restart.
 
 use std::fmt;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -195,9 +194,7 @@ impl RemoteConfig {
         if let Some(dir) = std::env::var_os("PONS_REPOS_DIR") {
             return PathBuf::from(dir);
         }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let home = pons_platform::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         home.join("repos")
     }
 }
@@ -260,19 +257,11 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), RemoteError> 
     let tmp = path.with_extension(format!("toml.{}", std::process::id()));
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
+        let mut file = pons_platform::private::create(&tmp)
             .map_err(io(format!("writing {}", tmp.display())))?;
         file.write_all(text.as_bytes())
             .map_err(io(format!("writing {}", tmp.display())))?;
     }
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-        .map_err(io(format!("restricting {}", tmp.display())))?;
     std::fs::rename(&tmp, path).map_err(io(format!("writing {}", path.display())))
 }
 
@@ -313,9 +302,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), RemoteError> {
 
 pub(crate) fn random_bytes(n: usize) -> Result<Vec<u8>, RemoteError> {
     let mut buf = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .map_err(io("reading /dev/urandom".to_owned()))?;
+    pons_platform::random(&mut buf).map_err(io("making a random value".to_owned()))?;
     Ok(buf)
 }
 

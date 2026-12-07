@@ -302,7 +302,7 @@ pub struct RoleSource {
 }
 
 fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned())
+    pons_platform::paths::canonicalize(p).unwrap_or_else(|_| p.to_owned())
 }
 
 impl Permissions {

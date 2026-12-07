@@ -36,6 +36,8 @@ async fn fixture() -> (Fixture, PonsRepo) {
     let lanes = tmp.path().join("lanes");
     std::fs::create_dir(&root).unwrap();
     git(&root, &["init", "--quiet", "-b", "main"]);
+    // Git for Windows checks files out with CRLF unless told not to.
+    git(&root, &["config", "core.autocrlf", "false"]);
     std::fs::write(root.join("app.txt"), "line one\nline two\nline three\n").unwrap();
     std::fs::write(root.join("README.md"), "# demo\n").unwrap();
     std::fs::write(root.join("CHANGELOG.md"), "# Changes\n\n- first\n").unwrap();

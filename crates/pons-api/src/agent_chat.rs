@@ -251,7 +251,7 @@ fn read_state(dir: &Path) -> Option<AgentChatState> {
 
 fn write_state(dir: &Path, state: &AgentChatState) -> Result<(), String> {
     let tmp = dir.join("chat.json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(state).unwrap())
+    pons_platform::private::write(&tmp, serde_json::to_string_pretty(state).unwrap())
         .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, dir.join("chat.json"))
         .map_err(|e| format!("saving agent chat state: {e}"))
@@ -356,10 +356,7 @@ fn default_sender() -> String {
     std::env::var("PONS_ACTOR")
         .ok()
         .filter(|a| !a.trim().is_empty())
-        .unwrap_or_else(|| {
-            pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into()))
-                .to_string()
-        })
+        .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string())
 }
 
 /// Record a run Pons just started in a lane (`pons agent start`, a fixer)
@@ -1021,10 +1018,7 @@ fn ensure_local_runner(root: &Path, lane: &str) -> Result<(), String> {
         return Ok(());
     }
     drop(lock);
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("worker.log"))
+    let log = pons_platform::private::append(&dir.join("worker.log"))
         .map_err(|e| format!("opening worker log: {e}"))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
     let bin = chat::pons_bin();
@@ -1035,13 +1029,7 @@ fn ensure_local_runner(root: &Path, lane: &str) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(err);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
-    command
-        .spawn()
+    pons_platform::process::spawn_detached(&mut command)
         .map_err(|e| format!("could not start {} agent worker: {e}", bin.display()))?;
     Ok(())
 }

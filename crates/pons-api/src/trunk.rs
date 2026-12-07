@@ -473,7 +473,7 @@ pub async fn revert(
 ) -> Result<RevertOutcome, String> {
     // Default: the person at the keyboard. An agent harness sets
     // $PONS_ACTOR, so its runs are refused below.
-    let default = Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string();
+    let default = Actor::human(pons_platform::user_name()).to_string();
     let actor = actor_of(Some(actor_or_env(actor).as_deref().unwrap_or(&default)))?;
     if actor.kind != ActorKind::Human {
         return Err(format!(
@@ -751,6 +751,7 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         run(&["init", "-q"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "t"]);
         std::fs::write(root.join("a.txt"), "one\n").unwrap();

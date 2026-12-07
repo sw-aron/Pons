@@ -135,7 +135,17 @@ fn safe_name(name: &str) -> String {
         .chars()
         .map(|c| if c.is_control() || c == ':' { '_' } else { c })
         .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').to_owned();
+    let mut cleaned = cleaned.trim().trim_start_matches('.').to_owned();
+    if !pons_platform::paths::usable_name(&cleaned) {
+        // Names Windows doesn't allow or keeps for itself (`nul`).
+        cleaned = cleaned
+            .replace(['<', '>', '"', '|', '?', '*'], "_")
+            .trim_end_matches(['.', ' '])
+            .to_owned();
+        if !pons_platform::paths::usable_name(&cleaned) {
+            cleaned.insert(0, '_');
+        }
+    }
     if cleaned.is_empty() {
         "attachment".to_owned()
     } else {
@@ -172,8 +182,8 @@ pub(crate) fn store(
             };
         }
         let path = dir.join(&name);
-        std::fs::write(&path, &l.bytes).map_err(|e| format!("storing {}: {e}", path.display()))?;
-        pons_core::broker::restrict(&path);
+        pons_platform::private::write(&path, &l.bytes)
+            .map_err(|e| format!("storing {}: {e}", path.display()))?;
         out.push(ChatAttachment {
             name,
             mime: l.mime,
@@ -288,9 +298,8 @@ pub fn content_blocks(text: &str, images: &[ChatAttachment]) -> Value {
 /// are read, so this can't be used to read anything else on disk.
 pub fn preview(path: &str) -> Result<String, String> {
     let home = pons_core::registry::pons_home();
-    let home = home.canonicalize().unwrap_or(home);
-    let real = Path::new(path)
-        .canonicalize()
+    let home = pons_platform::paths::canonicalize(&home).unwrap_or(home);
+    let real = pons_platform::paths::canonicalize(Path::new(path))
         .map_err(|e| format!("can't read {path}: {e}"))?;
     let chat_roots = [home.join("chat"), home.join("agents").join("chats")];
     let stored = chat_roots.iter().any(|root| {
@@ -384,22 +393,18 @@ pub fn read_back(
         return Err(format!("{:?} isn't a stored attachment name", a.name));
     }
     let dir = dir_for(chat_dir, message);
-    let real_dir = dir
-        .canonicalize()
+    let real_dir = pons_platform::paths::canonicalize(&dir)
         .map_err(|e| format!("message {message}'s attachments are gone: {e}"))?;
     // Check the directory too: canonicalizing both the file and a symlinked
     // attachments/<message> directory would otherwise approve an escape.
-    let real_chat = chat_dir
-        .canonicalize()
+    let real_chat = pons_platform::paths::canonicalize(chat_dir)
         .map_err(|e| format!("can't read the chat's attachments: {e}"))?;
     if real_dir != dir_for(&real_chat, message) {
         return Err(format!(
             "message {message}'s folder isn't a chat attachment folder"
         ));
     }
-    let real = dir
-        .join(&a.name)
-        .canonicalize()
+    let real = pons_platform::paths::canonicalize(dir.join(&a.name))
         .map_err(|e| format!("{} is gone: {e}", a.name))?;
     if real.parent() != Some(real_dir.as_path()) {
         return Err(format!("{} isn't a chat attachment", a.name));
@@ -649,8 +654,14 @@ mod tests {
         assert_eq!(stored[1].name, "shot.png");
         assert_eq!(stored[1].mime, "image/png");
         assert_eq!(stored[2].name, "notes (2).txt");
-        assert!(stored[1].path.ends_with("attachments/7/shot.png"));
+        assert!(Path::new(&stored[1].path).ends_with("attachments/7/shot.png"));
         assert_eq!(std::fs::read(&stored[1].path).unwrap(), b"PNG");
+        #[cfg(unix)]
+        for s in &stored {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&s.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         let big = tmp.path().join("big.bin");
         std::fs::File::create(&big)

@@ -188,10 +188,18 @@ async fn watcher_derives_notifications_from_a_repo() {
     std::fs::create_dir_all(&root).unwrap();
     git(&root, &["init", "--quiet", "-b", "main"]);
     std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+    // The check runs in the machine's shell: `cmd` on Windows.
+    let check = if cfg!(windows) {
+        "if exist FAIL exit 1"
+    } else {
+        "test ! -f FAIL"
+    };
     std::fs::write(
         root.join("pons.toml"),
-        "[protect]\npaths = [\".github/**\"]\n\n[land]\nrequire_checks = true\n\n\
-         [[check]]\nname = \"nofail\"\nrun = \"test ! -f FAIL\"\n",
+        format!(
+            "[protect]\npaths = [\".github/**\"]\n\n[land]\nrequire_checks = true\n\n\
+             [[check]]\nname = \"nofail\"\nrun = \"{check}\"\n"
+        ),
     )
     .unwrap();
     git(&root, &["add", "."]);
@@ -231,7 +239,10 @@ async fn watcher_derives_notifications_from_a_repo() {
     assert!(n[0].body.contains(".github/ci.yml"));
     assert_eq!(
         n[0].repo,
-        root.canonicalize().unwrap().display().to_string()
+        pons_platform::paths::canonicalize(&root)
+            .unwrap()
+            .display()
+            .to_string()
     );
     assert!(watcher.poll().await.is_empty(), "reported once");
 

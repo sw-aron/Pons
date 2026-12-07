@@ -2,6 +2,9 @@
 //! PATH records each invocation's arguments, prompt and working directory,
 //! and reports the session it was given (`--session-id` / `--resume`).
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Output, Stdio};

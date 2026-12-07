@@ -26,6 +26,8 @@ const FALLBACK_EMAIL: &str = "pons@localhost";
 #[derive(Debug, Clone)]
 pub(crate) struct IdentityCache {
     pub(crate) identity: CommitIdentity,
+    /// jj's `working-copy.eol-conversion`, where it isn't the default.
+    eol: Option<&'static str>,
     stamp: Stamp,
 }
 
@@ -53,6 +55,11 @@ impl IdentityCache {
         };
         Self {
             identity,
+            eol: if cfg!(windows) {
+                eol_conversion(&git_config(root, "core.autocrlf"))
+            } else {
+                None
+            },
             stamp: Stamp::of(watched),
         }
     }
@@ -63,7 +70,7 @@ impl IdentityCache {
     }
 
     pub(crate) fn user_settings(&self) -> Result<UserSettings> {
-        user_settings_as(&self.identity.name, &self.identity.email)
+        user_settings_as(&self.identity.name, &self.identity.email, self.eol)
     }
 }
 
@@ -166,13 +173,21 @@ fn scope_source(scope: &str) -> &'static str {
     }
 }
 
+/// Where git looks for `.gitconfig`: `$HOME`, which on Windows it makes up
+/// from the profile directory if it isn't set.
+fn git_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(pons_platform::home_dir)
+}
+
 /// Config files git reads in `root` whether or not they exist yet.
 fn candidate_files(root: &Path) -> Vec<PathBuf> {
     let mut files = vec![
         root.join(".git").join("config"),
         root.join(".git").join("config.worktree"),
     ];
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = git_home();
     match std::env::var_os("GIT_CONFIG_GLOBAL") {
         Some(global) => files.push(global.into()),
         None => {
@@ -192,7 +207,31 @@ fn candidate_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn user_settings_as(name: &str, email: &str) -> Result<UserSettings> {
+/// One git setting in `root`, empty if it isn't set.
+fn git_config(root: &Path, key: &str) -> String {
+    Command::new("git")
+        .args(["config", "--get", key])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// jj's line ending setting that does what git's `core.autocrlf` does. Git
+/// for Windows turns that on, so files are checked out with CRLF; without
+/// this every one of them would look edited.
+fn eol_conversion(autocrlf: &str) -> Option<&'static str> {
+    match autocrlf.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some("input-output"),
+        "input" => Some("input"),
+        _ => None,
+    }
+}
+
+fn user_settings_as(name: &str, email: &str, eol: Option<&str>) -> Result<UserSettings> {
     let hostname = Command::new("hostname")
         .output()
         .ok()
@@ -220,11 +259,35 @@ fn user_settings_as(name: &str, email: &str) -> Result<UserSettings> {
     root.insert("user".into(), user.into());
     root.insert("operation".into(), operation.into());
     root.insert("git".into(), git.into());
+    if let Some(eol) = eol {
+        let mut working_copy = toml::Table::new();
+        working_copy.insert("eol-conversion".into(), eol.into());
+        root.insert("working-copy".into(), working_copy.into());
+    }
 
     let mut config = StackedConfig::with_defaults();
     let layer =
         ConfigLayer::parse(ConfigSource::User, &root.to_string()).ctx("building jj config")?;
     config.add_layer(layer);
-    let home = std::env::var_os("HOME").map(Into::into);
+    let home = pons_platform::home_dir();
     UserSettings::from_config_and_home_dir(config, home).ctx("loading jj settings")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_endings_follow_gits_setting() {
+        let mode = |autocrlf: &str| {
+            let settings = user_settings_as("N", "n@x", eol_conversion(autocrlf)).unwrap();
+            settings
+                .get::<String>("working-copy.eol-conversion")
+                .unwrap()
+        };
+        assert_eq!(mode("true"), "input-output");
+        assert_eq!(mode("input"), "input");
+        assert_eq!(mode("false"), "none");
+        assert_eq!(mode(""), "none");
+    }
 }

@@ -2,6 +2,9 @@
 //! background `pons chat worker`, which runs a fake `claude` on PATH (no real
 //! model calls) that records its arguments and prompt.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

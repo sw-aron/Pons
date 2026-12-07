@@ -1578,7 +1578,8 @@ fn registered(path: &Path) -> Result<PathBuf, HttpResponse> {
         )
     };
     let root = pons_engine::find_root(path).map_err(|_| not_found())?;
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let canonical =
+        |p: &Path| pons_platform::paths::canonicalize(p).unwrap_or_else(|_| p.to_owned());
     let root_c = canonical(&root);
     let repos = pons_core::registry::list()
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;

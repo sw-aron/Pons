@@ -37,6 +37,7 @@ pub mod remote_access;
 mod secrets;
 pub mod service;
 mod sets;
+mod stopping;
 mod tasks;
 mod titles;
 pub mod trunk;
@@ -131,7 +132,6 @@ use pons_engine::{CheckPlan, PonsRepo, TestOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 /// Bump when a change would break existing clients.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -1184,7 +1184,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         }
         Request::LaneRemove { lane } => {
             // A preview serving from the lane's directory goes with it.
-            preview::forget_lane(repo.root(), &lane);
+            preview::forget_lane(repo.root(), &lane)?;
             repo.lane_remove(&lane).await.map_err(err)?;
             // Its agent chat goes read-only with it (#67).
             agent_chat::archive(repo.root(), &lane, "removed");
@@ -1928,15 +1928,14 @@ pub fn old_daemon_error(daemon: Option<&DaemonVersion>, detail: Option<&str>) ->
     out
 }
 
-/// Where the daemon listens: `$PONS_SOCKET`, else `~/.pons/ponsd.sock`.
+/// Where the daemon listens: `$PONS_SOCKET`, else `~/.pons/ponsd.sock` (a
+/// named pipe on Windows).
 pub fn socket_path() -> PathBuf {
     if let Some(path) = std::env::var_os("PONS_SOCKET") {
         return PathBuf::from(path);
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".pons").join("ponsd.sock")
+    let home = pons_platform::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    pons_platform::local::default_address(&home.join(".pons"))
 }
 
 /// How `dispatch` chooses between the daemon and running in-process,
@@ -1960,15 +1959,15 @@ impl DaemonMode {
 
 /// A connection to `ponsd`.
 pub struct Client {
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    writer: tokio::net::unix::OwnedWriteHalf,
+    reader: BufReader<pons_platform::local::ReadHalf>,
+    writer: pons_platform::local::WriteHalf,
     next_id: u64,
 }
 
 impl Client {
     pub async fn connect(socket: &Path) -> std::io::Result<Self> {
-        let stream = UnixStream::connect(socket).await?;
-        let (read, writer) = stream.into_split();
+        let stream = pons_platform::local::connect(socket).await?;
+        let (read, writer) = pons_platform::local::split(stream);
         Ok(Self {
             reader: BufReader::new(read),
             writer,
@@ -2105,17 +2104,17 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
 mod tests {
     use super::*;
 
-    /// A fake ponsd on a Unix socket: `known` methods get `answer(method)`,
+    /// A fake ponsd: `known` methods get `answer(method)`,
     /// anything else the reply an old ponsd gives an unparseable line (id 0).
-    fn fake_daemon(
+    async fn fake_daemon(
         socket: &Path,
         known: &'static [&'static str],
         answer: fn(&str) -> Value,
     ) -> tokio::task::JoinHandle<()> {
-        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let mut listener = pons_platform::local::Listener::bind(socket).await.unwrap();
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
+            let stream = listener.accept().await.unwrap();
+            let (read, mut write) = pons_platform::local::split(stream);
             let mut lines = BufReader::new(read).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let v: Value = serde_json::from_str(&line).unwrap();
@@ -2152,7 +2151,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("ponsd.sock");
         block_on(async {
-            let server = fake_daemon(&socket, &["ping"], old_ping);
+            let server = fake_daemon(&socket, &["ping"], old_ping).await;
             let mut client = Client::connect(&socket).await.unwrap();
             let err = client
                 .call(Path::new("/r"), Request::ChatStatus)
@@ -2181,7 +2180,7 @@ mod tests {
         let old = tmp.path().join("old.sock");
         let new = tmp.path().join("new.sock");
         block_on(async {
-            let server = fake_daemon(&old, &["ping"], old_ping);
+            let server = fake_daemon(&old, &["ping"], old_ping).await;
             let mut client = Client::connect(&old).await.unwrap();
             let v = client.daemon_version().await.unwrap();
             assert_eq!(v.version.as_deref(), Some("0.2.1"));
@@ -2199,7 +2198,8 @@ mod tests {
                         serde_json::json!("/Applications/Pons.app/Contents/MacOS/ponsd");
                 }
                 info
-            });
+            })
+            .await;
             let mut client = Client::connect(&new).await.unwrap();
             let v = client.daemon_version().await.unwrap();
             assert!(v.handshake);

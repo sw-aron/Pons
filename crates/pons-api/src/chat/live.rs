@@ -44,7 +44,8 @@
 //!   a turn's cost is the difference from the previous result.
 //! - **Fallback:** if this `claude` can't do streaming input (it exits
 //!   without output, complaining about the flags), the chat records that
-//!   and goes back to one process per turn. `PONS_CHAT_LIVE=0` forces that.
+//!   and goes back to one process per turn. `PONS_CHAT_LIVE=0` forces that,
+//!   and Windows, which has no FIFOs, always works that way.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -53,6 +54,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use pons_platform::process;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -269,12 +271,13 @@ pub struct SentBatch {
     pub sent_at: i64,
 }
 
-/// Whether the chat runs live turns: unless `PONS_CHAT_LIVE=0` or this
-/// `claude` couldn't do it.
+/// Whether the chat runs live turns: unless `PONS_CHAT_LIVE=0`, this
+/// `claude` couldn't do it, or this is Windows.
 pub(crate) fn enabled(state: &ChatState) -> bool {
     let off = std::env::var("PONS_CHAT_LIVE")
         .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-    !off && state.live_unsupported.is_none()
+    // Live turns need a FIFO, which Windows doesn't have.
+    !cfg!(windows) && !off && state.live_unsupported.is_none()
 }
 
 /// How long an idle process stays: `$PONS_CHAT_IDLE_SECS` (fractions
@@ -308,45 +311,39 @@ fn write_lock_path(dir: &Path, n: u64) -> PathBuf {
     live_dir(dir).join(format!("{n}.in.lock"))
 }
 
-/// Kill a process group.
-fn kill_group(pid: u32, signal: &str) {
-    if pid > 0 {
-        let _ = Command::new("kill")
-            .args([signal, &format!("-{pid}")])
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
 /// Start closing the live process (TERM to its group).
-pub(crate) fn close(dir: &Path, p: &mut LiveProcess, why: &str) {
+pub(crate) fn close(dir: &Path, p: &mut LiveProcess, why: &str) -> Result<(), String> {
+    let exit = exit_path(dir, p.n);
+    crate::stopping::stop(WHAT, p.pid, &exit, process::terminate)?;
     if p.closing.is_none() {
         p.closing = Some((why.to_owned(), now_ms()));
     }
-    kill_group(p.pid, "-TERM");
-    let exit = exit_path(dir, p.n);
-    if !exit.exists() {
-        let _ = std::fs::write(&exit, "143\n");
-    }
+    Ok(())
+}
+
+/// The live process, in errors.
+const WHAT: &str = "the chat's agent";
+
+fn kill(p: &LiveProcess) -> Result<(), String> {
+    process::kill(p.pid).map_err(|e| crate::stopping::failed(WHAT, &e))
 }
 
 /// Close the live process right away (the session is being archived): the
 /// runner sees it gone and drops it. Returns the notice about background
 /// tasks it stopped, if any.
-pub(crate) fn discard(dir: &Path, state: &mut ChatState) -> Option<String> {
+pub(crate) fn discard(dir: &Path, state: &mut ChatState) -> Result<Option<String>, String> {
     let mut stopped = None;
-    if let Some(mut p) = state.live.take() {
-        close(dir, &mut p, "the session ended");
-        if let Some(text) = tasks_stopped_notice(&p) {
-            stopped = Some(text);
-        }
+    if let Some(p) = &mut state.live {
+        close(dir, p, "the session ended")?;
+        stopped = tasks_stopped_notice(p);
         let _ = std::fs::remove_file(fifo_path(dir, p.n));
         // Unsent marks go; their messages run in the next session.
         for m in &mut state.queue {
             m.sent = None;
         }
+        state.live = None;
     }
-    stopped
+    Ok(stopped)
 }
 
 /// How long writing a line to the live process may take before it's
@@ -603,7 +600,7 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
                 let finished = exit_path(&dir, p.n).exists()
                     || match children.get_mut(&p.n) {
                         Some(c) => c.child.try_wait().ok().flatten().is_some(),
-                        None => !agents::pid_alive(p.pid),
+                        None => !process::pid_alive(p.pid),
                     };
                 follow(root, t, finished, emit)?;
                 if finished {
@@ -647,7 +644,7 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
                     update(root, |chat| {
                         let dir = chat.dir.clone();
                         if let Some(p) = &mut chat.state.live {
-                            close(&dir, p, &format!("the {} changed", changed.join(" and ")));
+                            close(&dir, p, &format!("the {} changed", changed.join(" and ")))?;
                         }
                         Ok(())
                     })?;
@@ -700,8 +697,7 @@ fn timers(root: &Path, state: &ChatState) -> Result<(), String> {
             .iter()
             .any(|b| b.sent_at > 0 && now - b.sent_at >= TAKE_IN_TIMEOUT.as_millis() as i64);
     if close_late {
-        kill_group(p.pid, "-KILL");
-        return Ok(());
+        return kill(p);
     }
     if stop_late || idle_out || stuck {
         update(root, |chat| {
@@ -717,7 +713,7 @@ fn timers(root: &Path, state: &ChatState) -> Result<(), String> {
                     } else {
                         IDLE
                     },
-                );
+                )?;
             }
             Ok(())
         })?;
@@ -1151,8 +1147,8 @@ fn send(
             .collect();
         let briefed = briefing.is_some() && !p.resumed && p.turns == 0 && !p.consumed && !settling;
         if let (Some(briefing), true) = (&briefing, briefed) {
-            let _ = std::fs::write(
-                dir.join("turns").join(format!("p{}.briefing", p.n)),
+            let _ = pons_platform::private::write(
+                &dir.join("turns").join(format!("p{}.briefing", p.n)),
                 briefing,
             );
             prompt = format!(
@@ -1212,8 +1208,8 @@ fn written_badly(root: &Path, n: u64, e: &WriteError, emit: &dyn Fn(Value)) -> R
                     WriteError::Timeout => "it stopped reading its input",
                     WriteError::Failed(_) => "a message couldn't be written to it",
                 },
-            );
-            kill_group(p.pid, "-KILL");
+            )?;
+            kill(p)?;
             chat.push(
                 None,
                 None,
@@ -1276,6 +1272,9 @@ fn spawn_failed(chat: &mut Chat, batch: &[QueuedMessage], error: &str) -> Result
 /// Start the live process (under the chat's lock): a FIFO for stdin, the
 /// log for stdout and stderr.
 fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
+    if cfg!(windows) {
+        return Err("the chat can't keep its agent running between turns on Windows".into());
+    }
     let dir = chat.dir.clone();
     std::fs::create_dir_all(live_dir(&dir)).map_err(|e| e.to_string())?;
     chat.state.procs += 1;
@@ -1305,8 +1304,8 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         .open(&fifo)
         .map_err(|e| format!("opening {}: {e}", fifo.display()))?;
     let log = log_path(&dir, n);
-    let out = File::create(&log).map_err(|e| format!("creating the chat's log: {e}"))?;
-    pons_core::broker::restrict(&log);
+    let out = pons_platform::private::create(&log)
+        .map_err(|e| format!("creating the chat's log: {e}"))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let model = chat.state.model.clone();
     let effort = chat.state.effort.clone();
@@ -1337,7 +1336,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         )
         .arg("sh")
         .arg(super::claude_program())
-        .args(claude_args(root, &turn, mode))
+        .args(claude_args(root, &turn, mode)?)
         .current_dir(root)
         .env("PONS_CHAT_FIFO", &fifo)
         .env("PONS_AGENT_EXIT", &exit)
@@ -1351,13 +1350,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
     approvals::claude_env(&mut command);
     agents::guard_api_billing(&mut command);
     crate::agent_guard::check_command(&command, &super::claude_program())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
-    let child = command
-        .spawn()
+    let child = process::spawn_detached(&mut command)
         .map_err(|e| format!("could not start claude: {e}"))?;
     chat.state.live = Some(LiveProcess {
         n,
@@ -1734,6 +1727,7 @@ mod tests {
         assert!(err.contains("already taken by the running turn"), "{err}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn writes_give_up_when_nobody_reads() {
         let tmp = tempfile::tempdir().unwrap();

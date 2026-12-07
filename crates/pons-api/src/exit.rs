@@ -271,7 +271,7 @@ fn update<T>(
     match &slot {
         Some(state) => {
             let tmp = path.with_extension(format!("json.{}", std::process::id()));
-            std::fs::write(&tmp, serde_json::to_string_pretty(state).unwrap())
+            pons_platform::private::write(&tmp, serde_json::to_string_pretty(state).unwrap())
                 .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
             std::fs::rename(&tmp, &path).map_err(|e| format!("saving the exit: {e}"))?;
         }
@@ -286,9 +286,9 @@ fn update<T>(
 /// Queue an exit. Refused while one is active, and for agents: queueing an
 /// exit is the person's call.
 pub fn queue(root: &Path, from: Option<String>) -> Result<ExitState, String> {
-    let from = from.filter(|f| !f.trim().is_empty()).unwrap_or_else(|| {
-        pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
-    });
+    let from = from
+        .filter(|f| !f.trim().is_empty())
+        .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string());
     if from.starts_with("agent:") {
         return Err("only a person can queue an exit".into());
     }
@@ -1001,10 +1001,10 @@ async fn run_deploy(root: &Path, cmd: &str) -> (String, bool) {
 }
 
 fn deploy_blocking(root: &Path, cmd: &str, timeout: Duration) -> (String, bool) {
-    use std::os::unix::process::CommandExt as _;
-    use std::process::{Command, Stdio};
+    use pons_platform::process::Tree;
+    use std::process::Stdio;
     let log = chat::chat_dir(root).join("exit-deploy.log");
-    let out = match std::fs::File::create(&log) {
+    let out = match pons_platform::private::create(&log) {
         Ok(f) => f,
         Err(e) => return (format!("`{cmd}` didn't run: {e}"), false),
     };
@@ -1012,32 +1012,35 @@ fn deploy_blocking(root: &Path, cmd: &str, timeout: Duration) -> (String, bool) 
         Ok(f) => f,
         Err(e) => return (format!("`{cmd}` didn't run: {e}"), false),
     };
-    let mut child = match Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .process_group(0)
-        .spawn()
-    {
-        Ok(c) => c,
+    let started = pons_core::shell::configured()
+        .and_then(|shell| shell.command(cmd))
+        .and_then(|mut command| {
+            command
+                .current_dir(root)
+                .stdin(Stdio::null())
+                .stdout(out)
+                .stderr(err);
+            Tree::spawn(&mut command).map_err(|e| e.to_string())
+        });
+    let mut tree = match started {
+        Ok(tree) => tree,
         Err(e) => return (format!("`{cmd}` didn't run: {e}"), false),
     };
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
-        match child.try_wait() {
+        match tree.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() >= deadline => {
-                let group = format!("-{}", child.id());
-                let _ = Command::new("kill").args(["-TERM", &group]).status();
+                // `kill` says whether it worked.
+                let _ = tree.terminate();
                 std::thread::sleep(Duration::from_secs(2));
-                let _ = Command::new("kill").args(["-KILL", &group]).status();
-                let _ = child.wait();
+                let left = match tree.kill() {
+                    Ok(()) => String::new(),
+                    Err(e) => format!(" and couldn't be stopped, so it may still be running: {e}"),
+                };
                 return (
                     format!(
-                        "`{cmd}` timed out after {} s (output: {})",
+                        "`{cmd}` timed out after {} s{left} (output: {})",
                         timeout.as_secs(),
                         log.display()
                     ),
@@ -1152,6 +1155,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let e = queue(&root, Some("human:aron".into())).unwrap();
         assert_eq!(e.phase, ExitPhase::Queued);
+        #[cfg(unix)]
+        crate::chat::tests::assert_private(&file(&root));
         assert!(active(&root));
         assert!(queue(&root, None).is_err(), "one at a time");
         assert!(

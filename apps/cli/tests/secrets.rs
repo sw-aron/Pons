@@ -2,6 +2,9 @@
 //! (`PONS_SECRET_BACKEND=file:<dir>`, tests only) instead of a keychain and
 //! a fake `claude` on PATH.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

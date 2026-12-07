@@ -191,7 +191,7 @@ fn update<T>(
     let out = f(&mut file)?;
     let path = path_for(repo, lane);
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(&file).unwrap())
+    pons_platform::private::write(&tmp, serde_json::to_string_pretty(&file).unwrap())
         .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("saving the agent queue: {e}"))?;
     drop(lock);
@@ -224,10 +224,7 @@ fn sender() -> String {
     std::env::var("PONS_ACTOR")
         .ok()
         .filter(|a| !a.trim().is_empty())
-        .unwrap_or_else(|| {
-            pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into()))
-                .to_string()
-        })
+        .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string())
 }
 
 fn step_label(role: Option<&str>) -> String {
@@ -658,6 +655,26 @@ pub(crate) fn queued_count(repo: &str, lane: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_prompts_are_private() {
+        let root = crate::chat::tests::temp_home().join("repo-private-queue");
+        let repo = root.to_str().unwrap();
+        update(repo, "lane", |queue| {
+            queue.items.push(QueuedAgent {
+                prompt: "private task instructions".into(),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            read_file(repo, "lane").items[0].prompt,
+            "private task instructions"
+        );
+        crate::chat::tests::assert_private(&path_for(repo, "lane"));
+    }
 
     #[test]
     fn step_prompt_names_the_role() {

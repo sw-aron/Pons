@@ -1,5 +1,8 @@
 //! Checks, the land gate, `why` and `review`, against real git repos.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

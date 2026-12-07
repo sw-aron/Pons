@@ -7,6 +7,9 @@
 //! One test per file on purpose: it points `$PONS_HOME`, `$PONS_SOCKET` and
 //! `$PATH` at temp dirs for this process.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;

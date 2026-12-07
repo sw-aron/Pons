@@ -38,6 +38,8 @@ async fn fixture() -> (tempfile::TempDir, PathBuf, PonsRepo) {
     let root = tmp.path().join("repo");
     std::fs::create_dir_all(root.join("src/deep")).unwrap();
     git(&root, &["init", "--quiet", "-b", "main"]);
+    // Git for Windows checks files out with CRLF unless told not to.
+    git(&root, &["config", "core.autocrlf", "false"]);
     std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
     std::fs::write(root.join("app.txt"), "trunk\n").unwrap();
     std::fs::write(root.join("src/deep/lib.txt"), "lib\n").unwrap();

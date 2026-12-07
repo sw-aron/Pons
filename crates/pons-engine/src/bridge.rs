@@ -1287,6 +1287,7 @@ fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
     Command::new("git")
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .current_dir(root)
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())

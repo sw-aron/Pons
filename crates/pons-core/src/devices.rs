@@ -132,8 +132,7 @@ fn search_dirs() -> Vec<PathBuf> {
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
     // A background service's PATH is short; look where tools usually are.
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
+    if let Some(home) = pons_platform::home_dir() {
         dirs.push(home.join(".cargo/bin"));
         dirs.push(home.join(".bun/bin"));
         dirs.push(home.join(".deno/bin"));
@@ -147,7 +146,11 @@ fn search_dirs() -> Vec<PathBuf> {
 fn on_path(tool: &str) -> bool {
     search_dirs().iter().any(|d| {
         let p = d.join(tool);
-        p.is_file() || (cfg!(windows) && d.join(format!("{tool}.exe")).is_file())
+        p.is_file()
+            || (cfg!(windows)
+                && ["exe", "cmd", "bat"]
+                    .iter()
+                    .any(|ext| d.join(format!("{tool}.{ext}")).is_file()))
     })
 }
 
@@ -178,6 +181,12 @@ fn hostname() -> String {
     name.split('.').next().unwrap_or("").to_owned()
 }
 
+#[cfg(windows)]
+fn memory_bytes() -> u64 {
+    pons_platform::memory_bytes().unwrap_or(0)
+}
+
+#[cfg(not(windows))]
 fn memory_bytes() -> u64 {
     if cfg!(target_os = "macos") {
         return std::process::Command::new("sysctl")
@@ -885,6 +894,7 @@ pub fn valid_repo_key(key: &str) -> bool {
         && key
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && pons_platform::paths::usable_name(key)
 }
 
 /// The key a host uses for one of its repos on devices:

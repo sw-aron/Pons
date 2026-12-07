@@ -1,6 +1,9 @@
 //! The git bridge: plain git commits in the main checkout, and remotes
 //! (a bare repo stands in for GitHub).
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

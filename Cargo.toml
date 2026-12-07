@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/pons-platform",
     "crates/pons-core",
     "crates/pons-engine",
     "crates/pons-api",
@@ -18,6 +19,7 @@ repository = "https://github.com/sw-aron/Pons"
 rust-version = "1.97.1"
 
 [workspace.dependencies]
+pons-platform = { path = "crates/pons-platform" }
 pons-core = { path = "crates/pons-core" }
 pons-engine = { path = "crates/pons-engine" }
 pons-api = { path = "crates/pons-api" }

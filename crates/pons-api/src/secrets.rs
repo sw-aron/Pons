@@ -296,12 +296,7 @@ pub fn secret_run(
         .actor
         .clone()
         .filter(|a| !a.trim().is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "human:{}",
-                std::env::var("USER").unwrap_or_else(|_| "me".into())
-            )
-        });
+        .unwrap_or_else(|| format!("human:{}", pons_platform::user_name()));
     let secrets = broker::select(
         root.as_deref(),
         &broker::Who {
@@ -310,7 +305,7 @@ pub fn secret_run(
         },
     )?;
     let injection = Injection::load(&secrets)?;
-    let mut command = Command::new(program);
+    let mut command = Command::new(pons_platform::process::program(program));
     command.args(args).current_dir(cwd);
     injection.apply(&mut command);
     if !options.capture {

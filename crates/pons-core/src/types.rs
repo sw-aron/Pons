@@ -256,6 +256,11 @@ pub fn validate_lane_name(name: &str) -> Result<(), ParseError> {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok && !pons_platform::paths::usable_name(name) {
+        return Err(ParseError(format!(
+            "Windows can't have a folder named {name:?}; pick another lane name"
+        )));
+    }
     if ok {
         Ok(())
     } else {

@@ -4,6 +4,9 @@
 //! test kit sets for every command; listing it under
 //! `PONS_TEST_AGENT_ROOTS` lets it through.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

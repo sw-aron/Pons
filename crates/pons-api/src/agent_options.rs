@@ -75,6 +75,11 @@ pub struct AgentOptions {
 
 fn which(bin: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    {
+        pons_platform::process::find_on_path(bin.as_ref(), Some(&path))
+    }
+    #[cfg(not(windows))]
     std::env::split_paths(&path)
         .map(|dir| dir.join(bin))
         .find(|p| p.is_file())
@@ -111,7 +116,7 @@ fn quick(bin: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String)>
 fn codex_models() -> Vec<String> {
     let home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
+        .or_else(|| pons_platform::home_dir().map(|h| h.join(".codex")));
     let Some(home) = home else {
         return Vec::new();
     };

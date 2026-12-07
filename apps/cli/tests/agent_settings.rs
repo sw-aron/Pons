@@ -2,6 +2,9 @@
 //! `pons agent start` passing the resolved model and effort to fake
 //! `claude` and `codex` on PATH (no real model calls, no network).
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

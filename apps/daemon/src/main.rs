@@ -1,7 +1,7 @@
 //! `ponsd`: the always-on Pons daemon.
 //!
-//! - Listens on a Unix socket (`~/.pons/ponsd.sock`, or `$PONS_SOCKET`) and
-//!   speaks the newline-delimited JSON protocol from `pons-api`.
+//! - Listens on a Unix socket (`~/.pons/ponsd.sock`, or `$PONS_SOCKET`; a
+//!   named pipe on Windows) and speaks the newline-delimited JSON protocol from `pons-api`.
 //! - Gives each repo one owner thread, so every write to a repo goes
 //!   through a single writer: no lock races between agents.
 //! - Watches each repo's main checkout and lanes and snapshots them shortly
@@ -23,16 +23,16 @@ mod trunk;
 mod watch;
 
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::Parser;
 use pons_api::{Envelope, Reply, Request, ping_info, socket_path, version_info};
+use pons_platform::local::{Listener, Stream};
+use pons_platform::signal::Shutdown;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 
 use crate::repo_actor::RepoHandle;
 
@@ -210,15 +210,17 @@ fn main() -> Result<()> {
         std::env::set_var("PONS_SOCKET", &socket);
         std::env::set_var("PONS_DAEMON", "require");
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("starting tokio runtime")?
-        .block_on(serve(args, socket))
+    pons_platform::with_main_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("starting tokio runtime")?
+            .block_on(serve(args, socket))
+    })
 }
 
 async fn serve(args: Args, socket: PathBuf) -> Result<()> {
-    let listener = bind(&socket).await?;
+    let mut listener = Listener::bind(&socket).await?;
     log(&format!("listening on {}", socket.display()));
 
     let daemon = Daemon {
@@ -284,13 +286,12 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     tokio::spawn(github::poll());
     tokio::spawn(trunk::watch());
 
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("installing SIGTERM handler")?;
+    let mut shutdown = Shutdown::new().context("installing the shutdown handler")?;
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _)) => {
+                    Ok(stream) => {
                         let daemon = daemon.clone();
                         tokio::spawn(async move {
                             if let Err(e) = serve_connection(daemon, stream).await {
@@ -301,12 +302,11 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
                     Err(e) => log(&format!("accept failed: {e}")),
                 }
             }
-            _ = tokio::signal::ctrl_c() => break,
-            _ = sigterm.recv() => break,
+            _ = shutdown.recv() => break,
         }
     }
     log("shutting down");
-    let _ = std::fs::remove_file(&socket);
+    listener.close();
     // `!` commands don't outlive the daemon that ran them (#147).
     let _ = tokio::task::spawn_blocking(|| pons_api::chat::shell::stop_all(&events::emit)).await;
     Ok(())
@@ -354,30 +354,8 @@ async fn poll_devices() {
     }
 }
 
-/// Bind the socket, refusing to start if another daemon is already serving it
-/// and cleaning up a stale socket file otherwise.
-async fn bind(socket: &Path) -> Result<UnixListener> {
-    if let Some(parent) = socket.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    if socket.exists() {
-        if UnixStream::connect(socket).await.is_ok() {
-            bail!("another ponsd is already listening on {}", socket.display());
-        }
-        std::fs::remove_file(socket)
-            .with_context(|| format!("removing stale {}", socket.display()))?;
-    }
-    let listener =
-        UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
-    // Only this user may talk to the daemon.
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("restricting {}", socket.display()))?;
-    Ok(listener)
-}
-
-async fn serve_connection(daemon: Daemon, stream: UnixStream) -> Result<()> {
-    let (read, mut write) = stream.into_split();
+async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
+    let (read, mut write) = pons_platform::local::split(stream);
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {

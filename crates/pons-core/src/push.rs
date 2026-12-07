@@ -613,6 +613,7 @@ mod tests {
         assert_eq!(a.token_name, "phone");
         assert_eq!(a.platform.as_deref(), Some("ios"));
         assert!(register_at(&path, &phone, "nope", None).is_err());
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();

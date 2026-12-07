@@ -86,7 +86,9 @@ async fn init_works_on_a_fresh_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = PonsRepo::init(tmp.path()).await.unwrap();
     assert!(tmp.path().join(".git").is_dir());
-    assert_eq!(repo.config().trunk, "main");
+    // What git calls a new repo's branch (`init.defaultBranch`).
+    let trunk = repo.config().trunk.clone();
+    assert!(["main", "master"].contains(&trunk.as_str()), "{trunk}");
 }
 
 #[tokio::test]

@@ -65,7 +65,7 @@ pub fn dir() -> PathBuf {
 }
 
 fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned())
+    pons_platform::paths::canonicalize(p).unwrap_or_else(|_| p.to_owned())
 }
 
 /// The workspace, created if it isn't there yet (canonical, so every
@@ -258,7 +258,7 @@ pub fn registered(name_or_path: &str) -> Result<WatchedRepo, String> {
 }
 
 fn person() -> String {
-    pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
+    pons_core::Actor::human(pons_platform::user_name()).to_string()
 }
 
 /// Start watching `repos` with the owner's `instructions`.

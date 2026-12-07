@@ -45,7 +45,7 @@ pub struct Asset {
 /// Find every asset in the user's config and in the given repo roots.
 pub fn inventory(repos: &[PathBuf]) -> Vec<Asset> {
     let mut out = Vec::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = pons_platform::home_dir();
     if let Some(home) = &home {
         let claude_json = read_json(&home.join(".claude.json"));
         if let Some(json) = &claude_json {

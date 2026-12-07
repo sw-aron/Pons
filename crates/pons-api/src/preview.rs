@@ -10,7 +10,7 @@
 //!
 //! The command comes from `--cmd`, else `[preview] run` in the lane's
 //! `pons.toml`, else a `dev` script in the lane's `package.json`. It runs
-//! with `sh -c` in the lane directory with the port in `$PORT` (or
+//! with `sh -c` (Windows: [`pons_core::shell`]) in the lane directory with the port in `$PORT` (or
 //! `[preview] port_env`) and `$PONS_PREVIEW_PORT`. Ports are stable per lane
 //! when free (a hash of repo and lane picks the first port to try, and a
 //! restarted preview keeps its previous port).
@@ -18,14 +18,16 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use pons_core::broker::{self, Injection, SecretRef};
 use pons_core::project::{PROJECT_FILE, PreviewPolicy, ProjectConfig};
+use pons_core::shell::Shell;
+use pons_platform::process::{self, Background, Run, pid_alive};
 use serde::{Deserialize, Serialize};
 
-use crate::agents::{key, pid_alive};
+use crate::agents::key;
 use crate::{Request, dispatch};
 
 /// First port previews use, and how many after it.
@@ -146,7 +148,7 @@ fn read_state(path: &Path) -> Option<Preview> {
 fn write_state(preview: &Preview) -> Result<(), String> {
     let path = state_path(&preview.repo, &preview.lane);
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(preview).unwrap())
+    pons_platform::private::write(&tmp, serde_json::to_string_pretty(preview).unwrap())
         .and_then(|_| std::fs::rename(&tmp, &path))
         .map_err(|e| format!("writing {}: {e}", path.display()))
 }
@@ -228,7 +230,7 @@ pub fn preview_plan(lane_path: &Path) -> Result<PreviewPlan, String> {
             ready_path: policy.ready_path.clone(),
         });
     }
-    match detect(lane_path) {
+    match detect(lane_path, pons_core::shell::configured()?) {
         Some(command) => Ok(PreviewPlan {
             command,
             source: "package.json".to_owned(),
@@ -251,8 +253,8 @@ fn lane_policy(lane_path: &Path) -> Result<PreviewPolicy, String> {
 
 /// A sensible default from package.json: its `dev` script, run with the
 /// package manager its lockfile names. Vite ignores `$PORT`, so it gets
-/// `--port $PORT --strictPort`.
-fn detect(dir: &Path) -> Option<String> {
+/// `--port $PORT --strictPort` (as `shell` writes it).
+fn detect(dir: &Path, shell: Shell) -> Option<String> {
     let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
     let dev = json.get("scripts")?.get("dev")?.as_str()?;
@@ -270,7 +272,7 @@ fn detect(dir: &Path) -> Option<String> {
         if pm == "npm" {
             command.push_str(" --");
         }
-        command.push_str(" --port $PORT --strictPort");
+        command.push_str(&format!(" --port {} --strictPort", shell.var("PORT")));
     }
     Some(command)
 }
@@ -351,6 +353,7 @@ pub async fn preview_start(repo: &Path, options: &PreviewOptions) -> Result<Prev
     }
 
     let policy = lane_policy(&lane_path)?;
+    let shell = pons_core::shell::configured()?;
     let (command, source, port_env) =
         match options.command.as_ref().filter(|c| !c.trim().is_empty()) {
             Some(cmd) => (
@@ -379,17 +382,20 @@ pub async fn preview_start(repo: &Path, options: &PreviewOptions) -> Result<Prev
     let log = dir.join(format!("{key}.log"));
     let exit = dir.join(format!("{key}.exit"));
     let _ = std::fs::remove_file(&exit);
-    let log_file = std::fs::File::create(&log).map_err(|e| format!("creating log: {e}"))?;
-    broker::restrict(&log);
+    let log_file =
+        pons_platform::private::create(&log).map_err(|e| format!("creating log: {e}"))?;
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
 
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg("sh -c \"$1\"; echo $? > \"$PONS_PREVIEW_EXIT.tmp\" && mv \"$PONS_PREVIEW_EXIT.tmp\" \"$PONS_PREVIEW_EXIT\"")
-        .arg("sh")
-        .arg(&command)
-        .current_dir(&lane_path)
+    let mut cmd = Background {
+        run: Run::Shell(shell, &command),
+        exit: &exit,
+        exit_var: "PONS_PREVIEW_EXIT",
+        stdin: None,
+    }
+    .command(&crate::chat::pons_bin())?;
+    cmd.current_dir(&lane_path)
         .envs(&policy.env)
+        // Again, after the policy's own variables.
         .env("PONS_PREVIEW_EXIT", &exit)
         .env("PONS_PREVIEW", "1")
         .env("PONS_PREVIEW_PORT", port.to_string())
@@ -398,14 +404,8 @@ pub async fn preview_start(repo: &Path, options: &PreviewOptions) -> Result<Prev
         .stdin(Stdio::null())
         .stdout(log_file)
         .stderr(log_err);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
     injection.apply(&mut cmd);
-    let mut child = cmd
-        .spawn()
+    let mut child = process::spawn_detached(&mut cmd)
         .map_err(|e| format!("could not start the preview: {e}"))?;
     let pid = child.id();
     // Reap the wrapper when it exits, so in a long-lived process (ponsd, the
@@ -458,7 +458,12 @@ pub async fn preview_start(repo: &Path, options: &PreviewOptions) -> Result<Prev
             return Ok(preview);
         }
         if std::time::Instant::now() >= deadline {
-            let stopped = stop(preview);
+            let stopped = stop(preview, end_tree).map_err(|e| {
+                format!(
+                    "the preview wasn't ready on port {port} after {} s, and {e}",
+                    timeout.as_secs()
+                )
+            })?;
             let _ = write_state(&stopped);
             return Err(format!(
                 "the preview wasn't ready on port {port} after {} s, so it was stopped. \
@@ -509,34 +514,34 @@ fn is_ready(port: u16, path: Option<&str>) -> bool {
     })
 }
 
-/// Kill the preview's process group: TERM, then KILL after 3 s.
-fn stop(preview: Preview) -> Preview {
-    let group = format!("-{}", preview.pid);
-    let signal = |sig: &str| {
-        let _ = Command::new("kill")
-            .args([sig, &group])
-            .stderr(Stdio::null())
-            .status();
-    };
-    signal("-TERM");
+/// Kill a preview's process group: TERM, then KILL after 3 s.
+fn end_tree(pid: u32) -> std::io::Result<()> {
+    process::terminate(pid)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while pid_alive(preview.pid) && std::time::Instant::now() < deadline {
+    while pid_alive(pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     // Children that ignored TERM (or the group, once the wrapper is gone).
-    signal("-KILL");
-    let exit = exit_file(&preview);
-    if !exit.exists() {
-        let _ = std::fs::write(&exit, "143\n");
-    }
-    with_live_state(preview)
+    process::kill(pid)
+}
+
+/// Stop a running preview with `end` ([`end_tree`]). If that fails it still
+/// counts as running.
+fn stop(preview: Preview, end: impl FnOnce(u32) -> std::io::Result<()>) -> Result<Preview, String> {
+    crate::stopping::stop(
+        &format!("the preview in lane {:?}", preview.lane),
+        preview.pid,
+        &exit_file(&preview),
+        end,
+    )?;
+    Ok(with_live_state(preview))
 }
 
 /// Stop a lane's preview (the whole process group). The lane is untouched.
 pub fn preview_stop(repo: &Path, lane: &str) -> Result<Preview, String> {
     let preview = find(repo, lane)?;
     let stopped = if preview.running {
-        stop(preview)
+        stop(preview, end_tree)?
     } else {
         preview
     };
@@ -608,37 +613,70 @@ pub fn preview_logs(repo: &Path, lane: &str, max_bytes: usize) -> Result<Preview
     })
 }
 
-/// Stop a lane's preview and forget it; called when the lane is removed.
-pub(crate) fn forget_lane(root: &Path, lane: &str) {
+/// Stop a lane's preview and forget it; called before the lane is removed. An
+/// error if the preview can't be stopped.
+pub(crate) fn forget_lane(root: &Path, lane: &str) -> Result<(), String> {
     let repo = root.to_string_lossy();
     let path = state_path(&repo, lane);
     let Some(preview) = read_state(&path) else {
-        return;
+        return Ok(());
     };
     let preview = with_live_state(preview);
     if preview.running {
-        stop(preview.clone());
+        stop(preview.clone(), end_tree)?;
     }
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&preview.log);
     let _ = std::fs::remove_file(exit_file(&preview));
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A preview that couldn't be stopped still counts as running.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_that_fails_leaves_the_preview_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sleep = std::process::Command::new("sleep");
+        let mut child = process::spawn_detached(sleep.arg("30")).unwrap();
+        let preview: Preview = serde_json::from_value(serde_json::json!({
+            "repo": "/r", "lane": "l", "lane_path": "/r", "command": "c", "source": "cmd",
+            "port": 1, "port_env": "PORT", "url": "", "pid": child.id(),
+            "log": dir.path().join("p.log"), "started_at": 1, "running": true, "ready": true,
+            "exit_code": null, "ended_at": null, "secrets": [],
+        }))
+        .unwrap();
+        crate::chat::tests::temp_home();
+        std::fs::create_dir_all(previews_dir()).unwrap();
+        write_state(&preview).unwrap();
+        crate::chat::tests::assert_private(&state_path(&preview.repo, &preview.lane));
+        let err = stop(preview.clone(), crate::stopping::tests::denied).unwrap_err();
+        assert!(err.contains("the preview in lane \"l\""), "{err}");
+        assert!(!exit_file(&preview).exists());
+        assert!(with_live_state(preview.clone()).running);
+
+        // Reaped as it ends, or it would look alive.
+        let reaper = std::thread::spawn(move || child.wait());
+        let stopped = stop(preview, end_tree).unwrap();
+        assert!(!stopped.running);
+        assert_eq!(stopped.exit_code, Some(143));
+        reaper.join().unwrap().unwrap();
+    }
+
     #[test]
     fn detects_dev_scripts() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(detect(dir.path()), None);
+        assert_eq!(detect(dir.path(), Shell::Sh), None);
         std::fs::write(
             dir.path().join("package.json"),
             r#"{"scripts":{"dev":"vite"}}"#,
         )
         .unwrap();
         assert_eq!(
-            detect(dir.path()).as_deref(),
+            detect(dir.path(), Shell::Sh).as_deref(),
             Some("npm run dev -- --port $PORT --strictPort")
         );
         std::fs::write(dir.path().join("pnpm-lock.yaml"), "").unwrap();
@@ -647,7 +685,10 @@ mod tests {
             r#"{"scripts":{"dev":"next dev"}}"#,
         )
         .unwrap();
-        assert_eq!(detect(dir.path()).as_deref(), Some("pnpm run dev"));
+        assert_eq!(
+            detect(dir.path(), Shell::Sh).as_deref(),
+            Some("pnpm run dev")
+        );
     }
 
     #[test]

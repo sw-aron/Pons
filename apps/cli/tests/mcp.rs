@@ -1,5 +1,8 @@
 //! Drives `pons mcp` over stdio the way an agent (Claude Code, Codex) does.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};

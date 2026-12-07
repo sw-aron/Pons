@@ -16,12 +16,15 @@
 //! landings, reviews and `pons cost` know what a change cost.
 
 use crate::titles::short_intent;
+use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pons_core::agent_settings::ApprovalMode;
 use pons_core::broker::{self, Injection, SecretRef};
 use pons_core::runs::{AgentRunRecord, RunUsage};
+use pons_platform::process::{self, Background, Run, pid_alive};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -197,7 +200,7 @@ pub(crate) fn lane_scope(view: &pons_engine::LaneView) -> Vec<String> {
 /// allowed here goes to the prompt tool or is refused), and, in every
 /// approval mode, the Pons tools no run may use and Pons's own state denied
 /// (#144).
-fn claude_scope_settings(scope: &[String]) -> String {
+fn claude_scope_settings(scope: &[String]) -> Result<String, String> {
     let allow: Vec<String> = scope
         .iter()
         .flat_map(|glob| {
@@ -210,17 +213,17 @@ fn claude_scope_settings(scope: &[String]) -> String {
         .iter()
         .map(|t| format!("mcp__pons__{t}"))
         .collect();
-    deny.extend(crate::chat::approvals::pons_state_denies());
+    deny.extend(crate::chat::approvals::pons_state_denies()?);
     // AskUserQuestion always goes to the permission prompt (the owner
     // answers it in the agent's chat, #157).
-    serde_json::json!({
+    Ok(serde_json::json!({
         "permissions": {
             "allow": allow,
             "deny": deny,
             "ask": [crate::chat::approvals::QUESTION_TOOL],
         }
     })
-    .to_string()
+    .to_string())
 }
 
 /// The approval flags for a lane agent in `mode` (#144).
@@ -256,7 +259,9 @@ fn actor_for(agent: &str, model: Option<&str>) -> String {
 
 pub(crate) fn check_agent(agent: &str) -> Result<(), String> {
     match agent {
-        "claude" | "codex" => Ok(()),
+        // Before a lane is made or an agent queued for it.
+        "claude" => pons_platform::paths::claude_rules(),
+        "codex" => pons_platform::paths::codex_agents(),
         other => Err(format!(
             "unknown agent {other:?} (use \"claude\" or \"codex\")"
         )),
@@ -594,6 +599,8 @@ pub(crate) fn spawn_with(
     spec: SpawnSpec,
     resume: Option<&str>,
 ) -> Result<AgentRun, String> {
+    // Also check saved queues and follow-ups, before archiving an earlier run.
+    check_agent(&spec.agent)?;
     let lane = view.lane.name.as_str();
     let root = pons_engine::find_root(Path::new(&view.lane.path)).map_err(|e| e.to_string())?;
     let repo_str = root.to_string_lossy().into_owned();
@@ -605,8 +612,8 @@ pub(crate) fn spawn_with(
     let log = dir.join(format!("{key}.log"));
     let exit_file = dir.join(format!("{key}.exit"));
     let _ = std::fs::remove_file(&exit_file);
-    let log_file = std::fs::File::create(&log).map_err(|e| format!("creating log: {e}"))?;
-    broker::restrict(&log);
+    let log_file =
+        pons_platform::private::create(&log).map_err(|e| format!("creating log: {e}"))?;
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
 
     let model = spec.model.as_deref();
@@ -630,7 +637,7 @@ pub(crate) fn spawn_with(
     if agent_name == "claude" {
         argv.extend(["--output-format", "stream-json", "--verbose"].map(str::to_owned));
         argv.push("--settings".to_owned());
-        argv.push(claude_scope_settings(&scope));
+        argv.push(claude_scope_settings(&scope)?);
     } else {
         argv.push("--json".to_owned());
     }
@@ -695,18 +702,18 @@ pub(crate) fn spawn_with(
         ));
     }
 
-    // `sh` waits for the agent and writes its exit code, so status survives
-    // this process exiting. Arguments pass through "$@" unquoted-safe.
-    let mut command = Command::new("sh");
+    // A wrapper waits for the agent and writes its exit code, so status
+    // survives this process exiting.
+    let args: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
+    let mut command = Background {
+        run: Run::Program(OsStr::new(&argv[0]), &args),
+        exit: &exit_file,
+        exit_var: "PONS_AGENT_EXIT",
+        stdin: None,
+    }
+    .command(&crate::chat::pons_bin())?;
     command
-        .arg("-c")
-        // Write to a temp file and rename it, so readers never see an empty
-        // exit file (created but not yet written).
-        .arg("\"$@\"; echo $? > \"$PONS_AGENT_EXIT.tmp\" && mv \"$PONS_AGENT_EXIT.tmp\" \"$PONS_AGENT_EXIT\"")
-        .arg("sh")
-        .args(&argv)
         .current_dir(&view.lane.path)
-        .env("PONS_AGENT_EXIT", &exit_file)
         .env("PONS_ACTOR", &actor)
         .env("PONS_THREAD", format!("pons:agent/{lane}"))
         .env("PONS_AGENT_KIND", &spec.kind)
@@ -714,19 +721,13 @@ pub(crate) fn spawn_with(
         .stdin(Stdio::null())
         .stdout(log_file)
         .stderr(log_err);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
     injection.apply(&mut command);
     if approvals {
         crate::chat::approvals::claude_env(&mut command);
     }
     guard_api_billing(&mut command);
-    crate::agent_guard::check_command(&command, std::ffi::OsStr::new(&argv[0]))?;
-    let child = command
-        .spawn()
+    crate::agent_guard::check_command(&command, OsStr::new(&argv[0]))?;
+    let child = process::spawn_detached(&mut command)
         .map_err(|e| format!("could not start {}: {e}", spec.agent))?;
 
     let started_at = now();
@@ -766,7 +767,7 @@ pub(crate) fn spawn_with(
 }
 
 fn write_state(path: &Path, run: &AgentRun) -> Result<(), String> {
-    std::fs::write(path, serde_json::to_string_pretty(run).unwrap())
+    pons_platform::private::write(path, serde_json::to_string_pretty(run).unwrap())
         .map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
@@ -889,15 +890,6 @@ pub(crate) fn guard_api_billing(command: &mut Command) {
     for var in API_BILLING_VARS {
         command.env_remove(var);
     }
-}
-
-pub(crate) fn pid_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 fn repo_root_string(repo: &Path) -> Result<String, String> {
@@ -1080,17 +1072,27 @@ pub struct AgentLog {
 
 /// Stop a running agent (and anything it started). Its lane and edits stay.
 pub fn agent_stop(repo: &Path, lane: &str) -> Result<AgentRun, String> {
-    let run = find(repo, lane)?;
+    stop_run(find(repo, lane)?, process::terminate)
+}
+
+/// [`agent_stop`] with `end` ending the run's processes. If that fails the
+/// run still counts as running, and its approvals stay.
+fn stop_run(
+    run: AgentRun,
+    end: impl FnOnce(u32) -> std::io::Result<()>,
+) -> Result<AgentRun, String> {
     if run.running {
-        let _ = Command::new("kill")
-            .args(["-TERM", &format!("-{}", run.pid)])
-            .stderr(Stdio::null())
-            .status();
-        let exit_file = Path::new(&run.log).with_extension("exit");
-        if !exit_file.exists() {
-            let _ = std::fs::write(&exit_file, "143\n");
-        }
-        crate::chat::approvals::cancel_lane(Path::new(&run.repo), lane, "the agent was stopped");
+        crate::stopping::stop(
+            &format!("the agent in lane {:?}", run.lane),
+            run.pid,
+            &Path::new(&run.log).with_extension("exit"),
+            end,
+        )?;
+        crate::chat::approvals::cancel_lane(
+            Path::new(&run.repo),
+            &run.lane,
+            "the agent was stopped",
+        );
     }
     Ok(with_live_state(run))
 }
@@ -1120,7 +1122,12 @@ fn scrub_file(path: &Path, injection: &Injection) {
     let text = String::from_utf8_lossy(&bytes);
     let scrubbed = injection.redact(&text);
     if scrubbed != text {
-        let _ = std::fs::write(path, scrubbed);
+        // In place, so it keeps its permissions.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(scrubbed.as_bytes()));
     }
 }
 
@@ -1526,16 +1533,22 @@ mod tests {
         let gone = removed(&c);
         assert!(gone.contains(&"ANTHROPIC_API_KEY".to_owned()), "{gone:?}");
         assert!(gone.contains(&"ANTHROPIC_AUTH_TOKEN".to_owned()));
-        let out = Command::new("sh")
-            .args(["-c", "echo \"${ANTHROPIC_API_KEY:-unset}\""])
+        let (shell, show) = if cfg!(windows) {
+            let show = "if defined ANTHROPIC_API_KEY (echo %ANTHROPIC_API_KEY%) else echo unset";
+            ("cmd", ["/d", "/c", show])
+        } else {
+            let show = "echo \"${ANTHROPIC_API_KEY:-unset}\"";
+            ("sh", ["-c", show, "sh"])
+        };
+        let out = Command::new(shell)
+            .args(show)
             .env("ANTHROPIC_API_KEY", "sk-test")
             .env_remove("PONS_ALLOW_API_BILLING")
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "sk-test");
-        let mut c = Command::new("sh");
-        c.args(["-c", "echo \"${ANTHROPIC_API_KEY:-unset}\""])
-            .env("ANTHROPIC_API_KEY", "sk-test");
+        let mut c = Command::new(shell);
+        c.args(show).env("ANTHROPIC_API_KEY", "sk-test");
         guard_api_billing(&mut c);
         assert_eq!(
             String::from_utf8_lossy(&c.output().unwrap().stdout).trim(),
@@ -1566,6 +1579,7 @@ plain text from stderr
 {"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}
 "#;
 
+    #[cfg(unix)]
     #[test]
     fn approval_modes_pick_agent_flags() {
         let f = |agent, mode, scoped| approval_flags(agent, mode, scoped).join(" ");
@@ -1596,16 +1610,82 @@ plain text from stderr
         );
         // Agents can't answer approvals or change the mode in any mode.
         let settings: serde_json::Value =
-            serde_json::from_str(&claude_scope_settings(&[])).unwrap();
+            serde_json::from_str(&claude_scope_settings(&[]).unwrap()).unwrap();
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         assert!(deny.contains(&serde_json::json!("mcp__pons__pons_chat_answer")));
         assert!(deny.contains(&serde_json::json!("mcp__pons__pons_chat_mode")));
     }
 
+    /// A run whose processes couldn't be stopped still counts as running, and
+    /// keeps its approvals.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_that_fails_leaves_the_run_running() {
+        use crate::chat::approvals::{self, ApprovalRequest, ApprovalStatus};
+        let root = crate::chat::tests::temp_home().join("repo-agent-stop");
+        std::fs::create_dir_all(&root).unwrap();
+        let log = root.join("run.log");
+        std::fs::write(&log, "").unwrap();
+        let mut child = Command::new("sleep");
+        let mut child = process::spawn_detached(child.arg("30")).unwrap();
+        let run: AgentRun = serde_json::from_value(serde_json::json!({
+            "repo": root, "lane": "l", "lane_path": root, "agent": "codex", "model": null,
+            "task": "t", "pid": child.id(), "log": log, "started_at": 1, "running": true,
+            "exit_code": null,
+        }))
+        .unwrap();
+        crate::chat::send(
+            &root,
+            &crate::chat::ChatSendOptions {
+                text: "hi".into(),
+                from: Some("human:me".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let asked = approvals::request(
+            &root,
+            &ApprovalRequest {
+                tool: "Bash".into(),
+                requester: "agent".into(),
+                lane: Some("l".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let approval = || approvals::get(&root, asked.id).unwrap().status;
+        let state = root.join("run.json");
+        write_state(&state, &run).unwrap();
+        crate::chat::tests::assert_private(&state);
+
+        let err = stop_run(run.clone(), crate::stopping::tests::denied).unwrap_err();
+        assert!(err.contains("the agent in lane \"l\""), "{err}");
+        assert!(!log.with_extension("exit").exists());
+        assert!(with_live_state(run.clone()).running);
+        assert_eq!(approval(), ApprovalStatus::Pending);
+
+        let stopped = stop_run(run, process::terminate).unwrap();
+        child.wait().unwrap();
+        assert!(!stopped.running);
+        assert_eq!(stopped.exit_code, Some(143));
+        assert_eq!(approval(), ApprovalStatus::Cancelled);
+    }
+
+    /// Claude's deny rules aren't known to work on Windows, so no settings,
+    /// and no agent, rely on them there.
+    #[test]
+    fn lane_agents_need_verified_path_protection() {
+        assert_eq!(check_agent("codex").is_err(), cfg!(windows));
+        assert_eq!(check_agent("claude").is_err(), cfg!(windows));
+        assert_eq!(claude_scope_settings(&[]).is_err(), cfg!(windows));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn claude_settings_allow_edits_only_in_scope() {
         let settings: serde_json::Value =
-            serde_json::from_str(&claude_scope_settings(&["src/auth/**".to_owned()])).unwrap();
+            serde_json::from_str(&claude_scope_settings(&["src/auth/**".to_owned()]).unwrap())
+                .unwrap();
         let allow = settings["permissions"]["allow"].as_array().unwrap();
         assert!(allow.contains(&serde_json::json!("Edit(src/auth/**)")));
         assert!(allow.contains(&serde_json::json!("Write(src/auth/**)")));

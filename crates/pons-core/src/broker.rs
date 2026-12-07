@@ -2,10 +2,11 @@
 //! the real values only into the processes it starts.
 //!
 //! Values live in the OS keychain (the macOS login keychain through the
-//! `security` tool, or the Secret Service through `secret-tool` on Linux),
-//! never in a Pons file. Pons keeps only metadata in `~/.pons/secrets.toml`:
-//! each secret's name, description, scope (global or a list of repos),
-//! created and rotated times, a version that rotation bumps, and its grants.
+//! `security` tool, the Secret Service through `secret-tool` on Linux, or
+//! Windows Credential Manager), never in a Pons file. Pons keeps only metadata
+//! in `~/.pons/secrets.toml`: each secret's name, description, scope (global
+//! or a list of repos), created and rotated times, a version that rotation
+//! bumps, and its grants.
 //!
 //! A grant names who gets a secret injected when Pons starts a process for
 //! them: `agent:claude` (any model), `agent:claude@<model>`, `agent:codex`,
@@ -193,7 +194,7 @@ fn now() -> i64 {
 }
 
 fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+    pons_platform::paths::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// Every secret's metadata, sorted by name.
@@ -500,6 +501,8 @@ pub enum Backend {
     MacKeychain,
     /// Secret Service (GNOME Keyring, KWallet) through `secret-tool`.
     SecretTool,
+    /// Windows Credential Manager.
+    WindowsCredentials,
     /// Plain files in a directory. Insecure; for tests only.
     File(PathBuf),
 }
@@ -522,8 +525,10 @@ impl Backend {
             Ok(Backend::MacKeychain)
         } else if cfg!(target_os = "linux") {
             Ok(Backend::SecretTool)
+        } else if cfg!(windows) {
+            Ok(Backend::WindowsCredentials)
         } else {
-            Err("no keychain backend for this OS: Pons stores secrets in the macOS keychain or the Linux Secret Service".into())
+            Err("no keychain backend for this OS: Pons stores secrets in the macOS keychain, the Linux Secret Service or Windows Credential Manager".into())
         }
     }
 
@@ -531,6 +536,7 @@ impl Backend {
         match self {
             Backend::MacKeychain => "macOS keychain".into(),
             Backend::SecretTool => "Secret Service (secret-tool)".into(),
+            Backend::WindowsCredentials => "Windows Credential Manager".into(),
             Backend::File(dir) => format!("files in {} (insecure, tests only)", dir.display()),
         }
     }
@@ -568,14 +574,13 @@ impl Backend {
                 }
                 Ok(())
             }
+            Backend::WindowsCredentials => windows_credentials::store(name, value),
             Backend::File(dir) => {
                 std::fs::create_dir_all(dir)
                     .map_err(|e| format!("creating {}: {e}", dir.display()))?;
-                let path = dir.join(name);
-                std::fs::write(&path, value)
-                    .map_err(|e| format!("writing {}: {e}", path.display()))?;
-                restrict(&path);
-                Ok(())
+                let path = dir.join(&*file_name(name));
+                pons_platform::private::write(&path, value)
+                    .map_err(|e| format!("writing {}: {e}", path.display()))
             }
         }
     }
@@ -619,7 +624,8 @@ impl Backend {
                 }
                 Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
             }
-            Backend::File(dir) => match std::fs::read_to_string(dir.join(name)) {
+            Backend::WindowsCredentials => windows_credentials::fetch(name),
+            Backend::File(dir) => match std::fs::read_to_string(dir.join(&*file_name(name))) {
                 Ok(v) => Ok(Some(v)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(format!("reading {name}: {e}")),
@@ -652,12 +658,73 @@ impl Backend {
                 )?;
                 Ok(())
             }
-            Backend::File(dir) => match std::fs::remove_file(dir.join(name)) {
+            Backend::WindowsCredentials => windows_credentials::delete(name),
+            Backend::File(dir) => match std::fs::remove_file(dir.join(&*file_name(name))) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(format!("deleting {name}: {e}")),
             },
         }
+    }
+}
+
+/// The file backend's file for a secret. Pons's own secrets have `:` in
+/// their names, which on Windows would write a hidden stream of another file.
+fn file_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) && name.contains(':') {
+        return name.replace(':', "%3a").into();
+    }
+    name.into()
+}
+
+/// Secrets in Windows Credential Manager, as `pons/<name>~<hash>`: its names
+/// ignore case and ours don't, so the hash keeps `KEY` and `key` apart.
+#[cfg(windows)]
+mod windows_credentials {
+    use pons_platform::credentials;
+
+    fn target(name: &str) -> String {
+        let hash = crate::remote::hash_token(name);
+        format!("{}/{name}~{}", super::SERVICE, &hash[..8])
+    }
+
+    pub fn store(name: &str, value: &str) -> Result<(), String> {
+        credentials::store(&target(name), name, value.as_bytes())
+            .map_err(|e| format!("storing {name} in Windows Credential Manager failed: {e}"))
+    }
+
+    pub fn fetch(name: &str) -> Result<Option<String>, String> {
+        let read = credentials::fetch(&target(name))
+            .map_err(|e| format!("reading {name} from Windows Credential Manager failed: {e}"))?;
+        read.map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| format!("{name} in Windows Credential Manager isn't text"))
+        })
+        .transpose()
+    }
+
+    pub fn delete(name: &str) -> Result<(), String> {
+        credentials::delete(&target(name))
+            .map_err(|e| format!("deleting {name} from Windows Credential Manager failed: {e}"))
+    }
+}
+
+#[cfg(not(windows))]
+mod windows_credentials {
+    fn unavailable<T>() -> Result<T, String> {
+        Err("Windows Credential Manager is only on Windows".into())
+    }
+
+    pub fn store(_: &str, _: &str) -> Result<(), String> {
+        unavailable()
+    }
+
+    pub fn fetch(_: &str) -> Result<Option<String>, String> {
+        unavailable()
+    }
+
+    pub fn delete(_: &str) -> Result<(), String> {
+        unavailable()
     }
 }
 
@@ -724,15 +791,6 @@ fn run_with_stdin(
         .map_err(|e| format!("waiting for {program}: {e}"))
 }
 
-/// Make a file readable by its owner only (best effort).
-pub fn restrict(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-}
-
 /// One `KEY=VALUE` line of a `.env` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvLine {
@@ -779,6 +837,21 @@ pub fn env_reference(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_backend_replaces_readable_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("KEY"), "a readable file").unwrap();
+        let backend = Backend::File(tmp.path().to_owned());
+        backend.store("KEY", "hush").unwrap();
+        assert_eq!(backend.fetch("KEY").unwrap().as_deref(), Some("hush"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = std::fs::metadata(tmp.path().join("KEY")).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+    }
 
     #[test]
     fn selectors_match_agents_and_lanes() {

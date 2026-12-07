@@ -2,6 +2,9 @@
 //! `$PONS_HOME`, tokens in the file test backend, a fake `gh` that records
 //! the `GH_TOKEN` it was given, and MCP. No network.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

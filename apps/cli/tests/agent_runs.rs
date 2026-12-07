@@ -1,6 +1,9 @@
 //! Cost per lane, auto-fix lanes and `pons ask`, end to end with a fake
 //! `claude` on PATH (no real model calls).
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

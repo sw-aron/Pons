@@ -177,7 +177,7 @@ impl Approval {
         if now >= self.expires_at {
             return Some("nobody answered in time");
         }
-        if self.waiter_pid > 0 && !crate::agents::pid_alive(self.waiter_pid) {
+        if self.waiter_pid > 0 && !pons_platform::process::pid_alive(self.waiter_pid) {
             return Some("the run that asked is gone");
         }
         None
@@ -387,9 +387,10 @@ fn close(
 /// Answer a pending approval as a person. Refused for agent actors (no run
 /// approves its own request), and for approvals already settled.
 pub fn answer(root: &Path, answer: &ApprovalAnswer) -> Result<Approval, String> {
-    let by = answer.by.clone().unwrap_or_else(|| {
-        pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
-    });
+    let by = answer
+        .by
+        .clone()
+        .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string());
     let actor: pons_core::Actor = by.parse().map_err(|e: pons_core::ParseError| e.0)?;
     if actor.kind != pons_core::ActorKind::Human {
         return Err(format!(
@@ -833,18 +834,24 @@ pub const EXIT_WRAP_UP_TOOLS: &[&str] = &["pons_issue_comment", "pons_issue_clos
 /// agent settings (the default approval mode), remote permissions and the
 /// chats (approvals, the chosen mode). Lanes may live under `~/.pons` too,
 /// so this names files rather than the whole directory.
-pub fn pons_state_denies() -> Vec<String> {
+///
+/// An error where such rules aren't known to work ([`claude_rule`]): the run
+/// must not start without them.
+///
+/// [`claude_rule`]: pons_platform::paths::claude_rule
+pub fn pons_state_denies() -> Result<Vec<String>, String> {
     let home = pons_core::registry::pons_home();
-    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    let home = pons_platform::paths::canonicalize(&home).unwrap_or(home);
+    let rule = pons_platform::paths::claude_rule;
     let targets = [
-        format!("/{}", home.join("agents.toml").display()),
-        format!("/{}", home.join("permissions.toml").display()),
-        format!("/{}/**", home.join("chat").display()),
+        rule(&home.join("agents.toml"))?,
+        rule(&home.join("permissions.toml"))?,
+        format!("{}/**", rule(&home.join("chat"))?),
     ];
-    EDIT_TOOLS
+    Ok(EDIT_TOOLS
         .iter()
         .flat_map(|tool| targets.iter().map(move |t| format!("{tool}({t})")))
-        .collect()
+        .collect())
 }
 
 /// Claude Code tools that only read.
@@ -964,7 +971,7 @@ pub fn decide(
             Requester::Agent { lane_path, scope } => {
                 let lane = resolve(lane_path, ".");
                 if let Ok(rel) = path.strip_prefix(&lane) {
-                    let rel = rel.to_string_lossy();
+                    let rel = pons_platform::paths::to_slash(rel);
                     if scope.is_empty()
                         || scope
                             .iter()
@@ -1010,7 +1017,7 @@ fn resolve(cwd: &Path, path: &str) -> PathBuf {
     let mut rest = Vec::new();
     let mut base = clean.clone();
     loop {
-        if let Ok(real) = std::fs::canonicalize(&base) {
+        if let Ok(real) = pons_platform::paths::canonicalize(&base) {
             let mut out = real;
             for part in rest.iter().rev() {
                 out.push(part);

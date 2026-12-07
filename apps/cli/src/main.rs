@@ -38,6 +38,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run a background command (an agent, a preview) so that all of it can
+    /// be stopped, and write its exit code to a file.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Supervise {
+        #[arg(long)]
+        exit: PathBuf,
+        /// Its input (default: none).
+        #[arg(long)]
+        stdin: Option<PathBuf>,
+        /// `run` is a command line for this shell.
+        #[arg(long)]
+        shell: Option<String>,
+        #[arg(last = true, required = true)]
+        run: Vec<std::ffi::OsString>,
+    },
     /// Start managing a repo with Pons (runs `git init` if needed).
     Init {
         /// Directory to initialize (default: current directory).
@@ -2054,7 +2070,22 @@ enum DaemonCommand {
 }
 
 fn main() {
+    pons_platform::with_main_stack(run_main)
+}
+
+fn run_main() {
     let cli = Cli::parse();
+    #[cfg(windows)]
+    if let Command::Supervise {
+        exit,
+        stdin,
+        shell,
+        run,
+    } = &cli.command
+    {
+        let code = pons_platform::process::supervise(exit, stdin.as_deref(), shell.as_deref(), run);
+        std::process::exit(code);
+    }
     let json = cli.json;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2077,6 +2108,8 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let out = Output { json: cli.json };
     match cli.command {
+        #[cfg(windows)]
+        Command::Supervise { .. } => unreachable!("run_main runs it"),
         Command::Init { path, lanes_dir } => {
             let path = path.map(|p| cwd.join(p)).unwrap_or(cwd);
             let lanes_dir = lanes_dir.map(|d| d.to_string_lossy().into_owned());
@@ -3244,9 +3277,9 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let actor = match actor {
                 Some(a) => Some(a.parse::<Actor>()?.to_string()),
-                None if text.is_some() => Some(
-                    Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string(),
-                ),
+                None if text.is_some() => {
+                    Some(Actor::human(pons_platform::user_name()).to_string())
+                }
                 None => None,
             };
             let note: Option<HandoffNote> = call(
@@ -4136,15 +4169,7 @@ fn read_secret_value(name: &str, from_env: Option<&str>) -> Result<String> {
     let mut value = String::new();
     if std::io::stdin().is_terminal() {
         eprint!("Value for {name} (not shown): ");
-        let _ = std::process::Command::new("stty")
-            .arg("-echo")
-            .stdin(std::process::Stdio::inherit())
-            .status();
-        let read = std::io::stdin().read_line(&mut value);
-        let _ = std::process::Command::new("stty")
-            .arg("echo")
-            .stdin(std::process::Stdio::inherit())
-            .status();
+        let read = pons_platform::console::without_echo(|| std::io::stdin().read_line(&mut value))?;
         eprintln!();
         read.context("reading the value")?;
     } else {
@@ -4952,7 +4977,7 @@ async fn report_landed_issue(cwd: &Path, landed: &LandOutcome) {
 fn actor_or_user(actor: Option<String>) -> Result<String> {
     Ok(match actor {
         Some(a) => a.parse::<Actor>()?.to_string(),
-        None => Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string(),
+        None => Actor::human(pons_platform::user_name()).to_string(),
     })
 }
 
@@ -5251,12 +5276,16 @@ fn render_github_app(st: &pons_core::github_app::AppStatus) -> String {
 
 /// Open a URL with the OS's handler; false if that couldn't start.
 fn open_in_browser(url: &str) -> bool {
-    let program = if cfg!(target_os = "macos") {
-        "open"
+    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else if cfg!(windows) {
+        // Not `cmd /c start`, which would read `&` in the URL as its own.
+        ("rundll32", &["url.dll,FileProtocolHandler"])
     } else {
-        "xdg-open"
+        ("xdg-open", &[])
     };
     std::process::Command::new(program)
+        .args(args)
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -5283,7 +5312,7 @@ impl Output {
 /// The lane whose working copy contains `cwd`, if any. Read from the lane's
 /// own `.jj` directory, so it needs no repo access.
 fn current_lane(cwd: &Path) -> Option<String> {
-    let cwd = std::fs::canonicalize(cwd).ok()?;
+    let cwd = pons_platform::paths::canonicalize(cwd).ok()?;
     for dir in cwd.ancestors() {
         let jj = dir.join(".jj");
         if jj.join(pons_core::LANE_ROOT_POINTER).is_file() {
@@ -5311,7 +5340,7 @@ fn approver(explicit: Option<String>) -> Result<String> {
     }
     let actor = match explicit.or(env) {
         Some(a) => a.parse::<Actor>()?,
-        None => Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())),
+        None => Actor::human(pons_platform::user_name()),
     };
     Ok(actor.to_string())
 }
@@ -5343,7 +5372,7 @@ struct Here {
 }
 
 fn locate(cwd: &Path) -> Result<Here> {
-    let cwd = std::fs::canonicalize(cwd).context("resolving current directory")?;
+    let cwd = pons_platform::paths::canonicalize(cwd).context("resolving current directory")?;
     for dir in cwd.ancestors() {
         let jj = dir.join(".jj");
         if jj.join(pons_core::LANE_ROOT_POINTER).is_file() {
@@ -5371,7 +5400,7 @@ fn split_line(target: &str) -> (&str, Option<usize>) {
 
 /// Turn a path typed relative to `cwd` into one relative to the lane or repo root.
 fn repo_relative(here: &Here, cwd: &Path, file: &str) -> Result<String> {
-    let cwd = std::fs::canonicalize(cwd).context("resolving current directory")?;
+    let cwd = pons_platform::paths::canonicalize(cwd).context("resolving current directory")?;
     let mut parts: Vec<std::ffi::OsString> = Vec::new();
     for part in cwd.join(file).components() {
         match part {
@@ -5386,7 +5415,7 @@ fn repo_relative(here: &Here, cwd: &Path, file: &str) -> Result<String> {
     let rel = full
         .strip_prefix(&here.base)
         .map_err(|_| anyhow!("{} is outside {}", full.display(), here.base.display()))?;
-    Ok(rel.to_string_lossy().into_owned())
+    Ok(pons_platform::paths::to_slash(rel))
 }
 
 fn render_landed(landed: &LandOutcome) -> String {
@@ -7528,6 +7557,8 @@ mod tests {
             ("agent unqueue", "pons_agent_unqueue"),
             // Internal: the background runner `pons agent send` starts.
             ("agent worker", ""),
+            #[cfg(windows)]
+            ("supervise", ""),
             ("chat send", "pons_chat_send"),
             ("chat log", "pons_chat_log"),
             ("chat open", "pons_chat_open"),

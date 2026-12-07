@@ -40,8 +40,7 @@ pub fn pons_home() -> PathBuf {
     if let Some(dir) = std::env::var_os("PONS_HOME") {
         return PathBuf::from(dir);
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    pons_platform::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".pons")
 }
