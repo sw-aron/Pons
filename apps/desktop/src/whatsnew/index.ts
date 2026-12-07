@@ -22,6 +22,32 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.10",
+    date: "2026-12-07",
+    items: [
+      {
+        title: "Tidier sidebar",
+        text: "Finished lanes and tasks fold under Inactive. A project's blue dot stays on while any of its agents is working, and General shows what it's watching on its own line.",
+      },
+      {
+        title: "Tables in chat",
+        text: "Tables show as real tables, even right under a line of text. On the phone, this needs a new install.",
+      },
+      {
+        title: "Typing keeps your place",
+        text: "The chat no longer scrolls up as you type, and a tall message box no longer covers the last messages.",
+      },
+      {
+        title: "Commands you ran",
+        text: "Commands you run in a chat get their own card with a blue edge, so they're easy to tell from the chat's work.",
+      },
+      {
+        title: "Clearer updates in General",
+        text: "Updates it hasn't read yet say Waiting for General, and your watch instructions fold away.",
+      },
+    ],
+  },
+  {
     version: "0.2.9",
     date: "2026-12-07",
     items: [
