@@ -113,9 +113,7 @@ pub fn install(ponsd: Option<&Path>) -> Result<String, String> {
     if cfg!(target_os = "macos") {
         std::fs::write(&file, launchd_plist(&ponsd, &log_file()))
             .map_err(|e| format!("writing {}: {e}", file.display()))?;
-        // Reinstalling: unload the old definition first; ignore "not loaded".
-        let _ = Command::new("launchctl").arg("unload").arg(&file).output();
-        run("launchctl", &["load", "-w", &file.to_string_lossy()])?;
+        launchd_reload(Path::new("launchctl"), &file)?;
     } else {
         std::fs::write(&file, systemd_unit(&ponsd))
             .map_err(|e| format!("writing {}: {e}", file.display()))?;
@@ -141,8 +139,7 @@ pub fn restart() -> Result<String, String> {
         return Err("ponsd isn't installed as a background service (`pons daemon install`)".into());
     }
     if cfg!(target_os = "macos") {
-        let _ = Command::new("launchctl").arg("unload").arg(&file).output();
-        run("launchctl", &["load", "-w", &file.to_string_lossy()])?;
+        launchd_reload(Path::new("launchctl"), &file)?;
     } else {
         run("systemctl", &["--user", "restart", "ponsd.service"])?;
     }
@@ -270,6 +267,53 @@ pub fn render_status(s: &DaemonStatus) -> String {
     out
 }
 
+/// Unload the service if it's loaded, wait for it to go, load it, and make
+/// sure it's there. `$1` is launchctl, `$2` the plist, `$3` the label.
+const LAUNCHD_RELOAD: &str = r#"
+"$1" unload "$2" >/dev/null 2>&1
+i=0
+while [ $i -lt 40 ] && "$1" list "$3" >/dev/null 2>&1; do sleep 0.25; i=$((i+1)); done
+i=0
+while :; do
+  out=$("$1" load -w "$2" 2>&1)
+  "$1" list "$3" >/dev/null 2>&1 && exit 0
+  i=$((i+1))
+  [ $i -ge 20 ] && break
+  sleep 0.5
+done
+echo "$out" >&2
+exit 1
+"#;
+
+/// Start the launchd service afresh. Both halves run in one process of its
+/// own group: a ponsd that stops takes the `!` commands it runs with it, and
+/// this may be one of them (`pons daemon restart` with Run here), which would
+/// leave ponsd stopped.
+fn launchd_reload(launchctl: &Path, file: &Path) -> Result<(), String> {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", LAUNCHD_RELOAD, "sh"])
+        .args([launchctl, file])
+        .arg(LABEL);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let out = command
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("running launchctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "loading {} with launchctl failed: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
     let out = Command::new(program)
         .args(args)
@@ -364,6 +408,50 @@ mod tests {
         let unit = systemd_unit(ponsd);
         assert!(unit.contains("ExecStart=/opt/pons/ponsd\n"));
         assert_eq!(binary_from_unit(&unit).as_deref(), Some(ponsd));
+    }
+
+    /// Restarting from a `!` command: "unload" stops that command's process
+    /// group (as ponsd does when it shuts down), and "load" must still run.
+    #[cfg(unix)]
+    #[test]
+    fn reload_survives_the_command_that_asked_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        const DIR: &str = "PONS_TEST_LAUNCHD_RELOAD";
+        if let Some(dir) = std::env::var_os(DIR) {
+            // The `!` command.
+            let dir = PathBuf::from(dir);
+            let _ = launchd_reload(&dir.join("launchctl"), &dir.join("x.plist"));
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("launchctl");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ncd \"$(dirname \"$0\")\"\ncase $1 in\n\
+             unload) while [ ! -s pid ]; do sleep 0.05; done; kill -KILL \"-$(cat pid)\" ;;\n\
+             load) touch loaded ;;\n\
+             list) [ -e loaded ] ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut caller = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "service::tests::reload_survives_the_command_that_asked_for_it",
+            ])
+            .env(DIR, tmp.path())
+            .stdout(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::fs::write(tmp.path().join("pid"), caller.id().to_string()).unwrap();
+        assert!(!caller.wait().unwrap().success(), "the caller was stopped");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !tmp.path().join("loaded").exists() {
+            assert!(std::time::Instant::now() < deadline, "never loaded again");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     #[test]
