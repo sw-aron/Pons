@@ -44,6 +44,9 @@ export const collapse = {
   none: (repos: string[]) => setCollapsedState(Object.fromEntries(Object.entries(collapsed).filter(([k]) => !repos.includes(k)))),
 };
 export const taskKey = (repo: string, id: string) => `task:${repo}\n${id}`;
+/** Whether a project's inactive rows are shown. They're hidden by default, so
+ * unlike the others this key being set means open. */
+export const inactiveKey = (repo: string) => `inactive:${repo}`;
 
 export function useCollapsed(): Collapsed {
   return useSyncExternalStore(

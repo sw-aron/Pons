@@ -2094,7 +2094,12 @@ round Stop (the only red in the app, a state colour) while a turn runs;
 "Stop and drop queue" (`clear_queue`, after a confirmDialog) shows while
 messages are queued, and New session (`chat_reset`, after a confirmDialog)
 sits in the header. A new-session notice ("started session N", "session N ended") clears what came
-before it. Unknown entry kinds render as notices.
+before it. Unknown entry kinds render as notices. The transcript ends above
+the composer however tall it gets (text, chips, window size): a reader at the
+end stays there, one who scrolled up keeps their place, and typing never
+scrolls it. Markdown tables render as on GitHub (a header and a separator row
+with as many cells, also right under a paragraph; on the phone too), and a
+wide one scrolls inside itself.
 
 **Composer details (#104).**
 - **Attachments.** The paperclip opens the system file picker (Tauri
@@ -2438,8 +2443,11 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   (chat icon, running dot, queued count; not draggable, no `+ New lane`,
   hidden while searching) opens it: a top bar and the shared chat panel
   (route `{kind: "general"}`). Tool-call links go to the repo the call
-  named. The row shows "watching A, B"; the page's top bar has a "Watching:
-  A, B" chip per watch (instructions on hover) with Stop.
+  named. The row shows "Watching A, B" on a second
+  line under its name (cut with an ellipsis); the page's top bar has a "Watching:
+  A, B" chip per watch (instructions on hover) with Stop. In its event cards
+  the watches' instructions fold under "Your instructions", and one it hasn't
+  read yet says "Waiting for General" (in other chats, "Waiting for this chat").
 - **Phone.** A "General" card above the project list (when the host answers
   `chat_status` for `@general`) opens the main chat screen with
   `repo=@general`, without the queued-exit controls, with a "Watching: A, B
@@ -3870,7 +3878,7 @@ Sidebar: tasks fold, problems are status rows (#81). Under each project
 
 - **The project row is the main chat**: clicking it opens the project's
   Chat tab (there is no separate "Chat" row). A pulsing dot shows the main
-  chat working and "N queued" its waiting messages. The ＋ on it and New
+  chat or any of the project's agents working, and "N queued" its waiting messages. The ＋ on it and New
   lane in its right-click menu start a lane; the repo view's top-bar "New
   lane" button is gone.
 - **Tasks fold** (the tree from `pons task tree`, Tauri `task_tree`, polled
@@ -3896,6 +3904,27 @@ Sidebar: tasks fold, problems are status rows (#81). Under each project
   step role, else the agent's name; `done`, `failed`, `stopped`), else
   `conflict` or how many files changed. Lanes used by a task (its lane,
   attempts, combined lane, step lanes) only show under the task.
+- **Inactive rows fold away**: an expanded project lists its active lanes and
+  tasks, then one "Inactive · N" row (collapsed by default; the choice is
+  remembered per project under `inactive:<repo>` with the folds above). With
+  nothing active, only that row shows. The rule is `inactiveRows` in
+  `apps/desktop/src/sidebarInactive.ts`:
+  - A lane is inactive only when it has landed and has no new changes. It
+    stays visible with a running or queued agent, an agent run since the
+    landing (by change id, however it ended), a paused agent queue, a
+    conflict, a landing-queue entry, a pending approval or question, or while
+    it's open on screen. Runs from before the landing are settled by it.
+    An open lane (never landed, or given a new intent) always stays, so
+    "done" with unlanded changes does too.
+  - A task is inactive only when it and its sub-tasks are `done` or `landed`
+    and each of its lanes is removed, or has landed with no changes and
+    nothing above going on. Empty open lanes do not establish completion.
+    Worker lanes whose changes were integrated by hand in another lane still
+    hold them, so that task stays until those lanes are removed.
+  - Whatever the app can't tell stays visible: a failed refresh unfolds rows
+    rather than relying on stale facts.
+  - Nothing is archived, and a row returns when it becomes active. Search
+    ignores the fold.
 - Search matches task goals too: a matching task shows with its ancestors.
 - Reading the tree is the existing `pons_tasks` MCP tool (`pons task tree`), so the parity
   rule adds nothing.

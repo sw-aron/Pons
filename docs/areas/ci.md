@@ -29,7 +29,7 @@ change anything in `.github/`. Checked end to end on 2026-12-04 (#175).
 | --- | --- | --- | --- |
 | `ci.yml` | PRs to `main` | `quick checks` (ubuntu, under a minute): versions match, actionlint, `cargo fmt --check`. | The PR shows red. `quick checks` is the required check ("up to date" is off). |
 | `test.yml` | Called by release and nightly; on demand | `pick macOS runner`, then `check (ubuntu-latest)` on GitHub and `check (macos-latest)` on the picked Mac: fmt, clippy, tests. | Reported by its caller. |
-| `release.yml` | `v*` tag push; on demand (untick **publish** for a build-only test run) | `prepare` (ubuntu): versions, updater key, code-signing certificate, draft release, pick Mac. In parallel: `test` (test.yml) and `macos` (picked Mac, one at a time: temporary keychain, universal build, code-signs, uploads app + `latest.json` to the draft, checks the signatures, removes the keychain). `publish` (ubuntu) waits for both, publishes, checks `latest.json`. | Nothing ships; `tell-owner` opens an issue. Re-run the failed run: it reuses the draft. |
+| `release.yml` | `v*` tag push; on demand (untick **publish** for a build-only test run; tick **skip_tests** to leave `test` out) | `prepare` (ubuntu): versions, updater key, code-signing certificate, draft release, pick Mac. In parallel: `test` (test.yml) and `macos` (picked Mac, one at a time: temporary keychain, universal build, code-signs, uploads app + `latest.json` to the draft, checks the signatures, removes the keychain). `publish` (ubuntu) waits for both, publishes, checks `latest.json`. With **skip_tests**, `test` doesn't run and `publish` needs only `prepare` and `macos`. | Nothing ships; `tell-owner` opens an issue. Re-run the failed run: it reuses the draft. |
 | `nightly.yml` | 10:00 UTC (midnight Hawaii); on demand | `changed` skips the night if main is the last release tag or the commit the previous nightly saw; else `test` (test.yml). | `tell-owner` opens a "Nightly test failed" issue. |
 | `windows.yml` | On demand only | `check (windows)` on the laptop (`pons-windows`). | Expected to fail until #150 makes ponsd build on Windows. Then it joins `test.yml` (releases and nightly), not PRs. |
 | `bench.yml` | On demand only | `pick macOS runner`, then bench on the picked Mac and on hosted Linux. | Nothing automatic; it's run by hand. |
@@ -37,6 +37,31 @@ change anything in `.github/`. Checked end to end on 2026-12-04 (#175).
 A tag push and a manual run of `release.yml` from `main` both publish to the
 tag `v<version from tauri.conf.json>`. A manual run creates the tag if it
 doesn't exist yet. A version that is already published is refused: bump it.
+
+**skip_tests** (manual runs only, off by default) is for re-publishing code
+whose tests already passed, saving the test run. Tag pushes always test, and
+without it `publish` needs `test` to succeed. The run summary says tests were
+skipped and links a run (release, nightly or Test) in which both checks passed
+for the same commit, or says none was found. It doesn't refuse to publish
+then: whoever ticks the box decides. A new commit, even a workflow-only fix,
+has no tests of its own.
+
+Publishing always requires `prepare` and `macos` to succeed and the workflow
+not to be cancelled. With those conditions met:
+
+| Trigger | `skip_tests` | `publish` | Test result required to publish |
+| --- | --- | --- | --- |
+| Tag push | Not available | Always on | `success` |
+| Manual | Off (default) | On | `success` |
+| Manual | On | On | `skipped` (or `success`) |
+| Manual | Either | Off | Never publishes; no draft is created. |
+
+Failed or cancelled tests always block publishing, even with `skip_tests`
+on. Skipped tests block it unless a manual run requested the skip. The
+`publish` job may still run with **publish** off, but its publishing step is
+skipped. `tell-owner` still runs if any of `prepare`, `test`, `macos` or
+`publish` fails, including when another dependency was skipped. Cancellation
+or skipping alone doesn't send a failure notification.
 
 ## Which Mac runs a macOS job
 

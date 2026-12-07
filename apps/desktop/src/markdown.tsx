@@ -88,8 +88,39 @@ type Block =
 
 const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 
+// Starts a block that ends a paragraph or table (besides a list).
+const BLOCK_START = /^\s*(```|~~~|#{1,6}\s|>)/;
+
+/** A table row's cells. A `|` that's escaped or inside `code` doesn't split. */
 function splitRow(line: string): string[] {
-  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  const cells = [""];
+  const row = line.trim().replace(/^\|/, "");
+  for (const [tok] of row.matchAll(/`[^`]*`|\\\||[\s\S]/g)) {
+    if (tok === "|") cells.push("");
+    else cells[cells.length - 1] += tok.replaceAll("\\|", "|");
+  }
+  if (cells.length > 1 && !cells[cells.length - 1].trim()) cells.pop();
+  return cells.map((c) => c.trim());
+}
+
+/** A table starts at line `i`: a header row, then a separator row with as many cells (as on GitHub). */
+function isTableStart(lines: string[], i: number): boolean {
+  const sep = lines[i + 1];
+  return lines[i].includes("|") && !!sep?.includes("|") && !LIST_ITEM.test(lines[i])
+    && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(sep)
+    && splitRow(lines[i]).length === splitRow(sep).length;
+}
+
+/** The table at line `i` (see isTableStart) and the line after it. Rows get as many cells as the header. */
+function readTable(lines: string[], i: number): { head: string[]; rows: string[][]; next: number } {
+  const head = splitRow(lines[i]);
+  const rows: string[][] = [];
+  let next = i + 2;
+  while (next < lines.length && lines[next].includes("|") && !BLOCK_START.test(lines[next]) && !LIST_ITEM.test(lines[next])) {
+    const cells = splitRow(lines[next++]);
+    rows.push(head.map((_, c) => (c === head.length - 1 ? cells.slice(c).join(" | ") : cells[c] ?? "")));
+  }
+  return { head, rows, next };
 }
 
 export function parseBlocks(src: string): Block[] {
@@ -117,11 +148,9 @@ export function parseBlocks(src: string): Block[] {
       blocks.push({ kind: "quote", text: body.join("\n") });
       continue;
     }
-    if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1])) {
-      const head = splitRow(line);
-      const rows: string[][] = [];
-      i += 2;
-      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) rows.push(splitRow(lines[i++]));
+    if (isTableStart(lines, i)) {
+      const { head, rows, next } = readTable(lines, i);
+      i = next;
       blocks.push({ kind: "table", head, rows });
       continue;
     }
@@ -146,7 +175,8 @@ export function parseBlocks(src: string): Block[] {
     }
     const body: string[] = [];
     while (
-      i < lines.length && lines[i].trim() && !/^\s*(```|~~~|#{1,6}\s|>)/.test(lines[i]) && !LIST_ITEM.test(lines[i])
+      i < lines.length && lines[i].trim() && !BLOCK_START.test(lines[i]) && !LIST_ITEM.test(lines[i])
+      && !isTableStart(lines, i)
     ) body.push(lines[i++]);
     if (!body.length) body.push(lines[i++]);
     blocks.push({ kind: "p", text: body.join("\n") });

@@ -33,6 +33,10 @@ on:
         description: Publish the release (off = build only, to test the pipeline)
         type: boolean
         default: true
+      skip_tests:
+        description: Skip tests (only to re-publish code whose tests already passed)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -46,6 +50,10 @@ jobs:
   # 0.2.5 failed there only after a 40-minute build) and pick the Mac.
   prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # To find the run that tested this commit (skip_tests).
+      actions: read
     outputs:
       mac: ${{ steps.pick.outputs.runs-on }}
       version: ${{ steps.version.outputs.version }}
@@ -57,6 +65,33 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+
+      # A run covered the commit if both of test.yml's checks passed in it,
+      # whatever became of the rest of the run. A failed lookup only changes
+      # the summary, never the release.
+      - name: Note in the summary that tests are skipped
+        if: github.event_name == 'workflow_dispatch' && inputs.skip_tests
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions"
+          covered=""
+          lookup=ok
+          runs=$(gh api "$api/runs?head_sha=$GITHUB_SHA&per_page=100" \
+            --jq '.workflow_runs[] | select(.path | test("/(release|nightly|test)\\.yml($|@)")) | "\(.id) \(.html_url)"') || lookup=failed
+          while read -r id url; do
+            [ -n "$id" ] || continue
+            passed=$(gh api --paginate "$api/runs/$id/jobs?filter=all&per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "success") | .name | capture("(^|/ )check \\((?<os>ubuntu|macos)-latest\\)$").os') \
+              || { lookup=failed; continue; }
+            if [ "$(sort -u <<<"$passed" | grep -c .)" = 2 ]; then covered=$url; break; fi
+          done <<<"$runs"
+          if [ -n "$covered" ]; then
+            result="Tests for \`$GITHUB_SHA\` passed in [this run]($covered)."
+          elif [ "$lookup" = failed ]; then
+            result="Couldn't check whether another run tested \`$GITHUB_SHA\`."
+          else
+            result="**No run found whose tests passed for \`$GITHUB_SHA\`.**"
+          fi
+          printf '### Tests skipped\n\nThis run was started with **skip_tests**. %s\n' "$result" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Check the signing setup and version
         id: version
@@ -169,8 +204,10 @@ jobs:
           # The build signs: not on the Studio (see the action).
           signing: "true"
 
-  # The full suite, in parallel with the build; publish waits for both.
+  # The full suite, in parallel with the build; publish waits for both. Only
+  # a manual run with skip_tests leaves it out; tag pushes always test.
   test:
+    if: github.event_name != 'workflow_dispatch' || !inputs.skip_tests
     uses: ./.github/workflows/test.yml
     secrets: inherit
 
@@ -335,6 +372,16 @@ jobs:
   # non-prerelease release; this is the moment installed apps see it.
   publish:
     needs: [prepare, macos, test]
+    # By default a skipped `test` would skip this job too, so every result is
+    # spelled out: the build must have succeeded, and the tests must have
+    # succeeded or been skipped on request. !cancelled() replaces the implicit
+    # success().
+    if: >-
+      !cancelled()
+      && needs.prepare.result == 'success'
+      && needs.macos.result == 'success'
+      && (needs.test.result == 'success'
+      || (needs.test.result == 'skipped' && github.event_name == 'workflow_dispatch' && inputs.skip_tests))
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
