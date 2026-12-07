@@ -22,6 +22,24 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.9",
+    date: "2026-12-07",
+    items: [
+      {
+        title: "General chat",
+        text: "A chat that isn't tied to a project, pinned above your projects on the Mac and the phone. It sees a project's events only when you ask it to watch one, and approvals stay with you.",
+      },
+      {
+        title: "Missing projects on your phone",
+        text: "If a project's folder was moved or deleted, your phone marks it unavailable and still shows the rest. This one needs a new install of the phone app.",
+      },
+      {
+        title: "Shorter titles",
+        text: "Long pull request titles are cut at a whole word, so GitHub no longer refuses them. The full text stays in the description.",
+      },
+    ],
+  },
+  {
     version: "0.2.8",
     date: "2026-12-05",
     items: [

@@ -1,4 +1,4 @@
-import { GENERAL_CHAT, type AgentRun, type ChatStatus, type LaneView, type RepoEntry } from "@pons/client";
+import { errorText, GENERAL_CHAT, type AgentRun, type ChatStatus, type LaneView, type RepoEntry } from "@pons/client";
 import { useRouter } from "expo-router";
 import { StyleSheet, Text, View } from "react-native";
 import { ConnectionNote } from "../../components/HostBar";
@@ -13,6 +13,8 @@ interface Summary {
   lanes: LaneView[];
   running: AgentRun[];
   chat: ChatStatus | null;
+  /** Why the repo couldn't be read (moved or deleted on the Mac, say). */
+  unavailable: string | null;
 }
 
 export default function Projects() {
@@ -22,16 +24,24 @@ export default function Projects() {
   const { data, error, loading, reload } = usePoll(
     async (): Promise<Summary[]> => {
       const repos = await client.repos();
-      return Promise.all(
-        repos.map(async (repo) => {
-          const [lanes, agents, chat] = await Promise.all([
-            client.lanes(repo.path),
-            client.agents(repo.path),
-            client.chatStatus(repo.path).catch(() => null),
-          ]);
-          return { repo, lanes, running: agents.filter((a) => a.running), chat };
+      const list = await Promise.all(
+        repos.map(async (repo): Promise<Summary> => {
+          try {
+            const [lanes, agents, chat] = await Promise.all([
+              client.lanes(repo.path),
+              client.agents(repo.path),
+              client.chatStatus(repo.path).catch(() => null),
+            ]);
+            return { repo, lanes, running: agents.filter((a) => a.running), chat, unavailable: null };
+          } catch (e) {
+            // One unreadable repo mustn't hide the others.
+            return { repo, lanes: [], running: [], chat: null, unavailable: errorText(e) };
+          }
         }),
       );
+      // All of them: more likely the connection, so keep the last good list.
+      if (list.length > 0 && list.every((p) => p.unavailable !== null)) throw new Error(list[0].unavailable ?? "");
+      return list;
     },
     [],
     5000,
@@ -70,7 +80,21 @@ export default function Projects() {
       {data && data.length === 0 && <Empty>No projects yet. Add a repo on your Mac and it appears here.</Empty>}
       {data && data.length > 0 && (
         <Card>
-          {data.map(({ repo, lanes, running, chat }, i) => {
+          {data.map(({ repo, lanes, running, chat, unavailable }, i) => {
+            if (unavailable !== null) {
+              return (
+                <Row key={repo.path} last={i === data.length - 1}>
+                  <View style={s.grow}>
+                    <Text style={[s.name, { color: t.text3 }]}>{repo.name}</Text>
+                    <Text style={[s.path, { color: t.text3 }]}>{repo.path}</Text>
+                    <View style={s.chips}>
+                      <Chip>! unavailable</Chip>
+                    </View>
+                    <Text style={[s.path, { color: t.text2 }]}>{unavailable}</Text>
+                  </View>
+                </Row>
+              );
+            }
             const asks = chat?.approvals?.filter((a) => a.status === "pending").length ?? 0;
             return (
               <Row key={repo.path} last={i === data.length - 1} onPress={() => router.push({ pathname: "/project", params: { repo: repo.path } })}>
