@@ -2633,7 +2633,9 @@ Output goes into the transcript as `shell_output` chunks with ANSI escapes,
 carriage-return redraws and other control characters removed, at most 64 KB
 per command (the chunk that hits the cap is marked `capped`); `shell_end`
 then carries the last 4000 characters as `tail` when output was cut, plus
-how it ended. The UI shows the last 200 lines (40 on the phone) and the
+how it ended. On the desktop a finished command with more than three lines
+shows only its result (its first line, or its last three if it failed), with
+**Show output** for the rest. The UI shows the last 200 lines (40 on the phone) and the
 tail, with **Show all** reading the log (`chat_run_output {id, offset?}`,
 1 MB at most per call, the end when `offset` is left out). Rows show `$
 command`, running or exit code/stopped and duration, Stop while it runs, Run
