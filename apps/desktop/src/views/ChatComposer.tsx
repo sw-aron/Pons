@@ -30,6 +30,8 @@ import { ApprovalModePicker } from "./ApprovalMode";
 export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
 const MAX_FILES = 10;
 const MENTION_ROWS = 8;
+/** The tallest the textarea gets, in px, before it scrolls (as in styles.css). */
+const INPUT_MAX = 220;
 
 interface Pending {
   key: string;
@@ -124,12 +126,31 @@ export function Composer(props: ComposerProps) {
       },
     };
   }
-  useLayoutEffect(() => {
+  // Fit the textarea to its text. Measuring collapses it for a moment; the
+  // box keeps its height meanwhile, or the transcript above would grow, have
+  // its scroll position clamped, and end up scrolled up once the box is back.
+  const fit = () => {
     const el = area.current;
-    if (!el) return;
+    if (!el || !box.current) return;
+    const at = el.scrollTop;
+    box.current.style.minHeight = `${box.current.offsetHeight}px`;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
-  }, [text]);
+    el.style.height = `${Math.min(el.scrollHeight, INPUT_MAX)}px`;
+    el.scrollTop = at;
+    box.current.style.minHeight = "";
+  };
+  useLayoutEffect(fit, [text]);
+  // A new width wraps the text differently.
+  useLayoutEffect(() => {
+    if (!area.current) return;
+    let width = area.current.clientWidth;
+    const watch = new ResizeObserver(([e]) => {
+      const w = e.target.clientWidth;
+      if (w !== width) { width = w; fit(); }
+    });
+    watch.observe(area.current);
+    return () => watch.disconnect();
+  }, []);
   useEffect(() => { area.current?.focus(); }, []);
 
   const model = choice.model ?? status?.model ?? defaults.model;

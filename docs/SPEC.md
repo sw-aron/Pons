@@ -2094,7 +2094,12 @@ round Stop (the only red in the app, a state colour) while a turn runs;
 "Stop and drop queue" (`clear_queue`, after a confirmDialog) shows while
 messages are queued, and New session (`chat_reset`, after a confirmDialog)
 sits in the header. A new-session notice ("started session N", "session N ended") clears what came
-before it. Unknown entry kinds render as notices.
+before it. Unknown entry kinds render as notices. The transcript ends above
+the composer however tall it gets (text, chips, window size): a reader at the
+end stays there, one who scrolled up keeps their place, and typing never
+scrolls it. Markdown tables render as on GitHub (a header and a separator row
+with as many cells, also right under a paragraph; on the phone too), and a
+wide one scrolls inside itself.
 
 **Composer details (#104).**
 - **Attachments.** The paperclip opens the system file picker (Tauri

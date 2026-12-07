@@ -835,7 +835,7 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-shell-command { min-width: 0; }
 .chat-shell-output { max-height: 320px; border-radius: 8px; font-size: 11.5px; margin: 0; }
 .chat-shell-foot { display: flex; gap: 4px; align-items: baseline; }
-.chat-input { display: block; width: 100%; min-height: 40px; max-height: 220px; border: 0; outline: none; resize: none; background: none; line-height: 1.5; padding: 2px 0; user-select: text; cursor: text; }
+.chat-input { display: block; width: 100%; min-height: 40px; max-height: min(220px, 30vh); border: 0; outline: none; resize: none; background: none; line-height: 1.5; padding: 2px 0; user-select: text; cursor: text; }
 .chat-input::placeholder { color: var(--text-3); }
 .chat-composer-bar { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
 .composer-note { color: var(--text-2); margin-top: 4px; }
@@ -876,7 +876,7 @@ details.stderr[open] > summary::before { content: "▾ "; }
 
 /* Attachments: chips in the composer and under sent messages. */
 .composer-files, .chat-attachments { display: flex; flex-wrap: wrap; gap: 6px; }
-.composer-files { margin-bottom: 8px; }
+.composer-files { margin-bottom: 8px; max-height: 96px; overflow-y: auto; }
 .attachment-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; height: 26px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text-2); font-size: 12px; }
 .attachment-chip .chip-x { border: 0; background: none; padding: 0; color: inherit; }
 .attachment-thumb { width: 18px; height: 18px; object-fit: cover; border-radius: 4px; }
@@ -955,7 +955,10 @@ button.attachment-chip:hover { color: var(--text); border-color: var(--text-3, v
 .btn.code-action { background: none; border-color: transparent; color: var(--text-2); font-family: var(--font); }
 .btn.code-action:hover { background: var(--bg-hover); color: var(--text); }
 .md-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
-.md-table td, .md-table th { padding: 5px 10px; }
+/* Columns fit their text up to a cap (one long path can't squeeze the rest);
+   a table too wide for the chat scrolls inside its box. */
+.md .md-table { width: max-content; min-width: 100%; }
+.md-table td, .md-table th { padding: 5px 10px; max-width: 420px; word-break: normal; overflow-wrap: anywhere; }
 .md-link-text { text-decoration: underline; text-decoration-color: var(--text-3); }
 
 /* Queued exit (#129): the project's status row under the top bar. */

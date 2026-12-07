@@ -249,6 +249,11 @@ function sleep(ms: number) {
 
 // ---------- transcript ----------
 
+/** Scrolled to the end, give or take the log's bottom padding. */
+function atEnd(el: HTMLElement) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+}
+
 function Transcript(props: {
   repo: string; go: Go; entries: ChatEntry[]; status: ChatStatus | null; loaded: boolean; empty: ReactNode; historyHint: string;
   actions: CodeActions; source: ChatSource<ChatStatus>; setError: (error: string | null) => void;
@@ -256,7 +261,10 @@ function Transcript(props: {
 }) {
   const { repo, go, entries, status, loaded, empty, historyHint, actions, source, setError, unsentHere, takeBack, onStop } = props;
   const scroller = useRef<HTMLDivElement>(null);
+  const log = useRef<HTMLDivElement>(null);
+  // Whether the reader is at the end, so the view follows it.
   const stick = useRef(true);
+  const lastTop = useRef(0);
 
   const results = useMemo(() => {
     const map = new Map<string, ResultEntry>();
@@ -326,15 +334,35 @@ function Transcript(props: {
   // Handed to the live process: the running turn reads it at its next step.
   const handedOver = useMemo(() => new Set((status?.queue ?? []).filter((q) => q.sent).map((q) => q.id)), [status]);
 
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [entries, status?.running]);
-
+  // Only a moved view changes whether the reader is at the end: the view
+  // getting shorter (a taller composer) also leaves the end out of sight.
   const onScroll = () => {
     const el = scroller.current;
-    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (!el || el.scrollTop === lastTop.current) return;
+    lastTop.current = el.scrollTop;
+    stick.current = atEnd(el);
   };
+  const follow = () => {
+    const el = scroller.current;
+    if (!el || !stick.current) return;
+    el.scrollTop = el.scrollHeight;
+    lastTop.current = el.scrollTop;
+  };
+  useLayoutEffect(follow);
+  // The composer (text, chips) and the window change the view's height: stay
+  // at the end if the reader was there. A row they opened or closed changes
+  // only the log's height, and must not move under them.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || !log.current) return;
+    const watch = new ResizeObserver((changes) => {
+      if (changes.some((c) => c.target === el)) follow();
+      else stick.current = atEnd(el);
+    });
+    watch.observe(el);
+    watch.observe(log.current);
+    return () => watch.disconnect();
+  }, []);
 
   const running = !!status?.running;
   const liveTurn = running ? status?.turn ?? null : null;
@@ -423,7 +451,7 @@ function Transcript(props: {
 
   return (
     <div className="chat-scroll" ref={scroller} onScroll={onScroll}>
-      <div className="chat-column chat-log">
+      <div className="chat-column chat-log" ref={log}>
         {loaded && !entries.length && empty}
         {!loaded && <div className="faint row"><Spinner /> Loading the chat…</div>}
         {entries.length >= HISTORY && entries[0]?.seq > 1 && (
