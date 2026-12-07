@@ -2,7 +2,7 @@
 // for, lanes whose protected files need an approval, and the notifications
 // that came in while the app was open. Answering is the human path: agents
 // never answer approvals.
-import { timeAgo, type ChatApproval, type RepoEntry, type Review } from "@pons/client";
+import { errorText, timeAgo, type ChatApproval, type RepoEntry, type Review } from "@pons/client";
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback } from "react";
 import { StyleSheet, Text, View } from "react-native";
@@ -18,6 +18,8 @@ import { space, useTheme } from "../../lib/theme";
 interface Waiting {
   approvals: { repo: RepoEntry; approval: ChatApproval }[];
   protectedLanes: { repo: RepoEntry; review: Review }[];
+  /** Repos whose lanes couldn't be read (moved or deleted on the Mac, say). */
+  unavailable: RepoEntry[];
 }
 
 export default function Inbox() {
@@ -38,11 +40,21 @@ export default function Inbox() {
       const repos = await client.repos();
       const per = await Promise.all(
         repos.map(async (repo) => {
-          const [approvals, lanes] = await Promise.all([client.chatApprovals(repo.path).catch(() => []), client.lanes(repo.path)]);
+          // One unreadable repo mustn't hide what the others are waiting for.
+          let failed: string | null = null;
+          const [approvals, lanes] = await Promise.all([
+            client.chatApprovals(repo.path).catch(() => []),
+            client.lanes(repo.path).catch((e) => {
+              failed = errorText(e);
+              return [];
+            }),
+          ]);
           const reviews = await Promise.all(
             lanes.filter((l) => l.files.length > 0).map((l) => client.review(repo.path, l.name).catch(() => null)),
           );
           return {
+            repo,
+            failed: failed as string | null,
             approvals: approvals.filter((a) => a.status === "pending").map((approval) => ({ repo, approval })),
             protectedLanes: reviews
               .filter((r): r is Review => !!r && (r.protected_files?.length ?? 0) > 0 && !r.approval)
@@ -50,7 +62,13 @@ export default function Inbox() {
           };
         }),
       );
-      return { approvals: per.flatMap((p) => p.approvals), protectedLanes: per.flatMap((p) => p.protectedLanes) };
+      // All of them: more likely the connection, so keep the last good list.
+      if (per.length > 0 && per.every((p) => p.failed !== null)) throw new Error(per[0].failed ?? "");
+      return {
+        approvals: per.flatMap((p) => p.approvals),
+        protectedLanes: per.flatMap((p) => p.protectedLanes),
+        unavailable: per.filter((p) => p.failed !== null).map((p) => p.repo),
+      };
     },
     [],
     6000,
@@ -73,6 +91,9 @@ export default function Inbox() {
     <Screen onRefresh={reload}>
       <ConnectionNote />
       {error && <ErrorBox message={error} />}
+      {data && data.unavailable.length > 0 && (
+        <Text style={{ color: t.text2, fontSize: 13 }}>Couldn't check {data.unavailable.map((r) => r.name).join(", ")}.</Text>
+      )}
       {loading && !data && <Spinner />}
       <Label>Waiting for you{count ? ` · ${count}` : ""}</Label>
       {data && count === 0 && <Empty>Nothing to approve.</Empty>}
