@@ -40,6 +40,32 @@ pub struct GithubAppPostChecksArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct GeneralWatchArgs {
+    /// The repos to watch: registered names or paths (pons_repos).
+    pub repos: Vec<String>,
+    /// The owner's instructions: what to decide or do while watching (e.g. "land what's reviewed and green; ask me before starting new agents").
+    pub instructions: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GeneralUnwatchArgs {
+    /// Stop this watch (its id from pons_general_watches).
+    pub id: Option<u64>,
+    /// Stop watching these repos (names or paths), in every watch.
+    pub repos: Option<Vec<String>>,
+    /// Stop every watch.
+    pub all: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GeneralSendArgs {
+    /// The repo whose main chat gets the message: a registered name or path.
+    pub repo: String,
+    /// What to ask or tell that repo's main chat.
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct RepoArg {
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
@@ -951,7 +977,8 @@ pub struct SecretRunArgs {
 pub struct AgentStartArgs {
     /// Name for the new lane the agent works in.
     pub lane: String,
-    /// What the agent should do; also the lane's intent. May be omitted with `issue`.
+    /// What the agent should do. The lane's intent is the task, or for a long or multi-line
+    /// one its first sentence. May be omitted with `issue`.
     pub task: Option<String>,
     /// Work on this issue ("42", "#42" or "L3"): the agent's prompt gets its title and body,
     /// and the lane is linked to it.
@@ -3265,7 +3292,9 @@ Only for apps acting for a human; refused for the main chat and agents."
 
     #[tool(
         description = "Send the repo's main chat (a Claude Code orchestrator that works only through Pons) a message. \
-It runs as the next turn, queued behind a running one. Returns the message id; follow the answer with pons_chat_log since=id-1."
+It runs as the next turn, queued behind a running one. Returns the message id; follow the answer with pons_chat_log since=id-1. \
+repo=\"@general\" talks to the general chat instead (not tied to a repo; it works in ~/.pons/general and reaches any registered \
+repo through Pons); every pons_chat_* tool takes it."
     )]
     async fn pons_chat_send(
         &self,
@@ -3318,7 +3347,8 @@ It runs as the next turn, queued behind a running one. Returns the message id; f
     #[tool(
         description = "Open the main chat: creates its current session if there isn't one (created=true) and returns the \
 session's last `limit` entries (default 200) and status. Doesn't start the agent or cost anything: Claude Code runs when the \
-first message is sent with pons_chat_send (status.agent_started says whether it has run this session)."
+first message is sent with pons_chat_send (status.agent_started says whether it has run this session). repo=\"@general\" \
+opens the general chat (status.general is true)."
     )]
     async fn pons_chat_open(
         &self,
@@ -3520,6 +3550,102 @@ open lanes with owners and handoff notes, running agents, the landing queue, ope
         Parameters(args): Parameters<RepoArg>,
     ) -> Result<CallToolResult, McpError> {
         self.run(args.repo, Request::ChatBriefing).await
+    }
+
+    /// The general chat's tools that direct other chats: refused to repo
+    /// chats and lane agents (only the general chat and people use them).
+    fn refuse_outside_general(tool: &str) -> Option<CallToolResult> {
+        let general = std::env::var_os("PONS_CHAT")
+            .is_some_and(|c| pons_api::chat::general::is_general(Path::new(&c)));
+        let run =
+            std::env::var_os("PONS_CHAT").is_some() || std::env::var_os("PONS_LANE").is_some();
+        (run && !general).then(|| {
+            CallToolResult::error(vec![ContentBlock::text(format!(
+                "{tool} is the general chat's; repo chats and agents don't direct other chats"
+            ))])
+        })
+    }
+
+    fn general_repo() -> Option<String> {
+        Some(pons_api::chat::general::GENERAL_ID.to_owned())
+    }
+
+    #[tool(
+        description = "The general chat's view across projects (L112): every registered repo with its main chat's state (running, queue, pending approvals and questions for the owner, queued exit, session lanes), its running agents, whether a watch includes it and any message from the general chat it hasn't answered; plus the watches."
+    )]
+    async fn pons_general_status(&self) -> Result<CallToolResult, McpError> {
+        self.run(Self::general_repo(), Request::GeneralStatus).await
+    }
+
+    #[tool(
+        description = "The general chat's watches (L112): the repos it watches, with the owner's instructions. Only watched repos' events reach the general chat."
+    )]
+    async fn pons_general_watches(&self) -> Result<CallToolResult, McpError> {
+        self.run(Self::general_repo(), Request::GeneralWatches)
+            .await
+    }
+
+    #[tool(
+        description = "Start watching repos for the general chat (L112), only when the owner asks (\"watch A and B and decide based on Y\"). While on, those repos' notable events (agent finished, checks failed, protected paths need approval, landed, the landing queue failed, their chat or agents ask the owner something, a queued exit ended) come to the general chat as events, and it may message their chats (pons_general_send) to act within the instructions. Approvals stay the owner's. Watches end with pons_general_unwatch or when the general chat's session ends."
+    )]
+    async fn pons_general_watch(
+        &self,
+        Parameters(args): Parameters<GeneralWatchArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_outside_general("pons_general_watch") {
+            return Ok(refused);
+        }
+        self.run(
+            Self::general_repo(),
+            Request::GeneralWatch {
+                repos: args.repos,
+                instructions: args.instructions,
+                by: std::env::var("PONS_ACTOR").ok(),
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Stop the general chat's watches (L112): one (id), some repos (in every watch), or all. Returns the watches left."
+    )]
+    async fn pons_general_unwatch(
+        &self,
+        Parameters(args): Parameters<GeneralUnwatchArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_outside_general("pons_general_unwatch") {
+            return Ok(refused);
+        }
+        self.run(
+            Self::general_repo(),
+            Request::GeneralUnwatch {
+                id: args.id,
+                repos: args.repos.unwrap_or_default(),
+                all: args.all.unwrap_or(false),
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Message a repo's main chat from the general chat (L112): the same path as the owner's message, from agent:general-chat. The general chat steers repo chats only this way; it isn't their agents' parent. Its answer comes back to the general chat as an event (or read it with pons_chat_log repo=<repo>). A watched repo's chat is messaged without asking; any other only when the owner asked for it in this conversation (the owner is asked to allow it)."
+    )]
+    async fn pons_general_send(
+        &self,
+        Parameters(args): Parameters<GeneralSendArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) = Self::refuse_outside_general("pons_general_send") {
+            return Ok(refused);
+        }
+        self.run(
+            Self::general_repo(),
+            Request::GeneralSend {
+                repo: args.repo,
+                text: args.message,
+                from: std::env::var("PONS_ACTOR").ok(),
+            },
+        )
+        .await
     }
 
     #[tool(

@@ -3,6 +3,7 @@
 // so results are parsed when they're whole and searched when they're not.
 
 import type { Route } from "../App";
+import { GENERAL_CHAT } from "../api";
 import { normalizeTab } from "./RepoView";
 
 export interface ActionLink {
@@ -70,6 +71,15 @@ function humanize(tool: string): string {
  * `result` is the result text when there is one.
  */
 export function describeTool(repo: string, rawName: string, input: unknown, result: string | undefined, isError: boolean): ToolAction {
+  if (repo !== GENERAL_CHAT) return describe(repo, rawName, input, result, isError);
+  // The general chat (L112) names the repo on each Pons call; without one
+  // there's nothing in the app to link to.
+  const named = input && typeof input === "object" ? str((input as Obj).repo) : undefined;
+  const action = describe(named ?? GENERAL_CHAT, rawName, input, result, isError);
+  return named ? action : { ...action, links: action.links.filter((l) => !l.route) };
+}
+
+function describe(repo: string, rawName: string, input: unknown, result: string | undefined, isError: boolean): ToolAction {
   const tool = toolName(rawName);
   const inp = (input && typeof input === "object" ? input : {}) as Obj;
   const out = isError ? null : parse(result);

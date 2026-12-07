@@ -652,3 +652,16 @@ fn tasks_over_mcp() {
     drop(mcp);
     let _ = child.kill();
 }
+
+#[test]
+fn long_goals_become_short_lane_intents() {
+    let env = Env::new();
+    env.json(&["task", "new", "Build the feature"]);
+    let goal = "Add the first part. Keep this detail:\n- all of it";
+    env.json(&["task", "split", "t1", "-g", goal]);
+    // The lane gets the first sentence; the worker still gets the goal.
+    let lane = env.json(&["status", "t2"]);
+    assert_eq!(lane["intent"], "Add the first part.", "{lane}");
+    env.prompt_with(goal);
+    env.wait_task("t2", "done", |v| v["status"] == "done");
+}

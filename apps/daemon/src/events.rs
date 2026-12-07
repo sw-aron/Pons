@@ -23,6 +23,7 @@ pub fn emit(mut event: Value) {
         .unwrap_or(0);
     event["ts"] = ts.into();
     crate::push::observe(&event);
+    crate::chat_events::observe(&event);
     let _ = sender().send(event.to_string());
 }
 
@@ -63,10 +64,13 @@ pub async fn watch_notifications(interval: std::time::Duration, daemon: crate::D
                 continue;
             }
         }
+        chats.take_observed();
         let listening = has_subscribers();
         let pushing = crate::push::has_devices();
         let chat_repos = crate::chat_events::Batcher::wanted_repos();
-        if !listening && !pushing && chat_repos.is_empty() {
+        let general = crate::chat_events::general_wants();
+        if !listening && !pushing && chat_repos.is_empty() && !general {
+            chats.flush_due(&daemon);
             watcher.reset();
             prev_start = None;
             continue;

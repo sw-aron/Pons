@@ -3,12 +3,20 @@
 //! (`pons_api::chat::events::select`: the chat's switches, nothing the chat
 //! caused itself), collected for a short window so a burst becomes one turn,
 //! then sent to the chat as one `event` message and a runner is started.
+//!
+//! The general chat (L112) gets nothing from repos by default. While it
+//! watches some, their notable notifications, and the ponsd events where
+//! their chats or agents ask the owner something or a queued exit ends
+//! ([`observe`]), go into one batch for it; so does a repo chat's answer to
+//! a message the general chat sent.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use pons_api::chat::events;
+use pons_api::chat::general::{self, WatchEvent};
 use pons_core::notify::Notification;
 
 use crate::{Daemon, log};
@@ -27,6 +35,32 @@ struct Batch {
 pub struct Batcher {
     window: Duration,
     pending: HashMap<PathBuf, Batch>,
+    /// The general chat's batch: when it started, and its events.
+    general: Option<(Instant, Vec<WatchEvent>)>,
+}
+
+/// Watch events seen in `/v1/events` since the watcher last looked.
+static OBSERVED: Mutex<Vec<WatchEvent>> = Mutex::new(Vec::new());
+
+/// Look at a daemon event for the general chat (a watched repo's approval
+/// request or exit, a repo chat answering it).
+pub fn observe(event: &serde_json::Value) {
+    if !matches!(event["type"].as_str(), Some("chat" | "exit")) {
+        return;
+    }
+    if let Some(e) = general::daemon_event(event) {
+        OBSERVED.lock().expect("observed events poisoned").push(e);
+    }
+}
+
+/// Whether the general chat wants anything (a watch, or an answer it's
+/// waiting for).
+pub fn general_wants() -> bool {
+    !general::watches().is_empty()
+        || !OBSERVED
+            .lock()
+            .expect("observed events poisoned")
+            .is_empty()
 }
 
 impl Batcher {
@@ -39,6 +73,7 @@ impl Batcher {
         Self {
             window,
             pending: HashMap::new(),
+            general: None,
         }
     }
 
@@ -54,7 +89,24 @@ impl Batcher {
 
     /// Take one poll's notifications. `window_start` is when the previous
     /// poll started (unix ms).
+    /// Take the watch events [`observe`] collected.
+    pub fn take_observed(&mut self) {
+        let taken = std::mem::take(&mut *OBSERVED.lock().expect("observed events poisoned"));
+        self.add_general(taken);
+    }
+
+    fn add_general(&mut self, events: Vec<WatchEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        self.general
+            .get_or_insert_with(|| (Instant::now(), Vec::new()))
+            .1
+            .extend(events);
+    }
+
     pub fn add(&mut self, repos: &[PathBuf], all: &[Notification], window_start: i64) {
+        self.add_general(all.iter().filter_map(general::notification_event).collect());
         for root in repos {
             // A finishing or pausing exit (#129) lands, tests and pushes on
             // its own and then gives the chat one wrap-up turn; what it
@@ -84,12 +136,35 @@ impl Batcher {
 
     /// When the oldest batch is due.
     pub fn deadline(&self) -> Option<Instant> {
-        self.pending.values().map(|b| b.since + self.window).min()
+        self.pending
+            .values()
+            .map(|b| b.since + self.window)
+            .chain(self.general.as_ref().map(|(since, _)| *since + self.window))
+            .min()
     }
 
     /// Send every batch that's due to its chat.
     pub fn flush_due(&mut self, daemon: &Daemon) {
         let now = Instant::now();
+        if self
+            .general
+            .as_ref()
+            .is_some_and(|(since, _)| *since + self.window <= now)
+            && let Some((_, batch)) = self.general.take()
+        {
+            match general::deliver(&batch) {
+                Ok(Some((root, sent))) => {
+                    log(&format!(
+                        "chat: {} watch event(s) woke the general chat (message {})",
+                        batch.len(),
+                        sent.id
+                    ));
+                    daemon.ensure_chat_runner(&tokio::runtime::Handle::current(), &root);
+                }
+                Ok(None) => {}
+                Err(e) => log(&format!("chat: watch events for the general chat: {e}")),
+            }
+        }
         let due: Vec<PathBuf> = self
             .pending
             .iter()

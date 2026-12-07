@@ -44,6 +44,7 @@ import type {
   TestOutcome,
   TestedLanding,
   WhoAmI,
+  GeneralWatch,
 } from "./types";
 
 /**
@@ -140,6 +141,8 @@ export interface PonsClient {
   chatRunOutput(repo: string, id: number, lane?: string | null): Promise<ShellOutput>;
   /** The owner's choice of approval mode (#144); "default" follows the agent settings. Needs owner. */
   chatMode(repo: string, mode: ApprovalMode | "default"): Promise<ChatStatus>;
+  /** Stop the general chat's watches (L112): one (`id`), some repos, or all. Returns those left. */
+  generalUnwatch(opts: { id?: number; repos?: string[]; all?: boolean }): Promise<GeneralWatch[]>;
 
   /** The project's queued exit (#129), or null. Also in `chatStatus().exit`. */
   exitStatus(repo: string): Promise<ExitState | null>;

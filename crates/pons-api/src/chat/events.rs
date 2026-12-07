@@ -379,9 +379,27 @@ pub fn deliver(root: &Path, events: &[Notification]) -> Result<Option<ChatSent>,
         .filter(|n| settings.wakes(n.kind))
         .cloned()
         .collect();
-    if events.is_empty() || !wanted(root) {
+    if events.is_empty() || !wanted(root) || chain_paused(root)? {
         return Ok(None);
     }
+    let kinds: BTreeSet<&str> = events.iter().map(|n| n.kind.as_str()).collect();
+    let sent = super::send(
+        root,
+        &ChatSendOptions {
+            text: render(&events),
+            from: Some(EVENT_SENDER.to_owned()),
+            model: None,
+            effort: None,
+            attachments: Vec::new(),
+            event: Some(kinds.into_iter().collect::<Vec<_>>().join(",")),
+        },
+    )?;
+    Ok(Some(sent))
+}
+
+/// Whether too many event messages came in a row (no message from a person
+/// in between): then events are dropped, with one notice.
+pub(crate) fn chain_paused(root: &Path) -> Result<bool, String> {
     let entries = tail_entries(root);
     let since_person = entries
         .iter()
@@ -412,21 +430,9 @@ Send the chat a message to resume."
                 Ok(())
             })?;
         }
-        return Ok(None);
+        return Ok(true);
     }
-    let kinds: BTreeSet<&str> = events.iter().map(|n| n.kind.as_str()).collect();
-    let sent = super::send(
-        root,
-        &ChatSendOptions {
-            text: render(&events),
-            from: Some(EVENT_SENDER.to_owned()),
-            model: None,
-            effort: None,
-            attachments: Vec::new(),
-            event: Some(kinds.into_iter().collect::<Vec<_>>().join(",")),
-        },
-    )?;
-    Ok(Some(sent))
+    Ok(false)
 }
 
 #[cfg(test)]

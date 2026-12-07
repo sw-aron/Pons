@@ -1140,7 +1140,7 @@ fn send(
         let p = chat.state.live.as_ref().unwrap().clone();
         let settling = batch.iter().any(|m| m.source == END_SOURCE);
         let mut prompt = if settling {
-            settle_prompt(&chat.state.session_lanes)
+            settle_prompt(root, &chat.state.session_lanes)
         } else {
             turn_prompt_with(&batch, true)
         };
@@ -1341,7 +1341,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         .current_dir(root)
         .env("PONS_CHAT_FIFO", &fifo)
         .env("PONS_AGENT_EXIT", &exit)
-        .env("PONS_ACTOR", chat_actor(model.as_deref()))
+        .env("PONS_ACTOR", chat_actor(root, model.as_deref()))
         .env("PONS_THREAD", chat_thread(root))
         .env("PONS_CHAT", root)
         .env_remove("CLAUDECODE")

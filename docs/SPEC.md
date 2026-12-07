@@ -281,6 +281,13 @@ that already has its own pull request (`pons set land` opens those), and a
 pull request's batch is fixed once opened: landings that queue up meanwhile
 go in the next one.
 
+**Titles are short (L114).** GitHub refuses a title over 256 characters, and
+an intent can be an agent's whole task. A pull request title (a batch's too)
+and the squash subject, number included, are the intent's first line cut
+after the last whole word that fits in 200 characters, with "…"; a single
+longer word is cut hard. A cut first line is kept whole at the top of the
+body, and the landing's commit message is unchanged.
+
 1. Fetch. Take the next unit U: the leading landings recorded with the same
    pull request as the oldest one, else up to `--batch` leading landings
    that have none.
@@ -605,6 +612,12 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Main chat state, stop, new session | `pons chat status\|stop [--clear-queue] [--background]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`, `background`), `pons_chat_reset` |
 | Take back a queued chat message (#183) | `pons chat unsend <id> [--actor]` | `pons_chat_unsend` (`id`, `actor`) |
 | Read back a chat message's stored attachment (#199) | `pons chat attachment <message> [index] [--full] [--max N] [--out <file>]` | `pons_chat_attachment` (`message`, `index`, `full`, `max`) |
+| The general chat, not tied to a repo (L112) | `pons chat --general <subcommand>` | every `pons_chat_*` tool with `repo: "@general"` |
+| Every repo chat's state, agents and the watches (L112) | `pons general status` | `pons_general_status` |
+| The general chat's watches | `pons general watches` | `pons_general_watches` |
+| Watch projects (their events go to the general chat) | `pons general watch <repo>… -m <instructions>` | `pons_general_watch` (`repos`, `instructions`) |
+| Stop watching | `pons general unwatch [<repo>…] [--id N] [--all]` | `pons_general_unwatch` (`id`, `repos`, `all`) |
+| Message a repo's main chat as the general chat | `pons general send <repo> <message> [--actor]` | `pons_general_send` (`repo`, `message`) |
 | End the chat session (settle lanes, summary, archive) | `pons chat end [--wait]` | `pons_chat_end` |
 | Chat sessions: list, show, delete | `pons chat sessions\|show <id>\|delete <id>` | `pons_chat_sessions`, `pons_chat_show` (`id`), `pons_chat_delete` (`id`) |
 | The briefing a fresh chat session gets | `pons chat briefing` | `pons_chat_briefing` |
@@ -1680,6 +1693,12 @@ its parent's combined lane exists isn't recombined automatically.
 
 ## Agent runs and cost (M5)
 
+A task that is one line of at most 200 characters is the lane's intent as
+written. A longer or multi-line one gives the first sentence of its first
+line, cut the same way as a pull request title (L114); the run's `task` is
+the same short form, and the agent's prompt still has the whole task. Task
+lanes (workers, `--lane`, combined) shorten their goal the same way.
+
 `pons agent start` creates a lane and starts the agent in it; auto-fix starts
 one in an existing lane. Both go through one spawn path. Claude Code runs as
 `claude --permission-mode <mode> --output-format stream-json --verbose
@@ -2309,6 +2328,126 @@ it (an exit watcher looks at every registered repo with an active exit every
   at the top of the main chat (Queue exit after a confirmation, Cancel
   exit, Dismiss), from `chatStatus().exit` and the `exit_*` requests over
   `/v1/rpc`.
+
+### General chat (L112)
+
+One more main chat that isn't tied to a repo: the person's **top-level
+orchestrator** over the repos' main chats (each still its repo's
+orchestrator), and the place for general questions. It is the same chat
+(`pons_api::chat`, the same runner, sessions, live turns, approval modes,
+`!` commands, attachments, Edit/Unsend, phone pushes), keyed to its own
+workspace, `~/.pons/general` (`$PONS_HOME/general`), outside every repo and
+outside `~/Documents`, created on first use. Its storage is under
+`~/.pons/chat/` like every chat's. On daemon startup its queued or interrupted
+turns resume alongside registered repo chats, even though it isn't in the registry.
+
+- **Addressing.** Clients name it with the reserved id `@general` wherever a
+  repo path goes: the request envelope's `repo` (CLI, desktop, `/v1/rpc`
+  from the phone), `pons chat --general <subcommand>` (a global flag on every
+  `pons chat` subcommand), and `repo: "@general"` on the `pons_chat_*` MCP
+  tools. A path inside the workspace that isn't in a Pons repo means it too
+  (the chat's own `pons mcp` has `PONS_CHAT=<workspace>`).
+  `pons_api::general_chat_root` resolves it before `find_root`, in
+  `run_local`, `ponsd`'s handler and the remote `/v1/rpc` handler; anything
+  but a chat request (or `chat_briefing`) sent to it is refused ("the
+  general chat isn't a repo"). `ChatStatus` gains `general: true` (`repo` is
+  the workspace path).
+- **Prompt.** `crates/pons-api/src/chat_general_prompt.md`: it's the general
+  chat, the top-level orchestrator; it answers general questions (web
+  allowed by the approval mode), looks across projects
+  (`pons_general_status`, then `pons_status`, `pons_lanes`, `pons_agents`,
+  `pons_chat_log`, ... with `repo`), directs a project through its main chat
+  (`pons_general_send`) rather than doing the work itself, watches projects
+  only when the person asks, always passes `repo` (its default repo is the
+  workspace, which fails), changes a repo only in a lane, and leaves
+  approvals, questions, protected paths and secrets to the person. It runs
+  as `agent:general-chat[@model]`. A fresh session's briefing is built locally: the last
+  session's summary, the registered repos with their paths, and running
+  agents.
+- **Permissions.** It may edit inside its workspace and every registered
+  repo's lanes directory (allow rules and `additionalDirectories`); edits to
+  a registered repo's main checkout are denied (the deny rules and
+  `approvals::decide`), as for a repo's chat. Shell and web follow its
+  approval mode. The self-tool denies are the same. Remote callers are
+  authorized with their host-wide role (no repo), and sending still needs
+  what starting an unscoped agent needs.
+- **Not a repo.** No lanes, landing or issues tabs of its own; `exit_queue` /
+  `exit_cancel` are refused (no queued exit), `!` commands run in the
+  workspace and refuse `lane`. Repo events reach it only through watches. Its turns' cost isn't recorded in any repo's metadata (it
+  shows in the chat's own status and sessions).
+- **Directing repo chats.** `general_send {repo, text, from?}` (MCP
+  `pons_general_send`, CLI `pons general send <repo> <message>`) queues the
+  text in that repo's main chat exactly like a person's message (prefixed
+  `[From the general chat]`, `from` `agent:general-chat[@model]` by default;
+  only that agent or a person may send it). The repo chat runs it as
+  always. The general chat records the message as awaited, and when a turn
+  ends with it answered, the answer (the turn's result, cut at 1500 chars)
+  comes back to the general chat as an event (watched or not). It's not an
+  agent layer: repo chats stay layer 1 of their repo's ≤ 3-layer depth, and
+  the general chat steers them only by messages, never as their agents'
+  parent. `general_status` (MCP `pons_general_status`, CLI `pons general
+  status`) lists every registered repo: its main chat's `ChatStatus`
+  (running, queue, pending approvals and questions, queued exit, session
+  lanes) if used, its running agents, whether it's watched and any
+  unanswered message; plus the watches. Tasks, the landing queue and lanes
+  ready to land come from the usual tools with `repo`.
+- **Watches.** The general chat gets **nothing** from projects by default;
+  running repo orchestrators sends it nothing. On the person's request it
+  creates a watch: `general_watch {repos, instructions, by?}` (MCP
+  `pons_general_watch`, CLI `pons general watch <repo>… -m <instructions>`)
+  stores `{id, repos [{name, path}], instructions, by, created_at}` in the
+  general chat's `chat.json` (`watches`, shown in `ChatStatus.watches`, with
+  a transcript notice). `general_watches` lists them; `general_unwatch {id?,
+  repos?, all?}` stops one, some repos, or all. **A watch ends when the
+  owner stops it or when the general chat's session ends** (`end` or
+  `reset` clears them with a notice; a fresh session starts unwatched).
+  Pending replies also end with the session, including sends to unwatched
+  repos, so they cannot wake a new session. Buffered events are tied to the
+  session that requested them. Replies follow the original message's turn;
+  dropping a message cannot attribute an unrelated turn's answer to it.
+  Reset discards queued general-chat events while preserving queued human
+  messages, so old watch instructions do not run in the next session.
+  The general chat's end-session prompt summarizes workspace and cross-project
+  work with explicit repo names, rather than settling one repo's lane list.
+  While a repo is watched, ponsd delivers to the general chat, batched like
+  a repo chat's events (5 s) and capped by the same event-chain backstop:
+  its notifications `agent_finished`, `checks_failed`, `approval_needed`
+  (protected paths), `landed`, `queue_failed` (not `lane_ready` or
+  `task_status`, which the repo chat handles); its chat's and agents'
+  approval and question requests (`/v1/events` `approval_request`, named as
+  the owner's to answer); and its queued exit reaching `done` or `failed`.
+  The `event` message lists them per repo and repeats the involved watches'
+  instructions. Events aren't attributed (the general chat acting in a repo
+  can hear the result), unlike a repo chat's own.
+- **What a watch allows.** Messaging a watched repo's chat runs without
+  asking. `pons_general_send` is in the general chat's `ask` rules, so in
+  every approval mode it reaches the permission prompt tool, where the
+  policy allows it for a watched repo and otherwise asks the owner (an
+  approval card: the owner's yes is "the owner asked in this
+  conversation"). `pons_general_watch` / `unwatch` are allowed for the
+  general chat (the owner asked; the app shows each watch with Stop). The
+  `pons_general_*` writes are denied to repo chats (deny rules and
+  `decide`) and refused by `pons mcp` inside repo chats and lane agents;
+  `general_status` / `general_watches` are read tools. Approvals, questions,
+  protected paths and secrets stay with the owner: the general chat can't
+  call `pons_chat_answer` / `pons_approve` (self-tool denies) and the
+  prompt says so. Over `/v1/rpc`, `general_send` and `general_watch` need
+  what `chat_send` needs both host-wide and on each target repo (including
+  the unscoped-agent maintainer check), respecting per-repo role overrides.
+- **Desktop.** A "General" row pinned above the projects in the sidebar
+  (chat icon, running dot, queued count; not draggable, no `+ New lane`,
+  hidden while searching) opens it: a top bar and the shared chat panel
+  (route `{kind: "general"}`). Tool-call links go to the repo the call
+  named. The row shows "watching A, B"; the page's top bar has a "Watching:
+  A, B" chip per watch (instructions on hover) with Stop.
+- **Phone.** A "General" card above the project list (when the host answers
+  `chat_status` for `@general`) opens the main chat screen with
+  `repo=@general`, without the queued-exit controls, with a "Watching: A, B
+  · instructions" line per watch and Stop (`generalUnwatch` in
+  `@pons/client`). Its pushes carry
+  `repo: "@general"` and the name "General", so tapping one opens it.
+  Live chat events still carry the workspace path; the phone matches them
+  using `ChatStatus.repo` after opening General.
 
 ### Lane agent chats (#67)
 
@@ -4486,3 +4625,5 @@ old scratch repos; an `org` network provider.
 | 2026-12-04 | Red trunk (#166): watch trunk only after publish merges (a two-hour window, checked by ponsd every minute with `gh api`) rather than polling every repo all the time; one alert per red streak, culprit = the oldest suspect whose own checks are red (no CI re-runs to bisect). Every device is reached through the notification paths that already exist: alerts go into a per-machine inbox the app's and ponsd's notification watchers read (so OS notifications, `/v1/events`, phone pushes and the main chat need no new transport), and the host `POST`s them to its paired ponsd devices over the tailnet with the device-runner token it already holds (`/v1/device/alert`), widening that token from "run checks" to "run checks and tell about red trunk". Notification titles carry only names so phone pushes can use them. Agents may only propose a revert; reverting is a person's (CLI, `confirm_human` MCP call, or the app's button), done as a normal lane that is tested, landed and published, never a push to trunk. Publishing doesn't pause on red. |
 | 2026-12-04 | Landing conflicts (#197): add-only files are opted in per file (`[merge] union` in trunk's `pons.toml`, or `merge=union` in trunk's `.gitattributes`) and union-merged right after the rebase in `land`/`sync`, trunk's lines first, rather than resolving whole classes of files automatically. A conflict fixer reads the base and both sides from the jj conflict itself and walks trunk's first-parent line for the other side's intents, so nothing new is stored when a land conflicts. It is started by `--fix` (now valid without `--test`) or `pons conflicts --fix`, as a `kind: "fix"` run counted apart from check fixers by its task. Early warnings predict real conflicts by merging two lanes' changes in memory on top of trunk, not by comparing changed paths, so only edits git/jj would refuse to merge are reported (with line ranges in trunk's version); they show in `pons review`/`pons overlaps` and as a `lanes_overlap` notification (which also wakes the main chat), not as a land blocker. Lane agents see them through review rather than a message pushed into their session. |
 | 2026-12-04 | Chat attachments read back by message id and index (#199), not by path: the remote API still never takes a path, and the host resolves the file from the transcript's record inside the message's own `attachments/<id>/` folder, so the request can't name anything else on disk. It's `read` like `chat_log`, since the log already names the files. Thumbnails are made on the host (the `image` crate, pure Rust, so Linux hosts work too; `sips` would be macOS-only) at 320 px JPEG by default so a weak connection gets a few KB per photo; the phone caches them for the session. Full files are only fetched on tap or Edit. Thumbnails aren't cached on disk: decoding a ≤10 MB photo is fast and the phone's cache absorbs repeats. Only the main chat: lane agent chats don't take phone attachments. |
+| 2026-12-04 | General chat (L112): the existing chat runner keyed to a workspace at `~/.pons/general` rather than a separate implementation, addressed by a reserved id (`@general`) because phones can't know the host's home path and a relative name like `general` could be a real directory. It may edit its workspace and registered repos' lanes but never their main checkouts, so it can't route around landing; it has no queued exit (that lands and pushes one repo) and events don't wake it. |
+| 2026-12-04 | General chat as top-level orchestrator (L112): it steers repo main chats only by messages (the same queue path as a person's, from `agent:general-chat`), so repo chats stay layer 1 and the depth rules are untouched. It hears nothing from projects unless the owner asks it to watch them: an explicit watch (repos + the owner's instructions) stored in the general chat's state, ended by the owner or by the general chat's session ending (simpler than cross-session watches, and a fresh session starts without stale instructions). Messaging an unwatched repo's chat goes through the permission prompt in every mode (an `ask` rule), so the owner's approval is the "owner asked". Approvals stay the owner's. |

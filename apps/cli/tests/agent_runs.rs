@@ -433,3 +433,17 @@ fn agent_started_from_an_issue_gets_the_issue_in_its_prompt() {
     assert_eq!(lane["intent"], "Speed up lane creation");
     assert_eq!(lane["issue"]["key"], key);
 }
+
+#[test]
+fn a_long_task_becomes_a_short_lane_intent() {
+    let env = Env::new(&[]);
+    let task = "Sign the macOS build on the mini. Then check it:\n- run codesign";
+    env.json(&["agent", "start", "signing", "-t", task], &[]);
+    let run = env.wait_for("signing");
+    let short = "Sign the macOS build on the mini.";
+    assert_eq!(run["task"], short);
+    let lane = env.json(&["lane", "show", "signing"], &[]);
+    assert_eq!(lane["intent"], short);
+    // The agent still gets all of it.
+    assert!(env.prompt(0).contains(task), "{}", env.prompt(0));
+}

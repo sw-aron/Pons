@@ -38,6 +38,7 @@ mod secrets;
 pub mod service;
 mod sets;
 mod tasks;
+mod titles;
 pub mod trunk;
 
 use std::path::{Path, PathBuf};
@@ -575,6 +576,38 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },
+    /// The general chat (L112, repo `@general`): every registered repo's
+    /// main chat (running, queue, pending approvals, exit), running agents,
+    /// and the watches.
+    GeneralStatus,
+    /// The general chat's watches.
+    GeneralWatches,
+    /// Start watching repos (names or paths) with the owner's instructions:
+    /// their notable events reach the general chat, and it may message
+    /// their chats.
+    GeneralWatch {
+        repos: Vec<String>,
+        instructions: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Stop a watch (`id`), some repos, or `all`.
+    GeneralUnwatch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        repos: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
+    /// Message a repo's main chat from the general chat (`from` defaults to
+    /// `agent:general-chat`); its answer comes back as an event.
+    GeneralSend {
+        repo: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -614,7 +647,66 @@ impl Request {
                 | Request::ChatRunStop { .. }
                 | Request::ChatRunOutput { .. }
                 | Request::ChatMode { .. }
+                | Request::GeneralStatus
+                | Request::GeneralWatches
+                | Request::GeneralWatch { .. }
+                | Request::GeneralUnwatch { .. }
+                | Request::GeneralSend { .. }
         )
+    }
+}
+
+/// The general chat's workspace (L112) when `repo` names it
+/// ([`chat::general::GENERAL_ID`] or a path in the workspace) and the
+/// request is a chat request (or its briefing); `None` for a repo. Anything
+/// else sent to the general chat is refused: it isn't a repo.
+pub fn general_chat_root(repo: &Path, request: &Request) -> Result<Option<PathBuf>, String> {
+    if request.is_daemon_info() {
+        return Ok(None);
+    }
+    let Some(root) = chat::general::resolve(repo) else {
+        return Ok(None);
+    };
+    if request.is_chat() || matches!(request, Request::ChatBriefing) {
+        Ok(Some(root))
+    } else {
+        Err(format!(
+            "the general chat isn't a repo: pass a registered repo's path for {}",
+            request_name(request)
+        ))
+    }
+}
+
+fn request_name(request: &Request) -> String {
+    serde_json::to_value(request)
+        .ok()
+        .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "this request".into())
+}
+
+/// What the general chat (L112) refuses or answers itself: it has no queued
+/// exit and no lanes of its own, and its briefing isn't a repo's.
+fn general_chat_request(root: &Path, request: &Request) -> Option<Result<Value, String>> {
+    if !chat::general::is_general(root) {
+        return None;
+    }
+    let lane = match request {
+        Request::ChatRun { lane, .. }
+        | Request::ChatRunStop { lane, .. }
+        | Request::ChatRunOutput { lane, .. } => lane.as_deref(),
+        _ => None,
+    };
+    match request {
+        Request::ExitQueue { .. } | Request::ExitCancel => Some(Err(
+            "the general chat has no queued exit: queue one in a repo's chat".into(),
+        )),
+        _ if lane.is_some_and(|l| !l.trim().is_empty()) => Some(Err(
+            "the general chat has no lanes: run it in the repo's lane chat instead".into(),
+        )),
+        Request::ChatBriefing => {
+            Some(serde_json::to_value(chat::general::briefing(root)).map_err(|e| e.to_string()))
+        }
+        _ => None,
     }
 }
 
@@ -629,6 +721,9 @@ pub fn execute_chat(
 ) -> Result<Value, String> {
     fn json<T: Serialize>(value: &T) -> Result<Value, String> {
         serde_json::to_value(value).map_err(|e| e.to_string())
+    }
+    if let Some(answer) = general_chat_request(root, &request) {
+        return answer;
     }
     match request {
         Request::ChatSend {
@@ -737,6 +832,26 @@ pub fn execute_chat(
             };
             json(&chat::set_approval_mode(root, mode, by.as_deref())?)
         }
+        Request::GeneralStatus => json(&chat::general::overview(root)?),
+        Request::GeneralWatches => json(&chat::general::list(root)?),
+        Request::GeneralWatch {
+            repos,
+            instructions,
+            by,
+        } => json(&chat::general::watch(
+            root,
+            &repos,
+            &instructions,
+            by.as_deref(),
+        )?),
+        Request::GeneralUnwatch { id, repos, all } => {
+            json(&chat::general::unwatch(root, id, &repos, all)?)
+        }
+        Request::GeneralSend { repo, text, from } => {
+            let sent = chat::general::send(root, &repo, &text, from.as_deref())?;
+            ensure_runner(Path::new(&sent.repo.path))?;
+            json(&sent)
+        }
         other => Err(format!("not a chat request: {other:?}")),
     }
 }
@@ -829,6 +944,8 @@ impl Request {
                     clear: false,
                 }
                 | Request::ChatRunOutput { .. }
+                | Request::GeneralStatus
+                | Request::GeneralWatches
         )
     }
 }
@@ -876,6 +993,11 @@ impl Request {
             | Request::ChatUnsend { .. }
             | Request::ChatReset
             | Request::ChatEvents { .. } => Action::AgentStart,
+            // The general chat (L112): messaging a repo chat is talking to
+            // it; a watch decides what wakes the general chat.
+            Request::GeneralSend { .. }
+            | Request::GeneralWatch { .. }
+            | Request::GeneralUnwatch { .. } => Action::AgentStart,
             Request::ChatEnd => Action::AgentStart,
             // Deleting a transcript is like removing history: maintainer.
             Request::ChatDelete { .. } => Action::Land,
@@ -953,7 +1075,12 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatRun { .. }
         | Request::ChatRunStop { .. }
         | Request::ChatRunOutput { .. }
-        | Request::ChatMode { .. }) => {
+        | Request::ChatMode { .. }
+        | Request::GeneralStatus
+        | Request::GeneralWatches
+        | Request::GeneralWatch { .. }
+        | Request::GeneralUnwatch { .. }
+        | Request::GeneralSend { .. }) => {
             execute_chat(repo.root(), request, &chat::ensure_local_runner)
         }
         Request::ChatBriefing => json(chat::briefing(repo).await?),
@@ -1955,6 +2082,9 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
                 Request::Version => return Ok(version_info()),
                 Request::Init { lanes_dir } => return init(&repo, lanes_dir).await,
                 _ => {}
+            }
+            if let Some(root) = general_chat_root(&repo, &request)? {
+                return execute_chat(&root, request, &chat::ensure_local_runner);
             }
             let repo = PonsRepo::open(&repo).map_err(|e| e.to_string())?;
             execute(&repo, request).await

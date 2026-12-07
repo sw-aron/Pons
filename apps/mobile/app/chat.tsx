@@ -5,8 +5,9 @@
 // start over, or read earlier sessions. Opening it opens the session
 // (`chat_open`, creating one if there's none) with the composer focused; the
 // agent only starts when the first message is sent (#128). The header shows
-// the approval mode (#144), which the owner can change here.
-import { approvalModeLabel, type ApprovalMode } from "@pons/client";
+// the approval mode (#144), which the owner can change here. The general
+// chat (L112, repo = GENERAL_CHAT) is this screen without the queued exit.
+import { approvalModeLabel, GENERAL_CHAT, type ApprovalMode } from "@pons/client";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
@@ -25,7 +26,8 @@ export default function MainChat() {
   const client = useClient();
   const { me, demo, host } = useSession();
   const { repo, draft } = useLocalSearchParams<{ repo: string; draft?: string }>();
-  const name = repo.split("/").pop() ?? repo;
+  const general = repo === GENERAL_CHAT;
+  const name = general ? "General" : (repo.split("/").pop() ?? repo);
   // The first load opens the session; later ones (even before any entry) only read.
   const opened = useRef<string | null>(null);
   const chat = useFollowChat(
@@ -41,7 +43,7 @@ export default function MainChat() {
   );
   const st = chat.status;
   // Running agents, for Queue exit (#129).
-  const agents = usePoll(() => client.agents(repo), [repo], 5000);
+  const agents = usePoll(() => (general ? Promise.resolve([]) : client.agents(repo)), [repo], 5000);
   const [modeError, setModeError] = useState<string | null>(null);
   const owner = canAdmin(me, demo);
 
@@ -80,6 +82,16 @@ export default function MainChat() {
     }
   };
 
+  const stopWatch = async (id: number) => {
+    if (!(await confirm("Stop watching?", "The general chat stops getting these projects' events.", "Stop watching"))) return;
+    try {
+      await client.generalUnwatch({ id });
+      await chat.refresh();
+    } catch (e) {
+      setModeError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const background = st?.background_tasks ?? [];
   const stopBackground = async () => {
     if (await confirm("Stop background tasks?", "This closes the chat's Claude Code process (a running turn stops too). Your next message picks up the same conversation.", "Stop")) {
@@ -100,7 +112,7 @@ export default function MainChat() {
     setExitBusy(false);
     await chat.refresh();
   };
-  const exitButton: { label: string; onPress: () => void } | null = !canWrite(me, demo) || exitBusy || !st
+  const exitButton: { label: string; onPress: () => void } | null = general || !canWrite(me, demo) || exitBusy || !st
     ? null
     : exit && (exit.phase === "queued" || exit.phase === "waiting")
       ? { label: "Cancel exit", onPress: () => void exitAction(() => client.exitCancel(repo)) }
@@ -157,6 +169,7 @@ export default function MainChat() {
                 await chat.refresh();
               },
               onRunOutput: (id: number) => client.chatRunOutput(repo, id),
+              runWhere: general ? "the general workspace" : "the repo",
             }
           : {})}
         onReply={async (id, answers) => {
@@ -165,12 +178,28 @@ export default function MainChat() {
         }}
         initialText={draft}
         autoFocus
-        empty="Ask the chat to do something in this project. It works in its own lanes and lands through Pons. The agent starts when you send your first message."
+        empty={general
+          ? "Ask about anything that isn't tied to one project: general questions, what's running across your projects, or work to start in a named repo. The agent starts when you send your first message."
+          : "Ask the chat to do something in this project. It works in its own lanes and lands through Pons. The agent starts when you send your first message."}
         header={
           st ? (
             <>
-            <ExitRow compact repo={repo} exit={st.exit} running={runningAgents}
-              canAct={canWrite(me, demo)} onChanged={() => void chat.refresh()} />
+            {general && (st.watches ?? []).map((w) => (
+              <View key={w.id} style={[s.head, { borderBottomColor: t.border }]}>
+                <Text style={{ color: t.text2, fontSize: 12, flex: 1, marginRight: space.sm }} numberOfLines={2}>
+                  Watching: {w.repos.map((r) => r.name).join(", ")} · {w.instructions}
+                </Text>
+                {canWrite(me, demo) && (
+                  <Pressable onPress={() => void stopWatch(w.id)} hitSlop={8} accessibilityRole="button">
+                    <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>Stop</Text>
+                  </Pressable>
+                )}
+              </View>
+            ))}
+            {!general && (
+              <ExitRow compact repo={repo} exit={st.exit} running={runningAgents}
+                canAct={canWrite(me, demo)} onChanged={() => void chat.refresh()} />
+            )}
             <View style={[s.head, { borderBottomColor: t.border }]}>
               <Text style={{ color: t.text3, fontSize: 12, flex: 1 }}>
                 Session {st.session ?? 1}

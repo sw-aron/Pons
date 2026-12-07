@@ -1774,3 +1774,190 @@ fn bang_commands_run_for_people_only() {
         .count();
     assert_eq!(shells, 2, "nothing else ran");
 }
+
+/// The general chat (L112): a main chat not tied to a repo, in its own
+/// workspace, reached with `--general` (CLI) or `repo: "@general"` (MCP).
+#[test]
+fn the_general_chat_runs_outside_every_repo() {
+    let env = Env::new();
+    let opened = env.json(&["chat", "--general", "open"]);
+    assert_eq!(opened["created"], true);
+    let status = &opened["status"];
+    assert_eq!(status["general"], true);
+    let workspace = PathBuf::from(status["repo"].as_str().unwrap());
+    assert!(workspace.is_dir(), "created on first use");
+    assert_eq!(
+        workspace,
+        std::fs::canonicalize(env.home.join("general")).unwrap()
+    );
+
+    let sent = env.json(&["chat", "send", "--general", "what's up", "--wait"]);
+    assert!(!sent["entries"].as_array().unwrap().is_empty());
+    assert_eq!(env.processes(), 1);
+    // A fresh session's briefing lists the registered repos.
+    let first = env.prompt(0);
+    assert!(first.starts_with("# Briefing"), "{first}");
+    assert!(first.contains("## Registered repos"), "{first}");
+    let root = std::fs::canonicalize(&env.root).unwrap();
+    assert!(first.contains(&root.display().to_string()), "{first}");
+    assert!(first.ends_with("what's up"), "{first}");
+    let system = env.arg_after(0, "--append-system-prompt").unwrap();
+    assert!(system.contains("the general chat"), "{system}");
+    // It may edit its workspace and lanes, never a repo's main checkout.
+    let settings: Value = serde_json::from_str(&env.arg_after(0, "--settings").unwrap()).unwrap();
+    let rules = |k: &str| -> Vec<String> {
+        settings["permissions"][k]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(
+        rules("allow").contains(&format!("Edit(/{}/**)", workspace.display())),
+        "{settings}"
+    );
+    assert!(
+        rules("deny").contains(&format!("Edit(/{}/**)", root.display())),
+        "{settings}"
+    );
+    // Its messages to repo chats always reach the prompt tool (watched
+    // repos allowed, others ask the owner); watching is its own.
+    assert!(rules("ask").contains(&"mcp__pons__pons_general_send".to_owned()));
+    assert!(rules("allow").contains(&"mcp__pons__pons_general_watch".to_owned()));
+
+    // The repo's own chat is untouched.
+    let repo_status = env.json(&["chat", "status"]);
+    assert_eq!(repo_status["general"], false);
+    assert_eq!(repo_status["turns"], 0);
+    let general = env.json(&["chat", "--general", "status"]);
+    assert_eq!(general["turns"], 1);
+
+    // No lanes and no queued exit of its own.
+    let out = env.run(&["chat", "--general", "run", "--lane", "x", "--detach", "ls"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no lanes"));
+    let out = env.run(&["chat", "--general", "briefing"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Registered repos"));
+
+    // MCP: `repo: "@general"` reaches the same chat; its own server allows
+    // edits in the workspace and denies the repo's main checkout.
+    let (mut child, mut mcp) = start_mcp(&env, &[]);
+    let (is_error, text) = mcp.call_tool("pons_chat_status", json!({ "repo": "@general" }));
+    assert!(!is_error, "{text}");
+    let st: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(st["general"], true);
+    assert_eq!(st["turns"], 1);
+    let (is_error, text) = mcp.call_tool("pons_lanes", json!({ "repo": "@general" }));
+    assert!(is_error && text.contains("isn't a repo"), "{text}");
+    child.kill().unwrap();
+
+    let ws = workspace.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &ws)]);
+    let note = workspace.join("notes.md").to_string_lossy().into_owned();
+    let reply = prompt(
+        &mut mcp,
+        "Write",
+        json!({ "file_path": note, "content": "x" }),
+    );
+    assert_eq!(reply["behavior"], "allow", "{reply}");
+    let main = env.root.join("README.md").to_string_lossy().into_owned();
+    let reply = prompt(
+        &mut mcp,
+        "Write",
+        json!({ "file_path": main, "content": "x" }),
+    );
+    assert_eq!(reply["behavior"], "deny", "{reply}");
+    assert!(reply["message"].as_str().unwrap().contains("main checkout"));
+    child.kill().unwrap();
+}
+
+/// Watches (L112): the general chat hears nothing from projects until the
+/// owner asks it to watch them; `pons general` and the `pons_general_*`
+/// tools manage watches and message repo chats; repo chats can't.
+#[test]
+fn general_watches_and_messages_to_repo_chats() {
+    let env = Env::new();
+    let root = std::fs::canonicalize(&env.root).unwrap();
+    let name = root.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(env.json(&["general", "watches"]), json!([]));
+    let status = env.json(&["general", "status"]);
+    let me = status["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["path"] == root.to_string_lossy().as_ref())
+        .expect("the repo is listed")
+        .clone();
+    assert_eq!(me["watched"], false);
+
+    let w = env.json(&["general", "watch", &name, "-m", "land what's green"]);
+    assert_eq!(w["id"], 1);
+    assert_eq!(w["repos"][0]["name"], name.as_str());
+    let general = env.json(&["chat", "--general", "status"]);
+    assert_eq!(general["watches"][0]["instructions"], "land what's green");
+
+    // A message to the repo's chat, as the general chat would send it.
+    let sent = env.json(&[
+        "general",
+        "send",
+        &name,
+        "what's left?",
+        "--actor",
+        "agent:general-chat@x",
+    ]);
+    assert_eq!(sent["watched"], true);
+    let id = sent["id"].as_u64().unwrap();
+    env.wait_until("the repo chat to answer", |s| {
+        s["turns"] == 1 && s["running"] == false && s["queued"] == 0
+    });
+    let entries = env.entries();
+    let user = entries.iter().find(|e| e["seq"] == id).unwrap();
+    assert_eq!(user["from"], "agent:general-chat@x");
+    assert!(
+        user["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[From the general chat]")
+    );
+
+    // Repo chats and agents can't direct other chats.
+    let settings: Value = serde_json::from_str(&env.arg_after(0, "--settings").unwrap()).unwrap();
+    assert!(
+        settings["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mcp__pons__pons_general_send")),
+        "{settings}"
+    );
+    let r = root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &r)]);
+    let (is_error, text) =
+        mcp.call_tool("pons_general_send", json!({ "repo": r, "message": "loop" }));
+    assert!(is_error && text.contains("general chat's"), "{text}");
+    let (is_error, text) = mcp.call_tool("pons_general_status", json!({}));
+    assert!(!is_error, "{text}");
+    child.kill().unwrap();
+
+    // The general chat's own server: watches through MCP.
+    let ws = general["repo"].as_str().unwrap().to_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &ws)]);
+    let (is_error, text) = mcp.call_tool("pons_general_unwatch", json!({ "all": true }));
+    assert!(!is_error, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!([]));
+    let (is_error, text) = mcp.call_tool(
+        "pons_general_watch",
+        json!({ "repos": [name], "instructions": "tell me when it lands" }),
+    );
+    assert!(!is_error, "{text}");
+    child.kill().unwrap();
+    assert_eq!(
+        env.json(&["general", "watches"]).as_array().unwrap().len(),
+        1
+    );
+
+    // Watches end with the general chat's session.
+    env.ok(&["chat", "--general", "reset"]);
+    assert_eq!(env.json(&["general", "watches"]), json!([]));
+}

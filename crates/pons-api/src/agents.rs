@@ -15,6 +15,7 @@
 //! metadata against the change it worked on (see [`sync_runs`]), which is how
 //! landings, reviews and `pons cost` know what a change cost.
 
+use crate::titles::short_intent;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -427,7 +428,9 @@ pub async fn agent_start_with(
     let model = options.model.as_deref();
     let intent = match &issue {
         Some(i) if task.is_empty() => i.title.clone(),
-        _ => task.to_owned(),
+        // The agent still gets the whole task; the lane and run get a short
+        // form of it (L114).
+        _ => short_intent(task),
     };
     let view: pons_engine::LaneView = crate::decode(
         dispatch(

@@ -375,8 +375,28 @@ export interface ChatBackgroundTask {
   /** Unix milliseconds. */
   started_at: number;
 }
+/** The general chat's reserved id (L112): a main chat not tied to a repo
+ * (its workspace is ~/.pons/general on the host). Pass it wherever the chat
+ * calls take a repo. */
+export const GENERAL_CHAT = "@general";
+
+/** A general-chat watch (L112): repos and the owner's instructions. */
+export interface GeneralWatch {
+  id: number;
+  repos: { name: string; path: string }[];
+  instructions: string;
+  by: string;
+  /** Unix milliseconds. */
+  created_at: number;
+}
+
 export interface ChatStatus {
+  /** The repo root, or the general chat's workspace on the host. */
   repo: string;
+  /** The general chat (L112), not a repo's. */
+  general?: boolean;
+  /** The general chat's watches (L112): projects whose events it gets. */
+  watches?: GeneralWatch[];
   running: boolean;
   turn: number | null;
   turn_started_at: number | null;

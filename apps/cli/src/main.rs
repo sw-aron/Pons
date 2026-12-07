@@ -413,8 +413,14 @@ enum Command {
     /// The repo's main chat: a Claude Code conversation that works only
     /// through Pons (lanes, agents, review, test, land, issues). Each message
     /// runs as one turn; messages sent during a turn queue behind it.
+    /// `--general` talks to the general chat instead: one not tied to a
+    /// repo (its workspace is ~/.pons/general).
+    Chat(ChatArgs),
+    /// The general chat as the top-level orchestrator (L112): every repo
+    /// chat's state, its watches (the projects whose events it gets, with
+    /// your instructions), and messaging a repo's chat as it.
     #[command(subcommand)]
-    Chat(ChatCommand),
+    General(GeneralCommand),
     /// Lane previews: run a lane's dev server on its own port to try a
     /// change before landing it. The command is `[preview] run` in the
     /// lane's pons.toml (the port is in $PORT), else package.json's `dev`
@@ -1264,7 +1270,8 @@ enum AgentCommand {
     Start {
         /// Name for the new lane.
         lane: String,
-        /// What the agent should do. Also becomes the lane's intent.
+        /// What the agent should do. Also the lane's intent (a long or multi-line
+        /// task: its first sentence).
         #[arg(short, long, required_unless_present = "issue")]
         task: Option<String>,
         /// Work on this issue (`42`, `#42` or `L3`): the agent gets its title
@@ -1416,6 +1423,56 @@ enum ExitCommand {
     Cancel,
     /// Show the repo's queued exit.
     Status,
+}
+
+#[derive(Subcommand)]
+enum GeneralCommand {
+    /// Every registered repo's main chat (running, queue, approvals waiting
+    /// for you, queued exit), its running agents and whether it's watched.
+    Status,
+    /// The general chat's watches.
+    Watches,
+    /// Watch repos: their notable events go to the general chat, which acts
+    /// within your instructions and may message their chats. Ends with
+    /// `pons general unwatch` or when the general chat's session ends.
+    Watch {
+        /// Registered repo names or paths.
+        #[arg(required = true)]
+        repos: Vec<String>,
+        /// What the general chat should decide or do while watching.
+        #[arg(long, short = 'm')]
+        instructions: String,
+    },
+    /// Stop watching: some repos, one watch (--id), or --all.
+    Unwatch {
+        repos: Vec<String>,
+        #[arg(long)]
+        id: Option<u64>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Message a repo's main chat as the general chat would (its answer
+    /// goes to the general chat).
+    Send {
+        /// A registered repo name or path.
+        repo: String,
+        message: String,
+        /// Who is sending, `kind:name` (default: you).
+        #[arg(long)]
+        actor: Option<String>,
+    },
+}
+
+#[derive(clap::Args)]
+struct ChatArgs {
+    /// The general chat (L112), not this repo's: a main chat for things
+    /// that aren't tied to one project, working in ~/.pons/general and
+    /// reaching any registered repo through Pons. Same commands; it has no
+    /// queued exit and no lanes of its own. MCP: `repo: "@general"`.
+    #[arg(long, global = true)]
+    general: bool,
+    #[command(subcommand)]
+    command: ChatCommand,
 }
 
 #[derive(Subcommand)]
@@ -2855,7 +2912,24 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Agent(AgentCommand::Worker { lane }) => pons_api::agent_chat_drain(&cwd, &lane)
             .await
             .map_err(|e| anyhow!(e)),
-        Command::Chat(command) => chat_command(&cwd, &out, command).await,
+        Command::General(command) => general_command(&out, command).await,
+        Command::Chat(ChatArgs {
+            general,
+            mut command,
+        }) => {
+            // Attachments are named from here, not the chat's directory.
+            if let ChatCommand::Send { attach, .. } = &mut command {
+                for path in attach.iter_mut() {
+                    *path = cwd.join(&*path);
+                }
+            }
+            let dir = if general {
+                pons_api::chat::general::ensure().map_err(|e| anyhow!(e))?
+            } else {
+                cwd.clone()
+            };
+            chat_command(&dir, &out, command).await
+        }
         Command::Preview(PreviewCommand::Start {
             lane,
             command,
@@ -6825,7 +6899,10 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             })
         }
         ChatCommand::Worker => {
-            let root = pons_engine::find_root(cwd)?;
+            let root = match pons_api::chat::general::resolve(cwd) {
+                Some(general) => general,
+                None => pons_engine::find_root(cwd)?,
+            };
             tokio::task::spawn_blocking(move || pons_api::chat::drain(&root, &|_| {}))
                 .await?
                 .map_err(|e| anyhow!(e))
@@ -6864,6 +6941,127 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                 text.push_str(output.output.trim_end());
                 text.push_str(&format!("\n— {}", shell_state(&output.command)));
                 text
+            })
+        }
+    }
+}
+
+async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
+    use pons_api::chat::general::{GeneralSent, Overview, Watch};
+    let dir = pons_api::chat::general::ensure().map_err(|e| anyhow!(e))?;
+    let watch_lines = |watches: &[Watch]| {
+        if watches.is_empty() {
+            return "No watches: the general chat gets nothing from the projects.".to_owned();
+        }
+        watches
+            .iter()
+            .map(|w| {
+                format!(
+                    "{}  {}
+    {}",
+                    w.id,
+                    w.repos
+                        .iter()
+                        .map(|r| r.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    w.instructions
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    match command {
+        GeneralCommand::Status => {
+            let o: Overview = call(&dir, Request::GeneralStatus).await?;
+            out.print(&o, || {
+                let mut text = String::new();
+                for r in &o.repos {
+                    let mut parts = Vec::new();
+                    if let Some(c) = &r.chat {
+                        parts.push(if c.running {
+                            "chat working".to_owned()
+                        } else {
+                            "chat idle".to_owned()
+                        });
+                        if c.queued > 0 {
+                            parts.push(format!("{} queued", c.queued));
+                        }
+                        if !c.approvals.is_empty() {
+                            parts.push(format!("{} waiting for you", c.approvals.len()));
+                        }
+                    } else {
+                        parts.push("chat not used".to_owned());
+                    }
+                    if !r.running_agents.is_empty() {
+                        parts.push(format!("{} agent(s) running", r.running_agents.len()));
+                    }
+                    if r.watched {
+                        parts.push("watched".to_owned());
+                    }
+                    if let Some(id) = r.awaiting_reply {
+                        parts.push(format!("hasn't answered message {id}"));
+                    }
+                    text.push_str(&format!("{}  {}\n", r.name, parts.join(", ")));
+                }
+                text.push_str(&format!("\n{}", watch_lines(&o.watches)));
+                text
+            })
+        }
+        GeneralCommand::Watches => {
+            let w: Vec<Watch> = call(&dir, Request::GeneralWatches).await?;
+            out.print(&w, || watch_lines(&w))
+        }
+        GeneralCommand::Watch {
+            repos,
+            instructions,
+        } => {
+            let w: Watch = call(
+                &dir,
+                Request::GeneralWatch {
+                    repos,
+                    instructions,
+                    by: std::env::var("PONS_ACTOR").ok(),
+                },
+            )
+            .await?;
+            out.print(&w, || {
+                format!(
+                    "Watching {} (watch {}). Stop with `pons general unwatch --id {}`.",
+                    w.repos
+                        .iter()
+                        .map(|r| r.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    w.id,
+                    w.id
+                )
+            })
+        }
+        GeneralCommand::Unwatch { repos, id, all } => {
+            let left: Vec<Watch> = call(&dir, Request::GeneralUnwatch { id, repos, all }).await?;
+            out.print(&left, || watch_lines(&left))
+        }
+        GeneralCommand::Send {
+            repo,
+            message,
+            actor,
+        } => {
+            let from = actor_or_user(actor.or_else(|| std::env::var("PONS_ACTOR").ok()))?;
+            let sent: GeneralSent = call(
+                &dir,
+                Request::GeneralSend {
+                    repo,
+                    text: message,
+                    from: Some(from),
+                },
+            )
+            .await?;
+            out.print(&sent, || {
+                format!(
+                    "Sent to {}'s main chat (message {}); its answer goes to the general chat.",
+                    sent.repo.name, sent.sent.id
+                )
             })
         }
     }
@@ -7344,6 +7542,11 @@ mod tests {
             ("chat show", "pons_chat_show"),
             ("chat delete", "pons_chat_delete"),
             ("chat briefing", "pons_chat_briefing"),
+            ("general status", "pons_general_status"),
+            ("general watches", "pons_general_watches"),
+            ("general watch", "pons_general_watch"),
+            ("general unwatch", "pons_general_unwatch"),
+            ("general send", "pons_general_send"),
             ("chat approvals", "pons_chat_approvals"),
             ("chat answer", "pons_chat_answer"),
             ("chat run", "pons_chat_run"),
