@@ -2443,8 +2443,11 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   (chat icon, running dot, queued count; not draggable, no `+ New lane`,
   hidden while searching) opens it: a top bar and the shared chat panel
   (route `{kind: "general"}`). Tool-call links go to the repo the call
-  named. The row shows "watching A, B"; the page's top bar has a "Watching:
-  A, B" chip per watch (instructions on hover) with Stop.
+  named. The row shows "Watching A, B" on a second
+  line under its name (cut with an ellipsis); the page's top bar has a "Watching:
+  A, B" chip per watch (instructions on hover) with Stop. In its event cards
+  the watches' instructions fold under "Your instructions", and one it hasn't
+  read yet says "Waiting for General" (in other chats, "Waiting for this chat").
 - **Phone.** A "General" card above the project list (when the host answers
   `chat_status` for `@general`) opens the main chat screen with
   `repo=@general`, without the queued-exit controls, with a "Watching: A, B
@@ -3875,7 +3878,7 @@ Sidebar: tasks fold, problems are status rows (#81). Under each project
 
 - **The project row is the main chat**: clicking it opens the project's
   Chat tab (there is no separate "Chat" row). A pulsing dot shows the main
-  chat working and "N queued" its waiting messages. The ＋ on it and New
+  chat or any of the project's agents working, and "N queued" its waiting messages. The ＋ on it and New
   lane in its right-click menu start a lane; the repo view's top-bar "New
   lane" button is gone.
 - **Tasks fold** (the tree from `pons task tree`, Tauri `task_tree`, polled

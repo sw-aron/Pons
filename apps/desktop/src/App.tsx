@@ -182,9 +182,10 @@ export function App() {
 }
 
 /** The general chat's row (L112), pinned above the projects: like a project
- * row (running dot, queued count) but not draggable, with no lanes or + New lane. */
+ * row (running dot, queued count) with what it watches on a second line, but not draggable, with no lanes or + New lane. */
 function GeneralRow({ active, go }: { active: boolean; go: (r: Route) => void }) {
   const chat = usePoll(() => api.chatStatus(GENERAL_CHAT), [], 5000);
+  const watches = chat.data?.watches ?? [];
   return (
     <div style={{ marginBottom: 6 }} className="repo-group general-group">
       <button
@@ -193,12 +194,14 @@ function GeneralRow({ active, go }: { active: boolean; go: (r: Route) => void })
         title={"A chat not tied to a project: general questions, looking across projects, starting work in a named repo.\nIt works in ~/.pons/general."}
       >
         <span className="side-icon faint"><ChatIcon /></span>
-        <span className="grow">General</span>
-        {chat.data?.watches?.length ? (
-          <span className="meta" title={chat.data.watches.map((w) => `${w.repos.map((r) => r.name).join(", ")}: ${w.instructions}`).join("\n")}>
-            watching {chat.data.watches.flatMap((w) => w.repos.map((r) => r.name)).join(", ")}
-          </span>
-        ) : null}
+        <span className="grow general-label">
+          <span>General</span>
+          {watches.length > 0 && (
+            <span className="general-status" title={watches.map((w) => `${w.repos.map((r) => r.name).join(", ")}: ${w.instructions}`).join("\n")}>
+              Watching {[...new Set(watches.flatMap((w) => w.repos.map((r) => r.name)))].join(", ")}
+            </span>
+          )}
+        </span>
         {chat.data?.queued ? <span className="meta" title="Messages waiting for the general chat">{chat.data.queued} queued</span> : null}
         {chat.data?.running && <span className="dot pulse" title="The general chat is working" />}
       </button>
@@ -312,6 +315,12 @@ function RepoGroup(props: {
   });
   if (!repoHit && !taskHit && open.length === 0) return null;
   const collapsed = !query && !!props.collapsed[repo.path];
+  // The project's light: its main chat or any of its agents is working.
+  const runningAgents = props.agents.filter((a) => a.running).length;
+  const working = [
+    chat.data?.running && "The main chat is working",
+    runningAgents > 0 && `${runningAgents} agent${runningAgents === 1 ? "" : "s"} running`,
+  ].filter(Boolean).join(" · ");
   const latestRun = (lane: string) => props.agents.find((a) => a.lane === lane);
   // Inactive rows fold under "Inactive · N". A search looks through all of them.
   const showInactive = !!props.collapsed[inactiveKey(repo.path)];
@@ -369,7 +378,7 @@ function RepoGroup(props: {
           </span>
         ) : null}
         {chat.data?.queued ? <span className="meta" title="Messages waiting for the main chat">{chat.data.queued} queued</span> : null}
-        {chat.data?.running && <span className="dot pulse" title="The main chat is working" />}
+        {working && <span className="dot pulse" title={working} />}
         <span
           className="icon-btn"
           title="New lane"

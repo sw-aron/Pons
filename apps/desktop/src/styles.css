@@ -145,6 +145,10 @@ a { color: var(--acc-text); text-decoration: none; }
 .side-icon { flex: none; width: 16px; display: inline-flex; align-items: center; justify-content: center; text-align: center; }
 /* Dragging a project to reorder it: the dragged one dims, a line marks where it lands. */
 .repo-group { position: relative; }
+/* The General row: its name, and what it watches on a second line. */
+.general-label { display: flex; flex-direction: column; }
+.general-label > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.general-status { font-size: 11px; font-weight: 400; line-height: 1.35; color: var(--text-3); }
 .repo-group.dragging { opacity: 0.45; }
 .repo-group.drop-before::before, .repo-group.drop-after::after {
   content: ""; position: absolute; left: 6px; right: 6px; height: 2px; border-radius: 1px; background: var(--acc); pointer-events: none;
@@ -783,6 +787,8 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-event-head { display: flex; gap: 8px; align-items: center; margin-bottom: 2px; color: var(--acc-text); font-weight: 600; }
 .chat-event-head .faint { font-weight: 400; }
 .chat-event.queued { opacity: 0.75; }
+.chat-event-more { margin-top: 4px; }
+.chat-event-more > summary { cursor: pointer; }
 
 .chat-approval { padding: 9px 12px; border-radius: 10px; border: 1px solid var(--acc); background: var(--acc-softer); line-height: 1.5; margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .chat-approval.answered { border-color: var(--border); background: none; }
@@ -829,11 +835,13 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-composer.shell .chat-input { font-family: var(--mono); font-size: 12.5px; }
 
 /* `!` commands in the transcript (#147): a terminal-style block. */
-.chat-shell { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
-.chat-shell-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* A command the person ran: a raised card with a blue edge, apart from the chat's own work. */
+.chat-shell { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 8px 12px; border-radius: 10px; background: var(--bg-raised); border: 1px solid var(--border-strong); border-left: 3px solid var(--acc); }
+.chat-shell-head { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
+.chat-shell-label { color: var(--acc-text); font-weight: 600; }
 .chat-shell-prompt { color: var(--acc-text); font-weight: 600; }
-.chat-shell-command { min-width: 0; }
-.chat-shell-output { max-height: 320px; border-radius: 8px; font-size: 11.5px; margin: 0; }
+.chat-shell-command { display: flex; gap: 8px; min-width: 0; max-height: 160px; overflow-y: auto; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-shell-output { max-height: 320px; background: var(--bg); border-radius: 8px; font-size: 11.5px; margin: 0; }
 .chat-shell-foot { display: flex; gap: 4px; align-items: baseline; }
 .chat-input { display: block; width: 100%; min-height: 40px; max-height: min(220px, 30vh); border: 0; outline: none; resize: none; background: none; line-height: 1.5; padding: 2px 0; user-select: text; cursor: text; }
 .chat-input::placeholder { color: var(--text-3); }

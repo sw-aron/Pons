@@ -7,7 +7,7 @@
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  api, duration, errorText, inTauri, terminalApp, type ApprovalMode, type ApprovalStatus, type ChatEntry, type ChatQueued,
+  api, duration, errorText, GENERAL_CHAT, inTauri, terminalApp, type ApprovalMode, type ApprovalStatus, type ChatEntry, type ChatQueued,
   type ChatStatus, type SendExtras, type ShellOutput,
 } from "../api";
 import type { Go } from "../App";
@@ -669,6 +669,24 @@ function QuestionCard({ repo, entry: e, answer }: { repo: string; entry: Request
   );
 }
 
+/** What comes before the watches' instructions in the general chat's events (pons-api's chat/general.rs). */
+const WATCH_INSTRUCTIONS = "\n\nThe owner's instructions:\n";
+
+/** An event's text. The general chat's events repeat their watches' instructions (L112): those fold away. */
+function EventText({ text, general }: { text: string; general: boolean }) {
+  const at = general ? text.indexOf(WATCH_INSTRUCTIONS) : -1;
+  if (at < 0) return <div className="selectable">{text}</div>;
+  return (
+    <div className="selectable">
+      {text.slice(0, at)}
+      <details className="chat-event-more">
+        <summary className="faint small-text">Your instructions</summary>
+        {text.slice(at + WATCH_INSTRUCTIONS.length)}
+      </details>
+    </div>
+  );
+}
+
 function EntryRow(props: {
   repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; starting: boolean; spoke: boolean;
   /** Queued for the running turn's next step (L103) rather than the next turn. */
@@ -702,7 +720,11 @@ function EntryRow(props: {
           <div className="chat-event-head small-text">
             <span>{e.source === "exit" ? "Queued exit" : "Pons event"}</span>
             <span className="faint">{e.source === "exit" ? "wrap-up for the main chat" : e.source.replace(/_/g, " ")}</span>
-            {queued && <span className="chip">queued</span>}
+            {queued && (
+              <span className="chip" title="It has already happened; the chat reads about it when its current turn ends.">
+                {repo === GENERAL_CHAT ? "Waiting for General" : "Waiting for this chat"}
+              </span>
+            )}
             {starting && <span className="starting">starting…</span>}
           </div>
           {e.source === "exit" ? (
@@ -711,7 +733,7 @@ function EntryRow(props: {
               <div style={{ whiteSpace: "pre-wrap" }}>{e.text.split("\n").slice(1).join("\n").trim()}</div>
             </details>
           ) : (
-            <div className="selectable">{e.text}</div>
+            <EventText text={e.text} general={repo === GENERAL_CHAT} />
           )}
         </div>
       );
@@ -771,7 +793,7 @@ interface ShellState {
 /** Lines of output shown before Show all. */
 const SHELL_LINES = 200;
 
-// A `!` command (#147): `$ command`, its output (the last lines; Show all
+// A `!` command (#147), as a card marked as the person's: `$ command`, its output (the last lines; Show all
 // reads everything), Stop while it runs, and how it ended.
 function ShellRow(props: {
   shell: ShellState; running: boolean; source: ChatSource<ChatStatus>; actions: CodeActions; setError: (error: string | null) => void;
@@ -803,10 +825,7 @@ function ShellRow(props: {
   return (
     <div className="chat-shell">
       <div className="chat-shell-head">
-        <span className="mono chat-shell-prompt">$</span>
-        <span className="mono ellipsis selectable chat-shell-command" title={s.cwd ? `In ${s.cwd}` : undefined}>
-          {s.command ?? `command ${s.id}`}
-        </span>
+        <span className="chat-shell-label small-text">{running ? "You're running" : "You ran"}</span>
         <span className="grow" />
         {running ? <span className="faint small-text row"><Spinner /> running</span> : (
           <span className={`small-text ${how === "exit 0" ? "faint" : ""}`}>
@@ -823,6 +842,10 @@ function ShellRow(props: {
           <button type="button" className="btn ghost small" title="Open your terminal here and run it there (best for servers)"
             onClick={() => actions.openInTerminal!(s.command!)}>Open in Terminal</button>
         )}
+      </div>
+      <div className="mono chat-shell-command" title={s.cwd ? `In ${s.cwd}` : undefined}>
+        <span className="chat-shell-prompt">$</span>
+        <span className="selectable">{s.command ?? `command ${s.id}`}</span>
       </div>
       {(shown || running) && <pre className="log selectable chat-shell-output">{shown || " "}</pre>}
       {(more || all) && source.runOutput && (
