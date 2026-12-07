@@ -687,6 +687,18 @@ function EventText({ text, general }: { text: string; general: boolean }) {
   );
 }
 
+/** When a message was sent: the time, with the date if it wasn't today. */
+function SentTime({ ts }: { ts: number }) {
+  const sent = new Date(ts);
+  const today = sent.toDateString() === new Date().toDateString();
+  const time = sent.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return (
+    <time className="chat-time" dateTime={sent.toISOString()} title={sent.toLocaleString()}>
+      {today ? time : `${sent.toLocaleDateString(undefined, { month: "short", day: "numeric" })}, ${time}`}
+    </time>
+  );
+}
+
 function EntryRow(props: {
   repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; starting: boolean; spoke: boolean;
   /** Queued for the running turn's next step (L103) rather than the next turn. */
@@ -710,7 +722,10 @@ function EntryRow(props: {
               {starting && <span className="starting">starting…</span>}
             </div>
           )}
-          <UserMessage text={e.text} attachments={e.attachments ?? []} />
+          <div className="chat-user-row">
+            <div className="chat-user-body"><UserMessage text={e.text} attachments={e.attachments ?? []} /></div>
+            <SentTime ts={e.ts} />
+          </div>
           {userActions}
         </div>
       );
