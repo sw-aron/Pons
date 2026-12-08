@@ -620,6 +620,9 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Watch projects (their events go to the general chat) | `pons general watch <repo>… -m <instructions>` | `pons_general_watch` (`repos`, `instructions`) |
 | Stop watching | `pons general unwatch [<repo>…] [--id N] [--all]` | `pons_general_unwatch` (`id`, `repos`, `all`) |
 | Message a repo's main chat as the general chat | `pons general send <repo> <message> [--actor]` | `pons_general_send` (`repo`, `message`) |
+| Decisions waiting for the owner (L116) | `pons chat decisions [--all]` | `pons_decisions` (`all`) |
+| Answer or dismiss one (a person only) | `pons chat decision answer <id> <option>\|-m <text>`, `pons chat decision dismiss <id>` | `pons_decision_answer` (`id`, `option` or `text`), `pons_decision_dismiss` (`id`) |
+| Record, withdraw, mark as answered in the chat | `pons chat decision add <question> -o <label[=description]>… [--recommend --reason --context]`, `withdraw <id>… [--reason]`, `mark <id> <answer> [--message <seq>]` | `pons_decision_add` (`decisions`), `pons_decision_withdraw` (`ids`, `reason`), `pons_decision_mark` (`id`, `answer`, `message`) |
 | End the chat session (settle lanes, summary, archive) | `pons chat end [--wait]` | `pons_chat_end` |
 | Chat sessions: list, show, delete | `pons chat sessions\|show <id>\|delete <id>` | `pons_chat_sessions`, `pons_chat_show` (`id`), `pons_chat_delete` (`id`) |
 | The briefing a fresh chat session gets | `pons chat briefing` | `pons_chat_briefing` |
@@ -1918,7 +1921,8 @@ still hold):
   cover the lanes too), and the pons tools the chat must not call on itself:
   `pons_chat_send`, `pons_chat_unsend` (#183), `pons_chat_stop`, `pons_chat_reset`, `pons_chat_end`,
   `pons_chat_delete`, `pons_approve`, `pons_chat_answer`,
-  `pons_permission_prompt`, `pons_chat_run`, `pons_chat_run_stop` (#147);
+  `pons_permission_prompt`, `pons_chat_run`, `pons_chat_run_stop` (#147),
+  `pons_decision_answer`, `pons_decision_dismiss` (L116);
   `pons_chat_delete`, `pons_approve`, `pons_chat_answer`, `pons_chat_mode`,
   `pons_permission_prompt`; and the file tools on Pons's own state
   (`~/.pons/agents.toml`, `permissions.toml`, `chat/**`);
@@ -2020,7 +2024,8 @@ cost_usd, lanes, summary, current}]`; `chat_show {id}` → `{session,
 entries}`; `chat_delete {id}` → `ChatSession`; `chat_briefing` → `{text}`; `chat_events` (see below);
 `chat_run`, `chat_run_stop` and `chat_run_output` ([`!`
 commands](#-commands-and-code-block-actions-147)). `ChatStatus.shells` lists
-the chat's running commands.
+the chat's running commands, `ChatStatus.decisions` its open
+[decisions](#decisions-l116).
 `pons chat send --wait` follows with `chat_log`
 until the turn answering its message ends (non-zero exit if it failed or was
 stopped); `pons chat log -f` follows forever. For the app (#66): load with
@@ -2206,7 +2211,8 @@ when agents are done is a queued exit (#129, below); a repo-wide
 with a briefing built from Pons state instead of the old transcript: the last
 ended session's summary, open lanes (owner actor, files changed, conflict,
 behind trunk, issue), the latest handoff notes, running agents, the landing
-queue, open issues (first 15) and the last 5 landings. It's prepended to the
+queue, open issues (first 15), the last 5 landings and the open
+[decisions](#decisions-l116). It's prepended to the
 first turn's prompt (followed by the person's message) rather than passed with
 `--append-system-prompt`, because the system prompt is given again on every
 `--resume` and the briefing must stay in the session's history as of its
@@ -2898,6 +2904,71 @@ and a summary (`ask: <first question>`), and waits like any approval.
 commands (`echo`, `ls`, ...) are auto-allowed by Claude Code itself, and the
 person's own Claude Code allow rules still apply. An agent run with
 approvals blocks until someone answers (or the timeout denies).
+
+### Decisions (L116)
+
+Questions a chat leaves for the owner without stopping, kept where they can
+be found and clicked after the message that asked has scrolled away. A
+repo's main chat and the general chat have them; lane agents don't (they say
+what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
+
+- **What's stored.** In the chat's `chat.json` (`decisions`), so they outlive
+  sessions: `{id, question, context?, options: [{label, description?}] (2-4),
+  recommended?, reason?, state (open, answered, dismissed, withdrawn),
+  answer?, message?, note?, asked_by?, closed_by?, after, created_at,
+  closed_at?}`. `id` counts up per chat; `message` is the `seq` of the
+  person's message with the answer, `after` the chat's last `seq` when it was
+  recorded. At most 30 open; the 50 latest closed are kept. The question,
+  labels and reasons are cut to one line (so they can't pose as more of the
+  message that quotes them), `recommended` must be one of the labels, and a
+  question that's already open is refused.
+- **Requests.** `chat_decisions {all?}` → `[Decision]`; `chat_decision_add
+  {decisions, by?}` (all or none), `chat_decision_withdraw {ids, reason?,
+  by?}` → `[Decision]`; `chat_decision_mark {id, answer, message?, by?}`,
+  `chat_decision_dismiss {id, by?}` → `Decision`; `chat_decision_answer {id,
+  option? | text?, by?}` → `{decision, id, queued, status}`. `option` is a
+  label or its number. Each write emits a `chat` `status` event.
+- **Answering sends a message.** The person's answer goes to the chat as
+  their ordinary message, through the normal queue (a running turn is fine):
+  `Decision 3: Pay for X?` / `My answer: Yes`. It's queued in the same update
+  that closes the decision, so a double click, or the desktop and phone at
+  once, send one message; the others get "already answered". Taking that
+  message back (`chat_unsend`, `chat_stop {clear_queue}`) opens the decision
+  again. Cleared messages are recorded as unsent and cannot be used later
+  as evidence of an answer. Dismissing sends nothing.
+- **Answered in the chat.** The agent marks it, with nothing sent:
+  `chat_decision_mark` needs a person's message (`human:`) that the chat has
+  read, sent after the decision was recorded (default: the latest).
+  CLI and MCP chat sends inside a run retain the run's agent identity even
+  if `--actor`/`actor` claims a person or the actor environment is missing.
+  This includes General sending into a repo chat, so an agent's message
+  cannot become evidence of an owner's answer.
+- **Only a person answers or dismisses.** A `by` that isn't `human:` is
+  refused; `pons_decision_answer` and `pons_decision_dismiss` are in the
+  self-tool denies, refused by the policy in every mode (even if "always
+  allowed"), and refused by `pons mcp` and the CLI inside chats and agents.
+  The chat may add, withdraw and mark without asking, only in its own chat
+  (`repo` is ignored); lane agents may do none of it. Over remote,
+  `chat_decisions` is `read` and the rest need what `chat_send` needs; the
+  person is the principal, and a `by` naming an agent stays an agent.
+- **Never an approval.** An answer is only a message: it doesn't approve
+  protected paths, waive secrets or answer a permission request. Everything
+  the agent wrote renders as plain text.
+- **Prompts.** Both chats are told to record every real decision they leave
+  with the person, still ask in the reply, mark what's answered there,
+  withdraw what's stale, and keep `AskUserQuestion` for when they can't go
+  on. A fresh session's briefing lists the open ones.
+- **Desktop.** "Decisions · N" above the composer, at any scroll position and
+  only when some are open, opens a compact panel: each question with its
+  context, the options as buttons (the recommended one first and marked, with
+  its reason), "Something else" and Dismiss. One click answers; the rest
+  stay. A "Decisions" row with the count under General, again only when some
+  are open, opens a page (route `{kind: "decisions"}`) of every open one
+  across General and the projects, with a link to each chat and the recently
+  decided ones folded; a project that can't be read is named and the others
+  still show. Nothing is added to the transcript but the sent message.
+- **Phone.** The same panel above the composer in the chat screen, for
+  devices that may send. There's no page across projects.
 
 ### Pons events wake the chat (#65)
 
@@ -4777,3 +4848,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-07 | Windows (#150), after trying it on a laptop: Claude Code stays refused, since in Full access its deny rules miss some spellings of a path (`\\.\`, 8.3 names). The initial decision to allow Codex based on a shell sandbox probe is superseded by the re-review below. |
 | 2026-12-07 | Windows (#150), landing re-review: refuse Codex lane agents too, at request and spawn, until Pons verifies protection of the main checkout and its own state for native edits and every offered approval mode; Full access bypasses the tested sandbox. Private text duplicated in metadata must use the same private creation helper as logs and transcripts. Unknown Windows PID liveness counts as running, so access-denied errors cannot bypass stop failure handling. |
 | 2026-12-07 | Windows (#150), narrowed by the owner: Pons has to build on Windows, not run there. So no background service (the scheduled task couldn't start background commands, and fixing that isn't worth it), and the desktop app only has to compile: what it does through macOS programs is an error there. |
+| 2026-12-07 | Decisions (L116): kept in the chat's own `chat.json` rather than as approvals, because nothing waits for them and they outlive the turn and the session. An answer is the person's ordinary message, queued in the update that closes the decision, so it needs no new delivery path and can't be sent twice. Agents may mark one answered (people answer in prose too) but only against a person's later message; answering and dismissing are for people alone. Lane agents have none: the main chat is who talks to the owner. |

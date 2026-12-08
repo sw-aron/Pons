@@ -1964,3 +1964,219 @@ fn general_watches_and_messages_to_repo_chats() {
     env.ok(&["chat", "--general", "reset"]);
     assert_eq!(env.json(&["general", "watches"]), json!([]));
 }
+
+/// Decisions (L116): the chat records them, only a person answers (once),
+/// the answer runs as their message, and open ones outlive the session.
+#[test]
+fn agent_messages_cannot_become_owner_answers() {
+    let env = Env::new();
+    env.ok(&["chat", "decision", "add", "Pay?", "-o", "Yes", "-o", "No"]);
+    let root = env.root.to_string_lossy().into_owned();
+    let general = env.json(&["chat", "--general", "status"])["repo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // CLI: explicit human claims, a missing actor, and a misleading actor
+    // environment must all retain the run's agent identity.
+    for (key, value) in [
+        ("PONS_LANE", "l"),
+        ("PONS_CHAT", root.as_str()),
+        ("PONS_ACTOR", "agent:external"),
+    ] {
+        for spoof in [false, true] {
+            let mut cmd = env.command();
+            cmd.env(key, value).args(["chat", "send", "Yes"]);
+            if spoof {
+                cmd.args(["--actor", "human:owner"]);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    let out = env
+        .command()
+        .env("PONS_CHAT", &general)
+        .env("PONS_ACTOR", "human:owner")
+        .args(["general", "send", &root, "Yes", "--actor", "human:owner"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // MCP: lane and external harnesses may send messages, but cannot make
+    // them human by overriding the actor argument.
+    for vars in [
+        vec![("PONS_LANE", "l")],
+        vec![("PONS_ACTOR", "agent:external")],
+    ] {
+        let (mut child, mut mcp) = start_mcp(&env, &vars);
+        let (err, text) = mcp.call_tool(
+            "pons_chat_send",
+            json!({ "message": "Yes", "actor": "human:owner" }),
+        );
+        assert!(!err, "{text}");
+        for tool in ["pons_decision_answer", "pons_decision_dismiss"] {
+            let (err, text) = mcp.call_tool(
+                tool,
+                json!({ "id": 1, "option": "Yes", "actor": "human:owner" }),
+            );
+            assert!(err, "{tool}: {text}");
+        }
+        child.kill().unwrap();
+    }
+    let (mut child, mut mcp) = start_mcp(
+        &env,
+        &[("PONS_CHAT", &general), ("PONS_ACTOR", "human:owner")],
+    );
+    let (err, text) = mcp.call_tool(
+        "pons_general_send",
+        json!({ "repo": root, "message": "Yes" }),
+    );
+    assert!(!err, "{text}");
+    child.kill().unwrap();
+
+    env.wait_until("agent messages read", |s| {
+        s["running"] == false && s["queued"] == 0
+    });
+    let entries = env.entries();
+    let messages: Vec<_> = entries.iter().filter(|e| e["kind"] == "user").collect();
+    assert_eq!(messages.len(), 10);
+    for message in messages {
+        assert!(
+            message["from"].as_str().unwrap().starts_with("agent:"),
+            "{message}"
+        );
+    }
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    let (err, text) = mcp.call_tool("pons_decision_mark", json!({ "id": 1, "answer": "Yes" }));
+    assert!(err && text.contains("no person has written"), "{text}");
+    child.kill().unwrap();
+    assert_eq!(env.json(&["chat", "decisions"])[0]["state"], "open");
+}
+
+#[test]
+fn decisions_wait_for_a_person() {
+    let env = Env::new();
+    let root = env.root.to_string_lossy().into_owned();
+    let ask = |q: &str| {
+        json!({
+            "question": q,
+            "options": [{ "label": "Yes" }, { "label": "No", "description": "keep the free plan" }],
+            "recommended": "Yes",
+            "reason": "it's cheap",
+        })
+    };
+
+    // The chat's own server: it records in its own chat whatever `repo` says,
+    // and can't answer or dismiss.
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    let (is_error, text) = mcp.call_tool(
+        "pons_decision_add",
+        json!({ "repo": "@general", "decisions": [ask("Pay for X?"), ask("Rename Y?"), ask("Drop Z?")] }),
+    );
+    assert!(!is_error, "{text}");
+    for tool in ["pons_decision_answer", "pons_decision_dismiss"] {
+        let (is_error, text) = mcp.call_tool(tool, json!({ "id": 1, "option": "Yes" }));
+        assert!(is_error && text.contains("a person"), "{tool}: {text}");
+    }
+    let (is_error, text) = mcp.call_tool("pons_decision_mark", json!({ "id": 1, "answer": "Yes" }));
+    assert!(is_error && text.contains("no person has written"), "{text}");
+    let (is_error, text) = mcp.call_tool("pons_decision_withdraw", json!({ "ids": [3] }));
+    assert!(!is_error, "{text}");
+    child.kill().unwrap();
+    assert_eq!(env.json(&["chat", "--general", "decisions"]), json!([]));
+    let open = env.json(&["chat", "decisions"]);
+    assert_eq!(open.as_array().unwrap().len(), 2, "{open}");
+    assert_eq!(env.json(&["chat", "status"])["decisions"], open);
+
+    // Lane agents have no decisions, and can't answer the chat's.
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_LANE", "l"), ("PONS_AGENT_REPO", &root)]);
+    for (tool, args) in [
+        ("pons_decision_add", json!({ "decisions": [ask("Hm?")] })),
+        ("pons_decision_withdraw", json!({ "ids": [1] })),
+        ("pons_decision_mark", json!({ "id": 1, "answer": "Yes" })),
+        ("pons_decision_answer", json!({ "id": 1, "option": "Yes" })),
+        ("pons_decision_dismiss", json!({ "id": 1 })),
+    ] {
+        let (is_error, text) = mcp.call_tool(tool, args);
+        assert!(is_error, "{tool}: {text}");
+    }
+    child.kill().unwrap();
+
+    // Nor can a shell inside a chat, a lane agent or another agent.
+    for (k, v) in [
+        ("PONS_CHAT", root.as_str()),
+        ("PONS_LANE", "l"),
+        ("PONS_ACTOR", "agent:claude@x"),
+    ] {
+        for args in [
+            vec!["chat", "decision", "answer", "1", "Yes"],
+            vec!["chat", "decision", "dismiss", "1"],
+        ] {
+            let out = env.command().env(k, v).args(&args).output().unwrap();
+            assert!(!out.status.success(), "{k}: {args:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("only a person"));
+        }
+    }
+    assert_eq!(env.json(&["chat", "decisions"]), open, "nothing changed");
+    assert_eq!(env.json(&["chat", "status"])["turns"], 0);
+
+    // Open ones are in a fresh session's briefing.
+    env.ok(&["chat", "reset"]);
+    let briefing = env.ok(&["chat", "briefing"]);
+    assert!(
+        briefing.contains("Open decisions") && briefing.contains("Rename Y?"),
+        "{briefing}"
+    );
+
+    // A person's answer runs as their message, once.
+    let sent = env.json(&["chat", "decision", "answer", "1", "2"]);
+    assert_eq!(sent["decision"]["answer"], "No");
+    let again = env.run(&["chat", "decision", "answer", "1", "Yes"]);
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already answered: No"));
+    env.wait_until("the answer's turn", |s| {
+        s["turns"] == 1 && s["running"] == false && s["queued"] == 0
+    });
+    let entries = env.entries();
+    let said: Vec<&Value> = entries.iter().filter(|e| e["kind"] == "user").collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0]["seq"], sent["id"]);
+    assert_eq!(said[0]["text"], "Decision 1: Pay for X?\nMy answer: No");
+    assert!(said[0]["from"].as_str().unwrap().starts_with("human:"));
+    assert!(env.prompt(0).contains("My answer: No"), "{}", env.prompt(0));
+
+    // Answered in the chat: the agent marks it, with nothing sent.
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    let (is_error, text) = mcp.call_tool("pons_decision_mark", json!({ "id": 2, "answer": "no" }));
+    assert!(!is_error, "{text}");
+    child.kill().unwrap();
+    assert_eq!(env.json(&["chat", "decisions"]), json!([]));
+    assert_eq!(env.json(&["chat", "status"])["turns"], 1);
+    let all = env.json(&["chat", "decisions", "--all"]);
+    let states: Vec<&str> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["answered", "answered", "withdrawn"]);
+
+    // The chat's settings say the same as its server.
+    let settings: Value = serde_json::from_str(&env.arg_after(0, "--settings").unwrap()).unwrap();
+    let has = |list: &str, tool: &str| {
+        settings["permissions"][list]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("mcp__pons__{tool}")))
+    };
+    assert!(has("deny", "pons_decision_answer") && has("deny", "pons_decision_dismiss"));
+    assert!(has("allow", "pons_decision_add") && has("allow", "pons_decision_mark"));
+}

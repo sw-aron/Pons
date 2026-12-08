@@ -576,6 +576,50 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },
+    /// The chat's decisions for the owner (L116, see `chat::decisions`): the
+    /// open ones (also in `ChatStatus.decisions`), with `all` also the
+    /// latest closed ones.
+    ChatDecisions {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
+    /// Record decisions the chat asks the owner for.
+    ChatDecisionAdd {
+        decisions: Vec<chat::decisions::NewDecision>,
+        /// Who records them, `kind:name`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Take back decisions that no longer apply.
+    ChatDecisionWithdraw {
+        ids: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Record that a person answered a decision in the chat, in `message`
+    /// (default: their latest). Sends nothing.
+    ChatDecisionMark {
+        id: u64,
+        answer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Answer a decision as a person: it closes and the answer is sent to the
+    /// chat as that person's message, at once. Refused for agent actors.
+    ChatDecisionAnswer {
+        #[serde(flatten)]
+        answer: chat::decisions::DecisionAnswer,
+    },
+    /// Close a decision unanswered, as a person. Refused for agent actors.
+    ChatDecisionDismiss {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
     /// The general chat (L112, repo `@general`): every registered repo's
     /// main chat (running, queue, pending approvals, exit), running agents,
     /// and the watches.
@@ -647,6 +691,12 @@ impl Request {
                 | Request::ChatRunStop { .. }
                 | Request::ChatRunOutput { .. }
                 | Request::ChatMode { .. }
+                | Request::ChatDecisions { .. }
+                | Request::ChatDecisionAdd { .. }
+                | Request::ChatDecisionWithdraw { .. }
+                | Request::ChatDecisionMark { .. }
+                | Request::ChatDecisionAnswer { .. }
+                | Request::ChatDecisionDismiss { .. }
                 | Request::GeneralStatus
                 | Request::GeneralWatches
                 | Request::GeneralWatch { .. }
@@ -832,6 +882,36 @@ pub fn execute_chat(
             };
             json(&chat::set_approval_mode(root, mode, by.as_deref())?)
         }
+        Request::ChatDecisions { all } => json(&chat::decisions::list(root, all)),
+        Request::ChatDecisionAdd { decisions, by } => {
+            json(&chat::decisions::add(root, &decisions, by.as_deref())?)
+        }
+        Request::ChatDecisionWithdraw { ids, reason, by } => json(&chat::decisions::withdraw(
+            root,
+            &ids,
+            reason.as_deref(),
+            by.as_deref(),
+        )?),
+        Request::ChatDecisionMark {
+            id,
+            answer,
+            message,
+            by,
+        } => json(&chat::decisions::mark(
+            root,
+            id,
+            &answer,
+            message,
+            by.as_deref(),
+        )?),
+        Request::ChatDecisionAnswer { answer } => {
+            let sent = chat::decisions::answer(root, &answer)?;
+            ensure_runner(root)?;
+            json(&sent)
+        }
+        Request::ChatDecisionDismiss { id, by } => {
+            json(&chat::decisions::dismiss(root, id, by.as_deref())?)
+        }
         Request::GeneralStatus => json(&chat::general::overview(root)?),
         Request::GeneralWatches => json(&chat::general::list(root)?),
         Request::GeneralWatch {
@@ -944,6 +1024,7 @@ impl Request {
                     clear: false,
                 }
                 | Request::ChatRunOutput { .. }
+                | Request::ChatDecisions { .. }
                 | Request::GeneralStatus
                 | Request::GeneralWatches
         )
@@ -998,6 +1079,12 @@ impl Request {
             Request::GeneralSend { .. }
             | Request::GeneralWatch { .. }
             | Request::GeneralUnwatch { .. } => Action::AgentStart,
+            // Decisions (L116): answering sends the chat a message.
+            Request::ChatDecisionAdd { .. }
+            | Request::ChatDecisionWithdraw { .. }
+            | Request::ChatDecisionMark { .. }
+            | Request::ChatDecisionAnswer { .. }
+            | Request::ChatDecisionDismiss { .. } => Action::AgentStart,
             Request::ChatEnd => Action::AgentStart,
             // Deleting a transcript is like removing history: maintainer.
             Request::ChatDelete { .. } => Action::Land,
@@ -1076,6 +1163,12 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatRunStop { .. }
         | Request::ChatRunOutput { .. }
         | Request::ChatMode { .. }
+        | Request::ChatDecisions { .. }
+        | Request::ChatDecisionAdd { .. }
+        | Request::ChatDecisionWithdraw { .. }
+        | Request::ChatDecisionMark { .. }
+        | Request::ChatDecisionAnswer { .. }
+        | Request::ChatDecisionDismiss { .. }
         | Request::GeneralStatus
         | Request::GeneralWatches
         | Request::GeneralWatch { .. }

@@ -60,6 +60,7 @@ pub use pons_core::agent_settings::ApprovalMode;
 
 pub mod approvals;
 pub mod attachments;
+pub mod decisions;
 pub mod events;
 pub mod general;
 pub mod live;
@@ -75,9 +76,9 @@ pub const CHAT_AGENT: &str = "main-chat";
 pub const CHAT_LANE: &str = "(main chat)";
 /// MCP tools the chat must not call on itself (messaging, stopping or
 /// resetting itself would loop), plus approvals and questions, the approval
-/// mode, queued exits (and the deploy command they run) and `!` commands,
-/// which are a person's.
-pub const SELF_TOOLS: [&str; 16] = [
+/// mode, queued exits (and the deploy command they run), `!` commands and
+/// answering or dismissing decisions, which are a person's.
+pub const SELF_TOOLS: [&str; 18] = [
     "pons_chat_send",
     "pons_chat_unsend",
     "pons_chat_stop",
@@ -95,6 +96,9 @@ pub const SELF_TOOLS: [&str; 16] = [
     // `!` commands are the person's own (#147).
     "pons_chat_run",
     "pons_chat_run_stop",
+    // Only a person answers or dismisses a decision (L116).
+    "pons_decision_answer",
+    "pons_decision_dismiss",
 ];
 
 /// Past this share of the context window, the chat offers to end the session.
@@ -306,6 +310,13 @@ pub struct ChatState {
     /// answer: repo root -> message id there.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub awaiting: std::collections::BTreeMap<String, u64>,
+    /// Decisions for the owner (L116): the open ones and the latest closed.
+    /// They outlive sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<decisions::Decision>,
+    /// The last decision id given out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_decision: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -545,6 +556,10 @@ pub struct ChatStatus {
     /// gets, with the owner's instructions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watches: Vec<general::Watch>,
+    /// Decisions waiting for the owner (L116), oldest first. Nothing waits
+    /// for them: they're questions the chat left to answer when convenient.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<decisions::Decision>,
 }
 
 /// A chat session, archived or current (`pons chat sessions`).
@@ -860,6 +875,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         approval_mode_chosen: state.approval_mode,
         general: general::is_general(Path::new(&state.repo)),
         watches: state.watches.clone(),
+        decisions: decisions::open(state),
     }
 }
 
@@ -990,65 +1006,78 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
         .clone()
         .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string());
     let ((id, queued), _) = update(root, |chat| {
-        // The attachments go under the seq the message gets.
-        let files = attachments::store(&chat.dir, chat.state.last_seq + 1, loaded)?;
-        let (entry, source) = match &options.event {
-            Some(source) => (
-                ChatEntryKind::Event {
-                    text: text.to_owned(),
-                    source: source.clone(),
-                },
-                if source == crate::exit::EXIT_SOURCE {
-                    crate::exit::EXIT_SOURCE
-                } else {
-                    "event"
-                },
-            ),
-            None => (
-                ChatEntryKind::User {
-                    text: text.to_owned(),
-                    from: from.clone(),
-                    attachments: files.clone(),
-                },
-                "user",
-            ),
-        };
-        let id = chat.push(None, None, entry);
-        // Queued only behind a running turn; otherwise it starts one (#144).
-        let queued = chat.state.running.is_some();
-        // A person's message sent while a live turn runs waits for the
-        // turn's step to end (L103), so it can be unsent until then.
-        let next_step = source == "user"
-            && chat
-                .state
-                .running
-                .as_ref()
-                .is_some_and(|r| r.live.is_some());
-        let context = join_context(chat.state.held_context.take(), shell::context_in(&chat.dir));
-        chat.state.queue.push(QueuedMessage {
-            id,
-            text: text.to_owned(),
-            from: from.clone(),
-            source: source.to_owned(),
-            at: now_ms(),
-            sent: None,
-            attachments: files,
-            context,
-            next_step,
-        });
-        if let Some(model) = &options.model {
-            chat.state.model = Some(model.clone()).filter(|m| !m.is_empty());
-        }
+        let sent = send_in(chat, options, &from, loaded)?;
         if let Some(effort) = &effort {
             chat.state.effort = Some(effort.clone()).filter(|e| !e.is_empty());
         }
-        Ok((id, queued))
+        Ok(sent)
     })?;
     Ok(ChatSent {
         id,
         queued,
         status: status(root),
     })
+}
+
+/// Queue a (checked) message while the chat's lock is held: its transcript
+/// entry's `seq`, and whether it waits behind a running turn.
+fn send_in(
+    chat: &mut Chat,
+    options: &ChatSendOptions,
+    from: &str,
+    loaded: Vec<attachments::Loaded>,
+) -> Result<(u64, bool), String> {
+    let text = options.text.trim();
+    // The attachments go under the seq the message gets.
+    let files = attachments::store(&chat.dir, chat.state.last_seq + 1, loaded)?;
+    let (entry, source) = match &options.event {
+        Some(source) => (
+            ChatEntryKind::Event {
+                text: text.to_owned(),
+                source: source.clone(),
+            },
+            if source == crate::exit::EXIT_SOURCE {
+                crate::exit::EXIT_SOURCE
+            } else {
+                "event"
+            },
+        ),
+        None => (
+            ChatEntryKind::User {
+                text: text.to_owned(),
+                from: from.to_owned(),
+                attachments: files.clone(),
+            },
+            "user",
+        ),
+    };
+    let id = chat.push(None, None, entry);
+    // Queued only behind a running turn; otherwise it starts one (#144).
+    let queued = chat.state.running.is_some();
+    // A person's message sent while a live turn runs waits for the
+    // turn's step to end (L103), so it can be unsent until then.
+    let next_step = source == "user"
+        && chat
+            .state
+            .running
+            .as_ref()
+            .is_some_and(|r| r.live.is_some());
+    let context = join_context(chat.state.held_context.take(), shell::context_in(&chat.dir));
+    chat.state.queue.push(QueuedMessage {
+        id,
+        text: text.to_owned(),
+        from: from.to_owned(),
+        source: source.to_owned(),
+        at: now_ms(),
+        sent: None,
+        attachments: files,
+        context,
+        next_step,
+    });
+    if let Some(model) = &options.model {
+        chat.state.model = Some(model.clone()).filter(|m| !m.is_empty());
+    }
+    Ok((id, queued))
 }
 
 fn join_context(a: Option<String>, b: Option<String>) -> Option<String> {
@@ -1106,6 +1135,8 @@ pub fn unsend(root: &Path, id: u64, by: Option<&str>) -> Result<ChatUnsent, Stri
             ));
         }
         let message = chat.state.queue.remove(i);
+        // A click's answer taken back: its decision is open again (L116).
+        decisions::reopen(&mut chat.state, &[id]);
         // `!` command output it carried goes with the next message instead.
         if let Some(context) = message.context.clone() {
             // Settle turns use their own prompt, so they cannot carry it.
@@ -1272,7 +1303,14 @@ fn stop_with(
         }
         if clear_queue && !chat.state.queue.is_empty() {
             let n = chat.state.queue.len();
+            let dropped: Vec<u64> = chat.state.queue.iter().map(|m| m.id).collect();
             chat.state.queue.clear();
+            decisions::reopen(&mut chat.state, &dropped);
+            // Keep taken-back messages out of decision marking's evidence,
+            // including after the transcript is archived to a new session.
+            for id in dropped {
+                chat.push(None, None, ChatEntryKind::MessageUnsent { id, by: None });
+            }
             chat.push(
                 None,
                 None,
@@ -2123,6 +2161,9 @@ pub(crate) fn claude_settings(
         if !matches!(*tool, "pons_sync" | "pons_snapshot") {
             allow.push(format!("mcp__pons__{tool}"));
         }
+    }
+    for tool in approvals::DECISION_TOOLS {
+        allow.push(format!("mcp__pons__{tool}"));
     }
     // The general chat (L112) edits in its workspace and any registered
     // repo's lanes, never a registered main checkout.
@@ -2979,6 +3020,7 @@ reconcile it with live state (`pons_lanes`, `pons_agents`) before acting on it.\
             last.summary.as_deref().unwrap_or("").trim()
         ));
     }
+    out.push_str(&decisions::briefing(root));
 
     let lanes: Vec<pons_engine::LaneView> = repo
         .lanes()
@@ -3172,6 +3214,9 @@ pub(crate) mod tests {
             "Run here",
             "Open in\nTerminal",
             "Never tell them to use Claude Code's\nTerminal panel",
+            // Decisions are recorded, not only asked in the reply (L116).
+            "Still ask in your reply",
+            "`AskUserQuestion` only when you can't go on",
         ] {
             assert!(PROMPT.contains(rule), "prompt lacks {rule:?}");
         }
@@ -3184,6 +3229,9 @@ pub(crate) mod tests {
             "pons_task_retry",
             "pons_task_land",
             "pons_land",
+            "pons_decision_add",
+            "pons_decision_mark",
+            "pons_decision_withdraw",
         ] {
             assert!(PROMPT.contains(&format!("`{tool}")), "prompt lacks {tool}");
         }

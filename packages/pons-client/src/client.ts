@@ -44,6 +44,8 @@ import type {
   TestOutcome,
   TestedLanding,
   WhoAmI,
+  Decision,
+  DecisionSent,
   GeneralWatch,
 } from "./types";
 
@@ -141,6 +143,10 @@ export interface PonsClient {
   chatRunOutput(repo: string, id: number, lane?: string | null): Promise<ShellOutput>;
   /** The owner's choice of approval mode (#144); "default" follows the agent settings. Needs owner. */
   chatMode(repo: string, mode: ApprovalMode | "default"): Promise<ChatStatus>;
+  /** Answer a decision (L116) with an option or in your own words: sent to the chat as your message. */
+  decisionAnswer(repo: string, id: number, choice: { option: string } | { text: string }): Promise<DecisionSent>;
+  /** Close a decision unanswered; nothing is sent. */
+  decisionDismiss(repo: string, id: number): Promise<Decision>;
   /** Stop the general chat's watches (L112): one (`id`), some repos, or all. Returns those left. */
   generalUnwatch(opts: { id?: number; repos?: string[]; all?: boolean }): Promise<GeneralWatch[]>;
 

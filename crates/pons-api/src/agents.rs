@@ -211,6 +211,7 @@ fn claude_scope_settings(scope: &[String]) -> Result<String, String> {
         .collect();
     let mut deny: Vec<String> = crate::chat::approvals::PONS_NEVER
         .iter()
+        .chain(crate::chat::approvals::DECISION_TOOLS)
         .map(|t| format!("mcp__pons__{t}"))
         .collect();
     deny.extend(crate::chat::approvals::pons_state_denies()?);

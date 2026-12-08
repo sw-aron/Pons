@@ -151,6 +151,15 @@ impl Daemon {
         };
         // Queueing, cancelling or dismissing an exit shows at once.
         let exit_event = matches!(request, Request::ExitQueue { .. } | Request::ExitCancel);
+        // So does a decision (L116) recorded, answered or closed.
+        let decision_event = matches!(
+            request,
+            Request::ChatDecisionAdd { .. }
+                | Request::ChatDecisionWithdraw { .. }
+                | Request::ChatDecisionMark { .. }
+                | Request::ChatDecisionAnswer { .. }
+                | Request::ChatDecisionDismiss { .. }
+        );
         let repo = root.clone();
         // The chat whose `!` commands this request may start or move.
         let shell_target = pons_api::chat::shell::Target::new(
@@ -177,6 +186,14 @@ impl Daemon {
                 "event": event,
                 "repo": repo.to_string_lossy(),
                 "approval": approval,
+            }));
+        }
+        if decision_event && result.is_ok() {
+            events::emit(serde_json::json!({
+                "type": "chat",
+                "event": "status",
+                "repo": repo.to_string_lossy(),
+                "status": pons_api::chat::status(&repo),
             }));
         }
         if exit_event && result.is_ok() {

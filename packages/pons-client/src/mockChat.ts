@@ -23,6 +23,7 @@ import type {
   PushDevice,
   QueueEntry,
   ShellCommand,
+  Decision,
   GeneralWatch,
 } from "./types";
 
@@ -51,6 +52,8 @@ type Extras = Pick<
   | "chatRunOutput"
   | "chatMode"
   | "generalUnwatch"
+  | "decisionAnswer"
+  | "decisionDismiss"
   | "chatReply"
   | "issues"
   | "issue"
@@ -104,6 +107,8 @@ interface ChatState {
   files: Map<number, { name: string; mime: string; data: string }[]>;
   /** The general chat's watches (L112). */
   watches: GeneralWatch[];
+  /** Decisions for the owner (L116). */
+  decisions: Decision[];
 }
 
 const DEFAULT_NOTIFY: NotifyKindSetting[] = [
@@ -152,7 +157,7 @@ export function createMockChats(ctx: Ctx): Extras {
     if (c) return c;
     c = { entries: [], seq: 0, turn: 0, running: null, queue: [], approvals: [], session: 2, sessions: [], cost: 0.84,
       background: [{ id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 }],
-      shells: new Map(), mode: null, files: new Map(), watches: [] };
+      shells: new Map(), mode: null, files: new Map(), watches: [], decisions: [] };
     // The general chat (L112) isn't a repo: it starts empty.
     if (repo === GENERAL_CHAT) {
       c.background = [];
@@ -204,6 +209,18 @@ export function createMockChats(ctx: Ctx): Extras {
       created_at: Date.now() - 120_000, expires_at: Date.now() + 1800_000, status: "pending",
     };
     if (repo === ctx.repos()[0]) {
+      // Two decisions left for the owner (L116).
+      c.decisions.push(
+        {
+          id: 1, question: "Should we cut the release before parser-edge lands?", state: "open", created_at: t + 9000,
+          options: [{ label: "Release now" }, { label: "Wait for parser-edge", description: "About an hour" }],
+          recommended: "Release now", reason: "it's a small fix and can go in the next one",
+        },
+        {
+          id: 2, question: "Should old tokens keep working after the refresh fix?", state: "open", created_at: t + 64_000,
+          options: [{ label: "Yes, for a week" }, { label: "No" }], recommended: "Yes, for a week",
+        },
+      );
       c.approvals.push(ap);
       add(c, { kind: "approval_request", id: ap.id, category: ap.category, tool: ap.tool, input: ap.input, summary: ap.summary, requester: ap.requester, lane: ap.lane, ts: ap.created_at });
       // And a question from the chat (AskUserQuestion, #157).
@@ -227,11 +244,19 @@ export function createMockChats(ctx: Ctx): Extras {
     return c;
   }
 
+  function openDecision(repo: string, id: number): Decision {
+    const d = chat(repo).decisions.find((x) => x.id === id);
+    if (!d) throw new Error(`no decision ${id} in this chat`);
+    if (d.state !== "open") throw new Error(d.answer ? `decision ${id} is already answered: ${d.answer}` : `decision ${id} is already ${d.state}`);
+    return d;
+  }
+
   function status(repo: string): ChatStatus {
     const c = chat(repo);
     return {
       repo,
       general: repo === GENERAL_CHAT,
+      decisions: c.decisions.filter((d) => d.state === "open").map((d) => ({ ...d })),
       ...(repo === GENERAL_CHAT ? { watches: c.watches.map((w) => ({ ...w })) } : {}),
       running: !!c.running,
       turn: c.running?.turn ?? null,
@@ -414,6 +439,21 @@ export function createMockChats(ctx: Ctx): Extras {
       const queued = !!c.running;
       startTurn(repo);
       return { id: e.seq, queued, status: status(repo) };
+    },
+    async decisionAnswer(repo, id, choice) {
+      const d = openDecision(repo, id);
+      d.state = "answered";
+      d.answer = "option" in choice ? choice.option : choice.text;
+      d.closed_at = Date.now();
+      const sent = await this.chatSend(repo, `Decision ${d.id}: ${d.question}\nMy answer: ${d.answer}`);
+      return { ...sent, decision: { ...d } };
+    },
+    async decisionDismiss(repo, id) {
+      await delay(80);
+      const d = openDecision(repo, id);
+      d.state = "dismissed";
+      d.closed_at = Date.now();
+      return { ...d };
     },
     async chatUnsend(repo, id) {
       await delay(80);

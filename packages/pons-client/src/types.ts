@@ -390,6 +390,24 @@ export interface GeneralWatch {
   created_at: number;
 }
 
+/** A question a chat left for the owner (L116); nothing waits for it. All
+ * but `answer` is the agent's text: show it as plain text. */
+export interface Decision {
+  id: number;
+  question: string;
+  context?: string;
+  options: { label: string; description?: string }[];
+  /** The label of the option the chat recommends, and why. */
+  recommended?: string;
+  reason?: string;
+  state: "open" | "answered" | "dismissed" | "withdrawn";
+  /** What the person answered: an option's label or their own words. */
+  answer?: string;
+  /** Unix milliseconds. */
+  created_at: number;
+  closed_at?: number;
+}
+
 export interface ChatStatus {
   /** The repo root, or the general chat's workspace on the host. */
   repo: string;
@@ -397,6 +415,8 @@ export interface ChatStatus {
   general?: boolean;
   /** The general chat's watches (L112): projects whose events it gets. */
   watches?: GeneralWatch[];
+  /** Decisions waiting for the owner (L116), oldest first. */
+  decisions?: Decision[];
   running: boolean;
   turn: number | null;
   turn_started_at: number | null;
@@ -610,6 +630,10 @@ export interface ChatSent {
   id: number;
   queued: boolean;
   status: ChatStatus;
+}
+/** `decisionAnswer` (L116): the closed decision and the message that was sent. */
+export interface DecisionSent extends ChatSent {
+  decision: Decision;
 }
 /** An ended main-chat session (#69). */
 export interface ChatSession {

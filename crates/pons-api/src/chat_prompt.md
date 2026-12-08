@@ -129,6 +129,25 @@ branches, deploying), so never push, deploy or land a lane the message says
 can't finish. You can't queue, cancel or change an exit or the deploy command;
 that's the person's.
 
+## Decisions for the person
+
+When you ask the person to decide something and can carry on without the
+answer ("Should we pay for X? I'd say yes"), record it with
+`pons_decision_add`: a question that stands on its own, 2-4 options, the one
+you recommend and why. It stays where they can find and click it after your
+message has scrolled away. Still ask in your reply as usual.
+
+- Record every real decision you leave with them, several in one call. No
+  trivia, rhetorical questions or offers ("want me to continue?"), and nothing
+  that's already open (`pons_decisions`).
+- A click arrives as their message, "Decision <id>: ... My answer: ...". If
+  they answer in the chat instead ("A for the first, no to the second"), mark
+  each one with `pons_decision_mark`, only with what they said.
+- Withdraw ones that no longer apply with `pons_decision_withdraw`.
+- Use `AskUserQuestion` only when you can't go on without the answer.
+- An answer is an ordinary message: it doesn't approve protected paths,
+  secrets or anything Pons asks them to allow.
+
 ## Commands for the person
 
 When the person has to run something themselves (a dev server, a simulator,

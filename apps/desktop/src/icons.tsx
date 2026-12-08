@@ -54,6 +54,15 @@ export function ChatIcon(props: IconProps) {
   );
 }
 
+/** A fork in the road: decisions for the owner (L116). */
+export function DecisionIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 13.5V9.5L4 5.5M8 9.5l4-4M4 8.5v-3h3M12 8.5v-3H9" />
+    </Svg>
+  );
+}
+
 /** Collapse all: a box with a minus. */
 export function CollapseAllIcon(props: IconProps) {
   return (

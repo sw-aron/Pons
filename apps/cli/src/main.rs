@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use pons_api::TestedLanding;
+use pons_api::chat::decisions::{self, Decision};
 use pons_api::{Request, dispatch};
 use pons_core::issues::{Issue, IssueRef, IssueState};
 use pons_core::{Actor, CheckStatus, HandoffNote, QueueEntry, QueueStatus};
@@ -1492,6 +1493,61 @@ struct ChatArgs {
 }
 
 #[derive(Subcommand)]
+enum DecisionCommand {
+    /// Answer it: the answer goes to the chat as your message. Only you can:
+    /// refused inside the chat and agents.
+    Answer {
+        /// The decision's id (`pons chat decisions`).
+        id: u64,
+        /// The option: its number or label.
+        #[arg(required_unless_present = "message", conflicts_with = "message")]
+        option: Option<String>,
+        /// Something else, in your own words.
+        #[arg(long, short)]
+        message: Option<String>,
+    },
+    /// Close it without answering; nothing is sent. Only you can.
+    Dismiss { id: u64 },
+    /// Record a decision for the owner.
+    Add {
+        question: String,
+        /// An option (2 to 4): `label` or `label=what it means`.
+        #[arg(
+            long = "option",
+            short = 'o',
+            value_name = "LABEL[=DESCRIPTION]",
+            required = true
+        )]
+        options: Vec<String>,
+        /// The recommended option's label.
+        #[arg(long)]
+        recommend: Option<String>,
+        /// Why it's recommended.
+        #[arg(long, requires = "recommend")]
+        reason: Option<String>,
+        /// What the owner needs to know to decide.
+        #[arg(long)]
+        context: Option<String>,
+    },
+    /// Take back decisions that no longer apply.
+    Withdraw {
+        #[arg(required = true)]
+        ids: Vec<u64>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Record that the owner answered it in the chat (sends nothing).
+    Mark {
+        id: u64,
+        /// What they answered.
+        answer: String,
+        /// Their message (its `seq` in `pons chat log`; default: the latest).
+        #[arg(long)]
+        message: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ChatCommand {
     /// Send the main chat a message. It runs now, or after the running turn.
     Send {
@@ -1692,6 +1748,16 @@ enum ChatCommand {
         #[arg(long, short)]
         message: Option<String>,
     },
+    /// Decisions the chat left for you (L116): questions you can answer when
+    /// you like; nothing waits for them.
+    Decisions {
+        /// Also show the latest answered, dismissed and withdrawn ones.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Answer a decision, dismiss it, or (for the chat) record one.
+    #[command(subcommand)]
+    Decision(DecisionCommand),
     /// Run queued turns until the queue is empty (started in the background
     /// by `pons chat send` when ponsd isn't running).
     #[command(hide = true)]
@@ -4981,6 +5047,30 @@ fn actor_or_user(actor: Option<String>) -> Result<String> {
     })
 }
 
+/// Messages from a run must remain agent-authored: a later decision mark
+/// uses this identity as evidence that the owner actually replied.
+fn chat_message_actor(actor: Option<String>) -> Result<String> {
+    let env_actor = std::env::var("PONS_ACTOR")
+        .ok()
+        .filter(|a| !a.trim().is_empty());
+    if pons_api::chat::approvals::in_run() {
+        if let Some(a) = env_actor
+            && let Ok(a) = a.parse::<Actor>()
+            && a.kind == pons_core::ActorKind::Agent
+        {
+            return Ok(a.to_string());
+        }
+        // Run context is sufficient even if its actor was omitted or says human.
+        let name = match std::env::var_os("PONS_CHAT") {
+            Some(root) if pons_api::chat::general::is_general(Path::new(&root)) => "general-chat",
+            Some(_) => "main-chat",
+            None => "lane-agent",
+        };
+        return Ok(format!("agent:{name}"));
+    }
+    actor_or_user(actor.or(env_actor))
+}
+
 fn render_issue_ref(i: &IssueRef) -> String {
     let mut text = format!("{} {}", i.key, i.title);
     if !i.labels.is_empty() {
@@ -6464,7 +6554,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             attach,
             actor,
         } => {
-            let from = actor_or_user(actor)?;
+            let from = chat_message_actor(actor)?;
             let sent: pons_api::ChatSent = call(
                 cwd,
                 Request::ChatSend {
@@ -6927,6 +7017,18 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                 }
             })
         }
+        ChatCommand::Decisions { all } => {
+            let decisions: Vec<Decision> = call(cwd, Request::ChatDecisions { all }).await?;
+            out.print(&decisions, || match decisions.as_slice() {
+                [] => "No decisions waiting.".to_owned(),
+                list => list
+                    .iter()
+                    .map(decisions::render)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            })
+        }
+        ChatCommand::Decision(command) => decision(command, cwd, out).await,
         ChatCommand::Worker => {
             let root = match pons_api::chat::general::resolve(cwd) {
                 Some(general) => general,
@@ -7076,7 +7178,7 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
             message,
             actor,
         } => {
-            let from = actor_or_user(actor.or_else(|| std::env::var("PONS_ACTOR").ok()))?;
+            let from = chat_message_actor(actor)?;
             let sent: GeneralSent = call(
                 &dir,
                 Request::GeneralSend {
@@ -7109,6 +7211,122 @@ fn shell_state(cmd: &pons_api::chat::shell::ShellCommand) -> String {
         match cmd.exit_code {
             Some(code) => format!("command {} exited with {code}", cmd.id),
             None => format!("command {} ended", cmd.id),
+        }
+    }
+}
+
+/// `pons chat decision ...` (L116).
+async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<()> {
+    use decisions::{DecisionAnswer, DecisionOption, DecisionSent, NewDecision};
+    let person = matches!(
+        command,
+        DecisionCommand::Answer { .. } | DecisionCommand::Dismiss { .. }
+    );
+    if person && pons_api::chat::approvals::in_run() {
+        bail!("only a person can answer or dismiss a decision, not the chat or an agent");
+    }
+    if !person && std::env::var_os("PONS_LANE").is_some() {
+        bail!("decisions are the chat's; say what needs deciding in your answer");
+    }
+    let by = std::env::var("PONS_ACTOR")
+        .ok()
+        .filter(|a| !a.trim().is_empty());
+    match command {
+        DecisionCommand::Answer {
+            id,
+            option,
+            message,
+        } => {
+            let sent: DecisionSent = call(
+                cwd,
+                Request::ChatDecisionAnswer {
+                    answer: DecisionAnswer {
+                        id,
+                        option,
+                        text: message,
+                        by,
+                    },
+                },
+            )
+            .await?;
+            out.print(&sent, || {
+                format!(
+                    "Answered decision {id}: {} (sent as message {})",
+                    sent.decision.answer.as_deref().unwrap_or_default(),
+                    sent.sent.id
+                )
+            })
+        }
+        DecisionCommand::Dismiss { id } => {
+            let d: Decision = call(cwd, Request::ChatDecisionDismiss { id, by }).await?;
+            out.print(&d, || format!("Dismissed decision {id}."))
+        }
+        DecisionCommand::Add {
+            question,
+            options,
+            recommend,
+            reason,
+            context,
+        } => {
+            let options = options
+                .iter()
+                .map(|o| match o.split_once('=') {
+                    Some((label, description)) => DecisionOption {
+                        label: label.to_owned(),
+                        description: Some(description.to_owned()),
+                    },
+                    None => DecisionOption {
+                        label: o.clone(),
+                        description: None,
+                    },
+                })
+                .collect();
+            let added: Vec<Decision> = call(
+                cwd,
+                Request::ChatDecisionAdd {
+                    decisions: vec![NewDecision {
+                        question,
+                        context,
+                        options,
+                        recommended: recommend,
+                        reason,
+                    }],
+                    by,
+                },
+            )
+            .await?;
+            out.print(&added, || {
+                added
+                    .iter()
+                    .map(decisions::render)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        DecisionCommand::Withdraw { ids, reason } => {
+            let done: Vec<Decision> =
+                call(cwd, Request::ChatDecisionWithdraw { ids, reason, by }).await?;
+            out.print(&done, || match done.len() {
+                1 => "Withdrew 1 decision.".to_owned(),
+                n => format!("Withdrew {n} decisions."),
+            })
+        }
+        DecisionCommand::Mark {
+            id,
+            answer,
+            message,
+        } => {
+            let d: Decision = call(
+                cwd,
+                Request::ChatDecisionMark {
+                    id,
+                    answer,
+                    message,
+                    by,
+                },
+            )
+            .await?;
+            out.print(&d, || decisions::render(&d))
         }
     }
 }
@@ -7585,6 +7803,12 @@ mod tests {
             ("chat run-output", "pons_chat_run_output"),
             ("chat mode", "pons_chat_mode"),
             ("chat reply", "pons_chat_reply"),
+            ("chat decisions", "pons_decisions"),
+            ("chat decision add", "pons_decision_add"),
+            ("chat decision withdraw", "pons_decision_withdraw"),
+            ("chat decision mark", "pons_decision_mark"),
+            ("chat decision answer", "pons_decision_answer"),
+            ("chat decision dismiss", "pons_decision_dismiss"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
             ("preview start", "pons_preview_start"),

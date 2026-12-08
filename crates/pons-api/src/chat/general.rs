@@ -159,6 +159,7 @@ snapshot with live state (`pons_repos`, `pons_agents`, `pons_lanes repo=...`) be
             last.summary.as_deref().unwrap_or("").trim()
         ));
     }
+    out.push_str(&super::decisions::briefing(root));
     out.push_str("\n## Registered repos\n\n");
     let repos = repos();
     if repos.is_empty() {

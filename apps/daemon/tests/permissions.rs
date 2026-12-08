@@ -555,6 +555,55 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
         "general chat refuses remote local-file paths: {body}"
     );
 
+    // Decisions (L116): anyone may read them; the rest needs what chat_send
+    // does. The person is the principal, and an agent isn't one.
+    let decision =
+        json!({ "question": "Pay?", "options": [{ "label": "Yes" }, { "label": "No" }] });
+    let add = json!({ "decisions": [decision], "by": "agent:general-chat" });
+    for (method, params) in [
+        ("chat_decision_add", add.clone()),
+        ("chat_decision_withdraw", json!({ "ids": [1] })),
+        ("chat_decision_mark", json!({ "id": 1, "answer": "Yes" })),
+        ("chat_decision_answer", json!({ "id": 1, "option": "Yes" })),
+        ("chat_decision_dismiss", json!({ "id": 1 })),
+    ] {
+        for token in [&viewer, &contrib] {
+            let (status, body) = c.rpc(token, None, general, method, params.clone()).await;
+            assert_eq!(status, 403, "{method}: {body}");
+        }
+    }
+    let (status, body) = c.rpc(&maint, None, general, "chat_decision_add", add).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = c
+        .rpc(&viewer, None, general, "chat_decisions", json!({}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"][0]["question"], "Pay?", "{body}");
+    for (method, params) in [
+        (
+            "chat_decision_answer",
+            json!({ "id": 1, "option": "Yes", "by": "agent:x" }),
+        ),
+        ("chat_decision_dismiss", json!({ "id": 1, "by": "agent:x" })),
+    ] {
+        let (_, body) = c.rpc(&maint, None, general, method, params).await;
+        assert!(
+            body["error"].as_str().unwrap().contains("only a person"),
+            "{method}: {body}"
+        );
+    }
+    let (status, body) = c
+        .rpc(
+            &maint,
+            None,
+            general,
+            "chat_decision_dismiss",
+            json!({ "id": 1, "by": "human:spoofed" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["closed_by"], "human:maint", "{body}");
+
     // A change set spanning both repos can't be used to land in `other`.
     let member = |repo: &Path, name: &str| pons_core::sets::SetMember {
         repo: repo.to_string_lossy().into_owned(),
