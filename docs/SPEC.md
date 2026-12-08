@@ -2097,7 +2097,8 @@ round Stop (the only red in the app, a state colour) while a turn runs;
 messages are queued, and New session (`chat_reset`, after a confirmDialog)
 sits in the header. A new-session notice ("started session N", "session N ended") clears what came
 before it. Unknown entry kinds render as notices. A sent message has its
-time to its right (with the date if it wasn't today). The transcript ends above
+time to its right (with the date if it wasn't today), in the margin so
+messages line up; without room there, on hover. The transcript ends above
 the composer however tall it gets (text, chips, window size): a reader at the
 end stays there, one who scrolled up keeps their place, and typing never
 scrolls it. Markdown tables render as on GitHub (a header and a separator row

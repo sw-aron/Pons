@@ -762,7 +762,7 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .chat-column { width: 100%; max-width: 780px; margin: 0 auto; padding: 0 24px; }
 .chat-header { flex: none; padding: 8px 0; }
-.chat-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.chat-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; }
 .chat-log { display: flex; flex-direction: column; gap: 10px; padding-top: 8px; padding-bottom: 24px; }
 .chat-bottom { flex: none; padding: 8px 0 16px; }
 .chat-bottom .error { margin-bottom: 8px; }
@@ -777,10 +777,16 @@ details.stderr[open] > summary::before { content: "▾ "; }
 
 .chat-user { align-self: flex-end; max-width: 80%; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-top: 8px; }
 .chat-user-meta { display: flex; gap: 6px; align-items: center; }
-/* The message, with when it was sent to its right. */
-.chat-user-row { display: flex; gap: 8px; align-items: flex-end; max-width: 100%; }
+/* The message, with when it was sent beside it: out of the flow, in the margin
+   right of the column. Without room there, it shows below on hover. */
+.chat-user-row { position: relative; max-width: 100%; }
 .chat-user-body { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 0; }
-.chat-time { flex: none; font-size: 11px; line-height: 1.5; padding-bottom: 8px; color: var(--text-3); white-space: nowrap; }
+.chat-time { position: absolute; left: 100%; bottom: 9px; margin-left: 10px; font-size: 11px; line-height: 1.5; color: var(--text-3); white-space: nowrap; pointer-events: none; }
+.lane-chat .chat-time { left: auto; right: 0; bottom: auto; top: 100%; margin: 0; opacity: 0; }
+@media (max-width: 1280px) {
+  .chat-time { left: auto; right: 0; bottom: auto; top: 100%; margin: 0; opacity: 0; }
+}
+.chat-user:hover .chat-time { opacity: 1; }
 .chat-bubble { padding: 8px 12px; border-radius: 12px; background: var(--bg-raised); white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
 .chat-user.queued .chat-bubble { background: none; border: 1px dashed var(--border-strong); color: var(--text-2); }
 /* Edit / Unsend on a queued message (#183), shown on hover. */
