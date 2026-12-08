@@ -579,6 +579,7 @@ fn run_logged(
     for (k, v) in env {
         command.env(k, v);
     }
+    pons_platform::run_env::clear(&mut command);
     let program = command.get_program().to_string_lossy().into_owned();
     let mut tree =
         Tree::spawn(&mut command).map_err(|e| format!("could not start {program:?}: {e}"))?;

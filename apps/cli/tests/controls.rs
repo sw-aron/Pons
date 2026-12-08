@@ -48,16 +48,20 @@ impl Repo {
         repo
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        pons_testkit::command(env!("CARGO_BIN_EXE_pons"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = pons_testkit::command(env!("CARGO_BIN_EXE_pons"));
+        command
             .args(args)
             .current_dir(&self.root)
             .env("PONS_DAEMON", "off")
             .env("PONS_HOME", std::env::temp_dir().join("pons-test-home"))
             .env("PONS_SOCKET", &self.socket)
-            .env("PONS_ACTOR", "agent:claude@claude-opus-5-5")
-            .output()
-            .expect("run pons")
+            .env("PONS_ACTOR", "agent:claude@claude-opus-5-5");
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("run pons")
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -205,5 +209,18 @@ fn notes_undo_and_secrets_from_the_cli() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--allow-secret ci.txt:2"), "{err}");
     assert!(!err.contains(&token), "{err}");
-    repo.ok(&["land", "work", "--allow-secret", "ci.txt:2"]);
+    let args = ["land", "work", "--allow-secret", "ci.txt:2"];
+    let refused = repo.run(&args);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("owner's approval"));
+    let owner = repo
+        .command(&args)
+        .env("PONS_ACTOR", "human:owner")
+        .output()
+        .unwrap();
+    assert!(
+        owner.status.success(),
+        "{}",
+        String::from_utf8_lossy(&owner.stderr)
+    );
 }

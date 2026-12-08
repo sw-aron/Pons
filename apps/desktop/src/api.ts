@@ -8,6 +8,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { machineRepo, parseRepo, routeCommand } from "./machineRoute";
 import { mock } from "./mock";
+import { waiverArgs, type LaneVersion } from "./laneApprovals";
 
 export interface Actor {
   kind: "human" | "agent";
@@ -78,6 +79,8 @@ export interface CheckResult {
 }
 export interface Review extends LaneView {
   base_commit_id: string;
+  /** The change's git tree; with `base_commit_id`, the version reviewed. */
+  tree_id?: string;
   trunk_commit_id: string;
   stats: { path: string; added: number | null; deleted: number | null }[];
   diff: string;
@@ -1635,7 +1638,9 @@ export const api = {
   laneScope: (repo: string, lane: string, change: { set?: string[] | null; clear?: boolean; exclusive?: boolean | null }) =>
     request<LaneView>(repo, "lane_scope", { lane, set: change.set ?? null, clear: change.clear ?? false, exclusive: change.exclusive ?? null }),
   /** Human-only: call only from a click, after a confirmation. */
-  approve: (repo: string, lane: string) => call<Approval>("approve", { repo, lane, confirm_human: true }),
+  /** `review`: what the person was shown; refused if the lane changed since. */
+  approve: (repo: string, lane: string, review: Review) =>
+    call<Approval>("approve", { repo, lane, confirm_human: true, version: review.tree_id ? { tree_id: review.tree_id, parent_id: review.base_commit_id } : null }),
   note: (repo: string, lane: string) => request<HandoffNote | null>(repo, "note", { lane }),
   noteSet: async (repo: string, lane: string, text: string) =>
     request<HandoffNote | null>(repo, "note", { lane, text, clear: false, actor: await call<string>("whoami") }),
@@ -1699,8 +1704,8 @@ export const api = {
     request<LaneView>(repo, "lane_describe", { lane, intent }),
   laneRemove: (repo: string, lane: string) => request<unknown>(repo, "lane_remove", { lane }),
   sync: (repo: string, lane: string | null) => request<SyncOutcome>(repo, "sync", { lane }),
-  land: (repo: string, lane: string, allowSecrets: string[] = []) =>
-    request<LandOutcome>(repo, "land", { lane, allow_secrets: allowSecrets }),
+  land: (repo: string, lane: string, allowSecrets: string[] = [], version?: LaneVersion | null) =>
+    request<LandOutcome>(repo, "land", { lane, ...waiverArgs(allowSecrets, version) }),
   log: (repo: string, limit = 100) => request<Landing[]>(repo, "log", { limit }),
   /** Take a landing back off trunk into its lane; also `pons unland`, MCP pons_unland. */
   unland: (repo: string, lane: string, changeId: string) => request<unknown>(repo, "unland", { lane, change_id: changeId }),
@@ -1713,8 +1718,8 @@ export const api = {
   push: (repo: string) => request<{ remote: string; pushed: boolean; commit_id: string }>(repo, "push"),
   addRemote: (repo: string, url: string, name: string | null = null) => request<RemoteStatus>(repo, "add_remote", { name, url }),
   test: (repo: string, lane: string) => call<TestOutcome>("test", { repo, lane }),
-  landTested: (repo: string, lane: string, allowSecrets: string[] = []) =>
-    call<TestedLanding>("land_tested", { repo, lane, allow_secrets: allowSecrets }),
+  landTested: (repo: string, lane: string, allowSecrets: string[] = [], version?: LaneVersion | null) =>
+    call<TestedLanding>("land_tested", { repo, lane, ...waiverArgs(allowSecrets, version) }),
 
   agents: (repo: string | null) => call<AgentRun[]>("agents", { repo }),
   /** Let a machine removed in Paired devices connect again; `note` says what still keeps it out. Only after a confirmDialog. */

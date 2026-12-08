@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { remoteClient, RemoteError } from "../src/remote";
+import type { Review } from "../src/types";
 
 function fakeFetch(reply: (url: string, init: RequestInit) => { status: number; body: unknown }) {
   const calls: { url: string; init: RequestInit }[] = [];
@@ -111,6 +112,17 @@ test("an unreachable host is a RemoteError with status 0", async () => {
     throw new TypeError("Network request failed");
   }) as unknown as typeof fetch;
   await assert.rejects(remoteClient("https://h.example", "t", { fetch: f }).repos(), (e: unknown) => e instanceof RemoteError && e.status === 0);
+});
+
+test("phone approvals carry the displayed version and keep older requests compatible", async () => {
+  const { f, calls } = fakeFetch(() => ({ status: 200, body: { result: {} } }));
+  const c = remoteClient("https://h.example", "t", { fetch: f, actor: "human:phone" });
+  await c.approve("/r", "x", { tree_id: "shown", base_commit_id: "base" } as Review);
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)).params, {
+    lane: "x", actor: "human:phone", version: { tree_id: "shown", parent_id: "base" },
+  });
+  await c.approve("/r", "x");
+  assert.deepEqual(JSON.parse(String(calls[1].init.body)).params, { lane: "x", actor: "human:phone" });
 });
 
 test("paired devices are ops; removing one names it", async () => {

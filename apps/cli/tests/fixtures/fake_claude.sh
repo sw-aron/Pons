@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fake Claude Code for the chat tests. Per process: args-<n>.txt (one
-# argument per line) and key-<n>.txt; per message: prompt-<m>.txt. With
+# argument per line), key-<n>.txt and env-<n>.txt (its PONS_* variables); per message: prompt-<m>.txt. With
 # `--input-format stream-json` it reads stream-json user messages until end
 # of input: each is echoed back (replayed) when taken in, a message arriving
 # mid-turn joins the turn at its next step, an `interrupt` control request
@@ -18,6 +18,7 @@ n=0
 while ! mkdir "$FAKE_OUT/claim-args-$n" 2>/dev/null; do n=$((n+1)); done
 for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
 echo "${ANTHROPIC_API_KEY:-unset}" > "$FAKE_OUT/key-$n.txt"
+env | grep "^PONS_" > "$FAKE_OUT/env-$n.txt"
 mv "$FAKE_OUT/args-$n.tmp" "$FAKE_OUT/args-$n.txt"
 session=""; prev=""; live=""
 for a; do

@@ -94,7 +94,7 @@ export default function LaneReview() {
     if (!r) return;
     const files = r.protected_files ?? [];
     if (!(await confirm("Approve the protected files?", `${files.join(", ")}\n\nThis version may then land. You're recorded as the approver.`, "Approve"))) return;
-    await run("approve", async () => (await client.approve(repo, lane), "Approved this version."));
+    await run("approve", async () => (await client.approve(repo, lane, r), "Approved this version."));
   };
   const doQueue = () =>
     run("queue", async () => {

@@ -82,7 +82,7 @@ export default function Inbox() {
       "Approve",
     );
     if (!ok) return;
-    await client.approve(repo, review.name);
+    await client.approve(repo, review.name, review);
     await reload();
   };
 

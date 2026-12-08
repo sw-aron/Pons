@@ -259,6 +259,58 @@ async fn remote_transport_authenticates_and_enforces_scopes() {
     assert_eq!(status, 200, "{approval}");
     assert_eq!(approval["result"]["actor"]["name"], "ipad", "{approval}");
 
+    // Updated phones send the version displayed by their review. The
+    // transport keeps it while replacing the claimed actor with the device.
+    let (_, review) = rpc(
+        addr,
+        Some(&admin.token),
+        &root,
+        "review",
+        json!({ "lane": "remote" }),
+    )
+    .await;
+    let version = json!({
+        "tree_id": review["result"]["tree_id"],
+        "parent_id": review["result"]["base_commit_id"],
+    });
+    std::fs::write(lane_path.join("phone.md"), "updated from the phone\n").unwrap();
+    let (_, stale) = rpc(
+        addr,
+        Some(&admin.token),
+        &root,
+        "approve",
+        json!({ "lane": "remote", "actor": "human:someone-else", "version": version }),
+    )
+    .await;
+    assert!(
+        stale["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed after it was shown"),
+        "{stale}"
+    );
+    let (_, review) = rpc(
+        addr,
+        Some(&admin.token),
+        &root,
+        "review",
+        json!({ "lane": "remote" }),
+    )
+    .await;
+    let (_, fresh) = rpc(
+        addr,
+        Some(&admin.token),
+        &root,
+        "approve",
+        json!({ "lane": "remote", "actor": "human:someone-else", "version": {
+            "tree_id": review["result"]["tree_id"],
+            "parent_id": review["result"]["base_commit_id"],
+        }}),
+    )
+    .await;
+    assert!(fresh["error"].is_null(), "{fresh}");
+    assert_eq!(fresh["result"]["actor"]["name"], "ipad");
+
     let (status, landed) = rpc(
         addr,
         Some(&write.token),

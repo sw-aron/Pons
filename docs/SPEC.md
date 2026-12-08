@@ -479,7 +479,7 @@ green commit; otherwise some suspect before it never finished its checks.
   chat's prompt tells it to look at `pons_trunk_status` and propose.
 - `pons trunk revert [target]` (MCP `pons_trunk_revert`, which needs
   `confirm_human=true`; the app's Revert button) is the owner's: refused for
-  `agent:` actors (an agent harness's `$PONS_ACTOR`), and in `PONS_NEVER` so
+  `agent:` actors (an agent harness's `$PONS_ACTOR`), and in `OWNER_ONLY` so
   no chat or agent run may call it. It needs PR mode (git authority with
   `land_via = "pr"`): landing pushes trunk in push mode, even with
   `--no-publish`, so before fetching or making a lane it refuses ("trunk
@@ -969,8 +969,8 @@ never show it.
   confirmation): revokes the token and forgets its push registrations. One of
   the owner's machines (`peer`) is also kept from connecting again by itself,
   and this one from using it, until `pons machines allow`.
-- *Owner only.* The rename and scope MCP tools refuse when the server runs
-  for the main chat (`$PONS_CHAT`) or a lane agent (`$PONS_LANE`). Over HTTP
+- *Owner only.* The MCP tools that change tokens, roles and devices are in
+  `OWNER_ONLY`: refused for the main chat and agents. Over HTTP
   (`paired_devices`, `paired_device_rename`, `paired_device_scope`,
   `paired_device_remove` ops; `devices` is the machines list from #134): a
   caller who may manage tokens (owner role, admin scope) sees and changes
@@ -1311,12 +1311,15 @@ human approval: <files>"; `land` refuses with `ApprovalRequired`. `pons approve
 <lane>` records an approval keyed on the change's (tree, parent), exactly like
 check results, so any further edit, or syncing onto a newer trunk, needs a new
 approval. Landing a lane that is behind trunk still uses the approval of the
-version the person saw.
+version the person saw. An approval can name that version (`approve {version:
+{tree_id, parent_id}}`, from the review's `tree_id` and `base_commit_id`): it's
+refused if the lane has changed since. The apps' Approve button and the
+approval cards do.
 
 **Who may approve.** Only a human actor. `pons approve` resolves the actor like
 `lane new` (`--actor`, else `$PONS_ACTOR`, else `human:$USER`), but refuses
-whenever `$PONS_ACTOR` is an agent, even with an explicit `--actor`, so an
-agent's shell can't approve. The MCP tool `pons_approve` exists for parity and
+in a run (`$PONS_LANE` or `$PONS_CHAT`) and whenever `$PONS_ACTOR` is an
+agent, even with an explicit `--actor`. The MCP tool `pons_approve` exists for parity and
 for the app to call on a human click: it needs `confirm_human: true`, and the
 server's `$PONS_ACTOR` wins over the `actor` argument, so a harness that
 identifies its agent (as the spec asks, and as `pons agent start` does) can't
@@ -1363,7 +1366,13 @@ obvious placeholders skipped). Matchers are hand-written; no regex dependency.
 - `pons review` lists findings as a blocker (JSON field `secrets`).
 - False positives: `pons land <lane> --allow-secret <file:line>` (repeatable,
   or a bare `file` for the whole file; MCP `allow_secrets`), or path globs in
-  trunk's `pons.toml` (a lane can't waive its own findings):
+  trunk's `pons.toml` (a lane can't waive its own findings). In a run (the
+  main chat, a lane agent) `allow_secrets` and `--allow-secret` don't waive
+  anything themselves: the owner is asked about the findings, and their yes is
+  for the version they were shown (`land {waived_version}`). Desktop waivers
+  also carry that version through Land and Test & land; a refreshed review
+  never carries checked findings over to different content or a new parent.
+  Globs:
 
   ```toml
   [secrets]
@@ -1929,16 +1938,12 @@ still hold):
   by default);
 - deny (wins over allow rules in the user's own settings): the edit tools on
   `//<repo>/**` (unless the lanes dir is inside the repo, where that would
-  cover the lanes too), and the pons tools the chat must not call on itself:
-  `pons_chat_send`, `pons_chat_unsend` (#183), `pons_chat_stop`, `pons_chat_reset`, `pons_chat_end`,
-  `pons_chat_delete`, `pons_approve`, `pons_chat_answer`,
-  `pons_permission_prompt`, `pons_chat_run`, `pons_chat_run_stop` (#147),
-  `pons_decision_answer`, `pons_decision_dismiss` (L116);
-  `pons_chat_delete`, `pons_approve`, `pons_chat_answer`, `pons_chat_mode`,
-  `pons_permission_prompt`; and the file tools on Pons's own state
+  cover the lanes too); the owner's tools (`OWNER_ONLY`, see [Who may use
+  which tool](#who-may-use-which-tool)) and `pons_permission_prompt`; the
+  chat's own controls (`CHAT_SELF_TOOLS`: `pons_chat_send`,
+  `pons_chat_unsend` (#183), `pons_chat_stop`, `pons_chat_reset`,
+  `pons_chat_end`, `pons_chat_delete`); and the file tools on Pons's own state
   (`~/.pons/agents.toml`, `permissions.toml`, `chat/**`);
-  `pons_chat_delete`, `pons_approve`, `pons_chat_answer`, `pons_chat_reply`,
-  `pons_permission_prompt`;
 - ask: `AskUserQuestion`, so it always reaches the permission prompt and the
   owner answers it (#157);
 - everything else (`Bash`, `WebFetch`, `pons_land`, `pons_publish`, issue
@@ -2324,8 +2329,8 @@ it (an exit watcher looks at every registered repo with an active exit every
   summary are kept; the summary is also a notice in the chat.
 - **Who.** Only a person queues or cancels an exit and sets the deploy
   command: `pons_exit_queue`, `pons_exit_cancel` and `pons_deploy` are in
-  `PONS_NEVER` and the chat's `SELF_TOOLS` (denied in its settings, refused
-  by `pons mcp` inside runs), and `exit_queue` refuses an `agent:` sender.
+  `OWNER_ONLY` (denied in chats' and agents' settings, refused by `pons mcp`
+  inside runs), and `exit_queue` refuses an `agent:` sender.
   Remotely `exit_queue` and `exit_cancel` are `land` (maintainer) and
   `exit_queue` also needs what talking to the chat needs (it starts a
   turn); the sender is recorded as `human:<principal>`. `exit_status` is
@@ -2727,8 +2732,8 @@ has; `/bin/zsh` on macOS without `$SHELL`) in the chat's directory: the repo
 root for the main chat, the lane for a lane agent chat (archived lane chats
 refuse). Like turns, it runs under an `sh` wrapper in its own process group
 that writes an exit file, with output (stdout and stderr together) going to a
-file, so it outlives the request, the turn and the client; `PONS_CHAT`,
-`PONS_LANE`, `PONS_AGENT_REPO` and `PONS_THREAD` are removed and `PONS_ACTOR`
+file, so it outlives the request, the turn and the client; inherited run
+variables are cleared (see [Run variables](#run-variables)) and `PONS_ACTOR`
 is the person. Files: `<chat dir>/shell/<id>.json|.log|.exit`, where `id` is
 the `seq` of its `shell` entry (`<chat dir>` is the main chat's or the lane
 chat's).
@@ -2856,9 +2861,10 @@ ask, it calls that tool, which `pons mcp` serves only inside a run
 1. **Policy** (`approvals::decide`): allow the pons read tools, the lane tools
    (`pons_sync`/`pons_snapshot` only with a lane), Claude Code's read tools,
    and edits inside the lanes dir (chat) or the agent's lane, within its scope
-   if it has one; deny edits to the main checkout, `pons_approve`,
-   `pons_chat_answer`, `pons_chat_reply`, `pons_permission_prompt` and (for the
-   chat) the chat self-tools; `AskUserQuestion` is always a question for
+   if it has one; deny edits to the main checkout, the owner's tools
+   (`OWNER_ONLY`), `pons_permission_prompt` and (for the chat) the chat
+   self-tools; allow the `ASK_OWNER` tools, about which `pons mcp` then asks
+   itself; `AskUserQuestion` is always a question for
    the owner (below); a tool on the chat's (or lane's) "always allow" list is
    allowed; the main chat (not agents) may also `pons_land`, `pons_agent_send`,
    `pons_agent_chat_log`, `pons_task_new` and `pons_task_land` without asking
@@ -2886,12 +2892,47 @@ ask, it calls that tool, which `pons mcp` serves only inside a run
   it fails for protected paths, asks (`category: protected_paths`) and on
   allow records an approval by the person who answered, then lands again;
   when it fails on secrets, asks (`category: secrets`) and on allow lands
-  with those waivers. Publishing and pushing (PR-mode landing) ask through the
+  with those waivers. Either answer is for exactly the version asked about
+  (tree and parent, in the request's `input.version`): if the lane changed
+  meanwhile, the landing is refused and has to be asked about again. Publishing and pushing (PR-mode landing) ask through the
   generic prompt, since the policy doesn't allow them.
 - **The chat can't approve itself.** Only `human:` actors can answer;
   `pons_chat_answer` is denied in the chat's settings, in the policy, and
   refused by `pons mcp` inside any run, as are `pons chat answer` and `reply`
   by the CLI (`approvals::in_run`); `pons_approve` stays denied.
+
+#### Who may use which tool
+
+Every Pons MCP tool is in exactly one list in `pons_api::chat::approvals` (a
+test fails for one that isn't):
+- `PONS_READ_TOOLS`, `PONS_LANE_TOOLS`: any run.
+- `CHAT_ONLY_TOOLS`, `DECISION_TOOLS`: the main chat; `GENERAL_TOOLS`: the
+  general chat. `CHAT_SELF_TOOLS`: not the chat itself.
+- `OWNER_ONLY`: no run. Approvals, questions, the approval mode, decisions,
+  queued exits and the deploy command, `!` commands, reverting trunk, remote
+  access with its tokens, roles and devices, granting secrets, and the owner's
+  PATH. The policy, the deny rules and `pons mcp` (for every call, inside a
+  run) use this one list.
+- `ASK_OWNER`: a run, after the owner says yes, in every approval mode:
+  storing, changing or removing secrets, git accounts and cloud connections,
+  `pons_authority` and `pons_account_default` when they change something,
+  `pons_add_remote`, changing lane clone settings, and installing or removing
+  the ponsd service. `pons mcp`
+  asks (an approval card) before it runs the tool. `pons_preview_start` with a
+  `command` (or `pons preview start --cmd` in a run) asks the same way.
+  "Always allow" covers later calls, as for any tool.
+- `MODE_TOOLS`: the rest, by the approval mode.
+
+#### Run variables
+
+Every run (chat turn, lane agent, fix run, `pons ask`, check, preview, `!`
+command, and the workers that start them) begins with the inherited `PONS_*`
+variables cleared, except settings such as `PONS_HOME`
+(`pons_platform::run_env`), and then sets its own. Wrappers' own variables
+(exit file, input) don't reach the program. A process with both `PONS_LANE` and
+`PONS_CHAT` is the lane's.
+An agent identity without a usable lane or chat context refuses actions that
+need an owner answer; ordinary reads remain available.
 
 **API.** `chat_approvals {all?}` → `[Approval]` (pending, or all kept);
 `chat_answer {id, allow, always?, message?, by?, asked_at?}` → `Approval`
@@ -5181,3 +5222,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-08 | Your machines (L117): computers on the owner's Tailscale account let each other in automatically, as the owner, commands included (the owner's choice over a one-tap approval); `shared` ones are kept out everywhere. Trust is `tailscale whois` on the socket's address, at enrolling and again at every use, with the token bound to the node, so leaving the account or being labelled takes effect without revoking anything. Exclusions are by stable node ID, passed between machines and asked for before a new machine is let in; passing on can only add, so a machine can't lift another's. Remote access is therefore on over Tailscale unless the owner ever set it. Only the app sends to other machines: no CLI, MCP or socket path exists for agents to use. |
 | 2026-12-08 | Your machines: what's sent is checked like what comes in. Before a token or request leaves, Tailscale must say the address is the chosen node's, and the rules for getting in must hold for it, so a reassigned address or a machine that changed hands gets nothing. Removing a machine therefore works both ways (it only kept that machine out before). The check is in the sending process, not asked of ponsd, which may be older or stopped. |
 | 2026-12-08 | Your machines: before anything is sent, Tailscale is asked anew, once connected, for every connection. A few seconds' reuse was tried first and withdrawn: a new connection or a retry could send a token to whoever had the address since. That's 0.1 to 0.2 s and up to two processes per request, so requests made together share the questions, and the app reloads another machine's projects on events instead of short timers. Getting in keeps its 5 s. |
+| 2026-12-08 | Owner-only tools: one list that the policy, the deny rules and `pons mcp` share, and a test that every MCP tool is in a list, because the copies had drifted apart. Secrets, accounts, authority and the service ask the owner rather than being refused, so a chat can still set up a repo when asked. A yes to protected paths or a secret waiver names the tree and parent shown: asking again after a change is cheaper than landing something nobody looked at. |

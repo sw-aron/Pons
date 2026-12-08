@@ -48,10 +48,18 @@ async fn test(repo: String, lane: String) -> Reply {
 /// Sync, test and land if green. `allow_secrets` waives secret-scan findings
 /// (`path:line`), chosen by the person in the app.
 #[tauri::command(rename_all = "snake_case")]
-async fn land_tested(repo: String, lane: String, allow_secrets: Option<Vec<String>>) -> Reply {
-    let allow = allow_secrets.unwrap_or_default();
+async fn land_tested(
+    repo: String,
+    lane: String,
+    allow_secrets: Option<Vec<String>>,
+    waived_version: Option<pons_engine::LaneVersion>,
+) -> Reply {
+    let waivers = pons_api::chat::approvals::Waivers {
+        allow_secrets: allow_secrets.unwrap_or_default(),
+        version: waived_version,
+    };
     notifications::record_action(&repo, Some(&lane));
-    let outcome = pons_api::land_tested_with(Path::new(&repo), &lane, &allow, None).await;
+    let outcome = pons_api::land_tested_with(Path::new(&repo), &lane, &waivers, None).await;
     notifications::record_action(&repo, Some(&lane));
     json(outcome?)
 }
@@ -59,7 +67,13 @@ async fn land_tested(repo: String, lane: String, allow_secrets: Option<Vec<Strin
 /// Approve a lane's protected changes. Only sent on a person's click (the
 /// app shows a confirmation first), always as the human using the app.
 #[tauri::command(rename_all = "snake_case")]
-async fn approve(repo: String, lane: String, confirm_human: bool) -> Reply {
+async fn approve(
+    repo: String,
+    lane: String,
+    confirm_human: bool,
+    // What the person was shown.
+    version: Option<pons_engine::LaneVersion>,
+) -> Reply {
     if !confirm_human {
         return Err(
             "approving protected changes needs confirm_human, set on a person's click".into(),
@@ -71,6 +85,7 @@ async fn approve(repo: String, lane: String, confirm_human: bool) -> Reply {
         Request::Approve {
             lane,
             actor: whoami(),
+            version,
         },
     )
     .await

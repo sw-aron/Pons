@@ -104,6 +104,10 @@ pub struct LandOptions {
     /// Secret-scan findings to waive, as `path:line` (or `path` for a whole file).
     #[serde(default)]
     pub allow_secrets: Vec<String>,
+    /// The version the waivers were given for: refused if the lane has
+    /// another by now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waived_version: Option<crate::LaneVersion>,
     /// The change set this landing belongs to (`pons set land`), recorded
     /// as a `Pons-Set` trailer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -834,6 +838,9 @@ impl PonsRepo {
             .await?;
         if project.land.require_checks && !project.checks.is_empty() {
             self.enforce_check_gate(&project, name, &wc_commit, &trunk)?;
+        }
+        if !options.allow_secrets.is_empty() {
+            self.check_version(name, &wc_commit, options.waived_version.as_ref())?;
         }
         self.enforce_secret_scan(name, &wc_commit, &project, &options.allow_secrets)?;
         let mut tx = repo.start_transaction();

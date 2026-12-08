@@ -2306,8 +2306,15 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Approve { lane, actor } => {
             let lane = resolve_lane(&cwd, lane)?;
             let actor = approver(actor)?;
-            let approval: pons_core::scope::Approval =
-                call(&cwd, Request::Approve { lane, actor }).await?;
+            let approval: pons_core::scope::Approval = call(
+                &cwd,
+                Request::Approve {
+                    lane,
+                    actor,
+                    version: None,
+                },
+            )
+            .await?;
             out.print(&approval, || {
                 let mut text = format!(
                     "Approved lane {} at {} as {}",
@@ -2400,24 +2407,23 @@ async fn run(cli: Cli) -> Result<()> {
             model,
         } => {
             let lane = resolve_lane(&cwd, lane)?;
-            let landed: LandOutcome = if fix {
-                let options = pons_api::FixOptions { agent, model };
-                serde_json::from_value(
-                    pons_api::land_fixing(&cwd, &lane, &allow_secret, Some(&options))
-                        .await
-                        .map_err(|e| anyhow!(e))?,
-                )?
-            } else {
-                call(
-                    &cwd,
-                    Request::Land {
-                        lane,
-                        allow_secrets: allow_secret,
-                        set: None,
-                    },
-                )
-                .await?
-            };
+            let options = pons_api::FixOptions { agent, model };
+            let run = waiving_run(&cwd, &allow_secret)?;
+            let landed = pons_api::chat::approvals::land_with_approvals(
+                run.as_ref(),
+                &cwd,
+                &lane,
+                allow_secret,
+                |waivers| {
+                    let (cwd, lane, options) = (&cwd, &lane, &options);
+                    async move {
+                        pons_api::land_fixing(cwd, lane, &waivers, fix.then_some(options)).await
+                    }
+                },
+            )
+            .await
+            .map_err(|e| anyhow!(e))?;
+            let landed: LandOutcome = serde_json::from_value(landed)?;
             out.print(&landed, || render_landed(&landed))?;
             report_landed_issue(&cwd, &landed).await;
             Ok(())
@@ -2432,10 +2438,22 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let lane = resolve_lane(&cwd, lane)?;
             let options = pons_api::FixOptions { agent, model };
-            let outcome: TestedLanding =
-                pons_api::land_tested_with(&cwd, &lane, &allow_secret, fix.then_some(&options))
-                    .await
-                    .map_err(|e| anyhow!(e))?;
+            let run = waiving_run(&cwd, &allow_secret)?;
+            let outcome: TestedLanding = pons_api::chat::approvals::land_with_approvals(
+                run.as_ref(),
+                &cwd,
+                &lane,
+                allow_secret,
+                |waivers| {
+                    let (cwd, lane, options) = (&cwd, &lane, &options);
+                    async move {
+                        pons_api::land_tested_with(cwd, lane, &waivers, fix.then_some(options))
+                            .await
+                    }
+                },
+            )
+            .await
+            .map_err(|e| anyhow!(e))?;
             out.print(&outcome, || {
                 let mut text = render_test(&outcome.test);
                 match &outcome.land {
@@ -3052,6 +3070,13 @@ async fn run(cli: Cli) -> Result<()> {
             command,
             timeout,
         }) => {
+            pons_api::chat::approvals::ask_owner_first(
+                &cwd,
+                "pons_preview_start",
+                &serde_json::json!({ "lane": lane, "command": command }),
+            )
+            .await
+            .map_err(|e| anyhow!(e))?;
             let options = pons_api::PreviewOptions {
                 lane,
                 command,
@@ -5135,10 +5160,13 @@ fn chat_message_actor(actor: Option<String>) -> Result<String> {
             return Ok(a.to_string());
         }
         // Run context is sufficient even if its actor was omitted or says human.
-        let name = match std::env::var_os("PONS_CHAT") {
-            Some(root) if pons_api::chat::general::is_general(Path::new(&root)) => "general-chat",
-            Some(_) => "main-chat",
-            None => "lane-agent",
+        use pons_api::chat::approvals::RunVars;
+        let name = match RunVars::from_env() {
+            Some(RunVars::Chat(root)) if pons_api::chat::general::is_general(&root) => {
+                "general-chat"
+            }
+            Some(RunVars::Chat(_)) => "main-chat",
+            Some(RunVars::Lane(_)) | None => "lane-agent",
         };
         return Ok(format!("agent:{name}"));
     }
@@ -5490,9 +5518,24 @@ fn current_lane(cwd: &Path) -> Option<String> {
     None
 }
 
+/// The run to ask through when a chat or an agent lands with
+/// `--allow-secret`: waiving findings is the owner's.
+fn waiving_run(
+    cwd: &Path,
+    allow_secret: &[String],
+) -> Result<Option<pons_api::chat::approvals::RunContext>> {
+    if allow_secret.is_empty() {
+        return Ok(None);
+    }
+    pons_api::chat::approvals::RunContext::current(cwd).map_err(|e| anyhow!(e))
+}
+
 /// Who `pons approve` approves as. An agent's environment ($PONS_ACTOR set
 /// to an agent) can't approve, even with an explicit `--actor`.
 fn approver(explicit: Option<String>) -> Result<String> {
+    if pons_api::chat::approvals::RunVars::from_env().is_some() {
+        bail!("chats and agents can't approve; a person runs `pons approve`");
+    }
     let env = std::env::var("PONS_ACTOR")
         .ok()
         .filter(|a| !a.trim().is_empty());
@@ -7794,6 +7837,35 @@ fn first_line(s: &str) -> &str {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// A tool nobody classified would have no rule for chats and agents.
+    #[test]
+    fn every_mcp_tool_says_who_may_use_it() {
+        use pons_api::chat::approvals::*;
+        let lists = [
+            PONS_READ_TOOLS,
+            PONS_LANE_TOOLS,
+            GENERAL_TOOLS,
+            CHAT_ONLY_TOOLS,
+            CHAT_SELF_TOOLS,
+            DECISION_TOOLS,
+            OWNER_ONLY,
+            ASK_OWNER,
+            PROMPT_TOOLS,
+            MODE_TOOLS,
+        ];
+        let tools = crate::mcp::tool_names();
+        for tool in &tools {
+            let n = lists.iter().filter(|l| l.contains(&tool.as_str())).count();
+            assert_eq!(
+                n, 1,
+                "{tool} is in {n} of the tool lists in pons-api's chat/approvals.rs; put it in one"
+            );
+        }
+        for tool in lists.concat() {
+            assert!(tools.iter().any(|t| t == tool), "{tool} isn't an MCP tool");
+        }
+    }
 
     /// Baseline rule: everything a user can do is also an MCP tool. Every
     /// CLI command must map to a tool here, or the build's tests fail.

@@ -35,7 +35,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Chat, ChatEntryKind, ChatState, SELF_TOOLS, chat_dir, now_ms, read_state, update};
+use super::{Chat, ChatEntryKind, ChatState, chat_dir, now_ms, read_state, update};
 
 /// The MCP tool Claude Code asks for permission (`--permission-prompt-tool`).
 pub const PROMPT_TOOL: &str = "mcp__pons__pons_permission_prompt";
@@ -829,16 +829,16 @@ pub const DECISION_TOOLS: &[&str] = &[
     "pons_decision_mark",
 ];
 
-/// Pons MCP tools no chat or agent run may use: answering approvals and
-/// questions, answering or dismissing decisions, queueing or cancelling an exit, setting the deploy command it runs,
-/// `!` commands and the approval mode (#144) are a person's, and the prompt
-/// tool is Claude Code's.
-pub const PONS_NEVER: &[&str] = &[
+/// Pons MCP tools that are the owner's: no chat or agent run may use them.
+/// The policy ([`decide`]), the deny rules of chats and agents, and `pons
+/// mcp` itself all refuse what's in this list.
+pub const OWNER_ONLY: &[&str] = &[
+    // Approvals, questions and the approval mode (#144).
     "pons_approve",
     "pons_chat_answer",
     "pons_chat_reply",
     "pons_chat_mode",
-    "pons_permission_prompt",
+    // Queued exits, and the deploy command they run.
     "pons_exit_queue",
     "pons_exit_cancel",
     "pons_deploy",
@@ -850,7 +850,238 @@ pub const PONS_NEVER: &[&str] = &[
     // Only a person answers or dismisses a decision (L116).
     "pons_decision_answer",
     "pons_decision_dismiss",
+    // Who reaches this machine: remote access, its tokens and roles, devices.
+    "pons_daemon_serve_remote",
+    "pons_remote_token_create",
+    "pons_remote_token_import",
+    "pons_remote_token_rename",
+    "pons_remote_token_revoke",
+    "pons_remote_token_scope",
+    "pons_remote_user_set",
+    "pons_remote_user_remove",
+    "pons_remote_push_remove",
+    "pons_device_code",
+    "pons_device_join",
+    "pons_device_add_ssh",
+    "pons_device_remove",
+    "pons_device_rename",
+    "pons_device_label",
+    "pons_device_route",
+    // Which agents get a secret.
+    "pons_secret_grant",
+    // The owner's PATH and shell profile.
+    "pons_cli_install",
+    "pons_cli_uninstall",
 ];
+
+/// Pons MCP tools a run may use once the owner says yes, whatever the
+/// approval mode: secrets, accounts, where a repo syncs and the background
+/// service. `pons mcp` asks before running them ([`asks_owner`]).
+pub const ASK_OWNER: &[&str] = &[
+    "pons_secret_set",
+    "pons_secret_rotate",
+    "pons_secret_remove",
+    "pons_secret_revoke",
+    "pons_secret_import_env",
+    "pons_account_add",
+    "pons_account_import_gh",
+    "pons_account_login_start",
+    "pons_account_remove",
+    "pons_account_default",
+    "pons_account_use",
+    "pons_cloud_connect",
+    "pons_cloud_disconnect",
+    "pons_authority",
+    "pons_add_remote",
+    "pons_lane_clone",
+    "pons_daemon_install",
+    "pons_daemon_uninstall",
+];
+
+/// The main chat's own controls, which it must not call on itself
+/// (messaging, stopping or resetting itself would loop). Agents ask.
+pub const CHAT_SELF_TOOLS: &[&str] = &[
+    "pons_chat_send",
+    "pons_chat_unsend",
+    "pons_chat_stop",
+    "pons_chat_reset",
+    "pons_chat_end",
+    "pons_chat_delete",
+];
+
+/// The tool Claude Code itself calls for permission; a run never does.
+pub const PROMPT_TOOLS: &[&str] = &["pons_permission_prompt"];
+
+/// Every other Pons MCP tool: a run's use of it goes by the approval mode
+/// (a person is asked in Ask). A new tool belongs in one of these lists.
+pub const MODE_TOOLS: &[&str] = &[
+    "pons_account_gh_logins",
+    "pons_account_list",
+    "pons_account_login_poll",
+    "pons_account_show",
+    "pons_adopt",
+    "pons_agent_config_set",
+    "pons_agent_config_unset",
+    "pons_assets_apply",
+    "pons_assets_inherit",
+    "pons_chat_attachment",
+    "pons_chat_events",
+    "pons_cli_status",
+    "pons_clone",
+    "pons_cloud_clone",
+    "pons_cloud_host_clone",
+    "pons_cloud_repos",
+    "pons_cloud_status",
+    "pons_create",
+    "pons_daemon_restart",
+    "pons_devices",
+    "pons_fetch",
+    "pons_github_app_installations",
+    "pons_github_app_post_checks",
+    "pons_github_app_status",
+    "pons_init",
+    "pons_issue_comment",
+    "pons_issue_close",
+    "pons_issue_edit",
+    "pons_issue_new",
+    "pons_issue_reopen",
+    "pons_issue_sync",
+    "pons_lane_rm",
+    "pons_library_add",
+    "pons_library_profile_edit",
+    "pons_library_profile_new",
+    "pons_library_remove",
+    "pons_notify_set",
+    "pons_notify_test",
+    "pons_publish",
+    "pons_push",
+    "pons_queue_add",
+    "pons_queue_remove",
+    "pons_queue_run",
+    "pons_remote_push_list",
+    "pons_remote_token_list",
+    "pons_remote_user_list",
+    "pons_repo_add",
+    "pons_repo_remove",
+    "pons_secret_run",
+    "pons_set_attach",
+    "pons_set_detach",
+    "pons_set_land",
+    "pons_set_new",
+    "pons_set_remove",
+    "pons_task_remove",
+    "pons_unland",
+];
+
+/// What a run is told when it calls an [`OWNER_ONLY`] tool; `None` for
+/// other tools.
+pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
+    // Without a mode, this only shows it.
+    let mode = input.get("mode").and_then(Value::as_str).unwrap_or("");
+    let shows = (tool == "pons_chat_mode" && mode.trim().is_empty())
+        || (tool == "pons_device_route"
+            && input.get("checks").is_none_or(Value::is_null)
+            && input.get("clear").and_then(Value::as_bool) != Some(true));
+    if shows || !OWNER_ONLY.contains(&tool) {
+        return None;
+    }
+    let why = match tool {
+        "pons_approve" => "only a human can approve",
+        "pons_chat_answer" | "pons_chat_reply" => "a person answers approvals",
+        "pons_chat_mode" => "the owner chooses the approval mode",
+        "pons_chat_run" | "pons_chat_run_stop" => "! commands are a person's",
+        "pons_decision_answer" => "a person answers decisions",
+        "pons_decision_dismiss" => "a person dismisses decisions",
+        "pons_cli_install" | "pons_cli_uninstall" => {
+            "it changes the owner's PATH and shell profile. Ask the person to use Settings › Command line tools in the Pons app, or `pons cli install` in a terminal"
+        }
+        t if t.starts_with("pons_remote_") || t.starts_with("pons_device_") => {
+            "only the owner manages paired devices and remote access"
+        }
+        _ => "a person does that",
+    };
+    Some(format!(
+        "{tool} isn't available to the main chat or agents; {why}"
+    ))
+}
+
+/// Whether `pons mcp` asks the owner before a run uses `tool` with `input`:
+/// the [`ASK_OWNER`] tools (not when they only show something), and a
+/// preview with a command of the run's own.
+pub fn asks_owner(tool: &str, input: &Value) -> bool {
+    let given = |k: &str| match input.get(k) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    };
+    match tool {
+        "pons_preview_start" => given("command"),
+        "pons_authority" => ["set", "remote", "land_via"].into_iter().any(given),
+        "pons_account_default" => given("id") || given("clear"),
+        "pons_lane_clone" => ["enabled", "skip"]
+            .into_iter()
+            .any(|key| input.get(key).is_some_and(|v| !v.is_null())),
+        _ => ASK_OWNER.contains(&tool),
+    }
+}
+
+/// Ask the owner before the run uses `tool`, if [`asks_owner`] says so. An
+/// error when they don't allow it.
+pub async fn ask_owner_first(cwd: &Path, tool: &str, input: &Value) -> Result<(), String> {
+    if !asks_owner(tool, input) {
+        return Ok(());
+    }
+    let Some(ctx) = RunContext::current(cwd)? else {
+        return Ok(());
+    };
+    let name = format!("mcp__pons__{tool}");
+    if always_allowed(ctx.root(), ctx.lane()).contains(&name) {
+        return Ok(());
+    }
+    // A secret's value isn't for the approval card.
+    let mut input = input.clone();
+    if let Some(value) = input.get_mut("value") {
+        *value = "(hidden)".into();
+    }
+    let summary = match (tool, input.get("command").and_then(Value::as_str)) {
+        ("pons_preview_start", Some(command)) => format!(
+            "run `{}` as lane {}'s preview",
+            crate::agents::clip(command, 200),
+            input.get("lane").and_then(Value::as_str).unwrap_or("?")
+        ),
+        _ => summarize(&name, &input),
+    };
+    let approval = ask(
+        &ctx,
+        ApprovalRequest {
+            category: "tool".into(),
+            tool: name,
+            input,
+            summary,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Pons couldn't ask the owner: {e}"))?;
+    match approval.status {
+        ApprovalStatus::Allowed => Ok(()),
+        _ => Err(refused_message(&approval)),
+    }
+}
+
+/// What a run is told about an approval it didn't get.
+fn refused_message(a: &Approval) -> String {
+    match (a.status, &a.message) {
+        (ApprovalStatus::Denied, Some(m)) => format!("A person denied this: {m}"),
+        (ApprovalStatus::Denied, None) => {
+            "A person denied this. Don't retry it; ask them or take another way.".into()
+        }
+        (_, m) => format!(
+            "Nobody approved this ({}).",
+            m.as_deref().unwrap_or("no answer")
+        ),
+    }
+}
 
 /// Pons MCP tools the main chat may use without asking during a queued
 /// exit's wrap-up turn (#129): the person queued the exit to run
@@ -942,7 +1173,10 @@ pub fn decide(
             if !unwatched {
                 return Decision::Allow;
             }
-        } else if PONS_NEVER.contains(&pons) || (chat && SELF_TOOLS.contains(&pons)) {
+        } else if OWNER_ONLY.contains(&pons)
+            || PROMPT_TOOLS.contains(&pons)
+            || (chat && CHAT_SELF_TOOLS.contains(&pons))
+        {
             return Decision::Deny(format!(
                 "{pons} isn't available to {}; a person does that",
                 if chat { "the main chat" } else { "agents" }
@@ -956,6 +1190,10 @@ pub fn decide(
                     "{pons} is the chat's; say what needs deciding in your answer"
                 ))
             };
+        }
+        // `pons mcp` asks the owner itself, once, in every mode.
+        if ASK_OWNER.contains(&pons) && asks_owner(pons, input) {
+            return Decision::Allow;
         }
         // Without a lane, sync and snapshot act on the main checkout.
         let lane_given = input.get("lane").is_some_and(|l| l.is_string());
@@ -1166,30 +1404,68 @@ pub fn in_run() -> bool {
 // ---------- asking from a run (`pons mcp` inside a chat turn or agent) ----------
 
 /// The run a `pons mcp` server serves, from its environment: the main chat
-/// (`$PONS_CHAT`) or a lane agent (`$PONS_LANE`, `$PONS_AGENT_REPO`).
+/// (`$PONS_CHAT`) or a lane agent (`$PONS_LANE`, `$PONS_AGENT_REPO`). See
+/// [`RunVars`] for one that has both.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunContext {
     Chat { root: PathBuf },
     Agent { root: PathBuf, lane: String },
 }
 
+/// The run in this process's environment, by its variables alone: a lane
+/// (`$PONS_LANE`) or a chat (`$PONS_CHAT`). A lane wins, since a chat's
+/// agents may have been started with its variables.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunVars {
+    Chat(PathBuf),
+    Lane(String),
+}
+
+impl RunVars {
+    pub fn from_env() -> Option<Self> {
+        Self::from(|k| std::env::var(k).ok())
+    }
+
+    fn from(var: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let var = |k: &str| var(k).filter(|v| !v.trim().is_empty());
+        var("PONS_LANE")
+            .map(Self::Lane)
+            .or_else(|| var("PONS_CHAT").map(|root| Self::Chat(root.into())))
+    }
+}
+
 impl RunContext {
     pub fn from_env(cwd: &Path) -> Option<Self> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         // The repo root as requests resolve it (canonical), so the chat
         // state found here is the one requests write.
         let root_of = |p: &Path| pons_engine::find_root(p).unwrap_or_else(|_| p.to_owned());
-        if let Some(root) = var("PONS_CHAT") {
-            return Some(Self::Chat {
-                root: root_of(Path::new(&root)),
-            });
+        match RunVars::from_env()? {
+            RunVars::Chat(root) => Some(Self::Chat {
+                root: root_of(&root),
+            }),
+            RunVars::Lane(lane) => {
+                let repo = std::env::var("PONS_AGENT_REPO")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty());
+                let root = match repo {
+                    Some(root) => root_of(Path::new(&root)),
+                    None => pons_engine::find_root(cwd).ok()?,
+                };
+                Some(Self::Agent { root, lane })
+            }
         }
-        let lane = var("PONS_LANE")?;
-        let root = match var("PONS_AGENT_REPO") {
-            Some(root) => root_of(Path::new(&root)),
-            None => pons_engine::find_root(cwd).ok()?,
-        };
-        Some(Self::Agent { root, lane })
+    }
+
+    /// [`RunContext::from_env`], with an error for a run whose repo can't be
+    /// found (so nobody can be asked), and `None` outside runs.
+    pub fn current(cwd: &Path) -> Result<Option<Self>, String> {
+        match Self::from_env(cwd) {
+            None if in_run() => Err(
+                "this needs the owner's approval, and Pons can't tell which repo this run is for"
+                    .into(),
+            ),
+            ctx => Ok(ctx),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -1295,14 +1571,7 @@ pub async fn permission_prompt(
                 Ok(a) => {
                     let message = match a.status {
                         ApprovalStatus::Allowed => String::new(),
-                        ApprovalStatus::Denied => match &a.message {
-                            Some(m) => format!("A person denied this: {m}"),
-                            None => "A person denied this. Don't retry it; ask them or take another way.".into(),
-                        },
-                        _ => format!(
-                            "Nobody approved this ({}).",
-                            a.message.as_deref().unwrap_or("no answer")
-                        ),
+                        _ => refused_message(&a),
                     };
                     prompt_reply(a.status == ApprovalStatus::Allowed, input, &message)
                 }
@@ -1312,67 +1581,88 @@ pub async fn permission_prompt(
     }
 }
 
-/// `path:line` of each finding in a "looks like secrets" landing error.
-fn secret_locations(error: &str) -> Vec<String> {
-    let Some(start) = error.find("look like secrets: ") else {
-        return Vec::new();
-    };
-    let rest = &error[start + "look like secrets: ".len()..];
-    let rest = rest.split(". Remove").next().unwrap_or(rest);
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut current = String::new();
-    for c in rest.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                out.push(std::mem::take(&mut current));
-                continue;
-            }
-            _ => {}
-        }
-        if depth == 0 && c != ')' {
-            current.push(c);
-        }
-    }
-    out.push(current);
-    out.into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect()
+/// Secret findings a person waives for a landing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Waivers {
+    /// `path:line` or `path`.
+    pub allow_secrets: Vec<String>,
+    /// The version they were shown in; the landing is refused if the lane
+    /// has another by then. `None`: whatever is there (a person's own
+    /// `--allow-secret`).
+    pub version: Option<pons_engine::LaneVersion>,
 }
 
-/// Land through `land(allow_secrets)`; when a run (`ctx`) hits one of
-/// Pons's own approvals (protected paths, secrets), ask a person and, on
-/// "allow", record their approval (as them) or waive the findings, then
-/// land again. Without a run the error is returned as it is.
+impl From<Vec<String>> for Waivers {
+    fn from(allow_secrets: Vec<String>) -> Self {
+        Self {
+            allow_secrets,
+            version: None,
+        }
+    }
+}
+
+/// Land `lane` of `repo` through `land(waivers)`; when a run (`ctx`) hits
+/// one of Pons's own approvals (protected paths, secrets), ask a person and,
+/// on "allow", record their approval (as them) or waive the findings, then
+/// land again. Their answer is for exactly the version they were shown.
+/// A run can't waive findings itself: what it asked to waive is ignored and
+/// the findings are asked about. Without a run the error is returned as it
+/// is.
 pub async fn land_with_approvals<T, F, Fut>(
     ctx: Option<&RunContext>,
+    repo: &Path,
     lane: &str,
-    mut allow_secrets: Vec<String>,
+    allow_secrets: Vec<String>,
     mut land: F,
 ) -> Result<T, String>
 where
-    F: FnMut(Vec<String>) -> Fut,
+    F: FnMut(Waivers) -> Fut,
     Fut: std::future::Future<Output = Result<T, String>>,
 {
+    let Some(ctx) = ctx else {
+        return land(allow_secrets.into()).await;
+    };
+    let mut waivers = Waivers::default();
     for _ in 0..4 {
-        let error = match land(allow_secrets.clone()).await {
+        let error = match land(waivers.clone()).await {
             Ok(v) => return Ok(v),
             Err(e) => e,
         };
-        let Some(ctx) = ctx else {
+        let protected = error.contains("changes protected paths");
+        if !protected && !error.contains("look like secrets") {
             return Err(error);
+        }
+        // What the person is shown, and the version it's of, come from one
+        // look at the lane.
+        let review: pons_engine::Review = crate::decode(
+            crate::dispatch(
+                repo,
+                crate::Request::Review {
+                    lane: lane.to_owned(),
+                },
+            )
+            .await?,
+        )?;
+        let Some(version) = review.version() else {
+            return Err(format!(
+                "{error}\n(ponsd is older than this pons; run `pons daemon restart`, then land again)"
+            ));
         };
-        let (category, summary, found) = if error.contains("changes protected paths") {
+        let found: Vec<String> = review.secrets.iter().map(|f| f.location()).collect();
+        let (category, summary, detail) = if protected {
+            let files = &review.rules.protected_files;
+            if files.is_empty() {
+                return Err(error);
+            }
             (
                 "protected_paths",
                 format!("land {lane}, which changes protected paths"),
-                Vec::new(),
+                format!(
+                    "lane {lane:?} changes protected paths: {}",
+                    files.join(", ")
+                ),
             )
-        } else if error.contains("look like secrets") {
-            let found = secret_locations(&error);
+        } else {
             if found.is_empty() {
                 return Err(error);
             }
@@ -1382,17 +1672,29 @@ where
                     "land {lane} although it adds what look like secrets ({})",
                     found.join(", ")
                 ),
-                found,
+                format!(
+                    "lane {lane:?} adds what look like secrets: {}",
+                    review
+                        .secrets
+                        .iter()
+                        .map(|f| format!("{} ({}, {})", f.location(), f.kind, f.redacted))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
             )
-        } else {
-            return Err(error);
         };
+        let allow_secrets = if protected { Vec::new() } else { found };
         let approval = ask(
             ctx,
             ApprovalRequest {
                 category: category.into(),
                 tool: "pons_land".into(),
-                input: json!({ "lane": lane, "error": error, "allow_secrets": found }),
+                input: json!({
+                    "lane": lane,
+                    "error": detail,
+                    "allow_secrets": allow_secrets,
+                    "version": version,
+                }),
                 summary,
                 lane: Some(lane.to_owned()),
                 ..Default::default()
@@ -1411,21 +1713,25 @@ where
                 }
             ));
         }
-        if category == "protected_paths" {
+        if protected {
             let by = approval
                 .answered_by
                 .clone()
                 .ok_or("the approval has no approver")?;
             crate::dispatch(
-                ctx.root(),
+                repo,
                 crate::Request::Approve {
                     lane: lane.to_owned(),
                     actor: by,
+                    version: Some(version),
                 },
             )
             .await?;
         } else {
-            allow_secrets.extend(found);
+            waivers = Waivers {
+                allow_secrets,
+                version: Some(version),
+            };
         }
     }
     Err("landing kept needing approvals; try again".into())
@@ -1672,11 +1978,69 @@ mod tests {
         );
     }
 
+    /// A lane's variables win over a chat's: a lane agent started by a chat
+    /// is a lane agent.
     #[test]
-    fn finds_secret_locations_in_landing_errors() {
-        let e = "lane \"x\" adds what look like secrets: a.txt:3 (AWS access key, AKIA…20 chars), b/c.env:1 (token, ghp_…). Remove them (and rotate any real key), or waive";
-        assert_eq!(secret_locations(e), vec!["a.txt:3", "b/c.env:1"]);
-        assert!(secret_locations("other error").is_empty());
+    fn a_lane_wins_over_a_chat() {
+        let vars = |set: &'static [(&str, &str)]| {
+            RunVars::from(|k| {
+                set.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+        assert_eq!(vars(&[]), None);
+        assert_eq!(
+            vars(&[("PONS_CHAT", "/r")]),
+            Some(RunVars::Chat("/r".into()))
+        );
+        for set in [
+            &[("PONS_LANE", "fix")][..],
+            &[("PONS_LANE", "fix"), ("PONS_CHAT", "/r")][..],
+        ] {
+            assert_eq!(vars(set), Some(RunVars::Lane("fix".into())));
+        }
+        assert_eq!(
+            vars(&[("PONS_LANE", ""), ("PONS_CHAT", "/r")]),
+            Some(RunVars::Chat("/r".into()))
+        );
+    }
+
+    #[test]
+    fn owner_tools_are_denied_and_owner_questions_asked_by_pons_itself() {
+        let root = Path::new("/nowhere/repo");
+        let agent = Requester::Agent {
+            lane_path: "/nowhere/lanes/a".into(),
+            scope: Vec::new(),
+        };
+        for requester in [&chat(), &agent] {
+            for tool in OWNER_ONLY.iter().chain(PROMPT_TOOLS) {
+                let name = format!("mcp__pons__{tool}");
+                // Even one a person once allowed for good.
+                let d = decide(
+                    root,
+                    requester,
+                    &name,
+                    &json!({}),
+                    std::slice::from_ref(&name),
+                );
+                assert!(matches!(d, Decision::Deny(_)), "{tool}: {d:?}");
+            }
+        }
+        assert!(asks_owner("pons_secret_set", &json!({"name": "A"})));
+        assert!(asks_owner("pons_authority", &json!({"set": "local"})));
+        assert!(!asks_owner("pons_authority", &json!({"set": null})));
+        assert!(asks_owner("pons_account_default", &json!({"clear": true})));
+        assert!(!asks_owner(
+            "pons_account_default",
+            &json!({"clear": false})
+        ));
+        assert!(asks_owner("pons_preview_start", &json!({"command": "x"})));
+        assert!(!asks_owner("pons_preview_start", &json!({"lane": "a"})));
+        assert!(!asks_owner("pons_land", &json!({"lane": "a"})));
+        assert!(!asks_owner("pons_lane_clone", &json!({})));
+        assert!(asks_owner("pons_lane_clone", &json!({"enabled": false})));
+        assert!(asks_owner("pons_lane_clone", &json!({"skip": []})));
     }
 
     #[test]

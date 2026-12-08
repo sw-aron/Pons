@@ -6,6 +6,7 @@
 //!   owner-only DACL).
 //! - [`process`]: process trees that can be stopped whole (process groups,
 //!   or job objects).
+//! - [`run_env`]: the `PONS_*` variables a run starts with.
 //! - [`shell`]: the shell that runs checks, previews and deploy commands.
 //! - [`signal`]: when to shut down.
 //! - [`paths`], [`home_dir`], [`user_name`], [`random`]: the rest.
@@ -21,6 +22,7 @@ pub mod net;
 pub mod paths;
 pub mod private;
 pub mod process;
+pub mod run_env;
 pub mod shell;
 pub mod signal;
 #[cfg(windows)]

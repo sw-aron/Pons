@@ -187,6 +187,10 @@ pub enum Request {
         lane: String,
         /// `kind:name`; must be a human.
         actor: String,
+        /// The version the person was shown: refused if the lane has
+        /// another by now. Omit to approve whatever is there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<pons_engine::LaneVersion>,
     },
     /// Set the intent of a lane's current change.
     LaneDescribe { lane: String, intent: String },
@@ -202,6 +206,10 @@ pub enum Request {
         /// Secret-scan findings to waive, as `path:line` (or `path`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allow_secrets: Vec<String>,
+        /// The version the findings were waived in: refused if the lane has
+        /// another by now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waived_version: Option<pons_engine::LaneVersion>,
         /// The change set this landing belongs to (a `Pons-Set` trailer).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         set: Option<String>,
@@ -1285,9 +1293,17 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                 .await
                 .map_err(err)?,
         ),
-        Request::Approve { lane, actor } => {
+        Request::Approve {
+            lane,
+            actor,
+            version,
+        } => {
             let actor: Actor = actor.parse().map_err(|e: pons_core::ParseError| e.0)?;
-            json(repo.approve(&lane, actor).await.map_err(err)?)
+            json(
+                repo.approve_version(&lane, actor, version.as_ref())
+                    .await
+                    .map_err(err)?,
+            )
         }
         Request::LaneDescribe { lane, intent } => {
             json(repo.lane_describe(&lane, &intent).await.map_err(err)?)
@@ -1305,11 +1321,19 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::Land {
             lane,
             allow_secrets,
+            waived_version,
             set,
         } => {
             agents::sync_runs(repo);
             let landed = repo
-                .land_with(&lane, &pons_engine::LandOptions { allow_secrets, set })
+                .land_with(
+                    &lane,
+                    &pons_engine::LandOptions {
+                        allow_secrets,
+                        waived_version,
+                        set,
+                    },
+                )
                 .await
                 .map_err(err)?;
             // Its agent chat goes read-only once the lane lands (#67).
@@ -1825,7 +1849,7 @@ pub struct TestedLanding {
 /// Fails without landing if syncing leaves conflicts. When a check fails,
 /// returns `Ok` with `land: None` so the caller can show the results.
 pub async fn land_tested(repo: &Path, lane: &str) -> Result<TestedLanding, String> {
-    land_tested_with(repo, lane, &[], None).await
+    land_tested_with(repo, lane, &Default::default(), None).await
 }
 
 /// [`land_tested`] with secret-scan waivers (`path:line` or `path`), and
@@ -1834,7 +1858,7 @@ pub async fn land_tested(repo: &Path, lane: &str) -> Result<TestedLanding, Strin
 pub async fn land_tested_with(
     repo: &Path,
     lane: &str,
-    allow_secrets: &[String],
+    waivers: &chat::approvals::Waivers,
     fix: Option<&FixOptions>,
 ) -> Result<TestedLanding, String> {
     let sync: pons_engine::SyncOutcome = decode(
@@ -1862,7 +1886,8 @@ pub async fn land_tested_with(
                 repo,
                 Request::Land {
                     lane: lane.to_owned(),
-                    allow_secrets: allow_secrets.to_vec(),
+                    allow_secrets: waivers.allow_secrets.clone(),
+                    waived_version: waivers.version.clone(),
                     set: None,
                 },
             )
@@ -1890,14 +1915,15 @@ pub async fn land_tested_with(
 pub async fn land_fixing(
     repo: &Path,
     lane: &str,
-    allow_secrets: &[String],
+    waivers: &chat::approvals::Waivers,
     fix: Option<&FixOptions>,
 ) -> Result<Value, String> {
     let landed = dispatch(
         repo,
         Request::Land {
             lane: lane.to_owned(),
-            allow_secrets: allow_secrets.to_vec(),
+            allow_secrets: waivers.allow_secrets.clone(),
+            waived_version: waivers.version.clone(),
             set: None,
         },
     )
@@ -2395,9 +2421,11 @@ mod tests {
             lane: "a".into(),
             allow_secrets: Vec::new(),
             set: None,
+            waived_version: None,
         };
         assert_eq!(land.required_scope(), Scope::Write);
         let approve = Request::Approve {
+            version: None,
             lane: "a".into(),
             actor: "human:x".into(),
         };
@@ -2443,7 +2471,8 @@ mod tests {
             Request::Land {
                 lane: "a".into(),
                 allow_secrets: Vec::new(),
-                set: None
+                set: None,
+                waived_version: None
             }
             .action(),
             Action::Land
@@ -2493,6 +2522,7 @@ mod tests {
         );
         assert_eq!(
             Request::Approve {
+                version: None,
                 lane: "a".into(),
                 actor: "human:x".into()
             }

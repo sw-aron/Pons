@@ -138,7 +138,7 @@ export function RulesPanel({ repo, lane, review, onChanged }: { repo: string; la
       "Approve",
     );
     if (!ok) return;
-    void action.run("approve", async () => { await api.approve(repo, lane); onChanged(); });
+    void action.run("approve", async () => { await api.approve(repo, lane, review); onChanged(); });
   };
 
   return (
