@@ -51,6 +51,11 @@ const LINKS = {
   play: "https://play.google.com/store/apps/details?id=com.tailscale.ipn",
 };
 
+/** Tailscale's download page for an operating system (`AgentSetup.os`). */
+export function tailscaleDownload(os: string): string {
+  return os === "windows" || os === "linux" ? `https://tailscale.com/download/${os}` : LINKS.macDownload;
+}
+
 export function fromTailscale(s: TailscaleState): NetworkStatus {
   switch (s.state) {
     case "not_installed":

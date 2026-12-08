@@ -15,7 +15,7 @@ pub const FORBID_ENV: &str = "PONS_TEST_FORBID_REAL_AGENTS";
 /// Extra directories whose files count as test fakes.
 pub const ROOTS_ENV: &str = "PONS_TEST_AGENT_ROOTS";
 
-fn active() -> bool {
+pub(crate) fn active() -> bool {
     std::env::var_os(FORBID_ENV).is_some_and(|v| !v.is_empty() && v != "0")
 }
 

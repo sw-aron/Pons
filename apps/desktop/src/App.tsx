@@ -5,6 +5,7 @@ import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll 
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
 import { GeneralChat } from "./views/ChatTab";
+import { rememberGeneralChat, useGeneralSetup, useSetupChecks } from "./generalSetup";
 import { DecisionsPage, openCount, useDecisions, useReportDecisions, type ChatDecisionsState } from "./views/Decisions";
 import { normalizeTab, RepoView, type RepoTab } from "./views/RepoView";
 import type { ActivitySection } from "./views/ActivityTab";
@@ -208,8 +209,10 @@ function GeneralRow({ active, go, hidden, reportDecisions }: {
   hidden: boolean;
   reportDecisions: (repo: string, state: ChatDecisionsState | null) => void;
 }) {
-  const chat = usePoll(() => api.chatStatus(GENERAL_CHAT), [], 5000);
+  const chat = usePoll(() => api.chatStatus(GENERAL_CHAT).then(rememberGeneralChat), [], 5000);
   useReportDecisions(GENERAL_CHAT, chat, reportDecisions);
+  useSetupChecks(active);
+  const setup = useGeneralSetup();
   if (hidden) return null;
   const watches = chat.data?.watches ?? [];
   return (
@@ -222,7 +225,7 @@ function GeneralRow({ active, go, hidden, reportDecisions }: {
         <span className="side-icon faint"><ChatIcon /></span>
         <span className="grow general-label">
           <span>General</span>
-          {watches.length > 0 && (
+          {setup.left ? <span className="general-status">Set up</span> : watches.length > 0 && (
             <span className="general-status" title={watches.map((w) => `${w.repos.map((r) => r.name).join(", ")}: ${w.instructions}`).join("\n")}>
               Watching {[...new Set(watches.flatMap((w) => w.repos.map((r) => r.name)))].join(", ")}
             </span>

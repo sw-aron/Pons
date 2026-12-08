@@ -568,6 +568,14 @@ async fn agent_options() -> Reply {
     json(options)
 }
 
+/// What this computer still needs to run chats (L118): the general chat's
+/// setup page. `force` (Check again) asks the agent CLIs even if their last
+/// answers still hold.
+#[tauri::command]
+async fn agent_setup(force: bool) -> Reply {
+    blocking(move || Ok(pons_api::agent_setup(force))).await
+}
+
 /// Settings › Agents saves the whole form to ~/.pons/agents.toml.
 #[tauri::command]
 fn agent_config_save(settings: pons_api::AgentSettings) -> Reply {
@@ -935,6 +943,8 @@ fn use_login_shell_path() {
 
 fn main() {
     use_login_shell_path();
+    // SAFETY: still the only thread.
+    unsafe { pons_api::extend_process_path() };
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -1005,6 +1015,7 @@ fn main() {
             agent_start,
             agent_log,
             agent_options,
+            agent_setup,
             agent_config_save,
             agent_stop,
             agent_send,

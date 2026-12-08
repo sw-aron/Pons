@@ -226,6 +226,9 @@ fn main() -> Result<()> {
     unsafe {
         std::env::set_var("PONS_SOCKET", &socket);
         std::env::set_var("PONS_DAEMON", "require");
+        // launchd's PATH is short: find agents where their installers put
+        // them, also ones installed while ponsd runs (L118).
+        pons_api::extend_process_path();
     }
     pons_platform::with_main_stack(|| {
         tokio::runtime::Builder::new_multi_thread()

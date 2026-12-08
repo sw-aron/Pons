@@ -14,13 +14,18 @@ import type { Go } from "../App";
 import { confirmDialog, usePoll } from "../ui";
 import type { GeneralWatch } from "../api";
 import { TopBar } from "./LaneView";
+import { rememberGeneralChat, useGeneralSetup, useSetupHold } from "../generalSetup";
+import { GeneralSetup, SetupNotice } from "./GeneralSetup";
 import { ChatPanel, COST_NOTE, type ChatSource } from "./ChatPanel";
 
-/** The general chat's page (L112): no tabs, no lanes or landing of its own. */
+/** The general chat's page (L112): no tabs, no lanes or landing of its own.
+ * The setup page (L118) is in its place until this computer can run it. */
 export function GeneralChat({ go }: { go: Go }) {
   // Its workspace (for Open in Terminal) comes from the daemon.
-  const status = usePoll(() => api.chatStatus(GENERAL_CHAT), [], 5000);
+  const status = usePoll(() => api.chatStatus(GENERAL_CHAT).then(rememberGeneralChat), [], 5000);
   const [error, setError] = useState<string | null>(null);
+  const { view } = useGeneralSetup();
+  const hold = useSetupHold();
   const stop = async (w: GeneralWatch) => {
     if (!(await confirmDialog(
       `Stop watching ${w.repos.map((r) => r.name).join(", ")}? The general chat stops getting their events.`,
@@ -32,6 +37,7 @@ export function GeneralChat({ go }: { go: Go }) {
       await status.reload();
     } catch (err) { setError(errorText(err)); }
   };
+  if (view === "setup") return <GeneralSetup />;
   return (
     <>
       <TopBar title="General" tip={status.data?.repo ?? "A chat not tied to a project"}>
@@ -43,8 +49,11 @@ export function GeneralChat({ go }: { go: Go }) {
           </span>
         ))}
       </TopBar>
-      <div className="content" style={{ overflow: "hidden" }}>
-        <ChatTab repo={GENERAL_CHAT} go={go} cwd={status.data?.repo ?? null} />
+      <div className="content general-content">
+        {view === "notice" && <SetupNotice />}
+        <div className="general-chat">
+          {!hold && <ChatTab repo={GENERAL_CHAT} go={go} cwd={status.data?.repo ?? null} />}
+        </div>
       </div>
     </>
   );
@@ -53,10 +62,14 @@ export function GeneralChat({ go }: { go: Go }) {
 export function ChatTab({ repo, go, cwd = repo }: { repo: string; go: Go; cwd?: string | null }) {
   const general = repo === GENERAL_CHAT;
   const [generation, setGeneration] = useState(0);
+  const remember = <T extends { status: ChatStatus }>(reply: T): T => {
+    if (general) rememberGeneralChat(reply.status);
+    return reply;
+  };
   const source = useMemo<ChatSource>(() => ({
-    log: (opts) => api.chatLog(repo, opts),
-    open: (opts) => api.chatOpen(repo, opts),
-    send: (text, extras) => api.chatSend(repo, text, extras),
+    log: (opts) => api.chatLog(repo, opts).then(remember),
+    open: (opts) => api.chatOpen(repo, opts).then(remember),
+    send: (text, extras) => api.chatSend(repo, text, extras).then(remember),
     stop: (clearQueue) => api.chatStop(repo, clearQueue),
     canClearQueue: true,
     run: (command) => api.chatRun(repo, command),

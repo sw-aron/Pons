@@ -15,6 +15,7 @@ mod agent_chat;
 pub mod agent_guard;
 mod agent_options;
 mod agent_queue;
+mod agent_setup;
 mod agents;
 mod ask;
 pub mod chat;
@@ -65,6 +66,7 @@ pub use agent_queue::{
     AgentQueue, AgentStartResult, QueuePause, QueuedAgent, agent_queue, agent_queue_items,
     agent_start_queued, agent_unqueue, existing_lane_scope, queued_item, resolve_queued,
 };
+pub use agent_setup::{AgentCli, AgentSetup, agent_setup, extend_process_path};
 pub use agents::{
     AgentLog, AgentRun, AgentStartOptions, Step, agent_list, agent_log, agent_start,
     agent_start_scoped, agent_start_with, agent_stop, render_log,

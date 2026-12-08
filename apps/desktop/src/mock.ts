@@ -1,6 +1,7 @@
 // A sample repo for running the UI in a plain browser (no Tauri). Only used
 // when `inTauri` is false.
 
+import type { AgentSetup } from "./generalSetupRules";
 import type {
   PairedDevice,
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
@@ -631,6 +632,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "tour_state_get":
       return { version: pkg.version, state: readTours() };
     case "open_in_terminal":
+      if (mockSetupCommand(String(args.command))) return null;
       throw "The browser preview can't open a terminal.";
     case "tour_state_set":
       try {
@@ -794,6 +796,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "agent_options":
       await sleep(200);
       return { ...mockAgentOptions, settings: structuredClone(mockAgentSettings) };
+    case "agent_setup":
+      return mockAgentSetup();
     case "agent_config_save": {
       const next = args.settings as AgentSettings;
       if (next.orchestrator.subscription !== "claude") throw "orchestrator.subscription: the main chat runs Claude Code, so it must be \"claude\"";
@@ -1194,6 +1198,45 @@ const mockAgentOptions: Omit<AgentOptions, "settings"> = {
   effort_flags: ["claude: --effort <level>", "codex: -c model_reasoning_effort=\"<level>\""],
 };
 
+// The general chat's setup page (L118): ?agents=none | signedout | codex
+// (Codex only) | ready shows this computer as new, and ?tailscale=missing
+// adds that step; &used gives it chat history; &os=windows | linux; &slow
+// and &fail are a check that takes long or doesn't work. Its buttons finish a
+// step after a few seconds. Without ?agents, the computer is set up.
+const setupQuery = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
+const setupStart = setupQuery.get("agents");
+if (setupStart) {
+  try { localStorage.removeItem("pons.generalSetup"); } catch { /* nothing remembered */ }
+}
+const setupMock = {
+  claude: { installed: setupStart !== "none" && setupStart !== "codex", signed_in: setupStart === "signedout" ? false : true, command: "claude" },
+  codex: { installed: setupStart !== "none" && setupStart !== "signedout", signed_in: true, command: "codex" },
+};
+async function mockAgentSetup(): Promise<AgentSetup> {
+  await sleep(setupQuery.has("slow") ? 5000 : 150);
+  if (setupQuery.has("fail")) throw "the check failed (preview)";
+  const os = setupQuery.get("os") ?? "macos";
+  const of = (c: typeof setupMock.claude) => ({ ...c, signed_in: c.installed ? c.signed_in : null });
+  return {
+    os,
+    agents_run: os !== "windows",
+    used: !setupStart || setupQuery.has("used"),
+    home: "/Users/you",
+    claude: of(setupMock.claude),
+    codex: of(setupMock.codex),
+  };
+}
+/** The preview's stand-in for running a setup step's command in a terminal. */
+function mockSetupCommand(command: string): boolean {
+  const cli = /claude/.test(command) ? setupMock.claude : /codex/.test(command) ? setupMock.codex : null;
+  if (!setupStart || !cli) return false;
+  setTimeout(() => {
+    if (/login/.test(command)) cli.signed_in = true;
+    else Object.assign(cli, { installed: true, signed_in: false, command: `~/.local/bin/${cli.command}` });
+  }, 2000);
+  return true;
+}
+
 const notifySettings: NotifyKindSetting[] = [
   { kind: "agent_finished", enabled: true, description: "An agent finished (exit code and cost)" },
   { kind: "checks_failed", enabled: true, description: "A check failed on a lane" },
@@ -1495,6 +1538,12 @@ function sampleTurn(turn: number, messages: number[], t0: number, slug: string, 
   ];
 }
 (function seedChat() {
+  // A new-computer preview must agree with agent_setup about chat history.
+  if (setupStart && !setupQuery.has("used")) {
+    chatMock.background = [];
+    decisionMock[GENERAL_CHAT] = [];
+    return;
+  }
   const t0 = Date.now() - 3600_000;
   const id = chatPush({ kind: "user", text: "Add a hello.txt that says hello", from: "human:you" }, t0);
   chatMock.turns = 1;

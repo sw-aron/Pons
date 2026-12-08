@@ -2459,6 +2459,49 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   A, B" chip per watch (instructions on hover) with Stop. In its event cards
   the watches' instructions fold under "Your instructions", and one it hasn't
   read yet says "Waiting for General" (in other chats, "Waiting for this chat").
+- **Setup page (L118).** On a computer that can't run the chat yet, the
+  desktop's General page is a setup page instead (no composer), and the row's
+  second line says "Set up". Steps: *Claude Code* (required: installed, then
+  signed in; the main chat runs only Claude Code), *Tailscale* (installed,
+  then signed in; "Skip for now" is remembered on this computer) and *Codex*
+  (optional, never blocks; with only Codex the page says chats need Claude
+  Code). Each unfinished step has one thing to do: the vendor's install
+  command or the sign-in command, shown exactly, with Copy and a button that
+  runs it in the person's terminal app, or Tailscale's download page or app.
+  Nothing runs without a click. Steps tick themselves off (checked every 4 s
+  while the page is visible, plus Check again) and the page becomes the chat.
+  - *When it shows* (`apps/desktop/src/generalSetupRules.ts`): only on a
+    definite answer. A check that's pending, fails or can't tell leaves the
+    chat; the first check ever may hold the page blank for up to 0.8 s so
+    neither flashes. Once a chat has been answered on this computer (any
+    repo's; `total_tokens` in its `chat.json`) or General has had a turn or
+    a queued message, the page never shows: if Claude Code goes missing or
+    signs out, its step is a notice above the chat. Tailscale is only asked
+    for before that, and
+    not again once General has been ready; readiness and observed history
+    are remembered, so a late or stale check cannot replace the chat with
+    setup. Tailscale being merely stopped doesn't bring the page up, though
+    a page already up waits for it.
+  - *Detection* is `pons_api::agent_setup` (app command `agent_setup`, an
+    app-only helper like `tailscale_state`; the same facts are in `pons
+    agent config show` and `pons_agent_options`). It looks for the files each
+    time, and runs `claude auth status` / `codex login status` again only when
+    the CLI or its sign-in files changed, the last answer is old (60 s signed
+    in, 20 s otherwise), or on Check again.
+    With nothing left to set up (including on Windows), checks slow to once
+    a minute while General is open and stop otherwise; hidden apps don't poll.
+  - *Finding CLIs.* `ponsd` and the app add agents' usual install folders
+    (`~/.local/bin`, Homebrew's, npm's, ...) to the end of their own PATH at
+    startup (`extend_process_path`), since launchd's has no `~/.local/bin`,
+    where both official installers put theirs. So one installed while they
+    run is found, and the chat can start it.
+  - *Windows:* agents don't run there, so the page says so and keeps only the
+    Tailscale step. *Linux:* commands are copied, not run.
+  - It never opens itself and takes no focus or keys. The chat composer
+    doesn't take focus when it mounts behind a modal, so finishing setup
+    leaves the first-run tour undisturbed. Browser preview:
+    `?agents=none|signedout|codex|ready` (a new computer) with
+    `&tailscale=missing|…`, `&used`, `&os=windows|linux`, `&slow`, `&fail`.
 - **Phone.** A "General" card above the project list (when the host answers
   `chat_status` for `@general`) opens the main chat screen with
   `repo=@general`, without the queued-exit controls, with a "Watching: A, B
@@ -4850,3 +4893,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-07 | Windows (#150), landing re-review: refuse Codex lane agents too, at request and spawn, until Pons verifies protection of the main checkout and its own state for native edits and every offered approval mode; Full access bypasses the tested sandbox. Private text duplicated in metadata must use the same private creation helper as logs and transcripts. Unknown Windows PID liveness counts as running, so access-denied errors cannot bypass stop failure handling. |
 | 2026-12-07 | Windows (#150), narrowed by the owner: Pons has to build on Windows, not run there. So no background service (the scheduled task couldn't start background commands, and fixing that isn't worth it), and the desktop app only has to compile: what it does through macOS programs is an error there. |
 | 2026-12-07 | Decisions (L116): kept in the chat's own `chat.json` rather than as approvals, because nothing waits for them and they outlive the turn and the session. An answer is the person's ordinary message, queued in the update that closes the decision, so it needs no new delivery path and can't be sent twice. Agents may mark one answered (people answer in prose too) but only against a person's later message; answering and dismissing are for people alone. Lane agents have none: the main chat is who talks to the owner. |
+| 2026-12-08 | General setup page (L118): Claude Code is the required step and Codex only an extra, though the issue says either, because chats run only on Claude Code. The page shows only on a definite "missing", since hiding a working chat is worse than showing a broken one; a computer where a chat has worked gets a notice instead. Agents' usual install folders are added to `ponsd`'s and the app's PATH rather than resolved at each start, so lane agents and everything else that runs a CLI find the same one, and what was found before still wins. |

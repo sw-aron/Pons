@@ -3,6 +3,7 @@
 // in a browser) a small in-memory sample repo answers instead, so the UI can
 // be worked on without the app shell.
 
+import type { AgentSetup } from "./generalSetupRules";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { mock } from "./mock";
@@ -1580,6 +1581,8 @@ export const api = {
   taskTree: (repo: string) => call<TaskView[]>("task_tree", { repo }),
   agentLog: (repo: string, lane: string) => call<AgentLog>("agent_log", { repo, lane }),
   agentOptions: () => call<AgentOptions>("agent_options"),
+  /** What this computer still needs to run chats (L118). `force` asks the agent CLIs again. */
+  agentSetup: (force = false) => call<AgentSetup>("agent_setup", { force }),
   /** Saves the whole Settings › Agents form (validated by the backend). */
   agentConfigSave: (settings: AgentSettings) => call<AgentSettings>("agent_config_save", { settings }),
   agentStop: (repo: string, lane: string) => call<AgentRun>("agent_stop", { repo, lane }),
