@@ -2101,7 +2101,8 @@ round Stop (the only red in the app, a state colour) while a turn runs;
 "Stop and drop queue" (`clear_queue`, after a confirmDialog) shows while
 messages are queued, and New session (`chat_reset`, after a confirmDialog)
 sits in the header. A new-session notice ("started session N", "session N ended") clears what came
-before it. Unknown entry kinds render as notices. A sent message has its
+before it. Unknown entry kinds render as notices. The chat fills the width it
+has. A sent message has its
 time to its right (with the date if it wasn't today), in the margin so
 messages line up; without room there, on hover. The transcript ends above
 the composer however tall it gets (text, chips, window size): a reader at the
