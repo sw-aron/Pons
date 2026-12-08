@@ -120,7 +120,7 @@ const DEFAULT_NOTIFY: NotifyKindSetting[] = [
   { kind: "queue_failed", enabled: true, description: "The landing queue couldn't land a lane" },
   { kind: "task_status", enabled: true, description: "A task's status changed (done, failed, ready for its next step, landed)" },
   { kind: "chat_reply", enabled: true, description: "The main chat replied (phone pushes)" },
-  { kind: "chat_approval", enabled: true, description: "The chat or an agent asks you to allow something (phone pushes)" },
+  { kind: "chat_approval", enabled: true, description: "The chat or an agent asks you to allow something (phone pushes), or that's about to expire" },
   { kind: "trunk_red", enabled: true, description: "CI failed on trunk after a merge (here or on a paired machine)" },
   { kind: "lanes_overlap", enabled: true, description: "Two lanes change the same lines (whichever lands second will conflict)" },
 ];

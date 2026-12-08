@@ -1124,6 +1124,15 @@ export interface ChatApproval {
   /** A question's answers: question text -> answer (#157). */
   answers?: Record<string, string> | null;
 }
+/** A project and what waits for the owner in it (L119). */
+export interface ProjectWaiting {
+  /** Where its answers go: an opaque reference to the project. */
+  repo: string;
+  name: string;
+  approvals: ChatApproval[];
+  /** Why they couldn't be read. */
+  error?: string | null;
+}
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
 /** A background task the chat's live process started (#163), e.g. a dev
  * server. It stops when the process idles out (15 minutes) or closes. */
@@ -1650,9 +1659,11 @@ export const api = {
   decisionDismiss: (repo: string, id: number) => request<Decision>(repo, "chat_decision_dismiss", { id }),
   chatApprovals: (repo: string, all = false) =>
     request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
-  /** A person's answer to an approval (only on their click). */
-  chatAnswer: (repo: string, id: number, allow: boolean, always = false) =>
-    request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}) }),
+  /** What waits for the owner in every project (L119). Read only. */
+  generalWaiting: () => request<ProjectWaiting[]>(GENERAL_CHAT, "general_waiting"),
+  /** A person's answer to an approval (only on their click). `askedAt`: the `created_at` of the one they saw. */
+  chatAnswer: (repo: string, id: number, allow: boolean, always = false, askedAt?: number) =>
+    request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}), ...(askedAt ? { asked_at: askedAt } : {}) }),
   /** Run a shell command as the person (`!`, Run here; #147): repo root, or the lane's agent chat. Only on their action. */
   chatRun: (repo: string, command: string, lane: string | null = null) =>
     request<ShellCommand>(repo, "chat_run", { command, ...(lane ? { lane } : {}) }),
@@ -1675,8 +1686,8 @@ export const api = {
   deploySet: (repo: string, command: string | null) =>
     request<DeploySettings>(repo, "deploy", command === null ? { clear: true } : { set: command }),
   /** The owner's answers to a question (AskUserQuestion, #157), only on their Submit; null dismisses it. */
-  chatReply: (repo: string, id: number, answers: Record<string, string> | null) =>
-    request<ChatApproval>(repo, "chat_answer", answers ? { id, allow: true, answers } : { id, allow: false }),
+  chatReply: (repo: string, id: number, answers: Record<string, string> | null, askedAt?: number) =>
+    request<ChatApproval>(repo, "chat_answer", { id, ...(answers ? { allow: true, answers } : { allow: false }), ...(askedAt ? { asked_at: askedAt } : {}) }),
 
   // App-only UI state and agent setup (not repository actions, so no MCP tools).
   tourState: () => call<{ version: string; state: TourState | null }>("tour_state_get"),

@@ -18,6 +18,7 @@ use pons_core::notify::{
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::chat::{now_ms, waiting::Expiring};
 use crate::{Request, agent_list, dispatch};
 
 fn strings(value: &Value) -> Vec<String> {
@@ -171,6 +172,9 @@ pub struct NotifyWatcher {
     /// Red-trunk alerts already seen (`pons_core::trunk`); `None` until the
     /// first poll, which only records.
     seen_alerts: Option<BTreeSet<String>>,
+    /// Approvals already warned about (L119) and when they expire; `None`
+    /// until the first poll, which only records.
+    warned: Option<HashMap<(String, u64, i64), i64>>,
 }
 
 impl NotifyWatcher {
@@ -211,7 +215,20 @@ impl NotifyWatcher {
         }
         self.prev = seen;
         out.extend(self.new_alerts(&local));
+        let now = now_ms();
+        out.extend(self.new_warnings(now, crate::chat::waiting::expiring(now)));
         out
+    }
+
+    /// Approvals about to expire unanswered (L119), each told about once.
+    fn new_warnings(&mut self, now: i64, due: Vec<Expiring>) -> Vec<Notification> {
+        let first = self.warned.is_none();
+        let warned = self.warned.get_or_insert_default();
+        warned.retain(|_, expires_at| *expires_at > now);
+        due.into_iter()
+            .filter(|d| warned.insert(d.key.clone(), d.expires_at).is_none() && !first)
+            .map(|d| d.notification)
+            .collect()
     }
 
     /// Red-trunk alerts (#166) that reached the inbox since the last poll:
@@ -233,6 +250,7 @@ impl NotifyWatcher {
     pub fn reset(&mut self) {
         self.prev.clear();
         self.seen_alerts = None;
+        self.warned = None;
     }
 }
 
@@ -318,5 +336,31 @@ pub fn show_os(n: &Notification) -> Result<String, String> {
         } else {
             Err(format!("notify-send failed ({status})"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn due(id: u64) -> Expiring {
+        Expiring {
+            key: ("/r".into(), id, 0),
+            expires_at: 1000,
+            notification: notify::sample(NotifyKind::ChatApproval),
+        }
+    }
+
+    /// Once per approval; a watcher that just started doesn't know whether
+    /// it was told already, so it says nothing.
+    #[test]
+    fn an_expiring_approval_is_told_once() {
+        let mut w = NotifyWatcher::new();
+        assert!(w.new_warnings(1, vec![due(1)]).is_empty(), "only records");
+        assert!(w.new_warnings(2, vec![due(1)]).is_empty());
+        assert_eq!(w.new_warnings(3, vec![due(1), due(2)]).len(), 1);
+        // Out of sight for a poll (its chat couldn't be read), not new.
+        assert!(w.new_warnings(4, vec![]).is_empty());
+        assert!(w.new_warnings(5, vec![due(1), due(2)]).is_empty());
     }
 }

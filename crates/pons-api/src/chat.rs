@@ -65,6 +65,7 @@ pub mod events;
 pub mod general;
 pub mod live;
 pub mod shell;
+pub mod waiting;
 
 /// The orchestrator system prompt, appended to Claude Code's own.
 const PROMPT: &str = include_str!("chat_prompt.md");
@@ -672,7 +673,7 @@ pub struct ChatSendOptions {
     pub event: Option<String>,
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

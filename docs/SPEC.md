@@ -2459,6 +2459,45 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   A, B" chip per watch (instructions on hover) with Stop. In its event cards
   the watches' instructions fold under "Your instructions", and one it hasn't
   read yet says "Waiting for General" (in other chats, "Waiting for this chat").
+- **Every project's approvals (L119).** By the composer, so they can't scroll
+  away, and only when there are some: the pending approvals and questions of
+  every registered project's main chat and lane agents, and the general
+  chat's own, as the same cards as in the project, each with its project, its
+  lane, when it expires and a link to its chat or lane; soonest to expire
+  first. With several, each is a line and one is unfolded. The General row
+  says "N waiting". The same list (`WaitingList`) heads the
+  [Decisions](#decisions-l116) page; by the composer, General's own open
+  decisions stay under its "Decisions · N".
+  - *One source.* `general_waiting` (repo `@general`, `chat/waiting.rs`) →
+    `[{repo, name, approvals: [Approval], error?}]`, every registered project
+    from its `chat.json`, then General as `@general`; the app asks every 2 s for all of them. A project
+    that can't be read has an `error` and the others still show. `repo` is
+    an opaque reference. Local only (remote callers ask each repo, with
+    their role there). Each project is read and parsed once, without taking
+    its write lock; expired requests are filtered from that snapshot. The
+    project's own expiry path records their transcript outcomes. Slow polls
+    don't accumulate, and the app removes expired cards even while offline.
+  - *One way to answer.* A click sends the ordinary `chat_answer` to the
+    project in `repo`: no second approval path and no copied state, so
+    whichever place answers first settles both. Cards are told apart by
+    project, requester, lane, id and `created_at` (ids repeat between
+    projects), and the answer carries `asked_at`, so a late or second click
+    gets "already answered" or "expired" and never reaches another approval.
+    Transcript cards require a matching pending request (including its
+    contents and creation time); they never borrow a reused id's timestamp.
+    For 0.6 s after the list changes its buttons don't work, because the
+    next card may have moved under the pointer. The guard also covers
+    keyboard submission and settled cards in project transcripts.
+  - *Only the owner's click.* It's no MCP tool or CLI command, and nothing is
+    put in the general chat's conversation, queue or briefing. The general
+    agent stays refused everywhere: `pons_chat_answer` and `pons_chat_reply`
+    by its deny rules, the policy and `pons mcp`; `pons chat answer` and
+    `reply` in any run's environment, whatever actor it claims; its actor by
+    `chat_answer`. A message is never an approval.
+  - *Limits.* These checks cover Pons's own tools. As elsewhere, ponsd trusts
+    the local OS user, so they don't authenticate a program running as the
+    owner. The general agent's read tools (`pons_general_status`,
+    `pons_chat_approvals`) can show it what an approval is for.
 - **Setup page (L118).** On a computer that can't run the chat yet, the
   desktop's General page is a setup page instead (no composer), and the row's
   second line says "Set up". Steps: *Claude Code* (required: installed, then
@@ -2840,10 +2879,13 @@ ask, it calls that tool, which `pons mcp` serves only inside a run
   generic prompt, since the policy doesn't allow them.
 - **The chat can't approve itself.** Only `human:` actors can answer;
   `pons_chat_answer` is denied in the chat's settings, in the policy, and
-  refused by `pons mcp` inside any run; `pons_approve` stays denied.
+  refused by `pons mcp` inside any run, as are `pons chat answer` and `reply`
+  by the CLI (`approvals::in_run`); `pons_approve` stays denied.
 
 **API.** `chat_approvals {all?}` → `[Approval]` (pending, or all kept);
-`chat_answer {id, allow, always?, message?, by?}` → `Approval`;
+`chat_answer {id, allow, always?, message?, by?, asked_at?}` → `Approval`
+(refused once it's answered, expired or cancelled, saying which; `asked_at`,
+the `created_at` of the approval the person saw, refuses any other one);
 `chat_approval_request {category, tool, input, summary, requester, lane?,
 actor?, waiter_pid}` → `Approval` (for `pons mcp`; local only). `ChatStatus`
 adds `live` and `approvals` (pending). CLI: `pons chat approvals [--all]`,
@@ -2858,7 +2900,13 @@ recorded as `human:<principal>` whatever `by` says;
 **App.** An `approval_request` renders as a card ("The chat wants to …",
 or "Agent in <lane> …") with Allow (filled), Always allow (tool requests
 only) and Deny (text buttons) calling `chat_answer`; answered cards show the
-outcome and who answered. The working line says "Waiting for your approval"
+outcome and who answered. A pending one has in full what the summary cuts
+short (the command, the edit, the protected files or findings), including
+every request argument such as the full target path and `replace_all`.
+Commands always retain their significant whitespace. It shows, in its
+last 10 minutes, the time left. What an agent wrote shows literally and set
+apart from the card's own words, with invisible and text-reordering characters
+spelled out (`⟨U+202E⟩`). The working line says "Waiting for your approval"
 while one is pending. With a live process the composer says the chat sees a
 message at its next step, and Stop interrupts the turn.
 
@@ -3006,11 +3054,22 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   only when some are open, opens a compact panel: each question with its
   context, the options as buttons (the recommended one first and marked, with
   its reason), "Something else" and Dismiss. One click answers; the rest
-  stay. A "Decisions" row with the count under General, again only when some
-  are open, opens a page (route `{kind: "decisions"}`) of every open one
-  across General and the projects, with a link to each chat and the recently
-  decided ones folded; a project that can't be read is named and the others
-  still show. Nothing is added to the transcript but the sent message.
+  stay. A "Decisions" row under General opens the one page for everything
+  that waits on the owner (route `{kind: "decisions"}`): first the approvals
+  and waiting questions of General, every project and their lane agents,
+  which block work, soonest to expire first (the list General shows, see
+  [General chat](#general-chat-l112)); then every open decision across
+  General and the projects, with a link to each chat and the recently
+  decided ones folded. A project that can't be read is named and the others
+  still show. The row is there only when something is, and counts all of it:
+  "3" when it's only decisions, "2 of 5 waiting" in the accent colour when
+  two block work, "2 waiting" when all do. Nothing is added to the transcript
+  but the sent message.
+- **Approvals aren't decisions (L119).** They only share the page. An
+  approval or waiting question is never stored as a decision: it's answered
+  with its own card through `chat_answer`, can't be dismissed, marked or
+  withdrawn, and `pons_decisions` and `pons_decision_*` don't see, answer or
+  close it, even where its id is also a decision's.
 - **Phone.** The same panel above the composer in the chat screen, for
   devices that may send. There's no page across projects.
 
@@ -4103,7 +4162,7 @@ app:
 | `queue_failed` | the landing queue couldn't land a lane (with the reason) |
 | `task_status` | a task's status or step changed (done, failed, ready for its next step, landed; see [Tasks](#tasks-79)) |
 | `chat_reply` | a main-chat turn that ponsd ran ended (phone pushes only) |
-| `chat_approval` | the main chat or a lane agent asks to allow a tool (phone pushes only) |
+| `chat_approval` | the main chat or a lane agent asks to allow a tool or has a question (phone pushes only); once more, everywhere, 5 minutes before it expires unanswered (L119) |
 | `trunk_red` | CI failed on the remote trunk after a merge, seen here or sent by the paired host (see [Red trunk](#red-trunk-after-a-merge-166)) |
 | `lanes_overlap` | two open lanes start changing the same lines, so whichever lands second will conflict (see [Landing conflicts](#landing-conflicts-197)); reported once per pair, for the lane whose change caused it |
 
@@ -4150,6 +4209,13 @@ hasn't seen (its first poll only records). It can wake a main chat.
 The two chat kinds aren't derived by the watcher: ponsd raises them from
 its own chat events, so they only cover turns ponsd runs. They can't wake a
 main chat (`pons chat events` refuses them).
+
+The warning before an approval expires (L119) is a `chat_approval` too, but the
+watchers find it (`chat::waiting::expiring`, the general chat's included), so
+it's a desktop notification as well as a push. Each watcher tells each approval
+once, and one that's just started only records. The app doesn't hold it back
+after the person acted in that project, and a click opens the General chat. It
+never wakes a chat, and nothing is extended or answered.
 
 ### Phone pushes (#26)
 
@@ -4894,3 +4960,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-07 | Windows (#150), narrowed by the owner: Pons has to build on Windows, not run there. So no background service (the scheduled task couldn't start background commands, and fixing that isn't worth it), and the desktop app only has to compile: what it does through macOS programs is an error there. |
 | 2026-12-07 | Decisions (L116): kept in the chat's own `chat.json` rather than as approvals, because nothing waits for them and they outlive the turn and the session. An answer is the person's ordinary message, queued in the update that closes the decision, so it needs no new delivery path and can't be sent twice. Agents may mark one answered (people answer in prose too) but only against a person's later message; answering and dismissing are for people alone. Lane agents have none: the main chat is who talks to the owner. |
 | 2026-12-08 | General setup page (L118): Claude Code is the required step and Codex only an extra, though the issue says either, because chats run only on Claude Code. The page shows only on a definite "missing", since hiding a working chat is worse than showing a broken one; a computer where a chat has worked gets a notice instead. Agents' usual install folders are added to `ponsd`'s and the app's PATH rather than resolved at each start, so lane agents and everything else that runs a CLI find the same one, and what was found before still wins. |
+| 2026-12-08 | Every project's approvals in the General chat (L119): the cards are the projects' own and a click is the ordinary `chat_answer` to the project, so there's nothing to keep in sync and no new thing that can approve. One local request reads every project's `chat.json`, rather than extending `pons_general_status`, because that one is the general agent's tool and the details must not reach its conversation; so this read has no MCP tool or CLI command (agents already read approvals per project). An answer says when its approval was asked, since ids count per chat. The warning before expiry reuses the `chat_approval` switch instead of a new kind, and only warns: the 30 minutes stay. The owner then made the Decisions page the one place for everything that waits on them: it shows the same list above the decisions, and approvals and decisions stay separate underneath. |

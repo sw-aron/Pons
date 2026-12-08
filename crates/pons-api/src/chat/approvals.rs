@@ -165,6 +165,10 @@ pub struct ApprovalAnswer {
     /// one. Deny dismisses the question unanswered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<BTreeMap<String, String>>,
+    /// The `created_at` of the approval the person was shown (L119): the
+    /// answer is refused if `id` is another one by now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_at: Option<i64>,
 }
 
 impl Approval {
@@ -400,14 +404,21 @@ pub fn answer(root: &Path, answer: &ApprovalAnswer) -> Result<Approval, String> 
     let (approval, _) = update(root, |chat| {
         expire_stale(chat);
         let Some(current) = chat.state.approvals.iter().find(|a| a.id == answer.id) else {
-            return Err(format!("no approval {}", answer.id));
+            // Only the latest answered ones are kept.
+            return Err(if (1..=chat.state.last_approval).contains(&answer.id) {
+                format!("approval {} was already answered or expired", answer.id)
+            } else {
+                format!("no approval {}", answer.id)
+            });
         };
-        if current.status != ApprovalStatus::Pending {
+        if answer.asked_at.is_some_and(|at| at != current.created_at) {
             return Err(format!(
-                "approval {} is already {}",
-                answer.id,
-                status_word(current.status)
+                "approval {} was already answered or expired (this is another one)",
+                answer.id
             ));
+        }
+        if let Some(why) = settled(current) {
+            return Err(why);
         }
         let status = if answer.allow {
             ApprovalStatus::Allowed
@@ -507,14 +518,18 @@ pub fn cancel_lane(root: &Path, lane: &str, why: &str) {
     }
 }
 
-fn status_word(status: ApprovalStatus) -> &'static str {
-    match status {
-        ApprovalStatus::Pending => "pending",
-        ApprovalStatus::Allowed => "allowed",
-        ApprovalStatus::Denied => "denied",
-        ApprovalStatus::Expired => "expired",
-        ApprovalStatus::Cancelled => "cancelled",
-    }
+/// Why an approval can't be answered any more, for a late or second click.
+fn settled(a: &Approval) -> Option<String> {
+    let how = match (a.status, a.category == QUESTION) {
+        (ApprovalStatus::Pending, _) => return None,
+        (ApprovalStatus::Allowed, false) => "already answered: allowed",
+        (ApprovalStatus::Denied, false) => "already answered: denied",
+        (ApprovalStatus::Allowed, true) => "already answered",
+        (ApprovalStatus::Denied, true) => "already dismissed",
+        (ApprovalStatus::Expired, _) => "expired",
+        (ApprovalStatus::Cancelled, _) => "cancelled: it isn't waiting any more",
+    };
+    Some(format!("approval {} is {how}", a.id))
 }
 
 /// "Always allow" tools for the chat (`lane: None`) or a lane's agent.

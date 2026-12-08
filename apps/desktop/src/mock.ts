@@ -9,6 +9,7 @@ import type {
 } from "./api";
 
 import pkg from "../package.json";
+import { mockWaiting, mockWaitingAnswer } from "./mockWaiting";
 
 const now = Math.floor(Date.now() / 1000);
 
@@ -1020,6 +1021,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return s;
     }
     case "pons":
+      if (req.method === "general_waiting") return mockWaiting();
       if (String(req.method).startsWith("chat_")) return mockChat(String(req.method), p, String(args.repo));
       switch (req.method) {
         case "exit_status":
@@ -1246,7 +1248,7 @@ const notifySettings: NotifyKindSetting[] = [
   { kind: "queue_failed", enabled: true, description: "The landing queue couldn't land a lane" },
   { kind: "task_status", enabled: true, description: "A task's status changed (done, failed, ready for its next step, landed)" },
   { kind: "chat_reply", enabled: true, description: "The main chat replied (phone pushes)" },
-  { kind: "chat_approval", enabled: true, description: "The chat or an agent asks you to allow something (phone pushes)" },
+  { kind: "chat_approval", enabled: true, description: "The chat or an agent asks you to allow something (phone pushes), or that's about to expire" },
   { kind: "trunk_red", enabled: true, description: "CI failed on trunk after a merge (here or on a paired machine)" },
   { kind: "lanes_overlap", enabled: true, description: "Two lanes change the same lines (whichever lands second will conflict)" },
 ];
@@ -1747,6 +1749,8 @@ async function mockChat(method: string, p: Record<string, unknown>, repo: string
     case "chat_approvals":
       return mockQuestion.status === "pending" && chatMock.entries.some((e) => e.kind === "approval_request") ? [mockQuestion] : [];
     case "chat_answer": {
+      const elsewhere = mockWaitingAnswer(repo, p);
+      if (elsewhere) return elsewhere;
       const q = mockQuestion;
       if (p.id !== q.id || q.status !== "pending" || !chatMock.entries.some((e) => e.kind === "approval_request"))
         throw `no approval #${String(p.id)} is waiting`;

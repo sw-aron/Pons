@@ -6919,6 +6919,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             always,
             message,
         } => {
+            refuse_answer_in_runs()?;
             let allow = answer == "allow";
             let by = std::env::var("PONS_ACTOR")
                 .ok()
@@ -6933,6 +6934,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                         message,
                         by,
                         answers: None,
+                        asked_at: None,
                     },
                 },
             )
@@ -6978,6 +6980,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             dismiss,
             message,
         } => {
+            refuse_answer_in_runs()?;
             if !dismiss && picks.is_empty() {
                 anyhow::bail!("give an answer per question with --pick N=<answer>, or --dismiss");
             }
@@ -7001,6 +7004,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                         message,
                         by,
                         answers: (!dismiss).then_some(answers),
+                        asked_at: None,
                     },
                 },
             )
@@ -7213,6 +7217,16 @@ fn shell_state(cmd: &pons_api::chat::shell::ShellCommand) -> String {
             None => format!("command {} ended", cmd.id),
         }
     }
+}
+
+/// Only a person answers approvals and questions. The chats (the general
+/// chat included), agents and every command they start carry their run in
+/// the environment, whatever actor they claim and whichever repo they name.
+fn refuse_answer_in_runs() -> Result<()> {
+    if pons_api::chat::approvals::in_run() {
+        bail!("only a person can answer an approval, not a chat or an agent");
+    }
+    Ok(())
 }
 
 /// `pons chat decision ...` (L116).

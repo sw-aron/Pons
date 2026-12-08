@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { approvalDetail, decisionsCount, literal, matchesApproval, timeLeft, waitingItems as itemsAt } from './waitingRules.ts';
+
+const waitingItems = (projects, labels, answered) => itemsAt(projects, labels, answered, 0);
+
+const approval = (id, more = {}) => ({
+  id, category: 'tool', tool: 'Bash', input: {}, summary: '', requester: 'chat', lane: null,
+  created_at: 1000, expires_at: 2000, status: 'pending', ...more,
+});
+
+test('the same id in two projects, or asked again, is never the same approval', () => {
+  const projects = [
+    { repo: '/a', name: 'a', approvals: [approval(1), approval(1, { created_at: 5, expires_at: 1500 })] },
+    { repo: '/b', name: 'b', approvals: [approval(1), approval(1, { requester: 'agent', lane: 'x' })] },
+    { repo: '@machine:n1:/a', name: 'a', approvals: [approval(1)] },
+    { repo: '/broken', name: 'broken', approvals: [], error: 'its folder is missing' },
+  ];
+  const items = waitingItems(projects, new Map([['/b', 'b · work']]), new Set());
+  assert.equal(new Set(items.map((i) => i.key)).size, 5);
+  assert.equal(items[0].approval.created_at, 5, 'soonest to expire first');
+  assert.equal(items.find((i) => i.repo === '/b').project, 'b · work');
+  // Answering one hides only that one.
+  const left = waitingItems(projects, new Map(), new Set([items[0].key]));
+  assert.deepEqual(left.map((i) => i.key), items.slice(1).map((i) => i.key));
+  assert.equal(waitingItems([{ repo: '/a', name: 'a', approvals: [approval(1, { status: 'expired' })] }], new Map(), new Set()).length, 0);
+});
+
+test('the Decisions count covers everything, and says what blocks work', () => {
+  assert.equal(decisionsCount(0, 0), null);
+  assert.equal(decisionsCount(0, 3), '3');
+  assert.equal(decisionsCount(2, 0), '2 waiting');
+  assert.equal(decisionsCount(2, 3), '2 of 5 waiting');
+});
+
+test('the time left shows in the last ten minutes', () => {
+  const at = (ms) => timeLeft(ms, 0);
+  assert.equal(at(10 * 60_000 + 1), null);
+  assert.equal(at(10 * 60_000), '10 min left');
+  assert.equal(at(61_000), '2 min left');
+  assert.equal(at(59_000), 'Under a minute left');
+  assert.equal(at(0), 'Expiring');
+});
+
+test("an agent's text can't hide or reorder anything", () => {
+  assert.equal(literal('rm \u202Ecod.exe\u200B\u0007'), 'rm ⟨U+202E⟩cod.exe⟨U+200B⟩⟨U+0007⟩');
+  assert.equal(literal('a\r\n\tb <b>é 👩🏽‍💻</b>'), 'a\n\tb <b>é 👩🏽‍💻</b>');
+});
+
+test('the card has what the summary cut short', () => {
+  const detail = (tool, input, summary = '', category = 'tool') => approvalDetail({ category, tool, input, summary });
+  const text = (blocks) => blocks.map((b) => [b.label, ...b.lines.map((l) => l.sign + l.text)].join('|')).join(' ');
+  assert.match(text(detail('Bash', { command: 'ls', description: 'x' }, 'run `ls`')), /^Command\|ls With\|/);
+  const long = `echo ${'a'.repeat(300)}`;
+  assert.equal(text(detail('Bash', { command: long }, `run \`${long.slice(0, 200)}…\``)), `Command|${long}`);
+  assert.match(text(detail('Bash', { command: 'ls', dangerouslyDisableSandbox: true }, 'run `ls`')), /dangerouslyDisableSandbox/);
+  assert.match(text(detail('Edit', { file_path: '/x', old_string: 'a\nb', new_string: 'c' })), /^Change\|-a\|-b\|\+c Full request\|.*file_path/);
+  assert.match(text(detail('Write', { file_path: '/x', content: 'hi' })), /^New contents\|\+hi Full request\|.*file_path/);
+  assert.match(text(detail('pons_land', { lane: 'x', error: 'a.env:1 (token)' }, '', 'secrets')), /^Why it needs you\|a.env:1 \(token\) With\|.*lane/);
+  assert.match(text(detail('WebFetch', { url: 'https://x' })), /Details\|\{\|.*https:\/\/x/);
+  assert.equal(text(detail('AskUserQuestion', { questions: [] }, '', 'question')), '');
+  assert.equal(text(detail('X', null)), '');
+});
+
+test('significant whitespace and edit targets survive misleading summaries', () => {
+  const command = 'echo safe\nrm important';
+  const blocks = approvalDetail({ category: 'tool', tool: 'Bash', input: { command }, summary: `run \`${command}\`` });
+  assert.deepEqual(blocks[0].lines.map((l) => l.text), ['echo safe', 'rm important']);
+  const file_path = '/a/'.repeat(150) + 'credentials';
+  const input = { file_path, old_string: 'false', new_string: 'true', replace_all: true };
+  const edit = approvalDetail({ category: 'tool', tool: 'Edit', input, summary: 'edit /a/…' });
+  assert.deepEqual(JSON.parse(edit.at(-1).lines.map((l) => l.text).join('\n')), input);
+});
+
+test('stale transcript rows cannot borrow a new request timestamp, and expired lists clear offline', () => {
+  const a = approval(1);
+  const e = { ...a, kind: 'approval_request', seq: 1, ts: a.created_at + 1 };
+  assert.equal(matchesApproval(e, a), true);
+  assert.equal(matchesApproval(e, undefined), false);
+  assert.equal(matchesApproval(e, { ...a, created_at: e.ts + 1 }), false);
+  assert.equal(matchesApproval(e, { ...a, input: { command: 'another command' } }), false);
+  assert.equal(matchesApproval(e, { ...a, status: 'allowed' }), false);
+  assert.deepEqual(itemsAt([{ repo: '/a', name: 'a', approvals: [a] }], new Map(), new Set(), a.expires_at), []);
+});

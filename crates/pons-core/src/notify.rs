@@ -46,7 +46,8 @@ pub enum NotifyKind {
     /// only: the app shows the chat itself.
     ChatReply,
     /// The chat or a lane agent asks a person to allow something (#68).
-    /// Phone pushes only: the app shows the card in the chat.
+    /// A phone push, as the app shows the card in the chat; a few minutes
+    /// before it expires unanswered (L119), a notification everywhere.
     ChatApproval,
     /// CI failed on trunk after a merge (#166), on this machine or on a
     /// paired device that told this one (`pons_core::trunk`).
@@ -117,7 +118,7 @@ impl NotifyKind {
             }
             NotifyKind::ChatReply => "The main chat replied (phone pushes)",
             NotifyKind::ChatApproval => {
-                "The chat or an agent asks you to allow something (phone pushes)"
+                "The chat or an agent asks you to allow something (phone pushes), or that's about to expire"
             }
             NotifyKind::TrunkRed => {
                 "CI failed on trunk after a merge (here or on a paired machine)"

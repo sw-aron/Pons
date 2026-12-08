@@ -3,13 +3,18 @@
 // own words), which is sent to that chat as their message, or dismisses them.
 // Shown by the chat's composer (ChatDecisions) and, for every chat, on the
 // Decisions page. The questions are the agent's: always plain text.
+// The page and its sidebar row also have what blocks work, approvals and
+// waiting questions (L119): WaitingList's, answered its way, never decisions.
 
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useState } from "react";
 import { api, errorText, GENERAL_CHAT, type ChatStatus, type Decision } from "../api";
 import type { Go } from "../App";
-import { FoldIcon } from "../icons";
+import { DecisionIcon, FoldIcon } from "../icons";
 import { Empty, ErrorBox } from "../ui";
+import { justMoved, moved, useWaiting } from "../waiting";
+import { decisionsCount } from "../waitingRules";
 import { TopBar } from "./LaneView";
+import { WaitingList } from "./WaitingList";
 
 /** Told after a decision is answered or dismissed (`status`: answered). */
 type OnDone = (decision: Decision, status: ChatStatus | null) => void;
@@ -23,7 +28,7 @@ function DecisionItem({ repo, decision: d, onDone }: { repo: string; decision: D
   const [error, setError] = useState<string | null>(null);
   const [other, setOther] = useState("");
   const act = async (f: () => Promise<ChatStatus | null>) => {
-    if (Date.now() - lastDone < 500) return;
+    if (Date.now() - lastDone < 500 || justMoved()) return;
     setBusy(true);
     setError(null);
     try {
@@ -75,6 +80,8 @@ export function ChatDecisions({ repo, decisions, onDone }: { repo: string; decis
   const id = useId();
   const none = decisions.length === 0;
   useEffect(() => { if (none) setOpen(false); }, [none]);
+  // The General chat's waiting approvals are above this: it moves them.
+  useLayoutEffect(moved, [decisions.map((d) => d.id).join()]); // eslint-disable-line react-hooks/exhaustive-deps
   if (none) return null;
   return (
     <div className="decisions" onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>
@@ -136,9 +143,24 @@ export interface DecisionChat {
   name: string;
 }
 
+/** The sidebar's Decisions row: there only when something is open or waits. */
+export function DecisionsRow({ open, active, go }: { open: number; active: boolean; go: Go }) {
+  const waiting = useWaiting().items.length;
+  const count = decisionsCount(waiting, open);
+  if (!count) return null;
+  return (
+    <button className={`side-item repo-row decisions-row ${active ? "active" : ""}`} onClick={() => go({ kind: "decisions" })}
+      title={[waiting && `${waiting} blocking work until you answer`, open && `${open} open decision${open === 1 ? "" : "s"}`].filter(Boolean).join(", ")}>
+      <span className="side-icon faint"><DecisionIcon /></span>
+      <span className="grow">Decisions</span>
+      <span className={`meta ${waiting ? "waiting-mark" : ""}`}>{count}</span>
+    </button>
+  );
+}
+
 const OUTCOME: Record<string, string> = { dismissed: "Dismissed", withdrawn: "Withdrawn by the chat" };
 
-/** The Decisions page: every chat's open ones. */
+/** The Decisions page: what waits for the owner, then every chat's open decisions. */
 export function DecisionsPage({ chats, byChat, report, go }: {
   chats: DecisionChat[];
   byChat: DecisionsByChat;
@@ -146,16 +168,25 @@ export function DecisionsPage({ chats, byChat, report, go }: {
   go: Go;
 }) {
   const open = chats.filter((c) => byChat[c.repo]?.decisions.length);
-  const failed = chats.filter((c) => byChat[c.repo]?.error);
+  const waiting = useWaiting();
+  // Either poll can fail to read a project.
+  const failed = chats.flatMap((c) => {
+    const error = byChat[c.repo]?.error ?? waiting.failed.find((p) => p.repo === c.repo)?.error;
+    return error ? [{ ...c, error }] : [];
+  });
   const openChat = (repo: string) => go(repo === GENERAL_CHAT ? { kind: "general" } : { kind: "repo", repo, tab: "chat" });
   return (
     <>
-      <TopBar title="Decisions" tip="Questions your chats left for you. Nothing waits for them." />
+      <TopBar title="Decisions" tip="Everything that needs your answer" />
       <div className="content">
         <div className="page decisions-page">
-          {!open.length && (
+          <WaitingList go={go} page />
+          {waiting.items.length > 0 && open.length > 0 && (
+            <div className="decisions-rest small-text muted"><b>Decisions</b> · nothing waits for these</div>
+          )}
+          {!open.length && !waiting.items.length && (
             <Empty title="Nothing to decide">
-              <p>When a chat has a question it can work around, it shows up here.</p>
+              <p>Approvals and questions from your chats and agents show up here.</p>
             </Empty>
           )}
           {open.map((c) => (
@@ -173,7 +204,7 @@ export function DecisionsPage({ chats, byChat, report, go }: {
             </section>
           ))}
           {failed.length > 0 && (
-            <div className="faint small-text" title={failed.map((c) => `${c.name}: ${byChat[c.repo].error}`).join("\n")}>
+            <div className="faint small-text" title={failed.map((c) => `${c.name}: ${c.error}`).join("\n")}>
               Couldn't check {failed.map((c) => c.name).join(", ")}
             </div>
           )}

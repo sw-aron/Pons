@@ -1,12 +1,13 @@
 import { useEffect, useId, useState } from "react";
-import { ChatIcon, DecisionIcon, FoldIcon, PlusIcon } from "./icons";
+import { ChatIcon, FoldIcon, PlusIcon } from "./icons";
 import { api, GENERAL_CHAT, inTauri, type AgentQueue, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
 import { GeneralChat } from "./views/ChatTab";
 import { rememberGeneralChat, useGeneralSetup, useSetupChecks } from "./generalSetup";
-import { DecisionsPage, openCount, useDecisions, useReportDecisions, type ChatDecisionsState } from "./views/Decisions";
+import { DecisionsPage, DecisionsRow, openCount, useDecisions, useReportDecisions, type ChatDecisionsState } from "./views/Decisions";
+import { WaitingMark } from "./views/WaitingList";
 import { normalizeTab, RepoView, type RepoTab } from "./views/RepoView";
 import type { ActivitySection } from "./views/ActivityTab";
 import { AssetsView } from "./views/AssetsView";
@@ -109,14 +110,7 @@ export function App() {
         />
         <div className="side-scroll" data-tour="projects">
           <GeneralRow active={route?.kind === "general"} go={go} hidden={!!query.trim()} reportDecisions={decisions.report} />
-          {!query.trim() && undecided > 0 && (
-            <button className={`side-item repo-row decisions-row ${route?.kind === "decisions" ? "active" : ""}`}
-              title="Questions your chats left for you" onClick={() => go({ kind: "decisions" })}>
-              <span className="side-icon faint"><DecisionIcon /></span>
-              <span className="grow">Decisions</span>
-              <span className="meta">{undecided}</span>
-            </button>
-          )}
+          {!query.trim() && <DecisionsRow open={undecided} active={route?.kind === "decisions"} go={go} />}
           <div className="side-results">
           {sorted.map((repo, i) => (
             <RepoGroup
@@ -231,6 +225,7 @@ function GeneralRow({ active, go, hidden, reportDecisions }: {
             </span>
           )}
         </span>
+        <WaitingMark />
         {chat.data?.queued ? <span className="meta" title="Messages waiting for the general chat">{chat.data.queued} queued</span> : null}
         {chat.data?.running && <span className="dot pulse" title="The general chat is working" />}
       </button>
