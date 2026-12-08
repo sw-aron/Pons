@@ -22,6 +22,20 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.14",
+    date: "2026-12-08",
+    items: [
+      {
+        title: "Everything waiting on you, in one place",
+        text: "Approvals and questions from every project show in General and on the Decisions page, and you can answer them there.",
+      },
+      {
+        title: "Easier setup",
+        text: "On a new computer, General walks you through what it needs before you can chat.",
+      },
+    ],
+  },
+  {
     version: "0.2.13",
     date: "2026-12-07",
     items: [

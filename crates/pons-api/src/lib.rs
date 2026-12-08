@@ -15,6 +15,7 @@ mod agent_chat;
 pub mod agent_guard;
 mod agent_options;
 mod agent_queue;
+mod agent_setup;
 mod agents;
 mod ask;
 pub mod chat;
@@ -65,6 +66,7 @@ pub use agent_queue::{
     AgentQueue, AgentStartResult, QueuePause, QueuedAgent, agent_queue, agent_queue_items,
     agent_start_queued, agent_unqueue, existing_lane_scope, queued_item, resolve_queued,
 };
+pub use agent_setup::{AgentCli, AgentSetup, agent_setup, extend_process_path};
 pub use agents::{
     AgentLog, AgentRun, AgentStartOptions, Step, agent_list, agent_log, agent_start,
     agent_start_scoped, agent_start_with, agent_stop, render_log,
@@ -624,6 +626,11 @@ pub enum Request {
     /// main chat (running, queue, pending approvals, exit), running agents,
     /// and the watches.
     GeneralStatus,
+    /// What waits for the owner in every registered repo (L119, repo
+    /// `@general`): its chat's and lane agents' pending approvals and
+    /// questions, and the general chat's own, for the app's cards. Read only: answers are `ChatAnswer`s
+    /// to the repo itself. Host only: refused over remote.
+    GeneralWaiting,
     /// The general chat's watches.
     GeneralWatches,
     /// Start watching repos (names or paths) with the owner's instructions:
@@ -698,6 +705,7 @@ impl Request {
                 | Request::ChatDecisionAnswer { .. }
                 | Request::ChatDecisionDismiss { .. }
                 | Request::GeneralStatus
+                | Request::GeneralWaiting
                 | Request::GeneralWatches
                 | Request::GeneralWatch { .. }
                 | Request::GeneralUnwatch { .. }
@@ -913,6 +921,12 @@ pub fn execute_chat(
             json(&chat::decisions::dismiss(root, id, by.as_deref())?)
         }
         Request::GeneralStatus => json(&chat::general::overview(root)?),
+        Request::GeneralWaiting => {
+            if !chat::general::is_general(root) {
+                return Err("ask the general chat (repo \"@general\") what waits".into());
+            }
+            json(&chat::waiting::all()?)
+        }
         Request::GeneralWatches => json(&chat::general::list(root)?),
         Request::GeneralWatch {
             repos,
@@ -1026,6 +1040,7 @@ impl Request {
                 | Request::ChatRunOutput { .. }
                 | Request::ChatDecisions { .. }
                 | Request::GeneralStatus
+                | Request::GeneralWaiting
                 | Request::GeneralWatches
         )
     }
@@ -1170,6 +1185,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatDecisionAnswer { .. }
         | Request::ChatDecisionDismiss { .. }
         | Request::GeneralStatus
+        | Request::GeneralWaiting
         | Request::GeneralWatches
         | Request::GeneralWatch { .. }
         | Request::GeneralUnwatch { .. }

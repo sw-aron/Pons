@@ -138,55 +138,59 @@ fn codex_models() -> Vec<String> {
 /// Whether each subscription's CLI is installed and signed in. Runs `claude
 /// auth status` and `codex login status` (local only) unless `PONS_AGENT_DETECT=off`.
 pub fn detect() -> Vec<SubscriptionStatus> {
+    SUBSCRIPTIONS.iter().map(|name| detect_one(name)).collect()
+}
+
+/// Where a subscription's CLI is. Under the test guard (#111) a real one
+/// counts as not installed.
+pub(crate) fn find(name: &str) -> Option<PathBuf> {
+    which(name).filter(|p| crate::agent_guard::check(p.as_os_str(), None, None).is_ok())
+}
+
+/// [`detect`] for one subscription.
+pub(crate) fn detect_one(name: &str) -> SubscriptionStatus {
     let probe = std::env::var("PONS_AGENT_DETECT").map_or(true, |v| v != "off");
     let timeout = Duration::from_secs(5);
-    SUBSCRIPTIONS
-        .iter()
-        .map(|name| {
-            // Under the test guard (#111) a real CLI counts as not installed.
-            let path = which(name)
-                .filter(|p| crate::agent_guard::check(p.as_os_str(), None, None).is_ok());
-            let mut status = SubscriptionStatus {
-                name: (*name).to_owned(),
-                installed: path.is_some(),
-                path: path.as_ref().map(|p| p.display().to_string()),
-                ..Default::default()
-            };
-            let Some(path) = path.filter(|_| probe) else {
-                return status;
-            };
-            match *name {
-                "claude" => {
-                    if let Some((_, text)) = quick(&path, &["auth", "status"], timeout)
-                        && let Some(json) = text.find('{').and_then(|i| {
-                            serde_json::from_str::<serde_json::Value>(text[i..].trim()).ok()
-                        })
-                    {
-                        status.signed_in = json["loggedIn"].as_bool();
-                        status.auth = json["authMethod"].as_str().map(str::to_owned);
-                        status.plan = json["subscriptionType"].as_str().map(str::to_owned);
-                    }
-                }
-                _ => {
-                    if let Some((ok, text)) = quick(&path, &["login", "status"], timeout) {
-                        let signed = ok && text.contains("Logged in");
-                        status.signed_in = Some(signed);
-                        if signed {
-                            status.auth = Some(if text.contains("ChatGPT") {
-                                "ChatGPT".to_owned()
-                            } else if text.to_ascii_lowercase().contains("api key") {
-                                "API key".to_owned()
-                            } else {
-                                text.trim().to_owned()
-                            });
-                        }
-                    }
-                    status.detected_models = codex_models();
+    let path = find(name);
+    let mut status = SubscriptionStatus {
+        name: name.to_owned(),
+        installed: path.is_some(),
+        path: path.as_ref().map(|p| p.display().to_string()),
+        ..Default::default()
+    };
+    let Some(path) = path.filter(|_| probe) else {
+        return status;
+    };
+    match name {
+        "claude" => {
+            if let Some((_, text)) = quick(&path, &["auth", "status"], timeout)
+                && let Some(json) = text
+                    .find('{')
+                    .and_then(|i| serde_json::from_str::<serde_json::Value>(text[i..].trim()).ok())
+            {
+                status.signed_in = json["loggedIn"].as_bool();
+                status.auth = json["authMethod"].as_str().map(str::to_owned);
+                status.plan = json["subscriptionType"].as_str().map(str::to_owned);
+            }
+        }
+        _ => {
+            if let Some((ok, text)) = quick(&path, &["login", "status"], timeout) {
+                let signed = ok && text.contains("Logged in");
+                status.signed_in = Some(signed);
+                if signed {
+                    status.auth = Some(if text.contains("ChatGPT") {
+                        "ChatGPT".to_owned()
+                    } else if text.to_ascii_lowercase().contains("api key") {
+                        "API key".to_owned()
+                    } else {
+                        text.trim().to_owned()
+                    });
                 }
             }
-            status
-        })
-        .collect()
+            status.detected_models = codex_models();
+        }
+    }
+    status
 }
 
 /// Text in an agent's output that means it hit a usage or rate limit.

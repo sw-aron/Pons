@@ -1,0 +1,24 @@
+/* The general chat's setup page and notice (views/GeneralSetup.tsx). */
+.general-setup { max-width: 600px; margin: 0 auto; padding: 48px 24px; line-height: 1.5; }
+.general-setup h2 { margin: 0 0 4px; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+.general-setup > p { margin: 0 0 24px; color: var(--text-2); }
+.setup-steps { margin: 0; padding: 0; list-style: none; }
+.setup-step { display: flex; gap: 12px; padding: 16px 0; border-top: 1px solid var(--border); }
+.setup-step:first-child { border-top: 0; padding-top: 0; }
+.setup-mark {
+  flex: none; width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--border-strong);
+  display: grid; place-items: center; font-size: 11px; font-weight: 600; color: var(--text-2);
+}
+.setup-mark.done { border-color: var(--acc); background: var(--acc); color: var(--on-acc); }
+.setup-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.setup-title { display: flex; align-items: baseline; gap: 8px; font-weight: 600; }
+.setup-title .faint { font-weight: 400; }
+.setup-title + p { margin-top: -8px; }
+.setup-main p { margin-bottom: 0; color: var(--text-2); }
+.setup-main > p:not(.setup-title + p) { margin-top: 0; }
+.setup-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.setup-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 8px; padding-top: 16px; border-top: 1px solid var(--border); }
+/* The chat with what's missing above it. */
+.general-content { display: flex; flex-direction: column; overflow: hidden; }
+.general-content > .general-chat { flex: 1; min-height: 0; }
+.setup-notice { flex: none; margin: 12px 16px 0; }

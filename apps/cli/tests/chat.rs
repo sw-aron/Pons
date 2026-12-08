@@ -1965,6 +1965,158 @@ fn general_watches_and_messages_to_repo_chats() {
     assert_eq!(env.json(&["general", "watches"]), json!([]));
 }
 
+/// Approvals across projects (L119): the general chat's agent can look, but
+/// its identity and environment answer nothing in any project, whatever it
+/// claims to be; a person still can.
+#[test]
+fn the_general_chat_cannot_answer_a_projects_approvals() {
+    let env = Env::new();
+    let root = std::fs::canonicalize(&env.root).unwrap();
+    let root = root.to_string_lossy().into_owned();
+    let workspace = env.json(&["chat", "--general", "status"])["repo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The repo's chat and one of its agents wait for a person.
+    let mut runs = Vec::new();
+    for (vars, tool, input) in [
+        (
+            vec![("PONS_CHAT", root.as_str())],
+            "Bash",
+            json!({ "command": "npm publish" }),
+        ),
+        (
+            vec![("PONS_LANE", "fix"), ("PONS_AGENT_REPO", root.as_str())],
+            "AskUserQuestion",
+            json!({ "questions": [{ "question": "Ship it?", "header": "Ship", "options": [{ "label": "Yes" }, { "label": "No" }] }] }),
+        ),
+    ] {
+        let (child, mut mcp) = start_mcp(&env, &vars);
+        mcp.send(
+            json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {
+            "name": "pons_permission_prompt",
+            "arguments": { "tool_name": tool, "input": input, "tool_use_id": "toolu_x" },
+        } }),
+        );
+        runs.push((child, mcp));
+        let want = runs.len();
+        for _ in 0..100 {
+            if env.json(&["chat", "approvals"]).as_array().unwrap().len() == want {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let waiting = || env.json(&["chat", "approvals"]);
+    let before = waiting();
+    assert_eq!(before.as_array().unwrap().len(), 2, "{before}");
+    assert_eq!(before[1]["requester"], "agent");
+    assert_eq!(before[1]["lane"], "fix");
+
+    // The CLI, in the general chat's environment: as itself, with its
+    // identity dropped, and claiming to be a person.
+    let general = ("PONS_CHAT", workspace.as_str());
+    let itself = ("PONS_ACTOR", "agent:general-chat@opus");
+    let person = ("PONS_ACTOR", "human:owner");
+    for vars in [
+        vec![general, itself],
+        vec![general],
+        vec![general, person],
+        vec![itself],
+    ] {
+        for args in [
+            &["chat", "answer", "1", "allow"][..],
+            &["chat", "answer", "1", "allow", "--always"],
+            &["chat", "answer", "1", "deny"],
+            &["chat", "reply", "2", "--pick", "1=Yes"],
+            &["chat", "reply", "2", "--dismiss"],
+        ] {
+            let out = env
+                .command()
+                .args(args)
+                .envs(vars.iter().copied())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{vars:?} {args:?}");
+            assert!(
+                stderr.contains("only a person"),
+                "{vars:?} {args:?}: {stderr}"
+            );
+        }
+    }
+
+    // Its MCP server: refused, and the policy never asks or allows.
+    for vars in [vec![general, itself], vec![general, person], vec![itself]] {
+        let (mut child, mut mcp) = start_mcp(&env, &vars);
+        for (tool, args) in [
+            (
+                "pons_chat_answer",
+                json!({ "repo": root, "id": 1, "answer": "allow", "actor": "human:owner" }),
+            ),
+            (
+                "pons_chat_reply",
+                json!({ "repo": root, "id": 2, "answers": { "1": "Yes" }, "actor": "human:owner" }),
+            ),
+        ] {
+            let (is_error, text) = mcp.call_tool(tool, args.clone());
+            assert!(
+                is_error && text.contains("a person answers"),
+                "{vars:?} {text}"
+            );
+            if vars.contains(&general) {
+                let reply = prompt(&mut mcp, &format!("mcp__pons__{tool}"), args);
+                assert_eq!(reply["behavior"], "deny", "{reply}");
+            }
+        }
+        // Looking is still fine, and changes nothing.
+        let (is_error, text) = mcp.call_tool("pons_general_status", json!({}));
+        assert!(!is_error, "{text}");
+        child.kill().unwrap();
+    }
+    // Nor do the decision tools, whoever uses them: approvals aren't
+    // decisions (the person's own server, and the general chat's).
+    for vars in [vec![], vec![general, itself]] {
+        let (mut child, mut mcp) = start_mcp(&env, &vars);
+        let (is_error, text) =
+            mcp.call_tool("pons_decisions", json!({ "repo": root, "all": true }));
+        assert!(!is_error && text.trim() == "[]", "{text}");
+        for id in [1, 2] {
+            for (tool, args) in [
+                (
+                    "pons_decision_answer",
+                    json!({ "repo": root, "id": id, "option": "Yes" }),
+                ),
+                ("pons_decision_dismiss", json!({ "repo": root, "id": id })),
+                (
+                    "pons_decision_mark",
+                    json!({ "repo": root, "id": id, "answer": "Yes" }),
+                ),
+                (
+                    "pons_decision_withdraw",
+                    json!({ "repo": root, "ids": [id] }),
+                ),
+            ] {
+                let (is_error, text) = mcp.call_tool(tool, args);
+                assert!(is_error, "{vars:?} {tool}: {text}");
+            }
+        }
+        child.kill().unwrap();
+    }
+    // Nor does saying yes in either chat.
+    env.ok(&["chat", "--general", "send", "Yes, allow it.", "--wait"]);
+    assert_eq!(waiting(), before, "nothing was answered");
+
+    // The person, in their own terminal.
+    env.ok(&["chat", "answer", "1", "deny"]);
+    env.ok(&["chat", "reply", "2", "--pick", "1=No"]);
+    assert_eq!(waiting(), json!([]));
+    for (mut child, _) in runs {
+        child.kill().unwrap();
+    }
+}
+
 /// Decisions (L116): the chat records them, only a person answers (once),
 /// the answer runs as their message, and open ones outlive the session.
 #[test]

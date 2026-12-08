@@ -1,5 +1,6 @@
 //! Desktop notifications (agent finished, checks failed, lane ready,
-//! approval needed, landed, queue failed, trunk red).
+//! approval needed, landed, queue failed, trunk red, a chat's approval about
+//! to expire).
 //!
 //! A background task runs `pons_api::NotifyWatcher` every few seconds (Pons
 //! has no push channel: agents, checks and queue runs live in other
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use pons_core::notify::Notification;
+use pons_core::notify::{Notification, NotifyKind};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_notification::NotificationExt;
@@ -50,6 +51,10 @@ pub fn record_request(repo: &str, request: &pons_api::Request) {
 }
 
 fn quiet(n: &Notification) -> bool {
+    // An approval about to expire (L119) isn't anyone's doing.
+    if n.kind == NotifyKind::ChatApproval {
+        return false;
+    }
     let map = acted().lock().expect("acted poisoned");
     let recent = |key: &(String, Option<String>)| {
         map.get(key)
@@ -90,10 +95,19 @@ pub fn show<R: Runtime>(app: &AppHandle<R>, n: &Notification) -> Result<(), Stri
         }
         map.insert(
             id,
-            Target {
-                repo: n.repo.clone(),
-                lane: n.lane.clone(),
-                tab: (n.kind == pons_core::notify::NotifyKind::TrunkRed).then_some("activity"),
+            // The general chat has every project's approvals (L119).
+            if n.kind == NotifyKind::ChatApproval && !n.repo.is_empty() {
+                Target {
+                    repo: pons_api::chat::general::GENERAL_ID.into(),
+                    lane: None,
+                    tab: None,
+                }
+            } else {
+                Target {
+                    repo: n.repo.clone(),
+                    lane: n.lane.clone(),
+                    tab: (n.kind == NotifyKind::TrunkRed).then_some("activity"),
+                }
             },
         );
     }

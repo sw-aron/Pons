@@ -151,7 +151,11 @@ export function Composer(props: ComposerProps) {
     watch.observe(area.current);
     return () => watch.disconnect();
   }, []);
-  useEffect(() => { area.current?.focus(); }, []);
+  useEffect(() => {
+    // Setup can finish behind the first-run tour. Mounting its chat must
+    // not move typing or Enter out of the tour (or another modal).
+    if (!document.querySelector('[aria-modal="true"]')) area.current?.focus();
+  }, []);
 
   const model = choice.model ?? status?.model ?? defaults.model;
   const effort = choice.effort !== null ? choice.effort || null : status?.effort ?? defaults.effort;

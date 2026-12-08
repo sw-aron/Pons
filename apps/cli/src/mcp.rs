@@ -3075,10 +3075,11 @@ queued, session_id, archived, can_send). Use since (a seq) with wait_ms to wait 
         Self::reply(pons_api::agent_chat_log(&repo, &args.lane, args.since, args.limit, wait).await)
     }
 
-    /// Chat turns ($PONS_CHAT) and Pons lane agents ($PONS_LANE) run this
-    /// server; no run answers approvals (its own or anyone's).
+    /// Chat turns ($PONS_CHAT, the general chat's too) and Pons lane agents
+    /// ($PONS_LANE) run this server; no run answers approvals (its own or
+    /// anyone's).
     fn refuse_in_runs(tool: &str) -> Option<CallToolResult> {
-        pons_api::chat::approvals::RunContext::from_env(Path::new(".")).map(|_| {
+        pons_api::chat::approvals::in_run().then(|| {
             CallToolResult::error(vec![ContentBlock::text(format!(
                 "{tool} isn't available to the main chat or agents; a person answers approvals"
             ))])
@@ -3140,6 +3141,7 @@ refused for the main chat and agents."
                     message: args.message,
                     by,
                     answers: None,
+                    asked_at: None,
                 },
             },
         )
@@ -3180,6 +3182,7 @@ refused for the main chat and agents."
                     message: args.message,
                     by,
                     answers: if dismiss { None } else { args.answers },
+                    asked_at: None,
                 },
             },
         )

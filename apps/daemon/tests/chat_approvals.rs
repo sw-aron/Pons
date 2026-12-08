@@ -148,6 +148,25 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
     .await;
     assert_eq!(status, 403, "{body}");
 
+    // The app on this machine sees every project's at once (L119); over
+    // remote each repo is asked, with the caller's role there.
+    let general = Path::new("@general");
+    let all = client.call(general, Request::GeneralWaiting).await.unwrap();
+    assert_eq!(all[0]["repo"], root.to_string_lossy().as_ref());
+    assert_eq!(all[0]["approvals"], json!([tool]));
+    let (status, body) = rpc(&addr, &owner.token, general, "general_waiting", Value::Null).await;
+    assert_eq!(status, 403, "{body}");
+    // The general chat's agent answers nothing, on the socket either.
+    for params in [
+        json!({ "id": 1, "allow": true, "by": "agent:general-chat@opus" }),
+        json!({ "id": 1, "allow": false, "by": "agent:general-chat" }),
+    ] {
+        let request =
+            serde_json::from_value(json!({ "method": "chat_answer", "params": params })).unwrap();
+        let refused = client.call(&root, request).await.unwrap_err().to_string();
+        assert!(refused.contains("only a person"), "{refused}");
+    }
+
     // Anyone who can read sees it.
     let (status, body) = rpc(
         &addr,

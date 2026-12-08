@@ -856,6 +856,14 @@ impl Remote {
                 "approval requests come only from runs on the host",
             );
         }
+        // Every project's approvals at once (L119) are for the app on this
+        // machine; remote callers read each repo's, with their role there.
+        if matches!(envelope.request, Request::GeneralWaiting) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "what waits in every project is read on the host; ask each repo",
+            );
+        }
         // The general chat (L112) is the host's, not a repo's: it is
         // authorized with the caller's host-wide role.
         let general = match pons_api::general_chat_root(&envelope.repo, &envelope.request) {
