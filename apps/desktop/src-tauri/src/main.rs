@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cli_tools;
+mod machines;
 mod notifications;
 mod pairing;
 mod terminal;
@@ -953,6 +954,7 @@ fn main() {
             updates::start(app.handle());
             notifications::start(app.handle());
             cli_tools::start();
+            machines::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1054,6 +1056,10 @@ fn main() {
             cli_tools::cli_tools_uninstall,
             cli_tools::daemon_service_install,
             cli_tools::daemon_service_restart,
+            machines::machines,
+            machines::machine_pons,
+            machines::machine_op,
+            machines::machine_allow,
             remote_access_status,
             remote_access_set,
             tailscale_state,

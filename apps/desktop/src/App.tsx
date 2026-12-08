@@ -1,6 +1,8 @@
 import { useEffect, useId, useState } from "react";
 import { ChatIcon, FoldIcon, PlusIcon } from "./icons";
 import { api, GENERAL_CHAT, inTauri, type AgentQueue, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
+import { isRemote, machineRepo, parseRepo, repoFolder, repoPath } from "./machineRoute";
+import { listsProjects, repoMachine, useMachineAgents, useMachines, useRepoEvents, type RepoMachine } from "./machines";
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
@@ -44,6 +46,7 @@ function loadRoute(): Route | null {
   try {
     const saved = localStorage.getItem("pons.route");
     const route = saved ? (JSON.parse(saved) as Route) : null;
+    if (route && "repo" in route) parseRepo(route.repo);
     // A tab remembered from before #91 maps onto the new tabs.
     return route?.kind === "repo" ? { ...route, ...normalizeTab(route.tab) } : route;
   } catch {
@@ -54,6 +57,17 @@ function loadRoute(): Route | null {
 export function App() {
   const repos = usePoll(() => api.repos(), [], 15000);
   const agents = usePoll(() => api.agents(null), [], 4000);
+  // The owner's other computers (L117) and their projects, whose `path` says which one they're on.
+  const machines = useMachines();
+  const others = (machines ?? []).filter(listsProjects);
+  const elsewhere = others.map((m) => m.repos.map((r) => ({ ...r, path: machineRepo(m.id, r.path) })));
+  const machineAgents = useMachineAgents(others);
+  const agentsOf = (repo: string): AgentRun[] | null => {
+    const { machine } = parseRepo(repo);
+    const runs = machine ? machineAgents.byMachine[machine] : agents.data;
+    return runs ? runs.filter((a) => a.repo === repo) : null;
+  };
+  const reloadAgents = () => { void agents.reload(); machineAgents.reload(); };
   const daemon = usePoll(() => api.daemon(), [], 10000);
   const [route, setRoute] = useState<Route | null>(loadRoute);
   const collapsed = useCollapsed();
@@ -70,17 +84,37 @@ export function App() {
   // Start somewhere useful once repos load.
   useEffect(() => {
     if (!repos.data) return;
-    const known = (path: string) => repos.data!.some((r) => r.path === path);
+    const known = (repo: string) => {
+      const { machine, path } = parseRepo(repo);
+      if (!machine) return repos.data!.some((r) => r.path === path);
+      const m = others.find((x) => x.id === machine);
+      // Only a machine that's here to ask can say the project is gone.
+      return !!m && (m.state !== "connected" || m.repos.some((r) => r.path === path));
+    };
+    // Not decided until the other computers are listed, if it's about them.
+    if (!machines && (route ? "repo" in route && isRemote(route.repo) : !repos.data.length)) return;
     if (!route || ("repo" in route && !known(route.repo))) {
-      setRoute(repos.data.length ? { kind: "repo", repo: repos.data[0].path, tab: "chat" } : { kind: "add" });
+      const first = [...repos.data, ...elsewhere.flat()][0];
+      setRoute(first ? { kind: "repo", repo: first.path, tab: "chat" } : { kind: "add" });
     }
-  }, [repos.data]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [repos.data, machines]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const go = (r: Route) => setRoute(r);
   useNotificationClicks(go);
-  const labels = repoLabels(repos.data ?? []);
+  // Names are told apart per computer; its label does the rest.
+  const labels = new Map([repos.data ?? [], ...elsewhere].flatMap((list) => [...repoLabels(list)]));
   const order = useRepoOrder();
-  const sorted = sortByOrder(repos.data ?? [], (r) => r.path, order);
+  const sorted = sortByOrder([...(repos.data ?? []), ...elsewhere.flat()], (r) => r.path, order);
+  const hereName = machines?.find((m) => m.this)?.name ?? "This computer";
+  /** The computer a row is labeled with: another one, or this one when the same project is on both. */
+  const machineLabel = (repo: RepoEntry): string | null => {
+    const on = repoMachine(machines, repo.path);
+    if (on) return on.name;
+    const twin = elsewhere.flat().some((r) => (r.remote_url && repo.remote_url ? r.remote_url === repo.remote_url : r.name === repo.name));
+    return twin ? hereName : null;
+  };
+  /** A project's name where rows aren't labeled. */
+  const fullName = (repo: RepoEntry) => [labels.get(repo.path) ?? repo.name, machineLabel(repo)].filter(Boolean).join(" · ");
   const repoPaths = sorted.map((r) => r.path);
   const drag = useRepoDrag(repoPaths);
   const decisions = useDecisions();
@@ -125,8 +159,10 @@ export function App() {
               go={go}
               collapsed={collapsed}
               repos={repoPaths}
-              agents={(agents.data ?? []).filter((a) => a.repo === repo.path).sort((a, b) => b.started_at - a.started_at)}
-              agentsKnown={agents.data !== null && !agents.error}
+              machine={repoMachine(machines, repo.path)}
+              machineLabel={machineLabel(repo)}
+              agents={(agentsOf(repo.path) ?? []).sort((a, b) => b.started_at - a.started_at)}
+              agentsKnown={agentsOf(repo.path) !== null && (isRemote(repo.path) || !agents.error)}
               query={query.trim()}
               onRemoved={() => void repos.reload()}
               onChanged={() => void repos.reload()}
@@ -163,23 +199,23 @@ export function App() {
       <main className="main">
         {route?.kind === "lane" && (
           <LaneView key={`${route.repo}/${route.lane}`} repo={route.repo} lane={route.lane} go={go}
-            agent={(agents.data ?? []).find((a) => a.repo === route.repo && a.lane === route.lane) ?? null}
-            onAgentsChanged={agents.reload} />
+            agent={(agentsOf(route.repo) ?? []).find((a) => a.lane === route.lane) ?? null}
+            onAgentsChanged={reloadAgents} />
         )}
         {route?.kind === "new" && (
-          <NewLane key={`${route.repo}/${route.issue ?? ""}`} repo={route.repo} issue={route.issue} go={go} onAgentsChanged={agents.reload} />
+          <NewLane key={`${route.repo}/${route.issue ?? ""}`} repo={route.repo} issue={route.issue} go={go} onAgentsChanged={reloadAgents} />
         )}
         {route?.kind === "repo" && (
           <RepoView key={route.repo} repo={route.repo} tab={route.tab} section={route.section} focus={route.focus} go={go}
-            name={labels.get(route.repo) ?? route.repo}
+            name={labels.get(route.repo) ?? (isRemote(route.repo) ? repoFolder(route.repo) : route.repo)}
             repos={repoPaths}
-            agents={(agents.data ?? []).filter((a) => a.repo === route.repo)}
+            agents={agentsOf(route.repo) ?? []}
             onRemoved={() => { void repos.reload(); setRoute(null); }} />
         )}
         {route?.kind === "general" && <GeneralChat go={go} />}
         {route?.kind === "decisions" && (
           <DecisionsPage byChat={decisions.byChat} report={decisions.report} go={go}
-            chats={[{ repo: GENERAL_CHAT, name: "General" }, ...sorted.map((r) => ({ repo: r.path, name: labels.get(r.path) ?? r.name }))]} />
+            chats={[{ repo: GENERAL_CHAT, name: "General" }, ...sorted.map((r) => ({ repo: r.path, name: fullName(r) }))]} />
         )}
         {route?.kind === "assets" && <AssetsView section={route.section} at={route.at} />}
         {route?.kind === "settings" && (
@@ -236,6 +272,10 @@ function GeneralRow({ active, go, hidden, reportDecisions }: {
 function RepoGroup(props: {
   repo: RepoEntry;
   label: string;
+  /** The other computer it's on; null for this one. */
+  machine: RepoMachine | null;
+  /** The computer's name, when the row says it. */
+  machineLabel: string | null;
   route: Route | null;
   go: (r: Route) => void;
   collapsed: Record<string, boolean>;
@@ -257,7 +297,7 @@ function RepoGroup(props: {
   query: string;
   reportDecisions: (repo: string, state: ChatDecisionsState | null) => void;
 }) {
-  const { repo, label, route, go, first, query } = props;
+  const { repo, label, route, go, first, query, machine } = props;
   const toggle = () => collapse.toggle(repo.path);
   const [error, setError] = useState<string | null>(null);
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
@@ -281,7 +321,7 @@ function RepoGroup(props: {
     }
   };
   const pickAccount = async () => {
-    const [list, current] = await Promise.all([api.accounts(), api.repoAccount(repo.path)]);
+    const [list, current] = await Promise.all([api.accounts(repo.path), api.repoAccount(repo.path)]);
     return accountMenu({
       list,
       current,
@@ -328,12 +368,14 @@ function RepoGroup(props: {
     return { list, landingQueue, agentQueues };
   }, [repo.path], 4000);
   const chat = usePoll(() => api.chatStatus(repo.path), [repo.path], 5000);
+  // The rest, too, reloads by itself.
+  useRepoEvents(repo.path, (what) => { if (what === "chat") void chat.reload(); });
   useReportDecisions(repo.path, chat, props.reportDecisions);
   // The project row is the main chat (#81); it stays lit on the project's other tabs.
   const here = route?.kind === "repo" && route.repo === repo.path;
   const inTasks = taskLanes(tasks.data ?? []);
   const allOpen = (lanes.data?.list ?? []).filter((l: Lane) => l.status !== "abandoned" && !inTasks.has(l.name));
-  const repoHit = !query || matchesSearch(`${label} ${repo.name}`, query);
+  const repoHit = !query || matchesSearch(`${label} ${repo.name} ${props.machineLabel ?? ""}`, query);
   const taskQuery = repoHit ? "" : query;
   const open = repoHit ? allOpen : allOpen.filter((l) => matchesSearch(`${l.intent} ${l.name}`, query));
   const taskHit = repoHit || (tasks.data ?? []).some(function hit(t): boolean {
@@ -343,7 +385,8 @@ function RepoGroup(props: {
   const collapsed = !query && !!props.collapsed[repo.path];
   // The project's light: its main chat or any of its agents is working.
   const runningAgents = props.agents.filter((a) => a.running).length;
-  const working = [
+  // What an offline computer was doing is old news.
+  const working = machine?.away ? "" : [
     chat.data?.running && "The main chat is working",
     runningAgents > 0 && `${runningAgents} agent${runningAgents === 1 ? "" : "s"} running`,
   ].filter(Boolean).join(" · ");
@@ -373,16 +416,17 @@ function RepoGroup(props: {
     );
   };
   const inactiveCount = query ? 0 : inactive.tasks.size + open.filter((l) => inactive.lanes.has(l.name)).length;
-  const nothing = lanes.data && tasks.data && !query && open.length === 0 && tasks.data.length === 0;
+  const away = machine?.away ?? null;
+  const nothing = !away && lanes.data && tasks.data && !query && open.length === 0 && tasks.data.length === 0;
   return (
     <div style={{ marginBottom: 6 }} data-repo-path={repo.path}
-      className={`repo-group ${props.dragging ? "dragging" : ""} ${props.drop ? (props.drop.before ? "drop-before" : "drop-after") : ""}`}>
+      className={`repo-group ${away ? "away" : ""} ${props.dragging ? "dragging" : ""} ${props.drop ? (props.drop.before ? "drop-before" : "drop-after") : ""}`}>
       <button
         className={`side-item repo-row ${here ? "active" : ""}`}
         onPointerDown={props.onDragStart}
         data-tour={first ? "chat" : undefined}
         onClick={() => go({ kind: "repo", repo: repo.path, tab: "chat" })}
-        title={`${repo.path}\nOpens the project's main chat. Drag to reorder.`}
+        title={`${repoPath(repo.path)}${machine ? ` on ${machine.name}` : ""}\nOpens the project's main chat. Drag to reorder.`}
         onContextMenu={onRepoMenu}
       >
         <span className="fold-btn faint" title={collapsed ? "Expand" : "Collapse"} onClick={(e) => { e.stopPropagation(); toggle(); }}>
@@ -392,35 +436,41 @@ function RepoGroup(props: {
           {repo.name}
           <span className="faint" style={{ fontWeight: 400 }}>
             {label.slice(repo.name.length)}
-            {" · "}
-            <span title={repo.remote ? `${repo.remote}: ${repo.remote_url ?? ""}` : "No git remote: changes stay on this Mac"}>
+            {/* "remote" here is git's, so not by a computer's name. */}
+            {!machine && <>{" · "}<span title={repo.remote ? `${repo.remote}: ${repo.remote_url ?? ""}` : "No git remote: changes stay on this Mac"}>
               {repo.remote ? "remote" : "local"}
-            </span>
+            </span></>}
           </span>
         </span>
-        {exitLabel(chat.data?.exit) ? (
+        {props.machineLabel && (
+          <span className="meta machine-label" title={machine ? `This project is on ${machine.name}` : "This project is on this computer"}>
+            {props.machineLabel}
+          </span>
+        )}
+        {away && <span className="meta">{away}</span>}
+        {!away && exitLabel(chat.data?.exit) ? (
           <span className="meta" title={chat.data?.exit?.summary ?? "Queued exit (#129): finishes or pauses when running work is done"}>
             {exitLabel(chat.data?.exit)}
           </span>
         ) : null}
-        {chat.data?.queued ? <span className="meta" title="Messages waiting for the main chat">{chat.data.queued} queued</span> : null}
+        {!away && chat.data?.queued ? <span className="meta" title="Messages waiting for the main chat">{chat.data.queued} queued</span> : null}
         {working && <span className="dot pulse" title={working} />}
-        <span
+        {!away && <span
           className="icon-btn"
           title="New lane"
           data-tour={first ? "new-lane" : undefined}
           onClick={(e) => { e.stopPropagation(); go({ kind: "new", repo: repo.path }); }}
         >
           <PlusIcon />
-        </span>
+        </span>}
       </button>
       {error && (
         <div className="side-sub faint ellipsis" title={error} onClick={() => setError(null)}>{error}</div>
       )}
       {!collapsed && (
         <div data-tour={first ? "lanes" : undefined}>
-          {lanes.error && <div className="side-sub faint ellipsis" title={lanes.error}>Can't open: {lanes.error}</div>}
-          {tasks.error && <div className="side-sub faint ellipsis" title={tasks.error}>Tasks: {tasks.error}</div>}
+          {!away && lanes.error && <div className="side-sub faint ellipsis" title={lanes.error}>Can't open: {lanes.error}</div>}
+          {!away && tasks.error && <div className="side-sub faint ellipsis" title={tasks.error}>Tasks: {tasks.error}</div>}
           {rows(false)}
           {inactiveCount > 0 && (
             <>

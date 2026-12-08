@@ -583,6 +583,7 @@ mod tests {
             hash: String::new(),
             created_at: 0,
             purpose: None,
+            node: None,
         }
     }
 

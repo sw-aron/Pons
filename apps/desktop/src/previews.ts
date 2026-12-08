@@ -4,6 +4,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { inTauri } from "./api";
+import { routeCommand } from "./machineRoute";
 
 export interface Preview {
   repo: string;
@@ -41,7 +42,9 @@ export interface PreviewLog extends Preview {
   truncated: boolean;
 }
 
-function call<T>(command: string, args: Record<string, unknown>): Promise<T> {
+async function call<T>(command: string, args: Record<string, unknown>): Promise<T> {
+  // Previews are this computer's: routeCommand refuses another machine's project.
+  if (routeCommand(command, args)) throw new Error("Previews only run on this computer.");
   if (!inTauri) return previewMock(command, args) as Promise<T>;
   return invoke<T>(command, args);
 }

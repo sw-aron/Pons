@@ -258,6 +258,7 @@ fn agent_workflow_over_mcp() {
             "pons_library_remove",
             "pons_library_show",
             "pons_log",
+            "pons_machines",
             "pons_note",
             "pons_notify_list",
             "pons_notify_set",
@@ -333,6 +334,10 @@ fn agent_workflow_over_mcp() {
     // Machines are the owner's: agents can list them but not add, route or pair.
     let (is_error, text) = mcp.call_tool("pons_devices", json!({}));
     assert!(!is_error, "{text}");
+    let (is_error, text) = mcp.call_tool("pons_machines", json!({}));
+    assert!(!is_error, "{text}");
+    let machines: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(machines[0]["this"], true, "{text}");
     for (tool, args) in [
         ("pons_device_add_ssh", json!({ "target": "me@laptop" })),
         (

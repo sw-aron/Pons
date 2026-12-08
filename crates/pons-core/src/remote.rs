@@ -88,8 +88,14 @@ pub struct TokenRecord {
     /// device (#134); accepted only on the `/v1/device/*` endpoints.
     /// [`PURPOSE_PHONE`]: made by the app's "Pair a phone" (#146), so the
     /// Paired devices list can say it's a phone.
+    /// [`PURPOSE_PEER`]: another of the owner's machines, let in because
+    /// Tailscale says it's theirs (L117); only good together with `node`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
+    /// A peer token's machine, by Tailscale stable node ID. The token works
+    /// only from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 /// The purpose of the token a paired host uses to run checks on this
@@ -100,7 +106,16 @@ pub const PURPOSE_DEVICE_RUNNER: &str = "device-runner";
 /// nothing about what the token may do; it only labels the device.
 pub const PURPOSE_PHONE: &str = "phone";
 
+/// The purpose of the token another of the owner's machines gets by itself
+/// (L117, see `crate::peers`).
+pub const PURPOSE_PEER: &str = "peer";
+
 impl TokenRecord {
+    /// Whether this is another of the owner's machines (L117).
+    pub fn is_peer(&self) -> bool {
+        self.purpose.as_deref() == Some(PURPOSE_PEER)
+    }
+
     /// Whether this token only lets a paired host run work here.
     pub fn is_device_runner(&self) -> bool {
         self.purpose.as_deref() == Some(PURPOSE_DEVICE_RUNNER)
@@ -174,6 +189,10 @@ pub struct RemoteConfig {
     /// loopback). See `crate::tailscale`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tailscale: bool,
+    /// The owner turned remote access off. Without this file they never
+    /// chose, and ponsd turns it on when Tailscale is running (L117).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
     /// Port for Tailscale mode (default 7878).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
@@ -269,6 +288,38 @@ pub fn read_config() -> Result<RemoteConfig, RemoteError> {
     read_toml(&config_path())
 }
 
+/// Whether the owner has ever set up remote access, Off included. Any
+/// remote.toml counts: turning it off has always written one.
+pub fn is_configured() -> bool {
+    // Unreadable counts too: better not to guess.
+    !matches!(config_path().symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Turn remote access on in Tailscale mode if the owner never chose. Says
+/// whether it did.
+pub fn configure_tailscale_by_default() -> Result<bool, RemoteError> {
+    if is_configured() {
+        return Ok(false);
+    }
+    let path = config_path();
+    let tmp = path.with_extension(format!("toml.default.{}", std::process::id()));
+    let text = "# Turned on by Pons because Tailscale is running and this wasn't set up yet.\n\
+        # To turn it off: pons daemon serve-remote --off\n\
+        tailscale = true\n";
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(io(format!("creating {}", dir.display())))?;
+    }
+    pons_platform::private::write(&tmp, text).map_err(io(format!("writing {}", tmp.display())))?;
+    // A link, not a rename: it fails if the owner chose in the meantime.
+    let linked = std::fs::hard_link(&tmp, &path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(io(format!("writing {}", path.display()))(e)),
+    }
+}
+
 pub fn write_config(config: &RemoteConfig) -> Result<(), RemoteError> {
     let text = toml::to_string(config).expect("remote config serializes");
     write_private(&config_path(), &text)
@@ -277,6 +328,38 @@ pub fn write_config(config: &RemoteConfig) -> Result<(), RemoteError> {
 /// Every stored token, oldest first.
 pub fn list_tokens() -> Result<Vec<TokenRecord>, RemoteError> {
     Ok(read_toml::<TokenFile>(&tokens_path())?.tokens)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Hold a file in Pons's home locked, across processes, until it's dropped.
+pub(crate) fn lock_file(name: &str) -> Result<std::fs::File, RemoteError> {
+    let path = pons_home().join(name);
+    let failed = |e| io(format!("locking {}", path.display()))(e);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(failed)?;
+    }
+    // Always empty, so it needn't be private.
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(failed)?;
+    file.lock().map_err(failed)?;
+    Ok(file)
+}
+
+/// Held around every change to the token file. Machines are let in by
+/// themselves (L117), so ponsd may write it while the owner revokes a token;
+/// without this the revoked one could come back.
+fn lock_tokens() -> Result<std::fs::File, RemoteError> {
+    lock_file("remote-tokens.lock")
 }
 
 fn write_tokens(tokens: Vec<TokenRecord>) -> Result<(), RemoteError> {
@@ -335,6 +418,7 @@ pub fn create_token_with(
     purpose: Option<&str>,
 ) -> Result<CreatedToken, RemoteError> {
     validate_name(name)?;
+    let _lock = lock_tokens()?;
     let mut tokens = list_tokens()?;
     let id = loop {
         let id = hex(&random_bytes(4)?);
@@ -348,11 +432,9 @@ pub fn create_token_with(
         name: name.to_owned(),
         scope,
         hash: hash_token(&token),
-        created_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0),
+        created_at: now(),
         purpose: purpose.map(str::to_owned),
+        node: None,
     };
     tokens.push(record.clone());
     write_tokens(tokens)?;
@@ -373,6 +455,7 @@ pub fn import_token(name: &str, scope: Scope, token: &str) -> Result<TokenRecord
             "a token is {TOKEN_PREFIX} followed by 64 hex digits (make one with: echo {TOKEN_PREFIX}$(openssl rand -hex 32))"
         )));
     }
+    let _lock = lock_tokens()?;
     let mut tokens = list_tokens()?;
     tokens.retain(|t| t.name != name);
     let id = loop {
@@ -386,15 +469,68 @@ pub fn import_token(name: &str, scope: Scope, token: &str) -> Result<TokenRecord
         name: name.to_owned(),
         scope,
         hash: hash_token(token),
-        created_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0),
+        created_at: now(),
         purpose: None,
+        node: None,
     };
     tokens.push(record.clone());
     write_tokens(tokens)?;
     Ok(record)
+}
+
+/// The token of one of the owner's machines (L117), made new: the caller
+/// gets a fresh secret and any earlier one stops working. A machine let in
+/// before keeps its id, name and scope, which the owner may have changed.
+pub fn create_peer_token(node: &str, name: &str) -> Result<CreatedToken, RemoteError> {
+    if !crate::tailscale::valid_node_id(node) {
+        return Err(RemoteError::Invalid(format!("{node:?} isn't a machine ID")));
+    }
+    let _lock = lock_tokens()?;
+    let mut tokens = list_tokens()?;
+    let token = format!("{TOKEN_PREFIX}{}", hex(&random_bytes(32)?));
+    if let Some(known) = tokens
+        .iter_mut()
+        .find(|t| t.is_peer() && t.node.as_deref() == Some(node))
+    {
+        known.hash = hash_token(&token);
+        let record = known.clone();
+        write_tokens(tokens)?;
+        return Ok(CreatedToken { record, token });
+    }
+    let base: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(56)
+        .collect();
+    let base = if base.is_empty() {
+        "machine".to_owned()
+    } else {
+        base
+    };
+    // The name is the machine's principal, so it must be its own.
+    let name = std::iter::once(base.clone())
+        .chain((2..).map(|n| format!("{base}-{n}")))
+        .find(|n| !tokens.iter().any(|t| t.name == *n))
+        .expect("an unused name");
+    validate_name(&name)?;
+    let id = loop {
+        let id = hex(&random_bytes(4)?);
+        if !tokens.iter().any(|t| t.id == id) {
+            break id;
+        }
+    };
+    let record = TokenRecord {
+        id,
+        name,
+        scope: Scope::Admin,
+        hash: hash_token(&token),
+        created_at: now(),
+        purpose: Some(PURPOSE_PEER.to_owned()),
+        node: Some(node.to_owned()),
+    };
+    tokens.push(record.clone());
+    write_tokens(tokens)?;
+    Ok(CreatedToken { record, token })
 }
 
 /// The index of the token with this id, or the only one with this name.
@@ -427,11 +563,19 @@ pub fn find_token_by_id(id_or_name: &str) -> Result<TokenRecord, RemoteError> {
 }
 
 /// Revoke by id (or by name, when exactly one token has it). Returns the
-/// revoked record. Its "last seen" entry goes too.
+/// revoked record. Its "last seen" entry goes too. One of the owner's
+/// machines (L117) would otherwise come straight back, so it stays out until
+/// the owner allows it again (`crate::peers::allow`).
 pub fn revoke_token(id_or_name: &str) -> Result<TokenRecord, RemoteError> {
+    let _lock = lock_tokens()?;
     let mut tokens = list_tokens()?;
     let index = token_index(&tokens, id_or_name)?;
     let record = tokens.remove(index);
+    if record.is_peer()
+        && let Some(node) = &record.node
+    {
+        crate::peers::mark_removed(node, &record.name)?;
+    }
     write_tokens(tokens)?;
     let _ = forget_seen(&record.id);
     Ok(record)
@@ -444,6 +588,7 @@ pub fn revoke_token(id_or_name: &str) -> Result<TokenRecord, RemoteError> {
 pub fn rename_token(id_or_name: &str, new_name: &str) -> Result<TokenRecord, RemoteError> {
     let new_name = new_name.trim();
     validate_name(new_name)?;
+    let _lock = lock_tokens()?;
     let mut tokens = list_tokens()?;
     let index = token_index(&tokens, id_or_name)?;
     let old_name = tokens[index].name.clone();
@@ -474,6 +619,7 @@ pub fn rename_token(id_or_name: &str, new_name: &str) -> Result<TokenRecord, Rem
 /// Change a token's scope (#146): the upper bound on what it may do.
 /// Takes effect on its next request.
 pub fn set_token_scope(id_or_name: &str, scope: Scope) -> Result<TokenRecord, RemoteError> {
+    let _lock = lock_tokens()?;
     let mut tokens = list_tokens()?;
     let index = token_index(&tokens, id_or_name)?;
     tokens[index].scope = scope;
@@ -577,6 +723,7 @@ mod tests {
             hash: hash_token(token),
             created_at: 0,
             purpose: None,
+            node: None,
         };
         assert_eq!(record.hash.len(), 64);
         assert_ne!(record.hash, token);
@@ -619,6 +766,7 @@ mod tests {
                 hash: hash_token("x"),
                 created_at: 1,
                 purpose: None,
+                node: None,
             }],
         };
         let text = toml::to_string(&file).unwrap();

@@ -10,6 +10,7 @@ import type {
 
 import pkg from "../package.json";
 import { mockWaiting, mockWaitingAnswer } from "./mockWaiting";
+import { mockMachines } from "./mockMachines";
 
 const now = Math.floor(Date.now() / 1000);
 
@@ -630,6 +631,12 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
   const req = (args.request ?? {}) as { method?: string; params?: Record<string, unknown> };
   const p = req.params ?? {};
   switch (command) {
+    // ?machines=two: the owner's other computers (mockMachines.ts).
+    case "machines":
+    case "machine_pons":
+    case "machine_op":
+    case "machine_allow":
+      return mockMachines(command, args, mock);
     case "tour_state_get":
       return { version: pkg.version, state: readTours() };
     case "open_in_terminal":

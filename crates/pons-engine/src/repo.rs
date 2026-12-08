@@ -1314,6 +1314,10 @@ impl PonsRepo {
 /// Find the root of the Pons repo containing `start` (the repo root, a
 /// directory below it, or a lane) without opening it.
 pub fn find_root(start: &Path) -> Result<PathBuf> {
+    // Relative to some directory it would be a legal path.
+    if pons_core::peers::refuse_remote_repo(start).is_err() {
+        return Err(Error::NotARepo(start.to_owned()));
+    }
     let start = dunce_canonicalize(start)?;
     for dir in start.ancestors() {
         if dir.join(PONS_DIR).join("config.toml").is_file() {

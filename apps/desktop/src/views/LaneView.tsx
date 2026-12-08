@@ -11,6 +11,8 @@ import { Checkpoints, findingKey, NoteCard, RulesPanel, ScopeChip, SecretFinding
 import { ChatPanel, COST_NOTE, type ChatSource } from "./ChatPanel";
 import { PreviewPanel } from "./PreviewPanel";
 import { openContextMenu } from "../contextMenu";
+import { repoFolder } from "../machineRoute";
+import { AwayLine, MachineChip, useRepoMachine } from "../machines";
 import { confirmRemoveLane, laneMenu } from "../menus";
 
 export function LaneView(props: {
@@ -32,7 +34,8 @@ export function LaneView(props: {
   const queue = usePoll(() => api.queue(repo), [repo], 10000);
 
   const r = review.data;
-  const repoName = repo.split("/").pop();
+  const repoName = repoFolder(repo);
+  const machine = useRepoMachine(repo);
 
   const after = async () => {
     await review.reload();
@@ -108,7 +111,7 @@ export function LaneView(props: {
     action.run("queue", async () => {
       await api.queueAdd(repo, [lane]);
       await queue.reload();
-      setNotice("Added to the landing queue. Run it from the project's Activity tab.");
+      setNotice(machine ? `Added to the landing queue. Run it on ${machine.name}.` : "Added to the landing queue. Run it from the project's Activity tab.");
     });
   const doRemove = async () => {
     if (!(await confirmRemoveLane(lane))) return;
@@ -127,15 +130,16 @@ export function LaneView(props: {
   if (review.error && !r) {
     return (
       <>
-        <TopBar title={lane} crumb={repoName} />
-        <div className="page"><ErrorBox error={review.error} /></div>
+        <TopBar title={lane} crumb={repoName}><MachineChip machine={machine} /></TopBar>
+        <AwayLine machine={machine} className="bar" />
+        {!machine?.away && <div className="page"><ErrorBox error={review.error} /></div>}
       </>
     );
   }
   if (!r) {
     return (
       <>
-        <TopBar title={lane} crumb={repoName} />
+        <TopBar title={lane} crumb={repoName}><MachineChip machine={machine} /></TopBar>
         <Empty title=""><Spinner /></Empty>
       </>
     );
@@ -147,11 +151,11 @@ export function LaneView(props: {
   const queued = (queue.data ?? []).find((q) => q.lane === lane);
   // Why the land buttons are greyed out, in words (not while busy: that's temporary).
   const landBlocked: ReactNode = empty ? (
-    <>Nothing to land yet: edit files in this lane (right-click it to show it in Finder) or have an agent work in it.</>
+    <>Nothing to land yet: edit files in this lane {machine ? `on ${machine.name}` : "(right-click it to show it in Finder)"} or have an agent work in it.</>
   ) : r.has_conflict ? (
-    <>Can't land with conflicts: resolve them in the lane's files (right-click the lane to show them in Finder), then land.</>
+    <>Can't land with conflicts: resolve them in the lane's files {machine ? `on ${machine.name}` : "(right-click the lane to show them in Finder)"}, then land.</>
   ) : null;
-  const queueBlocked = !landBlocked && queued?.status === "queued" ? "Already in the landing queue: run it from the project's Activity tab." : null;
+  const queueBlocked = !landBlocked && queued?.status === "queued" ? machine ? `Already in the landing queue: run it on ${machine.name}.` : "Already in the landing queue: run it from the project's Activity tab." : null;
   const panelBlocker = (b: string) =>
     (b.startsWith("out of scope") && (r.out_of_scope ?? []).length > 0) ||
     (b.startsWith("needs human approval") && (r.protected_files ?? []).length > 0) ||
@@ -161,9 +165,11 @@ export function LaneView(props: {
   return (
     <>
       <TopBar title={lane} crumb={repoName} tip={r.path}
-        onContextMenu={(e) => openContextMenu(e, laneMenu({ path: r.path, remove: () => void doRemove() }))}>
-        <button className="btn ghost small" onClick={() => void doRemove()} disabled={!!busy}>Remove</button>
+        onContextMenu={(e) => openContextMenu(e, laneMenu({ repo, path: r.path, remove: () => void doRemove() }))}>
+        <MachineChip machine={machine} />
+        <button className="btn ghost small" onClick={() => void doRemove()} disabled={!!busy || !!machine?.away}>Remove</button>
       </TopBar>
+      <AwayLine machine={machine} className="bar" />
       <div className="content">
         <div className="page">
           {editing === null ? (
@@ -223,7 +229,7 @@ export function LaneView(props: {
               <b>This lane has no changes yet.</b>
               <div className="muted small-text" style={{ marginTop: 4 }}>
                 {agent?.running ? "The agent is working; its edits show up here. Or edit" : "It's an isolated copy of the repo. Next: edit"} files in it (at{" "}
-                <span className="mono selectable">{r.path}</span>; right-click the lane to show it in Finder), or point an agent at it with the Pons MCP tools.
+                <span className="mono selectable">{r.path}</span>{machine ? ` on ${machine.name}` : "; right-click the lane to show it in Finder"}), or point an agent at it with the Pons MCP tools.
                 Pons picks up the edits on its own; then test and land here.
               </div>
             </div>
@@ -249,7 +255,7 @@ export function LaneView(props: {
               {busy === "sync" && <Spinner />} Sync with trunk
             </button>
             <button className="btn" disabled={!!busy || !canLand || queued?.status === "queued"} onClick={() => void doQueue()}
-              title={queueBlocked ?? (landBlocked ? "Nothing to queue until the lane can land" : "Land it in order with other lanes, from the project's Activity tab")}>
+              title={queueBlocked ?? (landBlocked ? "Nothing to queue until the lane can land" : machine ? `Land it in order with other lanes, on ${machine.name}` : "Land it in order with other lanes, from the project's Activity tab")}>
               {busy === "queue" && <Spinner />} {queued?.status === "failed" ? "Retry in queue" : queued ? "In queue" : "Add to queue"}
             </button>
           </div>
@@ -344,7 +350,7 @@ export function LaneView(props: {
 
 function AgentPanel({ repo, run, onChanged }: { repo: string; run: AgentRun; onChanged: () => void }) {
   const [open, setOpen] = useState(run.running);
-  const log = usePoll(() => api.agentLog(repo, run.lane), [repo, run.lane, open], open && run.running ? 2000 : 0);
+  const log = usePoll(() => api.agentLog(repo, run.lane), [repo, run.lane, open], open && run.running ? 2000 : 0, 5000);
   const action = useAction();
   const state = run.running ? "working" : run.exit_code === 0 ? "finished" : run.exit_code === null ? "stopped" : `exited with ${run.exit_code}`;
   return (

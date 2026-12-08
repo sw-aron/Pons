@@ -5,6 +5,8 @@
 import { useState } from "react";
 import { api, timeAgo } from "../api";
 import type { Go } from "../App";
+import { isRemote } from "../machineRoute";
+import { useRepoMachine } from "../machines";
 import { isWebUrl, previewApi, type Preview } from "../previews";
 import { ErrorBox, ExternalLink, Spinner, StatusMark, useAction, usePoll } from "../ui";
 
@@ -15,6 +17,13 @@ function stateText(p: Preview): string {
 }
 
 export function PreviewPanel({ repo, lane }: { repo: string; lane: string }) {
+  const machine = useRepoMachine(repo);
+  // Its dev server would only answer on that computer.
+  if (machine) return <div className="faint small-text" style={{ marginTop: 16 }}>Previews of this lane run on {machine.name}.</div>;
+  return <LanePreview repo={repo} lane={lane} />;
+}
+
+function LanePreview({ repo, lane }: { repo: string; lane: string }) {
   const [tick, setTick] = useState(0);
   const status = usePoll(() => previewApi.status(repo, lane), [repo, lane, tick], 5000);
   const [showLogs, setShowLogs] = useState(false);
@@ -128,7 +137,7 @@ export function PreviewPanel({ repo, lane }: { repo: string; lane: string }) {
 
 /** Previews running in a repo, as links; nothing when none are. */
 export function RunningPreviews({ repo, go }: { repo: string; go: Go }) {
-  const list = usePoll(() => previewApi.list(repo), [repo], 8000);
+  const list = usePoll(() => (isRemote(repo) ? Promise.resolve([]) : previewApi.list(repo)), [repo], 8000);
   const running = (list.data ?? []).filter((p) => p.running);
   if (running.length === 0) return null;
   return (

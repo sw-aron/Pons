@@ -69,7 +69,8 @@ function DeviceRow({ device: d, onChanged, run, busy, openMachines }: {
   const remove = async () => {
     const pushes = d.pushes > 0 ? " and stops its push notifications" : "";
     const ok = await confirmDialog(
-      `Remove "${d.name}"? This revokes its token${pushes}; it's signed out on its next request. Pair it again to bring it back.`,
+      `Remove "${d.name}"? This revokes its token${pushes}; it's signed out on its next request. ${
+        d.kind === "machine" ? "This computer stops using it too. To bring it back, go to Shared assets › Machines." : "Pair it again to bring it back."}`,
       "Remove",
     );
     if (ok) void run(`rm:${d.id}`, async () => { await api.pairedDeviceRemove(d.id); onChanged(); });

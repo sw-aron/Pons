@@ -421,6 +421,14 @@ pub fn device_peer_allowed(ip: IpAddr, forwarded: bool) -> bool {
     !forwarded && crate::tailscale::peer_allowed(ip)
 }
 
+/// The host in a device's URL.
+pub fn device_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    Some(crate::cloud::url_host(rest)).filter(|h| !h.is_empty())
+}
+
 fn token_account(id: &str) -> String {
     format!("device:{id}:token")
 }

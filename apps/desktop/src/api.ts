@@ -6,6 +6,7 @@
 import type { AgentSetup } from "./generalSetupRules";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { machineRepo, parseRepo, routeCommand } from "./machineRoute";
 import { mock } from "./mock";
 
 export interface Actor {
@@ -433,6 +434,25 @@ export interface RepoEntry {
   /** The git account the repo pushes as (`pons account use`), if any. */
   account?: string;
   account_login?: string;
+}
+/** One of the owner's computers running Pons (L117). */
+export interface Machine {
+  /** Its Tailscale stable node ID. */
+  id: string;
+  name: string;
+  /** This computer. */
+  this: boolean;
+  online: boolean;
+  state: "connected" | "connecting" | "offline" | "refused" | "excluded";
+  /** Why it isn't connected. */
+  error: string | null;
+  version: string | null;
+  os: string | null;
+  last_seen: number | null;
+  /** Removed in Paired devices here: it and this computer can't use each other until it's allowed again. */
+  removed?: boolean;
+  /** Its projects, with their paths there; the last known ones while it's offline. */
+  repos: RepoEntry[];
 }
 /** A git account (#97). Never carries the token. */
 export interface GitAccount {
@@ -979,6 +999,8 @@ export interface NotifyKindSetting {
 /** Where a clicked notification goes. */
 export interface NotifyTarget {
   repo: string;
+  /** The machine it came from; absent for this one. */
+  machine?: string | null;
   lane: string | null;
   /** Set for a red trunk: open Activity, where the revert is. */
   tab?: "activity";
@@ -1072,6 +1094,12 @@ export interface AttachmentInput {
   mime?: string;
   path?: string;
   data?: string;
+}
+/** `chat_attachment`: a sent file's bytes (base64), as another machine gives them. */
+export interface ChatAttachmentData {
+  name: string;
+  mime: string;
+  data: string;
 }
 /** What goes with a message besides its text. */
 export interface SendExtras {
@@ -1386,9 +1414,122 @@ export function setTerminalApp(app: TerminalApp) {
   try { localStorage.setItem(TERMINAL_KEY, app); } catch { /* not remembered */ }
 }
 
-async function call<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+/** Run a backend command here, whatever its arguments. Only `call` and `callMachine` use this. */
+async function backend<T>(command: string, args: Record<string, unknown>): Promise<T> {
   if (!inTauri) return mock(command, args) as Promise<T>;
   return invoke<T>(command, args);
+}
+
+/** Every command goes through here, so this is the one place that sends
+ * those about another machine's project to that machine (machineRoute.ts). */
+async function call<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+  const routed = routeCommand(command, args);
+  return routed ? callMachine<T>(routed.machine, routed.command, routed.args) : backend<T>(command, args);
+}
+
+// ---------- the owner's other machines (L117) ----------
+
+let machineList: Machine[] | null = null;
+let machinesAsked = 0;
+let machinesShown = 0;
+let machinesReady: Promise<void> | null = null;
+const machineListeners = new Set<() => void>();
+/** Sent when a machine that was away can be used again, so what failed meanwhile loads again. */
+export const MACHINE_BACK = "pons:machine-back";
+
+/** Whether a machine's projects can be used right now. */
+export const machineUp = (m: Machine) => m.online && m.state === "connected";
+
+async function loadMachines(): Promise<void> {
+  const mine = ++machinesAsked;
+  let next: Machine[];
+  try {
+    next = await backend<Machine[]>("machines", {});
+  } catch {
+    // A backend without machines has none; a failed refresh keeps the last list.
+    next = machineList ?? [];
+  }
+  if (mine < machinesShown) return;
+  machinesShown = mine;
+  if (JSON.stringify(next) === JSON.stringify(machineList)) return;
+  const was = machineList;
+  machineList = next;
+  machineListeners.forEach((l) => l());
+  const back = was && next.some((m) => machineUp(m) && !was.some((w) => w.id === m.id && machineUp(w)));
+  if (back) window.dispatchEvent(new Event(MACHINE_BACK));
+}
+
+/** Loads the list once, then keeps it fresh. */
+function startMachines(): Promise<void> {
+  if (!machinesReady) {
+    machinesReady = loadMachines();
+    onEvent("pons://machines-changed", () => void loadMachines());
+    setInterval(() => void loadMachines(), 30_000);
+  }
+  return machinesReady;
+}
+
+export const machineStore = {
+  /** null until it's loaded. */
+  get: () => machineList,
+  subscribe: (l: () => void) => {
+    void startMachines();
+    machineListeners.add(l);
+    return () => { machineListeners.delete(l); };
+  },
+};
+
+/** Why a machine can't be used, or null when it can. */
+function awayReason(id: string): string | null {
+  const m = machineList?.find((x) => x.id === id);
+  if (!m) return "That computer isn't connected.";
+  if (machineUp(m)) return null;
+  if (m.removed) return `You removed ${m.name}.`;
+  return m.state === "connecting" ? `Still connecting to ${m.name}.` : `${m.name} is offline.`;
+}
+
+/** Run a command on another machine. Nothing is sent, or kept to send later, while it's away. */
+async function callMachine<T>(id: string, command: "machine_pons" | "machine_op", args: Record<string, unknown>): Promise<T> {
+  await startMachines();
+  const away = awayReason(id);
+  if (away) throw new Error(away);
+  const answer = backend<T>(command, args);
+  const wait = waitMs(args);
+  return wait === null ? answer : whileUp(id, answer, wait + 15_000);
+}
+
+/** How long a request asks the machine to hold its answer (following a chat). */
+function waitMs(args: Record<string, unknown>): number | null {
+  const request = args.request as { params?: { wait_ms?: unknown } } | undefined;
+  const ms = request?.params?.wait_ms ?? (args.args as { wait_ms?: unknown } | undefined)?.wait_ms;
+  return typeof ms === "number" ? ms : null;
+}
+
+/** Stop waiting for an answer that isn't coming: the machine went away, or
+ * the connection died without saying so. Only for reads: a write's answer
+ * says whether it happened. */
+function whileUp<T>(id: string, answer: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const done = () => { clearTimeout(timer); machineListeners.delete(check); };
+    const fail = (why: string) => { done(); reject(new Error(why)); };
+    const check = () => { const why = awayReason(id); if (why) fail(why); };
+    const timer = setTimeout(() => fail("It didn't answer."), ms);
+    machineListeners.add(check);
+    answer.then((v) => { done(); resolve(v); }, (e) => { done(); reject(e); });
+  });
+}
+
+/** Another machine's /v1/events. */
+export interface MachineEvent {
+  machine: string;
+  event: { type?: string; repo?: string } & Record<string, unknown>;
+}
+
+/** For what only this computer can do (its files, its terminal): a path
+ * from another machine's project must not be opened here. */
+function callHere<T>(repo: string, command: string, args: Record<string, unknown>): Promise<T> {
+  if (parseRepo(repo).machine) return Promise.reject(new Error("That's on another computer."));
+  return call<T>(command, args);
 }
 
 /** A pons-api `Request`, sent to ponsd or run in-process. */
@@ -1416,6 +1557,11 @@ export function onEvent<T>(name: string, handler: (payload: T) => void): () => v
   };
 }
 
+/** Arguments for a command that isn't about a project, but is asked of the machine the project is on. */
+function onMachineOf(repo: string | undefined): Record<string, unknown> {
+  return repo && parseRepo(repo).machine ? { repo } : {};
+}
+
 export const api = {
   notifyList: () => call<NotifyKindSetting[]>("notify_list"),
   notifySet: (kind: NotifyKind, enabled: boolean) => call<NotifyKindSetting[]>("notify_set", { kind, enabled }),
@@ -1435,7 +1581,8 @@ export const api = {
   /** Installs the downloaded update and relaunches the app. */
   updateRestart: () => call<void>("update_restart"),
 
-  accounts: () => call<GitAccountList>("account_list"),
+  /** This computer's accounts, or those of the machine `repo` is on. */
+  accounts: (repo?: string) => call<GitAccountList>("account_list", onMachineOf(repo)),
   accountAddToken: (token: string, id: string | null = null) => call<GitAccount>("account_add_token", { token, id, label: null }),
   accountGhLogins: () => call<string[]>("account_gh_logins"),
   accountImportGh: (user: string | null) => call<GitAccount>("account_import_gh", { user }),
@@ -1474,7 +1621,8 @@ export const api = {
     call<string | null>("pick_folder", { start, title }),
   daemon: () => call<DaemonStatus>("daemon_status"),
   assets: () => call<Asset[]>("assets"),
-  reveal: (path: string) => call<void>("reveal", { path }),
+  /** Show a file of `repo` in Finder; only for projects on this computer. */
+  reveal: (repo: string, path: string) => callHere<void>(repo, "reveal", { path }),
 
   lanes: (repo: string) => request<LaneView[]>(repo, "lanes"),
   review: (repo: string, lane: string) => request<Review>(repo, "review", { lane }),
@@ -1569,6 +1717,16 @@ export const api = {
     call<TestedLanding>("land_tested", { repo, lane, allow_secrets: allowSecrets }),
 
   agents: (repo: string | null) => call<AgentRun[]>("agents", { repo }),
+  /** Let a machine removed in Paired devices connect again; `note` says what still keeps it out. Only after a confirmDialog. */
+  machineAllow: async (machine: string): Promise<{ note: string | null }> => {
+    const done = await call<{ note: string | null }>("machine_allow", { machine, confirm_human: true });
+    await loadMachines();
+    return done;
+  },
+  /** Another machine's agents. */
+  machineAgents: async (machine: string): Promise<AgentRun[]> =>
+    (await callMachine<AgentRun[]>(machine, "machine_op", { machine, name: "agents", args: {} }))
+      .map((r) => ({ ...r, repo: machineRepo(machine, r.repo) })),
   /** `agent` null lets the agent settings pick the subscription (#90). */
   agentStart: (repo: string, lane: string, task: string, agent: string | null, model: string | null,
     opts: { scope?: string[]; exclusive?: boolean; issue?: string | null; effort?: string | null; preset?: string | null } = {}) =>
@@ -1589,7 +1747,8 @@ export const api = {
   /** The repo's task tree (#79), newest root first; `pons task tree`. */
   taskTree: (repo: string) => call<TaskView[]>("task_tree", { repo }),
   agentLog: (repo: string, lane: string) => call<AgentLog>("agent_log", { repo, lane }),
-  agentOptions: () => call<AgentOptions>("agent_options"),
+  /** This computer's, or those of the machine `repo` is on. */
+  agentOptions: (repo?: string) => call<AgentOptions>("agent_options", onMachineOf(repo)),
   /** What this computer still needs to run chats (L118). `force` asks the agent CLIs again. */
   agentSetup: (force = false) => call<AgentSetup>("agent_setup", { force }),
   /** Saves the whole Settings › Agents form (validated by the backend). */
@@ -1631,8 +1790,11 @@ export const api = {
       ...(extras.effort !== undefined ? { effort: extras.effort } : {}),
       ...(extras.attachments?.length ? { attachments: extras.attachments } : {}),
     }),
-  /** A sent image attachment as a data: URL (the transcript's preview, #156). */
-  attachmentPreview: (path: string) => call<string>("chat_attachment_preview", { path }),
+  /** A sent image attachment as a data: URL (the transcript's preview, #156); only for projects on this computer. */
+  attachmentPreview: (repo: string, path: string) => callHere<string>(repo, "chat_attachment_preview", { path }),
+  /** A file sent to the main chat, whole, from the machine that has it. */
+  chatAttachment: (repo: string, message: number, index: number) =>
+    request<ChatAttachmentData>(repo, "chat_attachment", { message, index, full: true }),
   /** The system file picker (chat attachments); [] when cancelled. */
   pickFiles: (title: string | null = null) => call<string[]>("pick_files", { title }),
   /** `background` also stops the chat's background tasks (#163). */
@@ -1672,8 +1834,8 @@ export const api = {
   chatRunOutput: (repo: string, id: number, lane: string | null = null) =>
     request<ShellOutput>(repo, "chat_run_output", { id, ...(lane ? { lane } : {}) }),
   /** Open the person's terminal app in `dir` with `command` typed and run (desktop only). */
-  openInTerminal: (dir: string, command: string, app: TerminalApp) =>
-    call<void>("open_in_terminal", { dir, command, app }),
+  openInTerminal: (repo: string, dir: string, command: string, app: TerminalApp) =>
+    callHere<void>(repo, "open_in_terminal", { dir, command, app }),
 
   // Queued exit (#129); MCP tools pons_exit_queue / pons_exit_cancel / pons_exit_status / pons_deploy.
   exitStatus: (repo: string) => request<ExitState | null>(repo, "exit_status"),

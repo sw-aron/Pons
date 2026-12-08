@@ -8,7 +8,7 @@ import { api, type Asset, type AssetKind } from "../api";
 import { Empty, ErrorBox, Spinner, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
 import { SecretsSection } from "./Secrets";
-import { MachinesSection } from "./Machines";
+import { MachinesSection, YourMachines } from "./Machines";
 
 const KINDS: { kind: AssetKind | "all"; label: string }[] = [
   { kind: "all", label: "All" },
@@ -69,6 +69,7 @@ export function AssetsView({ section, at }: { section?: "machines"; at?: number 
             only names. Sharing these between projects is coming next.
           </p>
           <SecretsSection />
+          <YourMachines />
           <MachinesSection />
           <div className="row wrap" style={{ margin: "14px 0" }}>
             <div className="tabs">

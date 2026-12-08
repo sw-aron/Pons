@@ -14,6 +14,8 @@ import { RunningPreviews } from "./PreviewPanel";
 import { ChatTab } from "./ChatTab";
 import { DeployEditor, ExitBar, openDeployEditor, queueExit } from "./QueueExit";
 import { openContextMenu, openMenuBelow } from "../contextMenu";
+import { repoPath } from "../machineRoute";
+import { AwayLine, MachineChip, useRepoMachine } from "../machines";
 import { accountMenu, confirmForgetRepo, repoMenu, useCollapsed } from "../menus";
 
 export type RepoTab = "chat" | "issues" | "files" | "activity";
@@ -53,6 +55,7 @@ export function RepoView(props: {
   const { repo, name, tab, go, agents, onRemoved } = props;
   const collapsed = useCollapsed();
   const action = useAction();
+  const machine = useRepoMachine(repo);
   const setTab = (t: RepoTab) => go({ kind: "repo", repo, tab: t });
   const forget = async () => {
     if (!(await confirmForgetRepo(name))) return;
@@ -63,7 +66,7 @@ export function RepoView(props: {
   };
   return (
     <>
-      <TopBar title={name} tip={repo} onContextMenu={(e) => {
+      <TopBar title={name} tip={repoPath(repo)} onContextMenu={(e) => {
         openContextMenu(e, repoMenu({
           repo,
           repos: props.repos,
@@ -74,7 +77,7 @@ export function RepoView(props: {
             if (err) action.setError(err);
           }),
           deploy: () => openDeployEditor(repo),
-          gitAccount: () => Promise.all([api.accounts(), api.repoAccount(repo)]).then(([list, current]) =>
+          gitAccount: () => Promise.all([api.accounts(repo), api.repoAccount(repo)]).then(([list, current]) =>
             accountMenu({
               list,
               current,
@@ -85,6 +88,7 @@ export function RepoView(props: {
             })),
         }));
       }}>
+        <MachineChip machine={machine} />
         <div className="tabs">
           {(Object.keys(TAB_LABEL) as RepoTab[]).map((t) => (
             <button key={t} data-tour={`tab-${t}`} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
@@ -95,8 +99,9 @@ export function RepoView(props: {
         <span style={{ width: 8 }} />
         <RemoteControls repo={repo} />
       </TopBar>
+      {tab !== "chat" && <AwayLine machine={machine} className="bar" />}
       <ErrorBox error={action.error} />
-      <ExitBar repo={repo} agents={agents} />
+      {!machine?.away && <ExitBar repo={repo} agents={agents} />}
       <DeployEditor repo={repo} />
       <RunningPreviews repo={repo} go={go} />
       <div className="content" style={{ overflow: tab === "files" || tab === "chat" ? "hidden" : "auto" }}>
@@ -153,7 +158,7 @@ function RemoteControls({ repo }: { repo: string }) {
         label: `Git account: ${who}`,
         title: "Which account commits, pushes and opens pull requests here",
         submenu: async () => {
-          const list = await api.accounts();
+          const list = await api.accounts(repo);
           return accountMenu({
             list,
             current: account.data!,

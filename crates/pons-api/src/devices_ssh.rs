@@ -92,6 +92,61 @@ fn ssh(target: &str, connect_timeout: u64) -> Command {
     cmd
 }
 
+/// The host an ssh target means: the target's own, and the one the owner's
+/// ssh config says it stands for (`ssh -G`, which connects to nothing).
+pub fn hosts(target: &str) -> Vec<String> {
+    let (dest, port) = devices::split_ssh_port(target);
+    let host = dest.rsplit('@').next().unwrap_or("");
+    let mut out = vec![host.trim_matches(['[', ']']).to_owned()];
+    if let Some(host) = configured_host(&dest, port)
+        && !out.contains(&host)
+    {
+        out.push(host);
+    }
+    out.retain(|h| !h.is_empty());
+    out
+}
+
+fn configured_host(dest: &str, port: Option<u16>) -> Option<String> {
+    let mut cmd = Command::new(ssh_program());
+    cmd.args(["-G", "-o", "BatchMode=yes"]);
+    if let Some(port) = port {
+        cmd.args(["-p", &port.to_string()]);
+    }
+    let mut child = cmd
+        .arg("--")
+        .arg(dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let text = reader.join().ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("hostname "))
+        .map(|h| h.trim().to_owned())
+}
+
 /// Quote for POSIX sh.
 pub fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))

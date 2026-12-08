@@ -268,6 +268,7 @@ pub fn apply(
         return Err("choose one of --off, --tailscale and --listen".into());
     }
     if off {
+        config.off = true;
         config.listen = None;
         config.tailscale = false;
         config.port = None;
@@ -286,6 +287,9 @@ pub fn apply(
         config.port = None;
     } else if !config.enabled() && cf_access.is_none() && !no_cf_access {
         config.listen = Some(DEFAULT_LISTEN.to_owned());
+    }
+    if config.enabled() {
+        config.off = false;
     }
     if no_cf_access {
         config.cf_access = None;
@@ -410,6 +414,17 @@ mod tests {
         .unwrap();
         assert_eq!(Mode::of(&off), Mode::Off);
         assert!(!off.enabled());
+        // Off is written down, so nothing turns it on by itself (L117).
+        assert!(off.off);
+        let on = apply(
+            off,
+            ServeRemoteOptions {
+                tailscale: true,
+                ..opts()
+            },
+        )
+        .unwrap();
+        assert!(!on.off);
     }
 
     #[test]
