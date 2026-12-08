@@ -2,6 +2,9 @@
 //! import from one repo, bundle a profile, apply to another, overrides,
 //! drift, and that secret values never reach the library or a repo.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

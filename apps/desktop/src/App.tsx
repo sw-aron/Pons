@@ -1,10 +1,11 @@
 import { useEffect, useId, useState } from "react";
-import { ChatIcon, FoldIcon, PlusIcon } from "./icons";
+import { ChatIcon, DecisionIcon, FoldIcon, PlusIcon } from "./icons";
 import { api, GENERAL_CHAT, inTauri, type AgentQueue, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
 import { GeneralChat } from "./views/ChatTab";
+import { DecisionsPage, openCount, useDecisions, useReportDecisions, type ChatDecisionsState } from "./views/Decisions";
 import { normalizeTab, RepoView, type RepoTab } from "./views/RepoView";
 import type { ActivitySection } from "./views/ActivityTab";
 import { AssetsView } from "./views/AssetsView";
@@ -33,7 +34,9 @@ export type Route =
   | { kind: "settings"; section?: SettingsSectionId; /** Changes on each pick, so the same section scrolls again. */ at?: number }
   | { kind: "add" }
   /** The general chat (L112): not tied to a repo. */
-  | { kind: "general" };
+  | { kind: "general" }
+  /** Every chat's open decisions (L116). */
+  | { kind: "decisions" };
 
 function loadRoute(): Route | null {
   try {
@@ -78,6 +81,8 @@ export function App() {
   const sorted = sortByOrder(repos.data ?? [], (r) => r.path, order);
   const repoPaths = sorted.map((r) => r.path);
   const drag = useRepoDrag(repoPaths);
+  const decisions = useDecisions();
+  const undecided = openCount(decisions.byChat);
 
   return (
     <div className={`app ${overlayTitleBar ? "overlay-titlebar" : ""}`}>
@@ -102,7 +107,15 @@ export function App() {
           openAddPage={() => go({ kind: "add" })}
         />
         <div className="side-scroll" data-tour="projects">
-          {!query.trim() && <GeneralRow active={route?.kind === "general"} go={go} />}
+          <GeneralRow active={route?.kind === "general"} go={go} hidden={!!query.trim()} reportDecisions={decisions.report} />
+          {!query.trim() && undecided > 0 && (
+            <button className={`side-item repo-row decisions-row ${route?.kind === "decisions" ? "active" : ""}`}
+              title="Questions your chats left for you" onClick={() => go({ kind: "decisions" })}>
+              <span className="side-icon faint"><DecisionIcon /></span>
+              <span className="grow">Decisions</span>
+              <span className="meta">{undecided}</span>
+            </button>
+          )}
           <div className="side-results">
           {sorted.map((repo, i) => (
             <RepoGroup
@@ -122,6 +135,7 @@ export function App() {
               query={query.trim()}
               onRemoved={() => void repos.reload()}
               onChanged={() => void repos.reload()}
+              reportDecisions={decisions.report}
             />
           ))}
           </div>
@@ -168,6 +182,10 @@ export function App() {
             onRemoved={() => { void repos.reload(); setRoute(null); }} />
         )}
         {route?.kind === "general" && <GeneralChat go={go} />}
+        {route?.kind === "decisions" && (
+          <DecisionsPage byChat={decisions.byChat} report={decisions.report} go={go}
+            chats={[{ repo: GENERAL_CHAT, name: "General" }, ...sorted.map((r) => ({ repo: r.path, name: labels.get(r.path) ?? r.name }))]} />
+        )}
         {route?.kind === "assets" && <AssetsView section={route.section} at={route.at} />}
         {route?.kind === "settings" && (
           <SettingsView section={route.section} at={route.at}
@@ -183,8 +201,16 @@ export function App() {
 
 /** The general chat's row (L112), pinned above the projects: like a project
  * row (running dot, queued count) with what it watches on a second line, but not draggable, with no lanes or + New lane. */
-function GeneralRow({ active, go }: { active: boolean; go: (r: Route) => void }) {
+function GeneralRow({ active, go, hidden, reportDecisions }: {
+  active: boolean;
+  go: (r: Route) => void;
+  /** Out of sight during a sidebar search; it still reports its decisions. */
+  hidden: boolean;
+  reportDecisions: (repo: string, state: ChatDecisionsState | null) => void;
+}) {
   const chat = usePoll(() => api.chatStatus(GENERAL_CHAT), [], 5000);
+  useReportDecisions(GENERAL_CHAT, chat, reportDecisions);
+  if (hidden) return null;
   const watches = chat.data?.watches ?? [];
   return (
     <div style={{ marginBottom: 6 }} className="repo-group general-group">
@@ -231,6 +257,7 @@ function RepoGroup(props: {
   onDragStart: (e: React.PointerEvent) => void;
   /** Sidebar search: show the repo if its name matches, else only its matching tasks and lanes. */
   query: string;
+  reportDecisions: (repo: string, state: ChatDecisionsState | null) => void;
 }) {
   const { repo, label, route, go, first, query } = props;
   const toggle = () => collapse.toggle(repo.path);
@@ -303,6 +330,7 @@ function RepoGroup(props: {
     return { list, landingQueue, agentQueues };
   }, [repo.path], 4000);
   const chat = usePoll(() => api.chatStatus(repo.path), [repo.path], 5000);
+  useReportDecisions(repo.path, chat, props.reportDecisions);
   // The project row is the main chat (#81); it stays lit on the project's other tabs.
   const here = route?.kind === "repo" && route.repo === repo.path;
   const inTasks = taskLanes(tasks.data ?? []);

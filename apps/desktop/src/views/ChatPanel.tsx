@@ -18,6 +18,7 @@ import { UserMessage } from "./ChatAttachments";
 import { Composer, type ComposerHandle } from "./ChatComposer";
 import { askQuestions, emptyPick, questionAnswers, togglePick, typeOther, type QuestionPick } from "../questions";
 import { useAgentOptions } from "./ModelPicker";
+import { ChatDecisions } from "./Decisions";
 
 const HISTORY = 200;
 const WAIT_MS = 25000;
@@ -228,6 +229,11 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
         takeBack={locked ? undefined : takeBack} onStop={() => void stop(false)} />
       <div className="chat-bottom">
         <div className="chat-column">
+          {kind === "main" && (
+            <ChatDecisions key={repo} repo={repo} decisions={status?.decisions ?? []}
+              onDone={(done, next) => setStatus((s) => (next as S | null)
+                ?? (s && { ...s, decisions: s.decisions?.filter((d) => d.id !== done.id) }))} />
+          )}
           <ErrorBox error={error ?? (connError ? `Can't reach the chat: ${connError}` : null)} />
           {locked ? (
             <div className="chat-notice">{locked}</div>

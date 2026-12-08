@@ -7,7 +7,10 @@ spec in the same change when you change behavior or make a design decision.
 ## Layout
 
 - `crates/` holds shared libraries: `pons-core` (types, config, SQLite
-  metadata) and `pons-engine` (all VCS operations, built on jj-lib).
+  metadata), `pons-engine` (all VCS operations, built on jj-lib) and
+  `pons-platform` (everything that differs between macOS, Linux and Windows:
+  local transport, owner-only files, processes, shells. Use it instead of
+  `std::os::unix`, `libc` or `sh`; see SPEC › Windows).
 - `apps/` holds things that ship: `cli` (`pons`), `daemon` (`ponsd`),
   `desktop` (the Tauri app; its backend may only call `pons-api`), `cloud`.
 - `infra/` holds infrastructure code.

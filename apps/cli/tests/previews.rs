@@ -1,6 +1,9 @@
 //! Lane previews end to end: `pons preview start|list|status|logs|stop`
 //! with a tiny real server (`python3 -m http.server`, on macOS and Linux).
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};

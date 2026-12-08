@@ -126,20 +126,22 @@ async fn identity_follows_repo_and_global_git_config() {
 
     // An `includeIf` in the global config that matches this repo counts as
     // what git would use there.
+    // Git reads `\\` in its config as an escape, so paths there use `/`.
+    let slashed = |p: &Path| pons_platform::paths::to_slash(p);
     let work = tmp.path().join("work.gitconfig");
     std::fs::write(&work, "[user]\n\temail = included@example.test\n").unwrap();
     std::fs::write(
         &global,
         format!(
             "[user]\n\tname = Restored Owner\n\temail = restored-owner@example.test\n[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
-            repo.root().display(),
-            work.display()
+            slashed(repo.root()),
+            slashed(&work)
         ),
     )
     .unwrap();
     let id = repo.commit_identity().unwrap();
     assert_eq!(id.email, "included@example.test");
-    assert_eq!(id.origin.as_deref(), Some(work.to_str().unwrap()));
+    assert_eq!(id.origin.as_deref(), Some(slashed(&work).as_str()));
     // Editing only the included file is noticed too.
     std::fs::write(&work, "[user]\n\temail = included-2@example.test\n").unwrap();
     assert_eq!(

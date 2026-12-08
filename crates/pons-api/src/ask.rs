@@ -225,7 +225,7 @@ fn run_with_timeout(
     timeout: Duration,
 ) -> Result<(Option<i32>, String, String), String> {
     let (program, args) = argv.split_first().ok_or("empty command")?;
-    let mut command = Command::new(program);
+    let mut command = Command::new(pons_platform::process::program(program));
     command.args(args).current_dir(dir);
     crate::agents::guard_api_billing(&mut command);
     crate::agent_guard::check_command(&command, std::ffi::OsStr::new(program))?;

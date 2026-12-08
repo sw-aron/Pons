@@ -34,6 +34,8 @@ impl Repo {
         let socket = tmp.path().join("no-daemon.sock");
         std::fs::create_dir(&root).unwrap();
         git(&root, &["init", "--quiet", "-b", "main"]);
+        // Git for Windows checks files out with CRLF unless told not to.
+        git(&root, &["config", "core.autocrlf", "false"]);
         std::fs::write(root.join("pons.toml"), pons_toml).unwrap();
         git(&root, &["add", "."]);
         git(&root, &["commit", "--quiet", "-m", "initial"]);
@@ -81,8 +83,12 @@ impl Repo {
     }
 }
 
-const NO_TODO: &str =
-    "[[check]]\nname = \"no-todo\"\nrun = \"! grep -rq TODO --include=*.txt .\"\n";
+/// Run by the machine's shell: `cmd` on Windows.
+const NO_TODO: &str = if cfg!(windows) {
+    "[[check]]\nname = \"no-todo\"\nrun = \"findstr /s TODO *.txt && exit 1 || exit 0\"\n"
+} else {
+    "[[check]]\nname = \"no-todo\"\nrun = \"! grep -rq TODO --include=*.txt .\"\n"
+};
 
 #[test]
 fn queue_lands_green_lanes_and_reports_failures() {

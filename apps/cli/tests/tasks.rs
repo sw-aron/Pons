@@ -3,6 +3,9 @@
 //! rules, self-updating statuses, retries, task-level steps on the combined
 //! lane and landing as one unit, over the CLI and over MCP.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Output, Stdio};

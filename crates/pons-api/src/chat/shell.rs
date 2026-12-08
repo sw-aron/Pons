@@ -26,16 +26,16 @@
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use pons_platform::process::{self, pid_alive};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{ChatEntry, ChatEntryKind, now_ms};
-use crate::agents::pid_alive;
 
 /// Output streamed into the transcript per command; the rest is in its log.
 pub const STREAM_MAX: u64 = 64 * 1024;
@@ -51,8 +51,9 @@ const TAIL_MAX: usize = 4000;
 pub const STOP_GRACE: Duration = Duration::from_secs(3);
 const FOLLOW_POLL: Duration = Duration::from_millis(250);
 
-/// The wrapper: runs the login shell with the command, then records its exit
+/// The wrapper (not on Windows): runs the login shell with the command, then records its exit
 /// code (`$0` is the shell, `$1` the command, `$2` the exit file).
+#[cfg(not(windows))]
 const WRAPPER: &str = "\"$0\" -lc \"$1\"; echo $? > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"";
 
 /// One `!` command (`<chat dir>/shell/<id>.json`).
@@ -233,7 +234,7 @@ fn read_meta(dir: &Path, id: u64) -> Option<ShellCommand> {
 fn write_meta(dir: &Path, cmd: &ShellCommand) -> Result<(), String> {
     let path = meta_path(dir, cmd.id);
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(cmd).unwrap())
+    pons_platform::private::write(&tmp, serde_json::to_string_pretty(cmd).unwrap())
         .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("saving {}: {e}", path.display()))
 }
@@ -272,7 +273,7 @@ fn ended(dir: &Path, cmd: &ShellCommand) -> bool {
 }
 
 fn local_user() -> String {
-    pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
+    pons_core::Actor::human(pons_platform::user_name()).to_string()
 }
 
 /// `!` commands are a person's: refuse anyone else.
@@ -367,18 +368,39 @@ pub fn start_entry(cmd: &ShellCommand) -> ChatEntry {
     }
 }
 
-fn spawn(dir: &Path, id: u64, command: &str, cwd: &Path, by: &str) -> Result<u32, String> {
-    let log = File::create(log_path(dir, id)).map_err(|e| format!("creating log: {e}"))?;
-    let err = log.try_clone().map_err(|e| e.to_string())?;
-    let exit = exit_path(dir, id);
-    let _ = std::fs::remove_file(&exit);
-    let mut child = Command::new("/bin/sh");
-    child
+#[cfg(not(windows))]
+fn wrapper(command: &str, exit: &Path) -> Result<Command, String> {
+    let mut wrapper = Command::new("/bin/sh");
+    wrapper
         .arg("-c")
         .arg(WRAPPER)
         .arg(login_shell())
         .arg(command)
-        .arg(&exit)
+        .arg(exit);
+    Ok(wrapper)
+}
+
+/// Windows has no login shells: the machine's shell ([`pons_core::shell`])
+/// runs it, with the PATH Pons itself has.
+#[cfg(windows)]
+fn wrapper(command: &str, exit: &Path) -> Result<Command, String> {
+    process::Background {
+        run: process::Run::Shell(pons_core::shell::configured()?, command),
+        exit,
+        exit_var: "PONS_SHELL_EXIT",
+        stdin: None,
+    }
+    .command(&super::pons_bin())
+}
+
+fn spawn(dir: &Path, id: u64, command: &str, cwd: &Path, by: &str) -> Result<u32, String> {
+    let log = pons_platform::private::create(&log_path(dir, id))
+        .map_err(|e| format!("creating log: {e}"))?;
+    let err = log.try_clone().map_err(|e| e.to_string())?;
+    let exit = exit_path(dir, id);
+    let _ = std::fs::remove_file(&exit);
+    let mut child = wrapper(command, &exit)?;
+    child
         .current_dir(cwd)
         // It runs as the person, not as a chat turn or an agent.
         .env_remove("PONS_CHAT")
@@ -389,13 +411,7 @@ fn spawn(dir: &Path, id: u64, command: &str, cwd: &Path, by: &str) -> Result<u32
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(err);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        child.process_group(0);
-    }
-    let mut child = child
-        .spawn()
+    let mut child = process::spawn_detached(&mut child)
         .map_err(|e| format!("could not start the command: {e}"))?;
     let pid = child.id();
     // Reap the wrapper when it exits, so in a long-lived process it doesn't
@@ -627,19 +643,18 @@ pub fn follow(target: &Target, emit: &dyn Fn(Value)) -> Result<(), String> {
     }
 }
 
-fn kill_group(pid: u32, signal: &str) {
-    if pid > 0 {
-        let _ = Command::new("kill")
-            .args([signal, &format!("-{pid}")])
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-/// Mark commands stopped (under the chat's lock) and TERM their groups.
-fn signal_stop(target: &Target, ids: &[u64], note: Option<&str>) -> Result<Vec<u32>, String> {
-    let (pids, _) = target.update(|_, dir| {
-        let mut pids = Vec::new();
+/// Mark commands stopped (under the chat's lock) and TERM their groups, with
+/// `end`. Marked first, so whoever records a command's end sees it was
+/// stopped; one that couldn't be stopped is unmarked again. Returns the ones
+/// signalled, and why the others weren't.
+fn signal_stop(
+    target: &Target,
+    ids: &[u64],
+    note: Option<&str>,
+    end: &dyn Fn(u32) -> io::Result<()>,
+) -> Result<(Vec<Signalled>, Vec<String>), String> {
+    let (marked, _) = target.update(|_, dir| {
+        let mut marked = Vec::new();
         for id in ids {
             let Some(mut cmd) = read_meta(dir, *id) else {
                 continue;
@@ -650,41 +665,87 @@ fn signal_stop(target: &Target, ids: &[u64], note: Option<&str>) -> Result<Vec<u
             cmd.stopped = true;
             cmd.note = note.map(str::to_owned);
             write_meta(dir, &cmd)?;
-            pids.push(cmd.pid);
+            marked.push(Signalled {
+                target: target.clone(),
+                id: *id,
+                pid: cmd.pid,
+            });
         }
-        Ok(pids)
+        Ok(marked)
     })?;
-    for pid in &pids {
-        kill_group(*pid, "-TERM");
-    }
-    Ok(pids)
+    Ok(end_marked(marked, end))
 }
 
-/// KILL whatever is left of the groups after the grace period.
-fn finish_stop(pids: &[u32]) {
+/// A command marked stopped.
+struct Signalled {
+    target: Target,
+    id: u64,
+    pid: u32,
+}
+
+/// End commands marked stopped; unmark the ones that can't be.
+fn end_marked(
+    marked: Vec<Signalled>,
+    end: &dyn Fn(u32) -> io::Result<()>,
+) -> (Vec<Signalled>, Vec<String>) {
+    let mut errors = Vec::new();
+    let ended = marked
+        .into_iter()
+        .filter(|c| {
+            let Err(e) = end(c.pid) else {
+                return true;
+            };
+            errors.push(crate::stopping::failed(&format!("command {}", c.id), &e));
+            let unmarked = c.target.update(|_, dir| {
+                if let Some(mut cmd) = read_meta(dir, c.id).filter(|cmd| cmd.running) {
+                    cmd.stopped = false;
+                    cmd.note = None;
+                    write_meta(dir, &cmd)?;
+                }
+                Ok(())
+            });
+            errors.extend(unmarked.err());
+            false
+        })
+        .collect();
+    (ended, errors)
+}
+
+/// KILL whatever is left of the groups after the grace period. Returns what
+/// couldn't be.
+fn finish_stop(commands: Vec<Signalled>) -> Vec<String> {
     let deadline = std::time::Instant::now() + STOP_GRACE;
-    while pids.iter().any(|p| pid_alive(*p)) && std::time::Instant::now() < deadline {
+    while commands.iter().any(|c| pid_alive(c.pid)) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     // Children that ignored TERM (or the group, once the wrapper is gone).
-    for pid in pids {
-        kill_group(*pid, "-KILL");
-    }
+    end_marked(commands, &process::kill).1
 }
 
 /// Stop a command: TERM its process group, KILL it after [`STOP_GRACE`].
 /// Its `shell_end` (stopped) follows. Stopping a finished command is a
-/// no-op.
+/// no-op. An error if it can't be stopped: it's still running.
 pub fn stop(target: &Target, id: u64) -> Result<ShellCommand, String> {
+    stop_with(target, id, &process::terminate)
+}
+
+fn stop_with(
+    target: &Target,
+    id: u64,
+    end: &dyn Fn(u32) -> io::Result<()>,
+) -> Result<ShellCommand, String> {
     let dir = target.dir();
     let cmd = read_meta(&dir, id)
         .ok_or_else(|| format!("no command {id} in this chat (see the transcript)"))?;
     if !cmd.running {
         return Ok(cmd);
     }
-    let pids = signal_stop(target, &[id], None)?;
-    finish_stop(&pids);
+    let (signalled, mut errors) = signal_stop(target, &[id], None, end)?;
+    errors.extend(finish_stop(signalled));
     try_catch_up(target);
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
     read_meta(&dir, id).ok_or_else(|| format!("command {id} went missing"))
 }
 
@@ -791,13 +852,26 @@ pub fn unfinished() -> Vec<Target> {
 /// ends, sent to `emit`.
 pub fn stop_all(emit: &dyn Fn(Value)) {
     let mut all = Vec::new();
+    let mut failed = Vec::new();
     for target in unfinished() {
         let ids: Vec<u64> = running(&target.dir()).iter().map(|c| c.id).collect();
-        if let Ok(pids) = signal_stop(&target, &ids, Some("stopped when Pons shut down")) {
-            all.extend(pids);
+        match signal_stop(
+            &target,
+            &ids,
+            Some("stopped when Pons shut down"),
+            &process::terminate,
+        ) {
+            Ok((signalled, errors)) => {
+                all.extend(signalled);
+                failed.extend(errors);
+            }
+            Err(e) => failed.push(e),
         }
     }
-    finish_stop(&all);
+    failed.extend(finish_stop(all));
+    for e in failed {
+        eprintln!("ponsd: {e}");
+    }
     for target in unfinished() {
         if let Ok((_, entries)) = catch_up(&target) {
             target.emit(&entries, emit);
@@ -830,6 +904,32 @@ mod tests {
     fn only_people_run_commands() {
         assert!(check_person("human:aron").is_ok());
         assert!(check_person("agent:main-chat").is_err());
+    }
+
+    /// A command that couldn't be stopped runs on, and isn't marked stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_that_fails_leaves_the_command_running() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = crate::chat::tests::temp_home().join("repo-shell-stop");
+        std::fs::create_dir_all(&root).unwrap();
+        let target = Target::new(&root, None);
+        let cmd = run(&target, "sleep 30", Some("human:me")).unwrap();
+        crate::chat::tests::assert_private(&meta_path(&target.dir(), cmd.id));
+        let mode = std::fs::metadata(log_path(&target.dir(), cmd.id))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let err = stop_with(&target, cmd.id, &crate::stopping::tests::denied).unwrap_err();
+        assert!(err.contains("could not stop command"), "{err}");
+        let meta = read_meta(&target.dir(), cmd.id).unwrap();
+        assert!(meta.running && !meta.stopped, "{meta:?}");
+        assert!(pid_alive(cmd.pid));
+
+        let meta = stop(&target, cmd.id).unwrap();
+        assert!(!meta.running && meta.stopped, "{meta:?}");
     }
 
     #[test]

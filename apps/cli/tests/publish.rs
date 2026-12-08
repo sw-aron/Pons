@@ -1,6 +1,9 @@
 //! `pons publish` end to end through the real binary, with a fake `gh` on
 //! PATH and a local bare repo standing in for GitHub. No network.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

@@ -500,6 +500,8 @@ export interface ChatViewProps {
   onReply?(id: number, answers: Record<string, string> | null): Promise<void>;
   /** Above the transcript (session line, links). */
   header?: ReactNode;
+  /** Above the composer, whatever the scroll position (decisions, L116). */
+  aboveComposer?: ReactNode;
   placeholder?: string;
   empty?: string;
   /** Prefilled message (e.g. "Work on issue #12"). */
@@ -1017,6 +1019,7 @@ export function ChatView(p: ChatViewProps) {
       )}
       </View>
       <View style={[s.composer, { borderTopColor: t.border, backgroundColor: t.bg, paddingBottom: Math.max(insets.bottom, space.sm) }]}>
+        {p.aboveComposer}
         {queue.length > 0 && (
           <Text numberOfLines={2} style={[s.meta, { color: t.text2 }]}>
             Queued ({queue.length}): {queue.map((q) => q.text).join(" · ")}

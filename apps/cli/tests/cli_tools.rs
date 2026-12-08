@@ -3,6 +3,9 @@
 //! has to, and the MCP install is refused for the main chat and agents.
 //! Everything runs against a temp HOME, a fake bundle and a fake shell.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

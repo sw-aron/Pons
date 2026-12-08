@@ -22,6 +22,20 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.12",
+    date: "2026-12-07",
+    items: [
+      {
+        title: "Decisions",
+        text: "Questions a chat leaves for you no longer get lost. Open them from Decisions above the message box, or for every project from the sidebar, and answer with a click. Or just reply in the chat, as before. On the phone, this needs a new install.",
+      },
+      {
+        title: "Messages line up",
+        text: "The time you sent a message now sits in the margin, so your messages line up with the replies.",
+      },
+    ],
+  },
+  {
     version: "0.2.11",
     date: "2026-12-07",
     items: [

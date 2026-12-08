@@ -6,7 +6,7 @@ change anything in `.github/`. Checked end to end on 2026-12-04 (#175).
 ## Rules
 
 - **No check that fails by design.** A check that can't pass yet is on demand
-  only (Windows, until #150). Red must always mean something.
+  only (Windows, until it has passed there once, #150). Red must always mean something.
 - **Testing is the agents' job, not GitHub's.** Agents test what they
   changed before they report; the orchestrator runs the full suite locally on
   the integrated batch before it pushes (AGENTS.md › Checks). GitHub runs the
@@ -31,7 +31,7 @@ change anything in `.github/`. Checked end to end on 2026-12-04 (#175).
 | `test.yml` | Called by release and nightly; on demand | `pick macOS runner`, then `check (ubuntu-latest)` on GitHub and `check (macos-latest)` on the picked Mac: fmt, clippy, tests. | Reported by its caller. |
 | `release.yml` | `v*` tag push; on demand (untick **publish** for a build-only test run; tick **skip_tests** to leave `test` out) | `prepare` (ubuntu): versions, updater key, code-signing certificate, draft release, pick Mac. In parallel: `test` (test.yml) and `macos` (picked Mac, one at a time: temporary keychain, universal build, code-signs, uploads app + `latest.json` to the draft, checks the signatures, removes the keychain). `publish` (ubuntu) waits for both, publishes, checks `latest.json`. With **skip_tests**, `test` doesn't run and `publish` needs only `prepare` and `macos`. | Nothing ships; `tell-owner` opens an issue. Re-run the failed run: it reuses the draft. |
 | `nightly.yml` | 10:00 UTC (midnight Hawaii); on demand | `changed` skips the night if main is the last release tag or the commit the previous nightly saw; else `test` (test.yml). | `tell-owner` opens a "Nightly test failed" issue. |
-| `windows.yml` | On demand only | `check (windows)` on the laptop (`pons-windows`). | Expected to fail until #150 makes ponsd build on Windows. Then it joins `test.yml` (releases and nightly), not PRs. |
+| `windows.yml` | On demand only | `check (windows)` on the laptop (`pons-windows`). | Nothing automatic. Everything, the desktop app included, builds and passes its tests there when run by hand (#150), but this workflow hasn't run since: it needs Rust 1.97.1 or newer, and the laptop's `stable` is 1.95 (`rustup update stable`). The app isn't packaged. Once it passes it joins `test.yml` (releases and nightly), not PRs. |
 | `bench.yml` | On demand only | `pick macOS runner`, then bench on the picked Mac and on hosted Linux. | Nothing automatic; it's run by hand. |
 
 A tag push and a manual run of `release.yml` from `main` both publish to the

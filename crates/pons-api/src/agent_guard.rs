@@ -20,7 +20,7 @@ fn active() -> bool {
 }
 
 fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    pons_platform::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn allowed_roots() -> Vec<PathBuf> {
@@ -98,7 +98,7 @@ pub fn check_command(command: &Command, program: &OsStr) -> Result<(), String> {
     check(program, path_env.as_deref(), cwd)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

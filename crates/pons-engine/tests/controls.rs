@@ -28,6 +28,8 @@ async fn fixture(pons_toml: Option<&str>) -> (tempfile::TempDir, PathBuf, PonsRe
     let root = tmp.path().join("repo");
     std::fs::create_dir(&root).unwrap();
     git(&root, &["init", "--quiet", "-b", "main"]);
+    // Git for Windows checks files out with CRLF unless told not to.
+    git(&root, &["config", "core.autocrlf", "false"]);
     std::fs::write(root.join("app.txt"), "one\ntwo\n").unwrap();
     if let Some(toml) = pons_toml {
         std::fs::write(root.join("pons.toml"), toml).unwrap();

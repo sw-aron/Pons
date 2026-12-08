@@ -446,9 +446,7 @@ async fn repo_create(path: String) -> Reply {
 /// `~/Developer` when it exists (Xcode and GitHub Desktop use it), else home.
 #[tauri::command]
 fn default_repo_dir() -> String {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = home();
     let developer = home.join("Developer");
     let dir = if developer.is_dir() { developer } else { home };
     dir.to_string_lossy().into_owned()
@@ -735,13 +733,17 @@ fn tailscale_open() -> Result<(), String> {
 /// The person using the app, as a Pons actor.
 #[tauri::command]
 fn whoami() -> String {
-    let user = std::env::var("USER").unwrap_or_else(|_| "me".into());
-    pons_core::Actor::human(user).to_string()
+    pons_core::Actor::human(pons_platform::user_name()).to_string()
 }
 
 /// Show a file or folder in Finder.
 #[tauri::command]
 fn reveal(path: String) -> Result<(), String> {
+    if cfg!(windows) {
+        return Err(format!(
+            "showing files isn't supported on Windows yet; open {path} yourself"
+        ));
+    }
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("open")
         .arg("-R")
@@ -759,6 +761,11 @@ fn reveal(path: String) -> Result<(), String> {
 fn open_url(url: String) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(format!("not a web link: {url}"));
+    }
+    if cfg!(windows) {
+        return Err(format!(
+            "opening links isn't supported on Windows yet; open {url} yourself"
+        ));
     }
     #[cfg(target_os = "macos")]
     let opener = "open";
@@ -826,9 +833,7 @@ fn on_path(name: &str) -> bool {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
+    pons_platform::home_dir().unwrap_or_default()
 }
 
 /// Claude Code keeps user-scoped MCP servers in `~/.claude.json`.
@@ -902,17 +907,18 @@ async fn mcp_register(agent: String) -> Reply {
 
 fn expand(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(rest),
+        Some(rest) => home().join(rest),
         None => PathBuf::from(path),
     }
 }
 
 /// Apps opened from Finder get a minimal PATH, which hides git, claude and
-/// codex. Use the login shell's PATH instead, like a terminal would.
+/// codex. Use the login shell's PATH instead, like a terminal would. Windows
+/// apps get the person's own.
 fn use_login_shell_path() {
+    if cfg!(windows) {
+        return;
+    }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let Ok(out) = std::process::Command::new(shell)
         .args(["-lc", "printf %s \"$PATH\""])

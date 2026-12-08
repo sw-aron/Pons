@@ -8,7 +8,8 @@
 //!   directory of the test's own fakes (anything under the temp dir), so a
 //!   test that installs its own fake still gets it;
 //! - `HOME` points at an isolated home (with a git identity) unless the test
-//!   set one, and `PONS_HOME` at a scratch one unless the test set one;
+//!   set one, and `PONS_HOME` at a scratch one unless the test set one (on
+//!   Windows also `USERPROFILE`, `PONS_SOCKET` and `PONS_GH`);
 //! - `PONS_AGENT_DETECT=off` unless the test set it (opt in by setting it);
 //! - `PONS_TEST_FORBID_REAL_AGENTS=1`, which makes Pons itself refuse to
 //!   start an agent CLI that isn't under the temp dir (see
@@ -181,6 +182,18 @@ fn process_isolated() -> bool {
     std::env::var_os(PROCESS_MARK).is_some()
 }
 
+/// What `HOME` and the fakes on `PATH` do elsewhere: the home directory is
+/// `%USERPROFILE%`, ponsd's pipe isn't in it, and Windows doesn't run the
+/// fakes' `sh` scripts, so `gh` would be the real one.
+#[cfg(windows)]
+fn windows_env() -> [(&'static str, PathBuf); 3] {
+    [
+        ("USERPROFILE", home().to_path_buf()),
+        ("PONS_SOCKET", home().join("ponsd.sock")),
+        ("PONS_GH", fake_bin().join("gh")),
+    ]
+}
+
 /// Isolate `cmd` (see the crate docs). Settings the test made on `cmd`
 /// win, except that `PATH` always gets the fakes.
 pub fn isolate(cmd: &mut Command) -> &mut Command {
@@ -191,6 +204,12 @@ pub fn isolate(cmd: &mut Command) -> &mut Command {
     cmd.env("PATH", with_fakes(&path));
     if explicit(cmd, "HOME").is_none() {
         cmd.env("HOME", home());
+    }
+    #[cfg(windows)]
+    for (key, value) in windows_env() {
+        if explicit(cmd, key).is_none() {
+            cmd.env(key, value);
+        }
     }
     if explicit(cmd, "PONS_HOME").is_none() && !process_isolated() {
         cmd.env("PONS_HOME", pons_home());
@@ -226,6 +245,10 @@ pub unsafe fn isolate_process() {
     unsafe {
         std::env::set_var("PATH", with_fakes(&path));
         std::env::set_var("HOME", home());
+        #[cfg(windows)]
+        for (key, value) in windows_env() {
+            std::env::set_var(key, value);
+        }
         std::env::set_var("PONS_HOME", pons_home());
         std::env::set_var("PONS_AGENT_DETECT", "off");
         std::env::set_var(FORBID_ENV, "1");
@@ -255,6 +278,8 @@ mod tests {
         );
     }
 
+    /// Windows doesn't run scripts: there a fake just fails to start.
+    #[cfg(unix)]
     #[test]
     fn a_faked_cli_fails_and_is_logged() {
         let log =

@@ -182,7 +182,7 @@ pub fn is_older(installed: Option<&str>, bundled: Option<&str>) -> bool {
 }
 
 fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    pons_platform::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -201,6 +201,11 @@ fn is_executable(path: &Path) -> bool {
 
 /// The first executable `name` in `path_env` (a PATH value).
 pub fn which(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        pons_platform::process::find_on_path(name.as_ref(), path_env)
+    }
+    #[cfg(not(windows))]
     std::env::split_paths(path_env?)
         .map(|dir| dir.join(name))
         .find(|file| is_executable(file))
@@ -374,7 +379,7 @@ pub fn bundled_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     let exe = std::env::current_exe().ok()?;
-    let exe = exe.canonicalize().unwrap_or(exe);
+    let exe = pons_platform::paths::canonicalize(&exe).unwrap_or(exe);
     exe.parent().map(PathBuf::from)
 }
 

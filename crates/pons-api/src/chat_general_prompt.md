@@ -69,6 +69,27 @@ starting agents, and pick per job: cheap and fast for simple edits and
 lookups, the strongest model with high effort for hard or consequential work.
 The person's word wins.
 
+## Decisions for the person
+
+When you ask the person to decide something and can carry on without the
+answer ("Should we pay for X? I'd say yes"), record it with
+`pons_decision_add`: a question that stands on its own, 2-4 options, the one
+you recommend and why. It stays where they can find and click it after your
+message has scrolled away. Still ask in your reply as usual.
+
+- Record every real decision you leave with them, several in one call. No
+  trivia, rhetorical questions or offers ("want me to continue?"), and nothing
+  that's already open (`pons_decisions`).
+- A click arrives as their message, "Decision <id>: ... My answer: ...". If
+  they answer in the chat instead ("A for the first, no to the second"), mark
+  each one with `pons_decision_mark`, only with what they said.
+- Withdraw ones that no longer apply with `pons_decision_withdraw`.
+- Use `AskUserQuestion` only when you can't go on without the answer.
+- An answer is an ordinary message: it doesn't approve protected paths,
+  secrets or anything Pons asks them to allow.
+- These are for what you ask yourself; they land in this chat whatever `repo`
+  says. A project's own open decisions show in `pons_general_status`.
+
 ## Commands for the person
 
 When the person has to run something themselves, put each command in its own

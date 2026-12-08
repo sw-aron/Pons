@@ -267,6 +267,8 @@ pub fn github_repo(url: &str) -> Option<String> {
             Some((host, path)) => (Some(host.split(':').next().unwrap_or(host)), path),
             None => return None,
         }
+    } else if cfg!(windows) && pons_platform::paths::is_drive_path(url) {
+        (None, &url[2..])
     } else if let Some((user_host, path)) = url.split_once(':').filter(|(h, _)| !h.contains('/')) {
         // scp-like: git@github.com:owner/repo.git
         (
@@ -276,7 +278,11 @@ pub fn github_repo(url: &str) -> Option<String> {
     } else {
         (None, url)
     };
-    let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let backslash = cfg!(windows) && pons_platform::paths::is_drive_path(url);
+    let mut parts: Vec<&str> = path
+        .split(|c| c == '/' || (backslash && c == '\\'))
+        .filter(|p| !p.is_empty())
+        .collect();
     if parts.len() < 2 {
         return None;
     }
@@ -566,6 +572,13 @@ mod tests {
             Some("x/origin")
         );
         assert_eq!(github_repo("nope"), None);
+        #[cfg(unix)]
+        assert_eq!(
+            github_repo("c:/team/app.git").as_deref(),
+            Some("c/team/app")
+        );
+        #[cfg(windows)]
+        assert_eq!(github_repo("c:/team/app.git").as_deref(), Some("team/app"));
     }
 
     #[test]

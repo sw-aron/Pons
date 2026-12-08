@@ -1,5 +1,8 @@
 //! Drives `pons mcp` over stdio the way an agent (Claude Code, Codex) does.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
@@ -203,6 +206,12 @@ fn agent_workflow_over_mcp() {
             "pons_daemon_serve_remote",
             "pons_daemon_status",
             "pons_daemon_uninstall",
+            "pons_decision_add",
+            "pons_decision_answer",
+            "pons_decision_dismiss",
+            "pons_decision_mark",
+            "pons_decision_withdraw",
+            "pons_decisions",
             "pons_deploy",
             "pons_device_add_ssh",
             "pons_device_code",

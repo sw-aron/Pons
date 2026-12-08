@@ -2,10 +2,11 @@ name: Windows
 
 # Builds and tests Pons on Windows on the owner's laptop (self-hosted runner,
 # label pons-windows). The runner's job-start guard refuses anything not
-# started by the owner's accounts on sw-aron/Pons. Until ponsd builds on
-# Windows (#150) it fails, so it runs on demand only (Actions › Windows › Run
-# workflow), never on its own: a check that always fails just teaches everyone
-# to ignore red. When #150 lands it joins test.yml (releases and nightly).
+# started by the owner's accounts on sw-aron/Pons. These commands pass there by
+# hand, but this workflow hasn't yet (#150), so it runs on demand only (Actions ›
+# Windows › Run workflow), never on its own: a check that always fails just
+# teaches everyone to ignore red. Once it passes it joins test.yml (releases and
+# nightly). The desktop app is compiled and tested, not packaged.
 on:
   workflow_dispatch:
 
@@ -37,6 +38,18 @@ jobs:
           }
           rustup show active-toolchain
           if ($LASTEXITCODE -ne 0) { rustup toolchain install }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Build the desktop frontend (Tauri embeds apps/desktop/dist)
+        shell: powershell
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
 
       - name: Build
         shell: powershell

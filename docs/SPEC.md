@@ -55,7 +55,8 @@ Two ideas beyond a single repo:
 - Replacing git's on-disk format (v1 stores git objects; see Storage).
 - Multi-user permissions beyond `ponsd`'s remote roles (see "Remote access"),
   hosted service, web UI.
-- Windows support (macOS and Linux first).
+- Running Pons on Windows day to day. It builds and passes its tests there
+  ("Windows").
 
 ## Concepts
 
@@ -94,6 +95,7 @@ when it isn't running (`PONS_DAEMON=auto|require|off`).
 ### Monorepo layout
 
 ```
+crates/pons-platform what differs between operating systems (see "Windows")
 crates/pons-core     domain types, repo config, SQLite metadata store
 crates/pons-engine   repos, lanes, snapshots, landing (jj-lib + git backend)
 crates/pons-api      the request type shared by CLI, daemon and MCP; the client
@@ -618,6 +620,9 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Watch projects (their events go to the general chat) | `pons general watch <repo>… -m <instructions>` | `pons_general_watch` (`repos`, `instructions`) |
 | Stop watching | `pons general unwatch [<repo>…] [--id N] [--all]` | `pons_general_unwatch` (`id`, `repos`, `all`) |
 | Message a repo's main chat as the general chat | `pons general send <repo> <message> [--actor]` | `pons_general_send` (`repo`, `message`) |
+| Decisions waiting for the owner (L116) | `pons chat decisions [--all]` | `pons_decisions` (`all`) |
+| Answer or dismiss one (a person only) | `pons chat decision answer <id> <option>\|-m <text>`, `pons chat decision dismiss <id>` | `pons_decision_answer` (`id`, `option` or `text`), `pons_decision_dismiss` (`id`) |
+| Record, withdraw, mark as answered in the chat | `pons chat decision add <question> -o <label[=description]>… [--recommend --reason --context]`, `withdraw <id>… [--reason]`, `mark <id> <answer> [--message <seq>]` | `pons_decision_add` (`decisions`), `pons_decision_withdraw` (`ids`, `reason`), `pons_decision_mark` (`id`, `answer`, `message`) |
 | End the chat session (settle lanes, summary, archive) | `pons chat end [--wait]` | `pons_chat_end` |
 | Chat sessions: list, show, delete | `pons chat sessions\|show <id>\|delete <id>` | `pons_chat_sessions`, `pons_chat_show` (`id`), `pons_chat_delete` (`id`) |
 | The briefing a fresh chat session gets | `pons chat briefing` | `pons_chat_briefing` |
@@ -694,7 +699,7 @@ inside a lane default to that lane.
 ### Daemon protocol
 
 `ponsd` listens on a Unix socket (`~/.pons/ponsd.sock`, mode 0600, or
-`$PONS_SOCKET`). Each line from a client is a JSON envelope:
+`$PONS_SOCKET`; on Windows a named pipe, see "Windows"). Each line from a client is a JSON envelope:
 `{"id": 1, "repo": "<any path in the repo or a lane>", "method": "land", "params": {"lane": "x"}}`.
 Each reply line is `{"id": 1, "result": ...}` or `{"id": 1, "error": "..."}`.
 Methods match the `Request` enum in `crates/pons-api`, and `PROTOCOL_VERSION`
@@ -1916,7 +1921,8 @@ still hold):
   cover the lanes too), and the pons tools the chat must not call on itself:
   `pons_chat_send`, `pons_chat_unsend` (#183), `pons_chat_stop`, `pons_chat_reset`, `pons_chat_end`,
   `pons_chat_delete`, `pons_approve`, `pons_chat_answer`,
-  `pons_permission_prompt`, `pons_chat_run`, `pons_chat_run_stop` (#147);
+  `pons_permission_prompt`, `pons_chat_run`, `pons_chat_run_stop` (#147),
+  `pons_decision_answer`, `pons_decision_dismiss` (L116);
   `pons_chat_delete`, `pons_approve`, `pons_chat_answer`, `pons_chat_mode`,
   `pons_permission_prompt`; and the file tools on Pons's own state
   (`~/.pons/agents.toml`, `permissions.toml`, `chat/**`);
@@ -2018,7 +2024,8 @@ cost_usd, lanes, summary, current}]`; `chat_show {id}` → `{session,
 entries}`; `chat_delete {id}` → `ChatSession`; `chat_briefing` → `{text}`; `chat_events` (see below);
 `chat_run`, `chat_run_stop` and `chat_run_output` ([`!`
 commands](#-commands-and-code-block-actions-147)). `ChatStatus.shells` lists
-the chat's running commands.
+the chat's running commands, `ChatStatus.decisions` its open
+[decisions](#decisions-l116).
 `pons chat send --wait` follows with `chat_log`
 until the turn answering its message ends (non-zero exit if it failed or was
 stopped); `pons chat log -f` follows forever. For the app (#66): load with
@@ -2095,7 +2102,8 @@ round Stop (the only red in the app, a state colour) while a turn runs;
 messages are queued, and New session (`chat_reset`, after a confirmDialog)
 sits in the header. A new-session notice ("started session N", "session N ended") clears what came
 before it. Unknown entry kinds render as notices. A sent message has its
-time to its right (with the date if it wasn't today). The transcript ends above
+time to its right (with the date if it wasn't today), in the margin so
+messages line up; without room there, on hover. The transcript ends above
 the composer however tall it gets (text, chips, window size): a reader at the
 end stays there, one who scrolled up keeps their place, and typing never
 scrolls it. Markdown tables render as on GitHub (a header and a separator row
@@ -2203,7 +2211,8 @@ when agents are done is a queued exit (#129, below); a repo-wide
 with a briefing built from Pons state instead of the old transcript: the last
 ended session's summary, open lanes (owner actor, files changed, conflict,
 behind trunk, issue), the latest handoff notes, running agents, the landing
-queue, open issues (first 15) and the last 5 landings. It's prepended to the
+queue, open issues (first 15), the last 5 landings and the open
+[decisions](#decisions-l116). It's prepended to the
 first turn's prompt (followed by the person's message) rather than passed with
 `--append-system-prompt`, because the system prompt is given again on every
 `--resume` and the briefing must stay in the session's history as of its
@@ -2896,6 +2905,71 @@ commands (`echo`, `ls`, ...) are auto-allowed by Claude Code itself, and the
 person's own Claude Code allow rules still apply. An agent run with
 approvals blocks until someone answers (or the timeout denies).
 
+### Decisions (L116)
+
+Questions a chat leaves for the owner without stopping, kept where they can
+be found and clicked after the message that asked has scrolled away. A
+repo's main chat and the general chat have them; lane agents don't (they say
+what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
+
+- **What's stored.** In the chat's `chat.json` (`decisions`), so they outlive
+  sessions: `{id, question, context?, options: [{label, description?}] (2-4),
+  recommended?, reason?, state (open, answered, dismissed, withdrawn),
+  answer?, message?, note?, asked_by?, closed_by?, after, created_at,
+  closed_at?}`. `id` counts up per chat; `message` is the `seq` of the
+  person's message with the answer, `after` the chat's last `seq` when it was
+  recorded. At most 30 open; the 50 latest closed are kept. The question,
+  labels and reasons are cut to one line (so they can't pose as more of the
+  message that quotes them), `recommended` must be one of the labels, and a
+  question that's already open is refused.
+- **Requests.** `chat_decisions {all?}` → `[Decision]`; `chat_decision_add
+  {decisions, by?}` (all or none), `chat_decision_withdraw {ids, reason?,
+  by?}` → `[Decision]`; `chat_decision_mark {id, answer, message?, by?}`,
+  `chat_decision_dismiss {id, by?}` → `Decision`; `chat_decision_answer {id,
+  option? | text?, by?}` → `{decision, id, queued, status}`. `option` is a
+  label or its number. Each write emits a `chat` `status` event.
+- **Answering sends a message.** The person's answer goes to the chat as
+  their ordinary message, through the normal queue (a running turn is fine):
+  `Decision 3: Pay for X?` / `My answer: Yes`. It's queued in the same update
+  that closes the decision, so a double click, or the desktop and phone at
+  once, send one message; the others get "already answered". Taking that
+  message back (`chat_unsend`, `chat_stop {clear_queue}`) opens the decision
+  again. Cleared messages are recorded as unsent and cannot be used later
+  as evidence of an answer. Dismissing sends nothing.
+- **Answered in the chat.** The agent marks it, with nothing sent:
+  `chat_decision_mark` needs a person's message (`human:`) that the chat has
+  read, sent after the decision was recorded (default: the latest).
+  CLI and MCP chat sends inside a run retain the run's agent identity even
+  if `--actor`/`actor` claims a person or the actor environment is missing.
+  This includes General sending into a repo chat, so an agent's message
+  cannot become evidence of an owner's answer.
+- **Only a person answers or dismisses.** A `by` that isn't `human:` is
+  refused; `pons_decision_answer` and `pons_decision_dismiss` are in the
+  self-tool denies, refused by the policy in every mode (even if "always
+  allowed"), and refused by `pons mcp` and the CLI inside chats and agents.
+  The chat may add, withdraw and mark without asking, only in its own chat
+  (`repo` is ignored); lane agents may do none of it. Over remote,
+  `chat_decisions` is `read` and the rest need what `chat_send` needs; the
+  person is the principal, and a `by` naming an agent stays an agent.
+- **Never an approval.** An answer is only a message: it doesn't approve
+  protected paths, waive secrets or answer a permission request. Everything
+  the agent wrote renders as plain text.
+- **Prompts.** Both chats are told to record every real decision they leave
+  with the person, still ask in the reply, mark what's answered there,
+  withdraw what's stale, and keep `AskUserQuestion` for when they can't go
+  on. A fresh session's briefing lists the open ones.
+- **Desktop.** "Decisions · N" above the composer, at any scroll position and
+  only when some are open, opens a compact panel: each question with its
+  context, the options as buttons (the recommended one first and marked, with
+  its reason), "Something else" and Dismiss. One click answers; the rest
+  stay. A "Decisions" row with the count under General, again only when some
+  are open, opens a page (route `{kind: "decisions"}`) of every open one
+  across General and the projects, with a link to each chat and the recently
+  decided ones folded; a project that can't be read is named and the others
+  still show. Nothing is added to the transcript but the sent message.
+- **Phone.** The same panel above the composer in the chat screen, for
+  devices that may send. There's no page across projects.
+
 ### Pons events wake the chat (#65)
 
 `ponsd` feeds the repo's [notifications](#desktop-notifications-m7)
@@ -2953,8 +3027,10 @@ alone.
 **Store.** Values live in the OS keychain: the macOS login keychain through
 `security` (service `pons`, account = the name; the value goes in on stdin,
 hex encoded, so it is never in a process's arguments) or the Secret Service
-through `secret-tool` on Linux (libsecret; a clear error when it's missing).
-No new dependencies. `~/.pons/secrets.toml` (`$PONS_HOME`) holds only
+through `secret-tool` on Linux (libsecret; a clear error when it's missing),
+or Credential Manager on Windows (generic credentials `pons/<name>~<hash>`, at
+most 2560 bytes each; a longer value is refused).
+No new dependencies on macOS or Linux. `~/.pons/secrets.toml` (`$PONS_HOME`) holds only
 metadata, one `[[secret]]` per name: `name`, `description`, scope (`global`,
 or `repos` = repo roots), `created_at`, `rotated_at`, `version` and `grants`.
 Names are environment variable names and unique per user. A new secret is
@@ -4541,26 +4617,134 @@ land --test`, the landing queue, the queue-exit flow and the phone's
   repo with no remotes; the runner refuses a commit that isn't already
   there and never fetches.
 
-**Windows as a ponsd host (not yet, #150).** A Windows machine joins over SSH
-today. Running ponsd itself on Windows (so it can pair, or be a host) needs:
-the daemon's Unix socket (`~/.pons/ponsd.sock`, tokio `UnixListener`, the
-CLI's `UnixStream` client) replaced by a named pipe
-(`\\.\pipe\pons-<user>`, tokio's `named_pipe`) behind one transport
-trait; `std::os::unix` uses (0600 permissions in `pons-core::remote`,
-`broker`, `registry`; `PermissionsExt` in ponsd; process groups and `kill
--KILL -<pgid>` in checks, previews and agents) replaced by Windows ACLs and
-job objects; `/dev/urandom` replaced by `getrandom`; SIGTERM handling by
-`ctrl_c`/service control; `sh -c` for checks and previews by a configurable
-shell (cmd or PowerShell); the keychain backend (Windows Credential
-Manager); the service manager (`pons daemon install` uses launchd/systemd:
-a Windows service or a scheduled task); and path handling (`HOME` →
-`USERPROFILE`, drive letters in lane paths and repo keys). The device
-protocol is already OS-neutral (JSON over HTTP, git smart HTTP).
+**Windows as a ponsd host.** A Windows machine joins over SSH, or by running
+ponsd itself ("Windows", below). The device protocol is the same everywhere
+(JSON over HTTP, git smart HTTP).
 
 **Not yet.** Routing for agents, builds, previews and deploys; several
 checks in parallel across machines; cancelling a remote run from the
 caller; streaming a ponsd device's log by SSE instead of polling; removing
 old scratch repos; an `org` network provider.
+
+## Windows
+
+Pons builds on Windows (#150), and that's the goal: `pons`, `ponsd` and the
+desktop app compile, and the tests pass. **Status: built and tested by hand on
+one Windows 11 laptop (2026-12-07); not yet in CI.** Running it there is
+possible but not a goal. Everything that differs between operating systems is in
+`crates/pons-platform`; other crates ask it instead of using `libc`,
+`std::os::unix` or Windows APIs. A permission, token or keychain path that fails
+on Windows is an error, never a silent fallback.
+
+**Not supported on Windows** (each says so): ponsd as a background service
+("Service", below), Claude Code and Codex lane agents (below), and in the app
+opening a terminal, a file's folder or a link. The app has no installer there.
+**Not tested:** access from another account (pipe, files), elevated and normal
+runs of the same person meeting, disks without access lists, and using the app.
+
+| | macOS, Linux | Windows |
+|---|---|---|
+| Local transport | Unix socket, 0600 | named pipe `\\.\pipe\pons-<SID>`; a `$PONS_SOCKET` that is a file path becomes `pons-<SID>-<hash of the path>` |
+| Owner-only files | mode 0600 / 0700 | protected DACL with one entry, the user |
+| Randomness | `getrandom` | `getrandom` |
+| Home | `$HOME` | `%USERPROFILE%` |
+| Process trees | process group, `kill` | Job Object, `TerminateJobObject` |
+| Background wrapper | an `sh` script | hidden `pons supervise` (a person never runs it; no MCP tool) |
+| Stopping ponsd | SIGTERM, Ctrl-C | Ctrl-C, closing its window, logoff, shutdown |
+| Shell for checks, previews, deploys, `!` | `sh` (`!`: `$SHELL`) | `cmd`, or `$PONS_SHELL`, or `shell` in `~/.pons/machine.toml` |
+| Secrets | `security`, `secret-tool` | Credential Manager |
+| Service | launchd, systemd | none |
+
+- **Pipe.** The daemon creates the first instance or fails, refuses remote
+  clients, and sets an owner-only DACL. The name could be claimed first by
+  another process, so the client checks that the pipe's owner is its own
+  account before it sends anything, and lets the server identify but not
+  impersonate it.
+- **Owner-only files** are opened through `pons_platform::private` (`create`,
+  `append`, `write`), which makes them private as they're created. Nothing makes
+  an existing file private: until then someone else could have opened it, and on
+  Windows an open handle keeps its access. Attachments, chat prompts, briefings,
+  transcripts and `chat.json`, logs (agents, previews, chats, `!` commands,
+  checks, device jobs, the queued exit's deploy, the chat and agent workers) and
+  the broker's file backend all use it.
+  Copies of private text in metadata use it too: agent runs and queues, tasks,
+  preview and `!` command records, turn history, session summaries in
+  `session.json`, and the queued exit's report. Empty locks and exit codes
+  contain no such text and keep the directory's permissions. On Windows
+  `create` replaces an old file, `append` refuses one that isn't already
+  owner-only, and both check that the access list took (FAT ignores it). On
+  macOS and Linux an old file is set to 0600 when it's opened; failing to is an
+  error.
+- **Processes.** A command the caller waits for (checks) starts suspended, joins
+  a job and is resumed, so nothing it starts escapes. A background command
+  (agents, chat turns, previews, deploys) runs under `pons supervise`, which puts
+  itself in the job `Global\pons-tree-<pid>` so any later `pons` can stop it by
+  pid; if it can't make the job, the command doesn't start. What a command left
+  running ends with it. If the parent's job forbids detaching a background
+  command, starting it fails explicitly; it must not silently stay in the
+  parent's job. Jobs that forbid it: Task Scheduler's and cargo's. A background
+  command doesn't inherit its starter's own input and output, or whoever reads
+  that output would wait for the command to end; and git never gets Pons's input,
+  which under `pons mcp` is being read (git hangs).
+- **Stopping** on Windows succeeds only once the job is empty and its wrapper has
+  ended, within 5 s. Access denied, a job that won't end, and a running wrapper
+  whose job isn't there yet (it's starting; also a pid that now belongs to
+  another program) are errors. Then nothing is recorded: no exit code 143, the run
+  or turn still counts as running, its approvals stay pending, a `!` command
+  isn't marked stopped, and a task (`task rm --stop`), lane or chat session isn't
+  removed or archived. `pons-api`'s `stopping` is the only place that writes 143.
+  PID liveness also treats an access error as possibly running, so it cannot
+  skip the stop and hide its failure. On macOS and Linux, signalling a process
+  group still never fails (the existing best-effort behavior).
+- **Shells.** `cmd` (`/d /s /c`) takes one line; a command of several lines is
+  refused with a message. `powershell` and `pwsh` get it encoded and exit with
+  the last command's status. `sh` is Git Bash's, on PATH.
+- **Service.** There isn't one: `pons daemon install`, `uninstall` and `restart`
+  are refused with "run `ponsd` in a terminal". A scheduled task at logon was
+  tried and removed: Task Scheduler keeps ponsd in a job that forbids detaching,
+  so it couldn't start background commands.
+- **Paths.** Canonical paths lose the `\\?\` prefix; paths in scopes, reviews
+  and the API use `/`. Lane names and repo keys Windows can't store (`con`, `a:b`, a trailing dot) are refused.
+  On Windows, `C:\...` is a local path, not an SSH remote. Unix keeps treating
+  single-letter hosts as SSH remotes. `core.autocrlf` becomes jj's
+  `working-copy.eol-conversion`, so Pons writes lane files with the line endings
+  git would.
+- **Tests.** Integration tests that drive `sh` fakes are `#![cfg(unix)]`. The test
+  kit also sets `USERPROFILE`, `PONS_SOCKET` and `PONS_GH` there, so tests don't
+  touch the real home, ponsd or `gh`.
+- **Claude Code** isn't started on Windows, by the chats or as a lane agent: its
+  deny rules (the main checkout, Pons's own state) are written as paths, and in
+  Full access they don't hold. Tried with Claude Code 2.1.282: a rule written
+  `//c/Users/…` (or `//C/…`, `C:/…`, `C:\…`; not `//C:/…` or `/C:\…`, which match
+  nothing) stops Edit, Write and NotebookEdit in every approval mode for the usual
+  spellings: either slash, drive letter or folder in any case, `/c/…`, `..`,
+  relative. But the same file spelled `\\?\C:\…`, `\\.\C:\…`, with an 8.3 short
+  name (`ARONMI~1`) or through `\\localhost\C$` is written in Full access, and not
+  even a rule denying everything (`//**`) stops `\\.\`. In Ask those spellings ask
+  first; in Auto its classifier decides (not tried). `paths::claude_rule` is an error there, so the settings that
+  hold the rules can't be built; an agent start or queue says so before making a
+  lane, a chat message gets a failed turn that says so. To lift it, every
+  spelling must be refused: say by a `PreToolUse` hook that resolves the path
+  first, or by not offering Full access there. Testing agents and `pons ask`
+  don't use those rules (they run their separately configured commands).
+- **Codex lane agents are also refused on Windows**, before creating a lane or
+  queueing a run, and again at spawn for saved queues and retries. The laptop's
+  Codex 0.150.1 `workspace-write` probe with `windows.sandbox = "unelevated"`
+  refused shell writes outside the lane, in the home and in `.git`; without
+  that setting it ran no commands. That does not verify Pons's complete launch
+  policy: native `apply_patch`, the `"elevated"` sandbox and Auto's escalations
+  weren't tested, and Full access explicitly passes
+  `--dangerously-bypass-approvals-and-sandbox`. [OpenAI's Windows sandbox
+  documentation](https://learn.chatgpt.com/docs/windows/windows-sandbox) likewise
+  says Full access is not confined to the project. To lift the refusal, enforce
+  and verify a Windows launch policy that protects the main checkout and Pons's
+  state for shell and native edits in every offered mode, including alternate
+  path spellings. No environment override. Unix agent modes are unchanged.
+
+**Limits.** No chats or Claude/Codex lane agents yet (above). Once there are, a chat
+turn is always its own process (no live input; that needs a FIFO). Agent CLIs
+installed by npm (`claude.cmd`) can't take prompts of several lines: install the
+native one. `pons cli install` and desktop notifications don't work. The desktop app isn't ported (`terminal.rs`).
 
 ## Decisions log
 
@@ -4659,3 +4843,9 @@ old scratch repos; an `org` network provider.
 | 2026-12-04 | Chat attachments read back by message id and index (#199), not by path: the remote API still never takes a path, and the host resolves the file from the transcript's record inside the message's own `attachments/<id>/` folder, so the request can't name anything else on disk. It's `read` like `chat_log`, since the log already names the files. Thumbnails are made on the host (the `image` crate, pure Rust, so Linux hosts work too; `sips` would be macOS-only) at 320 px JPEG by default so a weak connection gets a few KB per photo; the phone caches them for the session. Full files are only fetched on tap or Edit. Thumbnails aren't cached on disk: decoding a ≤10 MB photo is fast and the phone's cache absorbs repeats. Only the main chat: lane agent chats don't take phone attachments. |
 | 2026-12-04 | General chat (L112): the existing chat runner keyed to a workspace at `~/.pons/general` rather than a separate implementation, addressed by a reserved id (`@general`) because phones can't know the host's home path and a relative name like `general` could be a real directory. It may edit its workspace and registered repos' lanes but never their main checkouts, so it can't route around landing; it has no queued exit (that lands and pushes one repo) and events don't wake it. |
 | 2026-12-04 | General chat as top-level orchestrator (L112): it steers repo main chats only by messages (the same queue path as a person's, from `agent:general-chat`), so repo chats stay layer 1 and the depth rules are untouched. It hears nothing from projects unless the owner asks it to watch them: an explicit watch (repos + the owner's instructions) stored in the general chat's state, ended by the owner or by the general chat's session ending (simpler than cross-session watches, and a fresh session starts without stale instructions). Messaging an unwatched repo's chat goes through the permission prompt in every mode (an `ask` rule), so the owner's approval is the "owner asked". Approvals stay the owner's. |
+| 2026-12-07 | Windows (#150): one crate, `pons-platform`, holds every OS difference. The pipe is named by SID and the client checks its owner before it sends. Background commands stop by a job named after their pid, made by a hidden `pons supervise`, since Windows has no process groups to signal. `sh` stays the only check shell on macOS and Linux. |
+| 2026-12-07 | Windows (#150), after review: owner-only files are private from creation, through one helper, and there's no "restrict this file" call to get wrong. Stopping a tree returns an error unless it was seen to end, and only then is it recorded. Claude Code is refused on Windows until its path rules are seen to hold there; no override, since a wrong guess fails silently. |
+| 2026-12-07 | Windows (#150), after trying it on a laptop: Claude Code stays refused, since in Full access its deny rules miss some spellings of a path (`\\.\`, 8.3 names). The initial decision to allow Codex based on a shell sandbox probe is superseded by the re-review below. |
+| 2026-12-07 | Windows (#150), landing re-review: refuse Codex lane agents too, at request and spawn, until Pons verifies protection of the main checkout and its own state for native edits and every offered approval mode; Full access bypasses the tested sandbox. Private text duplicated in metadata must use the same private creation helper as logs and transcripts. Unknown Windows PID liveness counts as running, so access-denied errors cannot bypass stop failure handling. |
+| 2026-12-07 | Windows (#150), narrowed by the owner: Pons has to build on Windows, not run there. So no background service (the scheduled task couldn't start background commands, and fixing that isn't worth it), and the desktop app only has to compile: what it does through macOS programs is an error there. |
+| 2026-12-07 | Decisions (L116): kept in the chat's own `chat.json` rather than as approvals, because nothing waits for them and they outlive the turn and the session. An answer is the person's ordinary message, queued in the update that closes the decision, so it needs no new delivery path and can't be sent twice. Agents may mark one answered (people answer in prose too) but only against a person's later message; answering and dismissing are for people alone. Lane agents have none: the main chat is who talks to the owner. |

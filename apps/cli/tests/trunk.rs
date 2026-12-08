@@ -2,6 +2,9 @@
 //! and commits for a repo whose remote claims to be github.com/o/r. No
 //! network.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

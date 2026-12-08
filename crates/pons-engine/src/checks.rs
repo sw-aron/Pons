@@ -22,6 +22,7 @@ use jj_lib::object_id::ObjectId as _;
 use pons_core::broker::{self, Injection};
 use pons_core::project::{CheckSpec, PROJECT_FILE, ProjectConfig};
 use pons_core::{CheckResult, CheckStatus};
+use pons_platform::process::Tree;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result, io_err};
@@ -306,9 +307,9 @@ fn run_one(plan: &CheckPlan, spec: &CheckSpec) -> CheckResult {
             },
         ),
         (Ok(injection), Some(cmd)) => {
-            let mut command = Command::new("sh");
-            command.arg("-c").arg(cmd);
-            let (status, summary, output) = match run_captured(plan, spec, command, injection) {
+            let finished =
+                shell_command(cmd).and_then(|command| run_captured(plan, spec, command, injection));
+            let (status, summary, output) = match finished {
                 Ok(Finished::Exited(Some(0), output)) => {
                     (CheckStatus::Pass, "exit 0".to_owned(), output)
                 }
@@ -372,7 +373,7 @@ fn run_agent(
     if !injection.is_empty() {
         prompt.push_str(&broker_prompt(&injection.names()));
     }
-    let mut command = Command::new(program);
+    let mut command = Command::new(pons_platform::process::program(program));
     command.args(args.iter().map(|a| a.replace("{prompt}", &prompt)));
     match run_captured(plan, spec, command, injection) {
         Ok(Finished::Exited(code, output)) => match parse_verdict(&output) {
@@ -504,6 +505,11 @@ fn run_captured(
     finished
 }
 
+/// A check's command line in this machine's shell (`sh -c` but on Windows).
+fn shell_command(run: &str) -> Result<Command, String> {
+    pons_core::shell::configured()?.command(run)
+}
+
 /// Run one command check (`sh -c <run>`) in `workdir` with `env`, writing
 /// its output to `log_path` as it goes (appended, and left there, so a
 /// caller can stream it). Used by devices (#134), which run a host's
@@ -522,9 +528,9 @@ pub fn run_command_check(
             String::new(),
         );
     };
-    let mut command = Command::new("sh");
-    command.arg("-c").arg(cmd);
-    match run_logged(workdir, spec, command, env, log_path, true) {
+    let finished = shell_command(cmd)
+        .and_then(|command| run_logged(workdir, spec, command, env, log_path, true));
+    match finished {
         Ok(Finished::Exited(Some(0), output)) => (CheckStatus::Pass, "exit 0".to_owned(), output),
         Ok(Finished::Exited(code, output)) => (
             CheckStatus::Fail,
@@ -556,14 +562,12 @@ fn run_logged(
     } else {
         0
     };
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(append)
-        .truncate(!append)
-        .open(log_path)
-        .map_err(|e| format!("creating log file: {e}"))?;
-    broker::restrict(log_path);
+    let log = if append {
+        pons_platform::private::append(log_path)
+    } else {
+        pons_platform::private::create(log_path)
+    }
+    .map_err(|e| format!("creating log file: {e}"))?;
     let log_err = log
         .try_clone()
         .map_err(|e| format!("creating log file: {e}"))?;
@@ -575,27 +579,29 @@ fn run_logged(
     for (k, v) in env {
         command.env(k, v);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("could not start {program:?}: {e}"))?;
+    let mut tree =
+        Tree::spawn(&mut command).map_err(|e| format!("could not start {program:?}: {e}"))?;
     let deadline = Instant::now() + spec.timeout();
     let finished = loop {
-        match child.try_wait() {
+        match tree.try_wait() {
             Ok(Some(status)) => break Some(status.code()),
             Ok(None) if Instant::now() >= deadline => {
-                kill_group(&mut child);
+                tree.kill().map_err(|e| {
+                    format!(
+                        "timed out after {}s and couldn't be stopped, so it may still be running: {e}",
+                        spec.timeout().as_secs()
+                    )
+                })?;
                 break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => {
-                kill_group(&mut child);
-                return Err(format!("waiting for {program:?}: {e}"));
+                let left = match tree.kill() {
+                    Ok(()) => String::new(),
+                    Err(e) => format!(" (and it couldn't be stopped: {e})"),
+                };
+                return Err(format!("waiting for {program:?}: {e}{left}"));
             }
         }
     };
@@ -604,18 +610,6 @@ fn run_logged(
         Some(code) => Finished::Exited(code, output),
         None => Finished::TimedOut(output),
     })
-}
-
-fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{}", child.id())])
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// The last [`OUTPUT_TAIL`] bytes of a file, from `from` on.
@@ -680,10 +674,14 @@ pub(crate) fn tree_of(root: &Path, commit: &str) -> Result<String> {
     git_output(root, &["rev-parse", &format!("{commit}^{{tree}}")]).map(|s| s.trim().to_owned())
 }
 
+/// Whether a git command succeeds. Like every command Pons runs, it doesn't
+/// get Pons's own input: under `pons mcp` that's the agent's messages, and on
+/// Windows git hangs looking at a pipe that's being read.
 pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> bool {
     Command::new("git")
         .args(args)
         .current_dir(dir)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()

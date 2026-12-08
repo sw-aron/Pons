@@ -1,0 +1,4 @@
+# Compiled into the programs, so the same on every system: Git for Windows
+# would check them out with CRLF.
+crates/pons-api/src/*.md text eol=lf
+*.sh text eol=lf

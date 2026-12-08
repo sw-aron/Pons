@@ -148,6 +148,13 @@ function describe(repo: string, rawName: string, input: unknown, result: string 
     case "pons_agent_stop": return a("Stopped the agent on", undefined, laneLink());
     case "pons_agent_log": return a("Read the agent log of", undefined, laneLink());
     case "pons_agents": return a("Listed agents", undefined, [tab("agents", "agents")]);
+    case "pons_decision_add": {
+      const n = Array.isArray(inp.decisions) ? inp.decisions.length : 1;
+      return a(n === 1 ? "Left you a decision" : `Left you ${n} decisions`);
+    }
+    case "pons_decision_mark": return a("Marked a decision as answered", str(inp.answer));
+    case "pons_decision_withdraw": return a("Withdrew a decision");
+    case "pons_decisions": return a("Checked the open decisions");
     case "pons_publish": return a("Published landings", undefined, [tab("landing", "landing"), ...prLinks(result)]);
     case "pons_queue_add": return a("Queued for landing", undefined, [...laneLink(str((inp.lanes as unknown[] | undefined)?.[0])), tab("landing", "queue")]);
     case "pons_queue_remove": return a("Took off the queue", undefined, laneLink());

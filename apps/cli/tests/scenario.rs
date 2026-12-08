@@ -9,6 +9,9 @@
 //! and GitHub (a fake `gh`) are all temp-dir stand-ins, and the coding agent
 //! is a fake `claude` that runs a script the test hands it.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;

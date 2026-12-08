@@ -1148,6 +1148,24 @@ export interface GeneralWatch {
   created_at: number;
 }
 
+/** A question a chat left for the owner (L116); nothing waits for it. All
+ * but `answer` is the agent's text: show it as plain text. */
+export interface Decision {
+  id: number;
+  question: string;
+  context?: string;
+  options: { label: string; description?: string }[];
+  /** The label of the option the chat recommends, and why. */
+  recommended?: string;
+  reason?: string;
+  state: "open" | "answered" | "dismissed" | "withdrawn";
+  /** What the person answered: an option's label or their own words. */
+  answer?: string;
+  /** Unix milliseconds. */
+  created_at: number;
+  closed_at?: number;
+}
+
 export interface ChatStatus {
   /** The repo root, or the general chat's workspace. */
   repo: string;
@@ -1155,6 +1173,8 @@ export interface ChatStatus {
   general?: boolean;
   /** The general chat's watches (L112): projects whose events it gets. */
   watches?: GeneralWatch[];
+  /** Decisions waiting for the owner (L116), oldest first. */
+  decisions?: Decision[];
   running: boolean;
   turn: number | null;
   /** Unix milliseconds. */
@@ -1618,6 +1638,13 @@ export const api = {
   /** Stop the general chat's watches (L112): one (`id`), some repos, or all. */
   generalUnwatch: (opts: { id?: number; repos?: string[]; all?: boolean }) =>
     request<GeneralWatch[]>(GENERAL_CHAT, "general_unwatch", opts),
+  /** A chat's decisions (L116): the open ones, with `all` the latest closed ones too. */
+  decisions: (repo: string, all = false) => request<Decision[]>(repo, "chat_decisions", all ? { all: true } : {}),
+  /** The person's answer, sent to the chat as their message (only on their click). */
+  decisionAnswer: (repo: string, id: number, choice: { option: string } | { text: string }) =>
+    request<ChatSent & { decision: Decision }>(repo, "chat_decision_answer", { id, ...choice }),
+  /** Only on the person's click; nothing is sent. */
+  decisionDismiss: (repo: string, id: number) => request<Decision>(repo, "chat_decision_dismiss", { id }),
   chatApprovals: (repo: string, all = false) =>
     request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
   /** A person's answer to an approval (only on their click). */

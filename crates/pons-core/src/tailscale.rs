@@ -171,7 +171,7 @@ pub fn cli_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            out.push(dir.join("tailscale"));
+            out.push(dir.join(pons_platform::exe_name("tailscale")));
         }
     }
     for fixed in [
@@ -182,6 +182,8 @@ pub fn cli_candidates() -> Vec<PathBuf> {
     ] {
         out.push(PathBuf::from(fixed));
     }
+    #[cfg(windows)]
+    out.push(PathBuf::from(WINDOWS_CLI));
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| p.is_file() && seen.insert(p.clone()));
     out
@@ -226,7 +228,7 @@ pub fn discover() -> Option<TailscaleInfo> {
             return parse_status(&json, &cli.display().to_string());
         }
     }
-    from_interfaces(&interface_addrs())
+    from_interfaces(&pons_platform::net::interface_addrs())
 }
 
 /// Where Tailscale stands on this machine, for the app's guided setup
@@ -253,6 +255,10 @@ pub struct MachineState {
     pub magicdns_suffix: Option<String>,
     pub ipv4: Option<Ipv4Addr>,
 }
+
+/// Where Tailscale's installer puts the CLI on Windows.
+#[cfg(windows)]
+const WINDOWS_CLI: &str = r"C:\Program Files\Tailscale\tailscale.exe";
 
 /// The Mac App Store / standalone app bundle.
 pub const MAC_APP: &str = "/Applications/Tailscale.app";
@@ -322,42 +328,6 @@ pub fn machine_state() -> MachineState {
         cli: clis.first().map(|c| c.display().to_string()),
         ..Default::default()
     }
-}
-
-/// Every address on a local interface that is up.
-pub fn interface_addrs() -> Vec<IpAddr> {
-    let mut out = Vec::new();
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs fills `head` with a list we free below; each entry
-    // and its address are valid until then.
-    unsafe {
-        if libc::getifaddrs(&mut head) != 0 {
-            return out;
-        }
-        let mut cur = head;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            cur = ifa.ifa_next;
-            if ifa.ifa_addr.is_null() || (ifa.ifa_flags & libc::IFF_UP as libc::c_uint) == 0 {
-                continue;
-            }
-            match i32::from((*ifa.ifa_addr).sa_family) {
-                libc::AF_INET => {
-                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                    out.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(
-                        sin.sin_addr.s_addr,
-                    ))));
-                }
-                libc::AF_INET6 => {
-                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                    out.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
-                }
-                _ => {}
-            }
-        }
-        libc::freeifaddrs(head);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -560,6 +530,10 @@ mod tests {
         assert_eq!(info.dns_name, None);
         assert_eq!(from_interfaces(&addrs[..3]), None);
         // The real call works and includes loopback.
-        assert!(interface_addrs().iter().any(|a| a.is_loopback()));
+        assert!(
+            pons_platform::net::interface_addrs()
+                .iter()
+                .any(|a| a.is_loopback())
+        );
     }
 }

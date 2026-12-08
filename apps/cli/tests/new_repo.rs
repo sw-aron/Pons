@@ -145,7 +145,7 @@ fn registered(env: &Env, dir: &Path) -> Vec<String> {
 }
 
 fn canon(p: &Path) -> String {
-    std::fs::canonicalize(p)
+    pons_platform::paths::canonicalize(p)
         .unwrap()
         .to_string_lossy()
         .into_owned()

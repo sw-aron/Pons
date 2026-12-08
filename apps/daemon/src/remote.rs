@@ -890,6 +890,11 @@ impl Remote {
                 | Request::ExitQueue { .. }
                 | Request::GeneralSend { .. }
                 | Request::GeneralWatch { .. }
+                | Request::ChatDecisionAdd { .. }
+                | Request::ChatDecisionWithdraw { .. }
+                | Request::ChatDecisionMark { .. }
+                | Request::ChatDecisionAnswer { .. }
+                | Request::ChatDecisionDismiss { .. }
         ) || chat_events_change)
             && let Err(why) =
                 pons_core::permissions::agent_start_allowed(decision.effective, "claude", &[])
@@ -964,7 +969,16 @@ impl Remote {
             }
             // Watches are made on the owner's request: the principal.
             Request::GeneralWatch { by, .. } => *by = Some(caller.human()),
-            Request::ChatUnsend { by, .. } => {
+            // A caller that says it's an agent stays one, and is refused
+            // what only a person does (answer, dismiss).
+            Request::ChatDecisionAnswer {
+                answer: pons_api::chat::decisions::DecisionAnswer { by, .. },
+            }
+            | Request::ChatDecisionDismiss { by, .. }
+            | Request::ChatDecisionAdd { by, .. }
+            | Request::ChatDecisionWithdraw { by, .. }
+            | Request::ChatDecisionMark { by, .. }
+            | Request::ChatUnsend { by, .. } => {
                 let mut actor = by.take().unwrap_or_default();
                 caller.human_unless_agent(&mut actor);
                 *by = Some(actor);
@@ -1578,7 +1592,8 @@ fn registered(path: &Path) -> Result<PathBuf, HttpResponse> {
         )
     };
     let root = pons_engine::find_root(path).map_err(|_| not_found())?;
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let canonical =
+        |p: &Path| pons_platform::paths::canonicalize(p).unwrap_or_else(|_| p.to_owned());
     let root_c = canonical(&root);
     let repos = pons_core::registry::list()
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;

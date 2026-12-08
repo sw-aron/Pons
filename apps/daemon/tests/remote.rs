@@ -109,6 +109,7 @@ async fn remote_transport_authenticates_and_enforces_scopes() {
     let admin = pons_core::remote::create_token("ipad", Scope::Admin).unwrap();
     let file = std::fs::read_to_string(pons_core::remote::tokens_path()).unwrap();
     assert!(!file.contains(&read.token), "token stored in plain text");
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(pons_core::remote::tokens_path())

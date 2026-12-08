@@ -4,7 +4,7 @@
 import type {
   PairedDevice,
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  AgentOptions, AgentSettings, ApprovalMode, GitAccount, GithubApp, GithubAppStatus, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, RunTotals, SecretInfo, TailscaleState, TaskView, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, ApprovalMode, Decision, GitAccount, GithubApp, GithubAppStatus, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, RunTotals, SecretInfo, TailscaleState, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -55,6 +55,7 @@ function readTours(): unknown {
   }
 }
 const REPO = "/Users/you/code/demo";
+const GENERAL_CHAT = "@general";
 // Same name as REPO, to show how clashing project names are told apart.
 const FORK = "/Users/you/forks/demo";
 const NO_REMOTE = "/Users/you/code/flowform";
@@ -1015,7 +1016,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return s;
     }
     case "pons":
-      if (String(req.method).startsWith("chat_")) return mockChat(String(req.method), p);
+      if (String(req.method).startsWith("chat_")) return mockChat(String(req.method), p, String(args.repo));
       switch (req.method) {
         case "exit_status":
           return exitMock[String(args.repo)] ? { ...exitMock[String(args.repo)] } : null;
@@ -1350,6 +1351,28 @@ const mockQuestion = {
   created_at: Date.now(), expires_at: Date.now() + 1800_000, status: "pending" as string,
   answered_by: null as string | null, answers: null as Record<string, string> | null,
 };
+// Decisions (L116) the demo project's chat and the general chat left.
+const decisionMock: Record<string, Decision[]> = {
+  [REPO]: [
+    {
+      id: 1, question: "Should we pay for the hosted error tracker?", state: "open", created_at: Date.now() - 3 * 3600_000,
+      context: "The free plan keeps errors for 7 days. The paid one is $26 a month and keeps them for 90.",
+      options: [{ label: "Not yet" }, { label: "Yes, pay for it", description: "$26 a month" }],
+      recommended: "Yes, pay for it", reason: "last week's crash was already gone when we looked",
+    },
+    {
+      id: 2, question: "Should the greeting be translated before the release?", state: "open", created_at: Date.now() - 2 * 3600_000,
+      options: [{ label: "Ship in English", description: "Translate next week" }, { label: "Wait for Spanish" }, { label: "<b>Drop it</b>" }],
+      recommended: "Ship in English",
+    },
+  ],
+  [GENERAL_CHAT]: [
+    {
+      id: 1, question: "Which project should get the new logo first?", state: "open", created_at: Date.now() - 3600_000,
+      options: [{ label: "demo" }, { label: "Both at once" }], recommended: "demo", reason: "it's the smaller one",
+    },
+  ],
+};
 const chatMock = {
   entries: [] as MockChatEntry[],
   /** The live process's background tasks (#163). */
@@ -1373,8 +1396,9 @@ function chatPush(entry: Record<string, unknown>, ts = Date.now()) {
   w.forEach((f) => f());
   return seq;
 }
-function chatStatusMock() {
+function chatStatusMock(repo: string) {
   return {
+    decisions: (decisionMock[repo] ?? []).filter((d) => d.state === "open").map((d) => ({ ...d })),
     repo: REPO,
     running: !!chatMock.running,
     turn: chatMock.running?.turn ?? null,
@@ -1556,13 +1580,32 @@ function chatRun() {
   };
   tick();
 }
-async function mockChat(method: string, p: Record<string, unknown>): Promise<unknown> {
+async function mockChat(method: string, p: Record<string, unknown>, repo: string): Promise<unknown> {
   switch (method) {
+    case "chat_decisions":
+      return (decisionMock[repo] ?? []).filter((d) => p.all || d.state === "open").map((d) => ({ ...d }));
+    case "chat_decision_answer":
+    case "chat_decision_dismiss": {
+      const d = decisionMock[repo]?.find((x) => x.id === p.id);
+      if (!d) throw `no decision ${String(p.id)} in this chat`;
+      if (d.state !== "open") throw d.answer ? `decision ${d.id} is already answered: ${d.answer}` : `decision ${d.id} is already ${d.state}`;
+      d.closed_at = Date.now();
+      if (method === "chat_decision_dismiss") {
+        d.state = "dismissed";
+        return { ...d };
+      }
+      d.state = "answered";
+      d.answer = String(p.option ?? p.text);
+      const sent = await mockChat("chat_send", { text: `Decision ${d.id}: ${d.question}\nMy answer: ${d.answer}` }, repo);
+      return { ...(sent as object), decision: { ...d }, status: chatStatusMock(repo) };
+    }
     case "chat_status":
-      return chatStatusMock();
+      // A project whose folder is gone (?missing in the preview's URL).
+      if (repo !== REPO && repo !== GENERAL_CHAT && new URLSearchParams(location.search).has("missing")) throw `${repo} isn't there any more`;
+      return chatStatusMock(repo);
     case "chat_open": {
       const limit = typeof p.limit === "number" ? p.limit : 200;
-      return { created: false, entries: chatMock.entries.slice(-limit), status: chatStatusMock() };
+      return { created: false, entries: chatMock.entries.slice(-limit), status: chatStatusMock(repo) };
     }
     case "chat_log": {
       const since = typeof p.since === "number" ? p.since : null;
@@ -1580,7 +1623,7 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
         });
         es = pick();
       }
-      return { entries: es, status: chatStatusMock() };
+      return { entries: es, status: chatStatusMock(repo) };
     }
     case "chat_send": {
       const text = String(p.text ?? "").trim();
@@ -1603,7 +1646,7 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
       chatMock.queue.push({ id, text, from: "human:you", source: "user", at: Date.now(), ...(chatMock.running ? { next_step: true } : {}), ...(attachments.length ? { attachments } : {}) });
       const queued = !!chatMock.running;
       setTimeout(chatRun, 300);
-      return { id, queued, status: chatStatusMock() };
+      return { id, queued, status: chatStatusMock(repo) };
     }
     case "chat_unsend": {
       const id = Number(p.id);
@@ -1611,7 +1654,7 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
       if (i < 0) throw `message ${id} isn't queued: it was answered or unsent already, or there's no such message`;
       const [message] = chatMock.queue.splice(i, 1);
       chatPush({ kind: "message_unsent", id, by: "human:you" });
-      return { id, message, status: chatStatusMock() };
+      return { id, message, status: chatStatusMock(repo) };
     }
     case "chat_stop": {
       const r = chatMock.running;
@@ -1629,7 +1672,7 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
         chatMock.queue = [];
       }
       setTimeout(chatRun, 300);
-      return chatStatusMock();
+      return chatStatusMock(repo);
     }
     case "chat_run": {
       if (p.lane) throw "The browser preview runs ! commands in the main chat only.";
@@ -1671,14 +1714,14 @@ async function mockChat(method: string, p: Record<string, unknown>): Promise<unk
       chatMock.mode = mode === "default" ? null : (mode as ApprovalMode);
       const label = { ask: "Ask", auto: "Auto", full: "Full access" }[chatMock.mode ?? mockAgentSettings.approval_mode ?? "auto"];
       chatPush({ kind: "notice", text: `approval mode: ${chatMock.mode ? label : `the default (${label})`}, set by you (applies from the next message)` });
-      return chatStatusMock();
+      return chatStatusMock(repo);
     }
     case "chat_reset": {
       if (chatMock.running) throw "a turn is running; stop it first (`pons chat stop`)";
       chatMock.session = null;
       chatPush({ kind: "notice", text: "started session 2 (session 1 is archived: `pons chat show 1`)" });
       chatMock.entries = chatMock.entries.slice(-1);
-      return chatStatusMock();
+      return chatStatusMock(repo);
     }
     default:
       throw `The sample repo doesn't support "${method}" in the browser preview.`;

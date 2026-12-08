@@ -376,7 +376,7 @@ fn update<T>(
     let mut file = read_file(root)?;
     let out = f(&mut file)?;
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
-    std::fs::write(
+    pons_platform::private::write(
         &tmp,
         serde_json::to_string_pretty(&file).expect("tasks serialize"),
     )
@@ -408,10 +408,7 @@ impl TaskCaller {
             .filter(|a| !a.trim().is_empty())
             .or_else(|| std::env::var("PONS_ACTOR").ok())
             .filter(|a| !a.trim().is_empty())
-            .unwrap_or_else(|| {
-                pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into()))
-                    .to_string()
-            })
+            .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string())
     }
 
     fn lane(&self) -> Option<&str> {
@@ -2118,9 +2115,9 @@ pub async fn task_rm(
             .map(|r| r.lane)
             .collect();
         for lane in lanes.iter().filter(|l| running.contains(*l)) {
-            if crate::agent_stop(&root, lane).is_ok() {
-                stopped.push(lane.clone());
-            }
+            // Not removed while its agent may still be running.
+            crate::agent_stop(&root, lane)?;
+            stopped.push(lane.clone());
         }
     }
     update(&root, |file| {
@@ -2137,6 +2134,19 @@ pub async fn task_rm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn task_instructions_are_private() {
+        let root = crate::chat::tests::temp_home().join("repo-private-tasks");
+        update(&root, |file| {
+            file.tasks.push(task("t1", None, 0, TaskKind::Root));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read_file(&root).unwrap().tasks[0].goal, "goal t1");
+        crate::chat::tests::assert_private(&tasks_path(&root));
+    }
 
     fn task(id: &str, parent: Option<&str>, layer: u8, kind: TaskKind) -> Task {
         Task {

@@ -1,10 +1,12 @@
 //! ponsd as a per-user background service (launchd on macOS, systemd --user
-//! on Linux): `pons daemon install|uninstall|restart|status`, the matching MCP
-//! tools, and the app's "Command line tools" card all go through here.
+//! on Linux; not on Windows): `pons daemon install|uninstall|restart|status`,
+//! the matching MCP tools, and the app's "Command line tools" card all go
+//! through here.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use pons_platform::paths::canonicalize;
 use serde::Serialize;
 
 use crate::{Client, socket_path};
@@ -34,14 +36,14 @@ pub struct DaemonStatus {
 /// linked into `Pons.app` finds the `ponsd` next to the real binary.
 fn current_exe_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let exe = exe.canonicalize().unwrap_or(exe);
+    let exe = canonicalize(&exe).unwrap_or(exe);
     exe.parent().map(Path::to_path_buf)
 }
 
 /// Find `ponsd` next to the running `pons` binary, else on PATH.
 pub fn ponsd_path() -> Result<PathBuf, String> {
     if let Some(dir) = current_exe_dir() {
-        let candidate = dir.join("ponsd");
+        let candidate = dir.join(pons_platform::exe_name("ponsd"));
         if candidate.is_file() {
             return Ok(candidate);
         }
@@ -57,19 +59,29 @@ or install the command line tools from the Pons app"
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    pons_platform::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub fn service_file() -> PathBuf {
-    if cfg!(target_os = "macos") {
+/// `None` where there's no background service.
+pub fn service_file() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    Some(if cfg!(target_os = "macos") {
         home()
             .join("Library/LaunchAgents")
             .join(format!("{LABEL}.plist"))
     } else {
         home().join(".config/systemd/user/ponsd.service")
-    }
+    })
+}
+
+/// The service file, or why there can't be one.
+fn supported_file() -> Result<PathBuf, String> {
+    service_file().ok_or_else(|| {
+        "the background service isn't supported on Windows yet; run `ponsd` in a terminal"
+            .to_owned()
+    })
 }
 
 fn log_file() -> PathBuf {
@@ -78,12 +90,12 @@ fn log_file() -> PathBuf {
 
 /// Whether `pons daemon install` has set up the background service.
 pub fn is_installed() -> bool {
-    service_file().exists()
+    service_file().is_some_and(|f| f.exists())
 }
 
 /// The ponsd binary the installed service runs, read from its service file.
 pub fn service_binary() -> Option<PathBuf> {
-    let text = std::fs::read_to_string(service_file()).ok()?;
+    let text = std::fs::read_to_string(service_file()?).ok()?;
     if cfg!(target_os = "macos") {
         binary_from_plist(&text)
     } else {
@@ -95,6 +107,7 @@ pub fn service_binary() -> Option<PathBuf> {
 /// explicitly (the app passes the one inside Pons.app); otherwise the one
 /// next to this `pons`, else on PATH.
 pub fn install(ponsd: Option<&Path>) -> Result<String, String> {
+    let file = supported_file()?;
     let ponsd = match ponsd {
         Some(path) => {
             let path = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -105,7 +118,6 @@ pub fn install(ponsd: Option<&Path>) -> Result<String, String> {
         }
         None => ponsd_path()?,
     };
-    let file = service_file();
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
@@ -134,7 +146,7 @@ pub fn install(ponsd: Option<&Path>) -> Result<String, String> {
 /// Restart the installed service with the binary it already points at, so a
 /// replaced binary (an app update) takes over.
 pub fn restart() -> Result<String, String> {
-    let file = service_file();
+    let file = supported_file()?;
     if !file.exists() {
         return Err("ponsd isn't installed as a background service (`pons daemon install`)".into());
     }
@@ -150,7 +162,7 @@ pub fn restart() -> Result<String, String> {
 }
 
 pub fn uninstall() -> Result<String, String> {
-    let file = service_file();
+    let file = supported_file()?;
     if cfg!(target_os = "macos") {
         if file.exists() {
             let _ = Command::new("launchctl").arg("unload").arg(&file).output();
@@ -173,8 +185,7 @@ pub fn uninstall() -> Result<String, String> {
 
 pub async fn status() -> DaemonStatus {
     let socket = socket_path();
-    let file = service_file();
-    let service_file = file.exists().then_some(file);
+    let service_file = service_file().filter(|f| f.exists());
     let binary = service_binary();
     let handshake = match Client::connect(&socket).await {
         Ok(mut client) => client.daemon_version().await.ok(),
@@ -214,7 +225,7 @@ pub async fn status() -> DaemonStatus {
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    a == b || matches!((canonicalize(a), canonicalize(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 pub fn render_status(s: &DaemonStatus) -> String {
@@ -232,6 +243,9 @@ pub fn render_status(s: &DaemonStatus) -> String {
     };
     match &s.service_file {
         Some(f) => out.push_str(&format!("\n  service: {}", f.display())),
+        None if cfg!(windows) => {
+            out.push_str("\n  service: not supported on Windows yet (run `ponsd` in a terminal)")
+        }
         None => out.push_str("\n  service: not installed (`pons daemon install`)"),
     }
     if let Some(b) = &s.binary {
@@ -454,6 +468,17 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn refused_on_windows() {
+        let err = install(Some(Path::new("ponsd.exe"))).unwrap_err();
+        assert!(err.contains("run `ponsd` in a terminal"), "{err}");
+        assert_eq!(restart().unwrap_err(), err);
+        assert_eq!(uninstall().unwrap_err(), err);
+        assert!(!is_installed());
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn install_rejects_a_missing_binary() {
         let tmp = tempfile::tempdir().unwrap();

@@ -192,7 +192,7 @@ impl QueueLock {
                         .ok()
                         .and_then(|s| s.trim().parse::<u32>().ok());
                     match holder {
-                        Some(pid) if crate::agents::pid_alive(pid) => {
+                        Some(pid) if pons_platform::process::pid_alive(pid) => {
                             return Err(format!(
                                 "the landing queue is already being run (pid {pid}); wait for it, or remove {} if that's wrong",
                                 path.display()

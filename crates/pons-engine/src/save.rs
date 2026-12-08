@@ -111,6 +111,7 @@ impl PonsRepo {
                 let descends = std::process::Command::new("git")
                     .args(["merge-base", "--is-ancestor", tip, &commit])
                     .current_dir(&self.root)
+                    .stdin(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
                     .is_ok_and(|s| s.success());

@@ -762,7 +762,7 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .chat-column { width: 100%; max-width: 780px; margin: 0 auto; padding: 0 24px; }
 .chat-header { flex: none; padding: 8px 0; }
-.chat-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.chat-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; }
 .chat-log { display: flex; flex-direction: column; gap: 10px; padding-top: 8px; padding-bottom: 24px; }
 .chat-bottom { flex: none; padding: 8px 0 16px; }
 .chat-bottom .error { margin-bottom: 8px; }
@@ -777,10 +777,16 @@ details.stderr[open] > summary::before { content: "▾ "; }
 
 .chat-user { align-self: flex-end; max-width: 80%; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-top: 8px; }
 .chat-user-meta { display: flex; gap: 6px; align-items: center; }
-/* The message, with when it was sent to its right. */
-.chat-user-row { display: flex; gap: 8px; align-items: flex-end; max-width: 100%; }
+/* The message, with when it was sent beside it: out of the flow, in the margin
+   right of the column. Without room there, it shows below on hover. */
+.chat-user-row { position: relative; max-width: 100%; }
 .chat-user-body { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 0; }
-.chat-time { flex: none; font-size: 11px; line-height: 1.5; padding-bottom: 8px; color: var(--text-3); white-space: nowrap; }
+.chat-time { position: absolute; left: 100%; bottom: 9px; margin-left: 10px; font-size: 11px; line-height: 1.5; color: var(--text-3); white-space: nowrap; pointer-events: none; }
+.lane-chat .chat-time { left: auto; right: 0; bottom: auto; top: 100%; margin: 0; opacity: 0; }
+@media (max-width: 1280px) {
+  .chat-time { left: auto; right: 0; bottom: auto; top: 100%; margin: 0; opacity: 0; }
+}
+.chat-user:hover .chat-time { opacity: 1; }
 .chat-bubble { padding: 8px 12px; border-radius: 12px; background: var(--bg-raised); white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
 .chat-user.queued .chat-bubble { background: none; border: 1px dashed var(--border-strong); color: var(--text-2); }
 /* Edit / Unsend on a queued message (#183), shown on hover. */
@@ -806,6 +812,30 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-question-option input { accent-color: var(--acc); margin: 0; }
 .chat-question-other { padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: none; color: inherit; font: inherit; }
 .chat-question-other:focus { outline: none; border-color: var(--acc); }
+
+/* Decisions (L116): a line by the composer that opens them above it, and their page. */
+.decisions { margin-bottom: 6px; }
+.decisions-toggle { display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px; border: 0; border-radius: 6px; background: none; color: var(--acc-text); font-weight: 600; }
+.decisions-toggle:hover { background: var(--bg-hover); }
+.decisions-panel { max-height: clamp(110px, calc(100vh - 420px), 420px); overflow-y: auto; margin-bottom: 4px; padding: 0 12px; border: 1px solid var(--border-strong); border-radius: 10px; }
+.decision { display: flex; flex-direction: column; gap: 4px; padding: 10px 0; line-height: 1.5; overflow-wrap: anywhere; }
+.decision + .decision { border-top: 1px solid var(--border-strong); }
+.decision-head { align-items: baseline; }
+.decision-question, .decision-label { font-weight: 500; }
+.decision-context { white-space: pre-wrap; }
+.decision-option { display: flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: 8px; background: none; text-align: left; line-height: 1.5; color: inherit; }
+.decision-option:hover:not(:disabled) { background: var(--bg-hover); }
+.decision-option:focus-visible { outline: 2px solid var(--acc-border); }
+.decision-option.recommended { border-color: var(--acc); background: var(--acc-softer); }
+.decision-option.recommended:hover:not(:disabled) { background: var(--acc-soft); }
+.decision-option:disabled { opacity: 0.45; }
+.decision-mark { color: var(--acc-text); }
+.decisions-row { margin-bottom: 6px; }
+.decisions-page { max-width: 780px; }
+.decisions-page section { margin-bottom: 18px; }
+.decisions-page h3 { margin: 0; font-size: 13px; }
+.decisions-recent { margin-top: 12px; line-height: 1.6; }
+.decisions-recent summary { cursor: pointer; }
 
 .chat-notice { align-self: center; text-align: center; font-size: 12px; color: var(--text-3); padding: 2px 0; max-width: 90%; }
 .chat-turn-end { display: flex; gap: 5px; align-items: baseline; color: var(--text-2); min-width: 0; }

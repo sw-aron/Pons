@@ -2,6 +2,9 @@
 //! on PATH records each invocation, and agents queued behind a running one
 //! start in order when the lane is idle; a failed step pauses the queue.
 
+// Drives `sh` scripts (fake agents and `gh`) or Unix files, so not on Windows.
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Output, Stdio};

@@ -1398,7 +1398,7 @@ fn detect_trunk(root: &Path, repo: &Arc<ReadonlyRepo>) -> String {
 }
 
 fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    pons_platform::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Keep `.jj/` out of git and out of snapshots (the jj CLI does the same).
@@ -1411,6 +1411,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<()> {
     let status = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .stdin(std::process::Stdio::null())
         .status()
         .map_err(io_err("running git"))?;
     if status.success() {
@@ -1440,11 +1441,10 @@ pub(crate) fn now() -> i64 {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    pons_platform::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn dunce_canonicalize(path: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(path).map_err(io_err(format!("resolving {}", path.display())))
+    pons_platform::paths::canonicalize(path)
+        .map_err(io_err(format!("resolving {}", path.display())))
 }

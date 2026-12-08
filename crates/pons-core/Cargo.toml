@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-libc.workspace = true
+pons-platform.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

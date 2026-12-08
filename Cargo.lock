@@ -4388,12 +4388,13 @@ checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
 
 [[package]]
 name = "pons-api"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "image",
  "libc",
  "pons-core",
  "pons-engine",
+ "pons-platform",
  "serde",
  "serde_json",
  "tempfile",
@@ -4403,13 +4404,14 @@ dependencies = [
 
 [[package]]
 name = "pons-cli"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "clap",
  "pons-api",
  "pons-core",
  "pons-engine",
+ "pons-platform",
  "pons-testkit",
  "rmcp",
  "schemars 1.2.3",
@@ -4421,9 +4423,9 @@ dependencies = [
 
 [[package]]
 name = "pons-core"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
- "libc",
+ "pons-platform",
  "ring",
  "rusqlite",
  "serde",
@@ -4437,7 +4439,7 @@ dependencies = [
 
 [[package]]
 name = "pons-daemon"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "clap",
@@ -4449,6 +4451,7 @@ dependencies = [
  "pons-api",
  "pons-core",
  "pons-engine",
+ "pons-platform",
  "pons-testkit",
  "ring",
  "serde",
@@ -4461,11 +4464,12 @@ dependencies = [
 
 [[package]]
 name = "pons-desktop"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "pons-api",
  "pons-core",
  "pons-engine",
+ "pons-platform",
  "qrcodegen",
  "serde",
  "serde_json",
@@ -4479,13 +4483,14 @@ dependencies = [
 
 [[package]]
 name = "pons-engine"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "futures",
  "gix",
  "jj-lib",
  "libc",
  "pons-core",
+ "pons-platform",
  "serde",
  "serde_json",
  "tempfile",
@@ -4495,8 +4500,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pons-platform"
+version = "0.2.12"
+dependencies = [
+ "dunce",
+ "getrandom 0.4.3",
+ "libc",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "pons-testkit"
-version = "0.2.11"
+version = "0.2.12"
 
 [[package]]
 name = "portable-atomic"

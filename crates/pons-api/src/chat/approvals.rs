@@ -177,7 +177,7 @@ impl Approval {
         if now >= self.expires_at {
             return Some("nobody answered in time");
         }
-        if self.waiter_pid > 0 && !crate::agents::pid_alive(self.waiter_pid) {
+        if self.waiter_pid > 0 && !pons_platform::process::pid_alive(self.waiter_pid) {
             return Some("the run that asked is gone");
         }
         None
@@ -387,9 +387,10 @@ fn close(
 /// Answer a pending approval as a person. Refused for agent actors (no run
 /// approves its own request), and for approvals already settled.
 pub fn answer(root: &Path, answer: &ApprovalAnswer) -> Result<Approval, String> {
-    let by = answer.by.clone().unwrap_or_else(|| {
-        pons_core::Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
-    });
+    let by = answer
+        .by
+        .clone()
+        .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string());
     let actor: pons_core::Actor = by.parse().map_err(|e: pons_core::ParseError| e.0)?;
     if actor.kind != pons_core::ActorKind::Human {
         return Err(format!(
@@ -742,6 +743,7 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_chat_briefing",
     "pons_chat_approvals",
     "pons_chat_run_output",
+    "pons_decisions",
     "pons_tasks",
     "pons_task_status",
     // Red trunk (#166). A check may raise an alert, which only tells people.
@@ -802,8 +804,17 @@ pub const CHAT_ONLY_TOOLS: &[&str] = &[
     "pons_task_land",
 ];
 
+/// Pons MCP tools a chat records its decisions for the owner with (L116).
+/// They only change its own list: nothing is sent or answered. Agents have
+/// no such list.
+pub const DECISION_TOOLS: &[&str] = &[
+    "pons_decision_add",
+    "pons_decision_withdraw",
+    "pons_decision_mark",
+];
+
 /// Pons MCP tools no chat or agent run may use: answering approvals and
-/// questions, queueing or cancelling an exit, setting the deploy command it runs,
+/// questions, answering or dismissing decisions, queueing or cancelling an exit, setting the deploy command it runs,
 /// `!` commands and the approval mode (#144) are a person's, and the prompt
 /// tool is Claude Code's.
 pub const PONS_NEVER: &[&str] = &[
@@ -820,6 +831,9 @@ pub const PONS_NEVER: &[&str] = &[
     "pons_chat_run_stop",
     // Reverting trunk is the owner's decision (#166).
     "pons_trunk_revert",
+    // Only a person answers or dismisses a decision (L116).
+    "pons_decision_answer",
+    "pons_decision_dismiss",
 ];
 
 /// Pons MCP tools the main chat may use without asking during a queued
@@ -833,18 +847,24 @@ pub const EXIT_WRAP_UP_TOOLS: &[&str] = &["pons_issue_comment", "pons_issue_clos
 /// agent settings (the default approval mode), remote permissions and the
 /// chats (approvals, the chosen mode). Lanes may live under `~/.pons` too,
 /// so this names files rather than the whole directory.
-pub fn pons_state_denies() -> Vec<String> {
+///
+/// An error where such rules aren't known to work ([`claude_rule`]): the run
+/// must not start without them.
+///
+/// [`claude_rule`]: pons_platform::paths::claude_rule
+pub fn pons_state_denies() -> Result<Vec<String>, String> {
     let home = pons_core::registry::pons_home();
-    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    let home = pons_platform::paths::canonicalize(&home).unwrap_or(home);
+    let rule = pons_platform::paths::claude_rule;
     let targets = [
-        format!("/{}", home.join("agents.toml").display()),
-        format!("/{}", home.join("permissions.toml").display()),
-        format!("/{}/**", home.join("chat").display()),
+        rule(&home.join("agents.toml"))?,
+        rule(&home.join("permissions.toml"))?,
+        format!("{}/**", rule(&home.join("chat"))?),
     ];
-    EDIT_TOOLS
+    Ok(EDIT_TOOLS
         .iter()
         .flat_map(|tool| targets.iter().map(move |t| format!("{tool}({t})")))
-        .collect()
+        .collect())
 }
 
 /// Claude Code tools that only read.
@@ -912,6 +932,15 @@ pub fn decide(
                 if chat { "the main chat" } else { "agents" }
             ));
         }
+        if DECISION_TOOLS.contains(&pons) {
+            return if chat {
+                Decision::Allow
+            } else {
+                Decision::Deny(format!(
+                    "{pons} is the chat's; say what needs deciding in your answer"
+                ))
+            };
+        }
         // Without a lane, sync and snapshot act on the main checkout.
         let lane_given = input.get("lane").is_some_and(|l| l.is_string());
         let lane_tool = PONS_LANE_TOOLS.contains(&pons)
@@ -964,7 +993,7 @@ pub fn decide(
             Requester::Agent { lane_path, scope } => {
                 let lane = resolve(lane_path, ".");
                 if let Ok(rel) = path.strip_prefix(&lane) {
-                    let rel = rel.to_string_lossy();
+                    let rel = pons_platform::paths::to_slash(rel);
                     if scope.is_empty()
                         || scope
                             .iter()
@@ -1010,7 +1039,7 @@ fn resolve(cwd: &Path, path: &str) -> PathBuf {
     let mut rest = Vec::new();
     let mut base = clean.clone();
     loop {
-        if let Ok(real) = std::fs::canonicalize(&base) {
+        if let Ok(real) = pons_platform::paths::canonicalize(&base) {
             let mut out = real;
             for part in rest.iter().rev() {
                 out.push(part);
@@ -1102,14 +1131,20 @@ pub fn agent_approvals_enabled() -> bool {
 /// `$PONS_ACTOR`. Pons requests also check the actor; this stops a run
 /// before it claims to be someone else.
 pub fn refuse_owner_only_in_runs(what: &str) -> Result<(), String> {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let agent_actor = var("PONS_ACTOR").is_some_and(|a| a.trim().starts_with("agent:"));
-    if var("PONS_CHAT").is_some() || var("PONS_LANE").is_some() || agent_actor {
+    if in_run() {
         return Err(format!(
             "{what} is the owner's: the main chat and agents can't change it (change it in the app or with `pons chat mode` in your own terminal)"
         ));
     }
     Ok(())
+}
+
+/// Whether this process runs inside a chat, a lane agent or another agent
+/// harness.
+pub fn in_run() -> bool {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let agent_actor = var("PONS_ACTOR").is_some_and(|a| a.trim().starts_with("agent:"));
+    var("PONS_CHAT").is_some() || var("PONS_LANE").is_some() || agent_actor
 }
 
 // ---------- asking from a run (`pons mcp` inside a chat turn or agent) ----------

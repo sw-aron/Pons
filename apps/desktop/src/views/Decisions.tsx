@@ -1,0 +1,209 @@
+// Decisions (L116): questions a chat leaves for the owner without stopping.
+// They come with the chat's status; the owner answers with a click (or their
+// own words), which is sent to that chat as their message, or dismisses them.
+// Shown by the chat's composer (ChatDecisions) and, for every chat, on the
+// Decisions page. The questions are the agent's: always plain text.
+
+import { useCallback, useEffect, useId, useState } from "react";
+import { api, errorText, GENERAL_CHAT, type ChatStatus, type Decision } from "../api";
+import type { Go } from "../App";
+import { FoldIcon } from "../icons";
+import { Empty, ErrorBox } from "../ui";
+import { TopBar } from "./LaneView";
+
+/** Told after a decision is answered or dismissed (`status`: answered). */
+type OnDone = (decision: Decision, status: ChatStatus | null) => void;
+
+// When the last one left the list. The next one moves up under the pointer, so
+// a double click's second half must not answer it too.
+let lastDone = 0;
+
+function DecisionItem({ repo, decision: d, onDone }: { repo: string; decision: Decision; onDone: OnDone }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [other, setOther] = useState("");
+  const act = async (f: () => Promise<ChatStatus | null>) => {
+    if (Date.now() - lastDone < 500) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const status = await f();
+      lastDone = Date.now();
+      onDone(d, status);
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
+    }
+  };
+  const answer = (choice: { option: string } | { text: string }) =>
+    void act(async () => (await api.decisionAnswer(repo, d.id, choice)).status);
+  const dismiss = () => void act(async () => { await api.decisionDismiss(repo, d.id); return null; });
+  // The recommended one first.
+  const options = [...d.options].sort((a, b) => Number(b.label === d.recommended) - Number(a.label === d.recommended));
+  return (
+    <div className="decision" role="group" aria-label={d.question}>
+      <div className="row decision-head">
+        <span className="grow decision-question selectable">{d.question}</span>
+        <button type="button" className="btn ghost small" disabled={busy} title="Close it without answering; nothing is sent"
+          onClick={dismiss}>Dismiss</button>
+      </div>
+      {d.context && <div className="decision-context small-text muted selectable">{d.context}</div>}
+      {options.map((o) => {
+        const recommended = o.label === d.recommended;
+        return (
+          <button key={o.label} type="button" className={`decision-option ${recommended ? "recommended" : ""}`} disabled={busy}
+            title="Send this answer to the chat" onClick={() => answer({ option: o.label })}>
+            <span className="decision-label">{o.label}</span>
+            {o.description && <span className="muted small-text">{o.description}</span>}
+            {recommended && <span className="decision-mark small-text">Recommended{d.reason ? `: ${d.reason}` : ""}</span>}
+          </button>
+        );
+      })}
+      <form className="row" onSubmit={(e) => { e.preventDefault(); if (other.trim() && !busy) answer({ text: other.trim() }); }}>
+        <input className="chat-question-other grow" placeholder="Something else…" aria-label={`Something else: ${d.question}`}
+          value={other} disabled={busy} onChange={(e) => setOther(e.target.value)} />
+        {other.trim() && <button type="submit" className="btn small" disabled={busy}>Send</button>}
+      </form>
+      <ErrorBox error={error} />
+    </div>
+  );
+}
+
+/** By the composer: "Decisions · N", which opens the chat's open ones. */
+export function ChatDecisions({ repo, decisions, onDone }: { repo: string; decisions: Decision[]; onDone: OnDone }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const none = decisions.length === 0;
+  useEffect(() => { if (none) setOpen(false); }, [none]);
+  if (none) return null;
+  return (
+    <div className="decisions" onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>
+      {open && (
+        <div id={id} className="decisions-panel">
+          {decisions.map((d) => <DecisionItem key={d.id} repo={repo} decision={d} onDone={onDone} />)}
+        </div>
+      )}
+      <button type="button" className="decisions-toggle small-text" aria-expanded={open} aria-controls={id}
+        title="Questions the chat left for you; answer when you like" onClick={() => setOpen(!open)}>
+        <FoldIcon folded={!open} size={12} />
+        Decisions · {decisions.length}
+      </button>
+    </div>
+  );
+}
+
+/** A chat's open decisions, as its sidebar row last read them. */
+export interface ChatDecisionsState {
+  decisions: Decision[];
+  /** Why they couldn't be read. */
+  error: string | null;
+}
+export type DecisionsByChat = Record<string, ChatDecisionsState>;
+
+/** Every chat's open decisions, keyed by repo path (or GENERAL_CHAT). Each
+ * sidebar row polls its own chat and reports here, so one project failing
+ * leaves the others alone. */
+export function useDecisions() {
+  const [byChat, setByChat] = useState<DecisionsByChat>({});
+  const report = useCallback((repo: string, state: ChatDecisionsState | null) => {
+    setByChat((all) => {
+      if (state) return { ...all, [repo]: state };
+      const { [repo]: _, ...rest } = all;
+      return rest;
+    });
+  }, []);
+  return { byChat, report };
+}
+
+/** Report a sidebar row's chat (see useDecisions); it keeps the last ones read when a poll fails. */
+export function useReportDecisions(
+  repo: string, chat: { data: ChatStatus | null; error: string | null },
+  report: (repo: string, state: ChatDecisionsState | null) => void,
+) {
+  useEffect(() => {
+    report(repo, { decisions: chat.data?.decisions ?? [], error: chat.error });
+  }, [repo, chat.data, chat.error, report]);
+  useEffect(() => () => report(repo, null), [repo, report]);
+}
+
+export function openCount(byChat: DecisionsByChat) {
+  return Object.values(byChat).reduce((n, c) => n + c.decisions.length, 0);
+}
+
+/** A chat listed on the page, in sidebar order. */
+export interface DecisionChat {
+  repo: string;
+  name: string;
+}
+
+const OUTCOME: Record<string, string> = { dismissed: "Dismissed", withdrawn: "Withdrawn by the chat" };
+
+/** The Decisions page: every chat's open ones. */
+export function DecisionsPage({ chats, byChat, report, go }: {
+  chats: DecisionChat[];
+  byChat: DecisionsByChat;
+  report: (repo: string, state: ChatDecisionsState | null) => void;
+  go: Go;
+}) {
+  const open = chats.filter((c) => byChat[c.repo]?.decisions.length);
+  const failed = chats.filter((c) => byChat[c.repo]?.error);
+  const openChat = (repo: string) => go(repo === GENERAL_CHAT ? { kind: "general" } : { kind: "repo", repo, tab: "chat" });
+  return (
+    <>
+      <TopBar title="Decisions" tip="Questions your chats left for you. Nothing waits for them." />
+      <div className="content">
+        <div className="page decisions-page">
+          {!open.length && (
+            <Empty title="Nothing to decide">
+              <p>When a chat has a question it can work around, it shows up here.</p>
+            </Empty>
+          )}
+          {open.map((c) => (
+            <section key={c.repo}>
+              <div className="row">
+                <h3 className="grow">{c.name}</h3>
+                <button type="button" className="btn ghost small" onClick={() => openChat(c.repo)}>Open chat</button>
+              </div>
+              {byChat[c.repo].decisions.map((d) => (
+                <DecisionItem key={d.id} repo={c.repo} decision={d}
+                  onDone={(done) => report(c.repo, {
+                    ...byChat[c.repo], decisions: byChat[c.repo].decisions.filter((x) => x.id !== done.id),
+                  })} />
+              ))}
+            </section>
+          ))}
+          {failed.length > 0 && (
+            <div className="faint small-text" title={failed.map((c) => `${c.name}: ${byChat[c.repo].error}`).join("\n")}>
+              Couldn't check {failed.map((c) => c.name).join(", ")}
+            </div>
+          )}
+          <Recent chats={chats} />
+        </div>
+      </div>
+    </>
+  );
+}
+
+/** The latest closed ones, folded until asked for. */
+function Recent({ chats }: { chats: DecisionChat[] }) {
+  const [rows, setRows] = useState<(Decision & { chat: string })[] | null>(null);
+  const load = async () => {
+    const lists = await Promise.all(chats.map(async (c) => {
+      const all = await api.decisions(c.repo, true).catch(() => []);
+      return all.filter((d) => d.state !== "open").map((d) => ({ ...d, chat: c.name }));
+    }));
+    setRows(lists.flat().sort((a, b) => (b.closed_at ?? 0) - (a.closed_at ?? 0)).slice(0, 20));
+  };
+  return (
+    <details className="decisions-recent" onToggle={(e) => { if (e.currentTarget.open) void load(); }}>
+      <summary className="faint small-text">Recently decided</summary>
+      {rows?.length === 0 && <div className="faint small-text">Nothing yet.</div>}
+      {rows?.map((d) => (
+        <div key={`${d.chat}/${d.id}`} className="small-text muted selectable">
+          <span className="faint">{d.chat} · </span>{d.question}{" "}
+          <span className="decision-label">{d.answer ?? OUTCOME[d.state] ?? d.state}</span>
+        </div>
+      ))}
+    </details>
+  );
+}

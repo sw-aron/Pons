@@ -180,7 +180,7 @@ pub fn render_users(l: &UserList) -> String {
 fn repo_root(repo: Option<&Path>) -> Result<Option<PathBuf>, String> {
     repo.map(|r| {
         let root = pons_engine::find_root(r).map_err(|e| format!("{}: {e}", r.display()))?;
-        Ok(std::fs::canonicalize(&root).unwrap_or(root))
+        Ok(pons_platform::paths::canonicalize(&root).unwrap_or(root))
     })
     .transpose()
 }

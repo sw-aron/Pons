@@ -161,7 +161,7 @@ impl Tracker {
         let mut prefixes = Vec::new();
         for dir in desired.keys() {
             prefixes.push((dir.clone(), dir.clone()));
-            if let Ok(canonical) = std::fs::canonicalize(dir)
+            if let Ok(canonical) = pons_platform::paths::canonicalize(dir)
                 && &canonical != dir
             {
                 prefixes.push((canonical, dir.clone()));
@@ -658,6 +658,7 @@ mod tests {
         assert_eq!(t.next_due(debounce), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn canonical_paths_map_to_the_recorded_workspace() {
         let tmp = tempfile::tempdir().unwrap();

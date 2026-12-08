@@ -85,6 +85,8 @@ async fn fixture(tmp: &Path) -> PathBuf {
     let root = tmp.join("repo");
     std::fs::create_dir(&root).unwrap();
     git(&root, &["init", "--quiet", "-b", "main"]);
+    // Git for Windows checks files out with CRLF unless told not to.
+    git(&root, &["config", "core.autocrlf", "false"]);
     std::fs::write(root.join("README.md"), "# demo\n").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "--quiet", "-m", "initial"]);
@@ -110,7 +112,7 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
         version
             .binary
             .as_ref()
-            .is_some_and(|b| b.file_name() == Some("ponsd".as_ref())),
+            .is_some_and(|b| b.file_stem() == Some("ponsd".as_ref())),
         "{version:?}"
     );
 
@@ -139,7 +141,7 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
 
     // The daemon knows about the repo now.
     let ping = client.call(Path::new("/"), Request::Ping).await.unwrap();
-    let canonical_root = std::fs::canonicalize(&root).unwrap();
+    let canonical_root = pons_platform::paths::canonicalize(&root).unwrap();
     assert_eq!(ping["repos"][0], canonical_root.display().to_string());
 
     // Requests can address the repo through the lane's path too.
@@ -419,6 +421,7 @@ async fn snapshot_lane(client: &mut Client, root: &Path, lane: &str) -> serde_js
 
 /// A full scan, without the daemon's watcher, of lane `lane`: it must find
 /// nothing the watched snapshot before it missed.
+#[cfg(unix)]
 async fn assert_nothing_missed(root: &Path, lane: &str, step: &str) {
     let repo = PonsRepo::open(root).unwrap();
     let full = repo.snapshot(Some(lane)).await.unwrap();
@@ -430,6 +433,7 @@ async fn assert_nothing_missed(root: &Path, lane: &str, step: &str) {
 
 /// Snapshots of watched workspaces only look at the paths the watcher saw
 /// change, and still catch everything (issue #12).
+#[cfg(unix)]
 #[tokio::test]
 async fn watched_snapshots_only_look_at_changed_paths() {
     let tmp = tempfile::tempdir().unwrap();

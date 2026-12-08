@@ -562,9 +562,9 @@ pub fn git_command(creds: Option<&Credentials>) -> Command {
 
 fn expand_home(path: &str) -> String {
     match path.strip_prefix("~/") {
-        Some(rest) => std::env::var("HOME")
-            .map(|h| format!("{h}/{rest}"))
-            .unwrap_or_else(|_| path.to_owned()),
+        Some(rest) => pons_platform::home_dir()
+            .map(|h| format!("{}/{rest}", pons_platform::paths::to_slash(&h)))
+            .unwrap_or_else(|| path.to_owned()),
         None => path.to_owned(),
     }
 }
@@ -1120,6 +1120,9 @@ fn import_gh_with(
 /// Local paths and `file://` give `None`.
 pub fn remote_repo(url: &str) -> Option<(String, String, String)> {
     let url = url.trim().trim_end_matches('/');
+    if cfg!(windows) && pons_platform::paths::is_drive_path(url) {
+        return None;
+    }
     let (host, path) = if let Some((scheme, rest)) = url.split_once("://") {
         if scheme == "file" {
             return None;
@@ -1485,6 +1488,14 @@ mod tests {
         );
         assert_eq!(remote_repo("https://x:y@www.github.com/a/b/"), gh("a", "b"));
         assert_eq!(remote_repo("/tmp/origin.git"), None);
+        #[cfg(windows)]
+        assert_eq!(remote_repo("C:/me/origin.git"), None);
+        // On Unix a single-letter SSH host still means a remote.
+        #[cfg(unix)]
+        assert_eq!(
+            remote_repo("C:/me/origin.git"),
+            Some(("c".into(), "me".into(), "origin".into()))
+        );
         assert_eq!(remote_repo("file:///tmp/a/b.git"), None);
         assert_eq!(remote_repo("../a/b"), None);
     }
@@ -1582,6 +1593,9 @@ mod tests {
             parse_gh_status(text),
             vec!["sw-aron", "work-person", "old-style"]
         );
+        if cfg!(windows) {
+            return; // The fake below is an `sh` script.
+        }
 
         let _home = home();
         let dir = tempfile::tempdir().unwrap();

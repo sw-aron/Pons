@@ -242,6 +242,90 @@ pub struct ChatStopArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecisionsArgs {
+    /// true: the latest answered, dismissed and withdrawn ones too.
+    pub all: Option<bool>,
+    /// Path inside the repo, or "@general". Defaults to the chat this runs in, else the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecisionOptionArg {
+    /// A few words, shown on a button (at most 80 characters).
+    pub label: String,
+    /// What choosing it means, if the label doesn't say.
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecisionArg {
+    /// One short question that makes sense on its own, away from the message that asks it.
+    pub question: String,
+    /// What the owner needs to know to decide, in a sentence or two (plain text).
+    pub context: Option<String>,
+    /// Two to four options.
+    pub options: Vec<DecisionOptionArg>,
+    /// The label of the option you recommend.
+    pub recommended: Option<String>,
+    /// Why you recommend it, in a few words.
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecisionAddArgs {
+    /// The decisions to record.
+    pub decisions: Vec<DecisionArg>,
+    /// Path inside the repo, or "@general". Inside a Pons chat it's always that chat.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecisionWithdrawArgs {
+    /// The decisions' ids.
+    pub ids: Vec<u64>,
+    /// Why they no longer apply.
+    pub reason: Option<String>,
+    /// Path inside the repo, or "@general". Inside a Pons chat it's always that chat.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecisionMarkArgs {
+    /// The decision's id.
+    pub id: u64,
+    /// What the person answered: the option's label, or their own words.
+    pub answer: String,
+    /// The person's message that answers it (its seq in pons_chat_log). Defaults to their latest one.
+    pub message: Option<u64>,
+    /// Path inside the repo, or "@general". Inside a Pons chat it's always that chat.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecisionAnswerArgs {
+    /// The decision's id.
+    pub id: u64,
+    /// The chosen option's label (or its number, from 1).
+    pub option: Option<String>,
+    /// Or the person's own words.
+    pub text: Option<String>,
+    /// Who answers: human:<name>. Defaults to $PONS_ACTOR, else the local user.
+    pub actor: Option<String>,
+    /// Path inside the repo, or "@general".
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecisionDismissArgs {
+    /// The decision's id.
+    pub id: u64,
+    /// Who dismisses it: human:<name>. Defaults to $PONS_ACTOR, else the local user.
+    pub actor: Option<String>,
+    /// Path inside the repo, or "@general".
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatUnsendArgs {
     /// The queued message's id (from pons_chat_send, or the queue in pons_chat_status).
     pub id: u64,
@@ -1630,9 +1714,7 @@ server's actor ($PONS_ACTOR) or the given actor is an agent."
             .ok()
             .filter(|a| !a.trim().is_empty())
             .or(args.actor)
-            .unwrap_or_else(|| {
-                Actor::human(std::env::var("USER").unwrap_or_else(|_| "me".into())).to_string()
-            });
+            .unwrap_or_else(|| Actor::human(pons_platform::user_name()).to_string());
         if let Err(e) = actor.parse::<Actor>() {
             return Err(McpError::invalid_params(e.0, None));
         }
@@ -3273,7 +3355,7 @@ Only for apps acting for a human; refused for the main chat and agents."
 
     /// [`Self::refuse_in_runs`] with another reason.
     fn refuse_in_runs_for(tool: &str, why: &str) -> Option<CallToolResult> {
-        pons_api::chat::approvals::RunContext::from_env(Path::new(".")).map(|_| {
+        pons_api::chat::approvals::in_run().then(|| {
             CallToolResult::error(vec![ContentBlock::text(format!(
                 "{tool} isn't available to the main chat or agents; {why}"
             ))])
@@ -3303,13 +3385,10 @@ repo through Pons); every pons_chat_* tool takes it."
         if let Some(refused) = Self::refuse_in_chat("pons_chat_send") {
             return Ok(refused);
         }
-        let from = match args.actor.or_else(|| std::env::var("PONS_ACTOR").ok()) {
-            Some(actor) => match actor.parse::<Actor>() {
-                Ok(a) => Some(a.to_string()),
-                Err(e) => return Err(McpError::invalid_params(e.0, None)),
-            },
-            None => None,
-        };
+        let from = Some(
+            crate::chat_message_actor(args.actor)
+                .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+        );
         let base = self.repo(args.repo.clone());
         let attachments = attachment_inputs(&base, &args.attachments);
         self.run(
@@ -3552,6 +3631,188 @@ open lanes with owners and handoff notes, running agents, the landing queue, ope
         self.run(args.repo, Request::ChatBriefing).await
     }
 
+    /// The chat whose decisions a call changes: inside a chat always its own
+    /// (whatever `repo` says), and none for a lane agent.
+    fn decision_chat(tool: &str, repo: Option<String>) -> Result<Option<String>, CallToolResult> {
+        use pons_api::chat::approvals::RunContext;
+        match RunContext::from_env(Path::new(".")) {
+            Some(RunContext::Chat { root }) => Ok(Some(root.to_string_lossy().into_owned())),
+            Some(RunContext::Agent { .. }) => Err(CallToolResult::error(vec![ContentBlock::text(
+                format!("{tool} is the chat's; say what needs deciding in your answer"),
+            )])),
+            None => Ok(repo),
+        }
+    }
+
+    /// Who this server acts as, if its environment says.
+    fn env_actor() -> Option<String> {
+        std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty())
+    }
+
+    #[tool(
+        description = "The chat's open decisions for the owner (L116), oldest first: id, question, context, options, which one \
+is recommended and why. all=true adds the latest closed ones with their state (answered with `answer`, dismissed or withdrawn)."
+    )]
+    async fn pons_decisions(
+        &self,
+        Parameters(args): Parameters<DecisionsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        use pons_api::chat::approvals::RunContext;
+        let own = match RunContext::from_env(Path::new(".")) {
+            Some(RunContext::Chat { root }) => Some(root.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        self.run(
+            args.repo.or(own),
+            Request::ChatDecisions {
+                all: args.all.unwrap_or(false),
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Record decisions you're asking the owner for (L116), so they don't get lost in the chat: each shows by \
+the composer and on the Decisions page until it's answered, with your options as buttons. Doesn't wait: carry on, and ask in \
+your reply too. The owner's click arrives as their message (\"Decision <id>: ... My answer: ...\"); if they answer in the chat \
+instead, use pons_decision_mark."
+    )]
+    async fn pons_decision_add(
+        &self,
+        Parameters(args): Parameters<DecisionAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        use pons_api::chat::decisions::{DecisionOption, NewDecision};
+        let repo = match Self::decision_chat("pons_decision_add", args.repo) {
+            Ok(repo) => repo,
+            Err(refused) => return Ok(refused),
+        };
+        let decisions = args
+            .decisions
+            .into_iter()
+            .map(|d| NewDecision {
+                question: d.question,
+                context: d.context,
+                options: d
+                    .options
+                    .into_iter()
+                    .map(|o| DecisionOption {
+                        label: o.label,
+                        description: o.description,
+                    })
+                    .collect(),
+                recommended: d.recommended,
+                reason: d.reason,
+            })
+            .collect();
+        self.run(
+            repo,
+            Request::ChatDecisionAdd {
+                decisions,
+                by: Self::env_actor(),
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Take back open decisions that no longer apply (L116), e.g. the work changed or you found the answer."
+    )]
+    async fn pons_decision_withdraw(
+        &self,
+        Parameters(args): Parameters<DecisionWithdrawArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = match Self::decision_chat("pons_decision_withdraw", args.repo) {
+            Ok(repo) => repo,
+            Err(refused) => return Ok(refused),
+        };
+        self.run(
+            repo,
+            Request::ChatDecisionWithdraw {
+                ids: args.ids,
+                reason: args.reason,
+                by: Self::env_actor(),
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Record that the owner answered a decision in the chat (L116), e.g. \"A for the first\". Only what they \
+actually said: it needs a message from a person sent after the decision was recorded. Sends nothing."
+    )]
+    async fn pons_decision_mark(
+        &self,
+        Parameters(args): Parameters<DecisionMarkArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let repo = match Self::decision_chat("pons_decision_mark", args.repo) {
+            Ok(repo) => repo,
+            Err(refused) => return Ok(refused),
+        };
+        self.run(
+            repo,
+            Request::ChatDecisionMark {
+                id: args.id,
+                answer: args.answer,
+                message: args.message,
+                by: Self::env_actor(),
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Answer a decision as a PERSON (L116): an option, or their own words. It closes, and the question and \
+answer are sent to the chat as that person's message. Only for apps acting on a human's click; refused for chats and agents."
+    )]
+    async fn pons_decision_answer(
+        &self,
+        Parameters(args): Parameters<DecisionAnswerArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) =
+            Self::refuse_in_runs_for("pons_decision_answer", "a person answers decisions")
+        {
+            return Ok(refused);
+        }
+        self.run(
+            args.repo,
+            Request::ChatDecisionAnswer {
+                answer: pons_api::chat::decisions::DecisionAnswer {
+                    id: args.id,
+                    option: args.option,
+                    text: args.text,
+                    // The server's own identity wins (an agent harness sets it).
+                    by: Self::env_actor().or(args.actor),
+                },
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Dismiss a decision as a PERSON (L116): it closes unanswered and nothing is sent. Only for apps acting on \
+a human's click; refused for chats and agents."
+    )]
+    async fn pons_decision_dismiss(
+        &self,
+        Parameters(args): Parameters<DecisionDismissArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(refused) =
+            Self::refuse_in_runs_for("pons_decision_dismiss", "a person dismisses decisions")
+        {
+            return Ok(refused);
+        }
+        self.run(
+            args.repo,
+            Request::ChatDecisionDismiss {
+                id: args.id,
+                by: Self::env_actor().or(args.actor),
+            },
+        )
+        .await
+    }
+
     /// The general chat's tools that direct other chats: refused to repo
     /// chats and lane agents (only the general chat and people use them).
     fn refuse_outside_general(tool: &str) -> Option<CallToolResult> {
@@ -3642,7 +3903,10 @@ open lanes with owners and handoff notes, running agents, the landing queue, ope
             Request::GeneralSend {
                 repo: args.repo,
                 text: args.message,
-                from: std::env::var("PONS_ACTOR").ok(),
+                from: Some(
+                    crate::chat_message_actor(Some("agent:general-chat".into()))
+                        .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+                ),
             },
         )
         .await
