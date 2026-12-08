@@ -687,6 +687,18 @@ function EventText({ text, general }: { text: string; general: boolean }) {
   );
 }
 
+/** When a message was sent: the time, with the date if it wasn't today. */
+function SentTime({ ts }: { ts: number }) {
+  const sent = new Date(ts);
+  const today = sent.toDateString() === new Date().toDateString();
+  const time = sent.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return (
+    <time className="chat-time" dateTime={sent.toISOString()} title={sent.toLocaleString()}>
+      {today ? time : `${sent.toLocaleDateString(undefined, { month: "short", day: "numeric" })}, ${time}`}
+    </time>
+  );
+}
+
 function EntryRow(props: {
   repo: string; go: Go; entry: ChatEntry; result?: ResultEntry; live: boolean; queued: boolean; starting: boolean; spoke: boolean;
   /** Queued for the running turn's next step (L103) rather than the next turn. */
@@ -710,7 +722,10 @@ function EntryRow(props: {
               {starting && <span className="starting">starting…</span>}
             </div>
           )}
-          <UserMessage text={e.text} attachments={e.attachments ?? []} />
+          <div className="chat-user-row">
+            <div className="chat-user-body"><UserMessage text={e.text} attachments={e.attachments ?? []} /></div>
+            <SentTime ts={e.ts} />
+          </div>
           {userActions}
         </div>
       );
@@ -793,13 +808,22 @@ interface ShellState {
 /** Lines of output shown before Show all. */
 const SHELL_LINES = 200;
 
-// A `!` command (#147), as a card marked as the person's: `$ command`, its output (the last lines; Show all
-// reads everything), Stop while it runs, and how it ended.
+/** A finished command's result in a line or two: how its output starts, or
+ * how it ends when it failed. Null when the output is that short anyway. */
+function shellBrief(text: string, ok: boolean, more: boolean): string | null {
+  const lines = text.split("\n").filter((l) => l.trim());
+  if (!more && lines.length <= 3 && text.length <= 300) return null;
+  return (ok ? lines.slice(0, 1) : lines.slice(-3)).map((l) => (l.length > 160 ? `${l.slice(0, 160)}…` : l)).join("\n");
+}
+
+// A `!` command (#147), as a card marked as the person's: `$ command`, its result (Show output opens the last
+// lines, and Show all reads everything), Stop while it runs, and how it ended.
 function ShellRow(props: {
   shell: ShellState; running: boolean; source: ChatSource<ChatStatus>; actions: CodeActions; setError: (error: string | null) => void;
 }) {
   const { shell: s, running, source, actions, setError } = props;
   const [all, setAll] = useState<ShellOutput | null>(null);
+  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState<"stop" | "all" | null>(null);
   const streamed = s.chunks.join("");
   const lines = streamed.replace(/\n$/, "").split("\n");
@@ -821,7 +845,9 @@ function ShellRow(props: {
     try { setAll(await source.runOutput(s.id)); } catch (err) { setError(errorText(err)); } finally { setBusy(null); }
   };
   const how = running ? null : !s.end ? "ended" : s.end.stopped ? "stopped" : s.end.exit_code === null ? "ended" : `exit ${s.end.exit_code}`;
-  const shown = all ? (all.truncated ? "… (earlier output cut)\n" : "") + all.output.replace(/\n$/, "") : text;
+  const brief = running ? null : shellBrief(how === "exit 0" && streamed ? streamed : text, how === "exit 0", more);
+  const folded = brief !== null && !open;
+  const shown = folded ? brief : all ? (all.truncated ? "… (earlier output cut)\n" : "") + all.output.replace(/\n$/, "") : text;
   return (
     <div className="chat-shell">
       <div className="chat-shell-head">
@@ -831,6 +857,11 @@ function ShellRow(props: {
           <span className={`small-text ${how === "exit 0" ? "faint" : ""}`}>
             {how}{s.end ? <span className="faint"> · {duration(s.end.duration_ms)}</span> : null}
           </span>
+        )}
+        {brief !== null && (
+          <button type="button" className="btn ghost small" aria-expanded={open} onClick={() => setOpen(!open)}>
+            {open ? "Hide output" : "Show output"}
+          </button>
         )}
         {running && source.runStop && (
           <button type="button" className="btn ghost small" disabled={busy === "stop"} onClick={() => void stop()}>Stop</button>
@@ -847,8 +878,8 @@ function ShellRow(props: {
         <span className="chat-shell-prompt">$</span>
         <span className="selectable">{s.command ?? `command ${s.id}`}</span>
       </div>
-      {(shown || running) && <pre className="log selectable chat-shell-output">{shown || " "}</pre>}
-      {(more || all) && source.runOutput && (
+      {(shown || running) && <pre className={`log selectable chat-shell-output ${folded ? "brief" : ""}`}>{shown || " "}</pre>}
+      {!folded && (more || all) && source.runOutput && (
         <div className="chat-shell-foot small-text">
           {more && !all && <span className="faint">Showing the end of its output. </span>}
           <button type="button" className="btn ghost small" disabled={busy === "all"} onClick={() => void showAll()}>

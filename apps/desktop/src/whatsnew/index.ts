@@ -22,6 +22,24 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.11",
+    date: "2026-12-07",
+    items: [
+      {
+        title: "When you sent it",
+        text: "Messages you send show the time on their right, with the date if it wasn't today.",
+      },
+      {
+        title: "Shorter command results",
+        text: "A finished command with long output shows just its result. Show output opens the rest.",
+      },
+      {
+        title: "Restart from a chat",
+        text: "Running pons daemon restart from a chat now starts Pons's background service again.",
+      },
+    ],
+  },
+  {
     version: "0.2.10",
     date: "2026-12-07",
     items: [

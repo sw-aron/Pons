@@ -2094,7 +2094,8 @@ round Stop (the only red in the app, a state colour) while a turn runs;
 "Stop and drop queue" (`clear_queue`, after a confirmDialog) shows while
 messages are queued, and New session (`chat_reset`, after a confirmDialog)
 sits in the header. A new-session notice ("started session N", "session N ended") clears what came
-before it. Unknown entry kinds render as notices. The transcript ends above
+before it. Unknown entry kinds render as notices. A sent message has its
+time to its right (with the date if it wasn't today). The transcript ends above
 the composer however tall it gets (text, chips, window size): a reader at the
 end stays there, one who scrolled up keeps their place, and typing never
 scrolls it. Markdown tables render as on GitHub (a header and a separator row
@@ -2633,7 +2634,9 @@ Output goes into the transcript as `shell_output` chunks with ANSI escapes,
 carriage-return redraws and other control characters removed, at most 64 KB
 per command (the chunk that hits the cap is marked `capped`); `shell_end`
 then carries the last 4000 characters as `tail` when output was cut, plus
-how it ended. The UI shows the last 200 lines (40 on the phone) and the
+how it ended. On the desktop a finished command with more than three lines
+shows only its result (its first line, or its last three if it failed), with
+**Show output** for the rest. The UI shows the last 200 lines (40 on the phone) and the
 tail, with **Show all** reading the log (`chat_run_output {id, offset?}`,
 1 MB at most per call, the end when `offset` is left out). Rows show `$
 command`, running or exit code/stopped and duration, Stop while it runs, Run

@@ -777,6 +777,10 @@ details.stderr[open] > summary::before { content: "▾ "; }
 
 .chat-user { align-self: flex-end; max-width: 80%; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-top: 8px; }
 .chat-user-meta { display: flex; gap: 6px; align-items: center; }
+/* The message, with when it was sent to its right. */
+.chat-user-row { display: flex; gap: 8px; align-items: flex-end; max-width: 100%; }
+.chat-user-body { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 0; }
+.chat-time { flex: none; font-size: 11px; line-height: 1.5; padding-bottom: 8px; color: var(--text-3); white-space: nowrap; }
 .chat-bubble { padding: 8px 12px; border-radius: 12px; background: var(--bg-raised); white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
 .chat-user.queued .chat-bubble { background: none; border: 1px dashed var(--border-strong); color: var(--text-2); }
 /* Edit / Unsend on a queued message (#183), shown on hover. */
@@ -842,6 +846,7 @@ details.stderr[open] > summary::before { content: "▾ "; }
 .chat-shell-prompt { color: var(--acc-text); font-weight: 600; }
 .chat-shell-command { display: flex; gap: 8px; min-width: 0; max-height: 160px; overflow-y: auto; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-shell-output { max-height: 320px; background: var(--bg); border-radius: 8px; font-size: 11.5px; margin: 0; }
+.chat-shell-output.brief { padding: 0; background: none; color: var(--text-2); }
 .chat-shell-foot { display: flex; gap: 4px; align-items: baseline; }
 .chat-input { display: block; width: 100%; min-height: 40px; max-height: min(220px, 30vh); border: 0; outline: none; resize: none; background: none; line-height: 1.5; padding: 2px 0; user-select: text; cursor: text; }
 .chat-input::placeholder { color: var(--text-3); }
