@@ -22,6 +22,16 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.13",
+    date: "2026-12-07",
+    items: [
+      {
+        title: "Room to read",
+        text: "Chats and the message box fill the window.",
+      },
+    ],
+  },
+  {
     version: "0.2.12",
     date: "2026-12-07",
     items: [
