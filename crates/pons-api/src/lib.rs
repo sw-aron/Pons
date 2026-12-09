@@ -436,6 +436,11 @@ pub enum Request {
         /// Files sent with the message (#104): paths, or base64 data.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<chat::AttachmentInput>,
+        /// The general chat's message, relayed by the machine it lives on,
+        /// which checked it there (L117). Only ponsd's `/v1/rpc` sets it,
+        /// for that machine's request; never sent or read.
+        #[serde(skip)]
+        general_relay: bool,
     },
     /// The main chat's transcript: entries after `since` (a `seq`), else the
     /// last `limit` (default 200). `wait_ms` (at most 30000) waits for an
@@ -670,6 +675,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// The owner's other machines with their projects and those projects'
+    /// chats (L117), for the general chat on the machine it lives on: each
+    /// project's `path` is the reference its tools take. Only ponsd answers
+    /// it, on its socket: refused over remote and without ponsd.
+    GeneralMachines,
+    /// A read of a project's chat on another machine (L117), for the general
+    /// chat: `repo` is the project's reference, `request` a `chat_log` or
+    /// `chat_status` request. Like [`Request::GeneralMachines`], ponsd's
+    /// socket only.
+    GeneralRemote { repo: String, request: Value },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -721,7 +736,21 @@ impl Request {
                 | Request::GeneralWatch { .. }
                 | Request::GeneralUnwatch { .. }
                 | Request::GeneralSend { .. }
+                | Request::GeneralMachines
+                | Request::GeneralRemote { .. }
         )
+    }
+
+    /// Whether this is the general chat reaching a project on another machine
+    /// (L117), which only ponsd on General's machine does, for its socket.
+    pub fn is_elsewhere(&self) -> bool {
+        use machines::elsewhere::is_reference;
+        match self {
+            Request::GeneralMachines | Request::GeneralRemote { .. } => true,
+            Request::GeneralSend { repo, .. } => is_reference(repo),
+            Request::GeneralWatch { repos, .. } => repos.iter().any(|r| is_reference(r)),
+            _ => false,
+        }
     }
 }
 
@@ -801,6 +830,7 @@ pub fn execute_chat(
             model,
             effort,
             attachments,
+            general_relay,
         } => {
             let sent = chat::send(
                 root,
@@ -811,6 +841,7 @@ pub fn execute_chat(
                     effort,
                     attachments,
                     event: None,
+                    general_relay,
                 },
             )?;
             ensure_runner(root)?;
@@ -957,6 +988,10 @@ pub fn execute_chat(
             ensure_runner(Path::new(&sent.repo.path))?;
             json(&sent)
         }
+        // ponsd's socket takes these first; anywhere else they don't go out.
+        Request::GeneralMachines | Request::GeneralRemote { .. } => {
+            Err(machines::elsewhere::NEEDS_PONSD.into())
+        }
         other => Err(format!("not a chat request: {other:?}")),
     }
 }
@@ -1053,6 +1088,8 @@ impl Request {
                 | Request::GeneralStatus
                 | Request::GeneralWaiting
                 | Request::GeneralWatches
+                | Request::GeneralMachines
+                | Request::GeneralRemote { .. }
         )
     }
 }
@@ -1200,7 +1237,9 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::GeneralWatches
         | Request::GeneralWatch { .. }
         | Request::GeneralUnwatch { .. }
-        | Request::GeneralSend { .. }) => {
+        | Request::GeneralSend { .. }
+        | Request::GeneralMachines
+        | Request::GeneralRemote { .. }) => {
             execute_chat(repo.root(), request, &chat::ensure_local_runner)
         }
         Request::ChatBriefing => json(chat::briefing(repo).await?),

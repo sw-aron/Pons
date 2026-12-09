@@ -1192,12 +1192,16 @@ export const GENERAL_CHAT = GENERAL;
 /** A general-chat watch (L112): repos and the owner's instructions. */
 export interface GeneralWatch {
   id: number;
-  repos: { name: string; path: string }[];
+  /** `path` is a reference for a project on another computer (L117), and `machine` its name. */
+  repos: { name: string; path: string; machine?: string }[];
   instructions: string;
   by: string;
   /** Unix milliseconds. */
   created_at: number;
 }
+
+/** A watched project's name, with its computer's when it's another one (L117). */
+export const watchedName = (r: { name: string; machine?: string }) => (r.machine ? `${r.name} on ${r.machine}` : r.name);
 
 /** A question a chat left for the owner (L116); nothing waits for it. All
  * but `answer` is the agent's text: show it as plain text. */

@@ -5222,6 +5222,13 @@ fn chat_message_actor(actor: Option<String>) -> Result<String> {
             && let Ok(a) = a.parse::<Actor>()
             && a.kind == pons_core::ActorKind::Agent
         {
+            // The general chat's run is the general chat, whatever else its
+            // environment calls it: its messages get its checks (L112).
+            if a.name != pons_api::chat::general::GENERAL_AGENT
+                && pons_api::machines::elsewhere::general_run()
+            {
+                return Ok(format!("agent:{}", pons_api::chat::general::GENERAL_AGENT));
+            }
             return Ok(a.to_string());
         }
         // Run context is sufficient even if its actor was omitted or says human.
@@ -6745,6 +6752,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     model,
                     effort,
                     attachments: attachment_inputs(cwd, &attach),
+                    general_relay: false,
                 },
             )
             .await?;
@@ -7263,6 +7271,22 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
     }
 }
 
+/// Whether this command may name a project on another machine (L117): a
+/// person's, or the general chat's own; never a lane agent's or a repo
+/// chat's. ponsd on General's machine sends it.
+fn may_name_elsewhere() -> bool {
+    use pons_api::machines::elsewhere;
+    elsewhere::general_run() || !pons_api::chat::approvals::in_run()
+}
+
+fn refuse_elsewhere<'a>(repos: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    use pons_api::machines::elsewhere;
+    if repos.into_iter().any(elsewhere::is_reference) && !may_name_elsewhere() {
+        bail!(elsewhere::NOT_FOR_RUNS);
+    }
+    Ok(())
+}
+
 async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
     use pons_api::chat::general::{GeneralSent, Overview, Watch};
     let dir = pons_api::chat::general::ensure().map_err(|e| anyhow!(e))?;
@@ -7279,7 +7303,7 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
                     w.id,
                     w.repos
                         .iter()
-                        .map(|r| r.name.as_str())
+                        .map(|r| r.label())
                         .collect::<Vec<_>>()
                         .join(", "),
                     w.instructions
@@ -7290,7 +7314,19 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
     };
     match command {
         GeneralCommand::Status => {
-            let o: Overview = call(&dir, Request::GeneralStatus).await?;
+            let mut o: Overview = call(&dir, Request::GeneralStatus).await?;
+            // The owner's other machines (L117), for a person or the general chat.
+            if may_name_elsewhere() && pons_api::machines::elsewhere::any_other() {
+                match call::<Vec<pons_api::machines::elsewhere::MachineOverview>>(
+                    &dir,
+                    Request::GeneralMachines,
+                )
+                .await
+                {
+                    Ok(machines) => o.machines = machines,
+                    Err(why) => o.machines_error = Some(why.to_string()),
+                }
+            }
             out.print(&o, || {
                 let mut text = String::new();
                 for r in &o.repos {
@@ -7321,6 +7357,23 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
                     }
                     text.push_str(&format!("{}  {}\n", r.name, parts.join(", ")));
                 }
+                for m in &o.machines {
+                    text.push_str(&format!("\nOn {}:", m.name));
+                    if let Some(why) = &m.error {
+                        text.push_str(&format!(" {why}"));
+                    }
+                    text.push('\n');
+                    for r in &m.repos {
+                        text.push_str(&format!(
+                            "  {}  {}\n",
+                            r["name"].as_str().unwrap_or("?"),
+                            r["path"].as_str().unwrap_or("?")
+                        ));
+                    }
+                }
+                if let Some(why) = &o.machines_error {
+                    text.push_str(&format!("\nYour other computers: {why}\n"));
+                }
                 text.push_str(&format!("\n{}", watch_lines(&o.watches)));
                 text
             })
@@ -7333,6 +7386,7 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
             repos,
             instructions,
         } => {
+            refuse_elsewhere(repos.iter().map(String::as_str))?;
             let w: Watch = call(
                 &dir,
                 Request::GeneralWatch {
@@ -7364,6 +7418,7 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
             message,
             actor,
         } => {
+            refuse_elsewhere([repo.as_str()])?;
             let from = chat_message_actor(actor)?;
             let sent: GeneralSent = call(
                 &dir,
@@ -7377,7 +7432,8 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
             out.print(&sent, || {
                 format!(
                     "Sent to {}'s main chat (message {}); its answer goes to the general chat.",
-                    sent.repo.name, sent.sent.id
+                    sent.repo.label(),
+                    sent.sent.id
                 )
             })
         }

@@ -615,11 +615,12 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Take back a queued chat message (#183) | `pons chat unsend <id> [--actor]` | `pons_chat_unsend` (`id`, `actor`) |
 | Read back a chat message's stored attachment (#199) | `pons chat attachment <message> [index] [--full] [--max N] [--out <file>]` | `pons_chat_attachment` (`message`, `index`, `full`, `max`) |
 | The general chat, not tied to a repo (L112) | `pons chat --general <subcommand>` | every `pons_chat_*` tool with `repo: "@general"` |
-| Every repo chat's state, agents and the watches (L112) | `pons general status` | `pons_general_status` |
+| Every repo chat's state, agents and the watches (L112); on General's computer, the owner's other computers' projects too (L117) | `pons general status` | `pons_general_status` (ponsd's `general_machines` adds `machines`) |
 | The general chat's watches | `pons general watches` | `pons_general_watches` |
 | Watch projects (their events go to the general chat) | `pons general watch <repo>… -m <instructions>` | `pons_general_watch` (`repos`, `instructions`) |
 | Stop watching | `pons general unwatch [<repo>…] [--id N] [--all]` | `pons_general_unwatch` (`id`, `repos`, `all`) |
 | Message a repo's main chat as the general chat | `pons general send <repo> <message> [--actor]` | `pons_general_send` (`repo`, `message`) |
+| Read a chat on another of the owner's computers, as the general chat (L117) | none (General's tool) | `pons_chat_log`, `pons_chat_status` with a project reference as `repo` (ponsd's `general_remote`) |
 | Decisions waiting for the owner (L116) | `pons chat decisions [--all]` | `pons_decisions` (`all`) |
 | Answer or dismiss one (a person only) | `pons chat decision answer <id> <option>\|-m <text>`, `pons chat decision dismiss <id>` | `pons_decision_answer` (`id`, `option` or `text`), `pons_decision_dismiss` (`id`) |
 | Record, withdraw, mark as answered in the chat | `pons chat decision add <question> -o <label[=description]>… [--recommend --reason --context]`, `withdraw <id>… [--reason]`, `mark <id> <answer> [--message <seq>]` | `pons_decision_add` (`decisions`), `pons_decision_withdraw` (`ids`, `reason`), `pons_decision_mark` (`id`, `answer`, `message`) |
@@ -1029,12 +1030,21 @@ pretend to stop the host's own user. Managing permissions (`pons remote
 user ...`, `pons remote can`) is host-only, like tokens, and secrets
 management isn't exposed over remote at all.
 
-**Actors.** Over remote, human actions are recorded as the principal, not
-what the client sends: an approval's actor is always `human:<principal>`
+**Actors.** Over remote, a person is the principal, not whoever the client
+names: every request that records who acts (an approval's or a lane's or a
+note's `actor`, an issue's or comment's `author`, the `by` or `from` of chat
+messages, approval and decision answers, `!` commands, the approval mode,
+watches, queued exits, and the `/v1/op` tasks' `actor` and `agent_send`'s
+`from`) records `human:<principal>` when the client names a person or no one
 (`human:phone`, or `human:alice@example.com`; human actor names may contain
-`@` since humans have no model), and a lane's `actor`, an issue's or
-comment's `author` and a note's `actor` become `human:<principal>` unless the
-client names an `agent:` actor.
+`@` since humans have no model). A client that names an `agent:` actor keeps
+it, from any token, a peer machine's included (L117): an agent is less than
+the person, never more, so what only a person does (approve, answer an
+approval or a decision, run a `!` command, change the approval mode, queue an
+exit, unsend another's message) refuses it there with nothing changed. A
+claim that isn't `kind:name[@model]` is refused. This is one conversion in
+`remote.rs` (`Caller::actor`), so a new request can't turn an agent into the
+owner by being left off a list.
 
 Remote callers can only address repos registered on the host (`pons repos
 list`), not any path.
@@ -1326,7 +1336,8 @@ identifies its agent (as the spec asks, and as `pons agent start` does) can't
 approve as a person. This guards against accidents and well-behaved agents,
 not a hostile process running as the same user. Remote callers have real
 identity: over ponsd's HTTP transport an approval needs the `owner` role
-(see "Remote access") and is recorded as the authenticated principal. For the same
+(see "Remote access") and is recorded as the authenticated principal; a
+remote request that names an agent stays the agent's and is refused. For the same
 reason, an agent can still change its own lane's scope through
 `pons lane scope`; scopes are a guardrail, protected paths are the human gate.
 
@@ -2521,7 +2532,10 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   owner stops it or when the general chat's session ends** (`end` or
   `reset` clears them with a notice; a fresh session starts unwatched).
   Pending replies also end with the session, including sends to unwatched
-  repos, so they cannot wake a new session. Buffered events are tied to the
+  repos, so they cannot wake a new session. A send notes which session it
+  came from before it goes (a message to another machine waits on the
+  network outside the general chat's turn): if the session was reset or
+  ended meanwhile, the message still went but nothing waits for its answer. Buffered events are tied to the
   session that requested them. Replies follow the original message's turn;
   dropping a message cannot attribute an unrelated turn's answer to it.
   Reset discards queued general-chat events while preserving queued human
@@ -2543,7 +2557,28 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   every approval mode it reaches the permission prompt tool, where the
   policy allows it for a watched repo and otherwise asks the owner (an
   approval card: the owner's yes is "the owner asked in this
-  conversation"). `pons_general_watch` / `unwatch` are allowed for the
+  conversation"). **Pons checks this again where every message is
+  queued, so no path skips it**: `chat::send`, which every message to a
+  chat goes through (`general_send` and an ordinary `chat_send`, from the
+  CLI, MCP, ponsd's socket, `/v1/rpc`, in-process), refuses a message from
+  the general chat's agent (`from` is `agent:general-chat[@model]`) to a
+  project no watch includes before anything is queued, unless the owner
+  allowed that message this session (an allowed
+  `mcp__pons__pons_general_send` approval in the general chat for the same
+  project and text, without the `[From the general chat]` prefix, answered
+  within 10 minutes and not used yet; it's marked `used_at`, so one yes
+  sends one message; given back if it isn't queued after all) or chose
+  "always allow" for the tool this session. With no general chat on the
+  machine there's no watch or yes, so it's refused. ponsd makes the same
+  check before it relays a message to another machine's project. The error
+  tells the general chat to use `pons_general_send`, which asks, or to ask
+  the owner to watch the project. Not checked: a person's message (the
+  owner's own, `general_send` or `chat_send`), another agent's, a Pons
+  event, the general chat's own chat, and General's message relayed by the
+  machine it lives on (below). The general chat's run is the general chat
+  to the CLI whatever else `$PONS_ACTOR` calls it (`pons chat send` there
+  sends as `agent:general-chat`); its own `pons mcp` has no
+  `pons_chat_send`. `pons_general_watch` / `unwatch` are allowed for the
   general chat (the owner asked; the app shows each watch with Stop). The
   `pons_general_*` writes are denied to repo chats (deny rules and
   `decide`) and refused by `pons mcp` inside repo chats and lane agents;
@@ -2553,11 +2588,93 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   prompt says so. Over `/v1/rpc`, `general_send` and `general_watch` need
   what `chat_send` needs both host-wide and on each target repo (including
   the unscoped-agent maintainer check), respecting per-repo role overrides.
+- **Projects on the owner's other computers** (L117, release B part 2).
+  On the machine General lives on ([One General](#one-general)) its tools
+  work for the owner's other connected machines' projects too
+  (`pons_api::machines::elsewhere`, ponsd's `elsewhere.rs`).
+  - *Naming one.* A reference, `@machine:<id>:<path there>` (the machine as
+    a URI component, as the app writes it), passed as `repo`. The machine
+    may also be given by name and the project by its name there; it's
+    looked up in what ponsd last found (`machines.json`), asking no machine.
+    `pons_general_status` lists them: for General's own server it adds
+    `machines` (`[{id, name, state, error?, repos}]`), each project in the
+    same shape as this machine's, with `path` the reference, `path_there`
+    and `machine`. Connected machines are asked at once for their
+    `general_status` (15 s at most); for one that isn't, `error` says why
+    (offline, an older Pons, not answering) and its projects are the last
+    known ones without their chats. A machine Pons keeps away from (shared,
+    removed) is listed with why and none of its projects. With no other
+    machine found there's no `machines` and nothing is asked; otherwise
+    `machines_error` says why there isn't (not General's home, no ponsd).
+  - *What it may do there* is fixed and small: message a project's main chat
+    (`pons_general_send`), read that chat's log and status (`pons_chat_log`,
+    `pons_chat_status`: ponsd's `general_remote`, which takes `chat_log` and
+    `chat_status` and refuses anything else), watch it and stop
+    (`pons_general_watch` / `unwatch`). No lanes, agents, issues, files,
+    settings or answers there: it asks the project's chat, which follows its
+    own rules on its own machine, so General can't touch another machine's
+    main checkout. Its prompt says so.
+  - *The same rules.* Watches and sent messages store the reference as the
+    repo's `path` (and `machine`, its name), so the policy is the one above:
+    a watched project's chat is messaged without asking, any other only with
+    the owner's yes, whichever machine it's on. Approvals are never sent:
+    General can't ask for `chat_answer` anywhere, and a card is still the
+    owner's click on the machine that asked.
+  - *A message there* is that machine's ordinary `chat_send`, prefixed
+    `[From the general chat]`, recorded there as from
+    `agent:general-chat[@model]`: a peer token keeps that one claim instead of
+    the machine's owner, as it's less than the owner's word (a decision can't
+    be marked answered by it, for one). Over `/v1/rpc` and `/v1/op`
+    General's identity is kept on every request that records who acts (see
+    "Remote access", Actors), so the receiving machine's own check applies
+    and a machine's token is never the owner's yes: what only a person does
+    (approve, answer an approval or a decision, run a `!` command, change the
+    approval mode, queue an exit, unsend another's message) refuses General
+    with nothing changed, and what General may do (lanes, notes, issues,
+    decisions it asks or withdraws, watches, messages, tasks, `agent_send`)
+    is recorded as General's. The receiving machine
+    doesn't check a `chat_send` from General again only when the peer that
+    sends it is the machine General lives on (its node is the stored home),
+    whose ponsd checked it before relaying (`general_relay`, set only there,
+    never read from a request); from any other machine or token it's checked
+    like one sent there. A program on the home running as the owner could
+    reach that machine as the home, which is the trust limit below: it could
+    as well send as the owner. A Pons from before this records
+    whatever a machine sends as the owner's, so it says `directed: true` with
+    General's facts in `/v1/peers/exclusions`, and one that doesn't is
+    refused: "has an older Pons".
+  - *Hearing from there.* While General watches a project elsewhere or awaits
+    an answer from one, ponsd follows that machine's `/v1/events` (looked at
+    every 2 s, `$PONS_GENERAL_FOLLOW_MS`; reconnecting with backoff up to
+    30 s). Its watched projects' notifications (those that machine's
+    notification settings let through), approval requests and exits become
+    the same events as this machine's, named by reference ("api on mini"). An answer is read from the project's log (`chat_log` since the
+    message) when a turn ends there, on reconnecting, and every 15 s anyway,
+    and delivered once.
+  - *Offline, kept out, older*: a clear error (`mini is offline`, `... is
+    marked as shared ...`, `... has an older Pons ...`), nothing kept to send
+    later and nothing done here instead. Watching such a project is refused
+    too; stopping a watch needs no machine.
+  - *Who sends.* Only ponsd on General's home, for requests on its own socket
+    (`general_machines`, `general_remote`, `general_send` with a reference),
+    through `machines::rpc` and its checks (Tailscale's word that it's the
+    machine meant, and not kept out). Not the home, or not settled: refused
+    ("General lives on mini"). `/v1/rpc` refuses them all, and a watch of a
+    reference, so nothing on another machine can reach a third through this
+    one. Without ponsd (in-process) they fail. `pons mcp` passes a reference
+    on only for the general chat's own run (`PONS_CHAT` its workspace, no
+    `PONS_LANE`): lane agents, repo chats and agents outside Pons get "only by
+    the General chat"; the CLI also lets a person (no run) do it. *Limit:* as
+    elsewhere, ponsd trusts the local OS user, so a program running as the
+    owner could ask its socket directly; with the sandbox on, runs can't reach
+    ponsd and their tools say who they are through the wrapper.
 - **Desktop.** A "General" row pinned above the projects in the sidebar
   (chat icon, running dot, queued count; not draggable, no `+ New lane`,
   hidden while searching) opens it: a top bar and the shared chat panel
   (route `{kind: "general"}`). Tool-call links go to the repo the call
-  named. With several computers it may be the chat on another one
+  named: on General's computer, or the one a reference names, which may be
+  this one (`generalProject` in `machineRoute.ts`). A watched project
+  elsewhere shows as "api on mini". With several computers it may be the chat on another one
   ([One General](#one-general)); the row then says which. The row shows "Watching A, B" on a second
   line under its name (cut with an ellipsis); the page's top bar has a "Watching:
   A, B" chip per watch (instructions on hover) with Stop. In its event cards
@@ -5047,16 +5164,20 @@ The UI needs an owner's rights there (`shell`, `settings`, `approve`). A machine
 has them unless that host's `permissions.toml` gives it, or `*`, a lower role.
 
 **Agents.** Sending to another machine (`pons_api::machines::{rpc, op,
-follow_events}`) is for the app. No CLI command, MCP tool or ponsd request does
-it, and it refuses inside a chat or lane agent, as do `pons machines allow`,
-`pons machines general` and changing the `shared` label. Agents can list (`pons_machines`).
+follow_events}`) is for the app, and for ponsd on the machine General lives
+on, for General's few tools there ([General chat](#general-chat-l112),
+"Projects on the owner's other computers"). No other CLI command, MCP tool or
+ponsd request does it, and it refuses inside a chat or lane agent, as do
+`pons machines allow`, `pons machines general` and changing the `shared`
+label. Agents can list (`pons_machines`).
 
 ### One General
 
 There's one General chat for all the owner's machines. It lives on one of them,
 its **home**; on the others the General row opens that same chat, like a
-project's elsewhere. Nothing is copied or merged. Its agent still works only
-with its own machine's projects.
+project's elsewhere. Nothing is copied or merged. Its agent works in its own
+machine's projects, and directs the other machines' through their main chats
+(release B part 2, [General chat](#general-chat-l112)).
 
 **Which one** (`pons_core::general_home`, with the rules in `next`). It settles
 by itself, the same on every machine: where General was first used. That's when
@@ -5163,6 +5284,12 @@ remains:
   token that works from anywhere. Revoke them before downgrading.
 - Remote access is now on by itself, so others on the tailnet can reach the
   port and try tokens (rate limited).
+- *General's reach* (release B part 2) is its home ponsd's: what that ponsd
+  is asked on its socket for General goes to the owner's other machines. Pons
+  gives only General's run a way to ask, but ponsd trusts the local OS user
+  (until runs are sandboxed), so a program there running as the owner could
+  ask too. It gets no more than General: a message to a project's chat, which
+  is recorded as General's and can't approve anything, and reads.
 
 ### Tests
 
@@ -5173,7 +5300,17 @@ real `ponsd`s on loopback with a fake Tailscale CLI. `machines_outbound.rs` and
 machine isn't the one meant. `machines_app.rs` makes the
 app's requests, with a project at the same path on both machines.
 `machines_general.rs` has both settle on one General, one of them after a
-Pons that doesn't know about it, and uses it from the other. The ops are
+Pons that doesn't know about it, and uses it from the other.
+`machines_general_elsewhere.rs` has General on one machine see, message,
+read, watch and hear from a project on the other, and be refused when that
+one is offline, older or shared, and when asked through another machine,
+and has the other machine's `general_send` and `chat_send` as General to a
+project on General's own machine refused before anything is queued (only
+the home relays unchecked) while the owner's own goes;
+`apps/cli/tests/chat.rs` has every run but General's refused a reference,
+and General's ordinary `chat send` checked by the CLI and MCP;
+`general_send_check.rs` has ponsd's socket and `/v1/rpc` refuse General's
+`chat_send` and `general_send` to an unwatched project before queueing. The ops are
 in `apps/desktop/src/machineRoute.fixture.json`, which the app's own test checks
 against what it sends. `$PONS_TEST_TAILNET` maps tailnet addresses
 to loopback ones and lets a loopback connection say where it's from
@@ -5412,3 +5549,7 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-08 | One General (L117): it lives on one machine and the others show that chat over the connection they have, because copies of a conversation that runs commands can't be merged. Where it was used first is the one fact each machine knows about itself and that doesn't change, so it picks the long-used one with no setup. But once settled it's kept, even against an older history that turns up later: moving by itself is worse than a less good home. It's stored on every machine and passed along with the exclusions, so there's no new endpoint and an older Pons notices nothing. While the home is away nothing falls back by itself, as two Generals would come of it; "for now" is the owner's click, per computer. What every machine's General asks stays in sight wherever the home is, since an owner who moves it hasn't answered anything. Approvals expire by the host's time, sent with them, because two computers' clocks needn't agree. `general_waiting`, which was local only, now answers the owner's other machines; phones and other tokens stay refused. |
 | 2026-12-08 | Agents run in a sandbox: macOS's own `sandbox-exec` around each run, which denies a list of things and allows the rest, rather than allowing a list: builds and tools write all over the home folder, and an allow list would break them one by one. It's off until the owner has tried it. A run that should be sandboxed and can't be doesn't start. Its Pons tools use a connection of the run's own, held by a wrapper outside that says which run it is, so `ponsd` didn't need to change. |
 | 2026-12-08 | Sandbox: linked files are left to macOS's own check rather than looked for before a run: looking takes seconds on a big checkout and is out of date at once. The cost is that a tool can't change its own linked files in place. Only Pons starts sandboxed programs, instead of giving callers a command line, so that what they have open is settled in one place. |
+| 2026-12-08 | General directs other machines' projects (L117, release B part 2): through their main chats only, as it does here, rather than with the full set of Pons tools there, so what crosses machines stays a message and two reads, and every project keeps its own rules, approvals and checkout on its own machine. A project is named by the same reference the app uses, and General gets it from `pons_general_status`, so there's no second naming scheme. Only the home's ponsd sends, for its own socket, as L117 decided only the app and nothing an agent can reach does; `/v1/rpc` refuses it so a machine can't be used to reach a third. The relayed message stays General's (`agent:general-chat`), not the machine owner's, and a Pons that would record it as the owner's is refused rather than trusted. Answers are read from the project's log, as here, so a missed event costs at most 15 s and nothing is reported twice. |
+| 2026-12-08 | General's messages to projects are checked in `chat::send`, where every message is queued, rather than in each request that sends one: `general_send` was checked but an ordinary `chat_send` from General's run wasn't, and a new entry point would have had to remember. Over `/v1/rpc` a peer's General stays General for `general_send` as for `chat_send`, so being one of the owner's machines never counts as the owner's yes. The receiving machine can't see the home's watches and approvals, so a message relayed by the machine General lives on is taken as checked there; one from any other machine is checked like a local one. A peer's General keeps its name on every other remote request that records who acts too, rather than on a list of them: decision answers had still turned it into the owner, so General could answer the owner's decisions past the check. |
+| 2026-12-08 | General's messages to unwatched projects (L112, L117): the owner's yes is checked where the message is sent, not only in the permission prompt, because the general chat can also reach `general_send` from its shell (`pons general send`), where the approval mode decides and Full access asks nothing. The yes is the approval the prompt (or a run asking) records, matched to the project and the text and used up by the send, rather than a token passed along, so the MCP tool and Claude Code's prompt need no new plumbing. A remote send takes the session before it waits on the other machine and doesn't note the answer as awaited if the session changed, so a late reply can't wake the next session. |
+| 2026-12-08 | A remote request that names an agent keeps it, for every request and from every token, a peer machine's included, rather than peers' claims becoming the owner and a list of requests that keep General: the list kept missing some (approvals, `!` commands, the approval mode, queued exits, watches), each one a way for a peer's General to act as the owner. An agent is less than a person, so keeping the claim can only refuse more, and the person-only checks downstream already refuse agents. One conversion (`Caller::actor` in `remote.rs`) does it, and a test reads the protocol's source so a new request that records who acts can't go untried with a peer's General. Claims that aren't `kind:name[@model]` are refused instead of guessed at. |

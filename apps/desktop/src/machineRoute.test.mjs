@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { GENERAL, isGeneral, isRemote, machineRepo, OPS, parseRepo, repoFolder, routeCommand } from './machineRoute.ts';
+import { GENERAL, generalProject, isGeneral, isRemote, machineRepo, OPS, parseRepo, repoFolder, routeCommand } from './machineRoute.ts';
 
 const PATH = '/Users/you/code/demo';
 const REF = machineRepo('nMini:1', PATH);
@@ -93,4 +93,28 @@ test('what an op would silently drop is refused instead', () => {
   assert.throws(() => routeCommand('land_tested', { ...at, allow_secrets: ['a:1'] }));
   assert.equal(routeCommand('land_tested', { ...at, allow_secrets: [] }).args.name, 'land_tested');
   assert.throws(() => routeCommand('approve', { ...at, confirm_human: false }));
+});
+
+test("General's tool calls link to the project they name, on whichever computer (L117)", () => {
+  const machines = [
+    { id: 'nBook', name: 'macbook', this: true, repos: [{ path: '/b/site', name: 'site' }] },
+    { id: 'nMini', name: 'mini', repos: [{ path: '/m/api', name: 'api' }] },
+    { id: 'nStudio', name: 'studio', repos: [{ path: '/s/app', name: 'app' }] },
+  ];
+  const here = GENERAL;
+  const onMini = machineRepo('nMini', GENERAL);
+  // A plain path or name is General's own computer's.
+  assert.equal(generalProject(here, '/b/site', machines), '/b/site');
+  assert.equal(generalProject(onMini, 'api', machines), machineRepo('nMini', '/m/api'));
+  // A reference is the computer it names, by id or name, the project by path or name.
+  assert.equal(generalProject(here, '@machine:nStudio:/s/app', machines), machineRepo('nStudio', '/s/app'));
+  assert.equal(generalProject(onMini, '@machine:STUDIO:app', machines), machineRepo('nStudio', '/s/app'));
+  // ...which may be this one.
+  assert.equal(generalProject(onMini, '@machine:nBook:/b/site', machines), '/b/site');
+  assert.equal(generalProject(onMini, '@machine:macbook:site', machines), '/b/site');
+  // Nothing to link to.
+  for (const name of [undefined, GENERAL, '@machine:nowhere:/x', '@machine:nMini:@general', '@machine:']) {
+    assert.equal(generalProject(onMini, name, machines), undefined, name);
+  }
+  assert.equal(generalProject(here, '@machine:nStudio:/s/app', null), undefined);
 });

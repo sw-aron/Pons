@@ -34,6 +34,45 @@ export function parseRepo(repo: string): { machine: string | null; path: string 
 
 export const repoPath = (repo: string) => parseRepo(repo).path;
 
+/** What's known of a computer, for {@link generalProject}. */
+export interface KnownMachine {
+  id: string;
+  name: string;
+  this?: boolean;
+  repos: { path: string; name: string }[];
+}
+
+/**
+ * The project a general chat's tool call names, keyed as the app keys
+ * projects; undefined when there's nothing to link to. `general` is that
+ * chat's key, on this computer or another (L117). The call ran on General's
+ * computer, so a plain path or name is that computer's; a reference
+ * (`@machine:<id or name>:<path or name there>`, General directing another
+ * computer's project) is the computer it names, which may be this one.
+ */
+export function generalProject(general: string, name: string | undefined, machines: KnownMachine[] | null): string | undefined {
+  if (!name || name === GENERAL) return undefined;
+  const lower = (s: string) => s.toLowerCase();
+  if (isRemote(name)) {
+    let named: { machine: string | null; path: string };
+    try {
+      named = parseRepo(name);
+    } catch {
+      return undefined;
+    }
+    const byName = (machines ?? []).filter((m) => lower(m.name) === lower(named.machine!));
+    const m = machines?.find((x) => x.id === named.machine) ?? (byName.length === 1 ? byName[0] : undefined);
+    if (!m || named.path === GENERAL) return undefined;
+    const there = m.repos.find((r) => r.path === named.path) ?? m.repos.find((r) => r.name === named.path);
+    const path = there?.path ?? named.path;
+    return m.this ? path : machineRepo(m.id, path);
+  }
+  const { machine } = parseRepo(general);
+  if (!machine) return name;
+  const there = machines?.find((m) => m.id === machine)?.repos.find((r) => r.path === name || r.name === name);
+  return machineRepo(machine, there?.path ?? name);
+}
+
 /** The project's folder name (Windows paths too). */
 export const repoFolder = (repo: string) => repoPath(repo).replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
 

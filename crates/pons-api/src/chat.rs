@@ -648,6 +648,11 @@ pub struct ChatSendOptions {
     pub attachments: Vec<AttachmentInput>,
     /// Set for Pons events (#65): the event's source, e.g. `checks_failed`.
     pub event: Option<String>,
+    /// A message from the general chat that the machine it lives on relayed
+    /// and checked there (L117): [`send`] doesn't check it again. Only
+    /// ponsd's `/v1/rpc` sets it, for that machine; never read from a request.
+    #[serde(skip)]
+    pub general_relay: bool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -971,6 +976,11 @@ pub fn open(root: &Path, limit: Option<usize>) -> Result<ChatOpened, String> {
 
 /// Queue a message (or a Pons event). A runner must then be started (see
 /// [`needs_runner`]); `dispatch` does that.
+///
+/// Every message to a chat comes through here, whoever sends it and by
+/// whichever path (CLI, MCP, ponsd's socket, `/v1/rpc`, `general_send`), so
+/// the general chat's are checked here ([`general::check_message`]): to a
+/// project no watch includes, only with the owner's yes to that message.
 pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> {
     let text = options.text.trim();
     if text.is_empty() && options.attachments.is_empty() {
@@ -985,13 +995,16 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
         .from
         .clone()
         .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string());
+    // Before anything is queued.
+    let grant = general::check_message(root, &from, options)?;
     let ((id, queued), _) = update(root, |chat| {
         let sent = send_in(chat, options, &from, loaded)?;
         if let Some(effort) = &effort {
             chat.state.effort = Some(effort.clone()).filter(|e| !e.is_empty());
         }
         Ok(sent)
-    })?;
+    })
+    .inspect_err(|_| general::give_back(grant))?;
     Ok(ChatSent {
         id,
         queued,
@@ -1372,15 +1385,27 @@ pub(crate) enum MessageTurn {
 pub(crate) fn message_turn(root: &Path, id: u64) -> MessageTurn {
     let dir = chat_dir(root);
     let state = read_state(&dir, root);
-    if state.queue.iter().any(|m| m.id == id)
+    let pending = state.queue.iter().any(|m| m.id == id)
         || state
             .running
             .as_ref()
-            .is_some_and(|r| r.messages.contains(&id))
-    {
+            .is_some_and(|r| r.messages.contains(&id));
+    message_turn_in(id, pending, state.running.is_some(), &read_entries(&dir))
+}
+
+/// [`message_turn`] from what's known of a chat: whether the message is
+/// still queued or in the running turn (`pending`), whether a turn runs,
+/// and the transcript (at least everything after the message). Also for a
+/// chat on another machine (L117), read through its `chat_log`.
+pub(crate) fn message_turn_in(
+    id: u64,
+    pending: bool,
+    running: bool,
+    entries: &[ChatEntry],
+) -> MessageTurn {
+    if pending {
         return MessageTurn::Pending;
     }
-    let entries = read_entries(&dir);
     let turn = entries.iter().find_map(|e| match &e.entry {
         ChatEntryKind::TurnStart { messages, .. } | ChatEntryKind::TurnInput { messages }
             if messages.contains(&id) =>
@@ -1390,7 +1415,7 @@ pub(crate) fn message_turn(root: &Path, id: u64) -> MessageTurn {
         _ => None,
     });
     let Some(turn) = turn else {
-        if state.running.is_some() {
+        if running {
             return MessageTurn::Pending;
         }
         return MessageTurn::Ended {
@@ -3488,6 +3513,13 @@ warning: something on stderr
 
     /// Point `PONS_HOME` at a temp dir for the tests that store chats (only
     /// these tests in this crate read it).
+    /// The general chat is one per home, and the tests share a home: hold
+    /// this while a test uses it.
+    pub(crate) fn general_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn temp_home() -> &'static Path {
         static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         HOME.get_or_init(|| {

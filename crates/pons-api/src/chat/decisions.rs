@@ -655,6 +655,8 @@ mod tests {
             &ChatSendOptions {
                 text: text.into(),
                 from: Some(from.into()),
+                // The general chat's, as relayed after its checks.
+                general_relay: crate::chat::general::is_general_agent(from),
                 ..Default::default()
             },
         )

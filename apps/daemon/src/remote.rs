@@ -466,14 +466,56 @@ impl Caller {
         format!("human:{}", self.principal.actor_name())
     }
 
-    /// Keep `agent:` claims from existing dashboard clients relaying work.
-    /// Peer tokens always identify the machine's owner, even if their
-    /// request claims to be an agent.
-    fn human_unless_agent(&self, actor: &mut String) {
-        if self.token.is_peer() || !actor.starts_with("agent:") {
-            *actor = self.human();
+    /// Who a remote request says acts, as this machine records it: the one
+    /// place a claimed actor is turned into the caller's (L117). A claim to
+    /// be an agent is kept from every caller and for every request, a peer
+    /// machine's General included: being an agent is less than the owner's
+    /// own word, never more, so what only a person does (answer an approval
+    /// or a decision, run a `!` command, change the approval mode, queue an
+    /// exit, approve protected paths) refuses it downstream with nothing
+    /// changed. No claim or a human's is the authenticated principal, never
+    /// whichever person the client names. A claim that isn't an actor at all
+    /// is refused rather than guessed at.
+    fn actor(&self, claim: Option<&str>) -> Result<String, String> {
+        let claim = claim.unwrap_or_default().trim();
+        if claim.is_empty() {
+            return Ok(self.human());
+        }
+        match claim.parse::<pons_core::Actor>() {
+            Ok(actor) if actor.kind == pons_core::ActorKind::Agent => Ok(actor.to_string()),
+            Ok(_) => Ok(self.human()),
+            Err(e) => Err(format!("who acts must look like kind:name[@model]: {e}")),
         }
     }
+
+    /// [`Caller::actor`] for a request's optional actor field.
+    fn set_actor(&self, field: &mut Option<String>) -> Result<(), String> {
+        *field = Some(self.actor(field.as_deref())?);
+        Ok(())
+    }
+
+    /// Whether a message from General (`actor`, as kept above) is relayed by
+    /// the machine General lives on, whose ponsd checked it before sending
+    /// (L117): then this machine doesn't check it again. From any other
+    /// caller, General's message is checked here like one sent here, and a
+    /// machine being the owner's is never the owner's yes to a message.
+    fn relays_general(&self, actor: &str) -> bool {
+        self.token.is_peer()
+            && is_general_chat(actor)
+            && self.token.node.as_deref().is_some_and(|node| {
+                pons_core::general_home::read()
+                    .ok()
+                    .and_then(|file| file.home)
+                    .is_some_and(|home| home.node == node)
+            })
+    }
+}
+
+/// `agent:general-chat` or `agent:general-chat@<model>`.
+fn is_general_chat(actor: &str) -> bool {
+    actor.parse::<pons_core::Actor>().is_ok_and(|a| {
+        a.kind == pons_core::ActorKind::Agent && a.name == pons_api::chat::general::GENERAL_AGENT
+    })
 }
 
 impl Remote {
@@ -927,6 +969,14 @@ impl Remote {
         if matches!(envelope.request, Request::Init { .. }) {
             return error(StatusCode::FORBIDDEN, "init runs only on the host");
         }
+        // General reaches the owner's other machines only from the machine it
+        // lives on, never relayed through this one (L117).
+        if envelope.request.is_elsewhere() {
+            return error(
+                StatusCode::FORBIDDEN,
+                pons_api::machines::elsewhere::NOT_OVER_REMOTE,
+            );
+        }
         // Approval requests come from runs on this machine (`pons mcp`).
         if matches!(envelope.request, Request::ChatApprovalRequest { .. }) {
             return error(
@@ -1036,51 +1086,52 @@ impl Remote {
         {
             return response;
         }
-        // Over remote, the human is the authenticated principal (the Access
-        // email, else the token's device name), not whatever the client claims.
-        match &mut envelope.request {
-            Request::Approve { actor, .. } => *actor = caller.human(),
-            Request::ChatAnswer { answer } => answer.by = Some(caller.human()),
-            // `!` commands run as the authenticated person, never an agent.
-            Request::ChatRun { by, .. } => *by = Some(caller.human()),
-            // The approval mode is the owner's (Settings, checked above).
-            Request::ChatMode { by, .. } => *by = Some(caller.human()),
-            Request::LaneNew { actor, .. } => caller.human_unless_agent(actor),
-            Request::Note {
+        // Who acts, through the one conversion ([`Caller::actor`]): an agent
+        // (a peer's General too) stays one for every request, so what only a
+        // person does refuses it; a person is the authenticated principal (the
+        // Access email, else the token's device name), not whoever the client
+        // names. Every request that records who acts is listed: none falls
+        // through to a default.
+        let converted = match &mut envelope.request {
+            Request::Approve { actor, .. }
+            | Request::LaneNew { actor, .. }
+            | Request::Note {
                 actor: Some(actor), ..
-            } => caller.human_unless_agent(actor),
-            Request::IssueNew { author, .. } | Request::IssueComment { author, .. } => {
-                caller.human_unless_agent(author)
             }
-            Request::ChatSend { from, .. } => {
-                let mut actor = from.take().unwrap_or_default();
-                caller.human_unless_agent(&mut actor);
-                *from = Some(actor);
+            | Request::IssueNew { author: actor, .. }
+            | Request::IssueComment { author: actor, .. } => {
+                caller.actor(Some(actor)).map(|a| *actor = a)
             }
-            Request::GeneralSend { from, .. } => {
-                let mut actor = from.take().unwrap_or_default();
-                caller.human_unless_agent(&mut actor);
-                *from = Some(actor);
+            Request::ChatAnswer {
+                answer: pons_api::chat::approvals::ApprovalAnswer { by, .. },
             }
-            // Watches are made on the owner's request: the principal.
-            Request::GeneralWatch { by, .. } => *by = Some(caller.human()),
-            // A caller that says it's an agent stays one, and is refused
-            // what only a person does (answer, dismiss).
-            Request::ChatDecisionAnswer {
+            | Request::ChatDecisionAnswer {
                 answer: pons_api::chat::decisions::DecisionAnswer { by, .. },
             }
+            | Request::ChatRun { by, .. }
+            | Request::ChatMode { by, .. }
+            | Request::GeneralWatch { by, .. }
             | Request::ChatDecisionDismiss { by, .. }
             | Request::ChatDecisionAdd { by, .. }
             | Request::ChatDecisionWithdraw { by, .. }
             | Request::ChatDecisionMark { by, .. }
-            | Request::ChatUnsend { by, .. } => {
-                let mut actor = by.take().unwrap_or_default();
-                caller.human_unless_agent(&mut actor);
-                *by = Some(actor);
-            }
-            // Only a person queues an exit: always the principal.
-            Request::ExitQueue { from } => *from = Some(caller.human()),
-            _ => {}
+            | Request::ChatUnsend { by, .. }
+            | Request::ExitQueue { from: by }
+            | Request::GeneralSend { from: by, .. } => caller.set_actor(by),
+            // General stays General here too, so this machine's own check
+            // applies to it ([`pons_api::chat::general::check_message`])
+            // unless the machine General lives on relays it.
+            Request::ChatSend {
+                from,
+                general_relay,
+                ..
+            } => caller.set_actor(from).map(|()| {
+                *general_relay = from.as_deref().is_some_and(|a| caller.relays_general(a));
+            }),
+            _ => Ok(()),
+        };
+        if let Err(why) = converted {
+            return error(StatusCode::BAD_REQUEST, &why);
         }
         let id = envelope.id;
         let mut result = crate::handle(&self.daemon, envelope).await;
@@ -1368,24 +1419,18 @@ impl Remote {
         let args = if name.starts_with("task_") {
             // The actor is the authenticated caller, unless it relays an agent.
             let mut args = args;
-            let mut actor = args
-                .get("actor")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            caller.human_unless_agent(&mut actor);
-            args["actor"] = actor.into();
+            match caller.actor(args.get("actor").and_then(Value::as_str)) {
+                Ok(actor) => args["actor"] = actor.into(),
+                Err(why) => return error(StatusCode::BAD_REQUEST, &why),
+            }
             args
         } else if name == "agent_send" {
             // The sender is the authenticated caller, unless it relays an agent.
             let mut args = args;
-            let mut from = args
-                .get("from")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            caller.human_unless_agent(&mut from);
-            args["from"] = from.into();
+            match caller.actor(args.get("from").and_then(Value::as_str)) {
+                Ok(from) => args["from"] = from.into(),
+                Err(why) => return error(StatusCode::BAD_REQUEST, &why),
+            }
             args
         } else {
             args
@@ -2537,7 +2582,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn peer_actions_keep_the_authenticated_machine_as_the_actor() {
+    fn a_claimed_agent_is_never_made_the_owner() {
         let mut caller = Caller {
             token: TokenRecord {
                 id: "1".into(),
@@ -2550,16 +2595,33 @@ mod tests {
             },
             principal: Principal::Token("macbook".into()),
         };
-        for claimed in ["agent:someone-else", "human:someone-else", ""] {
-            let mut actor = claimed.to_owned();
-            caller.human_unless_agent(&mut actor);
-            assert_eq!(actor, "human:macbook");
+        // From a peer machine, a phone or a cloud token alike: an agent (a
+        // peer's General included) keeps its name, a person is the
+        // authenticated principal, and nonsense is refused (L117).
+        for purpose in [Some(pons_core::remote::PURPOSE_PEER.into()), None] {
+            caller.token.purpose = purpose;
+            for (claimed, recorded) in [
+                (None, "human:macbook"),
+                (Some(""), "human:macbook"),
+                (Some("  "), "human:macbook"),
+                (Some("human:someone-else"), "human:macbook"),
+                (Some("human:general-chat"), "human:macbook"),
+                (Some("agent:general-chat"), "agent:general-chat"),
+                (Some("agent:general-chat@opus"), "agent:general-chat@opus"),
+                (Some(" agent:general-chat "), "agent:general-chat"),
+                (Some("agent:general-chatty"), "agent:general-chatty"),
+                (Some("agent:someone-else@m"), "agent:someone-else@m"),
+            ] {
+                assert_eq!(
+                    caller.actor(claimed).as_deref(),
+                    Ok(recorded),
+                    "{claimed:?}"
+                );
+            }
+            for claimed in ["agent:", "Agent:general-chat", "general-chat", "robot:x"] {
+                assert!(caller.actor(Some(claimed)).is_err(), "{claimed}");
+            }
         }
-        // Ordinary phone/cloud tokens retain their existing relay behavior.
-        caller.token.purpose = None;
-        let mut actor = "agent:relay".to_owned();
-        caller.human_unless_agent(&mut actor);
-        assert_eq!(actor, "agent:relay");
     }
 
     #[test]

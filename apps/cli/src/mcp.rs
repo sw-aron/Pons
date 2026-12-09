@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use pons_api::chat::approvals::{self, RunVars};
+use pons_api::machines::elsewhere;
 use pons_api::{Request, dispatch};
 use pons_core::Actor;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -46,7 +47,8 @@ pub struct GithubAppPostChecksArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GeneralWatchArgs {
-    /// The repos to watch: registered names or paths (pons_repos).
+    /// The repos to watch: registered names or paths (pons_repos), or projects on other computers by their references
+    /// from pons_general_status.
     pub repos: Vec<String>,
     /// The owner's instructions: what to decide or do while watching (e.g. "land what's reviewed and green; ask me before starting new agents").
     pub instructions: String,
@@ -64,7 +66,8 @@ pub struct GeneralUnwatchArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GeneralSendArgs {
-    /// The repo whose main chat gets the message: a registered name or path.
+    /// The repo whose main chat gets the message: a registered name or path, or a project on another computer by its
+    /// reference from pons_general_status.
     pub repo: String,
     /// What to ask or tell that repo's main chat.
     pub message: String,
@@ -211,7 +214,8 @@ pub struct ChatLogArgs {
     pub limit: Option<usize>,
     /// Wait up to this many milliseconds (max 30000) for a new entry after `since`.
     pub wait_ms: Option<u64>,
-    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in. The general chat may
+    /// also pass a project on another computer by its reference from pons_general_status.
     pub repo: Option<String>,
 }
 
@@ -3374,6 +3378,7 @@ repo through Pons); every pons_chat_* tool takes it."
                 model: args.model,
                 effort: args.effort,
                 attachments,
+                general_relay: false,
             },
         )
         .await
@@ -3387,15 +3392,15 @@ repo through Pons); every pons_chat_* tool takes it."
         &self,
         Parameters(args): Parameters<ChatLogArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(
-            args.repo,
-            Request::ChatLog {
-                since: args.since,
-                limit: args.limit,
-                wait_ms: args.wait_ms,
-            },
-        )
-        .await
+        let request = Request::ChatLog {
+            since: args.since,
+            limit: args.limit,
+            wait_ms: args.wait_ms,
+        };
+        if let Some(elsewhere) = self.read_elsewhere(&args.repo, &request).await {
+            return elsewhere;
+        }
+        self.run(args.repo, request).await
     }
 
     #[tool(
@@ -3416,12 +3421,16 @@ opens the general chat (status.general is true)."
         description = "Whether the main chat is running a turn, what's queued, its session (number, Claude Code session, lanes it \
 created, whether it's ending), context use (context_tokens of context_limit) and cost_usd, the estimated API-equivalent cost so \
 far (not a charge on a subscription), and background_tasks: the live process's running background tasks (e.g. a dev server it \
-started; they stop when the process idles out or closes)."
+started; they stop when the process idles out or closes). The general chat may pass a project on another computer by its \
+reference from pons_general_status."
     )]
     async fn pons_chat_status(
         &self,
         Parameters(args): Parameters<RepoArg>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(elsewhere) = self.read_elsewhere(&args.repo, &Request::ChatStatus).await {
+            return elsewhere;
+        }
         self.run(args.repo, Request::ChatStatus).await
     }
 
@@ -3797,11 +3806,55 @@ a human's click; refused for chats and agents."
         Some(pons_api::chat::general::GENERAL_ID.to_owned())
     }
 
+    /// A tool naming a project on another machine (L117): only the general
+    /// chat's own server passes that on (to ponsd, which sends it); lane
+    /// agents, repo chats and agents outside Pons are refused.
+    fn refuse_elsewhere<'a>(repos: impl IntoIterator<Item = &'a str>) -> Option<CallToolResult> {
+        let named = repos.into_iter().any(elsewhere::is_reference);
+        (named && !elsewhere::general_run())
+            .then(|| CallToolResult::error(vec![ContentBlock::text(elsewhere::NOT_FOR_RUNS)]))
+    }
+
+    /// A chat read (`chat_log`, `chat_status`) of a project on another machine,
+    /// for the general chat. None: `repo` is this machine's.
+    async fn read_elsewhere(
+        &self,
+        repo: &Option<String>,
+        request: &Request,
+    ) -> Option<Result<CallToolResult, McpError>> {
+        let repo = repo.as_deref().filter(|r| elsewhere::is_reference(r))?;
+        if let Some(refused) = Self::refuse_elsewhere([repo]) {
+            return Some(Ok(refused));
+        }
+        let request = match serde_json::to_value(request) {
+            Ok(request) => request,
+            Err(e) => return Some(Err(McpError::internal_error(e.to_string(), None))),
+        };
+        let remote = Request::GeneralRemote {
+            repo: repo.to_owned(),
+            request,
+        };
+        Some(self.run(Self::general_repo(), remote).await)
+    }
+
     #[tool(
-        description = "The general chat's view across projects (L112): every registered repo with its main chat's state (running, queue, pending approvals and questions for the owner, queued exit, session lanes), its running agents, whether a watch includes it and any message from the general chat it hasn't answered; plus the watches."
+        description = "The general chat's view across projects (L112): every registered repo with its main chat's state (running, queue, pending approvals and questions for the owner, queued exit, session lanes), its running agents, whether a watch includes it and any message from the general chat it hasn't answered; plus the watches. For the general chat on the computer it lives on, also `machines`: the owner's other computers (L117), each with its projects in the same shape, where `path` is the reference (@machine:<id>:<path there>) to pass as `repo` to pons_general_send, pons_general_watch, pons_chat_log and pons_chat_status; a computer that can't be asked has `error` (offline, kept out) and its last known projects."
     )]
     async fn pons_general_status(&self) -> Result<CallToolResult, McpError> {
-        self.run(Self::general_repo(), Request::GeneralStatus).await
+        let general = self.repo(Self::general_repo());
+        let mut status = match dispatch(&general, Request::GeneralStatus).await {
+            Ok(status) => status,
+            Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        };
+        // The owner's other machines (L117): the general chat's own server asks
+        // ponsd, which asks them.
+        if elsewhere::general_run() && elsewhere::any_other() {
+            match dispatch(&general, Request::GeneralMachines).await {
+                Ok(machines) => status["machines"] = machines,
+                Err(why) => status["machines_error"] = why.into(),
+            }
+        }
+        Self::reply(Ok(status))
     }
 
     #[tool(
@@ -3813,13 +3866,16 @@ a human's click; refused for chats and agents."
     }
 
     #[tool(
-        description = "Start watching repos for the general chat (L112), only when the owner asks (\"watch A and B and decide based on Y\"). While on, those repos' notable events (agent finished, checks failed, protected paths need approval, landed, the landing queue failed, their chat or agents ask the owner something, a queued exit ended) come to the general chat as events, and it may message their chats (pons_general_send) to act within the instructions. Approvals stay the owner's. Watches end with pons_general_unwatch or when the general chat's session ends."
+        description = "Start watching repos for the general chat (L112), only when the owner asks (\"watch A and B and decide based on Y\"). While on, those repos' notable events (agent finished, checks failed, protected paths need approval, landed, the landing queue failed, their chat or agents ask the owner something, a queued exit ended) come to the general chat as events, and it may message their chats (pons_general_send) to act within the instructions. Approvals stay the owner's. Watches end with pons_general_unwatch or when the general chat's session ends. A project on another of the owner's computers is named by its reference from pons_general_status (only the general chat, on the computer it lives on)."
     )]
     async fn pons_general_watch(
         &self,
         Parameters(args): Parameters<GeneralWatchArgs>,
     ) -> Result<CallToolResult, McpError> {
         if let Some(refused) = Self::refuse_outside_general("pons_general_watch") {
+            return Ok(refused);
+        }
+        if let Some(refused) = Self::refuse_elsewhere(args.repos.iter().map(String::as_str)) {
             return Ok(refused);
         }
         self.run(
@@ -3855,13 +3911,16 @@ a human's click; refused for chats and agents."
     }
 
     #[tool(
-        description = "Message a repo's main chat from the general chat (L112): the same path as the owner's message, from agent:general-chat. The general chat steers repo chats only this way; it isn't their agents' parent. Its answer comes back to the general chat as an event (or read it with pons_chat_log repo=<repo>). A watched repo's chat is messaged without asking; any other only when the owner asked for it in this conversation (the owner is asked to allow it)."
+        description = "Message a repo's main chat from the general chat (L112): the same path as the owner's message, from agent:general-chat. The general chat steers repo chats only this way; it isn't their agents' parent. Its answer comes back to the general chat as an event (or read it with pons_chat_log repo=<repo>). A watched repo's chat is messaged without asking; any other only when the owner asked for it in this conversation (the owner is asked to allow it). A project on another of the owner's computers is named by its reference from pons_general_status (@machine:<id>:<path there>); that computer must be online."
     )]
     async fn pons_general_send(
         &self,
         Parameters(args): Parameters<GeneralSendArgs>,
     ) -> Result<CallToolResult, McpError> {
         if let Some(refused) = Self::refuse_outside_general("pons_general_send") {
+            return Ok(refused);
+        }
+        if let Some(refused) = Self::refuse_elsewhere([args.repo.as_str()]) {
             return Ok(refused);
         }
         self.run(

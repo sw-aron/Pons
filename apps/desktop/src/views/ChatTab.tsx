@@ -10,7 +10,7 @@
 // another computer's when it lives there (L117).
 
 import { useMemo, useState, type ReactNode } from "react";
-import { api, errorText, GENERAL_CHAT, machineUp, tokens, type ChatStatus, type Machine } from "../api";
+import { api, errorText, GENERAL_CHAT, machineUp, tokens, watchedName, type ChatStatus, type Machine } from "../api";
 import type { Go } from "../App";
 import { dontGoBack, goBack, stayOnThis, useGeneral } from "../generalHome";
 import type { General } from "../generalHomeRules";
@@ -82,7 +82,7 @@ function GeneralPage({ repo, general, go }: { repo: string; general: General<Mac
       <TopBar title="General" tip={status.data?.repo ?? "A chat not tied to a project"}>
         {(status.data?.watches ?? []).map((w) => (
           <span key={w.id} className="chip" title={error ?? `Watch ${w.id}, by ${w.by}: ${w.instructions}`}>
-            Watching: {w.repos.map((r) => r.name).join(", ")}
+            Watching: {w.repos.map(watchedName).join(", ")}
             {" "}
             <button className="btn ghost small" onClick={() => void stop(w)}>Stop</button>
           </span>

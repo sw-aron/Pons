@@ -123,6 +123,11 @@ pub struct Approval {
     /// joined with ", " for multi-select) or the owner's own text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<BTreeMap<String, String>>,
+    /// Unix milliseconds: when an allowed approval that holds for one action
+    /// was used up (the general chat's message to an unwatched project,
+    /// L112). Not set for others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<i64>,
 }
 
 /// What a run asks for (`Request::ChatApprovalRequest`).
@@ -234,6 +239,7 @@ pub fn request(root: &Path, req: &ApprovalRequest) -> Result<Approval, String> {
             message: None,
             waiter_pid: req.waiter_pid,
             answers: None,
+            used_at: None,
         };
         chat.push(
             turn,

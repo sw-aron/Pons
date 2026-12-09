@@ -13,6 +13,7 @@
 
 mod access;
 mod chat_events;
+mod elsewhere;
 mod events;
 mod exit;
 mod github;
@@ -317,6 +318,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     tokio::spawn(exit::watch(daemon.clone()));
     tokio::spawn(poll_devices());
     tokio::spawn(peers::find());
+    tokio::spawn(elsewhere::follow());
     tokio::spawn(github::poll());
     tokio::spawn(trunk::watch());
 
@@ -423,7 +425,13 @@ async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
         let reply = match serde_json::from_str::<Envelope>(&line) {
             Ok(envelope) => {
                 let id = envelope.id;
-                match handle(&daemon, envelope).await {
+                // General reaching another machine (L117): only from here,
+                // this daemon's own socket.
+                let result = match elsewhere::intercept(&daemon, &envelope).await {
+                    Some(result) => result,
+                    None => handle(&daemon, envelope).await,
+                };
+                match result {
                     Ok(result) => Reply {
                         id,
                         result: Some(result),
