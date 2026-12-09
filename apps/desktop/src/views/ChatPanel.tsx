@@ -7,11 +7,11 @@
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  api, duration, errorText, GENERAL_CHAT, inTauri, MACHINE_BACK, terminalApp, type ApprovalMode, type ChatEntry, type ChatQueued,
+  api, duration, errorText, inTauri, MACHINE_BACK, terminalApp, type ApprovalMode, type ChatEntry, type ChatQueued,
   type AttachmentInput, type ChatAttachmentData, type ChatStatus, type SendExtras, type ShellOutput,
 } from "../api";
 import type { Go } from "../App";
-import { isRemote } from "../machineRoute";
+import { isGeneral, isRemote } from "../machineRoute";
 import { AwayLine, useRepoMachine } from "../machines";
 import { Markdown, type CodeActions } from "../markdown";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner } from "../ui";
@@ -78,10 +78,16 @@ export interface ChatPanelProps<S extends ChatStatus> {
   historyHint: string;
   /** When set, the composer is replaced by this note (an archived chat). */
   readOnly?: (status: S) => string | null;
+  /** What to do while the chat's computer is away, after the line that says so. */
+  whileAway?: ReactNode;
 }
 
+// The one General on another computer (L117), as it was last seen: it's still
+// there to read when that computer is away.
+const lastSeen = new Map<string, { entries: ChatEntry[]; status: ChatStatus | null }>();
+
 export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
-  const { repo, go, source, reloadKey, draftKey, noun, kind, lane, header, empty, historyHint, readOnly } = props;
+  const { repo, go, source, reloadKey, draftKey, noun, kind, lane, header, empty, historyHint, readOnly, whileAway } = props;
   // The other computer this chat is on (L117). While it's away, what's loaded
   // stays and nothing can be sent; the loop below picks up again by itself.
   const machine = useRepoMachine(repo);
@@ -94,8 +100,10 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     const claude = s.subscriptions.claude;
     return { model: claude?.default_model ?? null, effort: claude?.default_effort ?? null };
   }, [agentOptions, kind]);
-  const [entries, setEntries] = useState<ChatEntry[]>([]);
-  const [status, setStatus] = useState<S | null>(null);
+  const keeps = isRemote(repo) && isGeneral(repo);
+  const [entries, setEntries] = useState<ChatEntry[]>(() => (keeps && lastSeen.get(repo)?.entries) || []);
+  const [status, setStatus] = useState<S | null>(() => ((keeps && lastSeen.get(repo)?.status) || null) as S | null);
+  useEffect(() => { if (keeps && status) lastSeen.set(repo, { entries, status }); }, [keeps, repo, entries, status]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [connError, setConnError] = useState<string | null>(null);
@@ -256,7 +264,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
         takeBack={locked || away ? undefined : takeBack} onStop={() => void stop(false)} />
       <div className="chat-bottom">
         <div className="chat-column">
-          {repo === GENERAL_CHAT && <WaitingList go={go} />}
+          {isGeneral(repo) && <WaitingList go={go} chat={repo} />}
           {kind === "main" && (
             <ChatDecisions key={repo} repo={repo} decisions={status?.decisions ?? []}
               onDone={(done, next) => setStatus((s) => (next as S | null)
@@ -264,6 +272,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           )}
           <ErrorBox error={error ?? (connError && !away ? `Can't reach the chat: ${connError}` : null)} />
           <AwayLine machine={machine} tail="Your draft stays here." />
+          {away && whileAway}
           {locked ? (
             <div className="chat-notice">{locked}</div>
           ) : (
@@ -343,7 +352,7 @@ function Transcript(props: {
   const asking = useMemo(() => new Map((status?.approvals ?? []).map((a) => [a.id, a])), [status?.approvals]);
   // General's own are by its composer while they wait (L119), not here too.
   const everywhere = useWaiting().items;
-  const byComposer = new Set(repo === GENERAL_CHAT ? everywhere.filter((i) => i.repo === repo).map((i) => i.approval.id) : []);
+  const byComposer = new Set(isGeneral(repo) ? everywhere.filter((i) => i.repo === repo).map((i) => i.approval.id) : []);
   // How each approval was answered (an answer entry follows every request).
   const answers = useMemo(() => {
     const map = new Map<number, AnswerEntry>();
@@ -636,7 +645,7 @@ function EntryRow(props: {
             <span className="faint">{e.source === "exit" ? "wrap-up for the main chat" : e.source.replace(/_/g, " ")}</span>
             {queued && (
               <span className="chip" title="It has already happened; the chat reads about it when its current turn ends.">
-                {repo === GENERAL_CHAT ? "Waiting for General" : "Waiting for this chat"}
+                {isGeneral(repo) ? "Waiting for General" : "Waiting for this chat"}
               </span>
             )}
             {starting && <span className="starting">starting…</span>}
@@ -647,7 +656,7 @@ function EntryRow(props: {
               <div style={{ whiteSpace: "pre-wrap" }}>{e.text.split("\n").slice(1).join("\n").trim()}</div>
             </details>
           ) : (
-            <EventText text={e.text} general={repo === GENERAL_CHAT} />
+            <EventText text={e.text} general={isGeneral(repo)} />
           )}
         </div>
       );

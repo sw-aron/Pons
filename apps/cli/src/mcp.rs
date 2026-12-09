@@ -14,12 +14,17 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use pons_api::chat::approvals::{self, RunVars};
 use pons_api::{Request, dispatch};
 use pons_core::Actor;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock};
-use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock};
+use rmcp::service::RequestContext;
+use rmcp::{
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -780,6 +785,7 @@ pub struct LandArgs {
     /// Sync onto trunk and run the checks in pons.toml first; land only if they all pass.
     pub test: Option<bool>,
     /// Secret-scan findings that are false positives, as "file:line" (or a whole file).
+    /// The main chat and agents can't waive them: the owner is asked.
     pub allow_secrets: Option<Vec<String>>,
     /// Start a fixer agent in the lane when landing stops (it never lands): if the lane conflicts with trunk,
     /// one that resolves the conflicts with both sides' intents and diffs; with test=true, also one that fixes
@@ -1723,6 +1729,7 @@ server's actor ($PONS_ACTOR) or the given actor is an agent."
             Request::Approve {
                 lane: args.lane,
                 actor,
+                version: None,
             },
         )
         .await
@@ -1776,7 +1783,13 @@ If the repo requires checks, landing without passing checks is refused."
         let allow_secrets = args.allow_secrets.unwrap_or_default();
         // Called by a chat turn or agent, Pons's own approvals (protected
         // paths, secrets) ask a person in the chat and land on "allow".
-        let run = pons_api::chat::approvals::RunContext::from_env(&self.default_repo);
+        let run = match approvals::RunContext::current(&self.default_repo) {
+            Ok(run) => run,
+            // Standalone agent clients can land ordinary work. Without a
+            // chat or lane context, approval-gated errors remain errors.
+            Err(_) if allow_secrets.is_empty() && RunVars::from_env().is_none() => None,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
         let lane = args.lane.clone();
         if args.test == Some(true) {
             let repo = self.repo(args.repo);
@@ -1787,12 +1800,13 @@ If the repo requires checks, landing without passing checks is refused."
             let fix = (args.fix == Some(true)).then_some(&options);
             let result = pons_api::chat::approvals::land_with_approvals(
                 run.as_ref(),
+                &repo,
                 &lane,
                 allow_secrets,
-                |allow| {
+                |waivers| {
                     let repo = repo.clone();
                     let lane = lane.clone();
-                    async move { pons_api::land_tested_with(&repo, &lane, &allow, fix).await }
+                    async move { pons_api::land_tested_with(&repo, &lane, &waivers, fix).await }
                 },
             )
             .await;
@@ -1809,12 +1823,13 @@ If the repo requires checks, landing without passing checks is refused."
         let fix = (args.fix == Some(true)).then_some(&options);
         let result = pons_api::chat::approvals::land_with_approvals(
             run.as_ref(),
+            &repo,
             &lane,
             allow_secrets,
-            |allow_secrets| {
+            |waivers| {
                 let repo = repo.clone();
                 let lane = lane.clone();
-                async move { pons_api::land_fixing(&repo, &lane, &allow_secrets, fix).await }
+                async move { pons_api::land_fixing(&repo, &lane, &waivers, fix).await }
             },
         )
         .await;
@@ -3075,17 +3090,6 @@ queued, session_id, archived, can_send). Use since (a seq) with wait_ms to wait 
         Self::reply(pons_api::agent_chat_log(&repo, &args.lane, args.since, args.limit, wait).await)
     }
 
-    /// Chat turns ($PONS_CHAT, the general chat's too) and Pons lane agents
-    /// ($PONS_LANE) run this server; no run answers approvals (its own or
-    /// anyone's).
-    fn refuse_in_runs(tool: &str) -> Option<CallToolResult> {
-        pons_api::chat::approvals::in_run().then(|| {
-            CallToolResult::error(vec![ContentBlock::text(format!(
-                "{tool} isn't available to the main chat or agents; a person answers approvals"
-            ))])
-        })
-    }
-
     #[tool(
         description = "Approvals waiting for a person: permission requests from the main chat's turns and lane agents \
 (e.g. a Bash command, a web fetch, landing), and Pons's own (a landing that changes protected paths or adds what look \
@@ -3113,9 +3117,6 @@ refused for the main chat and agents."
         &self,
         Parameters(args): Parameters<ChatAnswerArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) = Self::refuse_in_runs("pons_chat_answer") {
-            return Ok(refused);
-        }
         let allow = match args.answer.trim().to_lowercase().as_str() {
             "allow" | "yes" | "approve" => true,
             "deny" | "no" | "reject" => false,
@@ -3158,9 +3159,6 @@ refused for the main chat and agents."
         &self,
         Parameters(args): Parameters<ChatReplyArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) = Self::refuse_in_runs("pons_chat_reply") {
-            return Ok(refused);
-        }
         let dismiss = args.dismiss.unwrap_or(false);
         if !dismiss && args.answers.as_ref().is_none_or(|a| a.is_empty()) {
             return Err(McpError::invalid_params(
@@ -3203,13 +3201,6 @@ apps acting on a human's click; refused for the main chat and agents."
         let Some(mode) = args.mode.filter(|m| !m.trim().is_empty()) else {
             return self.run(args.repo, Request::ChatStatus).await;
         };
-        if Self::refuse_in_runs("pons_chat_mode").is_some()
-            || pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode").is_err()
-        {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "pons_chat_mode isn't available to the main chat or agents; the owner chooses the approval mode",
-            )]));
-        }
         let mode = mode.trim().to_lowercase();
         if !["ask", "auto", "full", "default"].contains(&mode.as_str()) {
             return Err(McpError::invalid_params(
@@ -3260,11 +3251,6 @@ returns its output. Only for apps acting for a human; refused for the main chat 
         &self,
         Parameters(args): Parameters<ChatRunArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) =
-            Self::refuse_in_runs_for("pons_chat_run", "! commands are a person's")
-        {
-            return Ok(refused);
-        }
         // The server's own identity wins (an agent harness sets it).
         let by = std::env::var("PONS_ACTOR")
             .ok()
@@ -3322,11 +3308,6 @@ Only for apps acting for a human; refused for the main chat and agents."
         &self,
         Parameters(args): Parameters<ChatRunIdArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) =
-            Self::refuse_in_runs_for("pons_chat_run_stop", "! commands are a person's")
-        {
-            return Ok(refused);
-        }
         self.run(
             args.repo,
             Request::ChatRunStop {
@@ -3356,19 +3337,10 @@ Only for apps acting for a human; refused for the main chat and agents."
         .await
     }
 
-    /// [`Self::refuse_in_runs`] with another reason.
-    fn refuse_in_runs_for(tool: &str, why: &str) -> Option<CallToolResult> {
-        pons_api::chat::approvals::in_run().then(|| {
-            CallToolResult::error(vec![ContentBlock::text(format!(
-                "{tool} isn't available to the main chat or agents; {why}"
-            ))])
-        })
-    }
-
     /// The repo's main chat runs this server with $PONS_CHAT set; it must not
     /// message, stop or reset itself (that would loop).
     fn refuse_in_chat(tool: &str) -> Option<CallToolResult> {
-        std::env::var_os("PONS_CHAT").map(|_| {
+        matches!(RunVars::from_env(), Some(RunVars::Chat(_))).then(|| {
             CallToolResult::error(vec![ContentBlock::text(format!(
                 "{tool} isn't available to the main chat itself"
             ))])
@@ -3773,11 +3745,6 @@ answer are sent to the chat as that person's message. Only for apps acting on a 
         &self,
         Parameters(args): Parameters<DecisionAnswerArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) =
-            Self::refuse_in_runs_for("pons_decision_answer", "a person answers decisions")
-        {
-            return Ok(refused);
-        }
         self.run(
             args.repo,
             Request::ChatDecisionAnswer {
@@ -3801,11 +3768,6 @@ a human's click; refused for chats and agents."
         &self,
         Parameters(args): Parameters<DecisionDismissArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) =
-            Self::refuse_in_runs_for("pons_decision_dismiss", "a person dismisses decisions")
-        {
-            return Ok(refused);
-        }
         self.run(
             args.repo,
             Request::ChatDecisionDismiss {
@@ -3819,11 +3781,12 @@ a human's click; refused for chats and agents."
     /// The general chat's tools that direct other chats: refused to repo
     /// chats and lane agents (only the general chat and people use them).
     fn refuse_outside_general(tool: &str) -> Option<CallToolResult> {
-        let general = std::env::var_os("PONS_CHAT")
-            .is_some_and(|c| pons_api::chat::general::is_general(Path::new(&c)));
-        let run =
-            std::env::var_os("PONS_CHAT").is_some() || std::env::var_os("PONS_LANE").is_some();
-        (run && !general).then(|| {
+        let refused = match RunVars::from_env() {
+            Some(RunVars::Chat(root)) => !pons_api::chat::general::is_general(&root),
+            Some(RunVars::Lane(_)) => true,
+            None => false,
+        };
+        refused.then(|| {
             CallToolResult::error(vec![ContentBlock::text(format!(
                 "{tool} is the general chat's; repo chats and agents don't direct other chats"
             ))])
@@ -4024,9 +3987,6 @@ chat and agent runs."
         &self,
         Parameters(args): Parameters<DeployArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) = Self::refuse_exit_in_runs("pons_deploy") {
-            return Ok(refused);
-        }
         self.run(
             args.repo,
             Request::Deploy {
@@ -4048,9 +4008,6 @@ lanes saved to pons/wip/<lane>; nothing lands or deploys). Needs ponsd. A person
         &self,
         Parameters(args): Parameters<RepoArg>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) = Self::refuse_exit_in_runs("pons_exit_queue") {
-            return Ok(refused);
-        }
         self.run(args.repo, Request::ExitQueue { from: None }).await
     }
 
@@ -4062,9 +4019,6 @@ Refused once it's finishing or pausing, and inside runs."
         &self,
         Parameters(args): Parameters<RepoArg>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) = Self::refuse_exit_in_runs("pons_exit_cancel") {
-            return Ok(refused);
-        }
         self.run(args.repo, Request::ExitCancel).await
     }
 
@@ -4078,19 +4032,6 @@ and the chat's report."
         Parameters(args): Parameters<RepoArg>,
     ) -> Result<CallToolResult, McpError> {
         self.run(args.repo, Request::ExitStatus).await
-    }
-
-    /// Queueing or cancelling an exit and setting the deploy command are a
-    /// person's (#129): refused inside the main chat and agent runs.
-    fn refuse_exit_in_runs(tool: &str) -> Option<CallToolResult> {
-        let in_run = std::env::var_os("PONS_CHAT").is_some()
-            || pons_api::chat::approvals::RunContext::from_env(Path::new(".")).is_some()
-            || std::env::var_os("PONS_LANE").is_some();
-        in_run.then(|| {
-            CallToolResult::error(vec![ContentBlock::text(format!(
-                "{tool} isn't available to the main chat or agents; a person does that"
-            ))])
-        })
     }
 
     #[tool(
@@ -4214,19 +4155,6 @@ on APFS/btrfs/XFS, including ignored build output so builds start warm; other fi
         .await
     }
 
-    /// Changing the person's PATH and shell profile is theirs to do: the
-    /// main chat ($PONS_CHAT) and lane agents ($PONS_LANE) are refused; the
-    /// owner's own MCP clients (Claude Code, Codex, the app) are not.
-    fn refuse_owner_action(tool: &str) -> Option<CallToolResult> {
-        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
-        (set("PONS_CHAT") || set("PONS_LANE")).then(|| {
-            CallToolResult::error(vec![ContentBlock::text(format!(
-                "{tool} isn't available to the main chat or agents: it changes the owner's PATH and shell profile. \
-Ask the person to use Settings › Command line tools in the Pons app, or `pons cli install` in a terminal."
-            ))])
-        })
-    }
-
     #[tool(
         description = "The command line tools bundled in Pons.app: which `pons` is on the login shell's PATH (path, \
 version, whether it links into this app), where Install would link it, whether that needs a shell profile line, and \
@@ -4249,9 +4177,6 @@ run from Pons.app's pons. An owner action: refused for the main chat and agents.
         &self,
         Parameters(args): Parameters<CliInstallArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) = Self::refuse_owner_action("pons_cli_install") {
-            return Ok(refused);
-        }
         let replace = args.replace.unwrap_or(false);
         Self::reply(
             tokio::task::spawn_blocking(move || pons_api::cli_tools::install_from_here(replace))
@@ -4269,9 +4194,6 @@ the shell profile (the person's own lines stay). An owner action: refused for th
         &self,
         Parameters(_): Parameters<NoArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) = Self::refuse_owner_action("pons_cli_uninstall") {
-            return Ok(refused);
-        }
         Self::reply(pons_api::cli_tools::uninstall_here())
     }
 
@@ -4377,7 +4299,8 @@ memory, tools, owner labels), the latest check run, routing rules per repo. Read
 
     #[tool(
         description = "The owner's machines: this one and the other computers on their Tailscale account running Pons, \
-with state (connected, connecting, offline, refused, excluded), version and projects. Read only: nothing can be sent to \
+with state (connected, connecting, offline, refused, excluded), version, projects and which one General lives on \
+(general_home). Read only: nothing can be sent to \
 another machine from here."
     )]
     async fn pons_machines(
@@ -4539,18 +4462,6 @@ The secret is returned once; only its hash is stored. Scopes: read, write, admin
         Self::reply(crate::remote::token_create(&args.name, scope))
     }
 
-    /// Device tokens are the owner's to manage: the main chat ($PONS_CHAT)
-    /// and lane agents ($PONS_LANE) run this server and must not rename
-    /// devices or change their access (#146).
-    fn refuse_owner_only(tool: &str) -> Option<CallToolResult> {
-        let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
-        (set("PONS_CHAT") || set("PONS_LANE")).then(|| {
-            CallToolResult::error(vec![ContentBlock::text(format!(
-                "{tool} isn't available to the main chat or agents; only the owner manages paired devices"
-            ))])
-        })
-    }
-
     #[tool(
         description = "List remote-access device tokens, i.e. paired devices: id, name, kind (phone, machine, other), \
 scope, created_at, last_seen_at and last_seen_addr (to within a minute), pushes (phones registered for push \
@@ -4582,9 +4493,6 @@ registrations follow the new name. Owner only: refused for the main chat and age
         &self,
         Parameters(args): Parameters<TokenRenameArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) = Self::refuse_owner_only("pons_remote_token_rename") {
-            return Ok(refused);
-        }
         Self::reply(crate::remote::token_rename(&args.id, &args.name))
     }
 
@@ -4596,9 +4504,6 @@ on its next request. Owner only: refused for the main chat and agents."
         &self,
         Parameters(args): Parameters<TokenScopeArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(refused) = Self::refuse_owner_only("pons_remote_token_scope") {
-            return Ok(refused);
-        }
         let scope = match args.scope.parse() {
             Ok(scope) => scope,
             Err(e) => return Err(McpError::invalid_params(format!("{e}"), None)),
@@ -5215,7 +5120,28 @@ with <<<<<<< ======= >>>>>>> in the lane and land again. Pass your identity as a
 (agent:<name>@<model>) and your conversation link as thread so changes record who made them. \
 Issues (synced with GitHub by pons_issue_sync) say what to work on: pick one from pons_issue_list and start with \
 pons_lane_new issue=<key> (its title becomes the intent); landing comments on and closes it.")]
-impl ServerHandler for PonsMcp {}
+impl ServerHandler for PonsMcp {
+    /// Every tool call: in a run, the owner's tools are refused and some
+    /// others ask the owner first.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let tool = request.name.as_ref();
+        let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
+        if approvals::in_run()
+            && let Some(why) = approvals::owner_only_refusal(tool, &input)
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+        }
+        if let Err(why) = approvals::ask_owner_first(&self.default_repo, tool, &input).await {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+        }
+        let call = ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
+    }
+}
 
 /// The actor for issue writes: the argument, else $PONS_ACTOR, else agent:unknown.
 /// Who is calling a task tool: the actor and, for a lane agent, its lane

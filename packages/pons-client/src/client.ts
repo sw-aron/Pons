@@ -73,7 +73,8 @@ export interface PonsClient {
   landTested(repo: string, lane: string): Promise<TestedLanding>;
   log(repo: string, limit?: number): Promise<Landing[]>;
   /** Approve a lane's protected paths. A person's action: needs an admin token (owner). */
-  approve(repo: string, lane: string): Promise<Approval>;
+  /** `review`: what the person was shown; refused if the lane changed since. */
+  approve(repo: string, lane: string, review?: Review): Promise<Approval>;
   note(repo: string, lane: string): Promise<HandoffNote | null>;
   queue(repo: string): Promise<QueueEntry[]>;
   queueAdd(repo: string, lanes: string[]): Promise<QueueEntry[]>;

@@ -76,6 +76,10 @@ pub enum Error {
         .files.join(", ")
     )]
     ApprovalRequired { lane: String, files: Vec<String> },
+    #[error(
+        "lane {lane:?} changed after it was shown for approval, so that approval doesn't apply; review it again"
+    )]
+    LaneChanged { lane: String },
     #[error("only a human can approve: {0}")]
     HumanRequired(String),
     #[error("invalid input: {0}")]

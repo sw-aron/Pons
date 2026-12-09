@@ -6,6 +6,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, errorText, type ApprovalStatus, type ChatApproval, type ChatEntry } from "../api";
 import { askQuestions, emptyPick, questionAnswers, togglePick, typeOther, type QuestionPick } from "../questions";
+import { msLeft } from "../hostClock";
 import { confirmDialog, ErrorBox, Spinner } from "../ui";
 import { justMoved, moved, reloadWaiting } from "../waiting";
 import { approvalDetail, literal, matchesApproval, timeLeft } from "../waitingRules";
@@ -33,24 +34,25 @@ export function requestEntry(a: ChatApproval): RequestEntry {
   };
 }
 
-/** The time, kept current while something counts down. */
-export function useNow() {
-  const [now, setNow] = useState(() => Date.now());
+/** Draws it again now and then, while something counts down. */
+export function useCountdown() {
+  const [, tick] = useState(0);
   useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 5000);
+    const id = setInterval(() => tick((n) => n + 1), 5000);
     return () => clearInterval(id);
   }, []);
-  return now;
 }
 
-function TimeLeft({ at }: { at: number }) {
-  const left = timeLeft(at, useNow());
-  return left && <span className="approval-left" title={`Expires at ${clock(at)}, as denied`}>{left}</span>;
+function TimeLeft({ repo, at }: { repo: string; at: number }) {
+  useCountdown();
+  const left = msLeft(repo, at);
+  const text = timeLeft(left);
+  return text && <span className="approval-left" title={`Expires at ${clockIn(left)}, as denied`}>{text}</span>;
 }
 
-/** "2:05 PM", for when an approval expires. */
-export function clock(ts: number) {
-  return new Date(ts).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+/** "2:05 PM", when that long has passed. By this computer's clock, wherever it expires. */
+export function clockIn(ms: number) {
+  return new Date(Date.now() + ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 }
 
 /** Text an agent wrote, shown as it is and set apart from the card's own words. */
@@ -84,8 +86,8 @@ const OUTCOME: Record<ApprovalStatus, string> = {
 // the person's answer; the chat itself can't answer its own requests.
 export function ApprovalCard({ repo, entry: e, answer, pending, onAnswered }: CardProps) {
   const sending = useRef(false);
-  const now = useNow();
-  const active = matchesApproval(e, pending) && pending!.expires_at > now;
+  useCountdown();
+  const active = matchesApproval(e, pending) && msLeft(repo, pending!.expires_at) > 0;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mine, setMine] = useState<AnswerEntry | null>(null);
@@ -106,7 +108,7 @@ export function ApprovalCard({ repo, entry: e, answer, pending, onAnswered }: Ca
     } finally {
       sending.current = false;
       setBusy(false);
-      void reloadWaiting();
+      void reloadWaiting(repo);
     }
   };
   return (
@@ -114,7 +116,7 @@ export function ApprovalCard({ repo, entry: e, answer, pending, onAnswered }: Ca
       <div className="chat-event-head small-text">
         <span>{done ? OUTCOME[done.status] ?? done.status : active ? "Approval needed" : "No longer waiting"}</span>
         <span className="faint">#{e.id} · {e.category === "tool" ? <bdi>{literal(e.tool)}</bdi> : e.category.replace(/_/g, " ")}</span>
-        {!done && pending && <TimeLeft at={pending.expires_at} />}
+        {!done && pending && <TimeLeft repo={repo} at={pending.expires_at} />}
       </div>
       <div className="selectable">
         {e.requester !== "agent" ? "The chat" : e.lane ? <>Agent in <Said>{e.lane}</Said></> : "Agent"} wants to <Said>{e.summary}</Said>
@@ -155,8 +157,8 @@ const QUESTION_OUTCOME: Record<ApprovalStatus, string> = {
 // the person answers; Dismiss tells the run they didn't.
 export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: CardProps) {
   const sending = useRef(false);
-  const now = useNow();
-  const active = matchesApproval(e, pending) && pending!.expires_at > now;
+  useCountdown();
+  const active = matchesApproval(e, pending) && msLeft(repo, pending!.expires_at) > 0;
   // Ids repeat between projects, and several cards can be on one page.
   const group = useId();
   const questions = useMemo(() => askQuestions(e.input), [e.input]);
@@ -185,7 +187,7 @@ export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: Ca
     } finally {
       sending.current = false;
       setBusy(false);
-      void reloadWaiting();
+      void reloadWaiting(repo);
     }
   };
   return (
@@ -193,7 +195,7 @@ export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: Ca
       <div className="chat-event-head small-text">
         <span>{done ? QUESTION_OUTCOME[done.status] ?? done.status : !active ? "No longer waiting" : <>{e.requester === "agent" && e.lane ? <>The agent in <Said>{e.lane}</Said></> : who} has a question</>}</span>
         <span className="faint">#{e.id}</span>
-        {!done && pending && <TimeLeft at={pending.expires_at} />}
+        {!done && pending && <TimeLeft repo={repo} at={pending.expires_at} />}
       </div>
       {questions.map((q, i) => {
         const pick = picks[i] ?? emptyPick();

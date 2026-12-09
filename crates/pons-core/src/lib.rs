@@ -11,6 +11,7 @@ pub mod broker;
 pub mod cloud;
 pub mod config;
 pub mod devices;
+pub mod general_home;
 pub mod github_app;
 pub mod issues;
 pub mod library;

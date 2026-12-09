@@ -22,14 +22,16 @@ const AGENTS = {
   codex: { name: "Codex", install: "curl -fsSL https://chatgpt.com/codex/install.sh | sh", signIn: "login" },
 };
 
-export function GeneralSetup() {
+/** `bar` and `line`: what the General page has in its top bar, and under it. */
+export function GeneralSetup({ bar, line }: { bar?: ReactNode; line?: ReactNode }) {
   const setup = useGeneralSetup();
   const a = setup.agents;
   if (!a) return null;
   const claude = cliState(a.claude);
   return (
     <>
-      <TopBar title="General" />
+      <TopBar title="General">{bar}</TopBar>
+      {line}
       <div className="content">
         <div className="general-setup">
           <h2>{a.agents_run ? "Set up General" : "General doesn't run on Windows yet"}</h2>

@@ -14,6 +14,7 @@
 //! command, MCP tool or ponsd request for it, and it refuses inside a chat
 //! or a lane agent: an agent must not act as the owner on another machine.
 
+pub mod general;
 pub mod http;
 mod outbound;
 pub mod trust;
@@ -88,6 +89,10 @@ pub struct Machine {
     /// The owner removed it here (Paired devices), so it and this machine
     /// have nothing to do with each other until they allow it again.
     pub removed: bool,
+    /// The one General chat lives on it.
+    pub general_home: bool,
+    /// Its Pons knows about the one General chat (L117, release B).
+    pub one_general: bool,
     /// Its projects, as its own `repos` lists them; the last known ones
     /// while it's offline.
     pub repos: Vec<Value>,
@@ -129,6 +134,9 @@ struct Known {
     os: Option<String>,
     #[serde(default)]
     last_seen: Option<i64>,
+    /// What it last said about General. None: it has an older Pons.
+    #[serde(default)]
+    general: Option<general::Said>,
     #[serde(default)]
     repos: Vec<Value>,
 }
@@ -194,7 +202,11 @@ pub fn list() -> Result<Vec<Machine>, String> {
     let stale = now() - cache.refreshed_at > STALE_SECS;
     let me = cache.me.as_ref();
     let removed = peers::removed().unwrap_or_default();
+    let home = general::home(&cache)?;
+    let is_home = |id: &str| home.as_ref().is_some_and(|h| h.node == id);
     let mut out = vec![Machine {
+        general_home: me.is_some_and(|m| is_home(&m.id)),
+        one_general: true,
         id: me.map_or_else(|| THIS.to_owned(), |m| m.id.clone()),
         name: me.map_or_else(crate::devices::host_name, |m| m.name.clone()),
         this: true,
@@ -215,6 +227,8 @@ pub fn list() -> Result<Vec<Machine>, String> {
         let unsure = stale && m.state == State::Connected && !is_removed;
         Machine {
             removed: is_removed,
+            general_home: is_home(&m.id),
+            one_general: m.general.is_some(),
             id: m.id,
             name: m.name,
             this: false,
@@ -251,9 +265,31 @@ pub fn list() -> Result<Vec<Machine>, String> {
                 os: None,
                 last_seen: None,
                 removed: true,
+                general_home: false,
+                one_general: false,
                 repos: Vec::new(),
             });
         }
+    }
+    // General's home stays it when Tailscale doesn't list the machine.
+    if let Some(home) = &home
+        && out.iter().all(|m| !m.general_home)
+    {
+        out.push(Machine {
+            id: home.node.clone(),
+            name: home.name.clone(),
+            this: false,
+            online: false,
+            state: State::Offline,
+            error: None,
+            version: None,
+            os: None,
+            last_seen: None,
+            removed: false,
+            general_home: true,
+            one_general: true,
+            repos: Vec::new(),
+        });
     }
     Ok(out)
 }
@@ -265,7 +301,8 @@ pub fn list_version() -> String {
     let stale = now() - cache.refreshed_at > STALE_SECS;
     let repos = crate::registered_repos().unwrap_or_default();
     let removed = peers::removed().unwrap_or_default();
-    json!([stale, cache.settled(), repos, removed]).to_string()
+    let home = general::home(&cache);
+    json!([stale, cache.settled(), repos, removed, home]).to_string()
 }
 
 /// The connected machines' ids, to follow their events.
@@ -578,8 +615,9 @@ fn candidates(net: &Tailnet) -> impl Iterator<Item = &Node> {
         .filter(|n| net.is_mine(n) && !is_phone(n) && n.ip().is_some())
 }
 
-/// Ask machines which ones are shared. One that doesn't answer is skipped.
-async fn hear_from(net: &Tailnet, nodes: Vec<Node>) -> Result<(), String> {
+/// Ask machines which ones are shared, and what they say about General. One
+/// that doesn't answer is skipped.
+async fn hear_from(net: &Tailnet, nodes: Vec<Node>) -> Result<general::Heard, String> {
     let port = pons_port();
     let mut asking = JoinSet::new();
     for node in nodes {
@@ -598,11 +636,13 @@ async fn hear_from(net: &Tailnet, nodes: Vec<Node>) -> Result<(), String> {
         });
     }
     let mut heard: Vec<(Node, Vec<SentClaim>)> = Vec::new();
+    let mut general = general::Heard::new();
     while let Some(asked) = asking.join_next().await {
         if let Ok((node, Ok((200, body)))) = asked
             && body["node"].as_str() == Some(node.id.as_str())
             && let Ok(claims) = serde_json::from_value(body["claims"].clone())
         {
+            general.insert(node.id.clone(), general::Said::from_reply(&body));
             heard.push((node, claims));
         }
     }
@@ -631,7 +671,8 @@ async fn hear_from(net: &Tailnet, nodes: Vec<Node>) -> Result<(), String> {
         Ok(())
     })
     .await
-    .map_err(|e| format!("couldn't save which machines are shared: {e}"))
+    .map_err(|e| format!("couldn't save which machines are shared: {e}"))?;
+    Ok(general)
 }
 
 /// Ask the owner's other machines which ones are shared, before letting in
@@ -642,7 +683,7 @@ pub async fn ask_around(net: &Tailnet, node: &str) -> Result<(), String> {
         .filter(|n| n.online && !n.expired && n.id != node && !excluded.contains_key(&n.id))
         .cloned()
         .collect();
-    hear_from(net, others).await
+    hear_from(net, others).await.map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -797,8 +838,14 @@ impl Poller {
             Ok(net)
         })
         .await;
+        let home = general::home(&old)?;
+        let mut found = None;
         let mut next = match net {
-            Ok(net) => self.find(&net, &old).await?,
+            Ok(net) => {
+                let (next, heard) = self.find(&net, &old).await?;
+                found = Some((net, heard));
+                next
+            }
             // Nothing found yet, and no way to look.
             Err(_) if old.machines.is_empty() => return Ok(false),
             Err(_) => {
@@ -815,10 +862,25 @@ impl Poller {
             let text = serde_json::to_string(&next).map_err(err)?;
             peers::write_machines(&text).map_err(err)?;
         }
-        Ok(changed)
+        let Some((net, heard)) = found else {
+            return Ok(changed);
+        };
+        // Who these machines are comes first: General living nowhere yet is
+        // no reason not to list them.
+        let moved = blocking(move || {
+            let was = old.me.as_ref().map(|m| m.id.as_str());
+            general::settle(&net, was, &next, &heard)?;
+            Ok(general::home(&next)? != home)
+        })
+        .await?;
+        Ok(changed || moved)
     }
 
-    async fn find(&mut self, net: &Tailnet, old: &Cache) -> Result<Cache, String> {
+    async fn find(
+        &mut self,
+        net: &Tailnet,
+        old: &Cache,
+    ) -> Result<(Cache, general::Heard), String> {
         let port = pons_port();
         let mine: Vec<Node> = candidates(net).cloned().collect();
 
@@ -848,7 +910,7 @@ impl Poller {
             .filter(|n| versions.contains_key(&n.id) && !excluded.contains_key(&n.id))
             .cloned()
             .collect();
-        hear_from(net, asked).await?;
+        let heard = hear_from(net, asked).await?;
         let excluded = peers::excluded(&net.me.id).map_err(err)?;
         let removed = peers::removed().map_err(err)?;
 
@@ -901,8 +963,12 @@ impl Poller {
                 version: None,
                 os: None,
                 last_seen: None,
+                general: None,
                 repos: Vec::new(),
             });
+            if let Some(said) = heard.get(&node.id) {
+                m.general = said.clone();
+            }
             m.name = node.display_name();
             m.ip = ip;
             m.port = port;
@@ -964,7 +1030,7 @@ impl Poller {
             machines.push(m);
         }
         machines.sort_by_key(|m| (m.name.to_lowercase(), m.id.clone()));
-        Ok(Cache {
+        let found = Cache {
             refreshed_at: 0,
             me: Some(Me {
                 id: net.me.id.clone(),
@@ -972,7 +1038,8 @@ impl Poller {
                 ips: net.me.ips.clone(),
             }),
             machines,
-        })
+        };
+        Ok((found, heard))
     }
 }
 
@@ -1081,13 +1148,16 @@ mod tests {
             os: None,
             last_seen: None,
             removed: false,
+            general_home: false,
+            one_general: true,
             repos: vec![],
         };
         assert_eq!(
             serde_json::to_value(m).unwrap(),
             json!({"id": "n1", "name": "Mac mini", "this": false, "online": true,
                 "state": "connected", "error": null, "version": null, "os": null,
-                "last_seen": null, "removed": false, "repos": []})
+                "last_seen": null, "removed": false, "general_home": false,
+                "one_general": true, "repos": []})
         );
     }
 }

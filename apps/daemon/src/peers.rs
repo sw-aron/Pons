@@ -7,7 +7,7 @@
 //!   ([`source`]) and on what `tailscale whois` says about it
 //!   (`pons_api::machines::trust`, also the rules for sending to a machine).
 //! - `GET /v1/peers/exclusions`: which machines are shared, for the owner's
-//!   other machines.
+//!   other machines, and where General lives.
 //! - A token is checked the same way whenever it's used ([`check`]), and
 //!   works only from the machine it was made for.
 
@@ -184,12 +184,19 @@ pub async fn enroll(conn: Conn, headers: &HeaderMap) -> Result<Value, String> {
     }))
 }
 
-/// Tell one of the owner's machines which ones are shared.
+/// Tell one of the owner's machines which ones are shared, and where this
+/// one thinks General lives.
 pub async fn exclusions(conn: Conn, headers: &HeaderMap) -> Result<Value, String> {
     let from = source(conn, headers)?;
     let (net, _) = admitted(from).await?;
     let claims = pons_core::peers::claims_to_send(&net.me.id).map_err(|e| e.to_string())?;
-    Ok(json!({ "node": net.me.id, "claims": claims }))
+    let mut said = json!({ "node": net.me.id, "claims": claims });
+    match blocking(pons_api::machines::general::say).await {
+        Ok(general) => said["general"] = json!(general),
+        // The same as not having said: nobody settles anything without it.
+        Err(e) => log(&format!("machines: {e}")),
+    }
+    Ok(said)
 }
 
 /// Why a machine's token isn't accepted.

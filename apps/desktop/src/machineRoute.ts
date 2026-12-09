@@ -8,6 +8,12 @@
 
 const PREFIX = "@machine:";
 
+/** The general chat, where a project's path goes; on another machine it's that machine's. */
+export const GENERAL = "@general";
+
+/** Whether it's a general chat, this computer's or another's. */
+export const isGeneral = (repo: string) => parseRepo(repo).path === GENERAL;
+
 /** A project on another machine. */
 export function machineRepo(machine: string, path: string): string {
   return `${PREFIX}${encodeURIComponent(machine)}:${path}`;
@@ -79,6 +85,9 @@ export const OPS: Record<string, (a: Args) => { name: string; args: Args }> = {
   test: (a) => ({ name: "test", args: { lane: a.lane } }),
 };
 
+/** What a machine answers about itself, so also when asked for its General. */
+const OF_THE_MACHINE = new Set(["account_list", "agent_options"]);
+
 /** Whether any string in `value` names another machine's project. */
 function mentionsRemote(value: unknown): boolean {
   if (typeof value === "string") return isRemote(value);
@@ -104,6 +113,7 @@ export function routeCommand(command: string, args: Args): Routed | null {
     return pons({ method: "approve", params: { lane: args.lane, actor: "human:remote" } });
   }
   const op = Object.hasOwn(OPS, command) ? OPS[command](rest) : null;
-  if (!op) throw new Error(NOT_THERE);
-  return { machine, command: "machine_op", args: { machine, name: op.name, args: { repo: path, ...op.args } } };
+  // Its General isn't a project: those ops would be refused there anyway.
+  if (!op || (path === GENERAL && !OF_THE_MACHINE.has(command))) throw new Error(NOT_THERE);
+  return { machine, command: "machine_op", args: { machine, name: op.name, args: path === GENERAL ? op.args : { repo: path, ...op.args } } };
 }

@@ -5,33 +5,40 @@
 // and none of it is a decision (Decisions.tsx), which blocks nothing.
 
 import { useEffect, useLayoutEffect, useState } from "react";
-import { GENERAL_CHAT } from "../api";
-import type { Go } from "../App";
+import type { Go, Route } from "../App";
+import { useGeneral } from "../generalHome";
+import { msLeft } from "../hostClock";
 import { FoldIcon } from "../icons";
+import { isGeneral, repoPath } from "../machineRoute";
 import { justMoved, moved, SETTLE_MS, useWaiting, waitingAnswered } from "../waiting";
 import { literal, timeLeft, type WaitingItem } from "../waitingRules";
-import { ApprovalCard, clock, QuestionCard, requestEntry, Said, useNow } from "./ApprovalCards";
+import { ApprovalCard, clockIn, QuestionCard, requestEntry, Said, useCountdown } from "./ApprovalCards";
 
 const KIND: Record<string, string> = { protected_paths: "Protected files", secrets: "Possible secrets", question: "Question" };
 const kind = (i: WaitingItem) => KIND[i.approval.category] ?? "Approval";
 
-/** The project and who in it asks: `demo · lane fix`. */
-function Where({ item: i }: { item: WaitingItem }) {
+/** The project and who in it asks: `demo · lane fix`, and the computer when it isn't this one. */
+function Where({ item: i, machine }: { item: WaitingItem; machine: string | null }) {
   const a = i.approval;
   return (
-    <span className="waiting-where" title={literal(i.repo)}>
+    <span className="waiting-where" title={literal(machine ? `${repoPath(i.repo)} on ${machine}` : repoPath(i.repo))}>
       <bdi className="waiting-project">{literal(i.project)}</bdi>
-      {i.repo === GENERAL_CHAT ? null : a.requester === "agent"
+      {machine && <span className="chip">{literal(machine)}</span>}
+      {isGeneral(i.repo) ? null : a.requester === "agent"
         ? <span className="muted">lane <Said>{a.lane ?? "?"}</Said></span>
         : <span className="muted">main chat</span>}
     </span>
   );
 }
 
-/** `page`: on the Decisions page, where it has the room (and the page names what couldn't be read). */
-export function WaitingList({ go, page = false }: { go: Go; page?: boolean }) {
+/** `page`: on the Decisions page, where it has the room (and the page names what couldn't be read). `chat`: by that chat's composer. */
+export function WaitingList({ go, page = false, chat = null }: { go: Go; page?: boolean; chat?: string | null }) {
   const { items, failed } = useWaiting();
-  const now = useNow();
+  const one = useGeneral();
+  const general = one?.repo;
+  // This computer's own General isn't the one every computer opens.
+  const machineOf = (i: WaitingItem) => i.machine ?? (isGeneral(i.repo) && one?.home ? "This computer" : null);
+  useCountdown();
   // Which one is unfolded: the first, until the person picks (null: none).
   const [picked, setPicked] = useState<string | null | undefined>(undefined);
   const first = items[0]?.key;
@@ -71,15 +78,16 @@ export function WaitingList({ go, page = false }: { go: Go; page?: boolean }) {
           const a = i.approval;
           const unfolded = !several || i.key === open;
           const Card = a.category === "question" ? QuestionCard : ApprovalCard;
-          const left = timeLeft(a.expires_at, now);
-          const expires = (
-            <span className={left ? "approval-left" : "faint small-text"} title={`Expires at ${clock(a.expires_at)}, as denied`}>
-              {!unfolded && left ? left : `Expires ${clock(a.expires_at)}`}
+          const ms = msLeft(i.repo, a.expires_at);
+          const left = timeLeft(ms);
+          const expires = ms < Infinity && (
+            <span className={left ? "approval-left" : "faint small-text"} title={`Expires at ${clockIn(ms)}, as denied`}>
+              {!unfolded && left ? left : `Expires ${clockIn(ms)}`}
             </span>
           );
           const head = (
             <>
-              <Where item={i} />
+              <Where item={i} machine={machineOf(i)} />
               {!unfolded && <span className="waiting-what small-text">{kind(i)}: <Said>{a.summary}</Said></span>}
             </>
           );
@@ -93,8 +101,8 @@ export function WaitingList({ go, page = false }: { go: Go; page?: boolean }) {
                   </button>
                 ) : <div className="waiting-fold">{head}</div>}
                 {expires}
-                {(page || i.repo !== GENERAL_CHAT) && (
-                  <button type="button" className="btn ghost small" onClick={() => go(i.repo === GENERAL_CHAT ? { kind: "general" }
+                {i.repo !== chat && (
+                  <button type="button" className="btn ghost small" onClick={() => go(isGeneral(i.repo) ? generalRoute(i.repo, general)
                     : a.requester === "agent" && a.lane ? { kind: "lane", repo: i.repo, lane: a.lane } : { kind: "repo", repo: i.repo, tab: "chat" })}>
                     {a.requester === "agent" && a.lane ? "Open lane" : "Open chat"}
                   </button>
@@ -120,6 +128,10 @@ export function WaitingList({ go, page = false }: { go: Go; page?: boolean }) {
     </section>
   );
 }
+
+/** To a general chat: the one, unless it's another computer's own. */
+export const generalRoute = (repo: string, general: string | undefined): Route =>
+  (repo === general ? { kind: "general" } : { kind: "general", chat: repo });
 
 /** On the sidebar's General row: how many wait. */
 export function WaitingMark() {

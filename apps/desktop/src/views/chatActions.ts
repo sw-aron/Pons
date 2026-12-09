@@ -3,7 +3,8 @@
 // so results are parsed when they're whole and searched when they're not.
 
 import type { Route } from "../App";
-import { GENERAL_CHAT } from "../api";
+import { machineStore } from "../api";
+import { GENERAL, isGeneral, isRemote, machineRepo, parseRepo } from "../machineRoute";
 import { normalizeTab } from "./RepoView";
 
 export interface ActionLink {
@@ -71,12 +72,21 @@ function humanize(tool: string): string {
  * `result` is the result text when there is one.
  */
 export function describeTool(repo: string, rawName: string, input: unknown, result: string | undefined, isError: boolean): ToolAction {
-  if (repo !== GENERAL_CHAT) return describe(repo, rawName, input, result, isError);
+  if (!isGeneral(repo)) return describe(repo, rawName, input, result, isError);
   // The general chat (L112) names the repo on each Pons call; without one
   // there's nothing in the app to link to.
-  const named = input && typeof input === "object" ? str((input as Obj).repo) : undefined;
-  const action = describe(named ?? GENERAL_CHAT, rawName, input, result, isError);
+  const named = namedProject(repo, input && typeof input === "object" ? str((input as Obj).repo) : undefined);
+  const action = describe(named ?? GENERAL, rawName, input, result, isError);
   return named ? action : { ...action, links: action.links.filter((l) => !l.route) };
+}
+
+/** The project a general chat's call names. It's on that chat's computer (L117), whatever the name looks like. */
+function namedProject(general: string, name: string | undefined): string | undefined {
+  if (!name || name === GENERAL || isRemote(name)) return undefined;
+  const { machine } = parseRepo(general);
+  if (!machine) return name;
+  const there = machineStore.get()?.find((m) => m.id === machine)?.repos.find((r) => r.path === name || r.name === name);
+  return machineRepo(machine, there?.path ?? name);
 }
 
 function describe(repo: string, rawName: string, input: unknown, result: string | undefined, isError: boolean): ToolAction {

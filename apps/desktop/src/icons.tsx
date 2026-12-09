@@ -63,6 +63,16 @@ export function DecisionIcon(props: IconProps) {
   );
 }
 
+/** A window with a sidebar. */
+export function SidebarIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2" y="3" width="12" height="10" rx="2" />
+      <path d="M6 3v10" />
+    </Svg>
+  );
+}
+
 /** Collapse all: a box with a minus. */
 export function CollapseAllIcon(props: IconProps) {
   return (

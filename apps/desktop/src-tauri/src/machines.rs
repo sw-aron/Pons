@@ -50,6 +50,16 @@ pub async fn machine_allow(machine: String, confirm_human: bool) -> Reply {
     to_json(pons_api::machines::allow(&machine)?)
 }
 
+/// Have the one General chat live on a machine. Only sent on a person's
+/// click, after a confirmation.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn machine_general(machine: String, confirm_human: bool) -> Reply {
+    if !confirm_human {
+        return Err("moving General needs confirm_human, set on a person's click".into());
+    }
+    blocking(move || pons_api::machines::general::choose(&machine)).await
+}
+
 /// Watch the list and follow every connected machine's events. Call once
 /// from `setup`.
 pub fn start<R: Runtime>(app: &AppHandle<R>) {

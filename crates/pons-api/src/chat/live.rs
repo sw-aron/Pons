@@ -1330,9 +1330,10 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
     command
         .arg("-c")
         // fd 3 holds the FIFO open, so claude never sees end of input when a
-        // runner goes away; claude itself doesn't get fd 3.
+        // runner goes away; claude itself doesn't get fd 3 or the wrapper's
+        // variables.
         .arg(
-            "exec 3<>\"$PONS_CHAT_FIFO\"; \"$@\" < \"$PONS_CHAT_FIFO\" 3<&-; echo $? > \"$PONS_AGENT_EXIT.tmp\" && mv \"$PONS_AGENT_EXIT.tmp\" \"$PONS_AGENT_EXIT\"",
+            "pons_fifo=\"$PONS_CHAT_FIFO\"; pons_exit=\"$PONS_AGENT_EXIT\"; unset PONS_CHAT_FIFO PONS_AGENT_EXIT; exec 3<>\"$pons_fifo\"; \"$@\" < \"$pons_fifo\" 3<&-; echo $? > \"$pons_exit.tmp\" && mv \"$pons_exit.tmp\" \"$pons_exit\"",
         )
         .arg("sh")
         .arg(super::claude_program())
@@ -1347,6 +1348,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
+    pons_platform::run_env::clear(&mut command);
     approvals::claude_env(&mut command);
     agents::guard_api_billing(&mut command);
     crate::agent_guard::check_command(&command, &super::claude_program())?;

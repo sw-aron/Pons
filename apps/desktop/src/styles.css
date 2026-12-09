@@ -82,7 +82,21 @@ a { color: var(--acc-text); text-decoration: none; }
   display: flex;
   flex-direction: column;
   background: var(--bg-side);
+  position: relative;
 }
+.sidebar[hidden] { display: none; }
+.side-top .grow { flex: 1; align-self: stretch; }
+/* Hidden, its button sits at the left of the top bar instead. */
+.app > .sidebar-toggle { position: fixed; z-index: 5; left: 12px; top: 12px; }
+.overlay-titlebar > .sidebar-toggle { left: 90px; }
+.sidebar-hidden .topbar { padding-left: 46px; }
+.sidebar-hidden.overlay-titlebar .topbar { padding-left: 124px; }
+/* Panels with an edge to drag (sidePanel.tsx). */
+.resize-handle { position: absolute; z-index: 4; top: 0; bottom: 0; right: -3px; width: 7px; cursor: col-resize; touch-action: none; outline: none; }
+.resize-handle::after { content: ""; position: absolute; top: 0; bottom: 0; left: 2px; width: 2px; background: transparent; transition: background 0.12s; }
+.resize-handle:hover::after, .resize-handle:focus-visible::after, body.resizing-panel .resize-handle:active::after { background: var(--acc); }
+body.resizing-panel, body.resizing-panel * { cursor: col-resize !important; user-select: none !important; }
+body.resizing-panel iframe { pointer-events: none; }
 .side-top {
   display: flex;
   align-items: center;
@@ -150,12 +164,15 @@ a { color: var(--acc-text); text-decoration: none; }
 .general-label > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .general-status { font-size: 11px; font-weight: 400; line-height: 1.35; color: var(--text-3); }
 /* A project on another computer (L117): its name, and dimmed while that's offline. */
-.side-item .machine-label { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; line-height: 16px; }
+/* Short of room, the label gives way before the name does. */
+.side-item .repo-name { flex: 1 1 auto; }
+.side-item .machine-label { flex: 0 1000 auto; min-width: 34px; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; line-height: 16px; }
 .repo-group.away > * { opacity: 0.7; }
 /* What was running there is old news. */
 .repo-group.away .dot { background: var(--text-3); animation: none; }
 .repo-group.away .task-status { display: none; }
 .machine-away { display: flex; align-items: center; gap: 7px; padding: 4px 2px; }
+.general-for-now { margin: 0 0 8px; }
 .machine-away.bar { padding: 6px 16px; border-bottom: 1px solid var(--border); }
 button.attachment-chip:disabled, .attachment-ref:disabled { cursor: default; text-decoration: none; }
 .repo-group.dragging { opacity: 0.45; }
@@ -411,7 +428,8 @@ body.dragging-repo, body.dragging-repo * { cursor: grabbing !important; user-sel
 
 /* ---------- code view ---------- */
 
-.tree { width: 270px; flex: none; overflow-y: auto; padding: 8px 6px; background: var(--bg-side); border-left: 1px solid var(--border); }
+.tree-panel { position: relative; flex: none; }
+.tree { height: 100%; overflow-y: auto; padding: 8px 6px; background: var(--bg-side); border-left: 1px solid var(--border); }
 .tree-row {
   display: flex;
   align-items: center;
@@ -731,7 +749,6 @@ table.plain tr:last-child td { border-bottom: 0; }
    "Overlay"), so the sidebar's top row leaves room for the traffic lights
    and lines up with the top bar. Both drag the window. */
 .overlay-titlebar .side-top { height: 46px; padding: 0 14px 0 94px; }
-.overlay-titlebar .sidebar { position: relative; }
 [data-tauri-drag-region] { -webkit-user-select: none; }
 .faux-lights { position: absolute; left: 16px; top: 17px; display: flex; gap: 8px; }
 .faux-lights i { width: 12px; height: 12px; border-radius: 50%; background: var(--bg-active); }

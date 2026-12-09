@@ -14,6 +14,7 @@ import { openContextMenu } from "../contextMenu";
 import { repoFolder } from "../machineRoute";
 import { AwayLine, MachineChip, useRepoMachine } from "../machines";
 import { confirmRemoveLane, laneMenu } from "../menus";
+import { currentWaivers, reviewVersion, type WaivedFindings } from "../laneApprovals";
 
 export function LaneView(props: {
   repo: string;
@@ -30,12 +31,15 @@ export function LaneView(props: {
   const [unpushed, setUnpushed] = useState<string | null>(null);
   const [test, setTest] = useState<TestOutcome | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
-  const [waived, setWaived] = useState<string[]>([]);
+  const [waiver, setWaiver] = useState<WaivedFindings | null>(null);
   const queue = usePoll(() => api.queue(repo), [repo], 10000);
 
   const r = review.data;
   const repoName = repoFolder(repo);
   const machine = useRepoMachine(repo);
+  const version = reviewVersion(r);
+  const waived = currentWaivers(waiver, repo, lane, version);
+  const setWaived = (findings: string[]) => setWaiver(version ? { repo, lane, version, findings } : null);
 
   const after = async () => {
     await review.reload();
@@ -79,7 +83,7 @@ export function LaneView(props: {
       setUnpushed(null);
       const allow = waived.filter((k) => (r?.secrets ?? []).some((f) => findingKey(f) === k));
       if (withChecks) {
-        const out = await api.landTested(repo, lane, allow);
+        const out = await api.landTested(repo, lane, allow, version);
         setTest(out.test);
         setNotice(
           out.land
@@ -92,7 +96,7 @@ export function LaneView(props: {
         );
         if (out.land) await afterLand(out.land);
       } else {
-        const out = await api.land(repo, lane, allow);
+        const out = await api.land(repo, lane, allow, version);
         setTest(null);
         setNotice(
           `Landed on ${out.trunk} at ${short(out.commit_id, 10)}` +

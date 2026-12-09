@@ -1029,6 +1029,7 @@ fn ensure_local_runner(root: &Path, lane: &str) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(err);
+    pons_platform::run_env::clear(&mut command);
     pons_platform::process::spawn_detached(&mut command)
         .map_err(|e| format!("could not start {} agent worker: {e}", bin.display()))?;
     Ok(())

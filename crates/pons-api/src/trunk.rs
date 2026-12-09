@@ -637,6 +637,7 @@ async fn land_plain(
     let request = Request::Land {
         lane: lane.to_owned(),
         allow_secrets: Vec::new(),
+        waived_version: None,
         set: None,
     };
     match dispatch(repo, request).await {

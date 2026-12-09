@@ -405,6 +405,7 @@ pub async fn preview_start(repo: &Path, options: &PreviewOptions) -> Result<Prev
         .stdout(log_file)
         .stderr(log_err);
     injection.apply(&mut cmd);
+    pons_platform::run_env::clear(&mut cmd);
     let mut child = process::spawn_detached(&mut cmd)
         .map_err(|e| format!("could not start the preview: {e}"))?;
     let pid = child.id();

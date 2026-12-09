@@ -546,29 +546,31 @@ impl Mcp {
 #[test]
 fn mcp_refuses_inline_values_and_never_returns_them() {
     let env = Env::new(&[]);
-    let mut child = env
-        .command(
-            &["mcp"],
-            &[("PONS_ACTOR", "agent:claude"), ("MY_KEY", VALUE)],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut mcp = Mcp {
-        stdin: child.stdin.take().unwrap(),
-        stdout: BufReader::new(child.stdout.take().unwrap()),
-        next_id: 1,
+    let start = |actor: &str| {
+        let mut child = env
+            .command(&["mcp"], &[("PONS_ACTOR", actor), ("MY_KEY", VALUE)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut mcp = Mcp {
+            stdin: child.stdin.take().unwrap(),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            next_id: 1,
+        };
+        mcp.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "pons-test", "version": "0" }
+            }),
+        );
+        mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+        (child, mcp)
     };
-    mcp.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": { "name": "pons-test", "version": "0" }
-        }),
-    );
-    mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let (mut child, mut mcp) = start("human:owner");
 
     let (is_error, text) = mcp.call(
         "pons_secret_set",
@@ -590,6 +592,17 @@ fn mcp_refuses_inline_values_and_never_returns_them() {
         !is_error && text.contains("STRIPE_KEY") && !text.contains(VALUE),
         "{text}"
     );
+
+    drop(mcp);
+    let _ = child.kill();
+    let _ = child.wait();
+    let (mut child, mut mcp) = start("agent:claude");
+    let (is_error, text) = mcp.call(
+        "pons_secret_set",
+        json!({ "name": "ANOTHER_KEY", "from_env": "MY_KEY" }),
+    );
+    assert!(is_error && text.contains("owner's approval"), "{text}");
+    assert!(!env.keychain().join("ANOTHER_KEY").exists());
 
     // Granting needs a person.
     let (is_error, _) = mcp.call(

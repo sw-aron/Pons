@@ -3,6 +3,7 @@
 // Enter for next, ← for back, Esc to skip.
 
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { showSidebar } from "../sidePanel";
 import type { TourStep } from "./types";
 
 interface Rect {
@@ -97,6 +98,7 @@ export function Spotlight(props: {
     let timer: number | undefined;
     setHole(null);
     setMissing(false);
+    showSidebar();
     const anchor = step?.anchor;
     void (async () => {
       if (step) await prepare(step).catch(() => undefined);

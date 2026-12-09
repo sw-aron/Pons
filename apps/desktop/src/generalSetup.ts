@@ -103,11 +103,12 @@ export function useGeneralSetup(): SetupState {
   }, () => state);
 }
 
-/** Keeps the state fresh. Called once, by the sidebar's General row. */
-export function useSetupChecks(onPage: boolean) {
+/** Keeps the state fresh. Called once, by the sidebar's General row. `here`: General runs on this computer (L117), so it matters. */
+export function useSetupChecks(onPage: boolean, here: boolean) {
   const { left } = useGeneralSetup();
   const every = left ? (onPage ? PAGE_MS : QUIET_MS) : onPage ? QUIET_MS : 0;
   useEffect(() => {
+    if (!here) return;
     let stopped = false;
     let timer: number | undefined;
     const tick = async () => {
@@ -127,7 +128,7 @@ export function useSetupChecks(onPage: boolean) {
       document.removeEventListener("visibilitychange", shown);
       window.removeEventListener("focus", shown);
     };
-  }, [every]);
+  }, [every, here]);
 }
 
 /**

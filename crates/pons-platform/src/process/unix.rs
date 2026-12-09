@@ -53,16 +53,19 @@ impl Tree {
 }
 
 pub fn background(bg: &Background, _pons: &Path) -> Result<Command, String> {
-    let mut script = String::from("\"$@\"");
+    // The wrapper's own variables don't reach the program.
+    let exit = bg.exit_var;
+    let mut script = format!("pons_exit=\"${exit}\"; unset {exit}; ");
     if let Some((var, _)) = bg.stdin {
-        script.push_str(&format!(" < \"${var}\""));
+        script.push_str(&format!(
+            "pons_stdin=\"${var}\"; unset {var}; \"$@\" < \"$pons_stdin\""
+        ));
+    } else {
+        script.push_str("\"$@\"");
     }
     // Write to a temp file and rename it, so readers never see an empty exit
     // file (created but not yet written).
-    let exit = bg.exit_var;
-    script.push_str(&format!(
-        "; echo $? > \"${exit}.tmp\" && mv \"${exit}.tmp\" \"${exit}\""
-    ));
+    script.push_str("; echo $? > \"$pons_exit.tmp\" && mv \"$pons_exit.tmp\" \"$pons_exit\"");
     let mut command = Command::new("sh");
     // Arguments pass through "$@" unquoted-safe.
     command.arg("-c").arg(script).arg("sh");

@@ -7,14 +7,17 @@
 // waiting questions (L119): WaitingList's, answered its way, never decisions.
 
 import { useCallback, useEffect, useId, useLayoutEffect, useState } from "react";
-import { api, errorText, GENERAL_CHAT, type ChatStatus, type Decision } from "../api";
+import { api, errorText, type ChatStatus, type Decision } from "../api";
 import type { Go } from "../App";
+import { chatRead, decisionClosed, NO_DECISIONS, type ChatDecisionsState, type DecisionsByChat } from "../decisionRules";
+import { useGeneral } from "../generalHome";
 import { DecisionIcon, FoldIcon } from "../icons";
+import { isGeneral } from "../machineRoute";
 import { Empty, ErrorBox } from "../ui";
 import { justMoved, moved, useWaiting } from "../waiting";
 import { decisionsCount } from "../waitingRules";
 import { TopBar } from "./LaneView";
-import { WaitingList } from "./WaitingList";
+import { generalRoute, WaitingList } from "./WaitingList";
 
 /** Told after a decision is answered or dismissed (`status`: answered). */
 type OnDone = (decision: Decision, status: ChatStatus | null) => void;
@@ -99,28 +102,18 @@ export function ChatDecisions({ repo, decisions, onDone }: { repo: string; decis
   );
 }
 
-/** A chat's open decisions, as its sidebar row last read them. */
-export interface ChatDecisionsState {
-  decisions: Decision[];
-  /** Why they couldn't be read. */
-  error: string | null;
-}
-export type DecisionsByChat = Record<string, ChatDecisionsState>;
-
-/** Every chat's open decisions, keyed by repo path (or GENERAL_CHAT). Each
+/** Every chat's open decisions, keyed by repo (or General's). Each
  * sidebar row polls its own chat and reports here, so one project failing
  * leaves the others alone. */
 export function useDecisions() {
-  const [byChat, setByChat] = useState<DecisionsByChat>({});
-  const report = useCallback((repo: string, state: ChatDecisionsState | null) => {
-    setByChat((all) => {
-      if (state) return { ...all, [repo]: state };
-      const { [repo]: _, ...rest } = all;
-      return rest;
-    });
-  }, []);
-  return { byChat, report };
+  const [{ byChat }, set] = useState(NO_DECISIONS);
+  const report = useCallback((repo: string, state: ChatDecisionsState | null) => set((all) => chatRead(all, repo, state)), []);
+  const close = useCallback((repo: string, d: Decision) => set((all) => decisionClosed(all, repo, d)), []);
+  return { byChat, report, close };
 }
+
+/** Nothing to report: the chat's computer is away (L117), so its decisions can't be answered. */
+export const NO_CHAT = { data: null, error: null };
 
 /** Report a sidebar row's chat (see useDecisions); it keeps the last ones read when a poll fails. */
 export function useReportDecisions(
@@ -131,10 +124,6 @@ export function useReportDecisions(
     report(repo, { decisions: chat.data?.decisions ?? [], error: chat.error });
   }, [repo, chat.data, chat.error, report]);
   useEffect(() => () => report(repo, null), [repo, report]);
-}
-
-export function openCount(byChat: DecisionsByChat) {
-  return Object.values(byChat).reduce((n, c) => n + c.decisions.length, 0);
 }
 
 /** A chat listed on the page, in sidebar order. */
@@ -161,10 +150,10 @@ export function DecisionsRow({ open, active, go }: { open: number; active: boole
 const OUTCOME: Record<string, string> = { dismissed: "Dismissed", withdrawn: "Withdrawn by the chat" };
 
 /** The Decisions page: what waits for the owner, then every chat's open decisions. */
-export function DecisionsPage({ chats, byChat, report, go }: {
+export function DecisionsPage({ chats, byChat, onDone, go }: {
   chats: DecisionChat[];
   byChat: DecisionsByChat;
-  report: (repo: string, state: ChatDecisionsState | null) => void;
+  onDone: (repo: string, decision: Decision) => void;
   go: Go;
 }) {
   const open = chats.filter((c) => byChat[c.repo]?.decisions.length);
@@ -174,7 +163,8 @@ export function DecisionsPage({ chats, byChat, report, go }: {
     const error = byChat[c.repo]?.error ?? waiting.failed.find((p) => p.repo === c.repo)?.error;
     return error ? [{ ...c, error }] : [];
   });
-  const openChat = (repo: string) => go(repo === GENERAL_CHAT ? { kind: "general" } : { kind: "repo", repo, tab: "chat" });
+  const general = useGeneral()?.repo;
+  const openChat = (repo: string) => go(isGeneral(repo) ? generalRoute(repo, general) : { kind: "repo", repo, tab: "chat" });
   return (
     <>
       <TopBar title="Decisions" tip="Everything that needs your answer" />
@@ -196,10 +186,7 @@ export function DecisionsPage({ chats, byChat, report, go }: {
                 <button type="button" className="btn ghost small" onClick={() => openChat(c.repo)}>Open chat</button>
               </div>
               {byChat[c.repo].decisions.map((d) => (
-                <DecisionItem key={d.id} repo={c.repo} decision={d}
-                  onDone={(done) => report(c.repo, {
-                    ...byChat[c.repo], decisions: byChat[c.repo].decisions.filter((x) => x.id !== done.id),
-                  })} />
+                <DecisionItem key={d.id} repo={c.repo} decision={d} onDone={(done) => onDone(c.repo, done)} />
               ))}
             </section>
           ))}
@@ -217,11 +204,11 @@ export function DecisionsPage({ chats, byChat, report, go }: {
 
 /** The latest closed ones, folded until asked for. */
 function Recent({ chats }: { chats: DecisionChat[] }) {
-  const [rows, setRows] = useState<(Decision & { chat: string })[] | null>(null);
+  const [rows, setRows] = useState<(Decision & { repo: string; chat: string })[] | null>(null);
   const load = async () => {
     const lists = await Promise.all(chats.map(async (c) => {
       const all = await api.decisions(c.repo, true).catch(() => []);
-      return all.filter((d) => d.state !== "open").map((d) => ({ ...d, chat: c.name }));
+      return all.filter((d) => d.state !== "open").map((d) => ({ ...d, repo: c.repo, chat: c.name }));
     }));
     setRows(lists.flat().sort((a, b) => (b.closed_at ?? 0) - (a.closed_at ?? 0)).slice(0, 20));
   };
@@ -230,7 +217,7 @@ function Recent({ chats }: { chats: DecisionChat[] }) {
       <summary className="faint small-text">Recently decided</summary>
       {rows?.length === 0 && <div className="faint small-text">Nothing yet.</div>}
       {rows?.map((d) => (
-        <div key={`${d.chat}/${d.id}`} className="small-text muted selectable">
+        <div key={`${d.repo}/${d.id}`} className="small-text muted selectable">
           <span className="faint">{d.chat} · </span>{d.question}{" "}
           <span className="decision-label">{d.answer ?? OUTCOME[d.state] ?? d.state}</span>
         </div>

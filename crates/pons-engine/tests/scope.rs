@@ -288,6 +288,69 @@ async fn protected_paths_need_a_fresh_human_approval() {
 }
 
 #[tokio::test]
+async fn reviewed_approvals_and_waivers_reject_content_and_parent_changes() {
+    let (_tmp, repo) = fixture(PROTECT).await;
+    let view = repo
+        .lane_new("reviewed", "reviewed work", agent("a"))
+        .await
+        .unwrap();
+    let dir = PathBuf::from(&view.lane.path);
+    std::fs::create_dir_all(dir.join(".github")).unwrap();
+    std::fs::write(dir.join(".github/ci.yml"), "on: push\n").unwrap();
+    let secret = |tail: &str| format!("key = AKIA{tail}\n");
+    std::fs::write(dir.join("config.env"), secret("Q3EGRTYUIOP2SDFG")).unwrap();
+    let shown = repo.review("reviewed").await.unwrap().version().unwrap();
+    std::fs::write(dir.join("config.env"), secret("Q3EGRTYUIOP2SDFH")).unwrap();
+    assert!(matches!(
+        repo.approve_version("reviewed", Actor::human("owner"), Some(&shown))
+            .await,
+        Err(Error::LaneChanged { .. })
+    ));
+    let current = repo.review("reviewed").await.unwrap().version().unwrap();
+    repo.approve_version("reviewed", Actor::human("owner"), Some(&current))
+        .await
+        .unwrap();
+    let mut options = pons_engine::LandOptions {
+        allow_secrets: vec!["config.env:1".into()],
+        waived_version: Some(shown),
+        ..Default::default()
+    };
+    assert!(matches!(
+        repo.land_with("reviewed", &options).await,
+        Err(Error::LaneChanged { .. })
+    ));
+
+    // A new parent invalidates the review even if its tree is unchanged.
+    let other = repo
+        .lane_new("other", "another change", agent("b"))
+        .await
+        .unwrap();
+    std::fs::write(Path::new(&other.lane.path).join("app.txt"), "new trunk\n").unwrap();
+    repo.land("other").await.unwrap();
+    repo.sync(Some("reviewed")).await.unwrap();
+    let synced = repo.review("reviewed").await.unwrap().version().unwrap();
+    let previous_parent = pons_engine::LaneVersion {
+        tree_id: synced.tree_id.clone(),
+        parent_id: current.parent_id,
+    };
+    assert!(matches!(
+        repo.approve_version("reviewed", Actor::human("owner"), Some(&previous_parent))
+            .await,
+        Err(Error::LaneChanged { .. })
+    ));
+    repo.approve_version("reviewed", Actor::human("owner"), Some(&synced))
+        .await
+        .unwrap();
+    options.waived_version = Some(previous_parent);
+    assert!(matches!(
+        repo.land_with("reviewed", &options).await,
+        Err(Error::LaneChanged { .. })
+    ));
+    options.waived_version = Some(synced);
+    repo.land_with("reviewed", &options).await.unwrap();
+}
+
+#[tokio::test]
 async fn trunk_protection_counts_not_the_lanes() {
     let (_tmp, repo) = fixture(PROTECT).await;
     let view = repo.lane_new("a", "loosen", agent("a")).await.unwrap();

@@ -12,7 +12,7 @@ use jj_lib::object_id::ObjectId as _;
 use pons_core::CheckResult;
 use serde::{Deserialize, Serialize};
 
-use crate::checks::{first_parent, git_output};
+use crate::checks::git_output;
 use crate::error::{Error, Result};
 use crate::repo::{LaneView, PonsRepo};
 
@@ -77,6 +77,9 @@ pub struct Review {
     #[serde(flatten)]
     pub view: LaneView,
     pub base_commit_id: String,
+    /// The change's git tree; with `base_commit_id`, the version reviewed.
+    #[serde(default)]
+    pub tree_id: String,
     pub trunk_commit_id: String,
     pub stats: Vec<FileStat>,
     pub diff: String,
@@ -100,6 +103,16 @@ pub struct Review {
     /// whichever lands second conflicts (#197). A warning, not a blocker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlaps: Vec<crate::LaneOverlap>,
+}
+
+impl Review {
+    /// The version this is a review of (`None` from an older ponsd).
+    pub fn version(&self) -> Option<crate::LaneVersion> {
+        (!self.tree_id.is_empty()).then(|| crate::LaneVersion {
+            tree_id: self.tree_id.clone(),
+            parent_id: self.base_commit_id.clone(),
+        })
+    }
 }
 
 impl PonsRepo {
@@ -294,7 +307,10 @@ impl PonsRepo {
         let view = self.view_lane(&repo, lane).await?;
         let trunk = self.trunk_commit(&repo).await?;
         let commit_id = commit.id().hex();
-        let base = first_parent(&commit)?;
+        let crate::LaneVersion {
+            tree_id,
+            parent_id: base,
+        } = self.version_of(&commit)?;
 
         let mut stats = Vec::new();
         for line in git_output(&self.root, &["diff", "--numstat", &base, &commit_id])?.lines() {
@@ -376,6 +392,7 @@ impl PonsRepo {
             ready: blockers.is_empty(),
             blockers,
             base_commit_id: base,
+            tree_id,
             trunk_commit_id: trunk.id().hex(),
             stats,
             diff,

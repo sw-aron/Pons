@@ -209,8 +209,9 @@ fn claude_scope_settings(scope: &[String]) -> Result<String, String> {
                 .map(move |tool| format!("{tool}({glob})"))
         })
         .collect();
-    let mut deny: Vec<String> = crate::chat::approvals::PONS_NEVER
+    let mut deny: Vec<String> = crate::chat::approvals::OWNER_ONLY
         .iter()
+        .chain(crate::chat::approvals::PROMPT_TOOLS)
         .chain(crate::chat::approvals::DECISION_TOOLS)
         .map(|t| format!("mcp__pons__{t}"))
         .collect();
@@ -719,10 +720,12 @@ pub(crate) fn spawn_with(
         .env("PONS_THREAD", format!("pons:agent/{lane}"))
         .env("PONS_AGENT_KIND", &spec.kind)
         .env("PONS_LANE", lane)
+        .env("PONS_AGENT_REPO", &repo_str)
         .stdin(Stdio::null())
         .stdout(log_file)
         .stderr(log_err);
     injection.apply(&mut command);
+    pons_platform::run_env::clear(&mut command);
     if approvals {
         crate::chat::approvals::claude_env(&mut command);
     }

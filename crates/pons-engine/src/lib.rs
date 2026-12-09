@@ -52,7 +52,7 @@ pub use repo::{
     find_root,
 };
 pub use save::{LanePush, wip_branch};
-pub use scope::LaneRules;
+pub use scope::{LaneRules, LaneVersion};
 pub use secrets::{ScanOutcome, SecretFinding};
 pub use undo::{Checkpoint, CheckpointList, UndoOutcome};
 pub use unland::UnlandOutcome;

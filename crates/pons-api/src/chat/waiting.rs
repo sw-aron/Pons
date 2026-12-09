@@ -17,7 +17,7 @@ use pons_core::notify::Notification;
 use serde::{Deserialize, Serialize};
 
 use super::approvals::{self, Approval};
-use super::{ChatState, chat_dir, general};
+use super::{ChatState, chat_dir, general, now_ms};
 
 /// The owner is told once when an unanswered approval has this long left.
 pub const WARN_BEFORE_MS: i64 = 5 * 60 * 1000;
@@ -30,6 +30,10 @@ pub struct ProjectWaiting {
     pub name: String,
     /// Its chat's and lane agents' pending approvals, oldest first.
     pub approvals: Vec<Approval>,
+    /// This machine's time (unix milliseconds), with `approvals`: they expire
+    /// by it, and the app may be on another machine (L117).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_now: Option<i64>,
     /// Why they couldn't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -59,23 +63,27 @@ fn pending(root: &Path) -> Result<Vec<Approval>, String> {
     Ok(approvals::pending(&state))
 }
 
+/// What waits in the chat at `root`, listed as `repo`.
+fn project(root: &Path, repo: String, name: String) -> ProjectWaiting {
+    let (approvals, error) = match pending(root) {
+        Ok(approvals) => (approvals, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    ProjectWaiting {
+        repo,
+        name,
+        host_now: (!approvals.is_empty()).then(now_ms),
+        approvals,
+        error,
+    }
+}
+
 /// What waits in each of `repos` (registered path and name). One that can't
 /// be read says why and leaves the others alone.
 fn collect(repos: Vec<(String, String)>) -> Vec<ProjectWaiting> {
     repos
         .into_iter()
-        .map(|(repo, name)| {
-            let (approvals, error) = match pending(Path::new(&repo)) {
-                Ok(approvals) => (approvals, None),
-                Err(e) => (Vec::new(), Some(e)),
-            };
-            ProjectWaiting {
-                repo,
-                name,
-                approvals,
-                error,
-            }
-        })
+        .map(|(repo, name)| project(&PathBuf::from(&repo), repo, name))
         .collect()
 }
 
@@ -101,16 +109,11 @@ fn general_waiting() -> Option<ProjectWaiting> {
     if !workspace.is_dir() {
         return None;
     }
-    let (approvals, error) = match pending(&workspace) {
-        Ok(approvals) => (approvals, None),
-        Err(e) => (Vec::new(), Some(e)),
-    };
-    Some(ProjectWaiting {
-        repo: general::GENERAL_ID.into(),
-        name: "General".into(),
-        approvals,
-        error,
-    })
+    Some(project(
+        &workspace,
+        general::GENERAL_ID.into(),
+        "General".into(),
+    ))
 }
 
 /// An approval that's about to expire.
@@ -168,7 +171,7 @@ pub(crate) fn expiring(now: i64) -> Vec<Expiring> {
 mod tests {
     use super::*;
     use crate::chat::approvals::{ApprovalAnswer, ApprovalRequest, ApprovalStatus};
-    use crate::chat::{now_ms, read_state, tests::temp_home};
+    use crate::chat::{read_state, tests::temp_home};
     use serde_json::json;
 
     fn repo(name: &str) -> PathBuf {
@@ -269,6 +272,26 @@ mod tests {
         assert_eq!(found[2].approvals.len(), 1);
         let left = std::fs::read_to_string(chat_dir(&broken).join("chat.json")).unwrap();
         assert_eq!(left, "{ not json", "looking changes nothing");
+    }
+
+    /// What expires comes with the time it expires by.
+    #[test]
+    fn says_what_time_it_is_here() {
+        let root = repo("waiting-time");
+        let quiet = serde_json::to_value(&collect(vec![entry(&root)])[0]).unwrap();
+        assert_eq!(quiet.get("host_now"), None, "{quiet}");
+        assert_eq!(crate::chat::status(&root).host_now, None);
+        let a = ask(&root, "tool", None);
+        let before = now_ms();
+        let said = [
+            collect(vec![entry(&root)])[0].host_now.unwrap(),
+            crate::chat::status(&root).host_now.unwrap(),
+        ];
+        let after = now_ms();
+        for now in said {
+            assert!((before..=after).contains(&now), "{before} {now} {after}");
+            assert!(a.created_at <= now && now < a.expires_at);
+        }
     }
 
     #[test]

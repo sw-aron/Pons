@@ -45,6 +45,8 @@ export interface CheckResult {
 }
 export interface Review extends LaneView {
   base_commit_id: string;
+  /** The change's git tree; with `base_commit_id`, the version reviewed. */
+  tree_id?: string;
   trunk_commit_id: string;
   stats: { path: string; added: number | null; deleted: number | null }[];
   diff: string;

@@ -75,33 +75,6 @@ pub const CHAT_AGENT: &str = "main-chat";
 /// The "lane" the chat's turns are recorded under. Not a valid lane name, so
 /// it never mixes with a real lane's runs.
 pub const CHAT_LANE: &str = "(main chat)";
-/// MCP tools the chat must not call on itself (messaging, stopping or
-/// resetting itself would loop), plus approvals and questions, the approval
-/// mode, queued exits (and the deploy command they run), `!` commands and
-/// answering or dismissing decisions, which are a person's.
-pub const SELF_TOOLS: [&str; 18] = [
-    "pons_chat_send",
-    "pons_chat_unsend",
-    "pons_chat_stop",
-    "pons_chat_reset",
-    "pons_chat_end",
-    "pons_chat_delete",
-    "pons_approve",
-    "pons_chat_answer",
-    "pons_chat_mode",
-    "pons_chat_reply",
-    "pons_permission_prompt",
-    "pons_exit_queue",
-    "pons_exit_cancel",
-    "pons_deploy",
-    // `!` commands are the person's own (#147).
-    "pons_chat_run",
-    "pons_chat_run_stop",
-    // Only a person answers or dismisses a decision (L116).
-    "pons_decision_answer",
-    "pons_decision_dismiss",
-];
-
 /// Past this share of the context window, the chat offers to end the session.
 pub const CONTEXT_NOTICE_PERCENT: u64 = 70;
 /// The context window assumed when Claude Code doesn't report one.
@@ -530,6 +503,10 @@ pub struct ChatStatus {
     /// Approvals waiting for a person's answer.
     #[serde(default)]
     pub approvals: Vec<approvals::Approval>,
+    /// This machine's time (unix milliseconds), with `approvals`: they expire
+    /// by it, and whoever shows them may have another (L117).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_now: Option<i64>,
     /// Whether the agent has run in the current session (#128): false for a
     /// session that was only opened (`chat_open`), until its first message
     /// starts Claude Code.
@@ -842,6 +819,7 @@ fn update<T>(
 }
 
 fn status_of(state: &ChatState) -> ChatStatus {
+    let approvals = approvals::pending(state);
     ChatStatus {
         repo: state.repo.clone(),
         running: state.running.is_some(),
@@ -868,7 +846,8 @@ fn status_of(state: &ChatState) -> ChatStatus {
             .filter(|p| p.closing.is_none())
             .map(|p| p.tasks.clone())
             .unwrap_or_default(),
-        approvals: approvals::pending(state),
+        host_now: (!approvals.is_empty()).then(now_ms),
+        approvals,
         agent_started: state.session_started || state.running.is_some(),
         exit: crate::exit::status(Path::new(&state.repo)),
         shells: shell::running(&chat_dir(Path::new(&state.repo))),
@@ -2180,8 +2159,10 @@ pub(crate) fn claude_settings(
             allow.push(format!("{tool}({path})"));
         }
     }
-    let mut deny: Vec<String> = SELF_TOOLS
+    let mut deny: Vec<String> = approvals::CHAT_SELF_TOOLS
         .iter()
+        .chain(approvals::OWNER_ONLY)
+        .chain(approvals::PROMPT_TOOLS)
         .map(|t| format!("mcp__pons__{t}"))
         .collect();
     // The general chat's tools (L112): only it uses them. Its messages to
@@ -2348,6 +2329,7 @@ fn spawn_turn(
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
+    pons_platform::run_env::clear(&mut command);
     approvals::claude_env(&mut command);
     agents::guard_api_billing(&mut command);
     crate::agent_guard::check_command(&command, &claude_program())?;
@@ -3175,6 +3157,7 @@ pub fn ensure_local_runner(root: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(err);
+    pons_platform::run_env::clear(&mut command);
     process::spawn_detached(&mut command)
         .map_err(|e| format!("could not start {} chat worker: {e}", bin.display()))?;
     Ok(())

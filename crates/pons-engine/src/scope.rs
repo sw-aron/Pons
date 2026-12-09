@@ -32,6 +32,14 @@ use crate::checks::{first_parent, git_output, tree_of};
 use crate::error::{Context as _, Error, Result, io_err};
 use crate::repo::{LaneView, PonsRepo, now, parent_commits};
 
+/// Exactly what a lane's change is: its git tree, on its parent. Approvals
+/// and waivers are for one version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneVersion {
+    pub tree_id: String,
+    pub parent_id: String,
+}
+
 /// What a lane's scope and trunk's protected paths say about its change.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LaneRules {
@@ -246,12 +254,24 @@ impl PonsRepo {
     /// Record a human's approval of a lane's current change. Agents can't
     /// approve. The approval covers exactly this version (tree on parent).
     pub async fn approve(&self, lane_name: &str, actor: Actor) -> Result<Approval> {
+        self.approve_version(lane_name, actor, None).await
+    }
+
+    /// [`PonsRepo::approve`], refused if the lane isn't at `version` (what
+    /// the person was shown) any more.
+    pub async fn approve_version(
+        &self,
+        lane_name: &str,
+        actor: Actor,
+        version: Option<&LaneVersion>,
+    ) -> Result<Approval> {
         if actor.kind != ActorKind::Human {
             return Err(Error::HumanRequired(format!(
                 "{actor} is an agent; protected paths need a person's approval"
             )));
         }
         let (repo, commit, _) = self.lane_commit(lane_name).await?;
+        self.check_version(lane_name, &commit, version)?;
         if commit.tree().has_conflict() {
             return Err(Error::Invalid(format!(
                 "lane {lane_name:?} has conflicts; resolve them before approving"
@@ -266,11 +286,12 @@ impl PonsRepo {
         let trunk = self.trunk_commit(&repo).await?;
         let project = self.project_config_at(&trunk.id().hex())?;
         let commit_id = commit.id().hex();
+        let LaneVersion { tree_id, parent_id } = self.version_of(&commit)?;
         let approval = Approval {
             lane: lane_name.to_owned(),
             change_id: commit.change_id().reverse_hex(),
-            tree_id: tree_of(&self.root, &commit_id)?,
-            parent_id: first_parent(&commit)?,
+            tree_id,
+            parent_id,
             commit_id,
             actor,
             files: project.protect.protected(files.iter().map(String::as_str)),
@@ -281,9 +302,32 @@ impl PonsRepo {
     }
 
     fn approval_for_commit(&self, commit: &Commit) -> Result<Option<Approval>> {
-        let parent = first_parent(commit)?;
-        let tree = tree_of(&self.root, &commit.id().hex())?;
-        Ok(self.meta.approval_for(&tree, &parent)?)
+        let version = self.version_of(commit)?;
+        Ok(self
+            .meta
+            .approval_for(&version.tree_id, &version.parent_id)?)
+    }
+
+    pub(crate) fn version_of(&self, commit: &Commit) -> Result<LaneVersion> {
+        Ok(LaneVersion {
+            tree_id: tree_of(&self.root, &commit.id().hex())?,
+            parent_id: first_parent(commit)?,
+        })
+    }
+
+    /// Refuse a lane change other than `version`, when given.
+    pub(crate) fn check_version(
+        &self,
+        lane: &str,
+        commit: &Commit,
+        version: Option<&LaneVersion>,
+    ) -> Result<()> {
+        match version {
+            Some(v) if *v != self.version_of(commit)? => Err(Error::LaneChanged {
+                lane: lane.to_owned(),
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// A lane's scope, if it has one.

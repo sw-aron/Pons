@@ -142,7 +142,12 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     laneDescribe: (repo, lane, intent) => request<LaneView>(repo, "lane_describe", { lane, intent }),
     laneRemove: (repo, lane) => request<unknown>(repo, "lane_remove", { lane }),
     // The host records the approver as `human:<this device>`.
-    approve: (repo, lane) => request<Approval>(repo, "approve", { lane, actor }),
+    approve: (repo, lane, review) =>
+      request<Approval>(repo, "approve", {
+        lane,
+        actor,
+        ...(review?.tree_id ? { version: { tree_id: review.tree_id, parent_id: review.base_commit_id } } : {}),
+      }),
     note: (repo, lane) => request<HandoffNote | null>(repo, "note", { lane }),
     queue: (repo) => request<QueueEntry[]>(repo, "queue_list"),
     queueAdd: (repo, lanes) => request<QueueEntry[]>(repo, "queue_add", { lanes }),

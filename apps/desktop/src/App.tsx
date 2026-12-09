@@ -2,13 +2,16 @@ import { useEffect, useId, useState } from "react";
 import { ChatIcon, FoldIcon, PlusIcon } from "./icons";
 import { api, GENERAL_CHAT, inTauri, type AgentQueue, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
 import { isRemote, machineRepo, parseRepo, repoFolder, repoPath } from "./machineRoute";
-import { listsProjects, repoMachine, useMachineAgents, useMachines, useRepoEvents, type RepoMachine } from "./machines";
+import { listsProjects, repoMachine, useMachineAgents, useMachines, useRepoEvents, useRepoMachine, type RepoMachine } from "./machines";
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
 import { GeneralChat } from "./views/ChatTab";
+import { openCount, type ChatDecisionsState } from "./decisionRules";
+import { useGeneral } from "./generalHome";
+import { generals } from "./generalHomeRules";
 import { rememberGeneralChat, useGeneralSetup, useSetupChecks } from "./generalSetup";
-import { DecisionsPage, DecisionsRow, openCount, useDecisions, useReportDecisions, type ChatDecisionsState } from "./views/Decisions";
+import { DecisionsPage, DecisionsRow, NO_CHAT, useDecisions, useReportDecisions } from "./views/Decisions";
 import { WaitingMark } from "./views/WaitingList";
 import { normalizeTab, RepoView, type RepoTab } from "./views/RepoView";
 import type { ActivitySection } from "./views/ActivityTab";
@@ -28,6 +31,8 @@ import { LaneRow, TaskRows, taskLanes } from "./sidebarTasks";
 import { inactiveRows } from "./sidebarInactive";
 import { exitLabel, openDeployEditor, queueExit } from "./views/QueueExit";
 import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
+import { ResizeHandle, SIDEBAR, SidebarToggle, useSidebar } from "./sidePanel";
+import { shortMachineName } from "./sidePanelRules";
 import { sortByOrder, useRepoDrag, useRepoOrder, type DropTarget } from "./repoOrder";
 
 export type Route =
@@ -37,8 +42,8 @@ export type Route =
   | { kind: "assets"; section?: "machines"; at?: number }
   | { kind: "settings"; section?: SettingsSectionId; /** Changes on each pick, so the same section scrolls again. */ at?: number }
   | { kind: "add" }
-  /** The general chat (L112): not tied to a repo. */
-  | { kind: "general" }
+  /** The general chat (L112): not tied to a repo. `chat`: a certain computer's, when it isn't the one (L117). */
+  | { kind: "general"; chat?: string }
   /** Every chat's open decisions (L116). */
   | { kind: "decisions" };
 
@@ -47,6 +52,7 @@ function loadRoute(): Route | null {
     const saved = localStorage.getItem("pons.route");
     const route = saved ? (JSON.parse(saved) as Route) : null;
     if (route && "repo" in route) parseRepo(route.repo);
+    if (route?.kind === "general" && route.chat) parseRepo(route.chat);
     // A tab remembered from before #91 maps onto the new tabs.
     return route?.kind === "repo" ? { ...route, ...normalizeTab(route.tab) } : route;
   } catch {
@@ -71,6 +77,7 @@ export function App() {
   const daemon = usePoll(() => api.daemon(), [], 10000);
   const [route, setRoute] = useState<Route | null>(loadRoute);
   const collapsed = useCollapsed();
+  const sidebar = useSidebar();
   const [query, setQuery] = useState("");
 
   useEffect(() => {
@@ -119,20 +126,27 @@ export function App() {
   const drag = useRepoDrag(repoPaths);
   const decisions = useDecisions();
   const undecided = openCount(decisions.byChat);
+  const general = useGeneral();
+  // Each has decisions of its own, so each is read, whichever the row opens.
+  const generalChats = generals(machines, general);
+  const generalRepo = general?.repo ?? GENERAL_CHAT;
 
   return (
-    <div className={`app ${overlayTitleBar ? "overlay-titlebar" : ""}`}>
+    <div className={`app ${overlayTitleBar ? "overlay-titlebar" : ""} ${sidebar.hidden ? "sidebar-hidden" : ""}`}>
       <ConfirmHost />
       <ContextMenuHost />
       <TourHost repos={repos.data} reposFailed={!!repos.error} route={route} go={go} />
       <UpdateToast />
       <DaemonBanner />
-      <aside className="sidebar">
+      {sidebar.hidden && <SidebarToggle {...sidebar} />}
+      <aside className="sidebar" hidden={sidebar.hidden} style={{ width: `min(${sidebar.width}px, calc(100vw - 480px))` }}>
         <div className="side-top" data-tauri-drag-region>
           {overlayTitleBar && !inTauri && <span className="faux-lights" aria-hidden><i /><i /><i /></span>}
           <Logo />
           <span data-tauri-drag-region>Pons</span>
           {!inTauri && <span className="chip" title="Running in a browser with a sample repo">preview</span>}
+          <span className="grow" data-tauri-drag-region />
+          <SidebarToggle {...sidebar} />
         </div>
         <SidebarTopRow
           query={query}
@@ -143,7 +157,10 @@ export function App() {
           openAddPage={() => go({ kind: "add" })}
         />
         <div className="side-scroll" data-tour="projects">
-          <GeneralRow active={route?.kind === "general"} go={go} hidden={!!query.trim()} reportDecisions={decisions.report} />
+          {[...new Set([generalRepo, ...generalChats.map((g) => g.repo)])].map((repo) => (
+            <GeneralRow key={repo} repo={repo} one={repo === generalRepo} known={!!general} active={route?.kind === "general"}
+              chat={route?.kind === "general" ? route.chat : undefined} go={go} hidden={!!query.trim()} reportDecisions={decisions.report} />
+          ))}
           {!query.trim() && <DecisionsRow open={undecided} active={route?.kind === "decisions"} go={go} />}
           <div className="side-results">
           {sorted.map((repo, i) => (
@@ -195,6 +212,7 @@ export function App() {
             </span>
           </div>
         </div>
+        <ResizeHandle label="Sidebar width" width={sidebar.width} size={SIDEBAR} onResize={sidebar.resize} onHide={() => sidebar.setHidden(true)} />
       </aside>
       <main className="main">
         {route?.kind === "lane" && (
@@ -212,10 +230,13 @@ export function App() {
             agents={agentsOf(route.repo) ?? []}
             onRemoved={() => { void repos.reload(); setRoute(null); }} />
         )}
-        {route?.kind === "general" && <GeneralChat go={go} />}
+        {route?.kind === "general" && <GeneralChat go={go} chat={route.chat} />}
         {route?.kind === "decisions" && (
-          <DecisionsPage byChat={decisions.byChat} report={decisions.report} go={go}
-            chats={[{ repo: GENERAL_CHAT, name: "General" }, ...sorted.map((r) => ({ repo: r.path, name: fullName(r) }))]} />
+          <DecisionsPage byChat={decisions.byChat} onDone={decisions.close} go={go}
+            chats={[
+              ...generalChats,
+              ...sorted.map((r) => ({ repo: r.path, name: fullName(r) })),
+            ]} />
         )}
         {route?.kind === "assets" && <AssetsView section={route.section} at={route.at} />}
         {route?.kind === "settings" && (
@@ -231,39 +252,56 @@ export function App() {
 }
 
 /** The general chat's row (L112), pinned above the projects: like a project
- * row (running dot, queued count) with what it watches on a second line, but not draggable, with no lanes or + New lane. */
-function GeneralRow({ active, go, hidden, reportDecisions }: {
+ * row (running dot, queued count) with what it watches on a second line, but not draggable, with no lanes or + New lane.
+ * It may live on another computer (L117), which it then says. The other
+ * computers' own Generals have one each too, out of sight, which report their
+ * decisions. */
+function GeneralRow({ repo, one, known, active, chat: opened, go, hidden, reportDecisions }: {
+  repo: string;
+  /** The one that General opens. */
+  one: boolean;
+  /** Whether it's known which that is. */
+  known: boolean;
   active: boolean;
+  /** The certain computer's that's open (see Route). */
+  chat?: string;
   go: (r: Route) => void;
   /** Out of sight during a sidebar search; it still reports its decisions. */
   hidden: boolean;
   reportDecisions: (repo: string, state: ChatDecisionsState | null) => void;
 }) {
-  const chat = usePoll(() => api.chatStatus(GENERAL_CHAT).then(rememberGeneralChat), [], 5000);
-  useReportDecisions(GENERAL_CHAT, chat, reportDecisions);
-  useSetupChecks(active);
+  const here = known && repo === GENERAL_CHAT;
+  const machine = useRepoMachine(repo);
+  const away = machine?.away ?? null;
+  const chat = usePoll(() => api.chatStatus(repo).then((s) => (repo === GENERAL_CHAT ? rememberGeneralChat(s) : s)), [repo], 5000);
+  useRepoEvents(repo, () => void chat.reload(), chat.data?.repo);
+  useReportDecisions(repo, away ? NO_CHAT : chat, reportDecisions);
+  useSetupChecks(active, one && (here || (known && opened === GENERAL_CHAT)));
   const setup = useGeneralSetup();
-  if (hidden) return null;
-  const watches = chat.data?.watches ?? [];
+  if (hidden || !one) return null;
+  const status = known ? chat.data : null;
+  const watches = status?.watches ?? [];
   return (
     <div style={{ marginBottom: 6 }} className="repo-group general-group">
       <button
         className={`side-item repo-row ${active ? "active" : ""}`}
         onClick={() => go({ kind: "general" })}
-        title={"A chat not tied to a project: general questions, looking across projects, starting work in a named repo.\nIt works in ~/.pons/general."}
+        title={`A chat not tied to a project: general questions, looking across projects, starting work in a named repo.\nIt works in ~/.pons/general${machine ? ` on ${machine.name}` : ""}.`}
       >
         <span className="side-icon faint"><ChatIcon /></span>
         <span className="grow general-label">
           <span>General</span>
-          {setup.left ? <span className="general-status">Set up</span> : watches.length > 0 && (
+          {here && setup.left ? <span className="general-status">Set up</span> : watches.length > 0 && (
             <span className="general-status" title={watches.map((w) => `${w.repos.map((r) => r.name).join(", ")}: ${w.instructions}`).join("\n")}>
               Watching {[...new Set(watches.flatMap((w) => w.repos.map((r) => r.name)))].join(", ")}
             </span>
           )}
         </span>
+        {machine && <span className="meta machine-label" title={`General is on ${machine.name}`}>{machine.name}</span>}
+        {away && <span className="meta">{away}</span>}
         <WaitingMark />
-        {chat.data?.queued ? <span className="meta" title="Messages waiting for the general chat">{chat.data.queued} queued</span> : null}
-        {chat.data?.running && <span className="dot pulse" title="The general chat is working" />}
+        {!away && status?.queued ? <span className="meta" title="Messages waiting for the general chat">{status.queued} queued</span> : null}
+        {!away && status?.running && <span className="dot pulse" title="The general chat is working" />}
       </button>
     </div>
   );
@@ -370,7 +408,7 @@ function RepoGroup(props: {
   const chat = usePoll(() => api.chatStatus(repo.path), [repo.path], 5000);
   // The rest, too, reloads by itself.
   useRepoEvents(repo.path, (what) => { if (what === "chat") void chat.reload(); });
-  useReportDecisions(repo.path, chat, props.reportDecisions);
+  useReportDecisions(repo.path, machine?.away ? NO_CHAT : chat, props.reportDecisions);
   // The project row is the main chat (#81); it stays lit on the project's other tabs.
   const here = route?.kind === "repo" && route.repo === repo.path;
   const inTasks = taskLanes(tasks.data ?? []);
@@ -432,7 +470,7 @@ function RepoGroup(props: {
         <span className="fold-btn faint" title={collapsed ? "Expand" : "Collapse"} onClick={(e) => { e.stopPropagation(); toggle(); }}>
           <FoldIcon folded={collapsed} />
         </span>
-        <span className="grow">
+        <span className="grow repo-name">
           {repo.name}
           <span className="faint" style={{ fontWeight: 400 }}>
             {label.slice(repo.name.length)}
@@ -443,8 +481,8 @@ function RepoGroup(props: {
           </span>
         </span>
         {props.machineLabel && (
-          <span className="meta machine-label" title={machine ? `This project is on ${machine.name}` : "This project is on this computer"}>
-            {props.machineLabel}
+          <span className="meta machine-label" title={machine ? `This project is on ${machine.name}` : `This project is on ${props.machineLabel}, this computer`}>
+            {shortMachineName(props.machineLabel)}
           </span>
         )}
         {away && <span className="meta">{away}</span>}

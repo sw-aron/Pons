@@ -934,9 +934,11 @@ impl Remote {
                 "approval requests come only from runs on the host",
             );
         }
-        // Every project's approvals at once (L119) are for the app on this
-        // machine; remote callers read each repo's, with their role there.
-        if matches!(envelope.request, Request::GeneralWaiting) {
+        // Every project's approvals at once (L119) are for the owner's app,
+        // here or on another of their machines (L117); other remote callers
+        // read each repo's, with their role there.
+        let waiting = matches!(envelope.request, Request::GeneralWaiting);
+        if waiting && !caller.token.is_peer() {
             return error(
                 StatusCode::FORBIDDEN,
                 "what waits in every project is read on the host; ask each repo",
@@ -948,6 +950,13 @@ impl Remote {
             Ok(general) => general,
             Err(why) => return error(StatusCode::BAD_REQUEST, &why),
         };
+        // It covers General, so it takes the role that General does.
+        if waiting && general.is_none() {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "what waits in every project is the general chat's to list",
+            );
+        }
         let root = if envelope.request.is_daemon_info() || general.is_some() {
             None
         } else {
@@ -1074,7 +1083,11 @@ impl Remote {
             _ => {}
         }
         let id = envelope.id;
-        let reply = match crate::handle(&self.daemon, envelope).await {
+        let mut result = crate::handle(&self.daemon, envelope).await;
+        if waiting && let Ok(Value::Array(projects)) = &mut result {
+            projects.retain(|p| may_see_waiting(caller, p));
+        }
+        let reply = match result {
             Ok(result) => Reply {
                 id,
                 result: Some(result),
@@ -1741,6 +1754,18 @@ fn op_action(name: &str) -> Option<Action> {
         // host-only, so they're not ops at all.
         "github_app_status" | "github_app_installations" => Some(Action::Read),
         _ => None,
+    }
+}
+
+/// Whether a caller may see what waits in a project (one of
+/// `Request::GeneralWaiting`'s), with their role there.
+fn may_see_waiting(caller: &Caller, project: &Value) -> bool {
+    match project["repo"].as_str() {
+        // Checked with the request.
+        Some(pons_api::chat::general::GENERAL_ID) => true,
+        Some(path) => registered(Path::new(path))
+            .is_ok_and(|root| authorize(caller, Some(&root), Action::Read).is_ok()),
+        None => false,
     }
 }
 

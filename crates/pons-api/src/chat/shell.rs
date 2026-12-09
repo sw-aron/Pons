@@ -403,14 +403,11 @@ fn spawn(dir: &Path, id: u64, command: &str, cwd: &Path, by: &str) -> Result<u32
     child
         .current_dir(cwd)
         // It runs as the person, not as a chat turn or an agent.
-        .env_remove("PONS_CHAT")
-        .env_remove("PONS_LANE")
-        .env_remove("PONS_AGENT_REPO")
-        .env_remove("PONS_THREAD")
         .env("PONS_ACTOR", by)
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(err);
+    pons_platform::run_env::clear(&mut child);
     let mut child = process::spawn_detached(&mut child)
         .map_err(|e| format!("could not start the command: {e}"))?;
     let pid = child.id();

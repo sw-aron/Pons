@@ -2332,3 +2332,372 @@ fn decisions_wait_for_a_person() {
     assert!(has("deny", "pons_decision_answer") && has("deny", "pons_decision_dismiss"));
     assert!(has("allow", "pons_decision_add") && has("allow", "pons_decision_mark"));
 }
+
+/// Call `tool` while the owner answers approval `id` with `answer`, after
+/// `before` has run.
+fn call_and_answer(
+    env: &Env,
+    mcp: &mut Mcp,
+    (tool, input): (&str, Value),
+    id: u64,
+    answer: &str,
+    before: impl FnOnce(&Value) + Send,
+) -> (bool, String) {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            wait_pending(env, id);
+            let pending = env.json(&["chat", "approvals"]);
+            before(&pending[0]);
+            env.ok(&["chat", "answer", &id.to_string(), answer]);
+        });
+        mcp.call_tool(tool, input)
+    })
+}
+
+/// The owner's tools are refused to every run, and a lane agent that also
+/// has its chat's variables is a lane agent.
+#[test]
+fn owner_tools_are_refused_in_runs() {
+    let env = Env::new();
+    env.ok(&["lane", "new", "api", "--intent", "API work"]);
+    let root = env.root.to_string_lossy().into_owned();
+    for vars in [
+        vec![("PONS_CHAT", root.as_str())],
+        vec![("PONS_LANE", "api"), ("PONS_AGENT_REPO", root.as_str())],
+        vec![("PONS_ACTOR", "agent:ask")],
+    ] {
+        let (mut child, mut mcp) = start_mcp(&env, &vars);
+        for (tool, input) in [
+            (
+                "pons_remote_token_create",
+                json!({ "name": "x", "scope": "admin" }),
+            ),
+            (
+                "pons_remote_user_set",
+                json!({ "principal": "x", "role": "owner" }),
+            ),
+            (
+                "pons_approve",
+                json!({ "lane": "api", "confirm_human": true, "actor": "human:x" }),
+            ),
+            ("pons_daemon_serve_remote", json!({})),
+        ] {
+            let (is_error, text) = mcp.call_tool(tool, input);
+            assert!(
+                is_error && text.contains("isn't available to the main chat or agents"),
+                "{tool}: {text}"
+            );
+        }
+        for tool in pons_api::chat::approvals::OWNER_ONLY {
+            let (is_error, text) = mcp.call_tool(
+                tool,
+                json!({ "mode": "full", "checks": ["local"], "confirm_human": true }),
+            );
+            assert!(
+                is_error && text.contains("isn't available to the main chat or agents"),
+                "{tool}: {text}"
+            );
+        }
+        child.kill().unwrap();
+    }
+    assert!(!env.home.join("tokens.json").exists());
+
+    let (mut child, mut mcp) = start_mcp(
+        &env,
+        &[
+            ("PONS_LANE", "api"),
+            ("PONS_AGENT_REPO", &root),
+            ("PONS_CHAT", &root),
+        ],
+    );
+    let (is_error, text) = mcp.call_tool("pons_note", json!({ "lane": "api", "text": "done" }));
+    assert!(!is_error, "{text}");
+    let main = env.root.join("README.md").to_string_lossy().into_owned();
+    let lane = std::fs::canonicalize(env.root.parent().unwrap().join("lanes/api")).unwrap();
+    let own = lane.join("a.rs").to_string_lossy().into_owned();
+    assert_eq!(
+        prompt(&mut mcp, "Edit", json!({ "file_path": own }))["behavior"],
+        "allow"
+    );
+    assert_eq!(
+        prompt(&mut mcp, "Edit", json!({ "file_path": main }))["behavior"],
+        "deny"
+    );
+    // A decision is the chat's, so a lane agent has none.
+    let reply = prompt(&mut mcp, "mcp__pons__pons_decision_add", json!({}));
+    assert_eq!(reply["behavior"], "deny");
+    child.kill().unwrap();
+}
+
+#[test]
+fn actor_only_runs_do_not_skip_owner_questions() {
+    let env = Env::new();
+    env.ok(&["lane", "new", "work", "--intent", "work"]);
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_ACTOR", "agent:ask")]);
+    for (tool, input) in [
+        (
+            "pons_add_remote",
+            json!({ "url": "https://example.com/x.git" }),
+        ),
+        (
+            "pons_preview_start",
+            json!({ "lane": "work", "command": "echo preview" }),
+        ),
+        (
+            "pons_land",
+            json!({ "lane": "work", "allow_secrets": ["config"] }),
+        ),
+    ] {
+        let (is_error, text) = mcp.call_tool(tool, input);
+        assert!(
+            is_error && text.contains("can't tell which repo this run is for"),
+            "{tool}: {text}"
+        );
+    }
+    // Ordinary reads still work without an approval destination.
+    let (is_error, text) = mcp.call_tool("pons_authority", json!({}));
+    assert!(!is_error, "{text}");
+    assert_eq!(git(&env.root, &["remote"]), "");
+    let lane = env.root.parent().unwrap().join("lanes/work");
+    std::fs::write(lane.join("plain.txt"), "ordinary work\n").unwrap();
+    let (is_error, text) = mcp.call_tool("pons_land", json!({ "lane": "work" }));
+    assert!(!is_error, "{text}");
+    assert_eq!(git(&env.root, &["show", "main:plain.txt"]), "ordinary work");
+    child.kill().unwrap();
+}
+
+/// Some tools ask the owner once, in `pons mcp`, whatever the mode.
+#[test]
+fn some_tools_ask_the_owner_first_in_runs() {
+    let env = Env::new();
+    env.ok(&["lane", "new", "web", "--intent", "web"]);
+    let root = env.root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    let remote = || json!({ "url": "https://example.com/x.git" });
+    // The permission prompt doesn't ask a second time.
+    let reply = prompt(&mut mcp, "mcp__pons__pons_add_remote", remote());
+    assert_eq!(reply["behavior"], "allow");
+    let (is_error, text) = call_and_answer(
+        &env,
+        &mut mcp,
+        ("pons_add_remote", remote()),
+        1,
+        "deny",
+        |_| {},
+    );
+    assert!(is_error && text.contains("A person denied this"), "{text}");
+    assert_eq!(git(&env.root, &["remote"]), "");
+    let (is_error, text) = call_and_answer(
+        &env,
+        &mut mcp,
+        ("pons_add_remote", remote()),
+        2,
+        "allow",
+        |_| {},
+    );
+    assert!(!is_error, "{text}");
+    assert_eq!(git(&env.root, &["remote"]), "origin");
+    // Looking doesn't ask.
+    let (is_error, text) = mcp.call_tool("pons_authority", json!({}));
+    assert!(!is_error, "{text}");
+
+    let ran = env.out.join("ran");
+    let preview = json!({
+        "lane": "web",
+        "command": format!("touch {}", ran.display()),
+        "timeout_secs": 1,
+    });
+    let (is_error, text) = call_and_answer(
+        &env,
+        &mut mcp,
+        ("pons_preview_start", preview),
+        3,
+        "deny",
+        |a| assert!(a["summary"].as_str().unwrap().contains("touch"), "{a}"),
+    );
+    assert!(is_error && text.contains("A person denied this"), "{text}");
+    assert!(!ran.exists());
+    child.kill().unwrap();
+}
+
+/// A yes to protected paths is for the version on the card.
+#[test]
+fn approving_protected_paths_covers_the_version_shown() {
+    let env = Env::new();
+    std::fs::write(
+        env.root.join("pons.toml"),
+        "[protect]\npaths = [\"safe/**\"]\n",
+    )
+    .unwrap();
+    git(&env.root, &["add", "pons.toml"]);
+    git(&env.root, &["commit", "--quiet", "-m", "protect"]);
+    env.ok(&["lane", "new", "p", "--intent", "protected"]);
+    let lane = env.root.parent().unwrap().join("lanes/p");
+    std::fs::create_dir_all(lane.join("safe")).unwrap();
+    std::fs::write(lane.join("safe/a.txt"), "shown\n").unwrap();
+    let root = env.root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    let land = || ("pons_land", json!({ "lane": "p" }));
+
+    let before = git(&env.root, &["rev-parse", "main"]);
+    let (is_error, text) = call_and_answer(&env, &mut mcp, land(), 1, "allow", |a| {
+        assert_eq!(a["category"], "protected_paths");
+        std::fs::write(lane.join("safe/a.txt"), "changed while it waited\n").unwrap();
+    });
+    assert!(
+        is_error && text.contains("changed after it was shown"),
+        "{text}"
+    );
+    assert_eq!(git(&env.root, &["rev-parse", "main"]), before);
+    assert!(env.json(&["review", "p"])["approval"].is_null());
+
+    let (is_error, text) = call_and_answer(&env, &mut mcp, land(), 2, "allow", |_| {});
+    assert!(!is_error, "{text}");
+    assert_eq!(
+        git(&env.root, &["show", "main:safe/a.txt"]),
+        "changed while it waited"
+    );
+    child.kill().unwrap();
+}
+
+/// A run can't waive a secret finding itself, and the owner's waiver is for
+/// the version on the card.
+#[test]
+fn waiving_secrets_is_the_owners_and_covers_the_version_shown() {
+    let env = Env::new();
+    env.ok(&["lane", "new", "s", "--intent", "config"]);
+    let lane = env.root.parent().unwrap().join("lanes/s");
+    let key = |tail: &str| format!("key = AKIA{tail}\n");
+    std::fs::write(lane.join("a.env"), key("Q3EGRTYUIOP2SDFG")).unwrap();
+    let root = env.root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    let land = || {
+        (
+            "pons_land",
+            json!({ "lane": "s", "allow_secrets": ["a.env"] }),
+        )
+    };
+    let before = git(&env.root, &["rev-parse", "main"]);
+    let (is_error, text) = call_and_answer(&env, &mut mcp, land(), 1, "deny", |a| {
+        assert_eq!(a["category"], "secrets");
+        assert_eq!(a["input"]["allow_secrets"], json!(["a.env:1"]));
+    });
+    assert!(is_error && text.contains("they denied it"), "{text}");
+    let (is_error, text) = call_and_answer(&env, &mut mcp, land(), 2, "allow", |_| {
+        std::fs::write(lane.join("a.env"), key("Q3EGRTYUIOP2SDFH")).unwrap();
+    });
+    assert!(
+        is_error && text.contains("changed after it was shown"),
+        "{text}"
+    );
+    assert_eq!(git(&env.root, &["rev-parse", "main"]), before);
+
+    // The CLI in a run asks too.
+    let out = env
+        .command()
+        .args(["land", "s", "--allow-secret", "a.env"])
+        .env("PONS_CHAT", &root)
+        .env("PONS_APPROVAL_TIMEOUT_SECS", "0.5")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(git(&env.root, &["rev-parse", "main"]), before);
+
+    let (is_error, text) = call_and_answer(&env, &mut mcp, land(), 4, "allow", |_| {});
+    assert!(!is_error, "{text}");
+    assert_ne!(git(&env.root, &["rev-parse", "main"]), before);
+    child.kill().unwrap();
+}
+
+/// A run has its own variables, not those of the run it was started from
+/// or of its wrapper.
+#[test]
+fn runs_start_with_their_own_variables() {
+    let env = Env::new();
+    let vars = |n: usize| -> std::collections::BTreeMap<String, String> {
+        std::fs::read_to_string(env.out.join(format!("env-{n}.txt")))
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    };
+    env.json(&["chat", "send", "hello", "--wait"]);
+    let chat = vars(0);
+    assert!(chat.contains_key("PONS_CHAT") && chat.contains_key("PONS_HOME"));
+    for gone in ["PONS_CHAT_FIFO", "PONS_AGENT_EXIT", "PONS_CHAT_PROMPT"] {
+        assert!(!chat.contains_key(gone), "{gone}: {chat:?}");
+    }
+
+    let out = env
+        .command()
+        .args(["agent", "start", "helper", "-t", "help"])
+        .env("PONS_CHAT", &env.root)
+        .env("PONS_CHAT_FIFO", "/nowhere/fifo")
+        .env("PONS_ACTOR", "agent:main-chat")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let file = env.out.join("args-1.txt");
+    for _ in 0..200 {
+        if file.exists() && env.out.join("env-1.txt").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let agent = vars(1);
+    assert_eq!(agent["PONS_LANE"], "helper");
+    assert!(agent["PONS_ACTOR"].starts_with("agent:claude"), "{agent:?}");
+    assert!(agent.contains_key("PONS_AGENT_REPO") && agent.contains_key("PONS_HOME"));
+    for gone in ["PONS_CHAT", "PONS_CHAT_FIFO", "PONS_AGENT_EXIT"] {
+        assert!(!agent.contains_key(gone), "{gone}: {agent:?}");
+    }
+}
+
+#[test]
+fn general_lands_a_projects_review_after_the_owner_answers() {
+    let env = Env::new();
+    std::fs::write(
+        env.root.join("pons.toml"),
+        "[protect]\npaths = [\"safe/**\"]\n\n[[check]]\nname = \"review-test\"\nrun = \"echo checked\"\n",
+    )
+    .unwrap();
+    git(&env.root, &["add", "pons.toml"]);
+    git(&env.root, &["commit", "--quiet", "-m", "protect"]);
+    env.ok(&["lane", "new", "work", "--intent", "work"]);
+    let lane = env.root.parent().unwrap().join("lanes/work");
+    std::fs::create_dir_all(lane.join("safe")).unwrap();
+    std::fs::write(lane.join("safe/file"), "review me\n").unwrap();
+    let general = env.json(&["chat", "--general", "open"]);
+    let root = general["status"]["repo"].as_str().unwrap();
+    let (mut child, mut mcp) = start_mcp(
+        &env,
+        &[("PONS_CHAT", root), ("PONS_APPROVAL_TIMEOUT_SECS", "15")],
+    );
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..200 {
+                let pending = env.json(&["chat", "--general", "approvals"]);
+                if let Some(a) = pending.as_array().and_then(|a| a.first()) {
+                    assert_eq!(a["category"], "protected_paths");
+                    assert_eq!(a["lane"], "work");
+                    env.ok(&["chat", "--general", "answer", &a["id"].to_string(), "allow"]);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("no approval in General");
+        });
+        let (is_error, text) = mcp.call_tool(
+            "pons_land",
+            json!({ "repo": env.root, "lane": "work", "test": true }),
+        );
+        assert!(!is_error, "{text}");
+    });
+    assert_eq!(git(&env.root, &["show", "main:safe/file"]), "review me");
+    child.kill().unwrap();
+}
