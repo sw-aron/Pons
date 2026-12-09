@@ -1458,7 +1458,7 @@ fn a_process_that_stops_reading_is_restarted_and_gets_the_message() {
     let status = env.wait_until("the messages to be answered", |s| {
         s["queued"] == 0 && s["running"] == false && s["turns"].as_u64() >= Some(2)
     });
-    assert_eq!(env.processes(), 2, "{status}");
+    assert_eq!(env.processes(), 2, "{status} {:?}", notices(&env));
     assert_eq!(env.arg_after(1, "--resume"), Some(session));
     let entries = env.entries();
     let answered: Vec<Value> = entries

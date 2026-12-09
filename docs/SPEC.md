@@ -2936,10 +2936,13 @@ per-turn runs.
 - **Recovery and fallback.** A batch not taken in within 3 minutes closes the
   process and is resent. Writing to the FIFO never happens under the chat's
   lock (#159): the batch is marked sent, then written non-blocking (writers
-  take turns via `live/<n>.in.lock`); if the line isn't all in within
-  `PONS_CHAT_WRITE_SECS` (default 30) the process isn't reading its input, so
-  its group is killed (part of the line may be in the pipe) and the batch is
-  resent to a fresh `--resume` process. `stop` waits at most 1 s to write its
+  take turns via `live/<n>.in.lock`); if the process takes in none of it for
+  `PONS_CHAT_WRITE_SECS` (default 30) it isn't reading its input, so its
+  group is killed (part of the line may be in the pipe) and the batch is
+  resent to a fresh `--resume` process. The clock restarts whenever it takes
+  some in, and a writer waiting its turn counts the writer ahead's progress
+  (bumped in the lock file's modified time), so a process that's slow to read
+  a big message on a busy computer isn't taken for stuck (#227). `stop` waits at most 1 s to write its
   interrupt and otherwise closes the process. A process that exits without taking anything in
   fails the turn, unless its stderr says the stream-json flags are unknown,
   which sets `live_unsupported` and falls back to per-turn runs. A live
