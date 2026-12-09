@@ -6,6 +6,7 @@
 
 import { useState } from "react";
 import { machineUp, type Machine } from "../api";
+import { homeChoices } from "../generalHomeRules";
 import { useMachines } from "../machines";
 import { api, timeAgo, type DeviceJoinCode, type DeviceView, type RepoEntry } from "../api";
 import { confirmDialog, ErrorBox, Spinner, useAction, usePoll } from "../ui";
@@ -27,6 +28,39 @@ export function YourMachines() {
       </div>
       {!machines && <div className="card-body"><Spinner /></div>}
       {sorted.map((m) => <ConnectedMachine key={m.id} machine={m} />)}
+      <GeneralHome machines={sorted} />
+    </div>
+  );
+}
+
+/** Which computer the one General chat lives on (L117). */
+function GeneralHome({ machines }: { machines: Machine[] }) {
+  const action = useAction();
+  const choices = homeChoices(machines);
+  if (!choices.length) return null;
+  const home = choices.find((m) => m.general_home);
+  const label = (m: Machine) => (m.this ? `${m.name} (this computer)` : m.name);
+  const move = (id: string) =>
+    action.run("general", async () => {
+      const to = choices.find((m) => m.id === id);
+      if (!to || to === home) return;
+      const stays = home ? ` The conversation on ${home.name} stays there and isn't moved.` : "";
+      if (!(await confirmDialog(`Have General live on ${to.name}? All your computers then open the one there.${stays}`, "Use it"))) return;
+      await api.machineGeneral(id);
+    });
+  return (
+    <div className="setting-row machine-row">
+      <div className="grow" style={{ minWidth: 0 }}>
+        <label htmlFor="general-home" style={{ fontWeight: 500 }}>General lives on</label>
+        <div className="small-text faint">
+          {home ? "All your computers open the same General chat, on this one." : "It's settled by itself, on the computer where General is used first."}
+        </div>
+        <ErrorBox error={action.error} />
+      </div>
+      <select id="general-home" className="select" style={{ width: "auto", maxWidth: "50%" }} value={home?.id ?? ""} disabled={!!action.busy} onChange={(e) => void move(e.target.value)}>
+        {!home && <option value="">Not settled yet</option>}
+        {choices.map((m) => <option key={m.id} value={m.id}>{label(m)}</option>)}
+      </select>
     </div>
   );
 }

@@ -677,7 +677,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Devices: pair over Tailscale | `pons device code [--url]` (host), `pons device join <code> [--name] [--url]` (new machine) | `pons_device_code`, `pons_device_join` (`code_env`; both owner only, `confirm_human`) |
 | Devices: add over SSH | `pons device add-ssh <target> [--name]` | `pons_device_add_ssh` (owner only) |
 | Devices: list, edit | `pons device list [--probe]`, `pons device rm\|rename\|label ...` | `pons_devices`, `pons_device_remove`, `pons_device_rename`, `pons_device_label` (owner only) |
-| Your machines (L117): list; let a removed one back in | `pons machines [list]`; `pons machines allow <machine>` | `pons_machines` (read only); allowing is owner only, with no tool |
+| Your machines (L117): list; let a removed one back in; have General live on one | `pons machines [list]`; `pons machines allow <machine>`; `pons machines general <machine>` | `pons_machines` (read only); the other two are owner only, with no tool |
 | Where a repo's checks run | `pons device route [--checks <target>]... [--clear]` | `pons_device_route` (changes owner only) |
 | Store a token made elsewhere (a cloud host's deploy secret) | `pons remote token import --name <n> [--scope] [--from-env VAR]` (token on stdin) | `pons_remote_token_import` (`from_env` only) |
 | Connect to a cloud host | `pons cloud connect <url> [--host] [--token-env VAR] [--cf-client-id ID --cf-secret-env VAR]` (token on stdin) | `pons_cloud_connect` (`token_env`, never a value) |
@@ -911,7 +911,7 @@ for owners who'd rather not run a tunnel or own a domain.
 | `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
 | `POST /v1/devices/join` | a one-time join code (tailnet or loopback only) | a machine joining this host as a device; see [Devices](#devices-134) |
 | `POST /v1/peers/enroll` | who Tailscale says is calling (no token) | one of the owner's machines asking for its token: `{token, name, node, version}`; see [Your machines](#your-machines-l117) |
-| `GET /v1/peers/exclusions` | same | which machines are shared, for the owner's other machines: `{node, claims: [{origin, version, nodes}]}` |
+| `GET /v1/peers/exclusions` | same | which machines are shared, and where General lives, for the owner's other machines: `{node, claims: [{origin, version, nodes}], general: {first_used, home}}` |
 | `/v1/device/info`, `/v1/device/run`, `/v1/device/jobs/<id>`, `/v1/device/leave`, `/v1/device/git/<key>/…`, `/v1/device/alert` | the host's `device-runner` token (admin, owner; tailnet or loopback only) | a paired host running checks on this machine, or telling it trunk is red (#166); see [Devices](#devices-134) |
 | `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `github_app_status`, `github_app_installations` (read; no secrets, see [Pons GitHub App](#pons-github-app-135)); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
@@ -2470,7 +2470,8 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   (chat icon, running dot, queued count; not draggable, no `+ New lane`,
   hidden while searching) opens it: a top bar and the shared chat panel
   (route `{kind: "general"}`). Tool-call links go to the repo the call
-  named. The row shows "Watching A, B" on a second
+  named. With several computers it may be the chat on another one
+  ([One General](#one-general)); the row then says which. The row shows "Watching A, B" on a second
   line under its name (cut with an ellipsis); the page's top bar has a "Watching:
   A, B" chip per watch (instructions on hover) with Stop. In its event cards
   the watches' instructions fold under "Your instructions", and one it hasn't
@@ -2485,14 +2486,17 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   [Decisions](#decisions-l116) page; by the composer, General's own open
   decisions stay under its "Decisions · N".
   - *One source.* `general_waiting` (repo `@general`, `chat/waiting.rs`) →
-    `[{repo, name, approvals: [Approval], error?}]`, every registered project
+    `[{repo, name, approvals: [Approval], host_now?, error?}]`, every registered project
     from its `chat.json`, then General as `@general`; the app asks every 2 s for all of them. A project
     that can't be read has an `error` and the others still show. `repo` is
-    an opaque reference. Local only (remote callers ask each repo, with
-    their role there). Each project is read and parsed once, without taking
+    an opaque reference. For the owner's app: on this machine, or on another
+    of their machines (a `peer` token, L117), which gets the projects it may
+    read. Other remote callers ask each repo, with their role there. Each project is read and parsed once, without taking
     its write lock; expired requests are filtered from that snapshot. The
     project's own expiry path records their transcript outcomes. Slow polls
     don't accumulate, and the app removes expired cards even while offline.
+    `host_now` is that machine's time, with any approvals, here and in a
+    chat's status: they expire by it ([One General](#one-general)).
   - *One way to answer.* A click sends the ordinary `chat_answer` to the
     project in `repo`: no second approval path and no copied state, so
     whichever place answers first settles both. Cards are told apart by
@@ -2505,7 +2509,8 @@ turns resume alongside registered repo chats, even though it isn't in the regist
     next card may have moved under the pointer. The guard also covers
     keyboard submission and settled cards in project transcripts.
   - *Only the owner's click.* It's no MCP tool or CLI command, and nothing is
-    put in the general chat's conversation, queue or briefing. The general
+    put in the general chat's conversation, queue or briefing.
+    Asking another machine is the app's alone, like everything sent to one. The general
     agent stays refused everywhere: `pons_chat_answer` and `pons_chat_reply`
     by its deny rules, the policy and `pons mcp`; `pons chat answer` and
     `reply` in any run's environment, whatever actor it claims; its actor by
@@ -2514,7 +2519,8 @@ turns resume alongside registered repo chats, even though it isn't in the regist
     the local OS user, so they don't authenticate a program running as the
     owner. The general agent's read tools (`pons_general_status`,
     `pons_chat_approvals`) can show it what an approval is for.
-- **Setup page (L118).** On a computer that can't run the chat yet, the
+- **Setup page (L118).** Only for a General that runs on this computer: one
+  that lives on another needs nothing here. On a computer that can't run the chat yet, the
   desktop's General page is a setup page instead (no composer), and the row's
   second line says "Set up". Steps: *Claude Code* (required: installed, then
   signed in; the main chat runs only Claude Code), *Tailscale* (installed,
@@ -3112,7 +3118,9 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   which block work, soonest to expire first (the list General shows, see
   [General chat](#general-chat-l112)); then every open decision across
   General and the projects, with a link to each chat and the recently
-  decided ones folded. A project that can't be read is named and the others
+  decided ones folded. It covers the owner's connected machines too
+  ([One General](#one-general)), each thing labelled with its machine when
+  it's another one. A project that can't be read is named and the others
   still show. The row is there only when something is, and counts all of it:
   "3" when it's only decisions, "2 of 5 waiting" in the accent colour when
   two block work, "2 waiting" when all do. Nothing is added to the transcript
@@ -4910,7 +4918,8 @@ Your computers, or `pons machines allow <machine>`. The list says so
 one doesn't use it either: nothing is sent to it, and its projects aren't listed.
 
 **In the app** (`apps/desktop/src-tauri/src/machines.rs`): commands `machines`,
-`machine_pons` (a request to its `/v1/rpc`), `machine_op` and `machine_allow`;
+`machine_pons` (a request to its `/v1/rpc`), `machine_op`, `machine_allow` and
+`machine_general` (where General lives);
 events `pons://machine-event` `{machine, event}` (each one's `/v1/events`,
 reconnecting with backoff) and `pons://machines-changed` (checked for every
 2 s; also when an event stream reconnects). A request may take up to an hour,
@@ -4932,7 +4941,7 @@ with `@machine:`.
 
 *What you see.* Other machines' projects are in the sidebar, with their chats,
 lanes and decisions. Shared assets has **Your computers**, with each one's
-state, above the machines that run checks. While one is away its projects stay
+state and **General lives on**, above the machines that run checks. While one is away its projects stay
 listed and anything sent there fails at once; when it's back, what failed
 reloads. The app shows no notifications for other machines.
 
@@ -4949,10 +4958,92 @@ has them unless that host's `permissions.toml` gives it, or `*`, a lower role.
 
 **Agents.** Sending to another machine (`pons_api::machines::{rpc, op,
 follow_events}`) is for the app. No CLI command, MCP tool or ponsd request does
-it, and it refuses inside a chat or lane agent, as do `pons machines allow` and
-changing the `shared` label. Agents can list (`pons_machines`).
+it, and it refuses inside a chat or lane agent, as do `pons machines allow`,
+`pons machines general` and changing the `shared` label. Agents can list (`pons_machines`).
 
-**Threat model.** Trusted: Tailscale's word on whose node an address is, the
+### One General
+
+There's one General chat for all the owner's machines. It lives on one of them,
+its **home**; on the others the General row opens that same chat, like a
+project's elsewhere. Nothing is copied or merged. Its agent still works only
+with its own machine's projects.
+
+**Which one** (`pons_core::general_home`, with the rules in `next`). It settles
+by itself, the same on every machine: where General was first used. That's when
+its first turn started; a General that's never been used doesn't count, so with
+none used it's the machine where the first message is sent.
+
+- It isn't settled on a machine on its own, or whose others all have an older
+  Pons: each then has its own General, as before. One that hasn't said when its
+  General was used (older, or not yet reached) holds it up for 10 minutes at
+  most. An offline machine that has said so before counts.
+- Once settled it stays, whatever sleeps, restarts, joins with an older
+  history or gets a message. Each machine keeps `{node, name, used, version}` in
+  `~/.pons/general-home.toml` (0600), and says it in `GET
+  /v1/peers/exclusions`, as `general: {first_used, home}`, at every poll. A Pons
+  from before this ignores that, and doesn't say it (`one_general: false`).
+- Two machines that settled apart agree on the one with the higher `version`,
+  then the lower `used`, then the lower `node`. What settles by itself has
+  version 0. The owner's choice has the time it was made, or one more than
+  what it replaces.
+- The owner chooses another in Shared assets › Your computers › **General lives
+  on**, or `pons machines general <machine>`. That moves nothing: the chat on
+  that machine becomes the one. Only a machine whose Pons knows about this.
+- An excluded, removed or Windows machine is never it. If the home becomes one,
+  another is chosen, which outranks it; with no other that can be, each has
+  its own until it's allowed again. A machine only takes a home from
+  a machine that isn't kept out, and only one on the owner's account. A machine
+  that signs in to Tailscale as a new node stays the home.
+
+`machines` lists it as `general_home`, also when Tailscale doesn't.
+
+**In the app** it's `@machine:<id>:@general` (`generalHomeRules.ts` decides,
+`generalHome.ts` keeps it), so drafts are kept for it apart from this computer's
+own. Until the machines are listed no chat is shown, rather than the wrong one.
+A failed first read leaves that choice unknown and is retried; only a
+successful empty list means this computer is alone. A failed refresh keeps
+the last known list and home.
+Unreadable home or exclusion metadata makes that read fail too; it must not
+be reported as an unset home or overwritten by a new automatic choice.
+
+- *This computer's own* General, if it has messages, is under **This computer's
+  General** in the top bar. It isn't deleted, and its approvals are still listed.
+- *The home is away.* The chat keeps what was loaded, says `<name> is offline`,
+  and sends and queues nothing. **Use this computer's General for now** (kept on
+  this computer, `pons.generalForNow`) switches to this one's own until **Go
+  back**, which can also be asked for ahead (**Go back when it's online**).
+  It ends when the home changes.
+- *Links and Run here.* What General's agent names is on its machine, so links
+  open there, and Run here says where it runs.
+- *What waits* (`waiting.ts`): `general_waiting` from every connected machine,
+  with the ordinary `chat_answer` to the one that asked. This one's every 2 s,
+  another's 3 s after its chats' events and otherwise every 30 s. A machine that's
+  away or has an older Pons isn't in it.
+  A failed read alone uses the 30 s retry interval, not the event interval.
+- *Expiry* (`hostClock.ts`) is by the time of the machine that asked, never this
+  one's clock: which cards show, their countdown and their order. The app keeps
+  how far each machine's `host_now` is ahead of its own count of the time
+  since it started. That count goes on during sleep and ignores a clock that's
+  put back; one put forward looks like sleep until the next read, which comes at
+  once. An answer took some time, so it only corrects what's outside what it
+  could mean: slow and late ones move nothing. `created_at` stays as that machine
+  has it, for `asked_at`. A machine that doesn't send `host_now` (an older
+  Pons) says itself what expired, and its cards don't count down.
+- *Decisions*: every General that can be asked has its own on the Decisions
+  page and in its count, whichever is the home and also "for now": this
+  computer's, and each connected machine's (not Windows). Each is labelled with
+  its machine and opens and answers there. A hidden sidebar row per General reads its
+  status like a project's: every 5 s here, every 30 s and within 3 s of its
+  events elsewhere. One answered here doesn't come back with a late read.
+- Browser preview: `?machines=two`, with `&general=here|own|unsettled`,
+  `&waiting`, `&clock=-31` (the mini's clock, in minutes), and
+  `ponsMachineOffline("mini")` in the console.
+
+Phones keep to the machine they're paired with, and its own General.
+
+### Threat model
+
+Trusted: Tailscale's word on whose node an address is, the
 owner's Tailscale account, and everything running on the machines that aren't
 `shared`. Kept out: other users of the tailnet, tagged nodes, nodes shared in,
 shared machines, web pages, anything through a proxy, and copied tokens. What
@@ -4983,11 +5074,16 @@ remains:
 - Remote access is now on by itself, so others on the tailnet can reach the
   port and try tokens (rate limited).
 
-**Tests** (`apps/daemon/tests/peers.rs`, `machines.rs`, `machines_app.rs`) run
+### Tests
+
+`apps/daemon/tests/peers.rs`, `machines.rs`, `machines_app.rs` and
+`machines_general.rs` run
 real `ponsd`s on loopback with a fake Tailscale CLI. `machines_outbound.rs` and
 `machines_destination.rs` send to a listener that must get nothing when the
 machine isn't the one meant. `machines_app.rs` makes the
-app's requests, with a project at the same path on both machines; the ops are
+app's requests, with a project at the same path on both machines.
+`machines_general.rs` has both settle on one General, one of them after a
+Pons that doesn't know about it, and uses it from the other. The ops are
 in `apps/desktop/src/machineRoute.fixture.json`, which the app's own test checks
 against what it sends. `$PONS_TEST_TAILNET` maps tailnet addresses
 to loopback ones and lets a loopback connection say where it's from
@@ -5223,3 +5319,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-08 | Your machines: what's sent is checked like what comes in. Before a token or request leaves, Tailscale must say the address is the chosen node's, and the rules for getting in must hold for it, so a reassigned address or a machine that changed hands gets nothing. Removing a machine therefore works both ways (it only kept that machine out before). The check is in the sending process, not asked of ponsd, which may be older or stopped. |
 | 2026-12-08 | Your machines: before anything is sent, Tailscale is asked anew, once connected, for every connection. A few seconds' reuse was tried first and withdrawn: a new connection or a retry could send a token to whoever had the address since. That's 0.1 to 0.2 s and up to two processes per request, so requests made together share the questions, and the app reloads another machine's projects on events instead of short timers. Getting in keeps its 5 s. |
 | 2026-12-08 | Owner-only tools: one list that the policy, the deny rules and `pons mcp` share, and a test that every MCP tool is in a list, because the copies had drifted apart. Secrets, accounts, authority and the service ask the owner rather than being refused, so a chat can still set up a repo when asked. A yes to protected paths or a secret waiver names the tree and parent shown: asking again after a change is cheaper than landing something nobody looked at. |
+| 2026-12-08 | One General (L117): it lives on one machine and the others show that chat over the connection they have, because copies of a conversation that runs commands can't be merged. Where it was used first is the one fact each machine knows about itself and that doesn't change, so it picks the long-used one with no setup. But once settled it's kept, even against an older history that turns up later: moving by itself is worse than a less good home. It's stored on every machine and passed along with the exclusions, so there's no new endpoint and an older Pons notices nothing. While the home is away nothing falls back by itself, as two Generals would come of it; "for now" is the owner's click, per computer. What every machine's General asks stays in sight wherever the home is, since an owner who moves it hasn't answered anything. Approvals expire by the host's time, sent with them, because two computers' clocks needn't agree. `general_waiting`, which was local only, now answers the owner's other machines; phones and other tokens stay refused. |

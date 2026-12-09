@@ -1075,6 +1075,7 @@ fn main() {
             machines::machine_pons,
             machines::machine_op,
             machines::machine_allow,
+            machines::machine_general,
             remote_access_status,
             remote_access_set,
             tailscale_state,

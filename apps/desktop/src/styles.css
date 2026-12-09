@@ -172,6 +172,7 @@ body.resizing-panel iframe { pointer-events: none; }
 .repo-group.away .dot { background: var(--text-3); animation: none; }
 .repo-group.away .task-status { display: none; }
 .machine-away { display: flex; align-items: center; gap: 7px; padding: 4px 2px; }
+.general-for-now { margin: 0 0 8px; }
 .machine-away.bar { padding: 6px 16px; border-bottom: 1px solid var(--border); }
 button.attachment-chip:disabled, .attachment-ref:disabled { cursor: default; text-decoration: none; }
 .repo-group.dragging { opacity: 0.45; }

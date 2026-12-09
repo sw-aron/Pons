@@ -3,6 +3,8 @@
 // `node --test src/waitingRules.test.mjs` covers it.
 
 import type { ChatApproval, ChatEntry, ProjectWaiting } from "./api";
+import { msLeft } from "./hostClock.ts";
+import { isRemote, machineRepo } from "./machineRoute.ts";
 
 /** A transcript row must not borrow the timestamp of a reused approval id. */
 export function matchesApproval(e: Extract<ChatEntry, { kind: "approval_request" }>, a?: ChatApproval): boolean {
@@ -19,21 +21,43 @@ export interface WaitingItem {
   /** Where its answer goes, as it came; only ever compared and sent back. */
   repo: string;
   project: string;
+  /** The computer it's on, when that isn't this one. */
+  machine: string | null;
   approval: ChatApproval;
+}
+
+const isApproval = (a: Partial<ChatApproval> | null): a is ChatApproval => !!a
+  && [a.id, a.created_at, a.expires_at].every((n) => typeof n === "number")
+  && [a.category, a.tool, a.summary, a.requester, a.status].every((t) => typeof t === "string");
+
+/** What another machine says waits there, as this computer's app names its projects. */
+export function machineWaiting(machine: string, reply: unknown): ProjectWaiting[] {
+  return (Array.isArray(reply) ? reply as (Partial<ProjectWaiting> | null)[] : []).flatMap((p) => {
+    // A project there has a path there.
+    if (!p || typeof p.repo !== "string" || !p.repo || isRemote(p.repo)) return [];
+    if (typeof p.name !== "string" || !Array.isArray(p.approvals)) return [];
+    return [{
+      repo: machineRepo(machine, p.repo), name: p.name, approvals: p.approvals.filter(isApproval),
+      ...(typeof p.error === "string" ? { error: p.error } : {}),
+    }];
+  });
 }
 
 export function waitingKey(repo: string, a: ChatApproval): string {
   return JSON.stringify([repo, a.requester, a.lane ?? null, a.id, a.created_at]);
 }
 
-/** Every pending one, soonest to expire first, without those just answered here. */
-export function waitingItems(projects: ProjectWaiting[], labels: Map<string, string>, answered: ReadonlySet<string>, now = Date.now()): WaitingItem[] {
+/** Every pending one, soonest to expire first, without those just answered here. `left`: how long one has. */
+export function waitingItems(projects: ProjectWaiting[], labels: Map<string, string>, answered: ReadonlySet<string>, left = msLeft): WaitingItem[] {
   return projects
     .flatMap((p) => p.approvals.map((approval) => ({
-      key: waitingKey(p.repo, approval), repo: p.repo, project: labels.get(p.repo) ?? p.name, approval,
+      left: left(p.repo, approval.expires_at),
+      item: { key: waitingKey(p.repo, approval), repo: p.repo, project: labels.get(p.repo) ?? p.name, machine: p.machine ?? null, approval },
     })))
-    .filter((i) => i.approval.status === "pending" && i.approval.expires_at > now && !answered.has(i.key))
-    .sort((a, b) => a.approval.expires_at - b.approval.expires_at || (a.key < b.key ? -1 : 1));
+    .filter(({ left, item }) => item.approval.status === "pending" && left > 0 && !answered.has(item.key))
+    // (Two that aren't known are NaN apart.)
+    .sort((a, b) => a.left - b.left || (a.item.key < b.item.key ? -1 : 1))
+    .map(({ item }) => item);
 }
 
 /** The sidebar's Decisions count: everything there, and how much of it blocks work (null: nothing at all). */
@@ -48,8 +72,7 @@ export function decisionsCount(waiting: number, decisions: number): string | nul
 const LAST_MS = 10 * 60_000;
 
 /** "8 min left" in the last 10 minutes, else null. */
-export function timeLeft(expiresAt: number, now: number): string | null {
-  const left = expiresAt - now;
+export function timeLeft(left: number): string | null {
   if (left > LAST_MS) return null;
   if (left <= 0) return "Expiring";
   return left < 60_000 ? "Under a minute left" : `${Math.ceil(left / 60_000)} min left`;

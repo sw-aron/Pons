@@ -46,9 +46,9 @@ export function AwayLine({ machine, tail, className }: { machine: RepoMachine | 
 }
 
 /** The computer's name, for a title bar. */
-export function MachineChip({ machine }: { machine: RepoMachine | null }) {
+export function MachineChip({ machine, what = "This project" }: { machine: RepoMachine | null; what?: string }) {
   if (!machine) return null;
-  return <span className="chip" title={`This project is on ${machine.name}`}>{machine.name}{machine.away ? ` · ${machine.away}` : ""}</span>;
+  return <span className="chip" title={`${what} is on ${machine.name}`}>{machine.name}{machine.away ? ` · ${machine.away}` : ""}</span>;
 }
 
 /** Each other machine's agents, by machine. One that hasn't answered is missing; one that's away keeps its last answer. */
@@ -103,8 +103,9 @@ function useMachineEvents(key: string, wanted: (e: MachineEvent) => boolean, han
   }, [key]);
 }
 
-/** The same, for one project; never for one on this machine. */
-export function useRepoEvents(repo: string, handler: (what: "chat" | "repo") => void) {
-  const { machine, path } = parseRepo(repo);
+/** The same, for one project; never for one on this machine. `as`: what its events call it, when that isn't its path (General's workspace). */
+export function useRepoEvents(repo: string, handler: (what: "chat" | "repo") => void, as?: string) {
+  const { machine, path: named } = parseRepo(repo);
+  const path = as ?? named;
   useMachineEvents(machine ? repo : "", (e) => e.machine === machine && e.event.repo === path, handler);
 }

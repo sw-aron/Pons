@@ -6,7 +6,9 @@
 import type { AgentSetup } from "./generalSetupRules";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { machineRepo, parseRepo, routeCommand } from "./machineRoute";
+import { GENERAL, machineRepo, parseRepo, routeCommand } from "./machineRoute";
+import { heardTime, replyTime, ticks } from "./hostClock";
+import { machineWaiting } from "./waitingRules";
 import { mock } from "./mock";
 import { waiverArgs, type LaneVersion } from "./laneApprovals";
 
@@ -454,6 +456,10 @@ export interface Machine {
   last_seen: number | null;
   /** Removed in Paired devices here: it and this computer can't use each other until it's allowed again. */
   removed?: boolean;
+  /** The one General chat lives on it (L117). */
+  general_home?: boolean;
+  /** Its Pons knows about the one General chat. */
+  one_general?: boolean;
   /** Its projects, with their paths there; the last known ones while it's offline. */
   repos: RepoEntry[];
 }
@@ -1161,8 +1167,12 @@ export interface ProjectWaiting {
   repo: string;
   name: string;
   approvals: ChatApproval[];
+  /** The time (unix milliseconds) on the computer it's on, by which they expire (hostClock.ts). */
+  host_now?: number;
   /** Why they couldn't be read. */
   error?: string | null;
+  /** The name of the computer it's on, when that isn't this one; the app's, not ponsd's. */
+  machine?: string;
 }
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
 /** A background task the chat's live process started (#163), e.g. a dev
@@ -1177,7 +1187,7 @@ export interface ChatBackgroundTask {
 }
 /** The general chat's reserved id (L112): a main chat not tied to a repo,
  * working in ~/.pons/general. Sent wherever a repo path goes. */
-export const GENERAL_CHAT = "@general";
+export const GENERAL_CHAT = GENERAL;
 
 /** A general-chat watch (L112): repos and the owner's instructions. */
 export interface GeneralWatch {
@@ -1238,6 +1248,8 @@ export interface ChatStatus {
   background_tasks?: ChatBackgroundTask[];
   /** Approvals waiting for a person. */
   approvals?: ChatApproval[];
+  /** As ProjectWaiting's. */
+  host_now?: number;
   /** Whether the agent has run in this session; false for one only opened (#128). */
   agent_started?: boolean;
   /** The approval mode turns and the repo's lane agents run in (#144). */
@@ -1449,8 +1461,10 @@ async function loadMachines(): Promise<void> {
   try {
     next = await backend<Machine[]>("machines", {});
   } catch {
-    // A backend without machines has none; a failed refresh keeps the last list.
-    next = machineList ?? [];
+    // Failure doesn't establish that this computer is alone. Keep the last
+    // list (or null on startup), so General cannot silently start here while
+    // its home is unknown. The next event or regular poll retries discovery.
+    return;
   }
   if (mine < machinesShown) return;
   machinesShown = mine;
@@ -1496,7 +1510,12 @@ async function callMachine<T>(id: string, command: "machine_pons" | "machine_op"
   await startMachines();
   const away = awayReason(id);
   if (away) throw new Error(away);
-  const answer = backend<T>(command, args);
+  const sent = ticks();
+  const answer = backend<T>(command, args).then((reply) => {
+    const time = command === "machine_pons" ? replyTime(reply) : null;
+    if (time !== null) heardTime(id, sent, time);
+    return reply;
+  });
   const wait = waitMs(args);
   return wait === null ? answer : whileUp(id, answer, wait + 15_000);
 }
@@ -1728,6 +1747,11 @@ export const api = {
     await loadMachines();
     return done;
   },
+  /** Have General live on a machine. Only after a confirmDialog. */
+  machineGeneral: async (machine: string): Promise<void> => {
+    await call<unknown>("machine_general", { machine, confirm_human: true });
+    await loadMachines();
+  },
   /** Another machine's agents. */
   machineAgents: async (machine: string): Promise<AgentRun[]> =>
     (await callMachine<AgentRun[]>(machine, "machine_op", { machine, name: "agents", args: {} }))
@@ -1815,8 +1839,8 @@ export const api = {
   /** The owner's choice of approval mode (#144); "full" only after a confirmDialog. */
   chatMode: (repo: string, mode: ApprovalMode | "default") => request<ChatStatus>(repo, "chat_mode", { mode }),
   /** Stop the general chat's watches (L112): one (`id`), some repos, or all. */
-  generalUnwatch: (opts: { id?: number; repos?: string[]; all?: boolean }) =>
-    request<GeneralWatch[]>(GENERAL_CHAT, "general_unwatch", opts),
+  generalUnwatch: (repo: string, opts: { id?: number; repos?: string[]; all?: boolean }) =>
+    request<GeneralWatch[]>(repo, "general_unwatch", opts),
   /** A chat's decisions (L116): the open ones, with `all` the latest closed ones too. */
   decisions: (repo: string, all = false) => request<Decision[]>(repo, "chat_decisions", all ? { all: true } : {}),
   /** The person's answer, sent to the chat as their message (only on their click). */
@@ -1826,8 +1850,11 @@ export const api = {
   decisionDismiss: (repo: string, id: number) => request<Decision>(repo, "chat_decision_dismiss", { id }),
   chatApprovals: (repo: string, all = false) =>
     request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
-  /** What waits for the owner in every project (L119). Read only. */
-  generalWaiting: () => request<ProjectWaiting[]>(GENERAL_CHAT, "general_waiting"),
+  /** What waits for the owner in every project (L119), here or on another machine. Read only. */
+  generalWaiting: async (machine: string | null = null): Promise<ProjectWaiting[]> =>
+    machine
+      ? machineWaiting(machine, await request<unknown>(machineRepo(machine, GENERAL), "general_waiting"))
+      : request<ProjectWaiting[]>(GENERAL_CHAT, "general_waiting"),
   /** A person's answer to an approval (only on their click). `askedAt`: the `created_at` of the one they saw. */
   chatAnswer: (repo: string, id: number, allow: boolean, always = false, askedAt?: number) =>
     request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}), ...(askedAt ? { asked_at: askedAt } : {}) }),

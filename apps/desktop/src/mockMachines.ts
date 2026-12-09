@@ -4,16 +4,25 @@
 // `window.ponsMachineOffline("mini")` takes one away, and
 // `ponsMachineOffline("mini", false)` brings it back.
 //
+// General lives on the Mac mini (`&general=here`: on this computer;
+// `&general=own`: the others have an older Pons, so each has its own;
+// `&general=unsettled`). With `&waiting`, things wait there too. `&clock=-31`
+// puts its clock 31 minutes back.
+//
 // Each project there has its own small chat, so a mix-up with the project at
 // the same path here shows. Anything else is answered from the sample repo
 // when it only reads, and refused when it writes.
 
-import type { AgentRun, ChatEntry, Decision, LaneView, Machine } from "./api";
+import type { AgentRun, ChatApproval, ChatEntry, Decision, LaneView, Machine } from "./api";
+import { GENERAL } from "./machineRoute";
 
 type Mock = (command: string, args: Record<string, unknown>) => Promise<unknown>;
 type Obj = Record<string, unknown>;
 
-const on = typeof location !== "undefined" && new URLSearchParams(location.search).get("machines") === "two";
+const query = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
+const on = query.get("machines") === "two";
+const general = query.get("general") ?? "mini";
+const WORKSPACE = "/Users/you/.pons/general";
 const now = Math.floor(Date.now() / 1000);
 const DEMO = "/Users/you/code/demo";
 const ATLAS = "/Users/you/code/atlas";
@@ -36,6 +45,11 @@ const machines: Machine[] = !on ? [] : [
   { id: "nAir6CNTRL", name: "MacBook Air", this: false, online: true, state: "refused", error: null, version: "0.2.14", os: "macOS", last_seen: now, removed: true, repos: [] },
 ];
 
+for (const m of machines) {
+  m.one_general = m.this || (general !== "own" && m.state !== "excluded" && m.state !== "refused");
+  m.general_home = (general === "mini" && m.id === "nMini2CNTRL") || (general === "here" && m.this);
+}
+
 if (on) {
   (window as unknown as Obj).ponsMachineOffline = (name: string, offline = true) => {
     const m = machines.find((x) => x.name.toLowerCase().includes(name.toLowerCase()));
@@ -52,27 +66,43 @@ interface Chat {
   queue: { id: number; text: string; from: string; source: string; at: number; attachments?: unknown[] }[];
   files: Map<number, { name: string; mime: string; data: string }[]>;
   decisions: Decision[];
+  approvals: ChatApproval[];
   turn: number;
   running: number | null;
   model: string | null;
   waiters: Set<() => void>;
 }
 const chats = new Map<string, Chat>();
+const theirNow = () => Date.now() + Number(query.get("clock") ?? 0) * 60_000;
+
+/** One thing waits in demo there, and one in its General (`&waiting`). Their ids are also those of what waits here. */
+function waits(m: Machine, repo: string): ChatApproval[] {
+  if (!query.has("waiting") || m.id !== "nMini2CNTRL" || repo === ATLAS) return [];
+  const command = `deploy --from "${m.name}"`;
+  return [{
+    id: 1, category: "tool", tool: "Bash", input: { command }, summary: `run \`${command}\``, requester: "chat", lane: null,
+    created_at: theirNow() - 60_000, expires_at: theirNow() + (repo === GENERAL ? 12 : 6) * 60_000, status: "pending",
+  }];
+}
 
 function chatOf(m: Machine, repo: string): Chat {
   const key = `${m.id}\n${repo}`;
   let c = chats.get(key);
   if (!c) {
     c = {
-      entries: [], queue: [], files: new Map(), turn: 0, running: null, model: "claude-opus-5-5", waiters: new Set(),
-      decisions: repo !== DEMO ? [] : [{
-        id: 1, question: `Should the build on ${m.name} run every night?`, state: "open", created_at: Date.now() - 600_000,
-        options: [{ label: "Yes" }, { label: "No" }], recommended: "Yes",
+      approvals: waits(m, repo), entries: [], queue: [], files: new Map(), turn: 0, running: null, model: "claude-opus-5-5", waiters: new Set(),
+      decisions: repo === ATLAS ? [] : [{
+        id: 1, question: repo === GENERAL ? `Which project on ${m.name} is next?` : `Should the build on ${m.name} run every night?`, state: "open", created_at: Date.now() - 600_000,
+        options: repo === GENERAL ? [{ label: "demo" }, { label: "atlas" }] : [{ label: "Yes" }, { label: "No" }],
       } as Decision],
     };
     chats.set(key, c);
     push(m, repo, c, { kind: "user", text: "Which computer is this?", from: "human:you" });
     push(m, repo, c, { kind: "turn_start", turn: 1, messages: [1], session_id: "mini", resumed: true, model: c.model });
+    if (repo === GENERAL) {
+      push(m, repo, c, { kind: "tool_call", turn: 1, id: "g1", name: "mcp__pons__pons_log", input: { repo: ATLAS } });
+      push(m, repo, c, { kind: "tool_result", turn: 1, id: "g1", name: "mcp__pons__pons_log", text: "[]", is_error: false, truncated: false });
+    }
     push(m, repo, c, { kind: "assistant", turn: 1, text: `This is **${m.name}**, in \`${repo}\`.\n\n\`\`\`sh\nnpm test\n\`\`\`` });
     push(m, repo, c, { kind: "turn_end", turn: 1, exit_code: 0, stopped: false, error: null, duration_ms: 4000, usage: {}, model: c.model, result: null });
     c.turn = 1;
@@ -88,16 +118,17 @@ function push(m: Machine, repo: string, c: Chat, entry: Obj): number {
   const seq = c.entries.length + 1;
   c.entries.push({ ...entry, seq, ts: Date.now() } as unknown as ChatEntry);
   [...c.waiters].forEach((w) => w());
-  event(m, { type: "chat", event: "entry", repo, ts: Date.now() });
+  event(m, { type: "chat", event: "entry", repo: repo === GENERAL ? WORKSPACE : repo, entry: { kind: entry.kind }, ts: Date.now() });
   return seq;
 }
 
 function status(repo: string, c: Chat) {
   return {
-    repo, running: c.running !== null, turn: c.running, turn_started_at: c.running !== null ? Date.now() : null,
+    repo: repo === GENERAL ? WORKSPACE : repo, running: c.running !== null, turn: c.running, turn_started_at: c.running !== null ? Date.now() : null,
     queued: c.queue.length, queue: c.queue, session_id: "mini", model: c.model, effort: "medium", turns: c.turn, cost_usd: 0.04,
-    total_tokens: 12_000, last_seq: c.entries.length, approvals: [], shells: [], exit: null, approval_mode: "auto", approval_mode_chosen: null,
+    total_tokens: 12_000, last_seq: c.entries.length, approvals: c.approvals.filter((a) => a.status === "pending"), host_now: theirNow(), shells: [], exit: null, approval_mode: "auto", approval_mode_chosen: null,
     decisions: c.decisions.filter((d) => d.state === "open"), agent_started: true,
+    ...(repo === GENERAL ? { general: true, watches: [{ id: 1, repos: [{ name: "atlas", path: ATLAS }], instructions: "Tell me when it's done", by: "human:you", created_at: Date.now() }] } : {}),
   };
 }
 
@@ -189,7 +220,14 @@ async function chat(m: Machine, repo: string, method: string, p: Obj): Promise<u
       const sent = await chat(m, repo, "chat_send", { text: `Decision ${d.id}: ${d.question}\nMy answer: ${d.answer}` });
       return { ...(sent as Obj), decision: { ...d } };
     }
-    case "chat_approvals": return [];
+    case "chat_approvals": return c.approvals.filter((a) => a.status === "pending");
+    case "chat_answer": {
+      const a = c.approvals.find((x) => x.id === p.id && x.created_at === p.asked_at);
+      if (!a || a.status !== "pending") throw `approval ${String(p.id)} was already answered or expired`;
+      a.status = p.allow ? "allowed" : "denied";
+      event(m, { type: "chat", event: "status", repo: repo === GENERAL ? WORKSPACE : repo, ts: Date.now() });
+      return { ...a, answered_by: "human:you" };
+    }
     case "chat_mode": return st();
     case "chat_reset":
       push(m, repo, c, { kind: "notice", text: "started session 2 (session 1 is archived: `pons chat show 1`)" });
@@ -206,7 +244,7 @@ const lane = (repo: string, name: string): LaneView => ({
 
 const READS = new Set(["review", "log", "why", "account", "authority", "files", "checkpoints", "queue_list", "cost", "publish_status", "issue_list", "issue_show", "deploy"]);
 
-/** `machines`, `machine_pons`, `machine_op` and `machine_allow`. */
+/** `machines`, `machine_pons`, `machine_op`, `machine_allow` and `machine_general`. */
 export async function mockMachines(command: string, args: Obj, mock: Mock): Promise<unknown> {
   if (command === "machines") return machines.map((m) => ({ ...m, repos: m.repos.map((r) => ({ ...r })) }));
   const m = machines.find((x) => x.id === args.machine);
@@ -216,11 +254,19 @@ export async function mockMachines(command: string, args: Obj, mock: Mock): Prom
     m.state = "connected";
     return { machine: m.id, allowed: true, changed: true, note: null };
   }
+  if (command === "machine_general") {
+    for (const x of machines) x.general_home = x === m;
+    return { machine: m.id, name: m.name };
+  }
   if (!m.online || m.state !== "connected") throw `couldn't reach ${m.name}`;
   if (command === "machine_pons") {
     const repo = String(args.repo);
     const { method, params = {} } = args.request as { method: string; params?: Obj };
-    if (!m.repos.some((r) => r.path === repo)) throw `${repo} isn't a project on ${m.name}`;
+    if (method === "general_waiting") {
+      return [...m.repos.map((r) => ({ repo: r.path, name: r.name })), { repo: GENERAL, name: "General" }]
+        .map((r) => ({ ...r, host_now: theirNow(), approvals: chatOf(m, r.repo).approvals.filter((a) => a.status === "pending") }));
+    }
+    if (repo !== GENERAL && !m.repos.some((r) => r.path === repo)) throw `${repo} isn't a project on ${m.name}`;
     if (method.startsWith("chat_")) return chat(m, repo, method, params);
     if (method === "lanes") return repo === DEMO ? [lane(repo, "nightly")] : [];
     if (method === "exit_status") return null;

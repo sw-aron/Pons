@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { isRemote, machineRepo, OPS, parseRepo, repoFolder, routeCommand } from './machineRoute.ts';
+import { GENERAL, isGeneral, isRemote, machineRepo, OPS, parseRepo, repoFolder, routeCommand } from './machineRoute.ts';
 
 const PATH = '/Users/you/code/demo';
 const REF = machineRepo('nMini:1', PATH);
@@ -26,6 +26,26 @@ test('requests go to the machine with its own path', () => {
   const request = { method: 'chat_send', params: { text: 'hi' } };
   assert.deepEqual(routeCommand('pons', { repo: REF, request }),
     { machine: 'nMini:1', command: 'machine_pons', args: { machine: 'nMini:1', repo: PATH, request } });
+});
+
+const THERE = machineRepo('nMini:1', GENERAL);
+
+test('General on another computer is asked there, and only there', () => {
+  for (const repo of [GENERAL, THERE]) assert.ok(isGeneral(repo));
+  for (const repo of [PATH, REF, '/x/@general', machineRepo('n1', '/@general')]) assert.ok(!isGeneral(repo));
+  for (const method of ['chat_open', 'chat_log', 'chat_send', 'chat_stop', 'chat_unsend', 'chat_run', 'chat_answer', 'chat_decision_answer',
+    'chat_reset', 'chat_sessions', 'chat_attachment', 'chat_mode', 'general_unwatch', 'general_waiting']) {
+    const request = { method, params: {} };
+    assert.deepEqual(routeCommand('pons', { repo: THERE, request }),
+      { machine: 'nMini:1', command: 'machine_pons', args: { machine: 'nMini:1', repo: GENERAL, request } });
+    assert.equal(routeCommand('pons', { repo: GENERAL, request }), null);
+  }
+  // What the computer itself is asked doesn't name a project.
+  assert.deepEqual(routeCommand('agent_options', { repo: THERE }).args, { machine: 'nMini:1', name: 'agent_options', args: {} });
+  // It has no lanes.
+  for (const command of ['agent_start', 'agent_send', 'land_tested', 'test']) assert.throws(() => routeCommand(command, { repo: THERE, lane: 'x' }));
+  // Its files and terminal aren't here.
+  for (const command of ['open_in_terminal', 'reveal', 'chat_attachment_preview']) assert.throws(() => routeCommand(command, { repo: THERE, path: '/x' }));
 });
 
 // Every command the app has, as api.ts and previews.ts name them.

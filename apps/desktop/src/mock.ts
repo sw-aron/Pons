@@ -636,6 +636,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "machine_pons":
     case "machine_op":
     case "machine_allow":
+    case "machine_general":
       return mockMachines(command, args, mock);
     case "tour_state_get":
       return { version: pkg.version, state: readTours() };

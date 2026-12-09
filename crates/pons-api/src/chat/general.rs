@@ -93,6 +93,39 @@ pub fn resolve(path: &Path) -> Option<PathBuf> {
     ensure().ok()
 }
 
+/// When this machine's general chat was first used (unix milliseconds), by
+/// its first turn. None: it hasn't been.
+pub fn first_used() -> Result<Option<i64>, String> {
+    let dir = dir();
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let chat = chat_dir(&canonical(&dir));
+    let state = match std::fs::read_to_string(chat.join("chat.json")) {
+        Ok(text) => serde_json::from_str::<super::ChatState>(&text)
+            .map_err(|e| format!("reading the general chat: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("reading the general chat: {e}")),
+    };
+    if state.turns == 0 && state.queue.is_empty() && state.running.is_none() {
+        return Ok(None);
+    }
+    // Finished turns, oldest first, whatever session they were in.
+    let finished = std::fs::File::open(chat.join("turns.jsonl"))
+        .ok()
+        .and_then(|f| {
+            use std::io::BufRead as _;
+            std::io::BufReader::new(f).lines().next()?.ok()
+        })
+        .and_then(|line| serde_json::from_str::<Value>(&line).ok())
+        .and_then(|turn| turn["started_at"].as_i64())
+        .map(|secs| secs * 1000);
+    let at = finished
+        .or_else(|| state.running.as_ref().map(|t| t.started_at))
+        .or_else(|| state.queue.first().map(|m| m.at));
+    Ok(Some(at.unwrap_or(state.created_at * 1000)))
+}
+
 /// Registered repos with their lanes directories (created).
 fn repos() -> Vec<(pons_core::registry::RepoEntry, PathBuf, PathBuf)> {
     pons_core::registry::list()

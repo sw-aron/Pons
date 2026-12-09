@@ -6,12 +6,16 @@
 // back a queued message (Edit / Unsend, #183) are `chat_send`, `chat_stop`,
 // `chat_reset` and `chat_unsend` (also MCP tools). The transcript
 // and composer are the shared ChatPanel (lane agents use it too, #67).
-// The general chat (L112) is the same panel with `repo` = GENERAL_CHAT.
+// The general chat (L112) is the same panel with `repo` = GENERAL_CHAT, or
+// another computer's when it lives there (L117).
 
-import { useMemo, useState } from "react";
-import { api, errorText, GENERAL_CHAT, tokens, type ChatStatus } from "../api";
+import { useMemo, useState, type ReactNode } from "react";
+import { api, errorText, GENERAL_CHAT, machineUp, tokens, type ChatStatus, type Machine } from "../api";
 import type { Go } from "../App";
-import { repoPath } from "../machineRoute";
+import { dontGoBack, goBack, stayOnThis, useGeneral } from "../generalHome";
+import type { General } from "../generalHomeRules";
+import { isGeneral, repoPath } from "../machineRoute";
+import { MachineChip, useRepoEvents, useRepoMachine } from "../machines";
 import { confirmDialog, usePoll } from "../ui";
 import type { GeneralWatch } from "../api";
 import { TopBar } from "./LaneView";
@@ -20,10 +24,26 @@ import { GeneralSetup, SetupNotice } from "./GeneralSetup";
 import { ChatPanel, COST_NOTE, type ChatSource } from "./ChatPanel";
 
 /** The general chat's page (L112): no tabs, no lanes or landing of its own.
- * The setup page (L118) is in its place until this computer can run it. */
-export function GeneralChat({ go }: { go: Go }) {
+ * It's the one General, on whichever of the owner's computers it lives (L117),
+ * or `chat`: a certain computer's. */
+export function GeneralChat({ go, chat }: { go: Go; chat?: string }) {
+  const general = useGeneral();
+  // Not guessed before the computers are listed: it could be the wrong chat.
+  if (!general) return <TopBar title="General" />;
+  const repo = chat ?? general.repo;
+  return <GeneralPage key={repo} repo={repo} general={general} go={go} />;
+}
+
+function GeneralPage({ repo, general, go }: { repo: string; general: General<Machine>; go: Go }) {
+  const here = repo === GENERAL_CHAT;
+  // The one that General opens, not another computer's own.
+  const one = repo === general.repo;
+  const machine = useRepoMachine(repo);
   // Its workspace (for Open in Terminal) comes from the daemon.
-  const status = usePoll(() => api.chatStatus(GENERAL_CHAT).then(rememberGeneralChat), [], 5000);
+  const status = usePoll(() => api.chatStatus(repo).then((s) => (here ? rememberGeneralChat(s) : s)), [repo], 5000);
+  useRepoEvents(repo, () => void status.reload(), status.data?.repo);
+  // This computer's own, from before General lived elsewhere or while that was away.
+  const own = usePoll(() => (here ? Promise.resolve(null) : api.chatStatus(GENERAL_CHAT)), [], 0).data;
   const [error, setError] = useState<string | null>(null);
   const { view } = useGeneralSetup();
   const hold = useSetupHold();
@@ -33,12 +53,30 @@ export function GeneralChat({ go }: { go: Go }) {
       "Stop watching",
     ))) return;
     try {
-      await api.generalUnwatch({ id: w.id });
+      await api.generalUnwatch(repo, { id: w.id });
       setError(null);
       await status.reload();
     } catch (err) { setError(errorText(err)); }
   };
-  if (view === "setup") return <GeneralSetup />;
+  const bar = (
+    <>
+      <MachineChip machine={machine} what="General" />
+      {one ? (
+        machine && own && (own.turns > 0 || own.queued > 0) && (
+          <button type="button" className="link-btn faint small-text" title={`The chat this computer had of its own. General is on ${machine.name}.`}
+            onClick={() => go({ kind: "general", chat: GENERAL_CHAT })}>This computer's General</button>
+        )
+      ) : (
+        <>
+          {here && <span className="chip">This computer's</span>}
+          <button type="button" className="link-btn small-text" onClick={() => go({ kind: "general" })}>Back to General</button>
+        </>
+      )}
+    </>
+  );
+  const line = one ? <ForNowLine general={general} /> : null;
+  // This computer needs nothing to show a chat that runs on another.
+  if (here && view === "setup") return <GeneralSetup bar={bar} line={line} />;
   return (
     <>
       <TopBar title="General" tip={status.data?.repo ?? "A chat not tied to a project"}>
@@ -49,22 +87,48 @@ export function GeneralChat({ go }: { go: Go }) {
             <button className="btn ghost small" onClick={() => void stop(w)}>Stop</button>
           </span>
         ))}
+        {bar}
       </TopBar>
+      {line}
       <div className="content general-content">
-        {view === "notice" && <SetupNotice />}
+        {here && view === "notice" && <SetupNotice />}
         <div className="general-chat">
-          {!hold && <ChatTab repo={GENERAL_CHAT} go={go} cwd={status.data?.repo ?? null} />}
+          {!(here && hold) && (
+            <ChatTab repo={repo} go={go} cwd={status.data?.repo ?? null}
+              whileAway={one && machine && (
+                <button type="button" className="btn small general-for-now" onClick={() => stayOnThis(machine.id)}>
+                  Use this computer's General for now
+                </button>
+              )} />
+          )}
         </div>
       </div>
     </>
   );
 }
 
-export function ChatTab({ repo, go, cwd = repoPath(repo) }: { repo: string; go: Go; cwd?: string | null }) {
-  const general = repo === GENERAL_CHAT;
+/** While it's this computer's General for now, and how to go back. */
+function ForNowLine({ general: { home, forNow } }: { general: General<Machine> }) {
+  if (!home || !forNow) return null;
+  const up = machineUp(home);
+  return (
+    <div className="machine-away bar faint small-text" role="status">
+      <span className="grow">
+        {up ? `${home.name} is back. This is this computer's General.`
+          : `This is this computer's General while ${home.name} is offline.${forNow.back ? " It goes back by itself." : ""}`}
+      </span>
+      {up ? <button type="button" className="btn small" onClick={() => goBack("now")}>Go back</button>
+        : forNow.back ? <button type="button" className="btn ghost small" onClick={dontGoBack}>Stay here</button>
+          : <button type="button" className="btn ghost small" onClick={() => goBack("once it's up")}>Go back when it's online</button>}
+    </div>
+  );
+}
+
+export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: string; go: Go; cwd?: string | null; whileAway?: ReactNode }) {
+  const general = isGeneral(repo);
   const [generation, setGeneration] = useState(0);
   const remember = <T extends { status: ChatStatus }>(reply: T): T => {
-    if (general) rememberGeneralChat(reply.status);
+    if (repo === GENERAL_CHAT) rememberGeneralChat(reply.status);
     return reply;
   };
   const source = useMemo<ChatSource>(() => ({
@@ -92,6 +156,7 @@ export function ChatTab({ repo, go, cwd = repoPath(repo) }: { repo: string; go: 
       noun="the chat"
       kind="main"
       historyHint="`pons chat log` has the rest."
+      whileAway={whileAway}
       header={({ status, setError, clear }) => {
         const reset = async () => {
           if (!(await confirmDialog(

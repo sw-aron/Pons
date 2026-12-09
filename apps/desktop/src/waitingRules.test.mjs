@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { approvalDetail, decisionsCount, literal, matchesApproval, timeLeft, waitingItems as itemsAt } from './waitingRules.ts';
+import { approvalDetail, decisionsCount, literal, machineWaiting, matchesApproval, timeLeft, waitingItems as itemsAt } from './waitingRules.ts';
 
-const waitingItems = (projects, labels, answered) => itemsAt(projects, labels, answered, 0);
+const waitingItems = (projects, labels, answered) => itemsAt(projects, labels, answered, (_repo, at) => at);
 
 const approval = (id, more = {}) => ({
   id, category: 'tool', tool: 'Bash', input: {}, summary: '', requester: 'chat', lane: null,
@@ -26,6 +26,42 @@ test('the same id in two projects, or asked again, is never the same approval', 
   assert.equal(waitingItems([{ repo: '/a', name: 'a', approvals: [approval(1, { status: 'expired' })] }], new Map(), new Set()).length, 0);
 });
 
+test('what waits on another computer is kept apart from what waits here', () => {
+  const said = [
+    { repo: '/a', name: 'a', approvals: [approval(1)] },
+    { repo: '@general', name: 'General', approvals: [approval(1)] },
+    { repo: '/gone', name: 'gone', approvals: [], error: 'its folder is missing' },
+  ];
+  const there = machineWaiting('nMini', said);
+  assert.deepEqual(there.map((p) => p.repo), ['@machine:nMini:/a', '@machine:nMini:@general', '@machine:nMini:/gone']);
+  assert.equal(there[2].error, 'its folder is missing');
+  const items = waitingItems([...said, ...there.map((p) => ({ ...p, machine: 'Mac mini' }))], new Map(), new Set());
+  assert.equal(new Set(items.map((i) => i.key)).size, 4);
+  assert.deepEqual(items.filter((i) => i.machine).map((i) => i.repo).sort(), ['@machine:nMini:/a', '@machine:nMini:@general']);
+  // Answering it there leaves the same one here.
+  const key = items.find((i) => i.repo === '@machine:nMini:/a').key;
+  const left = waitingItems([...said, ...there], new Map(), new Set([key]));
+  assert.deepEqual(left.map((i) => i.repo).sort(), ['/a', '@general', '@machine:nMini:@general']);
+});
+
+test('the soonest comes first by how long each has, whatever the clocks say', () => {
+  const left = { '/here': 8, '@machine:nFast:/a': 5, '@machine:nSlow:/a': 12, '@machine:nOld:/a': Infinity, '@machine:nOld:/b': Infinity, '@machine:nFast:/gone': 0 };
+  const projects = Object.keys(left).reverse().map((repo) => ({ repo, name: 'a', approvals: [approval(1, { expires_at: repo.includes('nFast') ? 9e12 : 2000 })] }));
+  const items = itemsAt(projects, new Map(), new Set(), (repo) => left[repo]);
+  assert.deepEqual(items.map((i) => i.repo), Object.keys(left).slice(0, 5).sort((a, b) => left[a] - left[b] || (a < b ? -1 : 1)));
+  // The approval is as it was said: when it was asked goes with the answer.
+  assert.deepEqual(items.map((i) => i.approval.created_at), [1000, 1000, 1000, 1000, 1000]);
+});
+
+test('an answer that makes no sense is not shown', () => {
+  for (const bad of [null, undefined, 'x', {}, [null], [7], [{}], [{ repo: '', name: 'a', approvals: [] }], [{ repo: '/a', name: 'a' }],
+    [{ repo: '/a', approvals: [] }], [{ repo: '@machine:nOther:/a', name: 'a', approvals: [approval(1)] }]]) {
+    assert.deepEqual(machineWaiting('nMini', bad), [], JSON.stringify(bad));
+  }
+  const some = machineWaiting('nMini', [{ repo: '/a', name: 'a', error: 7, approvals: [approval(1), null, {}, approval('2'), approval(3, { summary: null })] }]);
+  assert.deepEqual(some, [{ repo: '@machine:nMini:/a', name: 'a', approvals: [approval(1)] }]);
+});
+
 test('the Decisions count covers everything, and says what blocks work', () => {
   assert.equal(decisionsCount(0, 0), null);
   assert.equal(decisionsCount(0, 3), '3');
@@ -34,7 +70,8 @@ test('the Decisions count covers everything, and says what blocks work', () => {
 });
 
 test('the time left shows in the last ten minutes', () => {
-  const at = (ms) => timeLeft(ms, 0);
+  const at = timeLeft;
+  assert.equal(at(Infinity), null);
   assert.equal(at(10 * 60_000 + 1), null);
   assert.equal(at(10 * 60_000), '10 min left');
   assert.equal(at(61_000), '2 min left');
@@ -80,5 +117,5 @@ test('stale transcript rows cannot borrow a new request timestamp, and expired l
   assert.equal(matchesApproval(e, { ...a, created_at: e.ts + 1 }), false);
   assert.equal(matchesApproval(e, { ...a, input: { command: 'another command' } }), false);
   assert.equal(matchesApproval(e, { ...a, status: 'allowed' }), false);
-  assert.deepEqual(itemsAt([{ repo: '/a', name: 'a', approvals: [a] }], new Map(), new Set(), a.expires_at), []);
+  assert.deepEqual(itemsAt([{ repo: '/a', name: 'a', approvals: [a] }], new Map(), new Set(), () => 0), []);
 });

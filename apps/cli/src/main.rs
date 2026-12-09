@@ -556,6 +556,12 @@ enum MachinesCommand {
         /// Its name or id (see `pons machines`).
         machine: String,
     },
+    /// Choose the machine the General chat lives on; the others open the same
+    /// one. Each keeps the history it has. Owner only.
+    General {
+        /// Its name or id (see `pons machines`).
+        machine: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4113,6 +4119,13 @@ fn run_machines(command: Option<MachinesCommand>, out: &Output) -> Result<()> {
                 None => format!("{machine} may connect again"),
             })
         }
+        Some(MachinesCommand::General { machine }) => {
+            let done = machines::general::choose(&machine).map_err(|e| anyhow!(e))?;
+            out.print(&done, || {
+                let name = done["name"].as_str().unwrap_or(&machine);
+                format!("General lives on {name}")
+            })
+        }
     }
 }
 
@@ -4130,7 +4143,12 @@ fn render_machines(list: &[pons_api::machines::Machine]) -> String {
             (_, State::Refused, _) => "doesn't let this machine in".to_owned(),
             (_, State::Excluded, _) => "shared, so kept apart".to_owned(),
         };
-        lines.push(format!("{:<24} {state}", m.name));
+        let general = if m.general_home {
+            ", General lives here"
+        } else {
+            ""
+        };
+        lines.push(format!("{:<24} {state}{general}", m.name));
         if let Some(e) = &m.error {
             lines.push(format!("  {e}"));
         }
@@ -8042,6 +8060,8 @@ mod tests {
             ("machines list", "pons_machines"),
             // Owner only: an agent mustn't let a machine in.
             ("machines allow", ""),
+            // Owner only too.
+            ("machines general", ""),
             ("device rm", "pons_device_remove"),
             ("device rename", "pons_device_rename"),
             ("device label", "pons_device_label"),

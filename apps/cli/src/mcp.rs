@@ -4299,7 +4299,8 @@ memory, tools, owner labels), the latest check run, routing rules per repo. Read
 
     #[tool(
         description = "The owner's machines: this one and the other computers on their Tailscale account running Pons, \
-with state (connected, connecting, offline, refused, excluded), version and projects. Read only: nothing can be sent to \
+with state (connected, connecting, offline, refused, excluded), version, projects and which one General lives on \
+(general_home). Read only: nothing can be sent to \
 another machine from here."
     )]
     async fn pons_machines(

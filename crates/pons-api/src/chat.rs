@@ -503,6 +503,10 @@ pub struct ChatStatus {
     /// Approvals waiting for a person's answer.
     #[serde(default)]
     pub approvals: Vec<approvals::Approval>,
+    /// This machine's time (unix milliseconds), with `approvals`: they expire
+    /// by it, and whoever shows them may have another (L117).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_now: Option<i64>,
     /// Whether the agent has run in the current session (#128): false for a
     /// session that was only opened (`chat_open`), until its first message
     /// starts Claude Code.
@@ -815,6 +819,7 @@ fn update<T>(
 }
 
 fn status_of(state: &ChatState) -> ChatStatus {
+    let approvals = approvals::pending(state);
     ChatStatus {
         repo: state.repo.clone(),
         running: state.running.is_some(),
@@ -841,7 +846,8 @@ fn status_of(state: &ChatState) -> ChatStatus {
             .filter(|p| p.closing.is_none())
             .map(|p| p.tasks.clone())
             .unwrap_or_default(),
-        approvals: approvals::pending(state),
+        host_now: (!approvals.is_empty()).then(now_ms),
+        approvals,
         agent_started: state.session_started || state.running.is_some(),
         exit: crate::exit::status(Path::new(&state.repo)),
         shells: shell::running(&chat_dir(Path::new(&state.repo))),
