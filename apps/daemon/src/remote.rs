@@ -25,6 +25,8 @@
 //! - `GET /v1/events`: Server-Sent Events, one `data:` line per event.
 //! - `POST /v1/github/webhook`: GitHub App deliveries (#135), authenticated
 //!   by their `X-Hub-Signature-256` instead of a device token.
+//! - `/v1/peers/*`: the owner's other machines asking to be let in (L117);
+//!   see `crate::peers`.
 //! - `GET /v1/whoami`: the calling token, principal, role and scope.
 //! - `/v1/git/<repo name>/...`: git's smart HTTP protocol for a registered
 //!   repo (clone and fetch need read; push needs approve, since it moves
@@ -356,10 +358,14 @@ async fn accept_loop(remote: Arc<Remote>, listener: TcpListener, tailnet_only: b
             continue;
         }
         let remote = remote.clone();
+        let conn = Conn {
+            peer: peer.ip(),
+            local: stream.local_addr().ok().map(|a| a.ip()),
+        };
         tokio::spawn(async move {
             let service = service_fn(move |req| {
                 let remote = remote.clone();
-                async move { Ok::<_, Infallible>(remote.route(peer, req).await) }
+                async move { Ok::<_, Infallible>(remote.route(conn, req).await) }
             });
             if let Err(e) = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
@@ -369,6 +375,13 @@ async fn accept_loop(remote: Arc<Remote>, listener: TcpListener, tailnet_only: b
             }
         });
     }
+}
+
+/// A connection: both ends' addresses, from the socket.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Conn {
+    pub peer: IpAddr,
+    pub local: Option<IpAddr>,
 }
 
 fn full(status: StatusCode, content_type: &str, body: impl Into<Bytes>) -> HttpResponse {
@@ -435,6 +448,8 @@ fn cgi_response(out: &[u8]) -> HttpResponse {
 #[derive(Debug, PartialEq)]
 enum Denied {
     Unauthorized(String),
+    /// One of the owner's machines (L117) that may not come in.
+    Forbidden(String),
     TooMany,
 }
 
@@ -451,17 +466,18 @@ impl Caller {
         format!("human:{}", self.principal.actor_name())
     }
 
-    /// Keep `agent:` claims (a dashboard relaying an agent's work); anything
-    /// else is this caller, whatever the client says.
+    /// Keep `agent:` claims from existing dashboard clients relaying work.
+    /// Peer tokens always identify the machine's owner, even if their
+    /// request claims to be an agent.
     fn human_unless_agent(&self, actor: &mut String) {
-        if !actor.starts_with("agent:") {
+        if self.token.is_peer() || !actor.starts_with("agent:") {
             *actor = self.human();
         }
     }
 }
 
 impl Remote {
-    async fn route(&self, peer: SocketAddr, req: HttpRequest) -> HttpResponse {
+    async fn route(&self, conn: Conn, req: HttpRequest) -> HttpResponse {
         let method = req.method().clone();
         let path = req.uri().path().to_owned();
         if method == Method::GET && path == "/v1/health" {
@@ -476,10 +492,10 @@ impl Remote {
             let forwarded = ["cf-connecting-ip", "x-forwarded-for", "forwarded"]
                 .iter()
                 .any(|h| req.headers().contains_key(*h));
-            if !pons_core::devices::device_peer_allowed(peer.ip(), forwarded) {
+            if !pons_core::devices::device_peer_allowed(conn.peer, forwarded) {
                 log(&format!(
                     "remote: refused {} on {path}: devices are reached only over the tailnet",
-                    peer.ip()
+                    conn.peer
                 ));
                 return error(
                     StatusCode::FORBIDDEN,
@@ -488,7 +504,10 @@ impl Remote {
             }
         }
         if method == Method::POST && path == "/v1/devices/join" {
-            return self.device_join(peer.ip(), req).await;
+            return self.device_join(conn.peer, req).await;
+        }
+        if path.starts_with("/v1/peers/") {
+            return self.peers(conn, method, &path, req.headers()).await;
         }
         // GitHub can't send a device token: deliveries are authenticated by
         // their HMAC signature instead (see `github::webhook`).
@@ -503,7 +522,7 @@ impl Remote {
             let (status, value) = crate::github::webhook(&headers, body).await;
             return json_response(status, &value);
         }
-        let caller = match self.authenticate(peer.ip(), req.headers()).await {
+        let caller = match self.authenticate(conn, req.headers()).await {
             Ok(caller) => caller,
             Err(Denied::TooMany) => {
                 return error(
@@ -512,6 +531,7 @@ impl Remote {
                 );
             }
             Err(Denied::Unauthorized(why)) => return error(StatusCode::UNAUTHORIZED, &why),
+            Err(Denied::Forbidden(why)) => return error(StatusCode::FORBIDDEN, &why),
         };
         // A paired host's token runs checks here (and tells this device
         // when its trunk goes red, #166) and does nothing else; the device
@@ -524,6 +544,14 @@ impl Remote {
                 } else {
                     "only a host that paired this device may use it (pons device join)"
                 },
+            );
+        }
+        // The owner's machines (L117) use each other like the app does, which
+        // doesn't include pushing to trunk with git.
+        if caller.token.is_peer() && path.starts_with("/v1/git/") {
+            return error(
+                StatusCode::FORBIDDEN,
+                "your machines don't use git directly",
             );
         }
         if path.starts_with("/v1/device/") {
@@ -545,7 +573,10 @@ impl Remote {
                 Err(response) => response,
             },
             (Method::GET, "/v1/events") => match authorize(&caller, None, Action::Read) {
-                Ok(_) => events_stream(),
+                Ok(_) => events_stream(caller.token.is_peer().then(|| {
+                    let from = crate::peers::source(conn, req.headers());
+                    (caller.token.clone(), from)
+                })),
                 Err(response) => response,
             },
             (Method::POST, "/v1/rpc") => match read_json::<Envelope>(req).await {
@@ -567,23 +598,70 @@ impl Remote {
         }
     }
 
+    /// `/v1/peers/*`: one of the owner's machines, known by its tailnet
+    /// address (L117).
+    async fn peers(
+        &self,
+        conn: Conn,
+        method: Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> HttpResponse {
+        let client = conn.peer.to_string();
+        if self.too_many_failures(&client) {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed authentications; try again in a minute",
+            );
+        }
+        if self.access.is_some() {
+            return error(
+                StatusCode::FORBIDDEN,
+                "this machine only lets people in through Cloudflare Access",
+            );
+        }
+        let reply = match (method, path) {
+            (Method::POST, "/v1/peers/enroll") => crate::peers::enroll(conn, headers).await,
+            (Method::GET, "/v1/peers/exclusions") => crate::peers::exclusions(conn, headers).await,
+            _ => return error(StatusCode::NOT_FOUND, "no such endpoint"),
+        };
+        match reply {
+            Ok(value) => json_response(StatusCode::OK, &value),
+            Err(why) => {
+                self.count_failure(&client);
+                log(&format!("machines: refused {client} on {path}: {why}"));
+                error(StatusCode::FORBIDDEN, &why)
+            }
+        }
+    }
+
+    /// Whether a client failed to authenticate too often lately.
+    fn too_many_failures(&self, client: &str) -> bool {
+        let mut failures = self.failures.lock().expect("rate limiter poisoned");
+        let now = Instant::now();
+        failures.retain(|_, (start, _)| now.duration_since(*start) < FAILURE_WINDOW);
+        failures
+            .get(client)
+            .is_some_and(|(_, n)| *n >= MAX_FAILURES)
+    }
+
+    fn count_failure(&self, client: &str) {
+        let mut failures = self.failures.lock().expect("rate limiter poisoned");
+        failures
+            .entry(client.to_owned())
+            .or_insert((Instant::now(), 0))
+            .1 += 1;
+    }
+
     /// `POST /v1/devices/join`: a new device presents a one-time join code
     /// the owner made here (as the bearer) with its URL and token.
     async fn device_join(&self, ip: IpAddr, req: HttpRequest) -> HttpResponse {
         let client = ip.to_string();
-        {
-            let mut failures = self.failures.lock().expect("rate limiter poisoned");
-            let now = Instant::now();
-            failures.retain(|_, (start, _)| now.duration_since(*start) < FAILURE_WINDOW);
-            if failures
-                .get(&client)
-                .is_some_and(|(_, n)| *n >= MAX_FAILURES)
-            {
-                return error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many failed authentications; try again in a minute",
-                );
-            }
+        if self.too_many_failures(&client) {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed authentications; try again in a minute",
+            );
         }
         let join_token = req
             .headers()
@@ -608,11 +686,7 @@ impl Remote {
                 json_response(StatusCode::OK, &value)
             }
             Err(why) => {
-                let mut failures = self.failures.lock().expect("rate limiter poisoned");
-                failures
-                    .entry(client.clone())
-                    .or_insert((Instant::now(), 0))
-                    .1 += 1;
+                self.count_failure(&client);
                 log(&format!("devices: refused a join from {client}: {why}"));
                 error(StatusCode::FORBIDDEN, &why)
             }
@@ -748,35 +822,24 @@ impl Remote {
 
     /// Check the Cloudflare Access assertion (when configured) and the
     /// bearer token, counting failures per client.
-    async fn authenticate(&self, ip: IpAddr, headers: &HeaderMap) -> Result<Caller, Denied> {
+    async fn authenticate(&self, conn: Conn, headers: &HeaderMap) -> Result<Caller, Denied> {
         // Behind Cloudflare every request comes from cloudflared on
         // localhost, so key on the client address Cloudflare reports.
         let client = headers
             .get("cf-connecting-ip")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
-            .unwrap_or_else(|| ip.to_string());
-        {
-            let mut failures = self.failures.lock().expect("rate limiter poisoned");
-            let now = Instant::now();
-            failures.retain(|_, (start, _)| now.duration_since(*start) < FAILURE_WINDOW);
-            if failures
-                .get(&client)
-                .is_some_and(|(_, n)| *n >= MAX_FAILURES)
-            {
-                return Err(Denied::TooMany);
-            }
+            .unwrap_or_else(|| conn.peer.to_string());
+        if self.too_many_failures(&client) {
+            return Err(Denied::TooMany);
         }
-        let result = self.check_credentials(headers).await;
+        let result = self.check_credentials(conn, headers).await;
         if let Ok(caller) = &result {
             self.note_seen(&caller.token.id, &client);
         }
-        if result.is_err() {
-            let mut failures = self.failures.lock().expect("rate limiter poisoned");
-            let entry = failures
-                .entry(client.clone())
-                .or_insert((Instant::now(), 0));
-            entry.1 += 1;
+        // A machine with a good token isn't guessing at one.
+        if matches!(result, Err(Denied::Unauthorized(_))) {
+            self.count_failure(&client);
             log(&format!("remote: refused {client}: authentication failed"));
         }
         result
@@ -808,7 +871,7 @@ impl Remote {
         });
     }
 
-    async fn check_credentials(&self, headers: &HeaderMap) -> Result<Caller, Denied> {
+    async fn check_credentials(&self, conn: Conn, headers: &HeaderMap) -> Result<Caller, Denied> {
         let mut email = None;
         if let Some(access) = &self.access {
             let assertion = headers
@@ -838,6 +901,18 @@ impl Remote {
         let token = pons_core::remote::find_token(&tokens, presented)
             .cloned()
             .ok_or_else(|| Denied::Unauthorized("invalid or revoked token".into()))?;
+        // A machine's token (L117) is good only from that machine, for as
+        // long as it's the owner's and may come in.
+        if token.is_peer() {
+            let from = crate::peers::source(conn, headers);
+            match crate::peers::check(&token, from).await {
+                Ok(()) => {}
+                Err(crate::peers::No::NotThatMachine) => {
+                    return Err(Denied::Unauthorized("invalid or revoked token".into()));
+                }
+                Err(crate::peers::No::Refused(why)) => return Err(Denied::Forbidden(why)),
+            }
+        }
         let principal = match email {
             Some(email) => Principal::Email(email),
             None => Principal::Token(token.name.clone()),
@@ -846,6 +921,9 @@ impl Remote {
     }
 
     async fn rpc(&self, caller: &Caller, mut envelope: Envelope) -> HttpResponse {
+        if let Err(why) = pons_core::peers::refuse_remote_repo(&envelope.repo) {
+            return error(StatusCode::BAD_REQUEST, &why);
+        }
         if matches!(envelope.request, Request::Init { .. }) {
             return error(StatusCode::FORBIDDEN, "init runs only on the host");
         }
@@ -1593,6 +1671,8 @@ async fn read_json<T: serde::de::DeserializeOwned>(req: HttpRequest) -> Result<T
 /// (`pons repos list`), not any path on disk.
 #[allow(clippy::result_large_err)]
 fn registered(path: &Path) -> Result<PathBuf, HttpResponse> {
+    pons_core::peers::refuse_remote_repo(path)
+        .map_err(|why| error(StatusCode::BAD_REQUEST, &why))?;
     let not_found = || {
         error(
             StatusCode::FORBIDDEN,
@@ -2388,12 +2468,19 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
 }
 
 /// `GET /v1/events`: each daemon event as an SSE `data:` line, with a
-/// comment every 15 seconds so proxies keep the connection open.
-fn events_stream() -> HttpResponse {
+/// comment every 15 seconds so proxies keep the connection open. One of the
+/// owner's machines (`peer`: its token and where it's connected from) is
+/// checked again before each event and each comment, which then come more
+/// often: the stream ends when it may not come in any more.
+fn events_stream(
+    peer: Option<(TokenRecord, Result<crate::peers::Source, String>)>,
+) -> HttpResponse {
     let rx = events::subscribe();
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    let every = Duration::from_secs(if peer.is_some() { 5 } else { 15 });
+    let mut heartbeat = tokio::time::interval(every);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let stream = futures::stream::unfold((rx, heartbeat), |(mut rx, mut heartbeat)| async move {
+    let start = (rx, heartbeat, peer);
+    let stream = futures::stream::unfold(start, |(mut rx, mut heartbeat, peer)| async move {
         let text = tokio::select! {
             event = rx.recv() => match event {
                 Ok(event) => format!("data: {event}\n\n"),
@@ -2402,9 +2489,14 @@ fn events_stream() -> HttpResponse {
             },
             _ = heartbeat.tick() => ": keep-alive\n\n".to_owned(),
         };
+        if let Some((token, from)) = &peer
+            && !crate::peers::still_in(token, from).await
+        {
+            return None;
+        }
         Some((
             Ok::<_, Infallible>(Frame::data(Bytes::from(text))),
-            (rx, heartbeat),
+            (rx, heartbeat, peer),
         ))
     });
     hyper::Response::builder()
@@ -2418,6 +2510,32 @@ fn events_stream() -> HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_actions_keep_the_authenticated_machine_as_the_actor() {
+        let mut caller = Caller {
+            token: TokenRecord {
+                id: "1".into(),
+                name: "macbook".into(),
+                scope: pons_core::remote::Scope::Admin,
+                hash: String::new(),
+                created_at: 0,
+                purpose: Some(pons_core::remote::PURPOSE_PEER.into()),
+                node: Some("nBook".into()),
+            },
+            principal: Principal::Token("macbook".into()),
+        };
+        for claimed in ["agent:someone-else", "human:someone-else", ""] {
+            let mut actor = claimed.to_owned();
+            caller.human_unless_agent(&mut actor);
+            assert_eq!(actor, "human:macbook");
+        }
+        // Ordinary phone/cloud tokens retain their existing relay behavior.
+        caller.token.purpose = None;
+        let mut actor = "agent:relay".to_owned();
+        caller.human_unless_agent(&mut actor);
+        assert_eq!(actor, "agent:relay");
+    }
 
     #[test]
     fn git_services() {

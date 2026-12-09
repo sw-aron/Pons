@@ -6,6 +6,7 @@
 import { useSyncExternalStore } from "react";
 import { api, type GitAccountList, type RepoAccount } from "./api";
 import type { MenuItem, MenuSource } from "./contextMenu";
+import { isRemote } from "./machineRoute";
 import { confirmDialog } from "./ui";
 
 // ---------- collapsed projects and tasks ----------
@@ -85,8 +86,10 @@ export function repoMenu(o: {
   deploy?: () => void;
 }): MenuItem[] {
   const everything = allCollapsed(o.state, o.repos);
+  // Another computer's files and its list of projects aren't reached from here.
+  const here = !isRemote(o.repo);
   return [
-    { label: "Show in Finder", onSelect: () => void api.reveal(o.repo), title: o.repo },
+    ...(here ? [{ label: "Show in Finder", onSelect: () => void api.reveal(o.repo, o.repo), title: o.repo }] : []),
     { label: "New lane", onSelect: o.newLane },
     ...(o.queueExit ? [{ label: "Queue exit…", onSelect: o.queueExit, title: "When running agents are done: finish (land, docs, push, deploy) or pause (handoff, save lanes)" }] : []),
     ...(o.gitAccount ? [{ label: "Git account", submenu: o.gitAccount, title: "Which account commits, pushes and opens pull requests here" }] : []),
@@ -95,12 +98,12 @@ export function repoMenu(o: {
     everything
       ? { label: "Expand all projects", onSelect: () => collapse.none(o.repos) }
       : { label: "Collapse all projects", onSelect: () => collapse.all(o.repos) },
-    "divider",
-    { label: "Remove from list…", onSelect: o.forget },
+    ...(here ? ["divider" as const, { label: "Remove from list…", onSelect: o.forget }] : []),
   ];
 }
 
 export function laneMenu(o: {
+  repo: string;
   path: string;
   /** Omitted when the lane is already open. */
   open?: () => void;
@@ -109,8 +112,8 @@ export function laneMenu(o: {
 }): MenuItem[] {
   return [
     ...(o.open ? [{ label: "Open", onSelect: o.open }] : []),
-    { label: "Show in Finder", onSelect: () => void api.reveal(o.path), title: o.path },
-    "divider",
+    ...(isRemote(o.repo) ? [] : [{ label: "Show in Finder", onSelect: () => void api.reveal(o.repo, o.path), title: o.path }]),
+    ...(o.open || !isRemote(o.repo) ? ["divider" as const] : []),
     { label: "Remove lane…", onSelect: o.remove },
   ];
 }

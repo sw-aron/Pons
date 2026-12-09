@@ -600,6 +600,11 @@ pub fn device_rename(name: &str, new_name: &str) -> Result<Device, String> {
 }
 
 pub fn device_label(name: &str, add: &[String], remove: &[String]) -> Result<Device, String> {
+    // `shared` keeps a machine out of all the others (L117), so a run mustn't
+    // be able to take it off.
+    if pons_core::peers::is_shared(add) || pons_core::peers::is_shared(remove) {
+        crate::chat::approvals::refuse_owner_only_in_runs("which machines are shared")?;
+    }
     devices::label_device(name, add, remove).map_err(err)
 }
 

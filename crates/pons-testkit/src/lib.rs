@@ -10,6 +10,9 @@
 //! - `HOME` points at an isolated home (with a git identity) unless the test
 //!   set one, and `PONS_HOME` at a scratch one unless the test set one (on
 //!   Windows also `USERPROFILE`, `PONS_SOCKET` and `PONS_GH`);
+//! - `PONS_TAILSCALE_CLI` names one that isn't there unless the test set it,
+//!   so no `ponsd` under test finds the developer's tailnet and joins it
+//!   (L117);
 //! - `PONS_AGENT_DETECT=off` unless the test set it (opt in by setting it);
 //! - `PONS_TEST_FORBID_REAL_AGENTS=1`, which makes Pons itself refuse to
 //!   start an agent CLI that isn't under the temp dir (see
@@ -118,6 +121,11 @@ pub fn pons_home() -> PathBuf {
     dir
 }
 
+/// A Tailscale CLI that doesn't exist.
+fn no_tailscale() -> PathBuf {
+    base().join("no-tailscale")
+}
+
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -214,6 +222,9 @@ pub fn isolate(cmd: &mut Command) -> &mut Command {
     if explicit(cmd, "PONS_HOME").is_none() && !process_isolated() {
         cmd.env("PONS_HOME", pons_home());
     }
+    if explicit(cmd, "PONS_TAILSCALE_CLI").is_none() && !process_isolated() {
+        cmd.env("PONS_TAILSCALE_CLI", no_tailscale());
+    }
     if explicit(cmd, "PONS_AGENT_DETECT").is_none() && !process_isolated() {
         cmd.env("PONS_AGENT_DETECT", "off");
     }
@@ -251,6 +262,7 @@ pub unsafe fn isolate_process() {
         }
         std::env::set_var("PONS_HOME", pons_home());
         std::env::set_var("PONS_AGENT_DETECT", "off");
+        std::env::set_var("PONS_TAILSCALE_CLI", no_tailscale());
         std::env::set_var(FORBID_ENV, "1");
         std::env::set_var(PROCESS_MARK, "1");
     }

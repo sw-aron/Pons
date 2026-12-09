@@ -149,6 +149,15 @@ a { color: var(--acc-text); text-decoration: none; }
 .general-label { display: flex; flex-direction: column; }
 .general-label > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .general-status { font-size: 11px; font-weight: 400; line-height: 1.35; color: var(--text-3); }
+/* A project on another computer (L117): its name, and dimmed while that's offline. */
+.side-item .machine-label { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; line-height: 16px; }
+.repo-group.away > * { opacity: 0.7; }
+/* What was running there is old news. */
+.repo-group.away .dot { background: var(--text-3); animation: none; }
+.repo-group.away .task-status { display: none; }
+.machine-away { display: flex; align-items: center; gap: 7px; padding: 4px 2px; }
+.machine-away.bar { padding: 6px 16px; border-bottom: 1px solid var(--border); }
+button.attachment-chip:disabled, .attachment-ref:disabled { cursor: default; text-decoration: none; }
 .repo-group.dragging { opacity: 0.45; }
 .repo-group.drop-before::before, .repo-group.drop-after::after {
   content: ""; position: absolute; left: 6px; right: 6px; height: 2px; border-radius: 1px; background: var(--acc); pointer-events: none;

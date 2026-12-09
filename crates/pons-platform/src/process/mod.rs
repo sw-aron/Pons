@@ -66,6 +66,14 @@ pub fn kill(pid: u32) -> io::Result<()> {
     imp::kill(pid)
 }
 
+/// Keep a command-line program from opening a window of its own when the app
+/// runs it, which it does on Windows.
+pub fn no_window(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    windows::no_window(command);
+    command
+}
+
 /// Start a command in the background, in its own process group: it carries
 /// on when this process ends, and Ctrl-C here doesn't reach it.
 pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {

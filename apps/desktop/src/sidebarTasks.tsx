@@ -180,7 +180,7 @@ export function LaneRow(props: {
       style={{ paddingLeft: 26 }}
       onClick={open}
       title={`${lane.intent || lane.name}\n${line}`}
-      onContextMenu={(e) => openContextMenu(e, laneMenu({ path: lane.path, open, remove: props.remove }))}
+      onContextMenu={(e) => openContextMenu(e, laneMenu({ repo, path: lane.path, open, remove: props.remove }))}
     >
       <span className="task-mark">
         <span className={run?.running ? "dot pulse" : "dot"} style={{ opacity: run?.running ? 1 : 0.6 }} />

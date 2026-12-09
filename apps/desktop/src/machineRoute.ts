@@ -1,0 +1,109 @@
+// Projects on the owner's other computers (L117). Everywhere in the app a
+// project is one string: its path here, or, for one on another machine,
+// `@machine:<id>:<path there>`. As the two never look alike, anything keyed
+// by that string (routes, drafts, collapsed rows, polls) is keyed by machine
+// and path. Only api.ts's `call` (and previews.ts) takes one apart, through
+// routeCommand, which never lets a command about another machine's project
+// run here, where the same path may be a different project.
+
+const PREFIX = "@machine:";
+
+/** A project on another machine. */
+export function machineRepo(machine: string, path: string): string {
+  return `${PREFIX}${encodeURIComponent(machine)}:${path}`;
+}
+
+export const isRemote = (repo: string) => repo.startsWith(PREFIX);
+
+/** The machine (null: this one) and the path there. */
+export function parseRepo(repo: string): { machine: string | null; path: string } {
+  if (!isRemote(repo)) return { machine: null, path: repo };
+  const at = repo.indexOf(":", PREFIX.length);
+  const machine = at < 0 ? "" : decodeURIComponent(repo.slice(PREFIX.length, at));
+  const path = at < 0 ? "" : repo.slice(at + 1);
+  // Never guess: what's left could be taken for a path here.
+  if (!machine || !path) throw new Error("Pons lost track of which computer this project is on. Open it again from the sidebar.");
+  return { machine, path };
+}
+
+export const repoPath = (repo: string) => parseRepo(repo).path;
+
+/** The project's folder name (Windows paths too). */
+export const repoFolder = (repo: string) => repoPath(repo).replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
+
+type Args = Record<string, unknown>;
+export interface Routed {
+  machine: string;
+  command: "machine_pons" | "machine_op";
+  args: Args;
+}
+
+const NOT_THERE = "That isn't available yet for a project on another computer.";
+
+const list = (v: unknown) => (Array.isArray(v) ? v : []);
+
+/** The app's commands another machine answers, as its /v1/op names and arguments. */
+export const OPS: Record<string, (a: Args) => { name: string; args: Args }> = {
+  account_list: () => ({ name: "accounts", args: {} }),
+  agent_chat_log: (a) => ({
+    name: "agent_chat_log",
+    args: { lane: a.lane, since: a.since ?? null, limit: a.limit ?? null, wait_ms: a.waitMs ?? null },
+  }),
+  agent_log: (a) => ({ name: "agent_log", args: { lane: a.lane } }),
+  agent_options: () => ({ name: "agent_options", args: {} }),
+  agent_queue: (a) => ({ name: "agent_queue", args: { lane: a.lane, resume: a.resume ?? false } }),
+  // The op takes only the text. Dropping the rest silently would be worse than refusing.
+  agent_send: (a) => {
+    if (list(a.attachments).length) throw new Error("Files can't go to a lane's agent on another computer yet.");
+    if (a.model || a.effort) throw new Error("The model can't be changed for a lane's agent on another computer yet.");
+    return { name: "agent_send", args: { lane: a.lane, message: a.text } };
+  },
+  agent_start: (a) => {
+    if (a.issue) throw new Error("An agent can't be started from an issue on another computer yet. Ask its chat instead.");
+    return {
+      name: "agent_start",
+      args: {
+        lane: a.lane, task: a.task, agent: a.agent ?? null, model: a.model ?? null, effort: a.effort ?? null, preset: a.preset ?? null,
+        role: a.role ?? null, tier: a.tier ?? null, scope: list(a.scope), exclusive: a.exclusive ?? false,
+        queue: a.queue ?? false, continue_on_failure: a.continueOnFailure ?? false,
+      },
+    };
+  },
+  agent_stop: (a) => ({ name: "agent_stop", args: { lane: a.lane } }),
+  agent_unqueue: (a) => ({ name: "agent_unqueue", args: { lane: a.lane, id: a.id } }),
+  land_tested: (a) => {
+    if (list(a.allow_secrets).length) throw new Error("Waived findings can't go with checks on another computer yet. Land without checks, or land it there.");
+    return { name: "land_tested", args: { lane: a.lane } };
+  },
+  task_tree: () => ({ name: "tasks", args: {} }),
+  test: (a) => ({ name: "test", args: { lane: a.lane } }),
+};
+
+/** Whether any string in `value` names another machine's project. */
+function mentionsRemote(value: unknown): boolean {
+  if (typeof value === "string") return isRemote(value);
+  return !!value && typeof value === "object" && Object.values(value).some(mentionsRemote);
+}
+
+/** How to run a command about another machine's project; null when it's
+ * about this machine. Throws when that machine can't do it: there is no
+ * fallback to this one. */
+export function routeCommand(command: string, args: Args): Routed | null {
+  if (typeof args.repo !== "string" || !isRemote(args.repo)) {
+    if (mentionsRemote(args)) throw new Error(NOT_THERE);
+    return null;
+  }
+  const { machine: id, path } = parseRepo(args.repo);
+  const machine = id!;
+  const { repo: _, ...rest } = args;
+  if (mentionsRemote(rest)) throw new Error(NOT_THERE);
+  const pons = (request: unknown): Routed => ({ machine, command: "machine_pons", args: { machine, repo: path, request } });
+  if (command === "pons") return pons(args.request);
+  // That machine records who approved: the signed-in person, whatever is sent.
+  if (command === "approve" && args.confirm_human === true) {
+    return pons({ method: "approve", params: { lane: args.lane, actor: "human:remote" } });
+  }
+  const op = Object.hasOwn(OPS, command) ? OPS[command](rest) : null;
+  if (!op) throw new Error(NOT_THERE);
+  return { machine, command: "machine_op", args: { machine, name: op.name, args: { repo: path, ...op.args } } };
+}

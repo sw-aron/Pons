@@ -153,6 +153,10 @@ fn keep_own_handles() {
     }
 }
 
+pub fn no_window(command: &mut Command) {
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
 pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
     keep_own_handles();
     let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;

@@ -5,6 +5,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type AgentOptions } from "../api";
+import { useRepoMachine } from "../machines";
 
 export interface ModelChoice {
   /** null: the chat's current model (or the settings' default). */
@@ -84,25 +85,31 @@ function writeFavorites(list: string[]) {
   try { localStorage.setItem(FAV_KEY, JSON.stringify(list)); } catch { /* not remembered */ }
 }
 
-// Agent options run CLI detection; load them once per app session.
-let optionsPromise: Promise<AgentOptions> | null = null;
-export function loadAgentOptions(): Promise<AgentOptions> {
-  if (!optionsPromise) {
-    optionsPromise = api.agentOptions().catch((e) => {
-      optionsPromise = null;
+// Agent options run CLI detection; load them once per app session and computer.
+const optionsPromises = new Map<string, Promise<AgentOptions>>();
+function loadAgentOptions(machine: string, repo: string): Promise<AgentOptions> {
+  let promise = optionsPromises.get(machine);
+  if (!promise) {
+    promise = api.agentOptions(repo).catch((e) => {
+      optionsPromises.delete(machine);
       throw e;
     });
+    optionsPromises.set(machine, promise);
   }
-  return optionsPromise;
+  return promise;
 }
 
-export function useAgentOptions(): AgentOptions | null {
+/** The options of the computer `repo` is on. */
+export function useAgentOptions(repo: string): AgentOptions | null {
   const [opts, setOpts] = useState<AgentOptions | null>(null);
+  const on = useRepoMachine(repo);
+  const machine = on?.id ?? "";
+  const up = on?.up ?? true;
   useEffect(() => {
     let live = true;
-    loadAgentOptions().then((o) => { if (live) setOpts(o); }, () => {});
+    if (up) loadAgentOptions(machine, repo).then((o) => { if (live) setOpts(o); }, () => {});
     return () => { live = false; };
-  }, []);
+  }, [machine, up]); // eslint-disable-line react-hooks/exhaustive-deps
   return opts;
 }
 
@@ -131,6 +138,8 @@ function subscriptions(opts: AgentOptions | null, current: string | null): SubIn
 }
 
 export function ModelPicker(props: {
+  /** The chat's project: its computer says which models there are. */
+  repo: string;
   /** The model and effort in effect (what the button shows). */
   model: string | null;
   effort: string | null;
@@ -138,7 +147,7 @@ export function ModelPicker(props: {
   disabled?: boolean;
 }) {
   const { model, effort, onChange, disabled } = props;
-  const opts = useAgentOptions();
+  const opts = useAgentOptions(props.repo);
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
 

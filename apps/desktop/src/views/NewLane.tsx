@@ -4,21 +4,27 @@
 import { useState } from "react";
 import { api, slug, splitList } from "../api";
 import type { Go } from "../App";
+import { repoFolder } from "../machineRoute";
+import { AwayLine, MachineChip, useRepoMachine } from "../machines";
 import { ErrorBox, Spinner, useAction, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
 
 export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { repo: string; issue?: string; go: Go; onAgentsChanged: () => void }) {
-  const [who, setWho] = useState<"agent" | "me">("agent");
+  const machine = useRepoMachine(repo);
+  // Another computer can't start an agent from an issue yet (L117).
+  const [who, setWho] = useState<"agent" | "me">(machine && initialIssue ? "me" : "agent");
   const [task, setTask] = useState("");
   const [name, setName] = useState("");
   const [agent, setAgent] = useState("claude");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState("");
-  const [issue, setIssue] = useState(initialIssue ?? "");
+  const [issueKey, setIssue] = useState(initialIssue ?? "");
   const [scope, setScope] = useState("");
   const [exclusive, setExclusive] = useState(false);
   const issues = usePoll(() => api.issues(repo, "open"), [repo]);
   const action = useAction();
+  const noIssue = !!machine && who === "agent";
+  const issue = noIssue ? "" : issueKey;
   const picked = (issues.data ?? []).find((i) => i.key === issue);
   const lane = name.trim() || slug(task || picked?.title || "");
 
@@ -38,7 +44,8 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
 
   return (
     <>
-      <TopBar title="New lane" crumb={repo.split("/").pop()} />
+      <TopBar title="New lane" crumb={repoFolder(repo)}><MachineChip machine={machine} /></TopBar>
+      <AwayLine machine={machine} className="bar" />
       <div className="content">
         <div className="page" style={{ maxWidth: 680, paddingTop: 48 }}>
           <h1 className="intent" style={{ marginBottom: 6 }}>What should happen next?</h1>
@@ -69,7 +76,8 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
               <div className="row wrap" style={{ gap: 12 }}>
                 <label className="field grow">
                   <span>Issue <span className="faint">(optional; links the lane, and landing closes it)</span></span>
-                  <select className="select" value={issue} onChange={(e) => setIssue(e.target.value)}>
+                  <select className="select" value={issue} disabled={noIssue} onChange={(e) => setIssue(e.target.value)}
+                    title={noIssue ? `To give an issue to an agent on ${machine.name}, ask its chat` : undefined}>
                     <option value="">None</option>
                     {initialIssue && !picked && <option value={initialIssue}>{initialIssue}</option>}
                     {(issues.data ?? []).map((i) => (
@@ -137,7 +145,7 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
                   ? "The agent runs in the background in its own lane. You review and land its work when it's done."
                   : "You get a folder to work in. Pons records your edits as you go."}
               </span>
-              <button className="btn primary" disabled={!!action.busy} onClick={() => void submit()}>
+              <button className="btn primary" disabled={!!action.busy || !!machine?.away} onClick={() => void submit()}>
                 {action.busy && <Spinner />} {who === "agent" ? "Start agent" : "Create lane"}
               </button>
             </div>

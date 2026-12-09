@@ -481,6 +481,12 @@ enum Command {
     /// which repos' checks run on them. Owner actions; agents can only list.
     #[command(subcommand)]
     Device(DeviceCommand),
+    /// Your machines (L117): the other computers on your Tailscale account
+    /// with Pons, which connect by themselves.
+    Machines {
+        #[command(subcommand)]
+        command: Option<MachinesCommand>,
+    },
     /// Notifications (agent finished, checks failed, lane ready, approval
     /// needed, landed, queue failed): which kinds are on. The app and ponsd's
     /// /v1/events follow these settings (~/.pons/notify.toml).
@@ -537,6 +543,18 @@ enum TrunkCommand {
         /// Land only; publish later with `pons publish`.
         #[arg(long)]
         no_publish: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MachinesCommand {
+    /// Your machines: connected or not, and their projects (the default).
+    List,
+    /// Let a machine back in that you removed here with `pons remote token
+    /// revoke` or in Settings > Paired devices. Owner only.
+    Allow {
+        /// Its name or id (see `pons machines`).
+        machine: String,
     },
 }
 
@@ -3471,6 +3489,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Cloud(cmd) => run_cloud(cmd, &cwd, &out).await,
         Command::Device(cmd) => run_device(cmd, &cwd, &out).await,
+        Command::Machines { command } => run_machines(command, &out),
         Command::Remote(RemoteCommand::Status) => {
             let status = remote::status().await.map_err(|e| anyhow!(e))?;
             out.print(&status, || remote::render_status(&status))
@@ -4053,6 +4072,61 @@ async fn run_device(cmd: DeviceCommand, cwd: &Path, out: &Output) -> Result<()> 
             })
         }
     }
+}
+
+fn run_machines(command: Option<MachinesCommand>, out: &Output) -> Result<()> {
+    use pons_api::machines;
+    match command {
+        None | Some(MachinesCommand::List) => {
+            let list = machines::list().map_err(|e| anyhow!(e))?;
+            out.print(&list, || render_machines(&list))
+        }
+        Some(MachinesCommand::Allow { machine }) => {
+            let done = machines::allow(&machine).map_err(|e| anyhow!(e))?;
+            out.print(&done, || match done["note"].as_str() {
+                Some(why) => format!("{machine} may connect again, unless {why} still"),
+                None => format!("{machine} may connect again"),
+            })
+        }
+    }
+}
+
+fn render_machines(list: &[pons_api::machines::Machine]) -> String {
+    use pons_api::machines::State;
+    let mut lines = Vec::new();
+    for m in list {
+        let state = match (m.this, m.state, m.last_seen) {
+            (true, _, _) => "this machine".to_owned(),
+            (_, State::Connected, _) => "connected".to_owned(),
+            (_, State::Connecting, _) => "connecting".to_owned(),
+            (_, State::Offline, Some(at)) => format!("offline (seen {})", ago(at)),
+            (_, State::Offline, None) => "offline".to_owned(),
+            (_, State::Refused, _) if m.removed => "removed".to_owned(),
+            (_, State::Refused, _) => "doesn't let this machine in".to_owned(),
+            (_, State::Excluded, _) => "shared, so kept apart".to_owned(),
+        };
+        lines.push(format!("{:<24} {state}", m.name));
+        if let Some(e) = &m.error {
+            lines.push(format!("  {e}"));
+        }
+        if m.removed {
+            lines.push(format!(
+                "  you removed it here; let it back in with `pons machines allow {}`",
+                m.id
+            ));
+        }
+        let repos: Vec<&str> = m.repos.iter().filter_map(|r| r["name"].as_str()).collect();
+        if !repos.is_empty() {
+            lines.push(format!("  projects: {}", repos.join(", ")));
+        }
+    }
+    if list.len() == 1 {
+        lines.push(
+            "No other machines yet. They show up by themselves: sign in to the same Tailscale account there, with Pons running."
+                .to_owned(),
+        );
+    }
+    lines.join("\n")
 }
 
 fn render_devices(list: &pons_api::devices::DeviceList) -> String {
@@ -7893,6 +7967,9 @@ mod tests {
             ("device join", "pons_device_join"),
             ("device add-ssh", "pons_device_add_ssh"),
             ("device list", "pons_devices"),
+            ("machines list", "pons_machines"),
+            // Owner only: an agent mustn't let a machine in.
+            ("machines allow", ""),
             ("device rm", "pons_device_remove"),
             ("device rename", "pons_device_rename"),
             ("device label", "pons_device_label"),

@@ -677,6 +677,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Devices: pair over Tailscale | `pons device code [--url]` (host), `pons device join <code> [--name] [--url]` (new machine) | `pons_device_code`, `pons_device_join` (`code_env`; both owner only, `confirm_human`) |
 | Devices: add over SSH | `pons device add-ssh <target> [--name]` | `pons_device_add_ssh` (owner only) |
 | Devices: list, edit | `pons device list [--probe]`, `pons device rm\|rename\|label ...` | `pons_devices`, `pons_device_remove`, `pons_device_rename`, `pons_device_label` (owner only) |
+| Your machines (L117): list; let a removed one back in | `pons machines [list]`; `pons machines allow <machine>` | `pons_machines` (read only); allowing is owner only, with no tool |
 | Where a repo's checks run | `pons device route [--checks <target>]... [--clear]` | `pons_device_route` (changes owner only) |
 | Store a token made elsewhere (a cloud host's deploy secret) | `pons remote token import --name <n> [--scope] [--from-env VAR]` (token on stdin) | `pons_remote_token_import` (`from_env` only) |
 | Connect to a cloud host | `pons cloud connect <url> [--host] [--token-env VAR] [--cf-client-id ID --cf-secret-env VAR]` (token on stdin) | `pons_cloud_connect` (`token_env`, never a value) |
@@ -803,7 +804,12 @@ transport served by `ponsd` itself (M5 part 2).
 
 **Transport.** `ponsd` serves HTTP/1.1 when started with `--http <addr>` or
 when `~/.pons/remote.toml` (or `$PONS_HOME/remote.toml`) sets `listen` or
-`tailscale = true`. Off by default. `pons daemon serve-remote [--listen
+`tailscale = true`. On over Tailscale by default since L117 (see [Your
+machines](#your-machines-l117)): while there has never been a `remote.toml`
+and Tailscale is running, ponsd writes one with `tailscale = true` and starts
+serving. Any existing `remote.toml` is the owner's choice and is left alone:
+`listen`, `--off` (`off = true`), and the empty file older versions left for
+Off. `pons daemon serve-remote [--listen
 127.0.0.1:7878 | --tailscale [--port 7878] | --off]` writes the config and
 restarts the background service if it's installed; `--listen` and
 `--tailscale` replace each other. Two deployments: Cloudflare Tunnel to
@@ -904,6 +910,8 @@ for owners who'd rather not run a tunnel or own a domain.
 | `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `devices` (read: the machines, routing rules and recent runs, never tokens; #134); `paired_devices`, `paired_device_rename` (`id`, `name`), `paired_device_remove` (`id`) (read on the caller itself, `tokens` on any other device), `paired_device_scope` (`id`, `scope`; tokens), see [Paired devices](#remote-access-m5-part-2); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
 | `POST /v1/devices/join` | a one-time join code (tailnet or loopback only) | a machine joining this host as a device; see [Devices](#devices-134) |
+| `POST /v1/peers/enroll` | who Tailscale says is calling (no token) | one of the owner's machines asking for its token: `{token, name, node, version}`; see [Your machines](#your-machines-l117) |
+| `GET /v1/peers/exclusions` | same | which machines are shared, for the owner's other machines: `{node, claims: [{origin, version, nodes}]}` |
 | `/v1/device/info`, `/v1/device/run`, `/v1/device/jobs/<id>`, `/v1/device/leave`, `/v1/device/git/<key>/…`, `/v1/device/alert` | the host's `device-runner` token (admin, owner; tailnet or loopback only) | a paired host running checks on this machine, or telling it trunk is red (#166); see [Devices](#devices-134) |
 | `POST /v1/op/<name>` | per op | helpers that clients otherwise run in their own process, run in ponsd's: `repos`, `agents`, `agent_log`, `sets`, `set_status` (read); `agent_start` (`repo`, `lane`, `task`, `agent`, `model`, `scope`, `exclusive`), `agent_stop` (agent-start); `agent_send` (`repo`, `lane`, `message`, `from`; agent-start plus what starting that agent needs, see [Lane agent chats](#lane-agent-chats-67)), `agent_chat_log` (`repo`, `lane`, `since`, `limit`, `wait_ms`; read); `agent_start` also takes `queue`, `role`, `tier`, `continue_on_failure`, `agent_queue` (`repo`, `lane`; read, but `resume: true` needs agent-start), `agent_unqueue` (`repo`, `lane`, `id`; agent-start), each also checked like starting that agent in that lane (see [Per-lane agent queue](#per-lane-agent-queue-80)); `test`, `land_tested`, `set_land` (land); `previews` (`repo` optional), `preview_status`, `preview_logs` (`kb`) (read), `preview_start` (`repo`, `lane`, `command`, `timeout_secs`; land), `preview_stop` (write); the task ops (#79, all with `repo`) `tasks`, `task_status` (`task`) (read), `task_new` (the `pons_task_new` fields; write), `task_split`, `task_step`, `task_retry` (`task` plus the MCP tool's fields; agent-start plus what starting those agents needs: their kind and the sub-tasks' scope, else the task's; a `task_step` with `mark` starts nothing), `task_land` (land), `task_rm` (`stop`; write, plus agent-start with `stop`); `notify_list` (read), `notify_set` (`kind`, `enabled`; settings); `push_register` (`expo_token`, `platform`), `push_unregister` (`expo_token` or device id), `push_devices`, `push_test` (read; each acts only on the calling token's own phones, see [Phone pushes](#phone-pushes-26)); `github_app_status`, `github_app_installations` (read; no secrets, see [Pons GitHub App](#pons-github-app-135)); `repo_clone` (`url`, `name`; settings: the host clones an `https://`, `ssh://` or `git@` URL into its repos folder and registers it under a unique name). Task ops record the authenticated caller as the actor. The set ops refuse a set with any member outside the registered repos, and check the caller's role in every member repo. Reply `{"result"}` or `{"error"}` |
 | `/v1/git/<repo name>/…` | read (fetch, clone); approve (push) | git's smart HTTP protocol for a registered repo, by its registry name, through `git http-backend`; dumb HTTP isn't served. A push may move the host's checked-out trunk branch (`receive.denyCurrentBranch=ignore` for that process only) and is adopted into trunk right after. See "Cloud tier" |
@@ -938,10 +946,11 @@ and MCP list keep the token's `hash` for compatibility, HTTP and the app
 never show it.
 
 - *Kind.* `machine` for a `device-runner` token (Devices, #134; the row
-  links to Shared assets › Machines), `phone` for a token made by Pair a
+  links to Shared assets › Machines) or a `peer` one ([Your
+  machines](#your-machines-l117)), `phone` for a token made by Pair a
   phone (purpose `phone`), one with push registrations, or one named like a
   phone (older tokens), else `other`. `purpose` is an optional field of the
-  token record; it never changes what a token may do.
+  token record; only `device-runner` and `peer` change what a token may do.
 - *Last seen.* ponsd records the time and the client address
   (`Cf-Connecting-IP`, else the peer) of each authenticated request in
   `~/.pons/remote-seen.toml` (0600, keyed by token id), at most once a minute
@@ -957,7 +966,9 @@ never show it.
   request. Machines keep the admin scope Devices requires, so the app
   doesn't offer it for them.
 - *Remove* (`pons remote token revoke`, the app's Remove after a
-  confirmation): revokes the token and forgets its push registrations.
+  confirmation): revokes the token and forgets its push registrations. One of
+  the owner's machines (`peer`) is also kept from connecting again by itself,
+  and this one from using it, until `pons machines allow`.
 - *Owner only.* The rename and scope MCP tools refuse when the server runs
   for the main chat (`$PONS_CHAT`) or a lane agent (`$PONS_LANE`). Over HTTP
   (`paired_devices`, `paired_device_rename`, `paired_device_scope`,
@@ -4736,6 +4747,202 @@ checks in parallel across machines; cancelling a remote run from the
 caller; streaming a ponsd device's log by SSE instead of polling; removing
 old scratch repos; an `org` network provider.
 
+## Your machines (L117)
+
+The owner's computers on one Tailscale account connect to each other with no
+codes or commands, and a machine's desktop app can work on another's projects.
+This is apart from Devices (#134), which are machines that run checks for a
+host. Access is fully automatic, commands included, for every computer on the
+owner's account except those labelled `shared`: the owner chose that over
+approving each one.
+
+**Finding them.** Every 30 s (`$PONS_MACHINES_POLL_MS`) ponsd reads `tailscale
+status --json`, keeps the nodes of this node's own user (no tags, no phones),
+and asks each online one for `/v1/health` at its tailnet IP, so MagicDNS isn't
+needed. All of them use the same port (7878, or this machine's `port`). What
+doesn't answer as Pons isn't listed. ponsd then enrolls, reads the machine's
+`repos` op, and saves it all in `~/.pons/machines.json`, which is all that
+lists read: offline machines keep their last known projects, and an entry is
+taken as offline after 3 minutes without news. One whose Tailscale key expired is
+listed as offline and not asked. Looking for others doesn't
+depend on this machine's own remote access: Off only stops serving.
+Project replies must match the repo-list schema and carry a nonempty path
+on that machine; malformed entries are never handed to the app, including
+from an older cache.
+
+**Getting in** (`POST /v1/peers/enroll`). There is nothing to present: the host
+runs `tailscale whois --json` on the connection's own address. All of this must
+hold, and any failure to find out refuses:
+
+- both ends of the connection are Tailscale addresses (so not loopback, which
+  is also what `tailscale serve` and tunnels look like), and Cloudflare Access
+  isn't configured;
+- no proxy headers (`cf-*`, `x-forwarded-*`, `tailscale-*`, `forwarded`, `via`,
+  `x-real-ip`) and none of a browser's (`origin`, `referer`, `cookie`,
+  `sec-*`); `x-pons-peer` is there, and `Host` is a Tailscale IP, so a web page
+  can't do it, not even by DNS rebinding;
+- the node has this node's user ID, no tags, the same tailnet and an unexpired
+  key (neither `Expired` nor a past `KeyExpiry`, in `status` or `whois`), and
+  isn't shared in from another tailnet or this machine itself. A tagged host,
+  or one whose own key expired, lets nobody in;
+- it isn't excluded or removed (below).
+
+**The token** has purpose `peer`, scope `admin` and the node's stable ID; there
+is one per node, and enrolling again replaces it. The host keeps its hash, the
+caller the token itself in its keychain (`peer:<node>:token`; only if the answer
+says it's from that node), outside the
+secrets broker like device tokens: never listed, logged, or given to agents.
+Every use repeats all the checks above (Tailscale's answers are kept for 5 s;
+labels and removals are read each time), and the node must be the token's, so a
+copy is no use on another machine. An open `/v1/events` is checked before each
+event and every 5 s. The token is an owner's device on `/v1/rpc`, `/v1/op` and
+`/v1/events`: `permissions.toml` applies by its name, actions are recorded as
+`human:<machine>` whatever the request says, and what is host-only stays so. It
+gets 403 on `/v1/device/*` and `/v1/git/*`.
+
+**Sending to one.** Whatever goes to another machine (a token, a request,
+asking for access or for exclusions, following events) goes through
+`pons_api::machines::outbound`, the only code that connects to one. An address
+in `machines.json` proves nothing: it may be another machine's by now. So
+before anything is written, local Tailscale must say that the address is the
+machine's that's meant, by its stable ID, and the rules for getting in must
+hold for it (one implementation, `machines::trust`). Not being able to find out
+refuses. The app shows `Nothing was sent to <machine>: <why>`, and it isn't
+tried again by itself or run here.
+
+- It's checked before connecting, so that a wrong machine isn't even knocked
+  at, and again once connected, before writing. The second is what counts:
+  both `tailscale status` and `whois` must have been started after that
+  connection was made. Each request has a connection of its own, which nothing
+  else can write to, so this goes for every request, event stream, reconnect
+  and retry. A hung CLI is given 5 s, then nothing is sent.
+- The two run at once, which costs a request 0.1 to 0.2 s. Requests made
+  together share them: one asks at a time, and those who connect meanwhile wait
+  for the next one, which is asked for all of them, because the one under way
+  began before they connected. An answer's age counts from when it was asked.
+- It connects from the address Tailscale says this machine has (not the one in
+  `machines.json`), with no proxies and no redirects: with Tailscale off a
+  token isn't sent to whoever has the address on the local network.
+- Everything else (the check before connecting, what comes in, listening to
+  events, `/v1/health`) uses Tailscale's answers for 5 s; any change in
+  `tailscale status` drops them all. "Can't say" is kept for 1 s. Labels and
+  removals are read each time.
+- Events being followed are checked every 5 s and before each is passed on.
+- After a 401 the first check, too, asks Tailscale anew.
+- The app does all this itself, so it doesn't depend on this machine's ponsd
+  running or being as new.
+- Only `/v1/health`, with no token or body, goes to a machine on `tailscale
+  status` alone, also to one that's kept out, to list it.
+
+**Shared machines.** A machine with the owner's label `shared` (`pons device
+label <name> --add shared`) gets into none of the others. Its device is matched
+to a tailnet node by its URL's or SSH target's host (MagicDNS name, short name
+or IP, also after `ssh -G`), or by the hostname it reported if those match
+nothing, and is then kept by stable ID in `~/.pons/peers.toml`, so renaming or
+forgetting the device doesn't let it in. Taking the label off does.
+
+The label is on one machine, so machines tell each other (`GET
+/v1/peers/exclusions`), at every poll and, before one lets in a node it has no
+token for, right then from every other one that's online. Each keeps what it
+heard, by the machine that has the label (the origin). A machine may pass on
+others' claims only if it's been let in here, and passing on only ever adds;
+only the origin lifts its own, or the owner with `pons machines allow`. An
+excluded machine has no say, and of two that exclude each other the first heard
+wins. If `peers.toml` can't be read, nobody gets in. If exclusions heard
+while asking around can't be saved, enrollment fails too: a readable old
+file cannot stand in for a newly received exclusion.
+
+**Removing one** in Paired devices (or `pons remote token revoke`) sticks: it
+can't enroll again until the owner allows it: **Allow again** in Shared assets ›
+Your computers, or `pons machines allow <machine>`. The list says so
+(`removed`), and has such a machine even if it can't be reached from here. This
+one doesn't use it either: nothing is sent to it, and its projects aren't listed.
+
+**In the app** (`apps/desktop/src-tauri/src/machines.rs`): commands `machines`,
+`machine_pons` (a request to its `/v1/rpc`), `machine_op` and `machine_allow`;
+events `pons://machine-event` `{machine, event}` (each one's `/v1/events`,
+reconnecting with backoff) and `pons://machines-changed` (checked for every
+2 s; also when an event stream reconnects). A request may take up to an hour,
+for long polls and checks; only connecting has a short limit (5 s), and TCP
+keepalive ends one within a minute when the machine sleeps or drops off the
+network. As each request has Tailscale asked, the views don't poll a project
+elsewhere every few seconds as they do one here (`usePoll`): they reload up to
+3 s after one of its events, all at once, and otherwise every 30 s; a chat is
+followed by long polls at least 1 s apart. Nothing is queued, and a request is sent again only after a 401, which means it wasn't
+run. One that loses its connection is an error and may have run.
+
+*Projects elsewhere* are one string in the UI, `@machine:<id>:<path there>`
+(`machineRoute.ts`), so whatever is kept per project is per machine too.
+`api.ts` sends each command about one to that machine (`pons` as
+`machine_pons`, a fixed list as `machine_op`); any other is refused, never run
+here, where the same path may be another project. As a second line, the app's
+`pons` command and ponsd (socket, `/v1/rpc`, `/v1/op`) refuse a `repo` starting
+with `@machine:`.
+
+*What you see.* Other machines' projects are in the sidebar, with their chats,
+lanes and decisions. Shared assets has **Your computers**, with each one's
+state, above the machines that run checks. While one is away its projects stay
+listed and anything sent there fails at once; when it's back, what failed
+reloads. The app shows no notifications for other machines.
+
+*Not for projects elsewhere yet.* Show in Finder, Open in Terminal, Remove from
+list, lane previews, red trunk and revert, publishing, syncing issues, running
+the queue, and starting an agent from an issue. Dropped files are refused
+(attached and pasted ones work, 2.8 MB together, as a request is at most 4 MB);
+sent images open, other sent files don't. Messages to a lane's agent are text
+only, with no change of model. Test & land can't waive secret findings (Land
+without checks can).
+
+The UI needs an owner's rights there (`shell`, `settings`, `approve`). A machine
+has them unless that host's `permissions.toml` gives it, or `*`, a lower role.
+
+**Agents.** Sending to another machine (`pons_api::machines::{rpc, op,
+follow_events}`) is for the app. No CLI command, MCP tool or ponsd request does
+it, and it refuses inside a chat or lane agent, as do `pons machines allow` and
+changing the `shared` label. Agents can list (`pons_machines`).
+
+**Threat model.** Trusted: Tailscale's word on whose node an address is, the
+owner's Tailscale account, and everything running on the machines that aren't
+`shared`. Kept out: other users of the tailnet, tagged nodes, nodes shared in,
+shared machines, web pages, anything through a proxy, and copied tokens. What
+remains:
+
+- *It's the machine that's trusted, not the program.* Tailscale can't tell
+  programs apart, so any on one of the owner's machines (another OS user, a
+  container, an agent with a shell) could enroll at another machine by hand and
+  act as the owner there. Pons gives agents no way to do it, but a shell is one.
+  That is what the `shared` label is for.
+- *So is what's behind it.* If one of the owner's machines is a subnet router
+  that passes a local network's traffic into the tailnet as its own, whatever is
+  on that network counts as that machine.
+- *The only machine that knows a label can't be asked*: it's offline, has
+  remote access off or not on Tailscale, or runs a Pons from before this. If no
+  other machine has heard it either, the shared machine gets in, and is cut off
+  once the label is heard. What it did meanwhile isn't undone.
+- *A `shared` device that matches no tailnet node isn't excluded.* One that
+  signs in again as a new node has a new ID and is excluded by its name, if
+  that's the same.
+- Getting in goes by answers up to 5 s old, so a machine that leaves the
+  account can get in that much longer, and its events be followed for 10 s.
+  Sending doesn't: only what changes between Tailscale's answer and the write
+  right after it is missed, or what this machine's Tailscale hasn't heard yet.
+  A request already running finishes.
+- An older ponsd doesn't know `peer` tokens and takes one for an ordinary admin
+  token that works from anywhere. Revoke them before downgrading.
+- Remote access is now on by itself, so others on the tailnet can reach the
+  port and try tokens (rate limited).
+
+**Tests** (`apps/daemon/tests/peers.rs`, `machines.rs`, `machines_app.rs`) run
+real `ponsd`s on loopback with a fake Tailscale CLI. `machines_outbound.rs` and
+`machines_destination.rs` send to a listener that must get nothing when the
+machine isn't the one meant. `machines_app.rs` makes the
+app's requests, with a project at the same path on both machines; the ops are
+in `apps/desktop/src/machineRoute.fixture.json`, which the app's own test checks
+against what it sends. `$PONS_TEST_TAILNET` maps tailnet addresses
+to loopback ones and lets a loopback connection say where it's from
+(`$PONS_TEST_TAILNET_FRESH_MS`: how long answers are used); release
+builds don't have the code (`cfg(debug_assertions)`).
+
 ## Windows
 
 Pons builds on Windows (#150), and that's the goal: `pons`, `ponsd` and the
@@ -4961,3 +5168,6 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-07 | Decisions (L116): kept in the chat's own `chat.json` rather than as approvals, because nothing waits for them and they outlive the turn and the session. An answer is the person's ordinary message, queued in the update that closes the decision, so it needs no new delivery path and can't be sent twice. Agents may mark one answered (people answer in prose too) but only against a person's later message; answering and dismissing are for people alone. Lane agents have none: the main chat is who talks to the owner. |
 | 2026-12-08 | General setup page (L118): Claude Code is the required step and Codex only an extra, though the issue says either, because chats run only on Claude Code. The page shows only on a definite "missing", since hiding a working chat is worse than showing a broken one; a computer where a chat has worked gets a notice instead. Agents' usual install folders are added to `ponsd`'s and the app's PATH rather than resolved at each start, so lane agents and everything else that runs a CLI find the same one, and what was found before still wins. |
 | 2026-12-08 | Every project's approvals in the General chat (L119): the cards are the projects' own and a click is the ordinary `chat_answer` to the project, so there's nothing to keep in sync and no new thing that can approve. One local request reads every project's `chat.json`, rather than extending `pons_general_status`, because that one is the general agent's tool and the details must not reach its conversation; so this read has no MCP tool or CLI command (agents already read approvals per project). An answer says when its approval was asked, since ids count per chat. The warning before expiry reuses the `chat_approval` switch instead of a new kind, and only warns: the 30 minutes stay. The owner then made the Decisions page the one place for everything that waits on them: it shows the same list above the decisions, and approvals and decisions stay separate underneath. |
+| 2026-12-08 | Your machines (L117): computers on the owner's Tailscale account let each other in automatically, as the owner, commands included (the owner's choice over a one-tap approval); `shared` ones are kept out everywhere. Trust is `tailscale whois` on the socket's address, at enrolling and again at every use, with the token bound to the node, so leaving the account or being labelled takes effect without revoking anything. Exclusions are by stable node ID, passed between machines and asked for before a new machine is let in; passing on can only add, so a machine can't lift another's. Remote access is therefore on over Tailscale unless the owner ever set it. Only the app sends to other machines: no CLI, MCP or socket path exists for agents to use. |
+| 2026-12-08 | Your machines: what's sent is checked like what comes in. Before a token or request leaves, Tailscale must say the address is the chosen node's, and the rules for getting in must hold for it, so a reassigned address or a machine that changed hands gets nothing. Removing a machine therefore works both ways (it only kept that machine out before). The check is in the sending process, not asked of ponsd, which may be older or stopped. |
+| 2026-12-08 | Your machines: before anything is sent, Tailscale is asked anew, once connected, for every connection. A few seconds' reuse was tried first and withdrawn: a new connection or a retry could send a token to whoever had the address since. That's 0.1 to 0.2 s and up to two processes per request, so requests made together share the questions, and the app reloads another machine's projects on events instead of short timers. Getting in keeps its 5 s. |

@@ -8,12 +8,15 @@
 import { useState } from "react";
 import { api, short, timeAgo, type PublishOutcome, type QueueRun, type RevertOutcome, type TrunkSuspect } from "../api";
 import type { Go } from "../App";
+import { useRepoMachine } from "../machines";
 import { confirmDialog, ErrorBox, ExternalLink, PublishChip, remoteChanged, Spinner, StatusMark, useAction, usePoll } from "../ui";
 
 export function LandingSections({ repo, go }: { repo: string; go: Go }) {
+  const machine = useRepoMachine(repo);
   return (
     <>
-      <TrunkSection repo={repo} go={go} />
+      {/* Looking at trunk's CI and reverting are the other computer's own (L117). */}
+      {!machine && <TrunkSection repo={repo} go={go} />}
       <QueueSection repo={repo} go={go} />
       <PublishSection repo={repo} go={go} />
     </>
@@ -119,6 +122,7 @@ function QueueSection({ repo, go }: { repo: string; go: Go }) {
   const queue = usePoll(() => api.queue(repo), [repo], 5000);
   const lanes = usePoll(() => api.lanes(repo), [repo], 10000);
   const action = useAction();
+  const machine = useRepoMachine(repo);
   const [pick, setPick] = useState("");
   const [run, setRun] = useState<QueueRun | null>(null);
 
@@ -153,8 +157,8 @@ function QueueSection({ repo, go }: { repo: string; go: Go }) {
         </select>
         <button className="btn small" disabled={!pick || !!action.busy} onClick={() => void add(pick)}
           title={pick ? undefined : addable.length ? "Pick a lane first" : "Only open lanes with changes can be queued"}>Add</button>
-        <button className="btn primary small" disabled={!queuedCount || !!action.busy} onClick={() => void runQueue()}
-          title={queuedCount ? undefined : "Nothing queued to run"}>
+        <button className="btn primary small" disabled={!queuedCount || !!action.busy || !!machine} onClick={() => void runQueue()}
+          title={machine ? `Run the queue on ${machine.name}, or ask its chat` : queuedCount ? undefined : "Nothing queued to run"}>
           {action.busy === "run" && <Spinner />} Run queue{queuedCount ? ` (${queuedCount})` : ""}
         </button>
       </div>
@@ -235,6 +239,7 @@ const ACTION_LABEL: Record<string, string> = {
 
 function PublishSection({ repo, go }: { repo: string; go: Go }) {
   const status = usePoll(() => api.publishStatus(repo), [repo], 15000);
+  const machine = useRepoMachine(repo);
   const action = useAction();
   const [outcome, setOutcome] = useState<PublishOutcome | null>(null);
   const s = status.data;
@@ -269,6 +274,7 @@ function PublishSection({ repo, go }: { repo: string; go: Go }) {
         <button className="btn ghost small" disabled={!!action.busy} onClick={() => void refresh()} title="Fetch, and pick up pull requests merged on GitHub">
           {action.busy === "fetch" && <Spinner />} Refresh
         </button>
+        {machine ? <span className="faint small-text">Publish on {machine.name}, or ask its chat.</span> : <>
         <button className="btn small" disabled={!s.landings.length || !!action.busy} onClick={() => void publish(false)}
           title={s.landings.length ? "Go as far as possible without waiting on CI" : "Nothing to publish: everything landed is on the remote"}>
           {action.busy === "publish" && <Spinner />} Publish
@@ -277,6 +283,7 @@ function PublishSection({ repo, go }: { repo: string; go: Go }) {
           title={s.landings.length ? "Keep going, polling CI, until everything is merged or something fails (up to 30 minutes)" : "Nothing to publish: everything landed is on the remote"}>
           {action.busy === "wait" && <Spinner />} Publish & wait
         </button>
+        </>}
       </div>
       {busy && (
         <div className="banner acc small-text" style={{ marginBottom: 10 }}>

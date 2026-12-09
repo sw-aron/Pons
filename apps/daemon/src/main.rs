@@ -16,6 +16,7 @@ mod chat_events;
 mod events;
 mod exit;
 mod github;
+mod peers;
 mod push;
 mod remote;
 mod repo_actor;
@@ -284,6 +285,9 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
         (None, false, Some(listen)) => Some(remote::Target::Addr(listen)),
         (None, false, None) => None,
     };
+    if target.is_none() {
+        tokio::spawn(turn_on_remote_access(daemon.clone()));
+    }
     if let Some(target) = target {
         // Binds in the background and retries; never stops the daemon.
         remote::start(
@@ -303,6 +307,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     tokio::spawn(events::watch_notifications(notify_every, daemon.clone()));
     tokio::spawn(exit::watch(daemon.clone()));
     tokio::spawn(poll_devices());
+    tokio::spawn(peers::find());
     tokio::spawn(github::poll());
     tokio::spawn(trunk::watch());
 
@@ -330,6 +335,31 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     // `!` commands don't outlive the daemon that ran them (#147).
     let _ = tokio::task::spawn_blocking(|| pons_api::chat::shell::stop_all(&events::emit)).await;
     Ok(())
+}
+
+/// Remote access is on over Tailscale unless the owner says otherwise (L117):
+/// when Tailscale is running and they never set it up, turn it on. Ends as
+/// soon as they choose, Off included.
+async fn turn_on_remote_access(daemon: Daemon) {
+    while !pons_core::remote::is_configured() {
+        let on = tokio::task::spawn_blocking(|| {
+            // A tagged machine isn't a person's, so it isn't one of theirs.
+            pons_core::tailscale::tailnet()?.owner()?;
+            pons_core::remote::configure_tailscale_by_default().map_err(|e| e.to_string())
+        })
+        .await;
+        if let Ok(Ok(true)) = on {
+            log(
+                "remote: on over Tailscale, for your own machines and phones (pons daemon serve-remote --off turns it off)",
+            );
+            let target = remote::Target::Tailscale {
+                port: pons_core::tailscale::DEFAULT_PORT,
+            };
+            remote::start(daemon.clone(), target, None, daemon.remote.clone());
+            return;
+        }
+        tokio::time::sleep(peers::poll_interval()).await;
+    }
 }
 
 /// Poll the paired devices' health (#134) every 30 seconds (or
@@ -414,6 +444,7 @@ pub(crate) async fn handle(
     daemon: &Daemon,
     envelope: Envelope,
 ) -> Result<serde_json::Value, String> {
+    pons_core::peers::refuse_remote_repo(&envelope.repo)?;
     if envelope.request.is_daemon_info() {
         let mut info = if envelope.request == Request::Version {
             version_info()

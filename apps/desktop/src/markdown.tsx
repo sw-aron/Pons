@@ -9,6 +9,8 @@ import { ExternalLink } from "./ui";
 export interface CodeActions {
   /** Run the command in this chat as the person (`!`). */
   run?: (command: string) => void;
+  /** The other computer `run` runs it on (L117). */
+  runOn?: string;
   /** Open the person's terminal app in the chat's directory with the command. */
   openInTerminal?: (command: string) => void;
 }
@@ -63,8 +65,8 @@ function CodeBlock({ lang, text, actions }: { lang: string; text: string; action
         <div className="md-code-actions">
         <button type="button" className="btn small code-action" onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</button>
         {shell && actions?.run && (
-          <button type="button" className="btn small code-action" title="Run it here as you, in this chat's directory"
-            onClick={() => actions.run!(commandOf(text))}>Run here</button>
+          <button type="button" className="btn small code-action" title={`Run it ${actions.runOn ? `on ${actions.runOn}` : "here"} as you, in this chat's directory`}
+            onClick={() => actions.run!(commandOf(text))}>{actions.runOn ? `Run on ${actions.runOn}` : "Run here"}</button>
         )}
         {shell && actions?.openInTerminal && (
           <button type="button" className="btn small code-action" title="Open your terminal in this chat's directory and run it there"

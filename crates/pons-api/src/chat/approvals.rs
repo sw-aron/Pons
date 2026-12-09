@@ -750,6 +750,7 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_daemon_status",
     "pons_remote_status",
     "pons_remote_can",
+    "pons_machines",
     "pons_chat_log",
     "pons_chat_open",
     "pons_chat_status",

@@ -1,39 +1,68 @@
 // Small shared pieces: polling, async actions, status marks, the diff viewer.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, errorText, timeAgo, type CheckResult, type CheckStatus, type IssueRef, type PublishState, type RepoEntry } from "./api";
+import { isRemote, repoPath } from "./machineRoute";
+import { useRepoEvents } from "./machines";
+import { api, errorText, MACHINE_BACK, timeAgo, type CheckResult, type CheckStatus, type IssueRef, type PublishState, type RepoEntry } from "./api";
 
-/** Load data, and reload it every `intervalMs` while mounted (0 = never). */
-export function usePoll<T>(load: () => Promise<T>, deps: unknown[], intervalMs = 0) {
+/** Load data, and reload it every `intervalMs` while mounted (0 = never).
+ * About a project on another computer (one of `deps`), each request costs a
+ * check of that computer, so it reloads when something happens there instead,
+ * and otherwise only every `remoteMs`. */
+export function usePoll<T>(load: () => Promise<T>, deps: unknown[], intervalMs = 0, remoteMs = 30_000) {
+  const remote = deps.find((d): d is string => typeof d === "string" && isRemote(d)) ?? "";
+  const every = intervalMs && remote ? Math.max(intervalMs, remoteMs) : intervalMs;
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const loadRef = useRef(load);
   loadRef.current = load;
   const seq = useRef(0);
+  // When the newest load started, while it's still going.
+  const since = useRef<number | null>(null);
+  const failed = useRef(false);
 
   const reload = useCallback(async () => {
     const mine = ++seq.current;
+    since.current = Date.now();
     try {
       const value = await loadRef.current();
       if (mine === seq.current) {
+        failed.current = false;
         setData(value);
         setError(null);
       }
     } catch (err) {
-      if (mine === seq.current) setError(errorText(err));
+      if (mine === seq.current) {
+        failed.current = true;
+        setError(errorText(err));
+      }
     } finally {
-      if (mine === seq.current) setLoading(false);
+      if (mine === seq.current) {
+        since.current = null;
+        setLoading(false);
+      }
     }
   }, []);
+
+  useRepoEvents(remote, (what) => { if (every > intervalMs && what === "repo") void reload(); });
 
   useEffect(() => {
     setLoading(true);
     setData(null);
     void reload();
-    if (!intervalMs) return;
-    const id = setInterval(() => void reload(), intervalMs);
-    return () => clearInterval(id);
+    // Another computer was away and is back (L117).
+    const back = () => { if (failed.current) void reload(); };
+    window.addEventListener(MACHINE_BACK, back);
+    // A load slower than the interval (over the network) isn't asked again:
+    // only the newest answer counts, so none would ever get through.
+    const id = every ? setInterval(() => {
+      if (since.current === null || Date.now() - since.current > 30_000) void reload();
+    }, every) : undefined;
+    return () => {
+      clearInterval(id);
+      window.removeEventListener(MACHINE_BACK, back);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
 
@@ -159,7 +188,7 @@ export function repoLabels(repos: RepoEntry[]): Map<string, string> {
       labels.set(group[0].path, name);
       continue;
     }
-    const parents = group.map((r) => r.path.replace(/\/+$/, "").split("/").slice(0, -1));
+    const parents = group.map((r) => repoPath(r.path).replace(/[\\/]+$/, "").split(/[\\/]/).slice(0, -1));
     let depth = 1;
     const max = Math.max(...parents.map((p) => p.length));
     const suffix = (p: string[]) => p.slice(-depth).join("/") || "/";

@@ -28,6 +28,7 @@ pub mod exit;
 mod fix;
 mod github_app;
 mod issues;
+pub mod machines;
 mod new_repo;
 mod notify;
 pub mod paired_devices;
@@ -2161,6 +2162,7 @@ impl Client {
 /// the returned future is `Send` (the engine's futures are not), which lets
 /// async servers like the MCP handler call this freely.
 pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
+    pons_core::peers::refuse_remote_repo(repo)?;
     let mode = DaemonMode::from_env();
     if mode != DaemonMode::Off && !matches!(request, Request::Init { .. }) {
         match Client::connect(&socket_path()).await {
@@ -2179,6 +2181,7 @@ pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
 
 /// Run a request in-process on a dedicated thread.
 pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String> {
+    pons_core::peers::refuse_remote_repo(&repo)?;
     let handle = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

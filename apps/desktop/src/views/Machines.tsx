@@ -5,11 +5,70 @@
 // Same actions as `pons device ...`; agents can only list them.
 
 import { useState } from "react";
+import { machineUp, type Machine } from "../api";
+import { useMachines } from "../machines";
 import { api, timeAgo, type DeviceJoinCode, type DeviceView, type RepoEntry } from "../api";
 import { confirmDialog, ErrorBox, Spinner, useAction, usePoll } from "../ui";
 import "../pairPhone.css";
 
 const GB = 1024 ** 3;
+
+/** The owner's computers that run Pons (L117): they connect by themselves. */
+export function YourMachines() {
+  const machines = useMachines();
+  const sorted = [...(machines ?? [])].sort((a, b) => Number(b.this) - Number(a.this));
+  return (
+    <div className="card machines" id="assets-machines" style={{ marginBottom: 16 }}>
+      <div className="card-head">
+        <span className="grow">Your computers</span>
+      </div>
+      <div className="card-body small-text faint">
+        Computers signed in to your Tailscale account connect by themselves, except ones labeled shared.
+      </div>
+      {!machines && <div className="card-body"><Spinner /></div>}
+      {sorted.map((m) => <ConnectedMachine key={m.id} machine={m} />)}
+    </div>
+  );
+}
+
+function machineState(m: Machine): string {
+  if (m.this) return "This computer";
+  if (machineUp(m)) return "Connected";
+  switch (m.state) {
+    case "connecting": return "Connecting…";
+    case "refused": return "Not connected";
+    case "excluded": return "Left out";
+    default: return m.last_seen ? `Offline, seen ${timeAgo(m.last_seen)}` : "Offline";
+  }
+}
+
+function ConnectedMachine({ machine: m }: { machine: Machine }) {
+  const on = m.this || machineUp(m);
+  const action = useAction();
+  const [note, setNote] = useState<string | null>(null);
+  const allow = () =>
+    action.run("allow", async () => {
+      if (!(await confirmDialog(`Let ${m.name} connect to this computer again? It can use the projects and chats here and run commands, like you.`, "Allow again"))) return;
+      setNote((await api.machineAllow(m.id)).note);
+    });
+  return (
+    <div className="setting-row machine-row" style={{ alignItems: "flex-start" }}>
+      <span className={`dot ${on ? "acc" : ""}`} style={{ marginTop: 6 }} aria-hidden />
+      <div className="grow" style={{ minWidth: 0 }}>
+        <div style={{ fontWeight: 500 }}>{m.name}</div>
+        <div className="small-text faint">
+          {[machineState(m), m.os, m.version ? `Pons ${m.version}` : null,
+            !m.this && m.repos.length ? `${m.repos.length} project${m.repos.length === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ")}
+        </div>
+        {!on && m.error && <div className="small-text faint">{m.error}</div>}
+        {m.removed && <div className="small-text faint">You removed it, so it and this computer can't use each other.</div>}
+        {note && <div className="small-text faint">Allowed here, but {note}.</div>}
+        <ErrorBox error={action.error} />
+      </div>
+      {m.removed && <button className="btn small" disabled={!!action.busy} onClick={() => void allow()}>Allow again</button>}
+    </div>
+  );
+}
 
 export function MachinesSection() {
   const devices = usePoll(() => api.devices(), [], 10000);
@@ -20,7 +79,7 @@ export function MachinesSection() {
   const reload = () => void devices.reload();
 
   return (
-    <div className="card machines" id="assets-machines" style={{ marginBottom: 16 }}>
+    <div className="card machines" style={{ marginBottom: 16 }}>
       <div className="card-head">
         <span className="grow">Machines</span>
         <span className="faint" style={{ fontWeight: 400 }}>where checks can run</span>

@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, actorLabel, isAgent, splitList, timeAgo, type Issue, type IssueState, type IssueSyncOutcome } from "../api";
 import type { Go } from "../App";
+import { useRepoMachine } from "../machines";
 import { confirmDialog, Empty, ErrorBox, ExternalLink, Spinner, useAction, usePoll } from "../ui";
 
 /** How often the open Issues tab syncs with GitHub on its own. */
@@ -24,6 +25,9 @@ export function IssuesTab({ repo, go }: { repo: string; go: Go }) {
   // Every label and milestone, for the filters.
   const all = usePoll(() => api.issues(repo, null), [repo], 60000);
   const sync = useAction();
+  // Syncing with GitHub is the other computer's own (L117); its issues are shown as they are there.
+  const machine = useRepoMachine(repo);
+  const elsewhere = machine !== null;
   const [synced, setSynced] = useState<IssueSyncOutcome | null>(null);
 
   const labels = useMemo(() => [...new Set((all.data ?? []).flatMap((i) => i.labels))].sort(), [all.data]);
@@ -47,6 +51,7 @@ export function IssuesTab({ repo, go }: { repo: string; go: Go }) {
   const [autoSyncing, setAutoSyncing] = useState(false);
   const [autoError, setAutoError] = useState<string | null>(null);
   useEffect(() => {
+    if (elsewhere) return;
     let live = true;
     const quiet = async () => {
       if (!live || document.hidden) return;
@@ -65,7 +70,7 @@ export function IssuesTab({ repo, go }: { repo: string; go: Go }) {
     void quiet();
     const timer = window.setInterval(() => void quiet(), AUTO_SYNC_MS);
     return () => { live = false; window.clearInterval(timer); };
-  }, [repo]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [repo, elsewhere]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (selected) {
     return <IssueDetail repo={repo} issue={selected} go={go} onBack={() => { setSelected(null); void reload(); }} />;
@@ -91,10 +96,10 @@ export function IssuesTab({ repo, go }: { repo: string; go: Go }) {
         </select>
         <input className="input" style={{ width: 180 }} placeholder="Search" value={query} onChange={(e) => setQuery(e.target.value)} />
         <span className="grow" />
-        <button className="btn small" disabled={!!sync.busy} onClick={() => void doSync()}
+        {machine ? pending > 0 && <span className="faint small-text">{pending} to send. Sync on {machine.name}.</span> : <button className="btn small" disabled={!!sync.busy} onClick={() => void doSync()}
           title="Pull from and push to GitHub Issues (uses your gh login)">
           {sync.busy || autoSyncing ? <Spinner /> : null} Sync with GitHub{pending ? ` (${pending} to send)` : ""}
-        </button>
+        </button>}
         <button className="btn primary small" onClick={() => setCreating(true)}>New issue</button>
       </div>
 

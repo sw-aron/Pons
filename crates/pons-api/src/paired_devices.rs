@@ -17,7 +17,9 @@ pub enum DeviceKind {
     /// registrations, or is named like a phone.
     Phone,
     /// A machine from Devices (#134): a host that runs checks here
-    /// (purpose `device-runner`). Details live in Shared assets › Machines.
+    /// (purpose `device-runner`), details in Shared assets › Machines, or
+    /// another of the owner's machines that connected by itself (purpose
+    /// `peer`, L117).
     Machine,
     /// Anything else: a laptop's `pons` client, a cloud host, a script.
     Other,
@@ -55,7 +57,7 @@ pub struct PairedDevice {
 /// push registrations mean a phone; older phone tokens (made before the
 /// purpose existed) are recognised by name.
 pub fn kind_of(token: &TokenRecord, pushes: usize) -> DeviceKind {
-    if token.is_device_runner() {
+    if token.is_device_runner() || token.is_peer() {
         return DeviceKind::Machine;
     }
     if token.purpose.as_deref() == Some(remote::PURPOSE_PHONE) || pushes > 0 {
@@ -146,7 +148,8 @@ pub struct Removed {
 }
 
 /// Remove a device: forget its push registrations, then revoke its token
-/// (effective on its next request).
+/// (effective on its next request). One of the owner's machines (L117) stays
+/// out until they allow it again.
 pub fn remove(id_or_name: &str) -> Result<Removed, String> {
     let device = get(id_or_name, false)?;
     let pushes_removed =
@@ -183,6 +186,7 @@ mod tests {
             hash: "h".into(),
             created_at: 1,
             purpose: purpose.map(str::to_owned),
+            node: None,
         }
     }
 
@@ -190,6 +194,10 @@ mod tests {
     fn kinds() {
         assert_eq!(
             kind_of(&token("mini", Some("device-runner")), 0),
+            DeviceKind::Machine
+        );
+        assert_eq!(
+            kind_of(&token("phone", Some("peer")), 0),
             DeviceKind::Machine
         );
         assert_eq!(kind_of(&token("x", Some("phone")), 0), DeviceKind::Phone);

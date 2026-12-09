@@ -7,7 +7,7 @@
 // keys, so a first-run tour over it is never disturbed.
 
 import { useState, type ReactNode } from "react";
-import { api, terminalApp, TERMINAL_APPS } from "../api";
+import { api, GENERAL_CHAT, terminalApp, TERMINAL_APPS } from "../api";
 import { checkSetup, skipTailscale, useGeneralSetup, type SetupState } from "../generalSetup";
 import { cliState, type AgentCli, type AgentSetup } from "../generalSetupRules";
 import { Copyable } from "../tour/ConnectAgents";
@@ -124,7 +124,7 @@ function TerminalCommand({ command, label, setup, primary }: { command: string; 
   const app = TERMINAL_APPS.find((t) => t.id === terminalApp())?.label ?? "Terminal";
   const run = () =>
     void action.run("run", async () => {
-      await api.openInTerminal(setup.home, command, terminalApp());
+      await api.openInTerminal(GENERAL_CHAT, setup.home, command, terminalApp());
       setOpened(true);
     });
   return (

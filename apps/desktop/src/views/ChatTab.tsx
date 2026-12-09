@@ -11,6 +11,7 @@
 import { useMemo, useState } from "react";
 import { api, errorText, GENERAL_CHAT, tokens, type ChatStatus } from "../api";
 import type { Go } from "../App";
+import { repoPath } from "../machineRoute";
 import { confirmDialog, usePoll } from "../ui";
 import type { GeneralWatch } from "../api";
 import { TopBar } from "./LaneView";
@@ -59,7 +60,7 @@ export function GeneralChat({ go }: { go: Go }) {
   );
 }
 
-export function ChatTab({ repo, go, cwd = repo }: { repo: string; go: Go; cwd?: string | null }) {
+export function ChatTab({ repo, go, cwd = repoPath(repo) }: { repo: string; go: Go; cwd?: string | null }) {
   const general = repo === GENERAL_CHAT;
   const [generation, setGeneration] = useState(0);
   const remember = <T extends { status: ChatStatus }>(reply: T): T => {
@@ -78,6 +79,7 @@ export function ChatTab({ repo, go, cwd = repo }: { repo: string; go: Go; cwd?: 
     cwd,
     setMode: (mode) => api.chatMode(repo, mode),
     unsend: (id) => api.chatUnsend(repo, id),
+    attachment: (message, index) => api.chatAttachment(repo, message, index),
   }), [repo, cwd]);
 
   return (

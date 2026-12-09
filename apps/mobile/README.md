@@ -143,7 +143,7 @@ Open the build's link on the phone (or scan its QR code) to install it.
    Mac on the same tailnet), have ponsd listen on the Mac's tailnet address:
 
    ```sh
-   pons daemon serve-remote --listen 100.83.123.19:7878
+   pons daemon serve-remote --listen 100.101.102.103:7878
    ```
 
    (Use your Mac's own address from `tailscale ip -4`; `serve-remote
@@ -156,7 +156,7 @@ Open the build's link on the phone (or scan its QR code) to install it.
 2. Check the address answers (from any device on the tailnet):
 
    ```sh
-   curl http://arons-mac-mini.tailfa0550.ts.net:7878/v1/health
+   curl http://mac-mini.tail1a2b3c.ts.net:7878/v1/health
    ```
 
 3. On the Mac, open Pons › Settings › Pair a phone, check the address

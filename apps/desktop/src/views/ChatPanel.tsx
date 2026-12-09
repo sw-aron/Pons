@@ -7,14 +7,16 @@
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  api, duration, errorText, GENERAL_CHAT, inTauri, terminalApp, type ApprovalMode, type ChatEntry, type ChatQueued,
-  type ChatStatus, type SendExtras, type ShellOutput,
+  api, duration, errorText, GENERAL_CHAT, inTauri, MACHINE_BACK, terminalApp, type ApprovalMode, type ChatEntry, type ChatQueued,
+  type AttachmentInput, type ChatAttachmentData, type ChatStatus, type SendExtras, type ShellOutput,
 } from "../api";
 import type { Go } from "../App";
+import { isRemote } from "../machineRoute";
+import { AwayLine, useRepoMachine } from "../machines";
 import { Markdown, type CodeActions } from "../markdown";
 import { confirmDialog, ErrorBox, ExternalLink, Spinner } from "../ui";
 import { describeTool, toolName, type ActionLink } from "./chatActions";
-import { UserMessage } from "./ChatAttachments";
+import { UserMessage, type ReadAttachment } from "./ChatAttachments";
 import { Composer, type ComposerHandle } from "./ChatComposer";
 import { useAgentOptions } from "./ModelPicker";
 import { ChatDecisions } from "./Decisions";
@@ -24,6 +26,8 @@ import { WaitingList } from "./WaitingList";
 
 const HISTORY = 200;
 const WAIT_MS = 25000;
+/** Between one answer about a chat on another computer and asking for the next: each takes a check of that computer. */
+const REMOTE_GAP_MS = 1000;
 export const COST_NOTE = "An estimate at API prices. With a Claude subscription you aren't billed per turn.";
 
 type ResultEntry = Extract<ChatEntry, { kind: "tool_result" }>;
@@ -48,6 +52,8 @@ export interface ChatSource<S extends ChatStatus = ChatStatus> {
   setMode?: (mode: ApprovalMode | "default") => Promise<S>;
   /** Take back a queued message (#183; the main chat only). */
   unsend?: (id: number) => Promise<{ message: ChatQueued; status: S }>;
+  /** A sent message's file, from the computer that has it (the main chat only). */
+  attachment?: (message: number, index: number) => Promise<ChatAttachmentData>;
 }
 
 export interface ChatPanelProps<S extends ChatStatus> {
@@ -76,7 +82,11 @@ export interface ChatPanelProps<S extends ChatStatus> {
 
 export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   const { repo, go, source, reloadKey, draftKey, noun, kind, lane, header, empty, historyHint, readOnly } = props;
-  const agentOptions = useAgentOptions();
+  // The other computer this chat is on (L117). While it's away, what's loaded
+  // stays and nothing can be sent; the loop below picks up again by itself.
+  const machine = useRepoMachine(repo);
+  const away = machine?.away ?? null;
+  const agentOptions = useAgentOptions(repo);
   const defaults = useMemo(() => {
     const s = agentOptions?.settings;
     if (!s) return { model: null, effort: null };
@@ -95,6 +105,9 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   const [unsentHere, setUnsentHere] = useState<Set<number>>(new Set());
   const sourceRef = useRef(source);
   sourceRef.current = source;
+
+  // It's back: what went wrong while it was away is over.
+  useEffect(() => { if (!away) setConnError(null); }, [away]);
 
   // Load history, then follow it.
   useEffect(() => {
@@ -131,7 +144,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           if (cancelled) return;
           setConnError(errorText(err));
           setLoaded(true);
-          await sleep(3000);
+          await pause(3000);
         }
       }
       while (!cancelled) {
@@ -141,10 +154,11 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           add(next.entries);
           setStatus(next.status);
           setConnError(null);
+          if (isRemote(repo)) await pause(REMOTE_GAP_MS);
         } catch (err) {
           if (cancelled) return;
           setConnError(errorText(err));
-          await sleep(3000);
+          await pause(3000);
         }
       }
     })();
@@ -164,11 +178,12 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   };
   const cwd = source.cwd ?? null;
   const codeActions = useMemo<CodeActions>(() => ({
-    run: source.run ? (command) => void run(command) : undefined,
-    openInTerminal: cwd && inTauri
-      ? (command) => { api.openInTerminal(cwd, command, terminalApp()).catch((err) => setError(errorText(err))); }
+    run: source.run && !away ? (command) => void run(command) : undefined,
+    runOn: machine?.name,
+    openInTerminal: cwd && inTauri && !machine
+      ? (command) => { api.openInTerminal(repo, cwd, command, terminalApp()).catch((err) => setError(errorText(err))); }
       : undefined,
-  }), [source, cwd]); // eslint-disable-line react-hooks/exhaustive-deps
+  }), [source, cwd, machine?.name, away]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const send = async (text: string, extras: SendExtras) => {
     setError(null);
@@ -203,10 +218,20 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     ))) return;
     setError(null);
     try {
+      // Another computer takes files as bytes, not its own paths: get them
+      // first, so a failure leaves the message where it is.
+      let bytes: AttachmentInput[] | undefined;
+      if (edit && machine) {
+        const files = status?.queue.find((q) => q.id === id)?.attachments ?? [];
+        bytes = await Promise.all(files.map(async (f, i) => {
+          const d = await source.attachment!(id, i);
+          return { name: f.name, mime: f.mime, data: d.data };
+        }));
+      }
       const r = await unsend(id);
       setUnsentHere((prev) => new Set(prev).add(id));
       setStatus(r.status);
-      if (edit) composer.current?.fill(r.message.text, r.message.attachments ?? []);
+      if (edit) composer.current?.fill(r.message.text, r.message.attachments ?? [], bytes);
     } catch (err) { setError(errorText(err)); }
   } : undefined;
 
@@ -226,9 +251,9 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   return (
     <div className="chat">
       {header?.({ status, setError, clear: () => setEntries([]) })}
-      <Transcript repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={empty} historyHint={historyHint}
-        actions={codeActions} source={source} setError={setError} unsentHere={unsentHere}
-        takeBack={locked ? undefined : takeBack} onStop={() => void stop(false)} />
+      <Transcript repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={machine && !status ? null : empty} historyHint={historyHint}
+        away={!!away} actions={codeActions} source={source} setError={setError} unsentHere={unsentHere}
+        takeBack={locked || away ? undefined : takeBack} onStop={() => void stop(false)} />
       <div className="chat-bottom">
         <div className="chat-column">
           {repo === GENERAL_CHAT && <WaitingList go={go} />}
@@ -237,14 +262,16 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
               onDone={(done, next) => setStatus((s) => (next as S | null)
                 ?? (s && { ...s, decisions: s.decisions?.filter((d) => d.id !== done.id) }))} />
           )}
-          <ErrorBox error={error ?? (connError ? `Can't reach the chat: ${connError}` : null)} />
+          <ErrorBox error={error ?? (connError && !away ? `Can't reach the chat: ${connError}` : null)} />
+          <AwayLine machine={machine} tail="Your draft stays here." />
           {locked ? (
             <div className="chat-notice">{locked}</div>
           ) : (
             <Composer repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
               canClearQueue={source.canClearQueue} defaults={defaults} mode={mode}
               onSend={send} onStop={(clear) => void stop(clear)}
-              onRun={source.run ? run : undefined} runDir={cwd} handle={composer} />
+              onRun={source.run ? run : undefined} runDir={cwd} handle={composer}
+              machine={machine} textOnly={!!machine && kind === "agent"} />
           )}
         </div>
       </div>
@@ -252,8 +279,13 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   );
 }
 
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
+/** Wait before trying again; less when another computer is back meanwhile. */
+function pause(ms: number) {
+  return new Promise<void>((resolve) => {
+    const done = () => { clearTimeout(timer); window.removeEventListener(MACHINE_BACK, done); resolve(); };
+    const timer = setTimeout(done, ms);
+    window.addEventListener(MACHINE_BACK, done);
+  });
 }
 
 // ---------- transcript ----------
@@ -265,10 +297,12 @@ function atEnd(el: HTMLElement) {
 
 function Transcript(props: {
   repo: string; go: Go; entries: ChatEntry[]; status: ChatStatus | null; loaded: boolean; empty: ReactNode; historyHint: string;
+  /** The chat's computer is offline (L117). */
+  away: boolean;
   actions: CodeActions; source: ChatSource<ChatStatus>; setError: (error: string | null) => void;
   unsentHere: Set<number>; takeBack?: (id: number, edit: boolean) => Promise<void>; onStop: () => void;
 }) {
-  const { repo, go, entries, status, loaded, empty, historyHint, actions, source, setError, unsentHere, takeBack, onStop } = props;
+  const { repo, go, entries, status, loaded, empty, historyHint, away, actions, source, setError, unsentHere, takeBack, onStop } = props;
   const scroller = useRef<HTMLDivElement>(null);
   const log = useRef<HTMLDivElement>(null);
   // Whether the reader is at the end, so the view follows it.
@@ -404,7 +438,8 @@ function Transcript(props: {
         }
       }
       const row = <EntryRow key={e.seq} repo={repo} go={go} entry={e} live={false} queued={queued.has(e.seq)}
-        nextStep={nextStep.has(e.seq)} starting={starting.has(e.seq)} spoke={false} userActions={userActions} />;
+        nextStep={nextStep.has(e.seq)} starting={starting.has(e.seq)} spoke={false} userActions={userActions}
+        read={source.attachment && ((index) => source.attachment!(e.seq, index))} />;
       if (queued.has(e.seq)) { waiting.push(row); continue; }
       const at = answeredBy.get(e.seq);
       if (at !== undefined && at > e.seq + 1) {
@@ -473,7 +508,7 @@ function Transcript(props: {
           <div className="chat-notice">Showing the latest {HISTORY} entries. {historyHint}</div>
         )}
         {rows}
-        {running && <Working status={status!} />}
+        {running && !away && <Working status={status!} />}
         {waiting}
       </div>
     </div>
@@ -568,8 +603,10 @@ function EntryRow(props: {
   actions?: CodeActions;
   /** Edit / Unsend on a person's message (#183). */
   userActions?: ReactNode;
+  /** Reads a person's message's files. */
+  read?: ReadAttachment;
 }) {
-  const { repo, go, entry: e, result, live, queued, starting, spoke, actions, userActions, nextStep } = props;
+  const { repo, go, entry: e, result, live, queued, starting, spoke, actions, userActions, nextStep, read } = props;
   const queuedChip = queued && (nextStep
     ? <span className="chip" title="The chat reads it when its current step ends (a tool finishes or it finishes a message). Until then you can edit or unsend it.">sends at the next step</span>
     : <span className="chip">queued</span>);
@@ -585,7 +622,7 @@ function EntryRow(props: {
             </div>
           )}
           <div className="chat-user-row">
-            <div className="chat-user-body"><UserMessage text={e.text} attachments={e.attachments ?? []} /></div>
+            <div className="chat-user-body"><UserMessage repo={repo} text={e.text} attachments={e.attachments ?? []} read={read} /></div>
             <SentTime ts={e.ts} />
           </div>
           {userActions}
@@ -729,7 +766,7 @@ function ShellRow(props: {
           <button type="button" className="btn ghost small" disabled={busy === "stop"} onClick={() => void stop()}>Stop</button>
         )}
         {!running && s.command && actions.run && (
-          <button type="button" className="btn ghost small" title="Run it again" onClick={() => actions.run!(s.command!)}>Run again</button>
+          <button type="button" className="btn ghost small" title={actions.runOn ? `Run it again on ${actions.runOn}` : "Run it again"} onClick={() => actions.run!(s.command!)}>Run again</button>
         )}
         {s.command && actions.openInTerminal && (
           <button type="button" className="btn ghost small" title="Open your terminal here and run it there (best for servers)"

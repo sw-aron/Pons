@@ -421,6 +421,14 @@ pub fn device_peer_allowed(ip: IpAddr, forwarded: bool) -> bool {
     !forwarded && crate::tailscale::peer_allowed(ip)
 }
 
+/// The host in a device's URL.
+pub fn device_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    Some(crate::cloud::url_host(rest)).filter(|h| !h.is_empty())
+}
+
 fn token_account(id: &str) -> String {
     format!("device:{id}:token")
 }
@@ -1130,8 +1138,8 @@ mod tests {
     #[test]
     fn ssh_targets() {
         assert!(validate_ssh_target("flowform-lab-server-agent").is_ok());
-        assert!(validate_ssh_target("aronmiguel@172.16.0.74").is_ok());
-        assert!(validate_ssh_target("aronmiguel@laptop-nlfs6uil.tailfa0550.ts.net").is_ok());
+        assert!(validate_ssh_target("owner@192.168.0.74").is_ok());
+        assert!(validate_ssh_target("owner@laptop-abcd1234.tail1a2b3c.ts.net").is_ok());
         assert!(validate_ssh_target("me@host:2222").is_ok());
         assert!(validate_ssh_target("-oProxyCommand=x").is_err());
         assert!(validate_ssh_target("a b").is_err());

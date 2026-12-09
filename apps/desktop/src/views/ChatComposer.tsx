@@ -21,6 +21,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefO
 import {
   api, errorText, inTauri, type ApprovalMode, type AttachmentInput, type ChatAttachment, type ChatStatus, type SendExtras,
 } from "../api";
+import type { RepoMachine } from "../machines";
 import { Spinner } from "../ui";
 import { ModelPicker, type ModelChoice } from "./ModelPicker";
 import { insertTokens, removeAttachmentToken, renumber, syncAttachmentTokens } from "../../../../packages/pons-client/src/attachmentRefs";
@@ -28,10 +29,14 @@ import { ApprovalModePicker } from "./ApprovalMode";
 
 /** The most one attachment may be (the backend checks too). */
 export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+/** The most a message's files may be together on another computer: a request there is at most 4 MB, and base64 adds a third. */
+const REMOTE_MAX_BYTES = 2.8 * 1024 * 1024;
 const MAX_FILES = 10;
 const MENTION_ROWS = 8;
 /** The tallest the textarea gets, in px, before it scrolls (as in styles.css). */
 const INPUT_MAX = 220;
+
+const TEXT_ONLY = "Files can't go to a lane's agent on another computer yet.";
 
 interface Pending {
   key: string;
@@ -63,13 +68,17 @@ export interface ComposerProps {
   mode?: ApprovalModeProps | null;
   /** Set to what the panel can do to the composer (Edit on a queued message, #183). */
   handle?: MutableRefObject<ComposerHandle | null>;
+  /** The other computer the chat is on (L117): files go as bytes, and nothing is sent while it's away. */
+  machine?: RepoMachine | null;
+  /** Only text can be sent: no files, no choice of model. */
+  textOnly?: boolean;
 }
 
 /** Lets the panel put an unsent message back in the composer (#183). */
 export interface ComposerHandle {
   isEmpty: () => boolean;
-  /** Replace the text and attachments (the message's own, already stored). */
-  fill: (text: string, attachments: ChatAttachment[]) => void;
+  /** Replace the text and attachments (the message's own, already stored; `bytes` when they're stored on another computer). */
+  fill: (text: string, attachments: ChatAttachment[], bytes?: AttachmentInput[]) => void;
 }
 
 export interface ApprovalModeProps {
@@ -80,7 +89,9 @@ export interface ApprovalModeProps {
 }
 
 export function Composer(props: ComposerProps) {
-  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop, onRun, runDir, mode, handle } = props;
+  const { repo, lane, draftKey, noun, status, canClearQueue, defaults, onSend, onStop, onRun, runDir, mode, handle, machine, textOnly } = props;
+  const away = machine?.away ?? null;
+  const picker = useRef<HTMLInputElement>(null);
   const [text, setText] = useState(() => readDraft(draftKey));
   const [files, setFiles] = useState<Pending[]>([]);
   const [choice, setChoice] = useState<ModelChoice>({ model: null, effort: null });
@@ -100,10 +111,11 @@ export function Composer(props: ComposerProps) {
   if (handle) {
     handle.current = {
       isEmpty: () => !latest.current.text.trim() && !latest.current.files.length,
-      fill: (nextText, attachments) => {
+      fill: (nextText, attachments, bytes) => {
         // Its tokens ([Image #1]…) already match the attachments' order.
-        const nextFiles: Pending[] = attachments.map((a) => ({
-          key: key(), name: a.name, mime: a.mime, size: a.size, input: { path: a.path, name: a.name, mime: a.mime },
+        const nextFiles: Pending[] = attachments.map((a, i) => ({
+          key: key(), name: a.name, mime: a.mime, size: a.size, input: bytes ? bytes[i] : { path: a.path, name: a.name, mime: a.mime },
+          preview: bytes && a.mime.startsWith("image/") ? `data:${a.mime};base64,${bytes[i].data}` : undefined,
         }));
         latest.current = { text: nextText, files: nextFiles };
         setText(nextText);
@@ -111,7 +123,7 @@ export function Composer(props: ComposerProps) {
         setNote(null);
         for (const f of nextFiles) {
           if (!f.mime.startsWith("image/") || !f.input.path) continue;
-          api.attachmentPreview(f.input.path).then(
+          api.attachmentPreview(repo, f.input.path).then(
             (url) => setFiles((all) => all.map((x) => (x.key === f.key ? { ...x, preview: url } : x))),
             () => {},
           );
@@ -169,6 +181,10 @@ export function Composer(props: ComposerProps) {
     if (prev.length + ok.length > MAX_FILES) {
       setNote(`A message takes at most ${MAX_FILES} attachments.`);
       ok = ok.slice(0, Math.max(0, MAX_FILES - prev.length));
+    }
+    if (machine && [...prev, ...ok].reduce((n, f) => n + (f.size ?? 0), 0) > REMOTE_MAX_BYTES) {
+      setNote(`Files for a chat on ${machine.name} can be at most ${mb(REMOTE_MAX_BYTES)} together.`);
+      return;
     }
     if (!ok.length) return;
     const el = area.current;
@@ -247,13 +263,17 @@ export function Composer(props: ComposerProps) {
         if (p.type === "enter" || p.type === "over") setDragging(inside(p.position));
         else if (p.type === "drop") {
           setDragging(false);
-          if (inside(p.position)) addPaths(p.paths);
+          if (!inside(p.position)) return;
+          // A path here means nothing there, and the webview can't read it.
+          if (machine) setNote(textOnly ? TEXT_ONLY : `Use the paperclip or paste to attach files to a chat on ${machine.name}.`);
+          else addPaths(p.paths);
         }
       })).then((u) => { if (cancelled) u(); else unlisten = u; }, () => {});
     return () => { cancelled = true; unlisten?.(); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const pickFiles = async () => {
+    if (machine) { picker.current?.click(); return; }
     try {
       const paths = await api.pickFiles("Attach files");
       addPaths(paths);
@@ -263,7 +283,7 @@ export function Composer(props: ComposerProps) {
 
   const submit = async () => {
     const msg = text.trim();
-    if ((!msg && !files.length) || sending) return;
+    if ((!msg && !files.length) || sending || away) return;
     if (shell && onRun) {
       const command = msg.slice(1).trim();
       if (!command) return;
@@ -344,7 +364,7 @@ export function Composer(props: ComposerProps) {
     }
   };
 
-  const canSend = (shell ? text.trim().length > 1 : !!text.trim() || files.length > 0) && !sending;
+  const canSend = (shell ? text.trim().length > 1 : !!text.trim() || files.length > 0) && !sending && !away;
   const placeholder = running && status?.live
     ? `Message ${noun} (it sees this at its next step)`
     : running ? `Message ${noun} (queued until this turn ends)` : `Ask anything. @ files, / commands${onRun ? ", ! to run a command" : ""}`;
@@ -357,7 +377,8 @@ export function Composer(props: ComposerProps) {
         if (inTauri) return;
         e.preventDefault();
         setDragging(false);
-        void addFileObjects(Array.from(e.dataTransfer.files));
+        if (textOnly) setNote(TEXT_ONLY);
+        else void addFileObjects(Array.from(e.dataTransfer.files));
       }}>
       {mention && (repoFiles === null || mention.list.length > 0) && (
         <div className="mention-menu" role="listbox">
@@ -400,21 +421,28 @@ export function Composer(props: ComposerProps) {
           const pasted = Array.from(e.clipboardData.files);
           if (pasted.length) {
             e.preventDefault();
-            void addFileObjects(pasted);
+            if (textOnly) setNote(TEXT_ONLY);
+            else void addFileObjects(pasted);
           }
         }}
       />
       {note && <div className="composer-note small-text">{note}</div>}
       {shell && (
         <div className="composer-note small-text faint ellipsis" title={runDir ?? undefined}>
-          Runs as you{runDir ? ` in ${runDir}` : ""}. Its output shows here and goes with {noun}'s next turn.
+          Runs as you{machine ? ` on ${machine.name}` : ""}{runDir ? ` in ${runDir}` : ""}. Its output shows here and goes with {noun}'s next turn.
         </div>
       )}
       <div className="chat-composer-bar">
-        <button type="button" className="composer-tool icon" title="Attach files (or drop or paste them)"
-          onClick={() => void pickFiles()}>
-          <PaperclipIcon size={15} />
-        </button>
+        {!textOnly && (
+          <button type="button" className="composer-tool icon" title={machine ? "Attach files (or paste them)" : "Attach files (or drop or paste them)"}
+            onClick={() => void pickFiles()}>
+            <PaperclipIcon size={15} />
+          </button>
+        )}
+        {machine && (
+          <input ref={picker} type="file" multiple hidden
+            onChange={(e) => { void addFileObjects(Array.from(e.target.files ?? [])); e.target.value = ""; area.current?.focus(); }} />
+        )}
         <span className="grow" />
         {running && status && status.queued > 0 && (
           <span className="faint small-text">{status.queued} queued</span>
@@ -423,17 +451,17 @@ export function Composer(props: ComposerProps) {
           <button type="button" className="btn ghost small" onClick={() => onStop(true)}>Stop and drop queue</button>
         )}
         {mode && <ApprovalModePicker {...mode} />}
-        <ModelPicker model={model} effort={effort}
+        {!textOnly && <ModelPicker repo={repo} model={model} effort={effort}
           onChange={(c) => setChoice((prev) => ({
             model: c.model !== undefined ? c.model : prev.model,
             effort: c.effort !== undefined ? c.effort : prev.effort,
-          }))} />
-        {running && !shell ? (
+          }))} />}
+        {running && !shell && !away ? (
           <button type="button" className="send-btn stop" title="Stop the running turn" aria-label="Stop" onClick={() => onStop(false)}>
             <span className="stop-square" />
           </button>
         ) : (
-          <button type="button" className="send-btn" title={shell ? "Run (Enter)" : "Send (Enter)"} aria-label={shell ? "Run" : "Send"}
+          <button type="button" className="send-btn" title={away ? `${machine!.name} is ${away}` : shell ? "Run (Enter)" : "Send (Enter)"} aria-label={shell ? "Run" : "Send"}
             disabled={!canSend} onClick={() => void submit()}>
             {sending ? <Spinner /> : (
               <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
@@ -465,7 +493,7 @@ function useRepoFiles(repo: string, lane: string | null, want: boolean): string[
     if (!want || loaded.current === k) return;
     loaded.current = k;
     setFiles(null);
-    api.files(repo, lane).then((l) => setFiles(l.files), () => setFiles([]));
+    api.files(repo, lane).then((l) => setFiles(l.files), () => { loaded.current = null; setFiles([]); });
   }, [repo, lane, want]);
   return files;
 }

@@ -94,7 +94,7 @@ session) if it's online, idle or busy, else to **GitHub-hosted**
 | --- | --- | --- | --- | --- |
 | Mac Studio (`ssh flowform-lab-server-agent`) | `studio-1`, `studio-2` in `~/actions-runner-1`, `-2` | `pons-mac` | user `claude` | LaunchDaemons `com.pons.runner.studio-N` (always on) |
 | Mac mini (the owner's desk machine) | `mac-mini` in `~/actions-runner` | `pons-mac-mini` | user `aron` | `./svc.sh` LaunchAgent (runs while aron is logged in) |
-| Windows laptop (`aronmiguel@laptop-nlfs6uil`) | `C:\actions-runner` | `pons-windows` | | service, never sleeps on AC |
+| Windows laptop (`owner@laptop-abcd1234`) | `C:\actions-runner` | `pons-windows` | | service, never sleeps on AC |
 
 Each runner has its own `_tools` (`CARGO_HOME`, `RUSTUP_HOME` set in the
 runner's `.env`) and a job-start hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`)

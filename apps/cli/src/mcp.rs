@@ -4376,6 +4376,23 @@ memory, tools, owner labels), the latest check run, routing rules per repo. Read
     }
 
     #[tool(
+        description = "The owner's machines: this one and the other computers on their Tailscale account running Pons, \
+with state (connected, connecting, offline, refused, excluded), version and projects. Read only: nothing can be sent to \
+another machine from here."
+    )]
+    async fn pons_machines(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            tokio::task::spawn_blocking(pons_api::machines::list)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r),
+        )
+    }
+
+    #[tool(
         description = "Make a one-time join code for pairing a new machine (works once, ten minutes). Owner only: needs \
 confirm_human=true and is refused when $PONS_ACTOR is an agent. Agents must not pair devices."
     )]
