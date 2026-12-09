@@ -22,6 +22,24 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.16",
+    date: "2026-12-08",
+    items: [
+      {
+        title: "One General on every computer",
+        text: "General is the same chat on all your computers, and Decisions shows what's waiting on you from each of them.",
+      },
+      {
+        title: "A sidebar you can resize and hide",
+        text: "Drag the sidebar's edge to resize it, or hide it with the button at its top or ⌘\\. The Files tab's file list resizes too.",
+      },
+      {
+        title: "Clearer limits for agents",
+        text: "Actions only you should take, like changing access or approving secrets, are kept from agents more consistently.",
+      },
+    ],
+  },
+  {
     version: "0.2.15",
     date: "2026-12-08",
     items: [
