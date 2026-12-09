@@ -704,7 +704,7 @@ mod tests {
     fn ranges() {
         for yes in [
             "100.64.0.1",
-            "100.83.123.19",
+            "100.101.102.103",
             "100.127.255.255",
             "fd7a:115c:a1e0::1",
             "fd7a:115c:a1e0:ab12::53",
@@ -746,13 +746,13 @@ mod tests {
         json!({
             "Version": "1.76.1",
             "BackendState": "Running",
-            "TailscaleIPs": ["100.83.123.19", "fd7a:115c:a1e0::7a01:7b13"],
+            "TailscaleIPs": ["100.101.102.103", "fd7a:115c:a1e0::1234:5678"],
             "Self": {
                 "ID": "n123",
                 "HostName": "Arons-MacBook-Pro",
                 "DNSName": "arons-macbook-pro.tail1a2b3.ts.net.",
                 "OS": "macOS",
-                "TailscaleIPs": ["100.83.123.19", "fd7a:115c:a1e0::7a01:7b13"],
+                "TailscaleIPs": ["100.101.102.103", "fd7a:115c:a1e0::1234:5678"],
                 "Online": true
             },
             "MagicDNSSuffix": "tail1a2b3.ts.net",
@@ -768,10 +768,10 @@ mod tests {
     #[test]
     fn status_json() {
         let info = parse_status(&sample(), "tailscale").unwrap();
-        assert_eq!(info.ipv4, Some("100.83.123.19".parse().unwrap()));
+        assert_eq!(info.ipv4, Some("100.101.102.103".parse().unwrap()));
         assert_eq!(
             info.ipv6,
-            Some("fd7a:115c:a1e0::7a01:7b13".parse().unwrap())
+            Some("fd7a:115c:a1e0::1234:5678".parse().unwrap())
         );
         assert_eq!(
             info.dns_name.as_deref(),
@@ -783,7 +783,7 @@ mod tests {
         );
         assert_eq!(
             info.ip_url(7878).as_deref(),
-            Some("http://100.83.123.19:7878")
+            Some("http://100.101.102.103:7878")
         );
         assert_eq!(info.addrs().len(), 2);
     }
@@ -858,7 +858,7 @@ mod tests {
             Some("arons-macbook-pro.tail1a2b3.ts.net")
         );
         assert_eq!(m.magicdns_suffix.as_deref(), Some("tail1a2b3.ts.net"));
-        assert_eq!(m.ipv4, Some("100.83.123.19".parse().unwrap()));
+        assert_eq!(m.ipv4, Some("100.101.102.103".parse().unwrap()));
 
         let mut login = sample();
         login["BackendState"] = json!("NeedsLogin");

@@ -600,10 +600,10 @@ let mockDevices: import("./api").DeviceView[] =
           last_run: { id: "r1", device: "studio", repo: REPO, lane: "feat-login", commit_id: "a1b2c3d4e5f6", state: "running", summary: "1 check(s)", started_at: Date.now() / 1000 - 40 },
         },
         {
-          name: "laptop", connection: "ssh", url: "", ssh: "aronmiguel@172.16.0.74",
+          name: "laptop", connection: "ssh", url: "", ssh: "owner@192.168.0.74",
           labels: ["windows", "x86_64", "cpus:22", "mem:63g", "cargo", "node", "git"], owner_labels: [],
           info: { hostname: "LAPTOP", os: "windows", arch: "x86_64", cpus: 22, memory_bytes: 63 * GB, tools: ["cargo", "node", "git"], version: "" },
-          added_at: Date.now() / 1000 - 86400, online: false, last_seen: Date.now() / 1000 - 7200, error: "ssh: connect to host 172.16.0.74 port 22: Operation timed out",
+          added_at: Date.now() / 1000 - 86400, online: false, last_seen: Date.now() / 1000 - 7200, error: "ssh: connect to host 192.168.0.74 port 22: Operation timed out",
           last_run: { id: "r0", device: "laptop", repo: REPO, lane: "fix-paths", commit_id: "0f9e8d7c6b5a", state: "pass", summary: "tests pass", started_at: Date.now() / 1000 - 9000, finished_at: Date.now() / 1000 - 8700 },
         },
       ];
@@ -907,7 +907,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return { root: entry.path, trunk: "main", lanes_dir: `~/.pons/lanes/${entry.name}` };
     }
     case "daemon_status":
-      return { running: true, socket: "~/.pons/ponsd.sock", info: { version: "0.1.0", repos: [REPO], http: "100.83.123.19:7878" } };
+      return { running: true, socket: "~/.pons/ponsd.sock", info: { version: "0.1.0", repos: [REPO], http: "100.101.102.103:7878" } };
     case "assets":
       return assets;
     case "agents":
@@ -1795,7 +1795,7 @@ async function mockChat(method: string, p: Record<string, unknown>, repo: string
 
 const remoteStart = new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("remote") ?? "off";
 const TS_DNS = "http://studio-mac.tail1a2b3.ts.net:7878";
-const TS_IP = "http://100.83.123.19:7878";
+const TS_IP = "http://100.101.102.103:7878";
 // ?tailscale=running (default) | missing | stopped | signedout picks where
 // Tailscale stands on this Mac. "Open Tailscale" in the preview signs in.
 const tsStart = new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("tailscale") ?? "running";
@@ -1819,7 +1819,7 @@ async function mockTailscale(command: string): Promise<unknown> {
     dns_name: running ? "studio-mac.tail1a2b3.ts.net" : null,
     tailnet: running ? "you@example.com" : null,
     magicdns_suffix: running ? "tail1a2b3.ts.net" : null,
-    ipv4: running ? "100.83.123.19" : null,
+    ipv4: running ? "100.101.102.103" : null,
   } satisfies TailscaleState;
 }
 
@@ -1858,7 +1858,7 @@ async function mockRemoteAccess(command: string, args: Record<string, unknown>):
     } else if (remoteMock.listener === "retrying") {
       listener = { ...base, state: "retrying", detail: "binding 127.0.0.1:7878: Address already in use (os error 48)", addrs: [], retry_in_secs: 16 };
     } else if (ts) {
-      listener = { ...base, state: "listening", addrs: ["100.83.123.19:7878", "[fd7a:115c:a1e0::1d33:7b15]:7878"], url: TS_DNS, ip_url: TS_IP, magicdns_url: TS_DNS };
+      listener = { ...base, state: "listening", addrs: ["100.101.102.103:7878", "[fd7a:115c:a1e0::1234:5678]:7878"], url: TS_DNS, ip_url: TS_IP, magicdns_url: TS_DNS };
     } else {
       listener = { ...base, state: "listening", addrs: ["127.0.0.1:7878"], url: "http://127.0.0.1:7878", ip_url: "http://127.0.0.1:7878" };
     }

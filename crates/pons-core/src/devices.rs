@@ -1138,8 +1138,8 @@ mod tests {
     #[test]
     fn ssh_targets() {
         assert!(validate_ssh_target("flowform-lab-server-agent").is_ok());
-        assert!(validate_ssh_target("aronmiguel@172.16.0.74").is_ok());
-        assert!(validate_ssh_target("aronmiguel@laptop-nlfs6uil.tailfa0550.ts.net").is_ok());
+        assert!(validate_ssh_target("owner@192.168.0.74").is_ok());
+        assert!(validate_ssh_target("owner@laptop-abcd1234.tail1a2b3c.ts.net").is_ok());
         assert!(validate_ssh_target("me@host:2222").is_ok());
         assert!(validate_ssh_target("-oProxyCommand=x").is_err());
         assert!(validate_ssh_target("a b").is_err());

@@ -54,7 +54,7 @@ test("normalises typed-in addresses", () => {
 
 test("plain http only for tailnet and local addresses", () => {
   for (const ok of [
-    "http://100.83.123.19:7878",
+    "http://100.101.102.103:7878",
     "http://arons-mac.tail1234.ts.net:7878",
     "http://[fd7a:115c:a1e0::1]:7878",
     "http://localhost:7878",

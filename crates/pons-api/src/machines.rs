@@ -1020,8 +1020,8 @@ mod tests {
         Node {
             id: "nShared".into(),
             user: 7,
-            host_name: "LAPTOP-NLFS6UIL".into(),
-            dns_name: "laptop-nlfs6uil.tailfa0550.ts.net".into(),
+            host_name: "LAPTOP-ABCD1234".into(),
+            dns_name: "laptop-abcd1234.tail1a2b3c.ts.net".into(),
             ips: vec!["100.64.0.9".parse().unwrap()],
             ..Default::default()
         }
@@ -1031,10 +1031,10 @@ mod tests {
     fn a_device_is_matched_to_its_machine() {
         let matches = |host: &str| is_node(&[host.to_owned()], &node());
         for yes in [
-            "laptop-nlfs6uil.tailfa0550.ts.net",
-            "Laptop-NLFS6UIL.tailfa0550.ts.net.",
-            "LAPTOP-NLFS6UIL",
-            "laptop-nlfs6uil.local",
+            "laptop-abcd1234.tail1a2b3c.ts.net",
+            "Laptop-ABCD1234.tail1a2b3c.ts.net.",
+            "LAPTOP-ABCD1234",
+            "laptop-abcd1234.local",
             "100.64.0.9",
         ] {
             assert!(matches(yes), "{yes}");
@@ -1042,9 +1042,9 @@ mod tests {
         for no in [
             "",
             "laptop",
-            "laptop-nlfs6uil.other.ts.net",
+            "laptop-abcd1234.other.ts.net",
             "100.64.0.8",
-            "tailfa0550.ts.net",
+            "tail1a2b3c.ts.net",
         ] {
             assert!(!matches(no), "{no}");
         }
