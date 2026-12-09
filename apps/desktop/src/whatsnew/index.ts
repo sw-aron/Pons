@@ -22,6 +22,16 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.15",
+    date: "2026-12-08",
+    items: [
+      {
+        title: "All your computers, connected",
+        text: "Computers on your Tailscale account find each other by themselves. Their projects show in the sidebar, and you can use their chats from any of them. Ones labeled shared stay out.",
+      },
+    ],
+  },
+  {
     version: "0.2.14",
     date: "2026-12-08",
     items: [
