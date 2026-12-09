@@ -49,8 +49,8 @@ pub use publish::{
     BranchPush, LogEntry, PrRecord, PublishState, PublishStatus, UnpublishedLanding, pr_branch,
 };
 pub use repo::{
-    FileChange, LandOptions, LandOutcome, LaneView, PonsRepo, SnapshotOutcome, SyncOutcome,
-    find_root,
+    FileChange, LandOptions, LandOutcome, LaneFate, LaneView, PonsRepo, SnapshotOutcome,
+    SyncOutcome, find_root,
 };
 pub use save::{LanePush, wip_branch};
 pub use scope::{LaneRules, LaneVersion};

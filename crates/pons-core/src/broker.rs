@@ -576,11 +576,20 @@ impl Backend {
             }
             Backend::WindowsCredentials => windows_credentials::store(name, value),
             Backend::File(dir) => {
+                if dir.join(FAIL_STORE).exists() {
+                    return Err(format!("storing {name}: failing on purpose ({FAIL_STORE})"));
+                }
                 std::fs::create_dir_all(dir)
                     .map_err(|e| format!("creating {}: {e}", dir.display()))?;
                 let path = dir.join(&*file_name(name));
                 pons_platform::private::write(&path, value)
-                    .map_err(|e| format!("writing {}: {e}", path.display()))
+                    .map_err(|e| format!("writing {}: {e}", path.display()))?;
+                if dir.join(FAIL_STORE_AFTER).exists() {
+                    return Err(format!(
+                        "storing {name}: written, then failing on purpose ({FAIL_STORE_AFTER})"
+                    ));
+                }
+                Ok(())
             }
         }
     }
@@ -650,22 +659,71 @@ impl Backend {
                     ))
                 }
             }
-            Backend::SecretTool => {
-                run_with_stdin(
-                    "secret-tool",
-                    &["clear", "service", SERVICE, "account", name],
-                    "",
-                )?;
-                Ok(())
-            }
+            Backend::SecretTool => secret_tool_delete("secret-tool", name),
             Backend::WindowsCredentials => windows_credentials::delete(name),
-            Backend::File(dir) => match std::fs::remove_file(dir.join(&*file_name(name))) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!("deleting {name}: {e}")),
-            },
+            Backend::File(dir) => {
+                if dir.join(FAIL_DELETE).exists() {
+                    return Err(format!(
+                        "deleting {name}: failing on purpose ({FAIL_DELETE})"
+                    ));
+                }
+                match std::fs::remove_file(dir.join(&*file_name(name))) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(format!("deleting {name}: {e}")),
+                }
+            }
         }
     }
+}
+
+// The file backend (tests only) fails on purpose while one of these files is
+// in its directory, so tests can see what Pons does when a keychain fails.
+// Secret names and keychain accounts never start with a dot.
+/// Stores fail and write nothing.
+pub const FAIL_STORE: &str = ".pons-fail-store";
+/// Stores write the value, then report a failure (an ambiguous outcome).
+pub const FAIL_STORE_AFTER: &str = ".pons-fail-store-after";
+/// Deletes fail and keep the value.
+pub const FAIL_DELETE: &str = ".pons-fail-delete";
+
+/// `secret-tool clear`, then a lookup to confirm the item is gone: `clear`'s
+/// exit status alone (or its silence) isn't proof, and a failed delete must
+/// be kept and retried, not taken for done. `program` is `secret-tool`
+/// (another in tests). Errors never hold a value: the lookup's output (the
+/// value, if it's still there) is dropped.
+fn secret_tool_delete(program: &str, name: &str) -> Result<(), String> {
+    let cleared = run_with_stdin(program, &["clear", "service", SERVICE, "account", name], "")?;
+    let looked = run_with_stdin(
+        program,
+        &["lookup", "service", SERVICE, "account", name],
+        "",
+    )
+    .map_err(|e| format!("deleting {name} with secret-tool: couldn't check it's gone ({e})"))?;
+    // secret-tool exits 1 with no output for a missing item. Only that is
+    // proof it's gone: a signal, another exit code or any output (a lookup
+    // error) leaves the outcome unknown, so the delete is kept and retried.
+    if looked.status.code() == Some(1) && looked.stdout.is_empty() && looked.stderr.is_empty() {
+        return Ok(());
+    }
+    let why = if looked.status.success() {
+        "it's still there".to_owned()
+    } else {
+        "couldn't check it's gone".to_owned()
+    };
+    let stderr = String::from_utf8_lossy(&cleared.stderr);
+    Err(format!(
+        "deleting {name} with secret-tool failed ({why}; clear exited {}){}",
+        cleared
+            .status
+            .code()
+            .map_or_else(|| "on a signal".to_owned(), |c| c.to_string()),
+        if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!(": {}", stderr.trim())
+        }
+    ))
 }
 
 /// The file backend's file for a secret. Pons's own secrets have `:` in
@@ -742,6 +800,143 @@ pub(crate) fn raw_fetch(account: &str) -> Result<Option<String>, String> {
 
 /// Delete a raw keychain item (missing is fine).
 pub(crate) fn raw_delete(account: &str) -> Result<(), String> {
+    Backend::from_env()?.delete(account)
+}
+
+// ---------- secrets the owner saves from a chat's request card (L120) ----------
+//
+// Each one is its own keychain item, under an account no other secret uses
+// (`pasted:<id>-<random>`, see [`pasted_account`]), outside `secrets.toml`:
+// it is never listed, granted or injected when an agent starts. Its record
+// (name, reason, scope, expiry; never the value) is kept by
+// `pons_api::chat::secrets`. Its value only ever leaves the keychain into an
+// [`Injection`] for one command.
+
+/// The prefix of every chat-saved secret's keychain account.
+pub const PASTED_PREFIX: &str = "pasted:";
+
+/// The shortest value a card accepts, in bytes: shorter ones would match
+/// ordinary text, so a command's output couldn't be scrubbed of them.
+pub const PASTED_MIN_LEN: usize = MIN_REDACT_LEN;
+
+/// The longest value a card accepts, in bytes.
+pub const PASTED_MAX_LEN: usize = 16 * 1024;
+
+/// A value on its way from a masked field to the keychain. It is never
+/// printed: `Debug` shows `(hidden)`. It serializes as the plain string only
+/// so a fill can travel from the app to the computer whose keychain keeps it.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretValue(String);
+
+impl SecretValue {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The value with trailing line breaks taken off (a paste often has one).
+    fn trimmed(&self) -> &str {
+        self.0.trim_end_matches(['\n', '\r'])
+    }
+
+    /// Why this value can't be saved from a card, or `None`. Never quotes it.
+    pub fn problem(&self) -> Option<String> {
+        let v = self.trimmed();
+        if v.is_empty() {
+            return Some("no value given".into());
+        }
+        if v.len() < PASTED_MIN_LEN {
+            return Some(format!(
+                "the value is shorter than {PASTED_MIN_LEN} characters: that short, it would match ordinary text, so Pons couldn't hide it in a command's output"
+            ));
+        }
+        if v.len() > PASTED_MAX_LEN {
+            return Some(format!(
+                "the value is longer than {} KB",
+                PASTED_MAX_LEN / 1024
+            ));
+        }
+        if v.contains('\0') {
+            return Some("the value contains a NUL character".into());
+        }
+        None
+    }
+}
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretValue(hidden)")
+    }
+}
+
+/// A fresh keychain account for chat-saved secret `id`: random, so a stale
+/// record (or a store started over) can never name another value's item.
+pub fn pasted_account(id: u64) -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    pons_platform::random(&mut bytes).map_err(|e| format!("no randomness: {e}"))?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{PASTED_PREFIX}{id}-{hex}"))
+}
+
+/// `text` with `value` (and its hex form, which `security -i` is given) cut
+/// out: a keychain tool's error message must not carry the value.
+fn without_value(text: &str, value: &str) -> String {
+    if value.is_empty() {
+        return text.to_owned();
+    }
+    let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+    let upper = hex.to_uppercase();
+    let mut out = text.to_owned();
+    for v in [value, hex.as_str(), upper.as_str()] {
+        if !v.is_empty() {
+            out = out.replace(v, "[hidden]");
+        }
+    }
+    out
+}
+
+fn check_pasted_account(account: &str) -> Result<(), String> {
+    if account.starts_with(PASTED_PREFIX) {
+        Ok(())
+    } else {
+        Err(format!("{account:?} isn't a chat-saved secret"))
+    }
+}
+
+/// Store a value saved from a card under its own `account`. The error never
+/// holds the value. Returns nothing about the value.
+pub fn store_pasted(account: &str, value: &SecretValue) -> Result<(), String> {
+    check_pasted_account(account)?;
+    if let Some(problem) = value.problem() {
+        return Err(problem);
+    }
+    let v = value.trimmed();
+    Backend::from_env()?
+        .store(account, v)
+        .map_err(|e| without_value(&e, v))
+}
+
+/// Read a chat-saved secret into an injection as `name`, for one command.
+/// `None` when the keychain no longer has it.
+pub fn load_pasted(account: &str, name: &str) -> Result<Option<Injection>, String> {
+    check_pasted_account(account)?;
+    check_name(name)?;
+    let Some(value) = Backend::from_env()?.fetch(account)? else {
+        return Ok(None);
+    };
+    Ok(Some(Injection {
+        vars: vec![Injected {
+            name: name.to_owned(),
+            version: 1,
+            value,
+        }],
+        missing: Vec::new(),
+    }))
+}
+
+/// Delete a chat-saved secret's value (missing is fine).
+pub fn delete_pasted(account: &str) -> Result<(), String> {
+    check_pasted_account(account)?;
     Backend::from_env()?.delete(account)
 }
 
@@ -894,6 +1089,171 @@ mod tests {
             .into_iter(),
         );
         assert_eq!(out, "key=[secret:KEY] and [secret:LONG] and 1234");
+    }
+
+    #[test]
+    fn card_values_never_print_and_stay_out_of_errors() {
+        let value = SecretValue::new("sk_test_SYNTHETIC_0123\n");
+        assert_eq!(format!("{value:?}"), "SecretValue(hidden)");
+        assert_eq!(value.problem(), None);
+        let short = SecretValue::new("1234567\n");
+        let why = short.problem().unwrap();
+        assert!(
+            why.contains("8 characters") && !why.contains("1234567"),
+            "{why}"
+        );
+        assert!(SecretValue::new("\n").problem().is_some());
+        assert!(SecretValue::new("abcdefgh\0ij").problem().is_some());
+        assert!(
+            SecretValue::new("x".repeat(PASTED_MAX_LEN + 1))
+                .problem()
+                .is_some()
+        );
+        let hex = "sk_test_SYNTHETIC_0123"
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let err = format!("security: bad command -X {hex} (sk_test_SYNTHETIC_0123)");
+        let clean = without_value(&err, "sk_test_SYNTHETIC_0123");
+        assert!(
+            !clean.contains(&hex) && !clean.contains("SYNTHETIC"),
+            "{clean}"
+        );
+    }
+
+    #[test]
+    fn card_values_have_accounts_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Backend::File(tmp.path().to_owned());
+        let a = pasted_account(7).unwrap();
+        let b = pasted_account(7).unwrap();
+        assert!(a.starts_with("pasted:7-") && a != b, "{a} {b}");
+        backend.store(&a, "sk_test_SYNTHETIC_0123").unwrap();
+        assert!(check_pasted_account("STRIPE_KEY").is_err());
+        assert!(check_pasted_account(&a).is_ok());
+    }
+
+    /// A `secret-tool` stand-in keeping one item in `dir/item`: `clear`
+    /// fails while `dir/refuse` exists, and claims success without deleting
+    /// while `dir/lie` exists. `lookup` is killed by a signal while
+    /// `dir/lookup-signal` exists, exits 2 silently while `dir/lookup-exit2`
+    /// exists, and reports an error while `dir/lookup-error` exists.
+    #[cfg(unix)]
+    fn fake_secret_tool(dir: &Path) -> String {
+        let d = dir.display();
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n\
+clear) if [ -f '{d}/refuse' ]; then echo 'Cannot unlock the collection' >&2; exit 1; fi\n\
+  if [ -f '{d}/lie' ]; then exit 0; fi\n  rm -f '{d}/item'; exit 0;;\n\
+lookup) if [ -f '{d}/lookup-signal' ]; then kill -TERM $$; fi\n\
+  if [ -f '{d}/lookup-exit2' ]; then exit 2; fi\n\
+  if [ -f '{d}/lookup-error' ]; then echo 'Cannot unlock' >&2; exit 1; fi\n\
+  if [ -f '{d}/item' ]; then cat '{d}/item'; exit 0; fi; exit 1;;\n\
+esac\nexit 2\n"
+        );
+        let path = dir.join("secret-tool");
+        std::fs::write(&path, script).unwrap();
+        let ok = Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        assert!(ok.success());
+        path.display().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_tool_deletes_are_confirmed_not_assumed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let tool = fake_secret_tool(dir);
+        let value = "sk_test_SYNTHETIC_0123";
+        let item = dir.join("item");
+
+        // clear fails: an error (never the value), and the item stays.
+        std::fs::write(&item, value).unwrap();
+        std::fs::write(dir.join("refuse"), "").unwrap();
+        let err = secret_tool_delete(&tool, "pasted:1-ab").unwrap_err();
+        assert!(
+            err.contains("still there") && err.contains("exited 1"),
+            "{err}"
+        );
+        assert!(
+            err.contains("Cannot unlock") && !err.contains(value),
+            "{err}"
+        );
+        assert!(item.exists());
+
+        // clear says it worked but didn't: still an error.
+        std::fs::remove_file(dir.join("refuse")).unwrap();
+        std::fs::write(dir.join("lie"), "").unwrap();
+        let err = secret_tool_delete(&tool, "pasted:1-ab").unwrap_err();
+        assert!(err.contains("still there") && !err.contains(value), "{err}");
+
+        // Retried once the keyring works: gone, and confirmed.
+        std::fs::remove_file(dir.join("lie")).unwrap();
+        secret_tool_delete(&tool, "pasted:1-ab").unwrap();
+        assert!(!item.exists());
+
+        // Already gone, even if clear complains: fine (missing is fine).
+        std::fs::write(dir.join("refuse"), "").unwrap();
+        secret_tool_delete(&tool, "pasted:1-ab").unwrap();
+    }
+
+    /// Only secret-tool's normal not-found result (exit 1, no output) proves
+    /// an item is gone. An interrupted or failed lookup after a failed clear
+    /// is unknown, so the delete stays an error and is retried later.
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_secret_tool_lookups_are_not_taken_for_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let tool = fake_secret_tool(dir);
+        let value = "sk_test_SYNTHETIC_0456";
+        let item = dir.join("item");
+        std::fs::write(&item, value).unwrap();
+        std::fs::write(dir.join("refuse"), "").unwrap();
+        for mode in ["lookup-signal", "lookup-exit2", "lookup-error"] {
+            std::fs::write(dir.join(mode), "").unwrap();
+            let err = secret_tool_delete(&tool, "pasted:1-ab").unwrap_err();
+            assert!(
+                err.contains("couldn't check it's gone") && !err.contains(value),
+                "{mode}: {err}"
+            );
+            assert!(item.exists(), "{mode}");
+            std::fs::remove_file(dir.join(mode)).unwrap();
+        }
+        // The retry, once the keyring works, confirms it's gone.
+        std::fs::remove_file(dir.join("refuse")).unwrap();
+        secret_tool_delete(&tool, "pasted:1-ab").unwrap();
+        assert!(!item.exists());
+    }
+
+    #[test]
+    fn the_file_backend_fails_on_purpose_for_tests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Backend::File(tmp.path().to_owned());
+        std::fs::write(tmp.path().join(FAIL_STORE), "").unwrap();
+        assert!(
+            backend
+                .store("pasted:1-a", "sk_test_SYNTHETIC_0123")
+                .is_err()
+        );
+        assert_eq!(backend.fetch("pasted:1-a").unwrap(), None);
+        std::fs::remove_file(tmp.path().join(FAIL_STORE)).unwrap();
+        std::fs::write(tmp.path().join(FAIL_STORE_AFTER), "").unwrap();
+        assert!(
+            backend
+                .store("pasted:1-a", "sk_test_SYNTHETIC_0123")
+                .is_err()
+        );
+        assert!(
+            backend.fetch("pasted:1-a").unwrap().is_some(),
+            "written anyway"
+        );
+        std::fs::write(tmp.path().join(FAIL_DELETE), "").unwrap();
+        assert!(backend.delete("pasted:1-a").is_err());
+        assert!(backend.fetch("pasted:1-a").unwrap().is_some());
+        std::fs::remove_file(tmp.path().join(FAIL_DELETE)).unwrap();
+        backend.delete("pasted:1-a").unwrap();
+        assert_eq!(backend.fetch("pasted:1-a").unwrap(), None);
     }
 
     #[test]

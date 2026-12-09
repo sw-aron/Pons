@@ -1231,9 +1231,48 @@ export interface Decision {
   closed_at?: number;
 }
 
+/** An agent's request for a secret (L120) and, once saved, the secret's record. Never a value.
+ * `name` and `reason` are the agent's words: show them as plain text. (Same as pons-client's.) */
+export interface SecretRequest {
+  id: number;
+  name: string;
+  reason: string;
+  repo: string;
+  lane?: string | null;
+  scope: "chat" | "lane" | "project";
+  status: "open" | "saved" | "declined" | "expired" | "gone";
+  asked_by: string;
+  created_at: number;
+  expires_at?: number | null;
+  closed_at?: number | null;
+  closed_by?: string | null;
+  lasts?: "once" | "hour" | "day" | "until_deleted" | null;
+  uses?: number;
+  last_used_at?: number | null;
+  gone_reason?: string | null;
+  gone_at?: number | null;
+  /** Why deleting it from the keychain failed (tried again). Never the value. */
+  error?: string | null;
+}
+
+export interface SecretAnswered {
+  request: SecretRequest;
+  told?: number | null;
+}
+
+/** What the owner fills into a card. The value goes once, to the chat's computer's keychain: never keep it. */
+export interface SecretFillInput {
+  id: number;
+  value: string;
+  scope?: "chat" | "lane" | "project";
+  lasts?: "once" | "hour" | "day" | "until_deleted";
+}
+
 export interface ChatStatus {
   /** The repo root, or the general chat's workspace. */
   repo: string;
+  /** Secrets the chat (or the lane's agent) asked for (L120): open, saved and the latest closed. */
+  secret_requests?: SecretRequest[];
   /** The general chat (L112), not a repo's. */
   general?: boolean;
   /** The general chat's watches (L112): projects whose events it gets. */
@@ -1378,6 +1417,8 @@ export type ChatEntry = ChatEntryBase & (
     kind: "shell_end"; id: number; exit_code: number | null; stopped: boolean; duration_ms: number; bytes: number;
     tail?: string | null; note?: string | null;
   }
+  /** An agent asks the owner for a secret (L120): a card; its state is in `status.secret_requests`. */
+  | { kind: "secret_request"; id: number; name: string; reason: string; scope: "chat" | "lane" | "project"; asked_by: string }
 );
 export interface ChatLog {
   entries: ChatEntry[];
@@ -1867,6 +1908,12 @@ export const api = {
     request<ChatSent & { decision: Decision }>(repo, "chat_decision_answer", { id, ...choice }),
   /** Only on the person's click; nothing is sent. */
   decisionDismiss: (repo: string, id: number) => request<Decision>(repo, "chat_decision_dismiss", { id }),
+  /** Save the secret a request (L120) asks for: the value goes once, to the keychain of the chat's computer. Only on
+   * the person's click. */
+  chatSecretFill: (repo: string, fill: SecretFillInput) =>
+    request<SecretAnswered>(repo, "chat_secret_fill", { ...fill }),
+  chatSecretDecline: (repo: string, id: number) => request<SecretAnswered>(repo, "chat_secret_decline", { id }),
+  chatSecretDelete: (repo: string, id: number) => request<SecretAnswered>(repo, "chat_secret_delete", { id }),
   chatApprovals: (repo: string, all = false) =>
     request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
   /** What waits for the owner in every project (L119), here or on another machine. Read only. */

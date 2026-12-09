@@ -128,6 +128,16 @@ pub struct SyncOutcome {
     pub union_merged: Vec<String>,
 }
 
+/// What became of a lane a landing or removal was for
+/// ([`PonsRepo::lane_fate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneFate {
+    /// Still there with its change, which isn't on trunk: nothing happened.
+    Open,
+    /// Landed (its change on trunk in jj or git) or removed.
+    Closed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LandOutcome {
     pub lane: String,
@@ -779,7 +789,11 @@ impl PonsRepo {
                     }
                     Err(Error::PushRejected { .. }) if attempts < 3 => {
                         // Someone pushed first: rebase onto theirs and try again.
-                        if let Some(conflict) = self.fetch().await?.conflict {
+                        let fetched = self
+                            .fetch()
+                            .await
+                            .map_err(Error::after_commit::<Error>(name, "landed"))?;
+                        if let Some(conflict) = fetched.conflict {
                             outcome.push_error = Some(conflict);
                             break;
                         }
@@ -943,28 +957,37 @@ impl PonsRepo {
                 message: format!("could not update git refs: {:?}", export.failed_bookmarks),
             });
         }
+        // From the commit on, the change is on trunk: a later error says so
+        // (callers close the lane anyway, e.g. revoke its secrets).
+        let landed_err = Error::after_commit::<Error>(name, "landed");
+        let meta_err = Error::after_commit::<pons_core::meta::MetaError>(name, "landed");
         let repo = tx
             .commit(format!("pons: land {name}"))
             .await
-            .ctx("committing landing")?;
+            .ctx("committing landing")
+            .map_err(&landed_err)?;
         lane_ws
             .check_out(repo.op_id().clone(), None, &next)
             .await
-            .ctx("updating lane files")?;
+            .ctx("updating lane files")
+            .map_err(&landed_err)?;
         // Files jj rewrote are writable again; keep out-of-scope ones read-only.
         self.reapply_scope_permissions(name).await;
 
-        self.meta.insert_landing(&Landing {
-            change_id: change_id.clone(),
-            lane: name.to_owned(),
-            commit_id: landed.id().hex(),
-            intent: lane.intent.clone(),
-            provenance: lane.provenance.clone(),
-            landed_at: now(),
-        })?;
+        self.meta
+            .insert_landing(&Landing {
+                change_id: change_id.clone(),
+                lane: name.to_owned(),
+                commit_id: landed.id().hex(),
+                intent: lane.intent.clone(),
+                provenance: lane.provenance.clone(),
+                landed_at: now(),
+            })
+            .map_err(&meta_err)?;
         let next_change_id = next.change_id().reverse_hex();
         self.meta
-            .update_lane(name, &next_change_id, "", LaneStatus::Landed)?;
+            .update_lane(name, &next_change_id, "", LaneStatus::Landed)
+            .map_err(&meta_err)?;
         Ok(LandOutcome {
             lane: name.to_owned(),
             change_id,
@@ -1031,27 +1054,35 @@ impl PonsRepo {
             .rebase_descendants()
             .await
             .ctx("rebasing descendants")?;
+        // From the commit on, the lane is gone: a later error says so
+        // (callers close the lane anyway, e.g. revoke its secrets).
+        let removed = Error::after_commit::<Error>(name, "removed");
+        let meta_err = Error::after_commit::<pons_core::meta::MetaError>(name, "removed");
         let repo = tx
             .commit(format!("pons: remove lane {name}"))
             .await
-            .ctx("committing")?;
+            .ctx("committing")
+            .map_err(&removed)?;
         repo.loader()
             .workspace_store()
             .forget(&[&ws_name])
-            .ctx("forgetting lane workspace")?;
+            .ctx("forgetting lane workspace")
+            .map_err(&removed)?;
         let path = PathBuf::from(&lane.path);
         // Best effort: a failure here only leaves stale git bookkeeping.
-        let _ = git::unlink_worktree(repo.store(), self.git_subprocess_options()?, &path);
+        let options = self.git_subprocess_options().map_err(&removed)?;
+        let _ = git::unlink_worktree(repo.store(), options, &path);
         if path.starts_with(self.lanes_dir()) && path.exists() {
             std::fs::remove_dir_all(&path)
-                .map_err(io_err(format!("deleting {}", path.display())))?;
+                .map_err(io_err(format!("deleting {}", path.display())))
+                .map_err(&removed)?;
         }
-        self.meta.delete_lane(name)?;
+        self.meta.delete_lane(name).map_err(&meta_err)?;
         // Releases the lane's lock, if its scope was exclusive.
-        self.meta.delete_lane_scope(name)?;
-        self.meta.clear_note(name)?;
-        self.meta.queue_remove(name)?;
-        self.meta.unlink_lane_issue(name)?;
+        self.meta.delete_lane_scope(name).map_err(&meta_err)?;
+        self.meta.clear_note(name).map_err(&meta_err)?;
+        self.meta.queue_remove(name).map_err(&meta_err)?;
+        self.meta.unlink_lane_issue(name).map_err(&meta_err)?;
         Ok(())
     }
 
@@ -1140,6 +1171,96 @@ impl PonsRepo {
     /// Lanes as recorded, without touching their working copies.
     pub fn lane_records(&self) -> Result<Vec<Lane>> {
         Ok(self.meta.list_lanes()?)
+    }
+
+    /// What became of lane `name` and its change `change` (as in
+    /// [`Lane::change_id`] before a landing or removal), from the repos
+    /// themselves, whichever error a landing or removal ended with (L120).
+    /// [`LaneFate::Open`] only when the lane is still there with that
+    /// change and the change is on trunk neither in jj nor in git: a
+    /// landing writes git's refs one by one before jj records it, so git's
+    /// trunk may have it when jj's doesn't. An error means it can't be told.
+    pub async fn lane_fate(&self, name: &str, change: &str) -> Result<LaneFate> {
+        // Gone, or on to another change (the next one after a landing, or
+        // a lane made again under the name): the change's lane closed.
+        match self.meta.get_lane(name)? {
+            Some(lane) if lane.change_id == change => {}
+            _ => return Ok(LaneFate::Closed),
+        }
+        let repo = self.load_repo().await?;
+        let Some(wc_id) = repo
+            .view()
+            .get_wc_commit_id(&WorkspaceNameBuf::from(name))
+            .cloned()
+        else {
+            return Ok(LaneFate::Closed);
+        };
+        let wc = repo
+            .store()
+            .get_commit_async(&wc_id)
+            .await
+            .ctx("reading lane change")?;
+        if wc.change_id().reverse_hex() != change {
+            return Ok(LaneFate::Closed);
+        }
+        let trunk = self.trunk_name();
+        let mut tips: Vec<String> = repo
+            .view()
+            .get_local_bookmark(RefName::new(&trunk))
+            .adds()
+            .flatten()
+            .map(|id| id.hex())
+            .collect();
+        // `for-each-ref` succeeds with no output only when the branch isn't
+        // there; any failure (unlike `rev-parse --verify`, whose exit 1 also
+        // means "couldn't read it") is an error, so absence is never assumed.
+        let git_trunk = pons_platform::git::command()
+            .args(["for-each-ref", "--format=%(objectname)"])
+            .arg(format!("refs/heads/{trunk}"))
+            .current_dir(&self.root)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(io_err("running git"))?;
+        let listed = String::from_utf8_lossy(&git_trunk.stdout).trim().to_owned();
+        if git_trunk.status.code() != Some(0) || !git_trunk.stderr.is_empty() {
+            return Err(Error::Backend {
+                context: "reading git trunk",
+                message: String::from_utf8_lossy(&git_trunk.stderr).trim().to_owned(),
+            });
+        }
+        match listed.lines().collect::<Vec<_>>().as_slice() {
+            // No such branch in git: not on git's trunk.
+            [] => {}
+            [id] if id.len() >= 40 && id.chars().all(|c| c.is_ascii_hexdigit()) => {
+                tips.push((*id).to_owned())
+            }
+            _ => {
+                return Err(Error::Backend {
+                    context: "reading git trunk",
+                    message: format!("unexpected answer: {listed}"),
+                });
+            }
+        }
+        // A landing's commit says which change it is (`with_trailers`).
+        let trailer = format!("--grep=Pons-Change: {change}");
+        for tip in tips {
+            let found = crate::checks::git_output(
+                &self.root,
+                &[
+                    "rev-list",
+                    "-n",
+                    "1",
+                    "--fixed-strings",
+                    &trailer,
+                    &tip,
+                    "--",
+                ],
+            )?;
+            if !found.trim().is_empty() {
+                return Ok(LaneFate::Closed);
+            }
+        }
+        Ok(LaneFate::Open)
     }
 
     pub fn recent_landings(&self, limit: usize) -> Result<Vec<Landing>> {

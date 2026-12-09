@@ -480,6 +480,12 @@ function AgentChat({ repo, lane, path, go, onChanged }: { repo: string; lane: st
     runStop: (id) => api.chatRunStop(repo, id, lane),
     runOutput: (id) => api.chatRunOutput(repo, id, lane),
     cwd: path,
+    // Secret requests (L120) from this lane's agent.
+    secrets: {
+      fill: (input) => api.chatSecretFill(repo, input),
+      decline: (id) => api.chatSecretDecline(repo, id),
+      remove: (id) => api.chatSecretDelete(repo, id),
+    },
   }), [repo, lane, path, onChanged]);
   return (
     <div className="card lane-chat" style={{ marginTop: 16 }}>

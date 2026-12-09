@@ -35,7 +35,7 @@ const PEER_GENERAL: &str = "agent:general-chat@opus";
 
 /// Every remote request that records who acts (`/v1/rpc` methods, then
 /// `/v1/op` names), each tried below with [`PEER_GENERAL`].
-const TRIED: [&str; 21] = [
+const TRIED: [&str; 25] = [
     "lane_new",
     "approve",
     "note",
@@ -53,6 +53,10 @@ const TRIED: [&str; 21] = [
     "chat_decision_mark",
     "chat_decision_answer",
     "chat_decision_dismiss",
+    "chat_secret_ask",
+    "chat_secret_fill",
+    "chat_secret_decline",
+    "chat_secret_delete",
     "general_watch",
     "general_send",
     "op:task_new",
@@ -386,6 +390,15 @@ async fn a_peers_general_is_never_the_owner() {
     )
     .await;
     let decision = decisions[0]["id"].as_u64().unwrap();
+    // A secret request (L120), asked by a run on the mini.
+    let secret = ok(
+        &mini,
+        &project,
+        "chat_secret_ask",
+        json!({"name": "API_TOKEN", "reason": "call the staging API", "by": "agent:claude@x"}),
+    )
+    .await;
+    let secret = secret["request"]["id"].as_u64().unwrap();
     let issue = ok(
         &mini,
         &project,
@@ -395,7 +408,15 @@ async fn a_peers_general_is_never_the_owner() {
     .await;
     let issue_id = issue["key"].as_str().unwrap().to_owned();
 
-    // What only a person does: refused, as General, with nothing changed.
+    // What only a person does: refused, as General, with nothing changed
+    // (once the owner's first message has had its turn).
+    for _ in 0..200 {
+        let status = ok(&mini, &project, "chat_status", Value::Null).await;
+        if status["running"] == false && status["queue"].as_array().is_some_and(|q| q.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let before = chat_state(&mini, &project).await;
     let approval_before = approval_of(&mini, &project, "work").await;
     assert!(approval_before.is_null(), "{approval_before}");
@@ -438,6 +459,35 @@ async fn a_peers_general_is_never_the_owner() {
         peer(&project, "exit_queue", json!({"from": PEER_GENERAL})).await,
         "only a person can queue an exit",
     );
+    // Secret requests (L120): asked only by runs on the host; filled in,
+    // declined and deleted only by a person. Refused before any keychain.
+    refused(
+        "chat_secret_ask",
+        peer(
+            &project,
+            "chat_secret_ask",
+            json!({"name": "OTHER", "reason": "x", "by": PEER_GENERAL}),
+        )
+        .await,
+        "only from runs on the host",
+    );
+    refused(
+        "chat_secret_fill",
+        peer(
+            &project,
+            "chat_secret_fill",
+            json!({"id": secret, "value": "synthetic-not-a-secret", "by": PEER_GENERAL}),
+        )
+        .await,
+        "only the owner",
+    );
+    for method in ["chat_secret_decline", "chat_secret_delete"] {
+        refused(
+            method,
+            peer(&project, method, json!({"id": secret, "by": PEER_GENERAL})).await,
+            "only the owner",
+        );
+    }
     let marker = base.join("ran-by-general");
     refused(
         "chat_run",

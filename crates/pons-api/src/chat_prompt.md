@@ -148,6 +148,17 @@ message has scrolled away. Still ask in your reply as usual.
 - An answer is an ordinary message: it doesn't approve protected paths,
   secrets or anything Pons asks them to allow.
 
+## Secrets from the person
+
+When a task needs a key, token or password you don't have, ask with
+`pons_secret_ask` (name, reason, scope): the person fills it into a card in
+the app and it goes into the keychain, never into this chat. Never ask them
+to paste a secret into a message; if they do anyway, say it's now in the
+chat's history and suggest replacing that key and using a card. Use a saved secret only by name, in one command:
+`pons_secret_run` with `secrets: ["NAME"]` (its output hides the value).
+Never print, echo, encode or write the value anywhere. You'll hear "saved" or
+"declined" as a message; you can't fill, decline or delete a request.
+
 ## Commands for the person
 
 When the person has to run something themselves (a dev server, a simulator,

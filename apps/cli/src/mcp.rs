@@ -1057,9 +1057,66 @@ pub struct SecretImportEnvArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretAskArgs {
+    /// The environment variable name the command will use, e.g. STRIPE_TEST_KEY.
+    pub name: String,
+    /// Why you need it, in one line: the owner reads it on the card.
+    pub reason: String,
+    /// Who may use it: "chat" (this chat, the default in a main chat), "lane" (this lane's
+    /// agents, the default for a lane agent) or "project". The owner chooses in the end.
+    pub scope: Option<String>,
+    /// Ask in this lane's agent chat (default: the chat or lane this run is in).
+    pub lane: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+    /// Who asks; a run is always itself.
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretRequestsArgs {
+    /// A lane's agent chat (default: the chat this run is in, else the main chat).
+    pub lane: Option<String>,
+    /// Every chat of the repo.
+    #[serde(default)]
+    pub all: bool,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretFillArgs {
+    /// The request's id (its card's #).
+    pub id: u64,
+    /// Read the value from this environment variable of the Pons MCP server. Preferred: the value
+    /// never appears in the conversation.
+    pub from_env: Option<String>,
+    /// The value itself. Refused unless allow_inline=true, because tool arguments are kept in
+    /// transcripts. The app's card is the way to fill one in.
+    pub value: Option<String>,
+    /// Accept `value` even though the transcript will contain it.
+    #[serde(default)]
+    pub allow_inline: bool,
+    /// Who may use it: "chat", "lane" or "project" (default: what was asked for).
+    pub scope: Option<String>,
+    /// How long it lasts: "once", "1h", "24h" (default) or "until-deleted".
+    pub expires: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretRequestIdArgs {
+    /// The request's id (its card's #).
+    pub id: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SecretRunArgs {
-    /// The command and its arguments, e.g. ["npm", "run", "deploy"].
+    /// The command and its arguments, e.g. ["npm", "run", "deploy"]. A secret is $NAME in its
+    /// environment: to use it in an argument, run a shell, e.g. ["sh", "-c", "curl -H \"Authorization: Bearer $API_TOKEN\" …"].
     pub command: Vec<String>,
+    /// Secrets the owner saved from this chat's request cards (pons_secret_ask), by name. Each
+    /// must have been saved for this chat, lane or project; a one-use secret is spent.
+    pub secrets: Option<Vec<String>>,
     /// Match lane:<name> grants for this lane.
     pub lane: Option<String>,
     /// Stop the command after this many seconds (default 600).
@@ -2788,6 +2845,7 @@ file's values become pons-secret:<NAME> references; otherwise the file is untouc
     #[tool(
         description = "Run a command with the secrets granted to this server's actor ($PONS_ACTOR; agent:unknown if unset) \
 as environment variables, and return its exit code and output with every injected value replaced by [secret:NAME]. \
+secrets: [NAME] adds secrets the owner saved from this chat's request cards (pons_secret_ask). \
 This is the way to use a secret; no tool returns a value."
     )]
     async fn pons_secret_run(
@@ -2804,6 +2862,7 @@ This is the way to use a secret; no tool returns a value."
             actor: Some(actor),
             capture: true,
             timeout: args.timeout_secs.map(std::time::Duration::from_secs),
+            pasted: args.secrets.unwrap_or_default(),
         };
         let command = args.command;
         let result =
@@ -2811,6 +2870,148 @@ This is the way to use a secret; no tool returns a value."
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Self::reply(result)
+    }
+
+    #[tool(
+        description = "Ask the owner for a secret you need (an API key, a token, a password): a card shows in your chat, \
+in the app and on the phone, with a masked field only the owner can fill in. The value goes into the keychain, never into \
+the chat, its history or your context. Don't ask the owner to paste or type a secret in the chat; ask with this. You get a \
+message when they save it or decline (nothing waits). Then use it only by name in one command: pons_secret_run with \
+secrets: [NAME]. The command gets the real value; its output comes back with the value replaced by [secret:NAME]."
+    )]
+    async fn pons_secret_ask(
+        &self,
+        Parameters(args): Parameters<SecretAskArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let cwd = self.repo(args.repo);
+        let (root, lane) = match pons_api::chat::secrets::ask_target(&cwd, args.lane) {
+            Ok(target) => target,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
+        let by = pons_api::chat::approvals::run_actor().or(args.actor);
+        let asked = dispatch(
+            &root,
+            Request::ChatSecretAsk {
+                name: args.name,
+                reason: args.reason,
+                scope: args.scope,
+                lane,
+                by,
+            },
+        )
+        .await;
+        Self::reply(asked)
+    }
+
+    #[tool(
+        description = "Read-only: a chat's secret requests and the secrets saved from them (pons_secret_ask): id, name, \
+reason, status (open, saved, declined, expired, gone), who may use it, when it expires and how often it was used. Never values."
+    )]
+    async fn pons_secret_requests(
+        &self,
+        Parameters(args): Parameters<SecretRequestsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let cwd = self.repo(args.repo);
+        let (root, lane) = match pons_api::chat::secrets::ask_target(&cwd, args.lane) {
+            Ok(target) => target,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
+        Self::reply(
+            dispatch(
+                &root,
+                Request::ChatSecrets {
+                    lane,
+                    all: args.all,
+                },
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "The owner's: save the secret a request (pons_secret_ask) asks for, into this computer's keychain. \
+Pass from_env (an environment variable of the Pons MCP server); a plain value is refused unless allow_inline=true, because \
+transcripts keep tool arguments. Refused for chats and agents: the app's card is the way to fill one in."
+    )]
+    async fn pons_secret_fill(
+        &self,
+        Parameters(args): Parameters<SecretFillArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let name = format!("request #{}", args.id);
+        let value = match Self::secret_value(&name, args.from_env, args.value, args.allow_inline) {
+            Ok(v) => v,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
+        let Some(request) = pons_api::chat::secrets::find(args.id) else {
+            return Self::reply::<()>(Err(format!(
+                "no secret request #{} on this computer",
+                args.id
+            )));
+        };
+        Self::reply(
+            dispatch(
+                std::path::Path::new(&request.repo),
+                Request::ChatSecretFill {
+                    id: args.id,
+                    value: pons_core::broker::SecretValue::new(value),
+                    scope: args.scope,
+                    lasts: args.expires,
+                    by: None,
+                },
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "The owner's: turn a secret request down (the agent is told). Refused for chats and agents."
+    )]
+    async fn pons_secret_decline(
+        &self,
+        Parameters(args): Parameters<SecretRequestIdArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(request) = pons_api::chat::secrets::find(args.id) else {
+            return Self::reply::<()>(Err(format!(
+                "no secret request #{} on this computer",
+                args.id
+            )));
+        };
+        Self::reply(
+            dispatch(
+                std::path::Path::new(&request.repo),
+                Request::ChatSecretDecline {
+                    id: args.id,
+                    by: None,
+                },
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "The owner's: delete the secret saved from a request: no command gets it any more and it leaves the \
+keychain. Refused for chats and agents."
+    )]
+    async fn pons_secret_delete(
+        &self,
+        Parameters(args): Parameters<SecretRequestIdArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(request) = pons_api::chat::secrets::find(args.id) else {
+            return Self::reply::<()>(Err(format!(
+                "no secret request #{} on this computer",
+                args.id
+            )));
+        };
+        Self::reply(
+            dispatch(
+                std::path::Path::new(&request.repo),
+                Request::ChatSecretDelete {
+                    id: args.id,
+                    by: None,
+                },
+            )
+            .await,
+        )
     }
 
     #[tool(

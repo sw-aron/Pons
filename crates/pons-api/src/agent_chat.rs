@@ -115,6 +115,14 @@ pub struct AgentChatState {
     pub created_at: i64,
     #[serde(default)]
     pub archived: Option<AgentChatArchived>,
+    /// Unix milliseconds: a lane of this name closed (landed or was
+    /// removed) before this chat replaced its archived one, so requests made
+    /// in the lane before then are that closed lane's (L120). Carried over
+    /// each time the chat is replaced. A second mark only: a chat rebuilt
+    /// after it couldn't be read has none, so secret requests go by the
+    /// close record that nothing resets (`secret-lane-closures.jsonl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_before: Option<i64>,
 }
 
 impl AgentChatState {
@@ -173,6 +181,10 @@ pub struct AgentChatStatus {
     /// `!` commands still running in the lane (#147).
     #[serde(default)]
     pub shells: Vec<chat::shell::ShellCommand>,
+    /// Secrets the lane's agent asked for (L120): open, saved, and the
+    /// latest closed ones. Names and reasons, never values.
+    #[serde(default)]
+    pub secret_requests: Vec<chat::secrets::SecretRequest>,
 }
 
 /// `pons agent chat-log`.
@@ -334,6 +346,104 @@ pub(crate) fn with_entries<T>(
     })
 }
 
+/// Whether `lane` has an agent chat.
+pub(crate) fn has_chat(root: &Path, lane: &str) -> bool {
+    read_state(&agent_chat_dir(root, lane)).is_some()
+}
+
+/// A lane's agent chat as secret requests see it (L120).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChatLife {
+    /// When the chat was created (Unix milliseconds).
+    pub created_at: i64,
+    /// Whether it's archived (its lane landed or was removed).
+    pub archived: bool,
+    /// Requests made in the lane before this are a closed lane's
+    /// ([`AgentChatState::closed_before`]).
+    pub closed_before: Option<i64>,
+}
+
+/// A lane's agent chat as secret requests see it: `Ok(None)` when it has
+/// none. An error when it can't be read, so a caller can tell "closed"
+/// from "don't know".
+pub(crate) fn chat_life(root: &Path, lane: &str) -> Result<Option<ChatLife>, String> {
+    let path = agent_chat_dir(root, lane).join("chat.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("reading {}: {e}", path.display())),
+    };
+    let state: AgentChatState =
+        serde_json::from_str(&text).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    Ok(Some(ChatLife {
+        created_at: state.created_at,
+        archived: state.archived.is_some(),
+        closed_before: state.closed_before,
+    }))
+}
+
+/// Add a secret request's card to a lane's agent chat, under its lock,
+/// unless the chat is archived (L120).
+pub(crate) fn push_open(root: &Path, lane: &str, entry: ChatEntryKind) -> Result<u64, String> {
+    let dir = agent_chat_dir(root, lane);
+    if read_state(&dir).is_none() {
+        return Err(format!("lane {lane:?} has no agent chat to ask in"));
+    }
+    existing(&dir, |c| {
+        if c.state.archived.is_some() {
+            return Err(format!(
+                "lane {lane} has closed (landed or removed): its agent chat is read-only"
+            ));
+        }
+        Ok(c.push(None, None, entry))
+    })
+}
+
+/// Queue a Pons-written note for a lane's agent on `from`'s behalf (a
+/// secret request answered, L120): an entry in its chat, and a follow-up
+/// message when its agent takes them. The message's `seq` when queued.
+pub(crate) fn queue_note(
+    root: &Path,
+    lane: &str,
+    text: &str,
+    from: &str,
+) -> Result<Option<u64>, String> {
+    let dir = agent_chat_dir(root, lane);
+    let state = read_state(&dir).ok_or_else(|| format!("lane {lane:?} has no agent chat"))?;
+    let takes_messages = state.archived.is_none() && state.agent == "claude";
+    let id = existing(&dir, |c| {
+        let id = c.push(
+            None,
+            None,
+            ChatEntryKind::User {
+                text: text.to_owned(),
+                from: from.to_owned(),
+                attachments: Vec::new(),
+            },
+        );
+        if takes_messages {
+            c.state.queue.push(QueuedMessage {
+                id,
+                text: text.to_owned(),
+                from: from.to_owned(),
+                source: "user".into(),
+                at: now_ms(),
+                sent: None,
+                attachments: Vec::new(),
+                context: chat::shell::context_in(&dir),
+                next_step: false,
+            });
+        }
+        Ok(id)
+    })?;
+    if takes_messages {
+        let _ = ensure_local_runner(root, lane);
+        Ok(Some(id))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Where a lane chat's `!` commands run: the lane's directory, while the
 /// chat is open (#147).
 pub(crate) fn shell_dir_for(root: &Path, lane: &str) -> Result<PathBuf, String> {
@@ -400,8 +510,20 @@ pub(crate) fn kick(root: &Path, lane: &str) {
 
 fn record_start(run: &AgentRun, text: &str, fresh: bool, from: Option<&str>) -> Result<(), String> {
     let dir = dir_for(&run.repo, &run.lane);
-    let stale = read_state(&dir).is_some_and(|s| s.archived.is_some());
-    if (fresh || stale) && dir.exists() {
+    let old = read_state(&dir);
+    let stale = old.as_ref().is_some_and(|s| s.archived.is_some());
+    let now = now_ms();
+    // The close boundary outlives the chat moving to history (L120): a
+    // lane closed (archived) or closed before it (carried over) stays
+    // closed for the requests made in it, even when the secret store missed
+    // the close. A chat that can't be read may be a closed lane's: taken
+    // for one, so its requests stay unusable rather than come back.
+    let mut closed_before = old.as_ref().and_then(|s| s.closed_before);
+    let replacing = (fresh || stale) && dir.exists();
+    if replacing && (stale || old.is_none()) {
+        closed_before = Some(now);
+    }
+    if replacing {
         let history = chats_dir().join("history");
         std::fs::create_dir_all(&history).map_err(|e| e.to_string())?;
         let name = dir
@@ -414,7 +536,8 @@ fn record_start(run: &AgentRun, text: &str, fresh: bool, from: Option<&str>) -> 
     let init = || AgentChatState {
         repo: run.repo.clone(),
         lane: run.lane.clone(),
-        created_at: now_ms(),
+        created_at: now,
+        closed_before,
         ..Default::default()
     };
     update(&dir, init, |c| {
@@ -644,6 +767,7 @@ fn status_of(state: &AgentChatState) -> AgentChatStatus {
         agent_queue: queue.items,
         agent_queue_paused: queue.paused,
         shells: chat::shell::running(&dir_for(&state.repo, &state.lane)),
+        secret_requests: chat::secrets::for_chat(Path::new(&state.repo), Some(&state.lane)),
     }
 }
 
@@ -672,7 +796,20 @@ fn ensure_chat(root: &Path, lane: &str) -> Result<(PathBuf, String), String> {
 
 /// Archive the lane's agent chat, if it has one: read-only from now on;
 /// queued messages are dropped. Called when the lane lands or is removed.
-pub(crate) fn archive(root: &Path, lane: &str, reason: &str) {
+/// An error says the lane's secrets couldn't be revoked now; the chat is
+/// archived anyway, and the secret store's sweep revokes them from that or
+/// the close record (a landing or removal records the lane as closing
+/// there first, so they stay unusable even if the close itself isn't).
+pub(crate) fn archive(root: &Path, lane: &str, reason: &str) -> Result<(), String> {
+    // Its open secret requests expire and secrets saved for it go (L120):
+    // recorded under the secret store's lock first, so a request or fill
+    // racing the close is either refused or closed with it.
+    let secrets = chat::secrets::lane_closed(root, lane);
+    archive_chat(root, lane, reason);
+    secrets.map_err(|e| format!("revoking lane {lane}'s secrets (ponsd tries again): {e}"))
+}
+
+fn archive_chat(root: &Path, lane: &str, reason: &str) {
     let dir = agent_chat_dir(root, lane);
     if read_state(&dir).is_none() {
         return;
@@ -709,11 +846,13 @@ async fn lane_view(root: &Path, lane: &str) -> Result<Option<pons_engine::LaneVi
 async fn open_lane(root: &Path, lane: &str) -> Result<Option<pons_engine::LaneView>, String> {
     match lane_view(root, lane).await? {
         None => {
-            archive(root, lane, "removed");
+            // A secret store error: the sweep revokes them from the chat.
+            let _ = archive(root, lane, "removed");
             Ok(None)
         }
         Some(view) if view.lane.status != pons_core::LaneStatus::Open => {
-            archive(root, lane, "landed");
+            // A secret store error: the sweep revokes them from the chat.
+            let _ = archive(root, lane, "landed");
             Ok(None)
         }
         Some(view) => Ok(Some(view)),

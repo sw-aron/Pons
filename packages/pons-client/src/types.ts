@@ -410,9 +410,58 @@ export interface Decision {
   closed_at?: number;
 }
 
+/** An agent's request for a secret (L120) and, once saved, the secret's record. Never a value.
+ * `name` and `reason` are the agent's words: show them as plain text. */
+export interface SecretRequest {
+  /** Counts up across the host's chats. */
+  id: number;
+  /** The environment variable the command uses. */
+  name: string;
+  reason: string;
+  /** The chat's repo (or General's workspace). */
+  repo: string;
+  /** The lane whose agent asked; absent: the main chat or General. */
+  lane?: string | null;
+  /** Who may use it: suggested while open, chosen once saved. */
+  scope: "chat" | "lane" | "project";
+  status: "open" | "saved" | "declined" | "expired" | "gone";
+  asked_by: string;
+  /** Unix milliseconds. */
+  created_at: number;
+  /** Open: when the request expires. Saved: when the secret does (absent: until deleted). */
+  expires_at?: number | null;
+  closed_at?: number | null;
+  closed_by?: string | null;
+  lasts?: "once" | "hour" | "day" | "until_deleted" | null;
+  uses?: number;
+  last_used_at?: number | null;
+  /** Gone: used, expired, deleted, replaced, lane closed, missing. */
+  gone_reason?: string | null;
+  gone_at?: number | null;
+  /** Why deleting it from the keychain failed (tried again). Never the value. */
+  error?: string | null;
+}
+
+/** `chatSecretFill` / `chatSecretDecline` / `chatSecretDelete`: the record as it is now. */
+export interface SecretAnswered {
+  request: SecretRequest;
+  /** The message that told the agent, if one was queued. */
+  told?: number | null;
+}
+
+/** What the owner fills into a card (L120). The value goes once, to the host's keychain: never keep it. */
+export interface SecretFillInput {
+  id: number;
+  value: string;
+  scope?: "chat" | "lane" | "project";
+  lasts?: "once" | "hour" | "day" | "until_deleted";
+}
+
 export interface ChatStatus {
   /** The repo root, or the general chat's workspace on the host. */
   repo: string;
+  /** Secrets the chat (or the lane's agent) asked for (L120): open, saved and the latest closed. */
+  secret_requests?: SecretRequest[];
   /** The general chat (L112), not a repo's. */
   general?: boolean;
   /** The general chat's watches (L112): projects whose events it gets. */
@@ -613,6 +662,8 @@ export type ChatEntry = ChatEntryBase &
         tail?: string | null;
         note?: string | null;
       }
+    /** An agent asks the owner for a secret (L120): a card; its state is in `status.secret_requests`. */
+    | { kind: "secret_request"; id: number; name: string; reason: string; scope: "chat" | "lane" | "project"; asked_by: string }
   );
 export interface ChatLog {
   entries: ChatEntry[];

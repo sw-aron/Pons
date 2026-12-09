@@ -608,7 +608,7 @@ fn secrets_prompt(injection: &Injection, needs: &[String]) -> String {
     if !lacking.is_empty() {
         text.push_str(&format!(
             "\n\nThis project's pons.toml says it needs these secrets, which you don't have: {}. \
-             Don't hard-code substitutes; if you need one, say so in your summary (a person can grant it with `pons secret grant`).",
+             Don't hard-code substitutes; if you need one, ask the owner with `pons_secret_ask` (they fill it into a card; use it with `pons_secret_run` and `secrets`) or say so in your summary (a person can grant it with `pons secret grant`).",
             lacking.join(", ")
         ));
     }

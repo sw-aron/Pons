@@ -144,6 +144,11 @@ export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: s
     setMode: (mode) => api.chatMode(repo, mode),
     unsend: (id) => api.chatUnsend(repo, id),
     attachment: (message, index) => api.chatAttachment(repo, message, index),
+    secrets: {
+      fill: (input) => api.chatSecretFill(repo, input),
+      decline: (id) => api.chatSecretDecline(repo, id),
+      remove: (id) => api.chatSecretDelete(repo, id),
+    },
   }), [repo, cwd]);
 
   return (

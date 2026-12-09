@@ -766,6 +766,8 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_chat_approvals",
     "pons_chat_run_output",
     "pons_decisions",
+    // Secret requests (L120): names, reasons and status, never values.
+    "pons_secret_requests",
     "pons_tasks",
     "pons_task_status",
     // Red trunk (#166). A check may raise an alert, which only tells people.
@@ -819,6 +821,9 @@ pub const PONS_LANE_TOOLS: &[&str] = &[
     // Proposing a revert of a red trunk's culprit (#166) only records it
     // for the owner; reverting is theirs (pons_trunk_revert, below).
     "pons_trunk_propose_revert",
+    // Asking for a secret (L120) only puts a card in the run's own chat;
+    // filling it in is the owner's (pons_secret_fill, below).
+    "pons_secret_ask",
 ];
 
 /// Pons MCP tools the main chat (not agents) may use without asking: its
@@ -881,6 +886,11 @@ pub const OWNER_ONLY: &[&str] = &[
     "pons_device_route",
     // Which agents get a secret.
     "pons_secret_grant",
+    // Secret requests (L120): agents ask, only the owner fills one in,
+    // declines it or deletes what was saved.
+    "pons_secret_fill",
+    "pons_secret_decline",
+    "pons_secret_delete",
     // The owner's PATH and shell profile.
     "pons_cli_install",
     "pons_cli_uninstall",
@@ -1004,6 +1014,9 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
         "pons_chat_run" | "pons_chat_run_stop" => "! commands are a person's",
         "pons_decision_answer" => "a person answers decisions",
         "pons_decision_dismiss" => "a person dismisses decisions",
+        "pons_secret_fill" | "pons_secret_decline" | "pons_secret_delete" => {
+            "only the owner answers a secret request, on its card in the app; ask for a secret with pons_secret_ask"
+        }
         "pons_cli_install" | "pons_cli_uninstall" => {
             "it changes the owner's PATH and shell profile. Ask the person to use Settings › Command line tools in the Pons app, or `pons cli install` in a terminal"
         }

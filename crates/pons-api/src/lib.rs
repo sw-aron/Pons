@@ -638,6 +638,58 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },
+    /// Ask the owner for a secret (L120, see `chat::secrets`): a card in the
+    /// chat (the main chat, General, or `lane`'s agent chat). Only runs on
+    /// this computer ask: refused over remote.
+    ChatSecretAsk {
+        name: String,
+        reason: String,
+        /// `chat`, `lane` or `project` (a suggestion; the owner chooses).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+        /// Who asks, `kind:name`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// A chat's secret requests and the secrets saved from them (names,
+    /// reasons and status; never values); `all`: every chat of the repo.
+    ChatSecrets {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
+    /// Save the secret request `id` asks for, as a person (the owner;
+    /// remotely the `secrets` role): `value` goes to this computer's keychain
+    /// and nowhere else. Refused for agent actors.
+    ChatSecretFill {
+        id: u64,
+        value: pons_core::broker::SecretValue,
+        /// `chat`, `lane` or `project`; default: what was asked for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        /// `once`, `hour`, `day` (default) or `until_deleted`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lasts: Option<String>,
+        /// The person, `human:<name>`; defaults to the local user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Turn a secret request down, as a person. Refused for agent actors.
+    ChatSecretDecline {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Delete the secret saved from request `id`, as a person: no command
+    /// gets it any more and it leaves the keychain. Refused for agent actors.
+    ChatSecretDelete {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
     /// The general chat (L112, repo `@general`): every registered repo's
     /// main chat (running, queue, pending approvals, exit), running agents,
     /// and the watches.
@@ -730,6 +782,11 @@ impl Request {
                 | Request::ChatDecisionMark { .. }
                 | Request::ChatDecisionAnswer { .. }
                 | Request::ChatDecisionDismiss { .. }
+                | Request::ChatSecretAsk { .. }
+                | Request::ChatSecrets { .. }
+                | Request::ChatSecretFill { .. }
+                | Request::ChatSecretDecline { .. }
+                | Request::ChatSecretDelete { .. }
                 | Request::GeneralStatus
                 | Request::GeneralWaiting
                 | Request::GeneralWatches
@@ -791,7 +848,9 @@ fn general_chat_request(root: &Path, request: &Request) -> Option<Result<Value, 
     let lane = match request {
         Request::ChatRun { lane, .. }
         | Request::ChatRunStop { lane, .. }
-        | Request::ChatRunOutput { lane, .. } => lane.as_deref(),
+        | Request::ChatRunOutput { lane, .. }
+        | Request::ChatSecretAsk { lane, .. }
+        | Request::ChatSecrets { lane, .. } => lane.as_deref(),
         _ => None,
     };
     match request {
@@ -962,6 +1021,65 @@ pub fn execute_chat(
         Request::ChatDecisionDismiss { id, by } => {
             json(&chat::decisions::dismiss(root, id, by.as_deref())?)
         }
+        Request::ChatSecretAsk {
+            name,
+            reason,
+            scope,
+            lane,
+            by,
+        } => {
+            let scope = scope
+                .as_deref()
+                .map(chat::secrets::SecretScope::parse)
+                .transpose()?;
+            json(&chat::secrets::ask(
+                &chat::shell::Target::new(root, lane.as_deref()),
+                &name,
+                &reason,
+                scope,
+                by.as_deref(),
+            )?)
+        }
+        Request::ChatSecrets { lane, all } => {
+            if all {
+                json(&chat::secrets::for_repo(root))
+            } else {
+                let lane = lane.as_deref().map(str::trim).filter(|l| !l.is_empty());
+                json(&chat::secrets::for_chat(root, lane))
+            }
+        }
+        Request::ChatSecretFill {
+            id,
+            value,
+            scope,
+            lasts,
+            by,
+        } => {
+            let scope = scope
+                .as_deref()
+                .map(chat::secrets::SecretScope::parse)
+                .transpose()?;
+            let lasts = lasts
+                .as_deref()
+                .map(chat::secrets::Lasts::parse)
+                .transpose()?;
+            let answered = chat::secrets::fill(root, id, &value, scope, lasts, by.as_deref())?;
+            drop(value);
+            if answered.told.is_some() && answered.request.lane.is_none() {
+                ensure_runner(root)?;
+            }
+            json(&answered)
+        }
+        Request::ChatSecretDecline { id, by } => {
+            let answered = chat::secrets::decline(root, id, by.as_deref())?;
+            if answered.told.is_some() && answered.request.lane.is_none() {
+                ensure_runner(root)?;
+            }
+            json(&answered)
+        }
+        Request::ChatSecretDelete { id, by } => {
+            json(&chat::secrets::delete(root, id, by.as_deref())?)
+        }
         Request::GeneralStatus => json(&chat::general::overview(root)?),
         Request::GeneralWaiting => {
             if !chat::general::is_general(root) {
@@ -1085,6 +1203,7 @@ impl Request {
                 }
                 | Request::ChatRunOutput { .. }
                 | Request::ChatDecisions { .. }
+                | Request::ChatSecrets { .. }
                 | Request::GeneralStatus
                 | Request::GeneralWaiting
                 | Request::GeneralWatches
@@ -1161,6 +1280,13 @@ impl Request {
             Request::ExitQueue { .. } | Request::ExitCancel => Action::Land,
             // `!` commands run anything as the host's user (#147).
             Request::ChatRun { .. } | Request::ChatRunStop { .. } => Action::Shell,
+            // Secret requests (L120): filling one in, declining and deleting
+            // are the owner's (`secrets`). Asking comes only from runs on the
+            // host (ponsd refuses it over remote); it's a chat write.
+            Request::ChatSecretFill { .. }
+            | Request::ChatSecretDecline { .. }
+            | Request::ChatSecretDelete { .. } => Action::Secrets,
+            Request::ChatSecretAsk { .. } => Action::Write,
             _ => Action::Write,
         }
     }
@@ -1195,6 +1321,145 @@ pub struct Reply {
 
 /// Run a request against an open repo. Errors are flattened to strings
 /// because they cross process boundaries.
+/// A landing or removal of a lane under way (L120): its close is recorded
+/// as pending ([`chat::secrets::lane_closing`]) until [`settle_lane_close`]
+/// settles it. While it's under way, nothing in this process settles it
+/// from the facts early ([`reconcile_lane_closes`]).
+struct LaneClose<'a> {
+    root: &'a Path,
+    lane: &'a str,
+    at: i64,
+    /// The lane's change when the close began.
+    change: String,
+}
+
+/// The closes under way in this process: (repo, lane, when recorded).
+static CLOSES_UNDER_WAY: std::sync::Mutex<Vec<(PathBuf, String, i64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn under_way() -> std::sync::MutexGuard<'static, Vec<(PathBuf, String, i64)>> {
+    CLOSES_UNDER_WAY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Drop for LaneClose<'_> {
+    fn drop(&mut self) {
+        under_way()
+            .retain(|(root, lane, at)| !(root == self.root && lane == self.lane && *at == self.at));
+    }
+}
+
+/// Start closing `lane` (landing or removing it): settle its earlier
+/// closes the facts can decide, then record this one as pending. No lane,
+/// or no record: an error, and nothing changes.
+async fn begin_lane_close<'a>(repo: &'a PonsRepo, lane: &'a str) -> Result<LaneClose<'a>, String> {
+    let change = repo
+        .lane_records()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|l| l.name == lane)
+        .map(|l| l.change_id)
+        .ok_or_else(|| pons_engine::Error::NoSuchLane(lane.to_owned()).to_string())?;
+    reconcile_lane_closes(repo, lane).await;
+    let at = chat::secrets::lane_closing(repo.root(), lane, &change)?;
+    under_way().push((repo.root().to_owned(), lane.to_owned(), at));
+    Ok(LaneClose {
+        root: repo.root(),
+        lane,
+        at,
+        change,
+    })
+}
+
+/// Settle `close` for a landing or removal that ended with `outcome`. Done:
+/// the lane is closed (its agent chat archived, its secrets revoked). An
+/// error, whichever: decided from the facts ([`settle_from_facts`]), and
+/// still reported.
+async fn settle_lane_close<T, E: std::fmt::Display>(
+    repo: &PonsRepo,
+    close: LaneClose<'_>,
+    done: &str,
+    outcome: Result<T, E>,
+) -> Result<T, String> {
+    match &outcome {
+        Ok(_) => lane_closed(close.root, close.lane, done),
+        Err(_) => settle_from_facts(repo, close.lane, close.at, Some(&close.change), done).await,
+    }
+    drop(close);
+    outcome.map_err(|e| e.to_string())
+}
+
+/// Settle the pending close of `lane` recorded at `at` for its change
+/// `change` from what the repos say ([`PonsRepo::lane_fate`]), never from
+/// which error a landing or removal ended with: a landing writes git's refs
+/// one by one before jj records it, so trunk may have moved whatever
+/// failed. Cancelled (the lane's secrets usable again) only when the lane
+/// is still there and its change is on trunk neither in jj nor in git;
+/// closed when it's on trunk or the lane is gone; left pending (unusable,
+/// not revoked) when that can't be told, for [`reconcile_lane_closes`]
+/// to settle later from the same facts.
+async fn settle_from_facts(repo: &PonsRepo, lane: &str, at: i64, change: Option<&str>, done: &str) {
+    let fate = match change {
+        Some(change) => repo
+            .lane_fate(lane, change)
+            .await
+            .map_err(|e| e.to_string()),
+        // Recorded without its change (by an earlier build): only a lane
+        // that's gone can be told.
+        None => match repo.lane_records() {
+            Ok(lanes) if !lanes.iter().any(|l| l.name == lane) => Ok(pons_engine::LaneFate::Closed),
+            Ok(_) => Err("its change wasn't recorded".to_owned()),
+            Err(e) => Err(e.to_string()),
+        },
+    };
+    match fate {
+        Ok(pons_engine::LaneFate::Open) => {
+            if let Err(e) = chat::secrets::lane_close_failed(repo.root(), lane, at) {
+                eprintln!("pons: lane {lane}'s secrets stay unusable until it closes: {e}");
+            }
+        }
+        Ok(pons_engine::LaneFate::Closed) => lane_closed(repo.root(), lane, done),
+        Err(e) => eprintln!(
+            "pons: can't tell whether lane {lane} closed ({e}); its secrets stay unusable \
+             until that's known"
+        ),
+    }
+}
+
+/// The lane closed: its agent chat goes read-only with it (#67) and its
+/// secrets are revoked.
+fn lane_closed(root: &Path, lane: &str, done: &str) {
+    if let Err(e) = agent_chat::archive(root, lane, done) {
+        eprintln!("pons: {e}");
+    }
+}
+
+/// Settle `lane`'s pending closes that no landing or removal under way in
+/// this process still owns, from the facts ([`settle_from_facts`]).
+async fn reconcile_lane_closes(repo: &PonsRepo, lane: &str) {
+    let pending = match chat::secrets::pending_closes(repo.root(), lane) {
+        Ok(pending) => pending,
+        Err(e) => {
+            eprintln!("pons: {e}");
+            return;
+        }
+    };
+    for close in pending {
+        let owned = under_way()
+            .iter()
+            .any(|(root, l, at)| root == repo.root() && l == lane && *at == close.at);
+        if owned {
+            continue;
+        }
+        let done = match repo.lane_records() {
+            Ok(lanes) if lanes.iter().any(|l| l.name == lane) => "landed",
+            _ => "removed",
+        };
+        settle_from_facts(repo, lane, close.at, close.change.as_deref(), done).await;
+    }
+}
+
 pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String> {
     fn json<T: Serialize>(value: T) -> Result<Value, String> {
         serde_json::to_value(value).map_err(|e| e.to_string())
@@ -1232,6 +1497,11 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatDecisionMark { .. }
         | Request::ChatDecisionAnswer { .. }
         | Request::ChatDecisionDismiss { .. }
+        | Request::ChatSecretAsk { .. }
+        | Request::ChatSecrets { .. }
+        | Request::ChatSecretFill { .. }
+        | Request::ChatSecretDecline { .. }
+        | Request::ChatSecretDelete { .. }
         | Request::GeneralStatus
         | Request::GeneralWaiting
         | Request::GeneralWatches
@@ -1350,11 +1620,15 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             json(repo.lane_describe(&lane, &intent).await.map_err(err)?)
         }
         Request::LaneRemove { lane } => {
+            // No removal without a record of it for the lane's secrets
+            // (L120): an error here changes nothing.
+            let close = begin_lane_close(repo, &lane).await?;
             // A preview serving from the lane's directory goes with it.
-            preview::forget_lane(repo.root(), &lane)?;
-            repo.lane_remove(&lane).await.map_err(err)?;
-            // Its agent chat goes read-only with it (#67).
-            agent_chat::archive(repo.root(), &lane, "removed");
+            let removed = match preview::forget_lane(repo.root(), &lane) {
+                Ok(()) => repo.lane_remove(&lane).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
+            settle_lane_close(repo, close, "removed", removed).await?;
             json(serde_json::json!({ "removed": lane }))
         }
         Request::Snapshot { lane } => json(repo.snapshot(lane.as_deref()).await.map_err(err)?),
@@ -1366,6 +1640,9 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             set,
         } => {
             agents::sync_runs(repo);
+            // No landing without a record of it for the lane's secrets
+            // (L120): an error here changes nothing.
+            let close = begin_lane_close(repo, &lane).await?;
             let landed = repo
                 .land_with(
                     &lane,
@@ -1375,11 +1652,8 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                         set,
                     },
                 )
-                .await
-                .map_err(err)?;
-            // Its agent chat goes read-only once the lane lands (#67).
-            agent_chat::archive(repo.root(), &lane, "landed");
-            json(landed)
+                .await;
+            json(settle_lane_close(repo, close, "landed", landed).await?)
         }
         Request::Unland { lane, change_id } => {
             json(repo.unland(&lane, &change_id).await.map_err(err)?)

@@ -24,6 +24,7 @@ import type {
   QueueEntry,
   ShellCommand,
   Decision,
+  SecretRequest,
   GeneralWatch,
 } from "./types";
 
@@ -54,6 +55,9 @@ type Extras = Pick<
   | "generalUnwatch"
   | "decisionAnswer"
   | "decisionDismiss"
+  | "chatSecretFill"
+  | "chatSecretDecline"
+  | "chatSecretDelete"
   | "chatReply"
   | "issues"
   | "issue"
@@ -109,6 +113,8 @@ interface ChatState {
   watches: GeneralWatch[];
   /** Decisions for the owner (L116). */
   decisions: Decision[];
+  /** Secret requests (L120): names and reasons only; the mock never keeps a value. */
+  secrets: SecretRequest[];
 }
 
 const DEFAULT_NOTIFY: NotifyKindSetting[] = [
@@ -157,7 +163,7 @@ export function createMockChats(ctx: Ctx): Extras {
     if (c) return c;
     c = { entries: [], seq: 0, turn: 0, running: null, queue: [], approvals: [], session: 2, sessions: [], cost: 0.84,
       background: [{ id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 }],
-      shells: new Map(), mode: null, files: new Map(), watches: [], decisions: [] };
+      shells: new Map(), mode: null, files: new Map(), watches: [], decisions: [], secrets: [] };
     // The general chat (L112) isn't a repo: it starts empty.
     if (repo === GENERAL_CHAT) {
       c.background = [];
@@ -221,6 +227,13 @@ export function createMockChats(ctx: Ctx): Extras {
           options: [{ label: "Yes, for a week" }, { label: "No" }], recommended: "Yes, for a week",
         },
       );
+      // A secret the chat asked for (L120).
+      const sr: SecretRequest = {
+        id: 1, name: "STRIPE_TEST_KEY", reason: "Run the payment tests against Stripe's test mode", repo, scope: "chat",
+        status: "open", asked_by: "agent:main-chat@claude-opus-5-5", created_at: t + 65_000, expires_at: Date.now() + 86_400_000,
+      };
+      c.secrets.push(sr);
+      add(c, { kind: "secret_request", id: sr.id, name: sr.name, reason: sr.reason, scope: sr.scope, asked_by: sr.asked_by, ts: sr.created_at });
       c.approvals.push(ap);
       add(c, { kind: "approval_request", id: ap.id, category: ap.category, tool: ap.tool, input: ap.input, summary: ap.summary, requester: ap.requester, lane: ap.lane, ts: ap.created_at });
       // And a question from the chat (AskUserQuestion, #157).
@@ -257,6 +270,7 @@ export function createMockChats(ctx: Ctx): Extras {
       repo,
       general: repo === GENERAL_CHAT,
       decisions: c.decisions.filter((d) => d.state === "open").map((d) => ({ ...d })),
+      secret_requests: c.secrets.map((r) => ({ ...r })),
       ...(repo === GENERAL_CHAT ? { watches: c.watches.map((w) => ({ ...w })) } : {}),
       running: !!c.running,
       turn: c.running?.turn ?? null,
@@ -447,6 +461,34 @@ export function createMockChats(ctx: Ctx): Extras {
       d.closed_at = Date.now();
       const sent = await this.chatSend(repo, `Decision ${d.id}: ${d.question}\nMy answer: ${d.answer}`);
       return { ...sent, decision: { ...d } };
+    },
+    async chatSecretFill(repo, fill) {
+      await delay(150);
+      const r = chat(repo).secrets.find((x) => x.id === fill.id);
+      if (!r) throw new Error(`no secret request #${fill.id} in this chat`);
+      if (r.status !== "open") throw new Error(`secret request #${fill.id} is already ${r.status}`);
+      if (new TextEncoder().encode(fill.value.replace(/[\r\n]+$/, "")).length < 8) throw new Error("the value is shorter than 8 characters");
+      const now = Date.now();
+      const lasts = fill.lasts ?? "day";
+      Object.assign(r, {
+        status: "saved", scope: fill.scope ?? r.scope, lasts, closed_at: now, closed_by: "human:you",
+        expires_at: lasts === "until_deleted" ? null : now + (lasts === "hour" ? 3_600_000 : 86_400_000),
+      });
+      return { request: { ...r } };
+    },
+    async chatSecretDecline(repo, id) {
+      await delay(80);
+      const r = chat(repo).secrets.find((x) => x.id === id);
+      if (!r || r.status !== "open") throw new Error(`secret request #${id} isn't open`);
+      Object.assign(r, { status: "declined", closed_at: Date.now(), closed_by: "human:you" });
+      return { request: { ...r } };
+    },
+    async chatSecretDelete(repo, id) {
+      await delay(80);
+      const r = chat(repo).secrets.find((x) => x.id === id);
+      if (!r) throw new Error(`no secret request #${id}`);
+      if (r.status === "saved") Object.assign(r, { status: "gone", gone_reason: "deleted", gone_at: Date.now() });
+      return { request: { ...r } };
     },
     async decisionDismiss(repo, id) {
       await delay(80);

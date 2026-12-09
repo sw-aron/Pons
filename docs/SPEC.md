@@ -636,7 +636,11 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Grant / revoke a secret | `pons secret grant <NAME> --to <selector>`, `pons secret revoke <NAME> --from <selector>` | `pons_secret_grant` (`confirm_human`), `pons_secret_revoke` |
 | Rotate a secret | `pons secret rotate <NAME> [--from-env VAR]` | `pons_secret_rotate` |
 | Import a `.env` | `pons secret import-env <path> [--repo\|--global] [--replace]` | `pons_secret_import_env` |
-| Run with secrets | `pons secret run [--lane L] -- <cmd...>` | `pons_secret_run` (output redacted) |
+| Run with secrets | `pons secret run [--lane L] [--secret NAME]... [--timeout SECS] -- <cmd...>` | `pons_secret_run` (`secrets`; output redacted) |
+| Ask the owner for a secret (a card in the chat, L120) | `pons secret ask <NAME> --reason <why> [--scope chat\|lane\|project] [--lane L]` | `pons_secret_ask` |
+| List a chat's secret requests (never values) | `pons secret requests [--lane L] [--all]` | `pons_secret_requests` |
+| Fill / decline a secret request (owner only) | `pons secret fill <id> [--scope] [--expires once\|1h\|24h\|until-deleted] [--from-env VAR]` (value on stdin), `pons secret decline <id>` | `pons_secret_fill` (`from_env`; `value` only with `allow_inline`), `pons_secret_decline` |
+| Delete a saved secret from a request | `pons secret delete <id>` | `pons_secret_delete` |
 | Git accounts (never tokens) | `pons account list`, `pons account show` (this repo's) | `pons_account_list`, `pons_account_show` |
 | Add a git account | `pons account add [<id>] [--name] [--email] [--login] [--host] [--ssh-key] [--label] [--token-stdin\|--token-env VAR]`, `pons account import-gh [<user>] [--list]`, `pons account login [--client-id [--save-client-id]]` | `pons_account_add` (`token_from_env` only), `pons_account_import_gh`, `pons_account_gh_logins`, `pons_account_login_start` + `pons_account_login_poll` |
 | Remove / default git account | `pons account rm <id>`, `pons account default [<id>\|--clear]` | `pons_account_remove`, `pons_account_default` |
@@ -3578,6 +3582,123 @@ is still going may hold a value the agent printed until the run is
 scrubbed, and a value printed after a rotation in its old form is redacted
 only by the scrub at rotation time.
 
+## Secret requests (L120)
+
+An agent that needs a key asks for it; the owner fills it into a card; the
+value goes into the keychain and never into the chat. Modelled on T3 Code's
+`request_secret` card (pingdotgg/t3code, PR #15907 and later), with the
+broker's keychain and output redaction instead of T3's files and opaque refs.
+
+**Asking.** `pons_secret_ask` / `pons secret ask NAME --reason WHY [--scope]`
+from a chat's run (General, a repo's main chat, or a lane's agent: the run's
+`PONS_CHAT` / `PONS_LANE` say which). It adds a `secret_request` entry to the
+transcript (name, reason, suggested scope, who asked) and a record to
+`~/.pons/secret-requests.json` (locked, one file for every chat, since lane
+chats get archived). The tool returns at once; nothing waits on it, so a card
+outlives the turn and the session. At most 10 open per chat; an open request
+expires after 24 hours. Asking again for an open name returns that card.
+Names are environment variable names; `PATH`, `HOME` and the like and
+`PONS_*`, `LD_*`, `DYLD_*`, `LC_*`, `GIT_*` are refused. Remote tokens can't
+ask (only runs on the host).
+
+**Filling.** Only the owner fills, declines or deletes: the card in the app
+(desktop, phone) or `pons secret fill <id>` (value on stdin or `--from-env`).
+These are in `OWNER_ONLY`, so every run is refused whatever its approval mode,
+the sandbox's connection included, and remotely they need the `secrets` role;
+a peer machine's General stays an agent. A typed chat message never counts as
+an answer. The card's field is masked, autofill, autocorrect and password
+managers are off, and it's cleared before the request goes and when the card
+goes away. The value must be 8 bytes to 16 KB (shorter would match ordinary
+text, so it couldn't be redacted). The owner picks the scope (General: this
+chat; a main chat: this chat or the project; a lane: this lane or the
+project) and how long it lasts (one use, 1 hour, 24 hours (default), until
+deleted; one use also ends after 24 hours). Saving stores the value under a
+keychain account of its own (`pasted:<id>-<random>`, through the broker's
+backends), never in `secrets.toml`, so it's never listed, granted or injected
+when an agent starts. A newer secret with the same name and place replaces the
+older one. The agent hears "saved" or "declined" as a short message from the
+owner (main chats and General through the chat's queue; Claude lane agents
+through their queue; other lane agents see it in `pons_secret_requests`).
+
+**Using.** Only by name, in one command: `pons_secret_run secrets=[NAME]` or
+`pons secret run --secret NAME -- cmd`. The secret is injected as `NAME` into
+that command, output is always captured and the value replaced with
+`[secret:NAME]`, and the use is counted (one use deletes it). A run gets the
+narrowest matching secret: its chat's, then its lane's, then the project's.
+Inside the sandbox Pons's home is read-only, so the CLI form can't count a
+use there; use `pons_secret_run`, which goes through the run's connection and
+runs the command outside, then contained.
+
+**Ending.** Expiry, one use, Delete on the card or `pons secret delete <id>`,
+and closing a lane (its open requests close and its lane-scoped secrets
+are deleted; ones the owner gave the whole project stay). ponsd sweeps
+every minute; a keychain delete that fails is retried and the card says so.
+
+A delete counts only when the keychain confirms it: on Linux `secret-tool
+clear` is followed by a lookup that must find nothing. Until then the record
+keeps every keychain account that may hold a value (a list, so a later
+failure never overwrites an earlier one) and the card shows a fixed note,
+never the keychain's own error or an account. A fill whose keychain write
+fails is treated as possibly written: its account joins those deletes, the
+request stays open for another try, and nothing is usable. The account is
+written down before the keychain is touched, so a fill that stops halfway is
+cleaned up too.
+
+Closing a lane (landing or removing it) is recorded under the same lock as
+asking, filling and using, so a request or fill that races the close is
+either refused or closed with it: first in `~/.pons/secret-lane-closures.jsonl`,
+an append-only record of every close (repo, lane, time) that nothing
+rewrites, trims or resets (not the store, not an agent chat being replaced
+or rebuilt after it couldn't be read), then in `secret-requests.json`.
+Asking checks the lane's agent chat is there and not archived and the lane
+hasn't been recorded closed since the chat began; filling and using check
+that the lane a request was made in hasn't closed since. A lane made again
+under the same name is a new lane: earlier closes don't touch its requests.
+If the store can't be changed when the lane closes, the lane still closes
+(its chat is archived, and the daemon logs it), and the next change or the
+minute sweep revokes its secrets from the close record or the archived chat,
+even after the lane was made again or its chat rebuilt. When the chat or the
+close record can't be read, a lane's requests and secrets not already known
+closed are not used or filled, and not revoked either (the project's are
+unaffected).
+
+No lane closes without a record of it: before a lane lands or is removed,
+a pending close (repo, lane, time, the lane's change) is appended to the
+close record. If the lane doesn't exist or that can't be written, the
+landing or removal stops with an error and nothing changes. A pending close
+is settled by a close of the lane at or after it, or by a cancel line.
+Success records the close. After an error, whichever error and wherever it
+came from, the close is settled from the facts, never from the error: it is
+cancelled only when the lane is still there with the same change and that
+change (a commit carrying its `Pons-Change` trailer) is on trunk neither in
+jj nor in git's `refs/heads/<trunk>`. A landing writes git's refs one by one
+before jj commits it, and a failed export keeps the refs it did write, so
+git's trunk can have the landing when jj doesn't. When the change is on
+trunk in either, or the lane is gone or on another change, the close is
+recorded, the agent chat archived and the lane's secrets revoked before the
+error is shown. When the facts can't be read, the close stays pending, and
+the next landing or removal of that lane settles it from the same facts
+first (one under way in the same process is left alone). Until a pending
+close is settled (including when both writes of the close itself failed)
+the lane's requests and secrets are not used, filled or asked for, and not
+revoked either, whatever its agent chat says (the chat may be rebuilt). A
+syntactically valid record is not taken as proof that a close went in.
+
+**Kept out of** the transcript, chat state, the queue, approvals, events,
+notifications, logs, other devices, MCP replies and errors: the record holds
+the name, reason, scope, status and counts, never the value or its keychain
+account. Error text from the keychain is scrubbed of the value, and a
+failed read when a secret is used gives a fixed message. Chat history is not
+redacted (nothing put the value there).
+
+**What it doesn't protect against.** The command given the secret has the
+real value and so does the agent that wrote it: an agent can print it
+encoded, send it somewhere or write it to a file, on purpose. The sandbox
+doesn't change that. Scope is read from the run's environment, so it keeps
+honest agents to their own secrets, not a hostile process running as the
+owner, which could also ask the keychain directly. The app says this on every
+card. These requests need an independent security review before release.
+
 ## Git accounts (#97)
 
 Several GitHub identities at once, one per repo, without touching the
@@ -5655,3 +5776,6 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-08 | Sandbox setting: one global, owner-only setting, `sandbox` in `agents.toml`, off by default, rather than per repo, since a repo's file could be written by an agent. It covers every run Pons starts for an agent, checks and previews included, because they run the lane's code; what a person runs (deploys, `!`, "Run here") stays outside. Codex in Ask and Auto keeps its own sandbox rather than nesting. If the settings can't be read, runs don't start, rather than guessing off. The setting is read when a run starts, so turning it on doesn't stop running agents. |
 | 2026-12-08 | Without the sandbox, once: the owner's choice for one lane agent's start, in the app or their own terminal, rather than per chat, check or preview, which is what jobs like simulators need. It isn't carried over to follow-ups, queued agents or fixers, so the exception is exactly the start the owner chose; a longer one is a new start. |
 | 2026-12-08 | Sandbox, the run's connection: it enforces the run's approval mode and Pons's policy itself rather than relying on the agent's permission prompt, since anything in the sandbox can talk to it. Auto there is Pons's policy, as Claude Code's classifier can't be checked from outside. A prompt's Allow is passed on once, for the same input, so a card isn't asked twice. Making or registering repos is refused to sandboxed runs, and no repo is added while one is going, rather than updating live sandboxes: a profile is fixed when the run starts. The cost: adding a repo waits for idle chats to end or be stopped. Pons's git runs without hooks or file-system monitor everywhere, not only around sandboxed runs, since it's the owner's git that would run them. |
+| 2026-12-09 | Secret requests (L120), rebuilt on T3 Code's model (`request_secret`, pingdotgg/t3code PR #15907) after a first design that also let the owner paste from the composer and redacted transcripts as a backstop: only an agent asks, the owner answers on a card, and the value goes from the card straight to the keychain, so no chat store ever holds it and there's no redaction of history to get right. Unlike T3 Code: the keychain rather than 0600 files, the value is used as an environment variable in one Pons-run command with its output redacted rather than as an opaque reference two tools accept or a file the agent can read, the owner picks scope and lifetime, and the tool doesn't block, so the card outlives the turn. Records live in one locked file under `~/.pons` rather than the chat's folder, since lane chats are archived and one-use must be counted once across processes. Each value has a keychain account of its own, so a delete can't race a newer save of the same name. |
+| 2026-12-09 | Secret requests' lifecycle after the security review: deletes count only when confirmed (Linux `secret-tool` checks with a lookup), a failed keychain write is treated as possibly written, and every outstanding account is kept until deleted. A lane's close is a record in the secret store (repo, lane, time) taken under its lock, with the lane's archived agent chat as a second marker the sweep reconciles from; lane identity is by time (requests made before the close) rather than the engine's lane, so the store never has to open the repo, and a fresh agent session in the same lane keeps the lane's secrets. |
+| 2026-12-09 | Secret requests: a pending lane close is settled from the facts, never from which error a landing or removal ended with (sixth security review: jj-lib exports git refs one by one and keeps the ones it wrote, so an export error can follow trunk moving in git). Cancelled only when the lane is still there on the same change and that change is on trunk neither in jj nor in git; closed when it is on trunk or the lane is gone; left pending when that can't be read, and settled from the same facts at the lane's next landing or removal. Chosen over making the export all-or-nothing, which jj-lib doesn't offer, and over closing on every error, which would revoke the secrets of lanes whose landing was refused (nothing to land, conflicts, checks). |

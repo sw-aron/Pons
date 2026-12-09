@@ -154,7 +154,7 @@ impl Target {
 
     /// Change the chat under its lock; returns `f`'s result and the entries
     /// it appended.
-    fn update<T>(
+    pub(crate) fn update<T>(
         &self,
         f: impl FnOnce(&mut dyn Entries, &Path) -> Result<T, String>,
     ) -> Result<(T, Vec<ChatEntry>), String> {

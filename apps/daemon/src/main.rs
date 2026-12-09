@@ -154,6 +154,9 @@ impl Daemon {
         // Queueing, cancelling or dismissing an exit shows at once.
         let exit_event = matches!(request, Request::ExitQueue { .. } | Request::ExitCancel);
         // So does a decision (L116) recorded, answered or closed.
+        // So does a secret request (L120) asked, answered or deleted in the
+        // main chat or General: its status carries the cards (names and
+        // reasons only).
         let decision_event = matches!(
             request,
             Request::ChatDecisionAdd { .. }
@@ -161,7 +164,10 @@ impl Daemon {
                 | Request::ChatDecisionMark { .. }
                 | Request::ChatDecisionAnswer { .. }
                 | Request::ChatDecisionDismiss { .. }
-        );
+                | Request::ChatSecretFill { .. }
+                | Request::ChatSecretDecline { .. }
+                | Request::ChatSecretDelete { .. }
+        ) || matches!(&request, Request::ChatSecretAsk { lane: None, .. });
         let repo = root.clone();
         // The chat whose `!` commands this request may start or move.
         let shell_target = pons_api::chat::shell::Target::new(
@@ -321,6 +327,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     tokio::spawn(elsewhere::follow());
     tokio::spawn(github::poll());
     tokio::spawn(trunk::watch());
+    tokio::spawn(sweep_secret_requests());
 
     let mut shutdown = Shutdown::new().context("installing the shutdown handler")?;
     loop {
@@ -370,6 +377,20 @@ async fn turn_on_remote_access(daemon: Daemon) {
             return;
         }
         tokio::time::sleep(peers::poll_interval()).await;
+    }
+}
+
+/// Delete secrets saved from chats' request cards (L120) once they expire,
+/// and retry failed deletes, every minute. Only reads a small file when
+/// nothing is due.
+async fn sweep_secret_requests() {
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(pons_api::chat::secrets::sweep).await {
+            log(&format!("secret requests: {e}"));
+        }
     }
 }
 

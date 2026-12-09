@@ -51,6 +51,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { choose, confirm } from "../lib/confirm";
 import { mono, space, useTheme } from "../lib/theme";
 import { Markdown, type CodeActions } from "./Markdown";
+import { SecretRequestCard, type SecretActions, type SecretRequestEntry } from "./Secrets";
 import { Button, ErrorBox } from "./ui";
 
 type Item =
@@ -60,7 +61,8 @@ type Item =
   | { key: string; kind: "line"; text: string; strong?: boolean }
   | { key: string; kind: "event"; text: string; source: string }
   | { key: string; kind: "approval"; approval: ChatApproval }
-  | { key: string; kind: "shell"; shell: ShellItem };
+  | { key: string; kind: "shell"; shell: ShellItem }
+  | { key: string; kind: "secret"; entry: SecretRequestEntry };
 
 /** A `!` command: its start, streamed output and end, as one row. */
 export interface ShellItem {
@@ -188,6 +190,9 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
         out.push({ key, kind: "approval", approval });
         break;
       }
+      case "secret_request":
+        out.push({ key, kind: "secret", entry: e });
+        break;
       default:
         break;
     }
@@ -515,6 +520,11 @@ export interface ChatViewProps {
   onRunOutput?(id: number): Promise<ShellOutput>;
   /** Where `!` commands run, for the hint ("the repo", "the lane"). */
   runWhere?: string;
+  /** Answer secret requests (L120): fill, decline, delete. Unset: the cards
+   * say only the owner can (they need an admin token). */
+  secrets?: SecretActions;
+  /** The lane whose agent chat this is (secret scopes); null: a main chat or General. */
+  lane?: string | null;
 }
 
 /** The most attachments a message takes (the host's limit). */
@@ -964,6 +974,15 @@ export function ChatView(p: ChatViewProps) {
             canAnswer={p.canAnswer}
             onAnswer={(allow, always) => p.onAnswer(item.approval.id, allow, always)}
             onReply={p.onReply ? (answers) => p.onReply!(item.approval.id, answers) : undefined}
+          />
+        );
+      case "secret":
+        return (
+          <SecretRequestCard
+            entry={item.entry}
+            request={p.status?.secret_requests?.find((r) => r.id === item.entry.id)}
+            chat={{ lane: p.lane ?? null, general: !!p.status?.general }}
+            actions={p.secrets}
           />
         );
     }

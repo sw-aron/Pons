@@ -6,6 +6,7 @@ import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { ChatView } from "../components/Chat";
+import { secretActions } from "../components/Secrets";
 import { Dot, ErrorBox, headerAction, Spinner } from "../components/ui";
 import { useFollowChat } from "../lib/chat";
 import { confirm } from "../lib/confirm";
@@ -114,6 +115,8 @@ export default function AgentChat() {
             await client.chatReply(repo, id, answers);
             await chat.refresh();
           }}
+          secrets={canAdmin(me, demo) ? secretActions(client, repo, chat.refresh) : undefined}
+          lane={lane}
           placeholder={st?.running ? "Queued until it's done with this step" : "Follow up"}
         />
       )}

@@ -984,6 +984,14 @@ impl Remote {
                 "approval requests come only from runs on the host",
             );
         }
+        // So do requests for a secret (L120): agents on this machine ask,
+        // people answer.
+        if matches!(envelope.request, Request::ChatSecretAsk { .. }) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "secret requests come only from runs on the host",
+            );
+        }
         // Every project's approvals at once (L119) are for the owner's app,
         // here or on another of their machines (L117); other remote callers
         // read each repo's, with their role there.
@@ -1116,6 +1124,14 @@ impl Remote {
             | Request::ChatDecisionWithdraw { by, .. }
             | Request::ChatDecisionMark { by, .. }
             | Request::ChatUnsend { by, .. }
+            // Secret requests (L120): filling in, declining and deleting are
+            // a person's (`secrets`, checked above), so a peer's General is
+            // refused by `chat::secrets` with nothing stored. Asking is
+            // refused over remote (above).
+            | Request::ChatSecretFill { by, .. }
+            | Request::ChatSecretDecline { by, .. }
+            | Request::ChatSecretDelete { by, .. }
+            | Request::ChatSecretAsk { by, .. }
             | Request::ExitQueue { from: by }
             | Request::GeneralSend { from: by, .. } => caller.set_actor(by),
             // General stays General here too, so this machine's own check

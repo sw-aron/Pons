@@ -64,6 +64,7 @@ pub mod decisions;
 pub mod events;
 pub mod general;
 pub mod live;
+pub mod secrets;
 pub mod shell;
 pub mod waiting;
 
@@ -438,6 +439,16 @@ pub enum ChatEntryKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         capped: bool,
     },
+    /// An agent asks the owner for a secret (L120, see [`secrets`]); `id`
+    /// is the request's. The apps show it as a card with a masked field;
+    /// its state is in the chat's status (`secret_requests`). Never a value.
+    SecretRequest {
+        id: u64,
+        name: String,
+        reason: String,
+        scope: secrets::SecretScope,
+        asked_by: String,
+    },
     /// A command ended.
     ShellEnd {
         id: u64,
@@ -541,6 +552,10 @@ pub struct ChatStatus {
     /// for them: they're questions the chat left to answer when convenient.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<decisions::Decision>,
+    /// Secrets the chat asked for (L120): open, saved, and the latest
+    /// closed ones. Names and reasons, never values.
+    #[serde(default)]
+    pub secret_requests: Vec<secrets::SecretRequest>,
     /// Whether the chat's process (the live one, or the running turn's)
     /// runs in the sandbox (Settings › Agents).
     #[serde(default)]
@@ -868,6 +883,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         general: general::is_general(Path::new(&state.repo)),
         watches: state.watches.clone(),
         decisions: decisions::open(state),
+        secret_requests: secrets::for_chat(Path::new(&state.repo), None),
         sandboxed: match &state.live {
             Some(p) => p.sandboxed,
             None => state.running.as_ref().is_some_and(|t| t.sandboxed),
@@ -2920,6 +2936,9 @@ pub fn render_entry(entry: &ChatEntry) -> String {
                 parts.join(", ")
             )
         }
+        ChatEntryKind::SecretRequest {
+            id, name, reason, ..
+        } => format!("— secret request #{id}: {name} ({reason}); the owner answers on its card"),
         ChatEntryKind::Notice { text } => format!("— {text}"),
         ChatEntryKind::MessageUnsent { id, by } => match by {
             Some(by) => format!("— message {id} unsent by {by}"),
