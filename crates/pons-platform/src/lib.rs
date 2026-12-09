@@ -1,5 +1,6 @@
 //! What differs between macOS, Linux and Windows, behind one interface:
 //!
+//! - [`confine`]: programs in a sandbox (macOS).
 //! - [`local`]: how `pons` talks to `ponsd` on the same machine (a Unix
 //!   socket, or a named pipe on Windows). Same JSON lines either way.
 //! - [`private`]: files only their owner can read (mode 0600, or an
@@ -14,6 +15,7 @@
 //! Nothing here falls back to something weaker: what can't be done on a
 //! platform is an error.
 
+pub mod confine;
 pub mod console;
 #[cfg(windows)]
 pub mod credentials;

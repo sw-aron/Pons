@@ -95,7 +95,7 @@ when it isn't running (`PONS_DAEMON=auto|require|off`).
 ### Monorepo layout
 
 ```
-crates/pons-platform what differs between operating systems (see "Windows")
+crates/pons-platform what differs between operating systems (see "Windows"); the sandbox
 crates/pons-core     domain types, repo config, SQLite metadata store
 crates/pons-engine   repos, lanes, snapshots, landing (jj-lib + git backend)
 crates/pons-api      the request type shared by CLI, daemon and MCP; the client
@@ -1856,6 +1856,93 @@ each job. There are no fixed tiers; named presets are optional.
   validated before anything is written. Remotely, reading needs `read` and
   changing needs maintainer (the `land` action). Settings › Agents in the app
   edits the global file as a whole form.
+
+## Agents run in a sandbox
+
+The groundwork: the sandbox and a run's own connection to Pons are built and
+tested, and nothing starts in it yet. Next, lane agents, chats, checks and
+previews run in it when a setting says so (off at first). It's macOS only:
+elsewhere runs aren't sandboxed, and Pons says so.
+
+### What it allows and denies
+
+`pons_platform::confine` runs a program in macOS's `sandbox-exec`, with
+everything it starts. `pons_api::sandbox::for_run` says what's in a run's
+sandbox:
+
+| | Allowed | Denied |
+| --- | --- | --- |
+| Changing files | The run's lane. A chat's: its repo's lanes; the general chat's: its workspace and every repo's lanes. `~/.pons/handoff`. Everything that isn't listed as denied: temporary folders, languages' caches, the rest of the home folder | The rest of `~/.pons`, other lanes included. Registered repos' main checkouts. `.git`, `.jj` and `.pons` in lanes. Pons.app and its data. `~/Library/LaunchAgents`, shell profiles and `~/.ssh`. The settings of git, cargo, npm, Claude Code and Codex (not their sign-in and conversations). `/opt/homebrew` and `/usr/local`, but for their `var`, and the programs in folders on PATH, with what those run in turn (npm's packages, Rust's toolchains, nvm and the like). The `pons` and `ponsd` that are running. The list of where Apple's developer tools are. Anywhere: a file that has several names (hard links) |
+| Reading files | All of it, the keychain as well | |
+| Connecting | The network, local sockets, the run's own connection to Pons | `ponsd`, and other runs' connections |
+| Other programs | Starting them (in the sandbox), and signalling those | Signalling any outside; opening apps and documents; Apple events; launchd; mounting disks; typing into its terminal; setuid programs but `ps` |
+
+- **The closest folder listed decides**, so a lane in `~/.pons` is writable
+  and its `.git` isn't. Links are followed first, and a folder on the way to a
+  protected one can't be moved or replaced. Paths go to the profile as
+  parameters, whatever is in their names. Socket paths get the same file
+  protection, including when stored elsewhere. Missing parents of program
+  folders are protected too. An error inspecting a path refuses the profile.
+  Program names and arguments are separated from the profile's options.
+  Writable roots and links to directory roots stay in place across runs;
+  missing writable roots may be made as directories with existing parents.
+- **Files with several names** can be removed or replaced, but not changed in
+  place, so builds that link files (cargo's) work. macOS itself checks, each
+  time, so it doesn't matter when a file got its names. Sockets with several
+  names can't be connected to.
+- **It starts with its standard streams and nothing else open**, whatever the
+  program that starts it has. They're closed in the new process just before
+  it's the sandboxed program. There are three ways to start one, which all do
+  this: `Sandbox::command`, `Run::Sandboxed` for background commands, and
+  `pons door`; a sandbox's command line isn't given out. A stream that isn't
+  set is `/dev/null`. An input that could be written to isn't accepted (but a
+  terminal), nor is a connection for a stream (but an unnamed pair's). Output
+  may go to a file it couldn't open itself: its log.
+- **Every folder on PATH must be a full path**, or the run doesn't start.
+- **All or nothing.** `Sandbox::check` starts the sandbox once and looks
+  whether what's protected is read-only in it. If macOS doesn't start it, or
+  anything isn't right, the run doesn't start.
+- **What's different inside.** git can read (`status`, `log`, `diff`) but not
+  commit; Pons records edits anyway. The `pons` command doesn't reach `ponsd`;
+  the Pons tools do. Agents don't update themselves, and don't install tools
+  for the whole Mac. A sandbox doesn't start inside another; tools that create
+  their own sandbox may be incompatible. So may tools that change linked files
+  in place, or that mount disk images.
+
+### A run's own connection
+
+A sandboxed run's Pons tools use a connection of its own (`pons_api::door`).
+`ponsd` isn't part of it.
+
+- **Outside**, a wrapper, the hidden `pons door --socket <path> --var
+  KEY=VALUE... --sandbox <JSON> -- <run>`, checks the sandbox, starts the run
+  in it with its own folder, environment, input and output, and listens on
+  `~/.pons/run/<id>.sock`. Its own program can't be changed in that sandbox,
+  wherever it is. For a connection it starts `pons mcp` with the run's
+  identity (the `--var`s: `PONS_ACTOR`, and `PONS_LANE` or `PONS_CHAT`, without
+  which it doesn't start at all) and passes on what each says.
+- **Inside**, the agent's MCP server is `pons mcp --door <path>`, a plain
+  pipe. Who the run is doesn't depend on anything it says, so a person's tools
+  are refused as they are to any run.
+- **One connection at a time**; another is closed.
+- **It ends with the run**, and exits as the run did (128 + the signal that
+  ended it). Existing clients get no grace period after the run exits.
+  Told to stop, it waits for the run to. A restart of `ponsd`
+  doesn't matter to it. What a killed wrapper leaves in `~/.pons/run`, the
+  next one removes.
+
+Both commands are Pons's own, so they have no MCP tool.
+
+The service's launchd file says where `ponsd`'s folder and socket are
+(`PONS_HOME`, `PONS_SOCKET`: the usual places). One installed before gets that
+with the next `pons daemon install`.
+
+### Testing it
+
+File and socket denials are exercised on scratch targets, with the same
+operations outside the sandbox to compare; so is ordinary development work
+(git, cargo, npm, HTTPS).
+Where no sandbox starts, the tests say `NOT RUN`; on GitHub that's a failure.
 
 ## Pons chat (M8)
 
@@ -5320,3 +5407,5 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-08 | Your machines: before anything is sent, Tailscale is asked anew, once connected, for every connection. A few seconds' reuse was tried first and withdrawn: a new connection or a retry could send a token to whoever had the address since. That's 0.1 to 0.2 s and up to two processes per request, so requests made together share the questions, and the app reloads another machine's projects on events instead of short timers. Getting in keeps its 5 s. |
 | 2026-12-08 | Owner-only tools: one list that the policy, the deny rules and `pons mcp` share, and a test that every MCP tool is in a list, because the copies had drifted apart. Secrets, accounts, authority and the service ask the owner rather than being refused, so a chat can still set up a repo when asked. A yes to protected paths or a secret waiver names the tree and parent shown: asking again after a change is cheaper than landing something nobody looked at. |
 | 2026-12-08 | One General (L117): it lives on one machine and the others show that chat over the connection they have, because copies of a conversation that runs commands can't be merged. Where it was used first is the one fact each machine knows about itself and that doesn't change, so it picks the long-used one with no setup. But once settled it's kept, even against an older history that turns up later: moving by itself is worse than a less good home. It's stored on every machine and passed along with the exclusions, so there's no new endpoint and an older Pons notices nothing. While the home is away nothing falls back by itself, as two Generals would come of it; "for now" is the owner's click, per computer. What every machine's General asks stays in sight wherever the home is, since an owner who moves it hasn't answered anything. Approvals expire by the host's time, sent with them, because two computers' clocks needn't agree. `general_waiting`, which was local only, now answers the owner's other machines; phones and other tokens stay refused. |
+| 2026-12-08 | Agents run in a sandbox: macOS's own `sandbox-exec` around each run, which denies a list of things and allows the rest, rather than allowing a list: builds and tools write all over the home folder, and an allow list would break them one by one. It's off until the owner has tried it. A run that should be sandboxed and can't be doesn't start. Its Pons tools use a connection of the run's own, held by a wrapper outside that says which run it is, so `ponsd` didn't need to change. |
+| 2026-12-08 | Sandbox: linked files are left to macOS's own check rather than looked for before a run: looking takes seconds on a big checkout and is out of date at once. The cost is that a tool can't change its own linked files in place. Only Pons starts sandboxed programs, instead of giving callers a command line, so that what they have open is settled in one place. |

@@ -227,6 +227,15 @@ fn main() -> Result<()> {
     unsafe {
         std::env::set_var("PONS_SOCKET", &socket);
         std::env::set_var("PONS_DAEMON", "require");
+        // The background service says where Pons's folder is. What ponsd
+        // starts needn't be told, if it's the usual one: a test with a home
+        // folder of its own means the one in there.
+        let usual = pons_platform::home_dir().map(|home| home.join(".pons"));
+        if usual
+            .is_some_and(|dir| std::env::var_os("PONS_HOME").as_deref() == Some(dir.as_os_str()))
+        {
+            std::env::remove_var("PONS_HOME");
+        }
         // launchd's PATH is short: find agents where their installers put
         // them, also ones installed while ponsd runs (L118).
         pons_api::extend_process_path();

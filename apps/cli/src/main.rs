@@ -55,6 +55,24 @@ enum Command {
         #[arg(last = true, required = true)]
         run: Vec<std::ffi::OsString>,
     },
+    /// Run a sandboxed agent, with a connection to Pons of its own.
+    #[command(hide = true)]
+    Door {
+        /// Where to listen while it runs.
+        #[arg(long)]
+        socket: PathBuf,
+        /// Which run it is: variables for the Pons tools, as KEY=VALUE.
+        #[arg(long = "var", value_name = "KEY=VALUE")]
+        vars: Vec<String>,
+        /// Its sandbox, as JSON.
+        #[arg(long, value_name = "JSON", required_unless_present = "no_sandbox")]
+        sandbox: Option<String>,
+        /// Run it as it is (for tests).
+        #[arg(long, conflicts_with = "sandbox")]
+        no_sandbox: bool,
+        #[arg(last = true, required = true)]
+        run: Vec<std::ffi::OsString>,
+    },
     /// Start managing a repo with Pons (runs `git init` if needed).
     Init {
         /// Directory to initialize (default: current directory).
@@ -462,7 +480,11 @@ enum Command {
     #[command(subcommand, name = "github-app")]
     GithubApp(GithubAppCommand),
     /// Serve Pons to agents over MCP on stdin/stdout.
-    Mcp,
+    Mcp {
+        /// Use this run's connection to Pons (for agents in a sandbox).
+        #[arg(long, value_name = "SOCKET", hide = true)]
+        door: Option<PathBuf>,
+    },
     /// Manage ponsd, the background daemon.
     #[command(subcommand)]
     Daemon(DaemonCommand),
@@ -2200,6 +2222,26 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         #[cfg(windows)]
         Command::Supervise { .. } => unreachable!("run_main runs it"),
+        Command::Door {
+            socket,
+            vars,
+            sandbox,
+            no_sandbox: _,
+            run,
+        } => {
+            let vars = vars
+                .iter()
+                .map(|var| match var.split_once('=') {
+                    Some((key, value)) => Ok((key.to_owned(), value.to_owned())),
+                    None => Err(anyhow!("--var takes KEY=VALUE, not {var}")),
+                })
+                .collect::<Result<_>>()?;
+            let sandbox = sandbox
+                .map(|json| serde_json::from_str(&json).context("reading the run's sandbox"))
+                .transpose()?;
+            let code = pons_api::door::hold(&socket, vars, sandbox, &run).await;
+            std::process::exit(code.map_err(anyhow::Error::msg)?)
+        }
         Command::Init { path, lanes_dir } => {
             let path = path.map(|p| cwd.join(p)).unwrap_or(cwd);
             let lanes_dir = lanes_dir.map(|d| d.to_string_lossy().into_owned());
@@ -3439,7 +3481,12 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Secret(cmd) => run_secret(&cwd, &out, cmd),
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
         Command::GithubApp(cmd) => run_github_app(&cwd, &out, cmd).await,
-        Command::Mcp => mcp::serve(cwd).await,
+        Command::Mcp { door: None } => mcp::serve(cwd).await,
+        Command::Mcp { door: Some(socket) } => {
+            let said = pons_api::door::connect(&socket).await;
+            said.map_err(anyhow::Error::msg)?;
+            std::process::exit(0)
+        }
         Command::Cli(CliCommand::Status) => {
             let status = pons_api::cli_tools::status_from_here();
             out.print(&status, || render_cli_status(&status))
@@ -7955,6 +8002,8 @@ mod tests {
             ("agent worker", ""),
             #[cfg(windows)]
             ("supervise", ""),
+            // Internal: the wrapper around a sandboxed agent.
+            ("door", ""),
             ("chat send", "pons_chat_send"),
             ("chat log", "pons_chat_log"),
             ("chat open", "pons_chat_open"),

@@ -297,6 +297,7 @@ pub fn background(bg: &Background, pons: &Path) -> Result<Command, String> {
     match &bg.run {
         Run::Program(program, args) => command.arg("--").arg(program).args(*args),
         Run::Shell(shell, text) => command.args(["--shell", shell.name(), "--", text]),
+        Run::Sandboxed(..) => return Err(crate::confine::UNSUPPORTED.into()),
     };
     Ok(command)
 }

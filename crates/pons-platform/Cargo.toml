@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 getrandom = "0.4"
+serde.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "signal", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]

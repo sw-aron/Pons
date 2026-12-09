@@ -29,7 +29,7 @@ const SIGNED_OUT_FOR: Duration = Duration::from_secs(20);
 static ORIGINAL_PATH: OnceLock<Option<OsString>> = OnceLock::new();
 
 /// Where `claude` and `codex` get installed, best first.
-fn usual_dirs(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn usual_dirs(home: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = [
         ".local/bin",
         ".claude/local",
