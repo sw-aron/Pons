@@ -28,6 +28,8 @@ import { LaneRow, TaskRows, taskLanes } from "./sidebarTasks";
 import { inactiveRows } from "./sidebarInactive";
 import { exitLabel, openDeployEditor, queueExit } from "./views/QueueExit";
 import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
+import { ResizeHandle, SIDEBAR, SidebarToggle, useSidebar } from "./sidePanel";
+import { shortMachineName } from "./sidePanelRules";
 import { sortByOrder, useRepoDrag, useRepoOrder, type DropTarget } from "./repoOrder";
 
 export type Route =
@@ -71,6 +73,7 @@ export function App() {
   const daemon = usePoll(() => api.daemon(), [], 10000);
   const [route, setRoute] = useState<Route | null>(loadRoute);
   const collapsed = useCollapsed();
+  const sidebar = useSidebar();
   const [query, setQuery] = useState("");
 
   useEffect(() => {
@@ -121,18 +124,21 @@ export function App() {
   const undecided = openCount(decisions.byChat);
 
   return (
-    <div className={`app ${overlayTitleBar ? "overlay-titlebar" : ""}`}>
+    <div className={`app ${overlayTitleBar ? "overlay-titlebar" : ""} ${sidebar.hidden ? "sidebar-hidden" : ""}`}>
       <ConfirmHost />
       <ContextMenuHost />
       <TourHost repos={repos.data} reposFailed={!!repos.error} route={route} go={go} />
       <UpdateToast />
       <DaemonBanner />
-      <aside className="sidebar">
+      {sidebar.hidden && <SidebarToggle {...sidebar} />}
+      <aside className="sidebar" hidden={sidebar.hidden} style={{ width: `min(${sidebar.width}px, calc(100vw - 480px))` }}>
         <div className="side-top" data-tauri-drag-region>
           {overlayTitleBar && !inTauri && <span className="faux-lights" aria-hidden><i /><i /><i /></span>}
           <Logo />
           <span data-tauri-drag-region>Pons</span>
           {!inTauri && <span className="chip" title="Running in a browser with a sample repo">preview</span>}
+          <span className="grow" data-tauri-drag-region />
+          <SidebarToggle {...sidebar} />
         </div>
         <SidebarTopRow
           query={query}
@@ -195,6 +201,7 @@ export function App() {
             </span>
           </div>
         </div>
+        <ResizeHandle label="Sidebar width" width={sidebar.width} size={SIDEBAR} onResize={sidebar.resize} onHide={() => sidebar.setHidden(true)} />
       </aside>
       <main className="main">
         {route?.kind === "lane" && (
@@ -432,7 +439,7 @@ function RepoGroup(props: {
         <span className="fold-btn faint" title={collapsed ? "Expand" : "Collapse"} onClick={(e) => { e.stopPropagation(); toggle(); }}>
           <FoldIcon folded={collapsed} />
         </span>
-        <span className="grow">
+        <span className="grow repo-name">
           {repo.name}
           <span className="faint" style={{ fontWeight: 400 }}>
             {label.slice(repo.name.length)}
@@ -443,8 +450,8 @@ function RepoGroup(props: {
           </span>
         </span>
         {props.machineLabel && (
-          <span className="meta machine-label" title={machine ? `This project is on ${machine.name}` : "This project is on this computer"}>
-            {props.machineLabel}
+          <span className="meta machine-label" title={machine ? `This project is on ${machine.name}` : `This project is on ${props.machineLabel}, this computer`}>
+            {shortMachineName(props.machineLabel)}
           </span>
         )}
         {away && <span className="meta">{away}</span>}

@@ -4020,6 +4020,16 @@ except text fields, which keep copy and paste.
   choosing a leaf closes them all. Lazily loaded submenus (the Git account
   pickers) show loading and errors in place.
 
+Resizing and hiding the sidebar (`apps/desktop/src/sidePanel.tsx`). Drag the
+sidebar's right edge (or focus it and use the arrow keys; double-click resets
+it) to resize it. The button at its top, ⌘\, or dragging the edge far to the
+left hides it; the button then moves to the left of the top bar. ⌘K, ⌘F and
+the tour show it again. It stays mounted while hidden, since its rows keep the
+Decisions up to date. The Code tab's file list resizes the same way. Sizes are
+remembered per computer (localStorage). Project rows show a short computer
+name ("Mac mini", with the full one in the tooltip), which shortens before the
+project's name does.
+
 Sidebar search and Add menu (#85). The sidebar's top row (T3 Code-style,
 `apps/desktop/src/sidebarAdd.tsx`) replaces the "Projects +" header:
 - **Search** filters the sidebar as you type: a project whose name matches

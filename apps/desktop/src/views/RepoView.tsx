@@ -16,6 +16,7 @@ import { DeployEditor, ExitBar, openDeployEditor, queueExit } from "./QueueExit"
 import { openContextMenu, openMenuBelow } from "../contextMenu";
 import { repoPath } from "../machineRoute";
 import { AwayLine, MachineChip, useRepoMachine } from "../machines";
+import { FILE_TREE, ResizeHandle, usePanelWidth } from "../sidePanel";
 import { accountMenu, confirmForgetRepo, repoMenu, useCollapsed } from "../menus";
 
 export type RepoTab = "chat" | "issues" | "files" | "activity";
@@ -269,6 +270,7 @@ function sorted(node: TreeNode): TreeNode[] {
 
 function CodeTab({ repo, go }: { repo: string; go: Go }) {
   const lanes = usePoll(() => api.lanes(repo), [repo]);
+  const [treeWidth, setTreeWidth] = usePanelWidth("files", FILE_TREE);
   const [rev, setRev] = useState<string>("");
   const lane = rev || null;
   const files = usePoll(() => api.files(repo, lane), [repo, rev]);
@@ -304,6 +306,7 @@ function CodeTab({ repo, go }: { repo: string; go: Go }) {
 
   return (
     <div className="split">
+      <div className="tree-panel" style={{ width: `min(${treeWidth}px, 60%)` }}>
       <div className="tree">
         <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "2px 2px 8px" }}>
           <select className="select" value={rev} onChange={(e) => { setRev(e.target.value); }} title="Which version to browse">
@@ -315,6 +318,8 @@ function CodeTab({ repo, go }: { repo: string; go: Go }) {
         {files.loading && !files.data && <div className="faint" style={{ padding: 8 }}><Spinner /></div>}
         <ErrorBox error={files.error} />
         {renderNode(tree, 0)}
+      </div>
+      <ResizeHandle label="File list width" width={treeWidth} size={FILE_TREE} onResize={setTreeWidth} />
       </div>
       <div className="code-pane">
         {file ? <FileWhy key={`${rev}/${file}`} repo={repo} path={file} lane={lane} lanes={lanes.data ?? []} go={go} /> : (
