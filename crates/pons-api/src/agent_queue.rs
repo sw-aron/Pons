@@ -251,6 +251,12 @@ pub async fn agent_start_queued(
     repo: &Path,
     options: &AgentStartOptions,
 ) -> Result<AgentStartResult, String> {
+    if options.without_sandbox {
+        return Err(
+            "only an agent that starts now can run without the sandbox: queued agents run in it"
+                .into(),
+        );
+    }
     let (root, root_s) = root_string(repo)?;
     let lane = options.lane.as_str();
     let Some(view) = lane_view(&root, lane).await else {
@@ -602,6 +608,7 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
                 continue_on_failure: item.continue_on_failure,
                 queue_id: Some(item.id.clone()),
             },
+            without_sandbox: false,
         };
         match agents::spawn_with(&view, &needs, spec, None) {
             Ok(run) => {

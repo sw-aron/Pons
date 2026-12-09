@@ -996,7 +996,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       for (const i of issues) if (i.pending_sync) { i.pending_sync = false; i.number = 60; i.key = "#60"; i.url = "https://github.com/you/demo/issues/60"; }
       return { github_repo: "you/demo", pulled_new: 0, pulled_updated: 1, created: [{ id: 5, number: 60, url: "https://github.com/you/demo/issues/60" }], pushed_updated: 0, pushed_comments: 1, errors: [], cursor: null };
     case "agent_start":
-      return { ...agents[0], lane: args.lane, task: args.task, agent: args.agent ?? "claude", effort: args.effort ?? null, running: true };
+      return { ...agents[0], lane: args.lane, task: args.task, agent: args.agent ?? "claude", effort: args.effort ?? null, running: true,
+        sandboxed: mockAgentSettings.sandbox && !args.withoutSandbox, without_sandbox: !!(mockAgentSettings.sandbox && args.withoutSandbox) };
     case "secret_list":
       return secrets.map((s) => ({ ...s, in_scope: args.repo ? s.global || (s.repos ?? []).includes(String(args.repo)) : null }));
     case "secret_set": {
@@ -1188,6 +1189,7 @@ let mockAgentSettings: AgentSettings = {
   soft_cap: 0,
   soft_cap_mode: "warn",
   approval_mode: "auto",
+  sandbox: false,
   orchestrator: { subscription: "claude", model: "claude-opus-5-5", effort: "medium" },
   subscriptions: {
     claude: { enabled: true, roles: ["orchestrator", "coordinator", "worker"], models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], default_model: null, default_effort: null, max_concurrent: 0 },
@@ -1206,6 +1208,7 @@ const mockAgentOptions: Omit<AgentOptions, "settings"> = {
   efforts: ["low", "medium", "high", "xhigh", "max"],
   roles: ["orchestrator", "coordinator", "worker"],
   effort_flags: ["claude: --effort <level>", "codex: -c model_reasoning_effort=\"<level>\""],
+  sandbox_supported: true,
 };
 
 // The general chat's setup page (L118): ?agents=none | signedout | codex

@@ -7,7 +7,6 @@
 //! and the conflicted regions ([`fix_conflicts`]). It only resolves.
 
 use std::path::Path;
-use std::process::Command;
 
 use pons_core::CheckStatus;
 use pons_core::project::{PROJECT_FILE, ProjectConfig};
@@ -96,6 +95,7 @@ pub async fn fix_lane(
             kind: "fix".to_owned(),
             effort: None,
             step: Default::default(),
+            without_sandbox: false,
         },
     )
     .await?;
@@ -154,6 +154,7 @@ pub async fn fix_conflicts(
             kind: "fix".to_owned(),
             effort: None,
             step: Default::default(),
+            without_sandbox: false,
         },
     )
     .await?;
@@ -372,7 +373,7 @@ pub(crate) async fn trunk_project(repo: &Path) -> ProjectConfig {
     let Ok(root) = pons_engine::find_root(repo) else {
         return ProjectConfig::default();
     };
-    Command::new("git")
+    pons_platform::git::command()
         .args(["show", &format!("{}:{PROJECT_FILE}", list.commit_id)])
         .current_dir(root)
         .output()
@@ -475,6 +476,7 @@ mod tests {
             passed: false,
             device: None,
             routing: None,
+            sandboxed: false,
         };
         let project =
             ProjectConfig::parse("[[check]]\nname = \"tests\"\nrun = \"cargo test\"\n").unwrap();

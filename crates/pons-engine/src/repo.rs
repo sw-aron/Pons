@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1149,8 +1148,13 @@ impl PonsRepo {
 
     // ---- internals ----
 
+    /// How jj runs git: as Pons runs it ([`pons_platform::git`]).
     fn git_subprocess_options(&self) -> Result<GitSubprocessOptions> {
-        GitSubprocessOptions::from_settings(&self.settings.borrow()).ctx("reading git settings")
+        let mut options = GitSubprocessOptions::from_settings(&self.settings.borrow())
+            .ctx("reading git settings")?;
+        let given: Vec<_> = options.environment.clone().into_iter().collect();
+        options.environment.extend(pons_platform::git::env(&given));
+        Ok(options)
     }
 
     /// Snapshot a lane, then return the repo and the lane's current commit.
@@ -1385,7 +1389,7 @@ fn with_trailers(
 
 /// The trunk is the branch git HEAD was on at init, else `main`.
 fn detect_trunk(root: &Path, repo: &Arc<ReadonlyRepo>) -> String {
-    let from_head = Command::new("git")
+    let from_head = pons_platform::git::command()
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
         .current_dir(root)
         .output()
@@ -1419,7 +1423,7 @@ fn ignore_jj_dir(workspace_root: &Path) -> Result<()> {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<()> {
-    let status = Command::new("git")
+    let status = pons_platform::git::command()
         .args(args)
         .current_dir(dir)
         .stdin(std::process::Stdio::null())

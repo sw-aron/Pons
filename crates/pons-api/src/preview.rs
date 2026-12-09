@@ -71,6 +71,9 @@ pub struct Preview {
     /// Secrets injected as environment variables (names and versions).
     #[serde(default)]
     pub secrets: Vec<SecretRef>,
+    /// Whether it runs in the sandbox (Settings › Agents).
+    #[serde(default)]
+    pub sandboxed: bool,
 }
 
 /// What `pons preview start` runs in a lane.
@@ -386,8 +389,23 @@ pub async fn preview_start(repo: &Path, options: &PreviewOptions) -> Result<Prev
         pons_platform::private::create(&log).map_err(|e| format!("creating log: {e}"))?;
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
 
+    // It runs the lane's code: in the sandbox, when agents' runs are.
+    let sandbox = crate::sandbox::for_program(crate::sandbox::Work::Lane(&lane_path))?;
+    let in_shell = match &sandbox {
+        Some(_) => Some(shell.command(&command)?),
+        None => None,
+    };
+    let args: Vec<std::ffi::OsString> = in_shell
+        .iter()
+        .flat_map(|c| c.get_args())
+        .map(ToOwned::to_owned)
+        .collect();
+    let run = match (&sandbox, &in_shell) {
+        (Some(sandbox), Some(in_shell)) => Run::Sandboxed(sandbox, in_shell.get_program(), &args),
+        _ => Run::Shell(shell, &command),
+    };
     let mut cmd = Background {
-        run: Run::Shell(shell, &command),
+        run,
         exit: &exit,
         exit_var: "PONS_PREVIEW_EXIT",
         stdin: None,
@@ -432,6 +450,7 @@ pub async fn preview_start(repo: &Path, options: &PreviewOptions) -> Result<Prev
         exit_code: None,
         ended_at: None,
         secrets: injection.refs(),
+        sandboxed: sandbox.is_some(),
     };
     write_state(&preview)?;
 

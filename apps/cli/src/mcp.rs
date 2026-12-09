@@ -666,7 +666,8 @@ pub struct AgentOptionsArgs {
 pub struct AgentConfigSetArgs {
     /// Dotted key: soft_cap, soft_cap_mode, orchestrator.{subscription,model,effort},
     /// subscriptions.<claude|codex>.{enabled,roles,models,default_model,default_effort,max_concurrent},
-    /// presets.<name>.{subscription,model,effort,description}.
+    /// presets.<name>.{subscription,model,effort,description}. approval_mode and sandbox
+    /// are the owner's: refused from a chat or an agent.
     pub key: String,
     /// The value. Lists (roles, models) are comma-separated; empty clears a model or effort.
     pub value: String,
@@ -2985,6 +2986,8 @@ with role=...), starting when the lane is idle; a failed step pauses the queue u
             tier: args.tier,
             queue,
             continue_on_failure: args.continue_on_failure.unwrap_or(false),
+            // The owner's, in the app or their own terminal: not a tool's.
+            without_sandbox: false,
         };
         if queue {
             return Self::reply(pons_api::agent_start_queued(&repo, &options).await);
@@ -3234,6 +3237,7 @@ not for calling directly. Applies the Pons policy and, when it says ask, waits f
         };
         let reply = pons_api::chat::approvals::permission_prompt(
             &ctx,
+            &self.default_repo,
             &args.tool_name,
             &args.input,
             args.tool_use_id,
@@ -4918,8 +4922,9 @@ Validated before it's written; returns the settings in effect."
         Parameters(args): Parameters<AgentConfigSetArgs>,
     ) -> Result<CallToolResult, McpError> {
         if pons_core::agent_settings::is_owner_only_key(&args.key)
-            && let Err(e) =
-                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+            && let Err(e) = pons_api::chat::approvals::refuse_owner_only_in_runs(
+                pons_core::agent_settings::owner_only_key_name(&args.key),
+            )
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(e)]));
         }
@@ -4940,8 +4945,9 @@ presets.<name> removes a preset."
         Parameters(args): Parameters<AgentConfigUnsetArgs>,
     ) -> Result<CallToolResult, McpError> {
         if pons_core::agent_settings::is_owner_only_key(&args.key)
-            && let Err(e) =
-                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+            && let Err(e) = pons_api::chat::approvals::refuse_owner_only_in_runs(
+                pons_core::agent_settings::owner_only_key_name(&args.key),
+            )
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(e)]));
         }
@@ -5180,17 +5186,29 @@ with <<<<<<< ======= >>>>>>> in the lane and land again. Pass your identity as a
 Issues (synced with GitHub by pons_issue_sync) say what to work on: pick one from pons_issue_list and start with \
 pons_lane_new issue=<key> (its title becomes the intent); landing comments on and closes it.")]
 impl ServerHandler for PonsMcp {
-    /// Every tool call: in a run, the owner's tools are refused and some
-    /// others ask the owner first.
+    /// Every tool call: in a run, what it does is the run's (it can't sign
+    /// as a person), the owner's tools are refused and some others ask the
+    /// owner first. Behind a run's door, the run's policy and approval mode
+    /// are applied here too, whoever is on the other end.
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if approvals::in_run()
+            && let Some(args) = request.arguments.as_mut()
+        {
+            approvals::own_actor(args);
+        }
         let tool = request.name.as_ref();
         let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
         if approvals::in_run()
             && let Some(why) = approvals::owner_only_refusal(tool, &input)
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+        }
+        if pons_api::door::served()
+            && let Err(why) = approvals::door_check(&self.default_repo, tool, &input).await
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
         }

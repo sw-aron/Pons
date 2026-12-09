@@ -1253,8 +1253,8 @@ impl Remote {
         if name.starts_with("paired_device") {
             return device_op(caller, name, args).await;
         }
-        // The default approval mode is the owner's (#144), not a
-        // maintainer's like the other agent settings.
+        // The default approval mode (#144) and the sandbox are the owner's,
+        // not a maintainer's like the other agent settings.
         if matches!(name, "agent_config_set" | "agent_config_unset")
             && args
                 .get("key")
@@ -1554,7 +1554,8 @@ async fn http_backend(
         }
     };
     let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("http-backend")
+    cmd.args(pons_platform::git::args())
+        .arg("http-backend")
         .env("GIT_PROJECT_ROOT", project_root)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("PATH_INFO", path_info)
@@ -2402,6 +2403,8 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
                 tier: a.tier,
                 queue: a.queue,
                 continue_on_failure: a.continue_on_failure,
+                // The owner's, on the machine the agent runs on.
+                without_sandbox: false,
             };
             to_json(pons_api::agent_start_queued(&root, &options).await)
         }
@@ -2494,6 +2497,8 @@ async fn run_op(name: &str, value: Value) -> Result<Result<Value, String>, HttpR
                 tier: a.tier,
                 queue: false,
                 continue_on_failure: a.continue_on_failure,
+                // The owner's, on the machine the agent runs on.
+                without_sandbox: false,
             };
             to_json(pons_api::agent_start_with(&root, &options).await)
         }

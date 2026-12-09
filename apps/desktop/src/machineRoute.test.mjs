@@ -90,6 +90,7 @@ test('what an op would silently drop is refused instead', () => {
   assert.throws(() => routeCommand('agent_send', { ...at, text: 'hi', attachments: [{ path: '/a' }] }));
   assert.throws(() => routeCommand('agent_send', { ...at, text: 'hi', model: 'opus' }));
   assert.throws(() => routeCommand('agent_start', { ...at, task: 't', issue: '#1' }));
+  assert.throws(() => routeCommand('agent_start', { ...at, task: 't', withoutSandbox: true, confirmHuman: true }));
   assert.throws(() => routeCommand('land_tested', { ...at, allow_secrets: ['a:1'] }));
   assert.equal(routeCommand('land_tested', { ...at, allow_secrets: [] }).args.name, 'land_tested');
   assert.throws(() => routeCommand('approve', { ...at, confirm_human: false }));

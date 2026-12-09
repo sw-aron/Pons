@@ -705,6 +705,10 @@ pub struct JobView {
     pub results: Vec<DeviceCheckResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether the device ran the checks in its sandbox (its own setting;
+    /// older devices don't say).
+    #[serde(default)]
+    pub sandboxed: bool,
 }
 
 /// Something that wants a remote run's log as it comes.
@@ -721,7 +725,7 @@ fn push_commit(
     commit: &str,
 ) -> Result<(), String> {
     let url = format!("{}/v1/device/git/{key}", device.url);
-    let out = std::process::Command::new("git")
+    let out = pons_platform::git::command()
         .args([
             "push",
             "--quiet",
@@ -765,13 +769,14 @@ pub enum RemoteFailure {
 /// Run the plan's command checks on a device and turn what it reports into
 /// the lane's check results (tester `device:<name>`): over its ponsd (push
 /// the commit, start a job, poll it) or over ssh (bundle the commit, run
-/// each check). Log text goes to `on_log` as it arrives.
+/// each check). Log text goes to `on_log` as it arrives. Also says whether
+/// the device ran them in a sandbox: over ssh, never.
 pub fn run_on_device(
     device: &Device,
     plan: &CheckPlan,
     checks: &[CheckSpec],
     on_log: Option<&LogSink>,
-) -> Result<Vec<CheckResult>, RemoteFailure> {
+) -> Result<(Vec<CheckResult>, bool), RemoteFailure> {
     let key = devices::repo_key(&host_name(), &plan.root);
     let mut run = DeviceRun {
         id: devices::new_id(),
@@ -789,7 +794,7 @@ pub fn run_on_device(
         Connection::Ponsd => ponsd_job(device, plan, checks, on_log, &key),
         Connection::Ssh => ssh_job(device, plan, checks, on_log, &key),
     };
-    let (reported, error) = match outcome {
+    let (reported, error, sandboxed) = match outcome {
         Ok(r) => r,
         Err(failure) => {
             run.state = "error".into();
@@ -844,10 +849,11 @@ pub fn run_on_device(
         .join(", ");
     run.finished_at = Some(now);
     let _ = devices::record_run(&run);
-    Ok(results)
+    Ok((results, sandboxed))
 }
 
-type JobOutcome = Result<(Vec<DeviceCheckResult>, Option<String>), RemoteFailure>;
+/// What a device reported, an error from it, and whether it was sandboxed.
+type JobOutcome = Result<(Vec<DeviceCheckResult>, Option<String>, bool), RemoteFailure>;
 
 fn ssh_job(
     device: &Device,
@@ -864,8 +870,8 @@ fn ssh_job(
         intent: &plan.intent,
     };
     match crate::devices_ssh::run_checks(device, key, &plan.commit_id, checks, &env, on_log) {
-        Ok(results) => Ok((results, None)),
-        Err(e) => Ok((Vec::new(), Some(e))),
+        Ok(results) => Ok((results, None, false)),
+        Err(e) => Ok((Vec::new(), Some(e), false)),
     }
 }
 
@@ -945,7 +951,7 @@ fn ponsd_job(
                 }
                 since = view.next;
                 if view.state == "done" {
-                    return Ok((view.results, view.error));
+                    return Ok((view.results, view.error, view.sandboxed));
                 }
             }
             Ok((status, body)) => {
@@ -1029,7 +1035,7 @@ pub fn runner_repo(repo_key: &str) -> Result<PathBuf, String> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("git")
+    let out = pons_platform::git::command()
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1052,6 +1058,7 @@ struct Job {
     results: Vec<DeviceCheckResult>,
     error: Option<String>,
     finished: Option<Instant>,
+    sandboxed: bool,
 }
 
 fn jobs() -> &'static Mutex<HashMap<String, Job>> {
@@ -1130,6 +1137,7 @@ pub fn runner_start(request: RunRequest) -> Result<String, String> {
             results: Vec::new(),
             error: None,
             finished: None,
+            sandboxed: false,
         },
     );
     let job_id = id.clone();
@@ -1138,7 +1146,10 @@ pub fn runner_start(request: RunRequest) -> Result<String, String> {
         let mut all = jobs().lock().expect("jobs");
         if let Some(job) = all.get_mut(&job_id) {
             match outcome {
-                Ok(results) => job.results = results,
+                Ok((results, sandboxed)) => {
+                    job.results = results;
+                    job.sandboxed = sandboxed;
+                }
                 Err(e) => job.error = Some(e),
             }
             job.done = true;
@@ -1155,12 +1166,14 @@ fn append(log: &Path, text: &str) {
     }
 }
 
+/// Run a host's checks in the checkout. Also says whether they ran in the
+/// sandbox (this machine's setting).
 fn run_job(
     checkout: &Path,
     work: &Path,
     log: &Path,
     request: &RunRequest,
-) -> Result<Vec<DeviceCheckResult>, String> {
+) -> Result<(Vec<DeviceCheckResult>, bool), String> {
     let lock = repo_lock(&request.repo_key);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let short = &request.commit_id[..12.min(request.commit_id.len())];
@@ -1180,6 +1193,12 @@ fn run_job(
     git(checkout, &["clean", "-ffdq"])?;
     let cache = work.join("cache");
     let _ = std::fs::create_dir_all(&cache);
+    // A host's checks run its code: in the sandbox, when agents' runs are
+    // here. They can change the checkout and the cache.
+    let sandbox = crate::sandbox::for_checks(checkout, &cache)?;
+    if sandbox.is_some() {
+        append(log, "pons: in the sandbox\n");
+    }
     let mut results = Vec::new();
     for spec in &request.checks {
         append(log, &format!("\npons: ── {} ──\n", spec.name));
@@ -1195,7 +1214,8 @@ fn run_job(
             ),
         ];
         let started = Instant::now();
-        let (status, summary, output) = pons_engine::run_command_check(checkout, spec, &env, log);
+        let (status, summary, output) =
+            pons_engine::run_command_check(checkout, spec, &env, log, sandbox.as_ref());
         append(
             log,
             &format!("pons: {} {} ({summary})\n", spec.name, status.as_str()),
@@ -1208,7 +1228,7 @@ fn run_job(
             duration_ms: started.elapsed().as_millis() as u64,
         });
     }
-    Ok(results)
+    Ok((results, sandbox.is_some()))
 }
 
 /// Poll a job (`GET /v1/device/jobs/<id>?since=N`).
@@ -1231,6 +1251,7 @@ pub fn runner_poll(id: &str, since: u64) -> Result<JobView, String> {
             Vec::new()
         },
         error: if done { job.error.clone() } else { None },
+        sandboxed: done && job.sandboxed,
     })
 }
 

@@ -1528,6 +1528,8 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
 
 /// Initialize a repo (in-process; see [`Request::Init`]).
 async fn init(path: &Path, lanes_dir: Option<String>) -> Result<Value, String> {
+    // Before git runs there.
+    sandbox::check_new_repo(path)?;
     let mut repo = PonsRepo::init(path).await.map_err(|e| e.to_string())?;
     if let Some(dir) = lanes_dir {
         repo.set_lanes_dir(&path.join(dir))
@@ -1597,6 +1599,7 @@ pub fn registered_repos() -> Result<Vec<pons_core::registry::RepoEntry>, String>
 /// Register an existing Pons repo, found from any path inside it or a lane.
 pub fn repo_add(path: &Path, name: Option<&str>) -> Result<pons_core::registry::RepoEntry, String> {
     let root = pons_engine::find_root(path).map_err(|e| e.to_string())?;
+    sandbox::check_new_repo(&root)?;
     pons_core::registry::add(&root, name).map_err(|e| e.to_string())
 }
 
@@ -1752,9 +1755,20 @@ pub async fn test_with_log(
         )
         .await?,
     )?;
+    // Checks run the lane's code: in the sandbox, when agents' runs are.
+    let sandbox = match sandbox::for_program(sandbox::Work::Lane(&plan.workdir)) {
+        Ok(sandbox) => sandbox,
+        Err(e) => {
+            let _ = dispatch(repo, Request::CheckDiscard { plan }).await;
+            return Err(e);
+        }
+    };
     let run_plan = plan.clone();
-    let ran = tokio::task::spawn_blocking(move || run_routed(&run_plan, on_log.as_ref())).await;
-    let (results, device, routing) = match ran {
+    let ran = tokio::task::spawn_blocking(move || {
+        run_routed(&run_plan, sandbox.as_ref(), on_log.as_ref())
+    })
+    .await;
+    let routed = match ran {
         Ok(ran) => ran,
         Err(e) => {
             let _ = dispatch(repo, Request::CheckDiscard { plan }).await;
@@ -1766,32 +1780,50 @@ pub async fn test_with_log(
             repo,
             Request::CheckRecord {
                 plan,
-                results,
-                device: device.clone(),
+                results: routed.results,
+                device: routed.device.clone(),
             },
         )
         .await?,
     )?;
-    outcome.device = device;
-    outcome.routing = routing;
+    outcome.device = routed.device;
+    outcome.routing = routed.routing;
+    outcome.sandboxed = routed.sandboxed;
     Ok(outcome)
 }
 
+/// Where a plan's checks ran, and how.
+struct Routed {
+    /// In the plan's order.
+    results: Vec<CheckResult>,
+    /// The device used.
+    device: Option<String>,
+    /// How they were routed.
+    routing: Option<String>,
+    /// Whether all of them ran in a sandbox.
+    sandboxed: bool,
+}
+
 /// Run a plan's checks where the repo's rule says: command checks on the
-/// chosen device, everything else here. Returns the results in the plan's
-/// order, the device used and how it was routed.
+/// chosen device, everything else here, in `sandbox` if there's one.
 fn run_routed(
     plan: &CheckPlan,
+    sandbox: Option<&pons_platform::confine::Sandbox>,
     on_log: Option<&devices::LogSink>,
-) -> (Vec<CheckResult>, Option<String>, Option<String>) {
+) -> Routed {
+    let here = |plan: &CheckPlan, routing: Option<String>| Routed {
+        results: pons_engine::run_checks_in(plan, sandbox),
+        device: None,
+        routing,
+        sandboxed: sandbox.is_some(),
+    };
     let decision = devices::route_checks(&plan.root);
     let Some(device) = decision.device else {
-        return (pons_engine::run_checks(plan), None, decision.why);
+        return here(plan, decision.why);
     };
     if !plan.secrets_needed.is_empty() {
-        return (
-            pons_engine::run_checks(plan),
-            None,
+        return here(
+            plan,
             Some(format!(
                 "ran here, not on {}: these checks need secrets, and devices never receive secrets",
                 device.name
@@ -1801,9 +1833,8 @@ fn run_routed(
     let (remote, local): (Vec<_>, Vec<_>) =
         plan.checks.iter().cloned().partition(|c| c.run.is_some());
     if remote.is_empty() {
-        return (
-            pons_engine::run_checks(plan),
-            None,
+        return here(
+            plan,
             Some(format!(
                 "ran here, not on {}: only command checks run on devices",
                 device.name
@@ -1812,13 +1843,13 @@ fn run_routed(
     }
     let why = decision.why.unwrap_or_default();
     match devices::run_on_device(&device, plan, &remote, on_log) {
-        Ok(mut results) => {
+        Ok((mut results, sandboxed_there)) => {
             if !local.is_empty() {
                 let local_plan = CheckPlan {
                     checks: local,
                     ..plan.clone()
                 };
-                results.extend(pons_engine::run_checks(&local_plan));
+                results.extend(pons_engine::run_checks_in(&local_plan, sandbox));
             }
             let order = |r: &CheckResult| {
                 plan.checks
@@ -1827,15 +1858,23 @@ fn run_routed(
                     .unwrap_or(usize::MAX)
             };
             results.sort_by_key(order);
-            (
+            let mut routing = format!("on {} ({why})", device.name);
+            if sandbox.is_some() && !sandboxed_there {
+                routing.push_str(&format!(
+                    "; not in a sandbox there: {} doesn't run checks in one",
+                    device.name
+                ));
+            }
+            Routed {
                 results,
-                Some(device.name.clone()),
-                Some(format!("on {} ({why})", device.name)),
-            )
+                device: Some(device.name.clone()),
+                routing: Some(routing),
+                sandboxed: sandboxed_there
+                    && (sandbox.is_some() || plan.checks.len() == remote.len()),
+            }
         }
-        Err(devices::RemoteFailure::NotStarted(e)) => (
-            pons_engine::run_checks(plan),
-            None,
+        Err(devices::RemoteFailure::NotStarted(e)) => here(
+            plan,
             Some(format!(
                 "ran here: {} couldn't start the run ({e})",
                 device.name
@@ -1865,11 +1904,12 @@ fn run_routed(
                     created_at: now,
                 })
                 .collect();
-            (
+            Routed {
                 results,
-                Some(device.name.clone()),
-                Some(format!("on {} ({why})", device.name)),
-            )
+                device: Some(device.name.clone()),
+                routing: Some(format!("on {} ({why})", device.name)),
+                sandboxed: false,
+            }
         }
     }
 }

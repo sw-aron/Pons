@@ -105,6 +105,7 @@ export const OPS: Record<string, (a: Args) => { name: string; args: Args }> = {
   },
   agent_start: (a) => {
     if (a.issue) throw new Error("An agent can't be started from an issue on another computer yet. Ask its chat instead.");
+    if (a.withoutSandbox) throw new Error("An agent on another computer can't be started without the sandbox from here.");
     return {
       name: "agent_start",
       args: {

@@ -64,7 +64,7 @@ function LanePreview({ repo, lane }: { repo: string; lane: string }) {
               {running && isWebUrl(p.url) && (
                 <> at <ExternalLink url={p.url} className="mono">{p.url}</ExternalLink></>
               )}
-              <span className="faint" style={{ fontWeight: 400 }}> · started {timeAgo(p.started_at)}</span>
+              <span className="faint" style={{ fontWeight: 400 }}> · started {timeAgo(p.started_at)}{p.sandboxed ? " · in the sandbox" : ""}</span>
             </>
           ) : (
             <span className="faint" style={{ fontWeight: 400 }}>· run this lane's dev server on its own port</span>

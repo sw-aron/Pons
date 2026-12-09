@@ -22,6 +22,7 @@ use jj_lib::object_id::ObjectId as _;
 use pons_core::broker::{self, Injection};
 use pons_core::project::{CheckSpec, PROJECT_FILE, ProjectConfig};
 use pons_core::{CheckResult, CheckStatus};
+use pons_platform::confine::Sandbox;
 use pons_platform::process::Tree;
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +71,10 @@ pub struct TestOutcome {
     /// The device the command checks ran on (#134); absent when they ran here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Whether the checks ran in the sandbox (Settings › Agents). A testing
+    /// agent on Codex keeps Codex's own sandbox instead.
+    #[serde(default)]
+    pub sandboxed: bool,
     /// How the checks were routed: the rule that picked the device, or why
     /// they ran here instead (absent with no rule).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +190,7 @@ impl PonsRepo {
             results: results.to_vec(),
             device: None,
             routing: None,
+            sandboxed: false,
         })
     }
 
@@ -257,7 +263,22 @@ pub fn discard_plan(plan: &CheckPlan) {
 /// Run every check in the plan, one after another. Never fails: a check
 /// that can't run is recorded as [`CheckStatus::Error`].
 pub fn run_checks(plan: &CheckPlan) -> Vec<CheckResult> {
-    plan.checks.iter().map(|spec| run_one(plan, spec)).collect()
+    run_checks_in(plan, None)
+}
+
+/// [`run_checks`], in `sandbox` when there is one (checked, for the plan's
+/// checkout). A testing agent on Codex runs in Codex's own sandbox instead:
+/// one doesn't start inside another.
+pub fn run_checks_in(plan: &CheckPlan, sandbox: Option<&Sandbox>) -> Vec<CheckResult> {
+    plan.checks
+        .iter()
+        .map(|spec| run_one(plan, spec, sandbox.filter(|_| !keeps_its_own(spec))))
+        .collect()
+}
+
+/// Whether a check's agent has a sandbox of its own (Codex's).
+fn keeps_its_own(spec: &CheckSpec) -> bool {
+    spec.agent_command.is_none() && spec.agent.as_deref() == Some("codex")
 }
 
 /// The secrets a check gets: a command check the names in trunk's
@@ -292,7 +313,7 @@ fn agent_tester(spec: &CheckSpec) -> String {
     )
 }
 
-fn run_one(plan: &CheckPlan, spec: &CheckSpec) -> CheckResult {
+fn run_one(plan: &CheckPlan, spec: &CheckSpec, sandbox: Option<&Sandbox>) -> CheckResult {
     let started = Instant::now();
     let injection = check_injection(plan, spec);
     let (status, summary, output, tester) = match (&injection, &spec.run) {
@@ -307,8 +328,8 @@ fn run_one(plan: &CheckPlan, spec: &CheckSpec) -> CheckResult {
             },
         ),
         (Ok(injection), Some(cmd)) => {
-            let finished =
-                shell_command(cmd).and_then(|command| run_captured(plan, spec, command, injection));
+            let finished = shell_command(cmd)
+                .and_then(|command| run_captured(plan, spec, command, injection, sandbox));
             let (status, summary, output) = match finished {
                 Ok(Finished::Exited(Some(0), output)) => {
                     (CheckStatus::Pass, "exit 0".to_owned(), output)
@@ -330,7 +351,7 @@ fn run_one(plan: &CheckPlan, spec: &CheckSpec) -> CheckResult {
             };
             (status, summary, output, "command".to_owned())
         }
-        (Ok(injection), None) => run_agent(plan, spec, injection),
+        (Ok(injection), None) => run_agent(plan, spec, injection, sandbox),
     };
     // Whatever a check prints is stored; injected values never are.
     let (summary, output) = match &injection {
@@ -358,6 +379,7 @@ fn run_agent(
     plan: &CheckPlan,
     spec: &CheckSpec,
     injection: &Injection,
+    sandbox: Option<&Sandbox>,
 ) -> (CheckStatus, String, String, String) {
     let argv = spec.agent_argv().unwrap_or_default();
     let tester = agent_tester(spec);
@@ -375,7 +397,7 @@ fn run_agent(
     }
     let mut command = Command::new(pons_platform::process::program(program));
     command.args(args.iter().map(|a| a.replace("{prompt}", &prompt)));
-    match run_captured(plan, spec, command, injection) {
+    match run_captured(plan, spec, command, injection, sandbox) {
         Ok(Finished::Exited(code, output)) => match parse_verdict(&output) {
             Some((status, summary)) => (status, summary, output, tester),
             None => (
@@ -489,6 +511,7 @@ fn run_captured(
     spec: &CheckSpec,
     mut command: Command,
     injection: &Injection,
+    sandbox: Option<&Sandbox>,
 ) -> Result<Finished, String> {
     injection.apply(&mut command);
     let log_path = plan
@@ -500,7 +523,15 @@ fn run_captured(
         ("PONS_CHANGE".to_owned(), plan.change_id.clone()),
         ("PONS_INTENT".to_owned(), plan.intent.clone()),
     ];
-    let finished = run_logged(&plan.workdir, spec, command, &env, &log_path, false);
+    let finished = run_logged(
+        &plan.workdir,
+        spec,
+        command,
+        &env,
+        &log_path,
+        false,
+        sandbox,
+    );
     let _ = std::fs::remove_file(&log_path);
     finished
 }
@@ -514,12 +545,13 @@ fn shell_command(run: &str) -> Result<Command, String> {
 /// its output to `log_path` as it goes (appended, and left there, so a
 /// caller can stream it). Used by devices (#134), which run a host's
 /// command checks in their own checkout. Returns the status, a summary and
-/// the output's tail.
+/// the output's tail. In `sandbox` when there is one.
 pub fn run_command_check(
     workdir: &Path,
     spec: &CheckSpec,
     env: &[(String, String)],
     log_path: &Path,
+    sandbox: Option<&Sandbox>,
 ) -> (CheckStatus, String, String) {
     let Some(cmd) = &spec.run else {
         return (
@@ -529,7 +561,7 @@ pub fn run_command_check(
         );
     };
     let finished = shell_command(cmd)
-        .and_then(|command| run_logged(workdir, spec, command, env, log_path, true));
+        .and_then(|command| run_logged(workdir, spec, command, env, log_path, true, sandbox));
     match finished {
         Ok(Finished::Exited(Some(0), output)) => (CheckStatus::Pass, "exit 0".to_owned(), output),
         Ok(Finished::Exited(code, output)) => (
@@ -556,6 +588,7 @@ fn run_logged(
     env: &[(String, String)],
     log_path: &Path,
     append: bool,
+    sandbox: Option<&Sandbox>,
 ) -> Result<Finished, String> {
     let start = if append {
         std::fs::metadata(log_path).map(|m| m.len()).unwrap_or(0)
@@ -571,16 +604,16 @@ fn run_logged(
     let log_err = log
         .try_clone()
         .map_err(|e| format!("creating log file: {e}"))?;
-    command
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stdout(log)
-        .stderr(log_err);
+    command.current_dir(workdir);
     for (k, v) in env {
         command.env(k, v);
     }
     pons_platform::run_env::clear(&mut command);
     let program = command.get_program().to_string_lossy().into_owned();
+    if let Some(sandbox) = sandbox {
+        command = sandbox.contain(&command)?;
+    }
+    command.stdin(Stdio::null()).stdout(log).stderr(log_err);
     let mut tree =
         Tree::spawn(&mut command).map_err(|e| format!("could not start {program:?}: {e}"))?;
     let deadline = Instant::now() + spec.timeout();
@@ -679,7 +712,7 @@ pub(crate) fn tree_of(root: &Path, commit: &str) -> Result<String> {
 /// get Pons's own input: under `pons mcp` that's the agent's messages, and on
 /// Windows git hangs looking at a pipe that's being read.
 pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
+    pons_platform::git::command()
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -692,7 +725,7 @@ pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> bool {
 
 /// Run git and return stdout, or an error carrying stderr.
 pub(crate) fn git_output(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let out = pons_platform::git::command()
         .args(args)
         .current_dir(dir)
         .output()

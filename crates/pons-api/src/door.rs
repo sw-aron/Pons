@@ -11,10 +11,17 @@
 //!   ([`connect`]), a plain pipe to it.
 //!
 //! So who the run is (its lane or chat, and its actor) is settled outside,
-//! whatever the connection's other end says, and `pons mcp` allows what it
-//! always allows that run. One connection is served at a time; another is
-//! closed. The wrapper ends with the agent, with its exit code, and the
-//! connection with it. `ponsd` isn't part of this: it can restart meanwhile.
+//! whatever the connection's other end says. Whatever is on the other end,
+//! the agent or another program of the run's, `pons mcp` applies the run's
+//! policy and approval mode itself ([`served`]): it asks the owner what the
+//! agent's own permission prompt would, and refuses what the run mayn't do
+//! (see [`check`](crate::chat::approvals::door_check)). One connection is
+//! served at a time; another is closed. The wrapper ends with the agent, with
+//! its exit code, and the connection with it. `ponsd` isn't part of this: it
+//! can restart meanwhile.
+//!
+//! While it's open, a door's files say whose run it is ([`live`]), so that
+//! no repo is added to Pons while a run in the sandbox could still change it.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -37,6 +44,19 @@ const CLOSING: Duration = Duration::from_secs(1);
 const ENDING: Duration = Duration::from_secs(3);
 /// The longest path of a socket (macOS's limit, the lowest).
 const MAX_SOCKET: usize = 103;
+/// Set for `pons mcp` when it serves a run's door: to the door's socket.
+pub const SERVED: &str = "PONS_DOOR";
+
+/// Whether this process is `pons mcp` serving a run's door. Only the door's
+/// wrapper, outside the sandbox, starts it so.
+pub fn served() -> bool {
+    std::env::var_os(SERVED).is_some_and(|v| !v.is_empty())
+}
+
+/// The folder of the doors' sockets.
+fn run_dir() -> PathBuf {
+    pons_core::registry::pons_home().join("run")
+}
 
 /// A run's connection to Pons.
 #[derive(Clone, Debug)]
@@ -51,7 +71,7 @@ impl Door {
     /// [`pons_mcp_config`](crate::chat::approvals::pons_mcp_config)). Nothing
     /// listens yet.
     pub fn new(vars: &[(&str, String)]) -> Result<Self, String> {
-        let dir = pons_core::registry::pons_home().join("run");
+        let dir = run_dir();
         let dir = std::path::absolute(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut vars: Vec<(String, String)> = vars
             .iter()
@@ -130,9 +150,26 @@ fn check_run(vars: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
-/// `pons door`: run `run` in `sandbox` (`None` is for tests), and hold its
-/// door at `socket` open until it ends. Returns its exit code. An error means
-/// it never started.
+/// An error unless `program` may run without a sandbox: only under the test
+/// kit, while real agents are forbidden
+/// ([`agent_guard`](crate::agent_guard)), and only a test fake.
+fn without_sandbox(program: &std::ffi::OsStr) -> Result<(), String> {
+    if !crate::agent_guard::active() {
+        return Err(format!(
+            "a run's connection without its sandbox is only for Pons's tests ({} set)",
+            crate::agent_guard::FORBID_ENV
+        ));
+    }
+    let path = std::env::var_os("PATH");
+    let cwd = std::env::current_dir().ok();
+    crate::agent_guard::check(program, path.as_deref(), cwd.as_deref())
+}
+
+/// `pons door`: run `run` in `sandbox`, and hold its door at `socket` open
+/// until it ends. Returns its exit code. An error means it never started.
+///
+/// `None` is for Pons's tests only: it's refused unless real agents are
+/// forbidden (`PONS_TEST_FORBID_REAL_AGENTS`) and `run` is a test fake.
 pub async fn hold(
     socket: &Path,
     vars: Vec<(String, String)>,
@@ -149,7 +186,10 @@ pub async fn hold(
             sandbox.check()?;
             sandbox.command(program)?
         }
-        None => std::process::Command::new(program),
+        None => {
+            without_sandbox(program)?;
+            std::process::Command::new(program)
+        }
     };
     // What this was given is for the agent.
     command
@@ -157,7 +197,7 @@ pub async fn hold(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    let files = Files::make(socket)?;
+    let files = Files::make(socket, &vars)?;
     let mut listener = Listener::bind(socket).await.map_err(|e| e.to_string())?;
     // Pons stops a run by signalling all of its processes. This one stays
     // until the agent has ended.
@@ -185,7 +225,9 @@ pub async fn hold(
                 }
                 if open.is_empty() {
                     let mut mcp = std::process::Command::new(&pons);
-                    mcp.arg("mcp").envs(vars.iter().map(|(k, v)| (k, v)));
+                    mcp.arg("mcp")
+                        .envs(vars.iter().map(|(k, v)| (k, v)))
+                        .env(SERVED, socket);
                     pons_platform::run_env::clear(&mut mcp);
                     closing = Arc::default();
                     open.spawn(serve(stream, mcp.into(), closing.clone()));
@@ -292,15 +334,88 @@ fn keep_running() -> std::io::Result<()> {
     Ok(())
 }
 
-/// A door's files: its socket, and a lock held for as long as it's open, so
-/// that what a killed wrapper leaves can be told from one that's running.
+/// A door's files: its socket, a lock held for as long as it's open, so
+/// that what a killed wrapper leaves can be told from one that's running,
+/// and whose run it is ([`LiveRun`]).
 struct Files {
     socket: PathBuf,
     _lock: File,
 }
 
+/// A run in the sandbox whose door is open now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LiveRun {
+    /// `PONS_ACTOR`.
+    #[serde(default)]
+    pub actor: String,
+    /// `PONS_LANE`, for a lane's agent.
+    #[serde(default)]
+    pub lane: Option<String>,
+    /// `PONS_AGENT_REPO`: the lane's repo.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// `PONS_CHAT`: a chat's repo, or the general chat's workspace.
+    #[serde(default)]
+    pub chat: Option<String>,
+}
+
+impl LiveRun {
+    fn of(vars: &[(String, String)]) -> Self {
+        let var = |key: &str| {
+            vars.iter()
+                .rfind(|(k, _)| k == key)
+                .map(|(_, v)| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            actor: var("PONS_ACTOR").unwrap_or_default(),
+            lane: var("PONS_LANE"),
+            repo: var("PONS_AGENT_REPO"),
+            chat: var("PONS_CHAT"),
+        }
+    }
+
+    /// For people: "lane x of /r (agent:claude)", "the chat of /r".
+    pub fn describe(&self) -> String {
+        match (&self.lane, &self.chat) {
+            (Some(lane), _) => match &self.repo {
+                Some(repo) => format!("the agent in lane {lane} of {repo}"),
+                None => format!("the agent in lane {lane}"),
+            },
+            (None, Some(chat)) if crate::chat::general::is_general(Path::new(chat)) => {
+                "the general chat".to_owned()
+            }
+            (None, Some(chat)) => format!("the chat of {chat}"),
+            (None, None) => format!("a run of {}", self.actor),
+        }
+    }
+}
+
+/// The runs in the sandbox whose doors are open: their wrappers are running.
+pub fn live() -> Vec<LiveRun> {
+    let mut runs = Vec::new();
+    for entry in std::fs::read_dir(run_dir()).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "lock") {
+            continue;
+        }
+        let held = match File::open(&path) {
+            Ok(file) => matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            Err(_) => false,
+        };
+        if !held {
+            continue;
+        }
+        let said = std::fs::read_to_string(path.with_extension("json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        runs.push(said.unwrap_or_default());
+    }
+    runs
+}
+
 impl Files {
-    fn make(socket: &Path) -> Result<Self, String> {
+    fn make(socket: &Path, vars: &[(String, String)]) -> Result<Self, String> {
         let dir = socket
             .parent()
             .ok_or("a run's socket must be in a folder")?;
@@ -316,10 +431,15 @@ impl Files {
         let lock = pons_platform::private::create(&path)
             .and_then(|file| file.try_lock().map(|()| file).map_err(Into::into))
             .map_err(|e| format!("locking {}: {e}", path.display()))?;
-        Ok(Self {
+        let files = Self {
             socket: socket.to_owned(),
             _lock: lock,
-        })
+        };
+        let run = serde_json::to_string(&LiveRun::of(vars)).map_err(|e| e.to_string())?;
+        let record = socket.with_extension("json");
+        pons_platform::private::write(&record, run)
+            .map_err(|e| format!("writing {}: {e}", record.display()))?;
+        Ok(files)
     }
 }
 
@@ -331,6 +451,7 @@ impl Drop for Files {
 
 fn remove(socket: &Path) {
     let _ = std::fs::remove_file(socket);
+    let _ = std::fs::remove_file(socket.with_extension("json"));
     let _ = std::fs::remove_file(socket.with_extension("lock"));
 }
 
@@ -451,9 +572,15 @@ mod tests {
     fn what_a_killed_wrapper_left_is_removed() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("run");
-        let running = Files::make(&dir.join("running.sock")).unwrap();
+        let running = Files::make(&dir.join("running.sock"), &[]).unwrap();
         std::fs::write(dir.join("running.sock"), "").unwrap();
-        for name in ["killed.sock", "killed.lock", "new.sock", "new.lock"] {
+        for name in [
+            "killed.sock",
+            "killed.lock",
+            "killed.json",
+            "new.sock",
+            "new.lock",
+        ] {
             std::fs::write(dir.join(name), "").unwrap();
         }
         let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
@@ -472,9 +599,48 @@ mod tests {
         sweep(&dir);
         assert_eq!(
             names(),
-            ["new.lock", "new.sock", "running.lock", "running.sock"]
+            [
+                "new.lock",
+                "new.sock",
+                "running.json",
+                "running.lock",
+                "running.sock"
+            ]
         );
         drop(running);
         assert_eq!(names(), ["new.lock", "new.sock"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whose_runs_are_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("run");
+        let lane = vars(&[
+            ("PONS_ACTOR", "agent:claude"),
+            ("PONS_LANE", "mine"),
+            ("PONS_AGENT_REPO", "/r"),
+            ("PONS_HOME", "/h"),
+        ]);
+        let open = Files::make(&dir.join("a.sock"), &lane).unwrap();
+        let said: LiveRun =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("a.json")).unwrap()).unwrap();
+        assert_eq!(
+            said,
+            LiveRun {
+                actor: "agent:claude".into(),
+                lane: Some("mine".into()),
+                repo: Some("/r".into()),
+                chat: None,
+            }
+        );
+        assert_eq!(said.describe(), "the agent in lane mine of /r");
+        let chat = LiveRun::of(&vars(&[
+            ("PONS_ACTOR", "agent:main-chat"),
+            ("PONS_CHAT", "/r"),
+        ]));
+        assert_eq!(chat.describe(), "the chat of /r");
+        drop(open);
+        assert!(!dir.join("a.json").exists());
     }
 }

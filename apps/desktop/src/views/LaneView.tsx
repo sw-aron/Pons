@@ -310,6 +310,7 @@ export function LaneView(props: {
             <div className="section">
               <h3 className="section-title">
                 Checks {r.require_checks && <span className="faint">· required to land</span>}
+                {test?.sandboxed && <span className="faint"> · ran in the sandbox</span>}
               </h3>
               <CheckList checks={test?.results ?? r.checks} configured={r.configured_checks} empty={empty && !test} />
             </div>
@@ -365,6 +366,8 @@ function AgentPanel({ repo, run, onChanged }: { repo: string; run: AgentRun; onC
           {run.agent}{run.model ? ` · ${run.model}` : ""} {state}
           <span className="faint" style={{ fontWeight: 400 }}>
             {stepLabel(run) ? ` · ${stepLabel(run)}` : ""} · started {timeAgo(run.started_at)}
+            {run.sandboxed ? " · in the sandbox" : ""}
+            {run.without_sandbox ? " · outside the sandbox (your choice)" : ""}
           </span>
         </span>
         {run.running && (

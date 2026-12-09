@@ -24,9 +24,15 @@ use pons_platform::confine::Sandbox;
 use pons_platform::process::{Background, Run, Tree, spawn_detached};
 
 /// Say that a test, or part of one, didn't run. Straight to stderr: what
-/// `eprintln!` writes isn't shown for a test that passes.
+/// `eprintln!` writes isn't shown for a test that passes. On GitHub it's a
+/// failure, as every other skip of these tests is: what it covers mustn't
+/// stop being tested unseen.
 fn not_run(what: &str) {
     let name = std::thread::current().name().unwrap_or("?").to_owned();
+    assert!(
+        std::env::var_os("GITHUB_ACTIONS").is_none(),
+        "NOT RUN on GitHub, where it must run: {name}: {what}"
+    );
     let _ = writeln!(std::io::stderr(), "NOT RUN: {name}: {what}");
 }
 

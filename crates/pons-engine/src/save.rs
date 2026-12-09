@@ -108,7 +108,7 @@ impl PonsRepo {
                         redact(&fetched.stderr)
                     )));
                 }
-                let descends = std::process::Command::new("git")
+                let descends = pons_platform::git::command()
                     .args(["merge-base", "--is-ancestor", tip, &commit])
                     .current_dir(&self.root)
                     .stdin(Stdio::null())
@@ -181,7 +181,7 @@ impl PonsRepo {
             )
         };
         let message = format!("Pons: save lane {lane}\n\n{}", intent.trim());
-        let out = std::process::Command::new("git")
+        let out = pons_platform::git::command()
             .args(["commit-tree", tree, "-p", parent, "-m", &message])
             .env("GIT_AUTHOR_NAME", &name)
             .env("GIT_AUTHOR_EMAIL", &email)

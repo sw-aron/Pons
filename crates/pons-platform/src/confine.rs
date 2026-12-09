@@ -159,6 +159,25 @@ impl Sandbox {
         Ok(command)
     }
 
+    /// What `command` runs, in the sandbox: its program, arguments, the
+    /// variables it sets or removes, and its folder, started as
+    /// [`command`](Self::command) starts a program. Set its input and output
+    /// on what this returns.
+    pub fn contain(&self, command: &Command) -> Result<Command, String> {
+        let mut contained = self.command(command.get_program())?;
+        contained.args(command.get_args());
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => contained.env(key, value),
+                None => contained.env_remove(key),
+            };
+        }
+        if let Some(dir) = command.get_current_dir() {
+            contained.current_dir(dir);
+        }
+        Ok(contained)
+    }
+
     /// Start the sandbox once and look: an error unless macOS runs a program
     /// in it, and the files it shouldn't change are read-only there. Call it
     /// before starting a run, which mustn't start otherwise.

@@ -1822,6 +1822,10 @@ each job. There are no fixed tiers; named presets are optional.
   file only: the repo layer is ignored and `set --here` is refused, since a
   repo's file could be written by an agent. Changing it is the owner's
   (below).
+- **Sandbox.** `sandbox` (`true`/`false`, `on`/`off`; default off) runs
+  agents in a sandbox ("Agents run in a sandbox"). Global file only and the
+  owner's, like `approval_mode`: runs and agents can't change it (CLI and
+  MCP), and remotely it's a Settings action (owner).
 - **Presets.** `[presets.<name>]` with optional `subscription`, `model`,
   `effort`, `description`; a start naming a preset gets what it doesn't give
   itself from it.
@@ -1865,15 +1869,64 @@ each job. There are no fixed tiers; named presets are optional.
   (comma-separated), `orchestrator.effort`, `presets.quick.model`,
   `soft_cap`, `max_attempts`; `unset presets.<name>` removes a preset. The merged result is
   validated before anything is written. Remotely, reading needs `read` and
-  changing needs maintainer (the `land` action). Settings › Agents in the app
-  edits the global file as a whole form.
+  changing needs maintainer (the `land` action), but `approval_mode` and
+  `sandbox` need owner. Settings › Agents in the app edits the global file
+  as a whole form.
 
 ## Agents run in a sandbox
 
-The groundwork: the sandbox and a run's own connection to Pons are built and
-tested, and nothing starts in it yet. Next, lane agents, chats, checks and
-previews run in it when a setting says so (off at first). It's macOS only:
-elsewhere runs aren't sandboxed, and Pons says so.
+When the owner turns it on (Settings › Agents › "Run agents in a sandbox",
+or `pons agent config set sandbox on`; off by default), the runs Pons starts
+for agents run in a sandbox, with their Pons tools through a connection of
+their own. It's macOS only: elsewhere the setting can be saved but runs
+aren't sandboxed, and Pons says so.
+
+### When it's on
+
+- **Which runs.** Lane agents, which includes task workers, fixers, queued
+  agents and follow-up messages. Chats, a repo's and the general chat, both
+  the live process and single turns. Checks (`pons test`, `land --test`, the
+  merge queue). A device's checks, when that machine has it on. Previews.
+  `pons ask`'s answers and the agent CLIs' status probes (in a sandbox that
+  can't change any of Pons's places). `pons secret run` started from inside a
+  run. Not: deploys, `!` commands and "Run here" in a chat, which run as the
+  person who asked; Pons's own workers, which start the sandboxed run.
+- **What a run gets.** A lane agent's sandbox is its lane's ("What it allows
+  and denies"); a chat's is its repo's or the general chat's. Checks and
+  previews get their lane's, and checks also their cache. Claude Code gets
+  only the Pons tools through the run's connection (`--strict-mcp-config`).
+  A new session's prompt says, in a few lines, what's different inside.
+- **Codex.** In Ask and Auto, Codex keeps its own sandbox (one doesn't start
+  inside another); in Full access it runs in Pons's, with its Pons tools set
+  by `-c mcp_servers.pons.command=...` and `-c mcp_servers.pons.args=[...]`.
+  Agent checks run by Codex use Codex's own sandbox (`--sandbox
+  workspace-write`).
+- **Before it starts.** Every run checks its sandbox (`Sandbox::check`)
+  before it starts. Every run reads the setting as it starts, on every
+  system, also one that keeps a sandbox of its own (Codex in Ask and Auto,
+  `pons ask` with Codex), saved queue entries and fixers included. If the
+  check fails, or the settings can't be read, the run doesn't start, and the error says so: "agents run in a sandbox here
+  (Settings › Agents), and it couldn't be started, so the run didn't start:
+  ...". When it's off, runs start as before.
+- **It's recorded.** `AgentRun`, `ChatStatus`, a preview, a check outcome and
+  a device job each have `sandboxed` (false when absent). The app shows "in
+  the sandbox" on a lane's agent, its checks and previews, and "Sandboxed" in
+  a chat. A device's checks that didn't run in a sandbox there say so in the
+  outcome's routing.
+- **Without it, once.** The owner may start one lane agent outside the
+  sandbox: "Without the sandbox" in the app's New lane (it asks first; only
+  for a project on this computer), or `pons agent start --without-sandbox`
+  in their own terminal. Refused from a chat or an agent's run (their CLI and
+  their tools, which don't take it), remotely, and for queued agents. Only
+  that start: its follow-up messages, the lane's queued agents and fixers run
+  in the sandbox again. The run has `without_sandbox: true`, and the app
+  shows "outside the sandbox (your choice)".
+- **Changing it.** It applies to runs that start afterwards; a live chat
+  process restarts once it's idle. Running agents carry on as they are. The
+  app asks before turning it on, says what it protects and what it doesn't,
+  and suggests quitting and reopening Pons so it runs as installed.
+  `pons agent config show` has a `sandbox:` line, and `agent_options` says
+  whether this machine supports it (`sandbox_supported`).
 
 ### What it allows and denies
 
@@ -1883,7 +1936,7 @@ sandbox:
 
 | | Allowed | Denied |
 | --- | --- | --- |
-| Changing files | The run's lane. A chat's: its repo's lanes; the general chat's: its workspace and every repo's lanes. `~/.pons/handoff`. Everything that isn't listed as denied: temporary folders, languages' caches, the rest of the home folder | The rest of `~/.pons`, other lanes included. Registered repos' main checkouts. `.git`, `.jj` and `.pons` in lanes. Pons.app and its data. `~/Library/LaunchAgents`, shell profiles and `~/.ssh`. The settings of git, cargo, npm, Claude Code and Codex (not their sign-in and conversations). `/opt/homebrew` and `/usr/local`, but for their `var`, and the programs in folders on PATH, with what those run in turn (npm's packages, Rust's toolchains, nvm and the like). The `pons` and `ponsd` that are running. The list of where Apple's developer tools are. Anywhere: a file that has several names (hard links) |
+| Changing files | The run's lane. A chat's: its repo's lanes; the general chat's: its workspace and every repo's lanes. `~/.pons/handoff`. Everything that isn't listed as denied: temporary folders, languages' caches, the rest of the home folder | The rest of `~/.pons`, other lanes included. Registered repos' main checkouts. `.git`, `.jj` and `.pons` in lanes. Pons.app and its data. `~/Library/LaunchAgents`, shell profiles and `~/.ssh`. The settings of git, cargo, npm, Claude Code and Codex (not their sign-in and conversations). `/opt/homebrew` and `/usr/local`, but for their `var`, and the programs in folders on PATH, with what those run in turn (npm's packages, Rust's toolchains, nvm and the like) and the folders of the tools that links there lead to (pipx's and uv's, a virtual environment). Python's user site (`~/Library/Python`, `~/.local/lib`, `PYTHONUSERBASE`). The `pons` and `ponsd` that are running. The list of where Apple's developer tools are. Anywhere: a file that has several names (hard links) |
 | Reading files | All of it, the keychain as well | |
 | Connecting | The network, local sockets, the run's own connection to Pons | `ponsd`, and other runs' connections |
 | Other programs | Starting them (in the sandbox), and signalling those | Signalling any outside; opening apps and documents; Apple events; launchd; mounting disks; typing into its terminal; setuid programs but `ps` |
@@ -1914,7 +1967,10 @@ sandbox:
   whether what's protected is read-only in it. If macOS doesn't start it, or
   anything isn't right, the run doesn't start.
 - **What's different inside.** git can read (`status`, `log`, `diff`) but not
-  commit; Pons records edits anyway. The `pons` command doesn't reach `ponsd`;
+  commit; Pons records edits anyway. Pons's own git commands, outside, run without
+  a repo's hooks or file-system monitor (`pons_platform::git`: `-c
+  core.hooksPath=/dev/null -c core.fsmonitor=false`, and the same through
+  `GIT_CONFIG_*` for jj's git), sandbox or not. The `pons` command doesn't reach `ponsd`;
   the Pons tools do. Agents don't update themselves, and don't install tools
   for the whole Mac. A sandbox doesn't start inside another; tools that create
   their own sandbox may be incompatible. So may tools that change linked files
@@ -1931,10 +1987,39 @@ A sandboxed run's Pons tools use a connection of its own (`pons_api::door`).
   `~/.pons/run/<id>.sock`. Its own program can't be changed in that sandbox,
   wherever it is. For a connection it starts `pons mcp` with the run's
   identity (the `--var`s: `PONS_ACTOR`, and `PONS_LANE` or `PONS_CHAT`, without
-  which it doesn't start at all) and passes on what each says.
+  which it doesn't start at all) and passes on what each says. Its
+  `--no-sandbox` instead of `--sandbox` is for Pons's tests only: it's
+  refused unless real agents are forbidden (`PONS_TEST_FORBID_REAL_AGENTS`)
+  and the run is a test fake (under the temp folder or
+  `PONS_TEST_AGENT_ROOTS`).
 - **Inside**, the agent's MCP server is `pons mcp --door <path>`, a plain
   pipe. Who the run is doesn't depend on anything it says, so a person's tools
   are refused as they are to any run.
+- **It applies the run's approval mode itself**, whatever talks to it: the
+  `pons mcp` it starts (`PONS_DOOR` set) decides each call as the run's
+  permission prompt would, and asks the run's chat when that would ask. In
+  Auto that's Pons's policy; in Full access it doesn't ask, but for what's
+  below and the general chat's message to a project no watch includes, which
+  asks in every mode as its prompt does (L117: the owner's yes is recorded
+  and used up by that one send). A person's Allow on the prompt is for that
+  one call, with that input, for ten minutes. A lane agent changes only its own lane: `pons_note`,
+  `pons_lane_scope`, `pons_sync`, `pons_snapshot`, `pons_undo`, previews and
+  the lane's agents on another lane ask (reading doesn't), in every run, not
+  only sandboxed ones. A run's notes and messages are signed as the run: a
+  person's `actor` is replaced.
+- **Repos.** A sandboxed run can't make, clone, add or remove a repo
+  (`pons_init`, `pons_create`, `pons_clone`, the cloud clones,
+  `pons_repo_add`, `pons_repo_remove`): Pons would do it outside the sandbox.
+  Changing another registered repo asks, in every mode; a path that isn't in a
+  registered repo is refused. Changes to the library, a repo's assets and the
+  agent settings ask too; the approval mode and the sandbox setting are
+  refused, as the tools refuse them in any run.
+- **No new repos while runs are going.** While a sandboxed run's connection
+  is live, or a sandboxed preview runs, Pons doesn't add a repo, from anyone
+  (`pons init`, `repo add`, clones, `create`, a set's new repo): "... can't be
+  added to Pons while runs in the sandbox are going", naming them. A run's
+  sandbox is made when it starts and wouldn't protect the new one. The
+  wrapper records whose run it is next to its lock (`~/.pons/run/<id>.json`).
 - **One connection at a time**; another is closed.
 - **It ends with the run**, and exits as the run did (128 + the signal that
   ended it). Existing clients get no grace period after the run exits.
@@ -1954,6 +2039,20 @@ File and socket denials are exercised on scratch targets, with the same
 operations outside the sandbox to compare; so is ordinary development work
 (git, cargo, npm, HTTPS).
 Where no sandbox starts, the tests say `NOT RUN`; on GitHub that's a failure.
+`apps/cli/tests/sandbox_runs.rs` runs `pons` with the setting on and off
+against a fake agent in a scratch home: a lane agent changes its lane and
+leaves a note through its connection, but can't change the main checkout,
+Pons's state, a shell profile or reach `ponsd`; a chat, checks and a preview
+run sandboxed; a run whose sandbox can't start doesn't start; runs can't turn
+it off, or start an agent without it, which the owner can, once. A run that
+takes over its connection gets, in Ask and Full access, no more than its
+prompt would allow: repos aren't made, cloned or removed, another repo is
+refused, landing asks and the answer counts once, notes aren't signed as a
+person, a repo's hooks don't run, and `pons init` waits for the run. With it off,
+the same fake does what it did before. `apps/cli/tests/sandbox_setting.rs`
+checks, on every system, that `pons ask`, a saved queue entry and a fixer
+(with Codex in its own sandbox) don't start while the settings can't be read,
+and do once they can.
 
 ## Pons chat (M8)
 
@@ -5553,3 +5652,6 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-08 | General's messages to projects are checked in `chat::send`, where every message is queued, rather than in each request that sends one: `general_send` was checked but an ordinary `chat_send` from General's run wasn't, and a new entry point would have had to remember. Over `/v1/rpc` a peer's General stays General for `general_send` as for `chat_send`, so being one of the owner's machines never counts as the owner's yes. The receiving machine can't see the home's watches and approvals, so a message relayed by the machine General lives on is taken as checked there; one from any other machine is checked like a local one. A peer's General keeps its name on every other remote request that records who acts too, rather than on a list of them: decision answers had still turned it into the owner, so General could answer the owner's decisions past the check. |
 | 2026-12-08 | General's messages to unwatched projects (L112, L117): the owner's yes is checked where the message is sent, not only in the permission prompt, because the general chat can also reach `general_send` from its shell (`pons general send`), where the approval mode decides and Full access asks nothing. The yes is the approval the prompt (or a run asking) records, matched to the project and the text and used up by the send, rather than a token passed along, so the MCP tool and Claude Code's prompt need no new plumbing. A remote send takes the session before it waits on the other machine and doesn't note the answer as awaited if the session changed, so a late reply can't wake the next session. |
 | 2026-12-08 | A remote request that names an agent keeps it, for every request and from every token, a peer machine's included, rather than peers' claims becoming the owner and a list of requests that keep General: the list kept missing some (approvals, `!` commands, the approval mode, queued exits, watches), each one a way for a peer's General to act as the owner. An agent is less than a person, so keeping the claim can only refuse more, and the person-only checks downstream already refuse agents. One conversion (`Caller::actor` in `remote.rs`) does it, and a test reads the protocol's source so a new request that records who acts can't go untried with a peer's General. Claims that aren't `kind:name[@model]` are refused instead of guessed at. |
+| 2026-12-08 | Sandbox setting: one global, owner-only setting, `sandbox` in `agents.toml`, off by default, rather than per repo, since a repo's file could be written by an agent. It covers every run Pons starts for an agent, checks and previews included, because they run the lane's code; what a person runs (deploys, `!`, "Run here") stays outside. Codex in Ask and Auto keeps its own sandbox rather than nesting. If the settings can't be read, runs don't start, rather than guessing off. The setting is read when a run starts, so turning it on doesn't stop running agents. |
+| 2026-12-08 | Without the sandbox, once: the owner's choice for one lane agent's start, in the app or their own terminal, rather than per chat, check or preview, which is what jobs like simulators need. It isn't carried over to follow-ups, queued agents or fixers, so the exception is exactly the start the owner chose; a longer one is a new start. |
+| 2026-12-08 | Sandbox, the run's connection: it enforces the run's approval mode and Pons's policy itself rather than relying on the agent's permission prompt, since anything in the sandbox can talk to it. Auto there is Pons's policy, as Claude Code's classifier can't be checked from outside. A prompt's Allow is passed on once, for the same input, so a card isn't asked twice. Making or registering repos is refused to sandboxed runs, and no repo is added while one is going, rather than updating live sandboxes: a profile is fixed when the run starts. The cost: adding a repo waits for idle chats to end or be stopped. Pons's git runs without hooks or file-system monitor everywhere, not only around sandboxed runs, since it's the owner's git that would run them. |

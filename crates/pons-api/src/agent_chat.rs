@@ -782,6 +782,7 @@ async fn advance_followups(
             kind: FOLLOWUP_KIND.to_owned(),
             effort: c.state.effort.clone(),
             step,
+            without_sandbox: false,
         };
         match agents::spawn_with(&view, &[], spec, Some(&session)) {
             Ok(run) => {

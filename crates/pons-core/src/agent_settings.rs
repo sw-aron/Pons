@@ -19,6 +19,7 @@
 //! soft_cap_mode = "warn"  # or "slow"
 //! max_attempts = 2        # attempts per problem in a task tree (attempt B on failure)
 //! approval_mode = "auto"  # ask, auto or full (#144); global file only
+//! sandbox = false         # agents run in a sandbox (macOS); global file only
 //!
 //! [orchestrator]          # the main chat
 //! subscription = "claude"
@@ -138,6 +139,11 @@ pub struct AgentSettings {
     /// `.pons/agents.toml` can't loosen it.
     #[serde(default)]
     pub approval_mode: ApprovalMode,
+    /// Whether the runs Pons starts for agents (chats, lane agents, checks,
+    /// previews) run in a sandbox (macOS only). Off by default. Read from the
+    /// global file only, and only the owner changes it.
+    #[serde(default)]
+    pub sandbox: bool,
     /// The main chat's subscription, model and effort.
     #[serde(default)]
     pub orchestrator: OrchestratorDefault,
@@ -252,6 +258,7 @@ impl Default for AgentSettings {
             soft_cap_mode: warn(),
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             approval_mode: ApprovalMode::default(),
+            sandbox: false,
             orchestrator: OrchestratorDefault::default(),
             subscriptions,
             presets: BTreeMap::new(),
@@ -415,8 +422,8 @@ fn defaults_table() -> toml::Table {
 }
 
 /// Keys only the global file may set (a repo's file is in the repo, where
-/// an agent could write it).
-const GLOBAL_ONLY_KEYS: [&str; 1] = ["approval_mode"];
+/// an agent could write it). Only the owner changes them.
+const GLOBAL_ONLY_KEYS: [&str; 2] = ["approval_mode", "sandbox"];
 
 fn from_layers(layers: &[toml::Table]) -> Result<AgentSettings, String> {
     let mut table = defaults_table();
@@ -485,7 +492,7 @@ const LIST_KEYS: [&str; 2] = ["roles", "models"];
 /// Keys whose value is a number.
 const NUMBER_KEYS: [&str; 3] = ["soft_cap", "max_concurrent", "max_attempts"];
 /// Keys whose value is true or false.
-const BOOL_KEYS: [&str; 1] = ["enabled"];
+const BOOL_KEYS: [&str; 2] = ["enabled", "sandbox"];
 
 fn parse_value(field: &str, value: &str) -> Result<toml::Value, String> {
     let value = value.trim();
@@ -520,13 +527,13 @@ fn parse_value(field: &str, value: &str) -> Result<toml::Value, String> {
 }
 
 /// The keys `set`/`unset` accept, for help and errors.
-pub const KEYS_HELP: &str = "soft_cap, soft_cap_mode, max_attempts, approval_mode (global only), orchestrator.{subscription,model,effort}, \
+pub const KEYS_HELP: &str = "soft_cap, soft_cap_mode, max_attempts, approval_mode (global only), sandbox (global only), orchestrator.{subscription,model,effort}, \
 subscriptions.<claude|codex>.{enabled,roles,models,default_model,default_effort,max_concurrent}, \
 presets.<name>.{subscription,model,effort,description}";
 
 fn check_key(parts: &[&str]) -> Result<(), String> {
     let ok = match parts {
-        ["soft_cap" | "soft_cap_mode" | "max_attempts" | "approval_mode"] => true,
+        ["soft_cap" | "soft_cap_mode" | "max_attempts" | "approval_mode" | "sandbox"] => true,
         ["orchestrator", "subscription" | "model" | "effort"] => true,
         ["subscriptions", _, f] => [
             "enabled",
@@ -564,10 +571,18 @@ fn check_layer(layer: Layer, parts: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Whether changing `key` changes the approval mode, which only the owner
-/// (a person) may do (#144).
+/// Whether changing `key` changes the approval mode (#144) or whether agents
+/// run in a sandbox, which only the owner (a person) may do.
 pub fn is_owner_only_key(key: &str) -> bool {
     GLOBAL_ONLY_KEYS.contains(&key.trim())
+}
+
+/// What an owner-only key is, for messages: "the approval mode".
+pub fn owner_only_key_name(key: &str) -> &'static str {
+    match key.trim() {
+        "sandbox" => "whether agents run in a sandbox",
+        _ => "the approval mode",
+    }
 }
 
 fn other_layers(layer: Layer) -> Result<(Vec<toml::Table>, usize), String> {
@@ -1151,6 +1166,23 @@ mod tests {
         );
         assert!(is_owner_only_key("approval_mode"));
         assert!(!is_owner_only_key("soft_cap"));
+    }
+
+    /// Off by default; only the owner turns it on, in the global file.
+    #[test]
+    fn the_sandbox_is_off_by_default_and_global_only() {
+        assert!(!AgentSettings::default().sandbox);
+        assert!(is_owner_only_key("sandbox"));
+        assert!(owner_only_key_name("sandbox").contains("sandbox"));
+        assert_eq!(parse_value("sandbox", "on"), Ok(toml::Value::Boolean(true)));
+        assert!(parse_value("sandbox", "maybe").is_err());
+        assert!(check_key(&["sandbox"]).is_ok());
+        let global: toml::Table = toml::from_str("sandbox = true\n").unwrap();
+        let repo: toml::Table = toml::from_str("sandbox = false\n").unwrap();
+        assert!(from_layers(&[global, repo.clone()]).unwrap().sandbox);
+        assert!(!from_layers(&[toml::Table::new(), repo]).unwrap().sandbox);
+        let err = check_layer(Layer::Repo(Path::new("/r")), &["sandbox"]).unwrap_err();
+        assert!(err.contains("global"), "{err}");
     }
 
     /// A repo's own agents.toml is in the repo, where an agent could write

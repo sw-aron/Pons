@@ -1182,7 +1182,7 @@ mod tests {
         let repo = home.join("watched-repo");
         std::fs::create_dir_all(&repo).unwrap();
         let repo = canonical(&repo);
-        pons_core::registry::add(&repo, Some("wr")).unwrap();
+        crate::chat::tests::register(&repo, "wr");
         let ws = ensure().unwrap();
         crate::chat::open(&ws, None).unwrap();
         let path = repo.to_string_lossy().into_owned();
@@ -1364,7 +1364,7 @@ mod tests {
             std::fs::create_dir_all(&p).unwrap();
             p
         });
-        pons_core::registry::add(&repo, Some("pr")).unwrap();
+        crate::chat::tests::register(&repo, "pr");
         let ws = ensure().unwrap();
         crate::chat::open(&ws, None).unwrap();
         let general = Some("agent:general-chat@x");
@@ -1500,7 +1500,7 @@ mod tests {
             std::fs::create_dir_all(&p).unwrap();
             p
         });
-        pons_core::registry::add(&repo, Some("plain")).unwrap();
+        crate::chat::tests::register(&repo, "plain");
         let ws = ensure().unwrap();
         crate::chat::open(&ws, None).unwrap();
         let queued = |text: &str| {

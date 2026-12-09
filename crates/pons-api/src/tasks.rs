@@ -2224,6 +2224,8 @@ mod tests {
             tier: None,
             continue_on_failure: false,
             queue_id: None,
+            sandboxed: false,
+            without_sandbox: false,
         }
     }
 

@@ -31,6 +31,16 @@ fn wait(child: &mut Child) -> ExitStatus {
     status.unwrap()
 }
 
+/// Where the programs this suite runs as agents are.
+fn fakes() -> std::ffi::OsString {
+    let dirs = [
+        Path::new("/bin"),
+        Path::new("/usr/bin"),
+        Path::new(PONS).parent().unwrap(),
+    ];
+    std::env::join_paths(dirs).unwrap()
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -99,6 +109,9 @@ impl World {
                 format!("file:{}", self.base.join("keychain").display()),
             )
             .env("PONS_COW", "off")
+            // The system's programs and the `pons` under test are this
+            // suite's fakes: a run without its sandbox may only be one.
+            .env("PONS_TEST_AGENT_ROOTS", fakes())
             .stdin(Stdio::null());
         pons_testkit::isolate(command);
     }
@@ -450,9 +463,11 @@ fn it_passes_on_input_output_and_how_the_run_ended() {
     let killed = world.hold().args(["sh", "-c", "kill -KILL $$"]).output();
     assert_eq!(killed.unwrap().status.code(), Some(128 + 9));
 
-    let out = world.hold().arg("/nonexistent/agent").output().unwrap();
+    let missing = world.base.join("nonexistent/agent");
+    let out = world.hold().arg(&missing).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("could not start /nonexistent/agent"));
+    let said = format!("could not start {}", missing.display());
+    assert!(stderr(&out).contains(&said), "{}", stderr(&out));
     assert!(!world.door().exists());
 }
 
@@ -508,6 +523,64 @@ fn it_must_know_whose_run_it_is() {
         assert_eq!(out.status.code(), Some(1), "{vars:?}");
         assert!(!ran.exists(), "{vars:?}");
     }
+}
+
+/// Without its sandbox, a run starts only under the test kit, with real
+/// agents forbidden, and only if it's a test fake.
+#[test]
+fn without_a_sandbox_only_a_test_fake_runs() {
+    let world = World::new();
+    let ran = world.base.join("ran");
+    let fake = world.base.join("fake-agent");
+    std::fs::write(&fake, "#!/bin/sh\necho ran > \"$1\"\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |program: &Path, edit: &dyn Fn(&mut Command)| {
+        let mut command = world.hold();
+        command.arg(program).arg(&ran);
+        edit(&mut command);
+        command.output().unwrap()
+    };
+
+    // Real agents aren't forbidden: not even a fake runs.
+    for off in [None, Some(""), Some("0")] {
+        let out = run(&fake, &|c| {
+            match off {
+                None => c.env_remove(pons_testkit::FORBID_ENV),
+                Some(v) => c.env(pons_testkit::FORBID_ENV, v),
+            };
+        });
+        assert_eq!(out.status.code(), Some(1), "{off:?}");
+        assert!(
+            stderr(&out).contains("only for Pons's tests"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!ran.exists(), "{off:?}");
+        assert!(!world.door().exists());
+    }
+
+    // Forbidden, but not a fake.
+    let out = run(Path::new("/usr/bin/touch"), &|c| {
+        c.env_remove("PONS_TEST_AGENT_ROOTS");
+    });
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("not a test fake"), "{}", stderr(&out));
+    assert!(!ran.exists());
+    let out = run(Path::new("touch"), &|c| {
+        c.env_remove("PONS_TEST_AGENT_ROOTS");
+    });
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!ran.exists());
+
+    // Forbidden, and a fake.
+    let out = run(&fake, &|c| {
+        c.env_remove("PONS_TEST_AGENT_ROOTS");
+    });
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
 }
 
 // ---------- with a real ponsd ----------

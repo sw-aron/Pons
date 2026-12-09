@@ -67,7 +67,8 @@ enum Command {
         /// Its sandbox, as JSON.
         #[arg(long, value_name = "JSON", required_unless_present = "no_sandbox")]
         sandbox: Option<String>,
-        /// Run it as it is (for tests).
+        /// Run it as it is: for Pons's tests only, refused unless real agents
+        /// are forbidden and it's a test fake.
         #[arg(long, conflicts_with = "sandbox")]
         no_sandbox: bool,
         #[arg(last = true, required = true)]
@@ -1377,6 +1378,11 @@ enum AgentCommand {
         /// default a failure pauses the lane's queue).
         #[arg(long)]
         continue_on_failure: bool,
+        /// When agents run in a sandbox (Settings › Agents), start this one
+        /// outside it. The owner's choice for one run: refused from a chat
+        /// or an agent, and for queued agents.
+        #[arg(long, conflicts_with = "queue")]
+        without_sandbox: bool,
     },
     /// List the agents queued in a lane (next first). --resume restarts a
     /// queue paused by a failed step.
@@ -1461,7 +1467,9 @@ enum AgentConfigCommand {
     Show,
     /// Set one key, e.g. `subscriptions.codex.enabled false`,
     /// `subscriptions.claude.models opus,sonnet,haiku`, `orchestrator.model
-    /// opus`, `presets.quick.effort low`, `soft_cap 8`.
+    /// opus`, `presets.quick.effort low`, `soft_cap 8`. The owner's own
+    /// (not from a chat or an agent): `approval_mode`, and `sandbox on`
+    /// (agents run in a sandbox, macOS only).
     Set {
         key: String,
         value: String,
@@ -2851,6 +2859,7 @@ async fn run(cli: Cli) -> Result<()> {
             queue,
             tier,
             continue_on_failure,
+            without_sandbox,
         }) => {
             pons_api::check_agent_start(&cwd, std::env::var("PONS_LANE").ok().as_deref())
                 .map_err(|e| anyhow!(e))?;
@@ -2869,6 +2878,7 @@ async fn run(cli: Cli) -> Result<()> {
                 tier,
                 queue,
                 continue_on_failure,
+                without_sandbox,
             };
             if queue {
                 let started = pons_api::agent_start_queued(&cwd, &options)
@@ -2928,8 +2938,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Agent(AgentCommand::Config(AgentConfigCommand::Set { key, value, here })) => {
             if pons_core::agent_settings::is_owner_only_key(&key) {
-                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
-                    .map_err(|e| anyhow!(e))?;
+                pons_api::chat::approvals::refuse_owner_only_in_runs(
+                    pons_core::agent_settings::owner_only_key_name(&key),
+                )
+                .map_err(|e| anyhow!(e))?;
             }
             let settings = pons_api::agent_config_set(here.then_some(cwd.as_path()), &key, &value)
                 .map_err(|e| anyhow!(e))?;
@@ -2937,8 +2949,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Agent(AgentCommand::Config(AgentConfigCommand::Unset { key, here })) => {
             if pons_core::agent_settings::is_owner_only_key(&key) {
-                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
-                    .map_err(|e| anyhow!(e))?;
+                pons_api::chat::approvals::refuse_owner_only_in_runs(
+                    pons_core::agent_settings::owner_only_key_name(&key),
+                )
+                .map_err(|e| anyhow!(e))?;
             }
             let settings = pons_api::agent_config_unset(here.then_some(cwd.as_path()), &key)
                 .map_err(|e| anyhow!(e))?;
@@ -5214,34 +5228,13 @@ fn actor_or_user(actor: Option<String>) -> Result<String> {
 /// Messages from a run must remain agent-authored: a later decision mark
 /// uses this identity as evidence that the owner actually replied.
 fn chat_message_actor(actor: Option<String>) -> Result<String> {
+    // Run context is sufficient even if its actor was omitted or says human.
+    if let Some(own) = pons_api::chat::approvals::run_actor() {
+        return Ok(own);
+    }
     let env_actor = std::env::var("PONS_ACTOR")
         .ok()
         .filter(|a| !a.trim().is_empty());
-    if pons_api::chat::approvals::in_run() {
-        if let Some(a) = env_actor
-            && let Ok(a) = a.parse::<Actor>()
-            && a.kind == pons_core::ActorKind::Agent
-        {
-            // The general chat's run is the general chat, whatever else its
-            // environment calls it: its messages get its checks (L112).
-            if a.name != pons_api::chat::general::GENERAL_AGENT
-                && pons_api::machines::elsewhere::general_run()
-            {
-                return Ok(format!("agent:{}", pons_api::chat::general::GENERAL_AGENT));
-            }
-            return Ok(a.to_string());
-        }
-        // Run context is sufficient even if its actor was omitted or says human.
-        use pons_api::chat::approvals::RunVars;
-        let name = match RunVars::from_env() {
-            Some(RunVars::Chat(root)) if pons_api::chat::general::is_general(&root) => {
-                "general-chat"
-            }
-            Some(RunVars::Chat(_)) => "main-chat",
-            Some(RunVars::Lane(_)) | None => "lane-agent",
-        };
-        return Ok(format!("agent:{name}"));
-    }
     actor_or_user(actor.or(env_actor))
 }
 
@@ -6665,6 +6658,14 @@ fn render_agent_options(o: &pons_api::AgentOptions) -> String {
         s.orchestrator.subscription,
         opt(&s.orchestrator.model),
         opt(&s.orchestrator.effort)
+    ));
+    out.push_str(&format!(
+        "sandbox: {}\n",
+        match (s.sandbox, o.sandbox_supported) {
+            (true, true) => "on: agents' runs start in a sandbox",
+            (true, false) => "on, but agents can only run in a sandbox on macOS",
+            (false, _) => "off",
+        }
     ));
     out.push_str(&if s.soft_cap > 0 {
         format!(

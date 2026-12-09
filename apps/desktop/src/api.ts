@@ -326,6 +326,8 @@ export interface TestOutcome {
   config_source: string;
   results: CheckResult[];
   passed: boolean;
+  /** Whether every check ran in a sandbox (Settings › Agents). */
+  sandboxed?: boolean;
 }
 export interface LandOutcome {
   lane: string;
@@ -606,6 +608,10 @@ export interface AgentRun {
   continue_on_failure?: boolean;
   /** The queued agent it started from (`q<n>`). */
   queue_id?: string | null;
+  /** Whether it runs in the sandbox (Settings › Agents). */
+  sandboxed?: boolean;
+  /** Started outside the sandbox while agents run in one: the owner chose it for this run. */
+  without_sandbox?: boolean;
 }
 
 // Tasks (#79): a per-repo tree of goals; `pons task tree --json`. Every node
@@ -677,6 +683,8 @@ export interface AgentSettings {
   orchestrator: { subscription: string; model?: string | null; effort?: string | null };
   /** The default approval mode for chats that haven't chosen one (#144). */
   approval_mode?: ApprovalMode;
+  /** Agents run in a sandbox (macOS); the owner's, off by default. */
+  sandbox?: boolean;
   subscriptions: Record<string, AgentSubscription>;
   presets: Record<string, AgentPreset>;
 }
@@ -701,6 +709,8 @@ export interface AgentOptions {
   efforts: string[];
   roles: AgentRole[];
   effort_flags: string[];
+  /** Whether agents can run in a sandbox on this machine (macOS). */
+  sandbox_supported?: boolean;
 }
 // ---------- per-lane agent queue (#80) ----------
 export interface QueuedAgent {
@@ -1264,6 +1274,8 @@ export interface ChatStatus {
   exit?: ExitState | null;
   /** `!` commands still running in this chat (#147). */
   shells?: ShellCommand[];
+  /** Whether its process runs in the sandbox (Settings › Agents). */
+  sandboxed?: boolean;
 }
 
 /** A queued exit (#129, `pons exit`): when running agents are done, the
@@ -1762,10 +1774,13 @@ export const api = {
       .map((r) => ({ ...r, repo: machineRepo(machine, r.repo) })),
   /** `agent` null lets the agent settings pick the subscription (#90). */
   agentStart: (repo: string, lane: string, task: string, agent: string | null, model: string | null,
-    opts: { scope?: string[]; exclusive?: boolean; issue?: string | null; effort?: string | null; preset?: string | null } = {}) =>
+    opts: { scope?: string[]; exclusive?: boolean; issue?: string | null; effort?: string | null; preset?: string | null;
+      /** Outside the sandbox, this run only. Only after a confirmDialog. */
+      withoutSandbox?: boolean } = {}) =>
     call<AgentRun>("agent_start", {
       repo, lane, task, agent, model, scope: opts.scope ?? [], exclusive: opts.exclusive ?? false, issue: opts.issue ?? null,
       effort: opts.effort ?? null, preset: opts.preset ?? null,
+      ...(opts.withoutSandbox ? { withoutSandbox: true, confirmHuman: true } : {}),
     }),
   /** Queue an agent behind the lane's running one (#80); also `pons_agent_start queue=true`. */
   agentQueueStart: (repo: string, lane: string, task: string, agent: string | null, model: string | null,

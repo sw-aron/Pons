@@ -19,6 +19,7 @@ pub mod confine;
 pub mod console;
 #[cfg(windows)]
 pub mod credentials;
+pub mod git;
 pub mod local;
 pub mod net;
 pub mod paths;

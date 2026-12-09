@@ -140,6 +140,9 @@ pub struct LiveProcess {
     /// Its running background tasks (#163).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<BackgroundTask>,
+    /// Whether it runs in the sandbox (Settings › Agents).
+    #[serde(default)]
+    pub sandboxed: bool,
 }
 
 /// The notice for a close that stopped background tasks, or `None` when
@@ -673,6 +676,8 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
             let mode = state
                 .approval_mode
                 .unwrap_or_else(super::default_approval_mode);
+            // Unknown: as if it changed, and the start says why it can't.
+            let sandbox = crate::sandbox::applies().unwrap_or(true);
             // What changed since the process started, for the close reason
             // (and the notice if it stops background tasks, #163).
             let changed: Vec<&str> = state.live.as_ref().map_or_else(Vec::new, |p| {
@@ -680,6 +685,7 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
                     (p.model != state.model, "model"),
                     (p.effort != state.effort, "effort"),
                     (p.approval_mode != mode, "approval mode"),
+                    (p.sandboxed != sandbox, "sandbox setting"),
                 ]
                 .into_iter()
                 .filter_map(|(c, what)| c.then_some(what))
@@ -976,6 +982,7 @@ fn taken_in(chat: &mut Chat, t: &mut Tail, uuid: &str, line: &str, no: u64) -> b
         live: Some(p.n),
         first_line: no,
         stop_at: None,
+        sandboxed: false,
     };
     if batch.briefed {
         chat.push(
@@ -1089,6 +1096,7 @@ fn exited(root: &Path, t: &mut Tail, emit: &dyn Fn(Value)) -> Result<(), String>
                     live: Some(p.n),
                     first_line: 0,
                     stop_at: None,
+                    sandboxed: false,
                 };
                 chat.push(
                     Some(n),
@@ -1300,6 +1308,7 @@ fn spawn_failed(chat: &mut Chat, batch: &[QueuedMessage], error: &str) -> Result
         live: None,
         first_line: 0,
         stop_at: None,
+        sandboxed: false,
     };
     chat.push(
         Some(n),
@@ -1379,6 +1388,20 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         live: Some(n),
         first_line: 0,
         stop_at: None,
+        sandboxed: false,
+    };
+    let sandboxed = super::chat_sandbox(root, model.as_deref())?;
+    let mut run: Vec<std::ffi::OsString> = vec![super::claude_program()];
+    run.extend(
+        claude_args(root, &turn, mode, sandboxed.as_ref())?
+            .into_iter()
+            .map(Into::into),
+    );
+    // In the sandbox, Pons's wrapper runs it: its input is the FIFO, read
+    // only, as for claude itself.
+    let run = match &sandboxed {
+        Some(sandboxed) => sandboxed.argv(&run)?,
+        None => run,
     };
     let mut command = Command::new("sh");
     command
@@ -1390,8 +1413,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
             "pons_fifo=\"$PONS_CHAT_FIFO\"; pons_exit=\"$PONS_AGENT_EXIT\"; unset PONS_CHAT_FIFO PONS_AGENT_EXIT; exec 3<>\"$pons_fifo\"; \"$@\" < \"$pons_fifo\" 3<&-; echo $? > \"$pons_exit.tmp\" && mv \"$pons_exit.tmp\" \"$pons_exit\"",
         )
         .arg("sh")
-        .arg(super::claude_program())
-        .args(claude_args(root, &turn, mode)?)
+        .args(&run)
         .current_dir(root)
         .env("PONS_CHAT_FIFO", &fifo)
         .env("PONS_AGENT_EXIT", &exit)
@@ -1425,6 +1447,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         turns: 0,
         closing: None,
         tasks: Vec::new(),
+        sandboxed: sandboxed.is_some(),
     });
     Ok(Started { child, _fifo: hold })
 }
@@ -1494,6 +1517,7 @@ mod tests {
                 live: Some(1),
                 first_line: 0,
                 stop_at: None,
+                sandboxed: false,
             }),
             ..Default::default()
         };
@@ -1528,6 +1552,7 @@ mod tests {
             live: Some(1),
             first_line: 0,
             stop_at: None,
+            sandboxed: false,
         }
     }
 
@@ -1935,6 +1960,7 @@ mod tests {
             turns: 0,
             closing: None,
             tasks: Vec::new(),
+            sandboxed: false,
         }
     }
 

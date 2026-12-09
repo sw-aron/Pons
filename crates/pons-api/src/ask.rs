@@ -233,6 +233,15 @@ fn run_with_timeout(
     pons_platform::run_env::clear(&mut command);
     crate::agents::guard_api_billing(&mut command);
     crate::agent_guard::check_command(&command, std::ffi::OsStr::new(program))?;
+    // It changes nothing: in the sandbox, when agents' runs are. Codex
+    // keeps its own read-only one (one doesn't start inside another), but
+    // neither starts if the setting can't be read.
+    if crate::sandbox::applies()?
+        && program != "codex"
+        && let Some(sandbox) = crate::sandbox::for_program(crate::sandbox::Work::Nothing)?
+    {
+        command = sandbox.contain(&command)?;
+    }
     run_command_with_timeout(command, timeout)
 }
 
@@ -380,7 +389,7 @@ pub(crate) fn keywords(question: &str) -> Vec<String> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    let out = pons_platform::git::command()
         .args(args)
         .current_dir(root)
         .output()

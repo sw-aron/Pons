@@ -46,13 +46,179 @@ pub fn for_run(work: Work, door: Option<&Door>) -> Result<Sandbox, String> {
     let places = Places::here()?;
     // A folder on the way to a protected file can't be made in the sandbox,
     // and other programs keep things in these.
-    for dir in [".config", ".cargo"] {
+    for dir in [".config", ".cargo", ".local"] {
         let _ = std::fs::create_dir_all(places.home.join(dir));
     }
     let mut sandbox = places.sandbox(work)?;
     sandbox.sockets.extend(door.map(|d| d.socket().to_owned()));
     Ok(sandbox)
 }
+
+/// Whether the runs Pons starts for agents run in a sandbox: the owner's
+/// setting (Settings › Agents; `sandbox` in the global `agents.toml`), off
+/// unless they turned it on. An error if it can't be told: a run that may
+/// have to be sandboxed mustn't start.
+pub fn enabled() -> Result<bool, String> {
+    pons_core::agent_settings::load(None)
+        .map(|settings| settings.sandbox)
+        .map_err(|e| format!("can't tell whether agents run in a sandbox: {e}"))
+}
+
+/// Whether runs start in the sandbox: it's on, on a system that has one.
+/// Elsewhere runs aren't sandboxed, and record so. The setting is read
+/// everywhere, so that a run that can't tell doesn't start anywhere: call
+/// this before every start, also of a run that keeps a sandbox of its own.
+pub fn applies() -> Result<bool, String> {
+    let on = enabled()?;
+    Ok(pons_platform::confine::SUPPORTED && on)
+}
+
+/// Why a run didn't start.
+fn refused(e: String) -> String {
+    format!(
+        "agents run in a sandbox here (Settings › Agents), and it couldn't be started, so the run didn't start: {e}"
+    )
+}
+
+/// An agent's run in the sandbox, with its own connection to Pons.
+#[derive(Debug)]
+pub struct Sandboxed {
+    sandbox: Sandbox,
+    door: Door,
+}
+
+impl Sandboxed {
+    /// The agent's MCP config for the Pons tools (Claude Code's
+    /// `--mcp-config`): its connection, and nothing that says who it is.
+    pub fn mcp_config(&self) -> serde_json::Value {
+        self.door.mcp_config()
+    }
+
+    /// The same as a program and its arguments.
+    pub fn mcp_command(&self) -> (PathBuf, Vec<String>) {
+        self.door.mcp_command()
+    }
+
+    /// The command line that runs `run` (a program and its arguments) in
+    /// the sandbox: Pons's wrapper, which holds its connection open. Start
+    /// it as you would `run`.
+    pub fn argv(&self, run: &[OsString]) -> Result<Vec<OsString>, String> {
+        self.door.wrap(&self.sandbox, run)
+    }
+}
+
+/// The sandbox for an agent's run that has Pons tools, if runs are
+/// sandboxed here, checked: an error means the run mustn't start, and says
+/// why. `vars` say whose run it is, as for [`Door::new`].
+pub fn for_agent(work: Work, vars: &[(&str, String)]) -> Result<Option<Sandboxed>, String> {
+    if !applies()? {
+        return Ok(None);
+    }
+    let door = Door::new(vars).map_err(refused)?;
+    let sandbox = for_run(work, Some(&door)).map_err(refused)?;
+    sandbox.check().map_err(refused)?;
+    Ok(Some(Sandboxed { sandbox, door }))
+}
+
+/// The same for a program without Pons tools: a check, a preview, a
+/// question. Start it with [`Sandbox::command`] or
+/// [`Run::Sandboxed`](pons_platform::process::Run::Sandboxed).
+pub fn for_program(work: Work) -> Result<Option<Sandbox>, String> {
+    if !applies()? {
+        return Ok(None);
+    }
+    let sandbox = for_run(work, None).map_err(refused)?;
+    sandbox.check().map_err(refused)?;
+    Ok(Some(sandbox))
+}
+
+/// The sandbox for another machine's checks run here (a device job): they
+/// can change their checkout and `cache`, which the checks keep between
+/// runs.
+pub fn for_checks(checkout: &Path, cache: &Path) -> Result<Option<Sandbox>, String> {
+    if !applies()? {
+        return Ok(None);
+    }
+    let mut sandbox = for_run(Work::Lane(checkout), None).map_err(refused)?;
+    sandbox.writable.push(cache.to_owned());
+    sandbox.check().map_err(refused)?;
+    Ok(Some(sandbox))
+}
+
+/// The sandbox for a program a chat or an agent has Pons run for it (`pons
+/// secret run`), if runs are sandboxed here: `None` for a person's, which
+/// isn't. It can change what the run that asked can.
+pub fn for_caller(cwd: &Path) -> Result<Option<Sandbox>, String> {
+    use crate::chat::approvals::{RunContext, in_run};
+    if !in_run() || !applies()? {
+        return Ok(None);
+    }
+    let lane;
+    let work = match RunContext::from_env(cwd) {
+        Some(RunContext::Chat { root }) => return for_program(Work::Chat(&root)),
+        Some(RunContext::Agent { root, lane: name }) => {
+            lane = crate::chat::lanes_dir(&root).join(name);
+            if lane.is_dir() {
+                Work::Lane(&lane)
+            } else {
+                Work::Nothing
+            }
+        }
+        None => Work::Nothing,
+    };
+    for_program(work)
+}
+
+/// An error, for a repo that isn't Pons's yet (`path`, or the repo it's
+/// in), while runs in the sandbox are going: their sandboxes were set up
+/// before, so they don't protect it, and they could change it (its git
+/// settings, say) while Pons works there. It can be added once they've
+/// finished. Repos Pons has already are fine.
+pub fn check_new_repo(path: &Path) -> Result<(), String> {
+    let canonical =
+        |p: &Path| pons_platform::paths::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let target = pons_engine::find_root(path)
+        .map(|root| canonical(&root))
+        .unwrap_or_else(|_| canonical(path));
+    let registered = pons_core::registry::list().map_err(|e| e.to_string())?;
+    if registered
+        .iter()
+        .any(|r| canonical(Path::new(&r.path)) == target)
+    {
+        return Ok(());
+    }
+    let mut running: Vec<String> = crate::door::live().iter().map(|r| r.describe()).collect();
+    let previews = crate::preview::preview_list(None).unwrap_or_default();
+    running.extend(
+        previews
+            .iter()
+            .filter(|p| p.running && p.sandboxed)
+            .map(|p| format!("the preview of lane {} of {}", p.lane, p.repo)),
+    );
+    running.sort();
+    running.dedup();
+    if running.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} can't be added to Pons while runs in the sandbox are going: their sandbox was set up \
+         before, so it doesn't protect this repo, and they could still change it. Running now: {}. \
+         Add it once they've finished, or stop them.",
+        target.display(),
+        running.join("; ")
+    ))
+}
+
+/// What a sandboxed agent is told, after its instructions.
+pub(crate) const LANE_NOTE: &str = "You run in a sandbox. You can change the files in your lane and in temporary \
+folders, but not Pons's own files, the main checkout, other lanes, `.git` or `.jj`, or this Mac's settings and \
+installed programs. `git commit` and the `pons` command don't work here: use the Pons MCP tools, which reach Pons \
+through this run's own connection. If something you need is blocked, say so in your summary instead of working around it.";
+
+/// What a sandboxed chat is told.
+pub(crate) const CHAT_NOTE: &str = "You run in a sandbox. You can change files in the lanes you direct, but not \
+the main checkout, Pons's own files, or this Mac's settings and installed programs. The `pons` command doesn't \
+work in your shell: use the Pons MCP tools.";
 
 /// Where a repo's lanes are.
 fn lanes_of(root: &Path) -> Result<PathBuf, String> {
@@ -95,6 +261,11 @@ const HOME: &[&str] = &[
     ".node_libraries",
     // Whose folders Pons itself looks for programs in, as they come.
     ".nvm",
+    // Where Python looks for what a program uses, for every program, after
+    // its own: the user's site folders (and what `pip install --user`
+    // installs).
+    "Library/Python",
+    ".local/lib",
 ];
 
 /// In the home folder: where installers keep what the programs on PATH run.
@@ -104,9 +275,13 @@ const INSTALLED: &[&str] = &[
     ".asdf/plugins",
     ".bun/install/global",
     ".claude/local",
+    ".local/pipx",
     ".local/share/mise/installs",
     ".local/share/mise/plugins",
+    ".local/share/pipx",
     ".local/share/pnpm/global",
+    ".local/share/uv/python",
+    ".local/share/uv/tools",
     ".nodenv/versions",
     ".pyenv/versions",
     ".rbenv/versions",
@@ -180,6 +355,8 @@ struct Places {
     codex: PathBuf,
     /// Where zsh's settings are, if not in the home folder.
     zsh: Option<PathBuf>,
+    /// Python's user folder, if it's set elsewhere (`PYTHONUSERBASE`).
+    python: Option<PathBuf>,
     /// The folders on PATH.
     path: Vec<PathBuf>,
     /// Programs Pons runs that needn't be on PATH, itself to begin with.
@@ -200,6 +377,13 @@ fn path_dirs(path: Option<OsString>) -> Result<Vec<PathBuf>, String> {
             dir.display()
         )),
     }
+}
+
+/// The Python environment whose programs are in `dir`, if it's one.
+fn venv(dir: &Path) -> Option<PathBuf> {
+    let env = dir.parent()?;
+    let bin = dir.file_name() == Some(OsStr::new("bin"));
+    (bin && env.join("pyvenv.cfg").is_file()).then(|| env.to_owned())
 }
 
 /// The folder that a program is installed in with what it needs, if there's
@@ -273,6 +457,7 @@ impl Places {
             claude: claude_dir.unwrap_or_else(|| home.join(".claude")),
             codex: var("CODEX_HOME")?.unwrap_or_else(|| home.join(".codex")),
             zsh: var("ZDOTDIR")?,
+            python: var("PYTHONUSERBASE")?,
             path,
             own,
             home,
@@ -346,12 +531,25 @@ impl Places {
         read_only.extend(in_dir(&self.claude, CLAUDE));
         read_only.push(self.claude_json.clone());
         read_only.extend(in_dir(&self.codex, CODEX));
+        read_only.extend(self.python.iter().cloned());
         for prefix in PREFIXES.map(Path::new) {
             read_only.push(prefix.to_owned());
             writable.push(prefix.join("var"));
         }
         read_only.extend(self.own.iter().cloned());
-        read_only.extend(self.installations());
+        // Not what's in a run's own places, nor a folder that has them.
+        let theirs = |dir: &PathBuf| {
+            writable
+                .iter()
+                .chain(lanes.iter())
+                .any(|own| dir.starts_with(own) || own.starts_with(dir))
+        };
+        let installed: Vec<PathBuf> = self
+            .installations()
+            .into_iter()
+            .filter(|dir| !theirs(dir) && !read_only.iter().any(|p| dir.starts_with(p)))
+            .collect();
+        read_only.extend(installed);
         sandbox.programs = self.programs();
         sandbox.no_sockets.extend(self.pons.iter().cloned());
         sandbox.no_sockets.push(self.socket.clone());
@@ -367,9 +565,39 @@ impl Places {
             bin.then(|| prefix.join("lib/node_modules"))
         };
         let mut programs = self.own.clone();
-        for dir in &self.path {
+        let mut folders: Vec<PathBuf> = PROGRAMS.iter().map(|p| self.home.join(p)).collect();
+        folders.extend(self.path.iter().cloned());
+        for dir in &folders {
             all.extend(packages(dir));
+            // A Python environment's own programs, on PATH.
+            all.extend(venv(dir));
             programs.extend(RUN_BY_PONS.iter().map(|name| dir.join(name)));
+            // Every program here that's a link to another folder: where it
+            // leads is installed, with what it runs (a Python environment,
+            // a tool's or a version's own folder).
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let link = entry.file_type().is_ok_and(|t| t.is_symlink());
+                let Some(real) = link
+                    .then(|| pons_platform::paths::canonicalize(entry.path()).ok())
+                    .flatten()
+                else {
+                    continue;
+                };
+                if real
+                    .parent()
+                    .is_some_and(|p| folders.iter().any(|f| f == p))
+                {
+                    continue;
+                }
+                all.extend(self.tool_folder(&real));
+                programs.push(real);
+            }
         }
         for program in programs {
             if let Ok(real) = pons_platform::paths::canonicalize(program) {
@@ -384,6 +612,42 @@ impl Places {
             }
         }
         found
+    }
+
+    /// The folder a program that a link on PATH leads to is installed in:
+    /// for one in a `bin` folder, what has that (a Python environment, a
+    /// Homebrew keg, a tool's folder), else its own folder. Not one of this
+    /// machine's own folders, nor one that has the home folder or a
+    /// temporary folder in it.
+    fn tool_folder(&self, program: &Path) -> Option<PathBuf> {
+        let dir = program.parent()?;
+        let bins = [OsStr::new("bin"), OsStr::new("sbin"), OsStr::new("libexec")];
+        let dir = match dir.file_name() {
+            Some(name) if bins.contains(&name) => dir.parent()?,
+            _ => dir,
+        };
+        let system = [
+            "/bin",
+            "/sbin",
+            "/usr/bin",
+            "/usr/sbin",
+            "/usr/libexec",
+            "/usr/lib",
+            "/System",
+            "/Library/Apple",
+        ];
+        let mut kept = vec![
+            self.home.clone(),
+            "/private/tmp".into(),
+            "/private/var/tmp".into(),
+            "/private/var/folders".into(),
+        ];
+        kept.extend(pons_platform::paths::canonicalize(std::env::temp_dir()));
+        let ok = dir.components().count() >= 3
+            && !kept.iter().any(|k| k.starts_with(dir))
+            && !system.iter().any(|p| dir.starts_with(p))
+            && !PREFIXES.iter().any(|p| dir.starts_with(p));
+        ok.then(|| dir.to_owned())
     }
 
     /// Folders of programs that nothing else protects.
@@ -438,6 +702,7 @@ mod tests {
             claude_json: home.join(".claude.json"),
             codex: home.join(".codex"),
             zsh: None,
+            python: None,
             path: Vec::new(),
             own: Vec::new(),
         }
@@ -627,6 +892,10 @@ mod tests {
         let expected = [
             ".rustup/toolchains",
             "npm/lib/node_modules",
+            // Where the links on PATH lead.
+            "npm/lib/node_modules/codex",
+            "bun/node_modules/claude",
+            "node/22",
             "Tail.app",
             "bun/node_modules",
             "node/22/lib/node_modules",
@@ -637,6 +906,73 @@ mod tests {
         for path in expected.iter().chain([&app, &plain]) {
             assert!(sandbox.read_only.contains(path), "{}", path.display());
         }
+    }
+
+    /// Programs that pipx, uv and a Homebrew of one's own link to, a Python
+    /// environment on PATH, and Python's user folders: what they run is
+    /// installed, whole. Not a run's own lane, though, nor a temporary
+    /// folder itself.
+    #[test]
+    fn where_programs_on_path_lead() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let file = |path: &str| {
+            std::fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+            std::fs::write(home.join(path), "").unwrap();
+        };
+        let link = |to: &Path, at: &str| {
+            std::fs::create_dir_all(home.join(at).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, home.join(at)).unwrap();
+        };
+        file(".local/pipx/venvs/black/bin/black");
+        file(".local/pipx/venvs/black/lib/python3.12/site-packages/black/__init__.py");
+        file(".local/share/uv/tools/ruff/bin/ruff");
+        file("brew/Cellar/mytool/1.0/bin/mytool");
+        file("env/bin/python");
+        file("env/pyvenv.cfg");
+        file("lane/target/debug/tool");
+        file("lane/src/a");
+        link(
+            &home.join(".local/pipx/venvs/black/bin/black"),
+            ".local/bin/black",
+        );
+        link(
+            &home.join(".local/share/uv/tools/ruff/bin/ruff"),
+            ".local/bin/ruff",
+        );
+        link(
+            Path::new("../Cellar/mytool/1.0/bin/mytool"),
+            "brew/bin/mytool",
+        );
+        link(&home.join("lane/target/debug/tool"), "brew/bin/tool");
+        link(&home.join(".local/bin/black"), "brew/bin/black");
+        let temp = pons_platform::paths::canonicalize(std::env::temp_dir()).unwrap();
+        let in_temp = temp.join(format!("pons-sandbox-test-{}", std::process::id()));
+        std::fs::write(&in_temp, "").unwrap();
+        link(&in_temp, "brew/bin/scratch");
+
+        let mut places = places(&home);
+        places.path = vec![home.join("brew/bin"), home.join("env/bin")];
+        let sandbox = places.sandbox(Work::Lane(&home.join("lane"))).unwrap();
+        let _ = std::fs::remove_file(&in_temp);
+        for path in [
+            ".local/pipx/venvs/black",
+            ".local/share/uv/tools/ruff",
+            "brew/Cellar/mytool/1.0",
+            "env",
+            "Library/Python",
+            ".local/lib",
+        ] {
+            assert!(sandbox.read_only.contains(&home.join(path)), "{path}");
+        }
+        let covered = |p: &Path| sandbox.read_only.iter().any(|r| p.starts_with(r));
+        assert!(covered(&home.join(
+            ".local/pipx/venvs/black/lib/python3.12/site-packages/black/__init__.py"
+        )));
+        // The lane stays its own, and a temporary folder everyone's.
+        assert!(!covered(&home.join("lane/target/debug/tool")));
+        assert!(!covered(&home.join("lane/src/a")));
+        assert!(!covered(&temp.join("anything")));
     }
 
     /// A home folder with two repos, one with its lanes in a folder of its

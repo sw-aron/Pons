@@ -795,6 +795,7 @@ mod tests {
                 live: Some(1),
                 first_line: 0,
                 stop_at: None,
+                sandboxed: false,
             });
             Ok(())
         })
@@ -904,6 +905,7 @@ mod tests {
             lanes_dir: root.clone(),
         };
         let agent = Requester::Agent {
+            lane: "x".into(),
             lane_path: root.clone(),
             scope: Vec::new(),
         };

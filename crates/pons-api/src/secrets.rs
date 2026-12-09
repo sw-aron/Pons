@@ -308,6 +308,15 @@ pub fn secret_run(
     let mut command = Command::new(pons_platform::process::program(program));
     command.args(args).current_dir(cwd);
     injection.apply(&mut command);
+    // A chat's or an agent's: in the sandbox, when their runs are.
+    if let Some(sandbox) = crate::sandbox::for_caller(cwd)? {
+        command = sandbox.contain(&command)?;
+        if !options.capture {
+            // Its output is the caller's; its input isn't for it.
+            command.stdout(std::process::Stdio::inherit());
+            command.stderr(std::process::Stdio::inherit());
+        }
+    }
     if !options.capture {
         let status = command
             .status()
