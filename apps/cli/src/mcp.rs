@@ -834,6 +834,10 @@ pub struct LandArgs {
     /// Secret-scan findings that are false positives, as "file:line" (or a whole file).
     /// The main chat and agents can't waive them: the owner is asked.
     pub allow_secrets: Option<Vec<String>>,
+    /// Land although the lane has edits under frozen paths (`frozen_edits` in pons_status: paths that differ
+    /// only by case, on a file system that ignores case), without them. The owner's call: refused within a
+    /// chat or agent run.
+    pub drop_frozen_edits: Option<bool>,
     /// Start a fixer agent in the lane when landing stops (it never lands): if the lane conflicts with trunk,
     /// one that resolves the conflicts with both sides' intents and diffs; with test=true, also one that fixes
     /// failing checks.
@@ -1857,7 +1861,8 @@ impl PonsMcp {
 
     #[tool(
         description = "Create a lane: an isolated working directory starting from trunk, for one change. \
-Returns the lane's path; do all edits there."
+Returns the lane's path; do all edits there. A non-empty frozen_paths lists trunk paths that differ only by case, on a \
+file system that ignores case: they and everything under them can't be changed in this lane (edit them on a case-sensitive one)."
     )]
     async fn pons_lane_new(
         &self,
@@ -1944,7 +1949,9 @@ server's actor ($PONS_ACTOR) or the given actor is an agent."
     }
 
     #[tool(
-        description = "Show one lane: intent, actor, changed files, conflicts, and whether it's behind trunk."
+        description = "Show one lane: intent, actor, changed files, conflicts, and whether it's behind trunk. \
+frozen_paths lists paths that differ only by case on a file system that ignores case (never recorded in this lane); \
+frozen_edits lists edits on disk under them that won't be recorded, and landing refuses while there are any."
     )]
     async fn pons_status(
         &self,
@@ -1989,6 +1996,7 @@ If the repo requires checks, landing without passing checks is refused."
         Parameters(args): Parameters<LandArgs>,
     ) -> Result<CallToolResult, McpError> {
         let allow_secrets = args.allow_secrets.unwrap_or_default();
+        let drop_frozen_edits = args.drop_frozen_edits == Some(true);
         // Called by a chat turn or agent, Pons's own approvals (protected
         // paths, secrets) ask a person in the chat and land on "allow".
         let run = match approvals::RunContext::current(&self.default_repo) {
@@ -2011,6 +2019,7 @@ If the repo requires checks, landing without passing checks is refused."
                 &repo,
                 &lane,
                 allow_secrets,
+                drop_frozen_edits,
                 |waivers| {
                     let repo = repo.clone();
                     let lane = lane.clone();
@@ -2034,6 +2043,7 @@ If the repo requires checks, landing without passing checks is refused."
             &repo,
             &lane,
             allow_secrets,
+            drop_frozen_edits,
             |waivers| {
                 let repo = repo.clone();
                 let lane = lane.clone();

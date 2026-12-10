@@ -2027,13 +2027,17 @@ pub struct Waivers {
     /// has another by then. `None`: whatever is there (a person's own
     /// `--allow-secret`).
     pub version: Option<pons_engine::LaneVersion>,
+    /// Land without the lane's edits under frozen paths (paths that differ
+    /// only by case, on a file system that ignores case). Only a person's
+    /// own `--drop-frozen-edits`: never a run's.
+    pub drop_frozen_edits: bool,
 }
 
 impl From<Vec<String>> for Waivers {
     fn from(allow_secrets: Vec<String>) -> Self {
         Self {
             allow_secrets,
-            version: None,
+            ..Self::default()
         }
     }
 }
@@ -2044,12 +2048,14 @@ impl From<Vec<String>> for Waivers {
 /// land again. Their answer is for exactly the version they were shown.
 /// A run can't waive findings itself: what it asked to waive is ignored and
 /// the findings are asked about. Without a run the error is returned as it
-/// is.
+/// is. Landing without the edits under frozen paths (`drop_frozen_edits`)
+/// is the owner's call, so a run is refused it.
 pub async fn land_with_approvals<T, F, Fut>(
     ctx: Option<&RunContext>,
     repo: &Path,
     lane: &str,
     allow_secrets: Vec<String>,
+    drop_frozen_edits: bool,
     mut land: F,
 ) -> Result<T, String>
 where
@@ -2057,8 +2063,19 @@ where
     Fut: std::future::Future<Output = Result<T, String>>,
 {
     let Some(ctx) = ctx else {
-        return land(allow_secrets.into()).await;
+        return land(Waivers {
+            allow_secrets,
+            version: None,
+            drop_frozen_edits,
+        })
+        .await;
     };
+    if drop_frozen_edits {
+        return Err(format!(
+            "landing {lane} without its edits under frozen paths is the owner's call: ask them \
+             to run `pons land {lane} --drop-frozen-edits`"
+        ));
+    }
     let mut waivers = Waivers::default();
     for _ in 0..4 {
         let error = match land(waivers.clone()).await {
@@ -2168,6 +2185,7 @@ where
             waivers = Waivers {
                 allow_secrets,
                 version: Some(version),
+                drop_frozen_edits: false,
             };
         }
     }

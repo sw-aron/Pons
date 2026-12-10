@@ -196,6 +196,17 @@ impl PonsRepo {
             .ctx("replaying checkpoint onto the current base")?
         };
 
+        // Restoring files mustn't overwrite edits under frozen paths (L132)
+        // that no snapshot recorded.
+        crate::case_freeze::refuse_overwrite(
+            repo.as_ref(),
+            &lane_path,
+            &format!("undo lane {lane}"),
+            &current,
+            &new_tree,
+        )
+        .await?;
+
         let mut tx = repo.start_transaction();
         tx.set_attribute("pons.lane".into(), lane.into());
         let restored = tx

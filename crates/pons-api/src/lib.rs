@@ -290,6 +290,11 @@ pub enum Request {
         /// The change set this landing belongs to (a `Pons-Set` trailer).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         set: Option<String>,
+        /// Land although the lane has edits under frozen paths (paths that
+        /// differ only by case, on a file system that ignores case), without
+        /// them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drop_frozen_edits: bool,
     },
     /// Take a lane's latest landing off trunk again and put its change back
     /// in the lane (used by `pons set land` when a later repo fails). Only
@@ -1795,6 +1800,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             allow_secrets,
             waived_version,
             set,
+            drop_frozen_edits,
         } => {
             agents::sync_runs(repo);
             // No landing without a record of it for the lane's secrets
@@ -1807,6 +1813,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                         allow_secrets,
                         waived_version,
                         set,
+                        drop_frozen_edits,
                     },
                 )
                 .await;
@@ -2434,6 +2441,7 @@ pub async fn land_tested_with(
                     allow_secrets: waivers.allow_secrets.clone(),
                     waived_version: waivers.version.clone(),
                     set: None,
+                    drop_frozen_edits: waivers.drop_frozen_edits,
                 },
             )
             .await?,
@@ -2470,6 +2478,7 @@ pub async fn land_fixing(
             allow_secrets: waivers.allow_secrets.clone(),
             waived_version: waivers.version.clone(),
             set: None,
+            drop_frozen_edits: waivers.drop_frozen_edits,
         },
     )
     .await;
@@ -3103,6 +3112,7 @@ mod tests {
         let land = Request::Land {
             lane: "a".into(),
             allow_secrets: Vec::new(),
+            drop_frozen_edits: false,
             set: None,
             waived_version: None,
         };
@@ -3154,6 +3164,7 @@ mod tests {
             Request::Land {
                 lane: "a".into(),
                 allow_secrets: Vec::new(),
+                drop_frozen_edits: false,
                 set: None,
                 waived_version: None
             }

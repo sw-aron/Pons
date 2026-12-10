@@ -120,6 +120,12 @@ enum Command {
         /// file:line (or a whole file). Repeatable.
         #[arg(long = "allow-secret", value_name = "FILE:LINE")]
         allow_secret: Vec<String>,
+        /// Land although the lane has edits under frozen paths (paths that
+        /// differ only by case, on a file system that ignores case), without
+        /// them: trunk keeps its version of those paths. The owner's call;
+        /// an agent run is refused it.
+        #[arg(long)]
+        drop_frozen_edits: bool,
         /// Start a fixer agent in the lane when landing stops: on a conflict
         /// with trunk, one that resolves it (it gets both sides' intents and
         /// diffs); with --test, also one that fixes failing checks. It never
@@ -2604,6 +2610,9 @@ async fn run(cli: Cli) -> Result<()> {
                 if let Some(scope) = &view.scope {
                     text.push_str(&format!("\n  scope: {}", render_scope(scope)));
                 }
+                if let Some(warning) = view.frozen_warning() {
+                    text.push_str(&format!("\n\nwarning: {warning}"));
+                }
                 text
             })
         }
@@ -2763,6 +2772,7 @@ async fn run(cli: Cli) -> Result<()> {
             lane,
             test: false,
             allow_secret,
+            drop_frozen_edits,
             fix,
             agent,
             model,
@@ -2775,6 +2785,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &cwd,
                 &lane,
                 allow_secret,
+                drop_frozen_edits,
                 |waivers| {
                     let (cwd, lane, options) = (&cwd, &lane, &options);
                     async move {
@@ -2793,6 +2804,7 @@ async fn run(cli: Cli) -> Result<()> {
             lane,
             test: true,
             allow_secret,
+            drop_frozen_edits,
             fix,
             agent,
             model,
@@ -2805,6 +2817,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &cwd,
                 &lane,
                 allow_secret,
+                drop_frozen_edits,
                 |waivers| {
                     let (cwd, lane, options) = (&cwd, &lane, &options);
                     async move {
@@ -7200,6 +7213,9 @@ fn render_lane_list(lanes: &[LaneView]) -> String {
             if !v.on_trunk_tip {
                 flags.push("behind trunk");
             }
+            if !v.frozen_edits.is_empty() {
+                flags.push("edits under frozen paths");
+            }
             let flags = if flags.is_empty() {
                 String::new()
             } else {
@@ -7258,6 +7274,12 @@ fn render_lane(v: &LaneView) -> String {
     }
     if !v.on_trunk_tip {
         out.push_str("  behind trunk: `pons sync` or `pons land` will rebase it\n");
+    }
+    if let Some(warning) = v.frozen_warning() {
+        out.push_str(&format!("  warning: {warning}\n"));
+    }
+    if let Some(warning) = v.frozen_edits_warning() {
+        out.push_str(&format!("  WARNING: {warning}\n"));
     }
     if v.files.is_empty() {
         out.push_str("  no changes");

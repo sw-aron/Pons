@@ -37,6 +37,66 @@ pub fn is_mine(path: &Path) -> io::Result<bool> {
     imp::is_mine(path)
 }
 
+/// Whether the file system holding the folder `dir` treats names that differ
+/// only by case as the same file (APFS and NTFS by default; ext4 doesn't).
+/// It's a property of the volume, not the OS, so it's probed: a file with a
+/// mixed-case name is created in `dir` and looked up by its upper-case
+/// spelling, then removed.
+pub fn ignores_case(dir: &Path) -> io::Result<bool> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!(".pons-case-probe-{}-{n}", std::process::id());
+    let probe = dir.join(&name);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    let other = std::fs::symlink_metadata(dir.join(name.to_uppercase()));
+    let _ = std::fs::remove_file(&probe);
+    match other {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`ignores_case`] without writing anything, for a folder that can't be
+/// written to: an entry already in `dir` whose name has ASCII letters is
+/// looked up with their case swapped. The same entry by the other name:
+/// ignores case; nothing by it, or another entry: doesn't. None when no
+/// entry answers (an empty folder, no such names, lookups that fail), so the
+/// caller decides what an unknown means.
+pub fn ignores_case_read_only(dir: &Path) -> Option<bool> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.take(64) {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.bytes().any(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        let swapped: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                }
+            })
+            .collect();
+        let Ok(this) = id(&dir.join(name)) else {
+            continue;
+        };
+        match id(&dir.join(&swapped)) {
+            Ok(other) => return Some(other == this),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(false),
+            Err(_) => continue,
+        }
+    }
+    None
+}
+
 /// Why [`Dir::remove`] must leave a folder holding an entry of this name,
 /// if it must.
 pub type Keep<'a> = &'a dyn Fn(&OsStr) -> Option<String>;
@@ -677,6 +737,35 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probing_case_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ignores = ignores_case(tmp.path()).unwrap();
+        // Linux file systems are case-sensitive; macOS and Windows default
+        // to case-insensitive ones (a tester may have changed that).
+        if cfg!(target_os = "linux") {
+            assert!(!ignores);
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_read_only_probe_agrees_with_the_writing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Nothing to look up: no answer.
+        assert_eq!(ignores_case_read_only(tmp.path()), None);
+        std::fs::write(tmp.path().join("123"), "").unwrap();
+        assert_eq!(ignores_case_read_only(tmp.path()), None);
+        std::fs::write(tmp.path().join("repo"), "").unwrap();
+        let ignores = ignores_case(tmp.path()).unwrap();
+        assert_eq!(ignores_case_read_only(tmp.path()), Some(ignores));
+        assert_eq!(
+            ignores_case_read_only(&tmp.path().join("missing")),
+            None,
+            "an unreadable folder answers nothing"
+        );
+    }
 
     #[cfg(unix)]
     fn dir(path: &Path) -> Dir {

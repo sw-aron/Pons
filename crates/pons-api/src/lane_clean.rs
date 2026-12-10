@@ -956,6 +956,7 @@ mod tests {
             crate::Request::Land {
                 lane: "done".into(),
                 allow_secrets: Vec::new(),
+                drop_frozen_edits: false,
                 waived_version: None,
                 set: None,
             },

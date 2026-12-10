@@ -57,6 +57,7 @@ async fn land_tested(
     let waivers = pons_api::chat::approvals::Waivers {
         allow_secrets: allow_secrets.unwrap_or_default(),
         version: waived_version,
+        drop_frozen_edits: false,
     };
     notifications::record_action(&repo, Some(&lane));
     let outcome = pons_api::land_tested_with(Path::new(&repo), &lane, &waivers, None).await;

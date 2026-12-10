@@ -227,6 +227,83 @@ remote are recorded in lane `(remote)`. A merge is one landing: the commits
 of the branch it merged come along as its second parent and aren't recorded
 separately (git still has them).
 
+### Paths that differ only by case (L132)
+
+APFS and NTFS ignore case by default, so `a/Foo.h` and `a/foo.h` (the Linux
+kernel has 13 such pairs) are one file there, and a checkout holds only one of
+each pair: jj writes the first and skips the second, git keeps whichever it
+wrote last. Folders collide the same way (with `Dir/one.txt` and `dir/two.txt`
+tracked, `two.txt` lives in `Dir/` on disk), and so do a file and a folder
+(`Foo` and `foo/child`: only one of them can be on disk). jj's snapshot walks
+folders by name, so it used to record the missing spelling as **deleted** (and
+`two.txt` as moved to `Dir/`), and landing any unrelated edit then changed
+trunk.
+
+What a snapshot sees under such paths can't be told apart from real edits, so
+on a case-insensitive file system they are **frozen**:
+
+- **Which paths.** The colliding groups come from the lane's trunk tree alone
+  (the lane's parent; the target trunk when landing): entries of one folder
+  whose names are equal after **Unicode full case folding** (CaseFolding.txt,
+  statuses C and F, as APFS folds: `S.txt`/`ſ.txt`, `Σ.txt`/`ς.txt`,
+  `ß.txt`/`ss.txt`; plus dotless `ı` to `i`, since NTFS compares upper cases).
+  Every tracked path at or under a colliding entry is frozen, and so is any
+  path whose folded form falls inside one (`DIR/new.txt` beside a colliding
+  `Dir/` and `dir/`). Folding a little too much only freezes a little more:
+  `I/` and `ı/` are frozen even on APFS, which keeps them apart. Names that
+  differ only in Unicode normalization (NFC/NFD) aren't equated.
+- **Snapshots** (lanes and the main checkout, with or without the daemon's
+  file watcher) never record a change to a frozen path: no add, delete,
+  modify or type change, in either direction. After the scan, trunk's version
+  of every frozen path is put back and new frozen paths are left out; the
+  working copy records that tree too, so it matches its commit and the next
+  snapshot looks at those paths again. With frozen paths the watcher's list is
+  ignored and every snapshot scans in full, so edits stay counted.
+- **Landing** carries trunk's version of every frozen path through unchanged.
+- **Loud, never silent.** `lane new` and `pons status` (and `lane show`) list
+  the frozen groups (`frozen_paths` in JSON, folders ending in `/`) with a
+  warning: they differ only by case, can't be changed on this disk, edit them
+  on a case-sensitive one. Each snapshot also compares what's on disk under
+  frozen paths with trunk and remembers what trunk can't account for
+  (`.jj/pons-frozen-edits.json` in the checkout); status shows those as
+  `frozen_edits` ("N edits under frozen paths won't be recorded") and
+  `pons lanes` flags the lane. A checkout leaves one entry on disk per folded
+  name, spelled and filled like one of trunk's paths of that name, or a file
+  where trunk has a folder of that name or the other way round; anything else
+  is an edit: changed contents, a new spelling, a deletion, a new file, a file
+  turned into a folder. Each of trunk's frozen paths is also looked up on disk
+  by its exact name, so the file system, not folding, says which names are
+  one entry: nothing by that name is a deletion (APFS keeps `I` and `ı` apart,
+  so the one left doesn't stand in for the other), and an entry trunk has two
+  names for only on paper must hold its own contents. A lookup that fails
+  counts as an edit. (An edit that turns a file into exactly the contents of
+  a twin the file system equates with it, or into another of trunk's
+  spellings, can't be seen, and loses nothing trunk doesn't hold.) Failing to
+  write that record fails the snapshot (nothing is recorded), and an
+  unreadable record is never "no edits": checkouts refuse, and status shows
+  the problem as a frozen edit; landing uses the edits its own snapshot found.
+- **Checkouts never overwrite them.** Those edits exist only on disk, so
+  anything that rewrites a lane's or the main checkout's files (sync, undo,
+  landing's conflict write-out and its move to the next change, the main
+  checkout's rebase of its git commits, lanes following a rewritten trunk)
+  first checks: with such edits, if it would change any frozen path it
+  refuses before changing anything, naming the edits. A checkout only writes
+  what it changes, so otherwise they stay on disk.
+- **Landing refuses** while there are such edits, and refuses a lane whose
+  recorded change touches a path frozen on the target trunk (recorded by an
+  older Pons, or before trunk gave the path a case twin), naming the paths.
+  `pons land --drop-frozen-edits` (MCP `drop_frozen_edits`) lands the rest
+  of the lane without them; it's the owner's call, so a chat or agent run is
+  refused it.
+
+Nothing changes on a case-sensitive file system (probed once per checkout: a
+mixed-case file in its `.jj` folder looked up by its upper-case name), or in a
+tree without colliding names: there a case-only rename is recorded as before.
+Finding the groups is one walk of trunk's tree, remembered per tree for the
+process's life (the daemon starts many lanes from one trunk); it runs only on
+case-insensitive file systems, for the lane view and for snapshots that saw a
+change.
+
 ## Authority modes
 
 | | `git` (default) | `local` |
@@ -6409,6 +6486,7 @@ runs of the same person meeting, disks without access lists, and using the app.
 | Shell for checks, previews, deploys, `!` | `sh` (`!`: `$SHELL`) | `cmd`, or `$PONS_SHELL`, or `shell` in `~/.pons/machine.toml` |
 | Secrets | `security`, `secret-tool` | Credential Manager |
 | Service | launchd, systemd | none |
+| Names differing only by case | probed per folder (APFS: one file; ext4: two) | probed (NTFS: one file); see "Paths that differ only by case" |
 
 - **Pipe.** The daemon creates the first instance or fails, refuses remote
   clients, and sets an owner-only DACL. The name could be claimed first by
@@ -6635,3 +6713,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-09 | Lane cost (stage 5 of lane storage, stage A: measure): `pons lane cost` reports counts (files, folders, links), data bytes and allocated blocks per lane, with build output taken from cleanup's own planner so stage 1, stage 2 and this report agree on what build output is, and jj's stat cache and the git index apart. Shared blocks are reported as the file system allows instead of guessed: APFS turned out to say per file how much no other file shares (`ATTR_CMNEXT_PRIVATESIZE`), so on macOS the report adds that up; on ext4 allocated blocks are real; on btrfs and XFS it says it can't tell rather than reading extent maps (`FIEMAP`), which nothing here could test. It reads only, takes no lock, and in `ponsd` runs off the repo's thread like `lane clean`. `lane new`'s `PONS_TIMING` phases were split further (load repo, index fill, lane files, metadata, view; a line for scoped lanes and one for the API request) and `scripts/bench.sh` gained a scoped-lane row, the cost report per lane and the phases. |
 | 2026-12-10 | MCP connections (L127), step 2: OAuth sign-in is done by `ponsd`, which alone holds the tokens, with the start-then-poll shape the app's page will use (start returns the URL, a status request follows it). The client is registered dynamically per sign-in as a public client (the loopback port changes each time, and many servers don't allow any port), with PKCE S256 and `resource` required; servers without dynamic registration are told to use a static token as a Pons secret rather than Pons keeping pre-registered client ids. Tokens, the client and the endpoints share one keychain item and the store keeps only status fields, so the store can't redirect a token; refresh is lazy (when a call needs the token, a minute early, or on a 401) and serialized so rotating refresh tokens aren't spent twice; a refused refresh marks the connection expired rather than deleting the tokens, so removal can still revoke them. |
 | 2026-12-10 | MCP connections (L127), step 3: the app's page lives in Shared assets beside Secrets rather than in Settings, since connections, like secrets, are machine-level things agents use, and Settings holds the app's own preferences. "Unreachable" comes from a check `ponsd` makes on request (listing the server's tools and returning only a count or a fixed reason), run once when the page lists a ready connection and on **Check**, rather than a status kept in the store, so the store stays status fields of sign-in only and nothing polls remote servers in the background. Remove doubles as sign-out: a separate sign-out would need `ponsd` to forget a live connection's tokens, which step 2's removal binding refuses by design. The phone gets no list (listing isn't a remote request; adding one and a screen was more than this step). |
+| 2026-12-10 | Paths that differ only by case on a case-insensitive file system (L132) are **frozen**: computed from trunk's tracked paths alone (names equal after Unicode full case folding, and everything under them), never changed by a snapshot or a landing, with edits on disk under them reported by `lane new`/`pons status` and refused at landing unless the owner passes `--drop-frozen-edits`. This replaced inferring which changes inside a colliding group were real (keeping a "deleted" path when its twin held its place on disk, proven by device and inode, and remapping added paths to tracked spellings): four review rounds each found a finer case where the inference silently lost or kept a change (a rename inside a colliding folder, `I` beside dotless `ı`, a file turned into a folder under a colliding parent). Freezing can't lose a change silently, since whatever it doesn't record it reports and landing refuses. The cost: colliding paths can only be edited on a case-sensitive file system, and names folding equates but a file system keeps apart (`I`/`ı` on APFS) are frozen too. |

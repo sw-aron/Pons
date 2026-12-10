@@ -10,7 +10,10 @@
 
 mod bridge;
 pub mod build_cache;
+mod case_fold_table;
+mod case_freeze;
 pub use build_cache::{BuildCacheStatus, SccacheStatus, Seed, SeedEntry};
+pub use case_freeze::forget_case_probe;
 mod checks;
 mod clean;
 pub use clean::{
