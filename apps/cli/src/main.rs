@@ -465,6 +465,25 @@ enum Command {
         #[arg(long)]
         reset: bool,
     },
+    /// Show or change the build cache, and how much it holds.
+    ///
+    /// Off unless you turn it on for the repo. When on, a finished lane's
+    /// Cargo profile folders (`target/debug`, ...) are kept as a seed when
+    /// cleanup takes them out, and new lanes and checks start from a
+    /// copy-on-write clone of it, with the repo's own crates left for cargo
+    /// to build again (it reuses the dependencies). Agent runs, checks and
+    /// previews also use sccache if it's installed (Pons doesn't install
+    /// it), with a cache folder, cap and server of Pons's own. Nothing is
+    /// shared while agents run in a sandbox. `--max-gb` caps each part (the
+    /// seed, sccache's folder). Turning it off deletes what it holds.
+    /// Changing it is the owner's.
+    BuildCache {
+        #[arg(value_enum)]
+        set: Option<OnOff>,
+        /// The most each part may hold, in GB (default 20).
+        #[arg(long)]
+        max_gb: Option<u64>,
+    },
     /// Start coding agents in their own lanes and watch them work.
     #[command(subcommand)]
     Agent(AgentCommand),
@@ -3594,6 +3613,16 @@ async fn run(cli: Cli) -> Result<()> {
                 text
             })
         }
+        Command::BuildCache { set, max_gb } => {
+            let enabled = set.map(|v| matches!(v, OnOff::On));
+            if enabled.is_some() || max_gb.is_some() {
+                pons_api::chat::approvals::refuse_owner_only_in_runs("the build cache")
+                    .map_err(|e| anyhow!(e))?;
+            }
+            let s: pons_engine::BuildCacheStatus =
+                call(&cwd, Request::BuildCache { enabled, max_gb }).await?;
+            out.print(&s, || render_build_cache(&s))
+        }
         Command::LaneClone { set, skip } => {
             let set = set.map(|v| matches!(v, OnOff::On));
             let skip = skip.map(|s| {
@@ -6223,6 +6252,64 @@ fn render_landed(landed: &LandOutcome) -> String {
     text
 }
 
+fn render_build_cache(s: &pons_engine::BuildCacheStatus) -> String {
+    use pons_api::lane_clean::human_bytes;
+    let mut lines = vec![format!(
+        "build cache: {} (each part up to {} GB), holding {}",
+        if s.enabled { "on" } else { "off" },
+        s.max_gb,
+        human_bytes(s.bytes)
+    )];
+    if let Some(why) = &s.blocked {
+        lines.push(format!("  nothing is shared now: {why}"));
+    }
+    if let Some(warning) = &s.warning {
+        lines.push(format!("  warning: {warning}"));
+    }
+    match &s.seed {
+        Some(seed) => lines.push(format!(
+            "  seed: {} from lane {} ({})",
+            human_bytes(s.seed_bytes),
+            seed.lane,
+            seed.entries
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        None => lines.push("  seed: none yet (kept from the next finished lane)".into()),
+    }
+    if s.leftover_bytes > 0 {
+        lines.push(format!(
+            "  left by an interrupted capture: {} (deleted by the next sweep)",
+            human_bytes(s.leftover_bytes)
+        ));
+    }
+    let sccache = &s.sccache;
+    match (&sccache.path, sccache.used) {
+        (Some(path), true) => lines.push(format!(
+            "  sccache {} ({path}): used, {}",
+            sccache.version.as_deref().unwrap_or("?"),
+            human_bytes(sccache.bytes)
+        )),
+        _ => lines.push(format!(
+            "  sccache: not used{}{}",
+            sccache
+                .reason
+                .as_deref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default(),
+            if sccache.bytes > 0 {
+                format!(" ({} left in its folder)", human_bytes(sccache.bytes))
+            } else {
+                String::new()
+            }
+        )),
+    }
+    lines.push(format!("  folder: {}", s.dir));
+    lines.join("\n")
+}
+
 fn render_publish_state(l: &pons_engine::UnpublishedLanding) -> String {
     let mut state = match l.state {
         pons_engine::PublishState::Unpublished => "no pull request yet".to_owned(),
@@ -8581,6 +8668,7 @@ mod tests {
             ("publish", "pons_publish"),
             ("lane-clone", "pons_lane_clone"),
             ("lane-cleanup", "pons_lane_cleanup"),
+            ("build-cache", "pons_build_cache"),
             ("deploy", "pons_deploy"),
             ("exit queue", "pons_exit_queue"),
             ("exit cancel", "pons_exit_cancel"),

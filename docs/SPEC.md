@@ -599,6 +599,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Free space: the disk guard's state (volumes, thresholds, what's reclaimable, whether starts are refused) | `pons disk-guard show [--reclaimable]` | `pons_disk_guard` (`reclaimable`) |
 | Clean finished lanes where free space is below the warning line | `pons disk-guard clean` | `pons_disk_guard_clean` |
 | Disk guard settings and the start override (the owner's) | `pons disk-guard set [on\|off] [--warn-percent] [--warn-gb] [--act-percent] [--act-gb] [--reset]`, `pons disk-guard override [--minutes N\|--end]` | `pons_disk_guard_set` (`enabled`, `warn_percent`, `warn_gb`, `act_percent`, `act_gb`, `reset`, `allow_starts_minutes`, `end_override`) |
+| Build cache: what it holds; settings (changing them is the owner's) | `pons build-cache [on\|off] [--max-gb N]` | `pons_build_cache` (`enabled`, `max_gb`) |
 | Recent landings | `pons log [-n]` | `pons_log` |
 | Move onto the trunk tip | `pons sync [lane] [--main]` | `pons_sync` |
 | Why does this line exist | `pons why <file>[:<line>] [--lane\|--trunk]` | `pons_why` |
@@ -4228,9 +4229,12 @@ never hide a change. It runs after a full checkout too.
 `PONS_TIMING=1` prints each phase of `lane new` in milliseconds to stderr.
 
 Ignored files (`node_modules`, `target/`, other build output) are cloned too, so
-a new lane starts with a warm build at no disk cost. That is the "shared build
-cache" for now; once the lane is finished its build output is deleted (see
-"Build output cleanup and private notes" below). `.pons-private/` is never
+a new lane starts with whatever the main checkout has built, at no disk cost;
+once the lane is finished its build output is deleted (see "Build output
+cleanup and private notes" below). That's safe because the files come from the
+same tree the build came from. When the main checkout isn't built (work
+happens in lanes), the opt-in build cache seeds new lanes from the last
+finished one instead (see "Shared build cache"). `.pons-private/` is never
 cloned. Filesystems without reflinks (ext4, tmpfs, network mounts) fall
 back to a normal checkout. `pons lane-clone on|off [--skip a,b]` changes the
 setting; `PONS_COW=off` overrides it for one process.
@@ -4468,6 +4472,160 @@ path).
   command a roomy one unless the test sets its own, and `pons-api`'s unit
   tests never measure. Only debug builds read it, so in a shipped build a
   run can't fake room to get past a refusal.
+
+### Shared build cache
+
+Stage 4 of lane storage: a new lane shouldn't rebuild everything, without
+lanes sharing a mutable target folder. Opt-in per repo, off by default.
+
+**Why not share or copy a target folder.** Cargo decides what's fresh by
+file timestamps and sizes. A target folder shared by lanes passes one lane's
+build off as another's. A copy is no better: cargo reuses a target folder
+that moved to another checkout (on Pons's own workspace a relocated copy
+rebuilt one crate of several hundred), and a source file whose content
+differs but whose size matches and whose timestamp is older than the build
+counts as built. That case is the normal one between lanes, whose files
+come from the main checkout with its timestamps, so a copied target folder
+gives stale builds. (Seeding from the main checkout, as lane cloning does,
+is safe only because the files come with the build.)
+
+**The seed.** When build output cleanup takes a finished lane's Cargo
+profile folders (`target/debug`, `target/release`, `target/<triple>/…`,
+in any folder that has a `Cargo.lock` beside its `target`) out of the lane,
+they're moved into the repo's seed instead of being deleted: one rename from
+the lane's trash into `<lanes dir>/.pons-build-cache/seed/`, through the
+same held folders cleanup uses, never a copy. The seed records the lane, when
+it was kept, each folder's path and size, and the path packages (no
+`source`) of the `Cargo.lock` beside it. A seed holds no links: cleanup
+allows them inside what it takes (deleting a link is safe), but one in a
+seed could lead to another lane's build state or out of the seed, so every
+link (and anything else that isn't a plain file or folder) is dropped from
+it, through held folders and never followed, and cargo rebuilds what it
+stood for. A new lane, and each check's
+throwaway checkout, gets a copy-on-write clone of every seed folder it
+doesn't have, where git ignores that path and a `Cargo.lock` sits beside its
+`target`. Before a clone goes in place, it loses the build state
+(fingerprints and outputs, in cargo's current layout `build/<package>` and
+in the older one `.fingerprint/<package>-<hash>` and `build/<package>-<hash>`)
+of every package that isn't a registry or git package of the checkout's own
+`Cargo.lock`, or that was a path package where the seed was built. That's an
+allowlist, so an unrecognised name is rebuilt too. The clone loses its links
+first, the same way, and stripping walks only real folders, through held
+folders, so it never reaches outside the clone and no lane's build state is
+a link to another's. Cargo then builds the
+workspace's crates and path dependencies again and reuses the dependencies,
+whose sources are the same files for every lane. rustc's incremental caches
+stay, since rustc checks those by content. The clone is made beside its
+place under a temporary name and renamed in, so an interrupted seeding never
+leaves an unstripped folder. Seeding never fails a lane or a check: on a file
+system without copy-on-write, or with any doubt (a link where a folder should
+be, no `Cargo.lock`, not ignored), that folder is just built.
+
+- **Replacement and cap.** One seed per repo. The next finished lane's
+  folders replace it, unless they add up to less than half of a seed
+  younger than 7 days (a lane that only ran `cargo check` doesn't throw away
+  a full build). Folders that would take the seed past the cap aren't kept
+  (they're deleted as usual). Lowering the cap below the seed's size drops
+  it. The old seed goes through the trash folder, so an interrupted
+  replacement is cleaned by the next sweep. A capture cut short leaves an
+  `incoming-*` folder in the cache's folder: status counts it
+  (`leftover_bytes`, in `bytes`), and the daemon's sweep, the next settings
+  change or the next capture deletes it. Captures, settings changes and the
+  sweep hold `.pons/build-cache.lock` alone; seeding and a run reading the
+  settings hold it shared.
+- **Cleanup.** The cache folder is beside the lanes, never in one, so lane
+  cleanup never walks or counts it. A cleanup result lists what became the
+  seed (`seeded`) among its items. The seed comes only from cleanup, so it
+  needs automatic or manual cleanup.
+
+**sccache.** When it's installed (on `PATH`, `~/.cargo/bin`, Homebrew's or
+`/usr/local/bin`; `PONS_SCCACHE=<absolute path>` or `off` overrides), 0.10 or newer,
+and `RUSTC_WRAPPER` isn't already set, agent runs, checks and previews in
+the repo get `RUSTC_WRAPPER=<repo>/.pons/rustc-wrapper`, a small script
+Pons writes, and no other `SCCACHE_*` variable (inherited ones are
+dropped). macOS and Linux only: Pons's server needs a Unix socket. At each
+compile the wrapper drops every `SCCACHE_*` variable the run has and, while
+Pons's sccache config `<lanes dir>/.pons-build-cache/sccache.toml` is
+there, runs sccache with `SCCACHE_CONF` set to it and its server on the
+Unix socket `SCCACHE_SERVER_UDS=<lanes dir>/.pons-build-cache/sccache.sock`,
+in an owner-only folder, rather than the shared TCP port. The config holds
+a local disk cache alone (`[cache.disk]`: `dir` is
+`<lanes dir>/.pons-build-cache/sccache`, `size` the cap in bytes, since
+sccache's `G` means GiB), so neither the user's own sccache config nor a
+run's environment can send compiles to remote storage or distributed
+compilation. Without the config the wrapper runs the compiler alone. Pons
+never installs sccache. Its cache is content-addressed and safe across
+lanes. A wrapper doesn't change cargo's fingerprints, so terminal builds
+without it don't rebuild what runs built. sccache doesn't cache incremental
+crates, and its hash includes absolute source paths, so in practice it
+shares dependencies, as the seed does, and covers what the seed can't: the
+first lanes, and dependencies that changed.
+
+Settings changes reach runs already going, because the wrapper reads the
+config at each compile: a new cap rewrites it and stops Pons's server, so
+the next compile starts one with the new cap; turning the cache off deletes
+the config before stopping the server, so the next compile is the compiler
+alone and nothing starts sccache again. The wrapper stays in `.pons`, so
+runs still going keep building. While agents run in a sandbox, the sweep
+deletes the config and stops the server the same way.
+
+Stopping the server goes through the binary the wrapper last used
+(recorded as `<lanes dir>/.pons-build-cache/sccache-bin`, so a binary given
+to a run with `PONS_SCCACHE` is the one that stops it), falling back to the
+usual lookup, with `SCCACHE_CONF` set to Pons's own
+`sccache-control.toml` (the same local disk cache). sccache reads a config
+before every command, the stop included, so the user's own config never
+gets a say there: one it can't use would otherwise fail the stop and leave
+the server running with the old cap. A server that won't stop has its
+socket removed instead, so no compile reaches it again and the next one
+starts a new server; the old one exits when it's idle, and
+`pons build-cache` says so in a `warning`. A socket nothing serves is a
+server that's gone already and just removed. Only when even the socket
+can't be removed does the settings change fail (the settings stay saved),
+and the sweep tries again while the cache can't be used.
+
+**npm and pnpm** need nothing from Pons: their own global caches (`~/.npm`,
+pnpm's store) already serve every lane and check. Pons doesn't change `HOME`
+or their cache settings for runs, the sandbox leaves those caches writable,
+and lanes live on the home folder's volume by default, which pnpm's hard links
+need. A new lane also gets the main checkout's `node_modules` cloned.
+
+**Never with the sandbox.** While agents run in a sandbox (or whether they
+do can't be told), nothing is shared: no seed is kept or used and no run gets
+sccache. A sandboxed lane's build output must not reach other lanes or an
+unsandboxed build, and a sandboxed run's compiles (proc macros run in the
+compiler) must not run in a server outside its sandbox.
+
+**Setting.** `pons build-cache [on|off] [--max-gb N]` (`build_cache`,
+off, and `build_cache_max_gb`, 20 by default, in `.pons/config.toml`). The
+cap applies to each part, the seed and sccache's folder, in GB of
+1,000,000,000 bytes (what sccache gets is that many bytes). Turning it off
+deletes what the cache holds (and the daemon's sweep deletes a cache left
+behind by an edited config). Showing it is for anyone (`pons_build_cache`
+with no arguments, from runs too): on or off, the cap, why nothing is shared
+if it isn't, the seed's lane, folders and size, what interrupted captures
+left, whether runs use sccache (or why not), and the sizes. Changing it is the owner's: refused from the main
+chat and agent runs through the CLI and MCP alike, and a remote change needs
+the settings role.
+
+**Measured** once, with the stripping described above, on Pons's own
+workspace (a Rust workspace of several hundred crates; `cargo test
+--workspace --no-run`, `CARGO_TARGET_DIR` in the lane, sccache off): a cold
+lane built, landed and cleaned up (its build becoming the seed), then a
+seeded lane built.
+
+| Lane | Time | New disk |
+|---|---|---|
+| Cold | 100% | 100% |
+| Seeded (dependencies reused, the workspace's crates rebuilt) | about 67% | about 72% |
+
+One run, not a controlled benchmark. Time is the build alone (not making
+the lane or seeding it), and new disk is the volume's growth during the
+build, so it's approximate. An earlier run showed why a copied target folder
+is no answer: unstripped, it took about 8% of the time, because cargo
+trusted nearly everything in it. The workspace's own crates are most of this
+repo's build. A repo whose dependencies dominate gains more. sccache wasn't
+measured.
 
 ## Scale targets
 
@@ -6025,3 +6183,5 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-09 | Build output cleanup's safety boundary: every path (dry run, by hand, automatic) goes through one planner, and the last check (a fresh snapshot, agents, previews, the lane folder and each entry's identity) runs under a per-lane file lock that agent, queue, follow-up and preview starts also take, shared, while they mark the lane busy, rather than a second unsynchronized check. Cleanup only moves entries out with checked, no-follow renames (directory-relative on Unix) and never deletes in place: a failed rename is reported and left. Candidate trees holding a repository, Pons's folders or a mount stay whole. Automatic cleanup became internal, so a request can't mix dry run and automatic mode, and a landing only queues it. |
 | 2026-12-09 | Build output cleanup, after the second review: the cleanup lock became the lane's lock (the only per-lane lock there was), held shared by every engine operation that changes a lane (land, unland, sync, undo, removal, lane snapshots) as well as agent, queue, follow-up and preview starts, rather than a second lock or more checks: a check can't stop a writer that never looks. Snapshots wait instead of failing, since every status read snapshots. Under the lock the last snapshot comes after the last scan of the build output, and each entry's tree is inspected again there. Deleting uses held folder handles from `/` (`openat`, `fstatat`, `unlinkat`, device and inode checked on the way) instead of a path-based `remove_dir_all` after a separate inspection; it stops at protected names rather than inspecting first, since the entries were inspected in the lane moments before and only build output can go before the stop. So the report can say what deleting kept, `pons lane clean` deletes before it answers, on its own thread in `ponsd`. Protected names are compared with Unicode case folding, not just ASCII, because APFS treats `ſ` as `s`. Windows has no `openat`: cleanup is refused there for now rather than kept on a by-path check. |
 | 2026-12-09 | Disk guard (stage 2 of lane storage): one per machine, over every volume holding lanes or main checkouts, rather than per repo, since repos share disks. Each line is the smaller of a percentage and a size, so neither big nor small volumes get silly thresholds. Cleaning below the action line goes through stage 1's per-lane cleanup only (oldest landing first, stopping once above the warning line), so the guard adds no deletion path and inherits its locks and refusals; repos with automatic cleanup off are left alone and reported apart. When cleanup can't free enough, agent starts (not lane creation, queued continuations or follow-ups) are refused until the owner's time-limited override, kept in the settings file so only the owner can set it. Notifications go through an inbox the existing watchers read, like red-trunk alerts. Tests use a fake free-space file (`PONS_DISK_FAKE`), never the real disk. |
+| 2026-12-09 | Shared build cache (stage 4 of lane storage), opt-in per repo: a seed of Cargo profile folders kept from the last finished lane (moved out of cleanup's trash, never copied) and cloned copy-on-write into new lanes and checks, with every package but the checkout's registry and git packages stripped of its build state; plus sccache with a cache folder, cap and Unix-socket server of Pons's own when it's installed, through a wrapper that reads the settings at each compile (so runs already going follow a new cap or off) and a local-only config of Pons's (so the user's sccache config can't send compiles to remote storage or distributed compilation). Seeds and their clones hold no links. Not a shared or copied target folder: cargo trusts timestamps and sizes, and measured here a copied one reused almost everything, including a same-size edit with an older timestamp, a stale build. Dependencies are what's safe to share; the workspace's crates are rebuilt. Off while agents run in a sandbox, so a sandboxed lane's output never reaches another lane or a compile server outside it. |
+| 2026-12-09 | Build cache, stopping Pons's sccache server: with a control config of Pons's and the binary the wrapper recorded, rather than the user's config and whatever `PATH` holds then, since sccache reads its config before every command and a stop that fails leaves the old cap in use. When it fails anyway the socket is removed, rather than reporting success or failing the settings change: no compile reaches the old server, which exits once idle. Only a socket that can't be removed fails the change. |

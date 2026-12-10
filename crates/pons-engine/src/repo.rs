@@ -394,11 +394,7 @@ impl PonsRepo {
 
     /// Directory that holds lane working copies.
     pub fn lanes_dir(&self) -> PathBuf {
-        let config = self.config.borrow();
-        match &config.lanes_dir {
-            Some(dir) => PathBuf::from(dir),
-            None => home_dir().join(".pons").join("lanes").join(&config.repo_id),
-        }
+        lanes_dir_of(&self.config.borrow())
     }
 
     /// Create a lane: a new workspace whose working copy starts at trunk, with
@@ -553,6 +549,9 @@ impl PonsRepo {
         ignore_jj_dir(&path)?;
         // Best effort: agents are told to keep private notes here.
         let _ = crate::clean::ensure_private_dir(&path);
+        // Opt-in: Cargo profile folders the lane lacks, from the seed.
+        crate::build_cache::seed_checkout(&self.root, &self.config(), &path);
+        t.mark("build seed");
         let pointer = path.join(".jj").join(LANE_ROOT_POINTER);
         std::fs::write(&pointer, self.root.to_string_lossy().as_bytes())
             .map_err(io_err(format!("writing {}", pointer.display())))?;
@@ -1639,6 +1638,14 @@ pub(crate) fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// The folder that holds a repo's lane working copies, by its config.
+pub(crate) fn lanes_dir_of(config: &RepoConfig) -> PathBuf {
+    match &config.lanes_dir {
+        Some(dir) => PathBuf::from(dir),
+        None => home_dir().join(".pons").join("lanes").join(&config.repo_id),
+    }
 }
 
 fn home_dir() -> PathBuf {

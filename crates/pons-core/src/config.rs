@@ -90,6 +90,16 @@ pub struct RepoConfig {
     /// nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane_clean: Option<Vec<String>>,
+    /// Share Cargo build output between lanes (the build cache): finished
+    /// lanes leave theirs as a seed for new lanes and checks, and agent
+    /// runs, checks and previews use sccache when it's installed. Off
+    /// unless the owner turns it on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub build_cache: bool,
+    /// The most each part of the build cache (the seed, sccache's folder)
+    /// may hold, in GB. Unset: [`DEFAULT_BUILD_CACHE_GB`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_cache_max_gb: Option<u64>,
     /// Under git authority: push trunk on every land (`push`), or land
     /// locally and publish through pull requests (`pr`, see `pons publish`).
     #[serde(default, skip_serializing_if = "is_push")]
@@ -208,6 +218,13 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// The build cache's cap per part when the repo hasn't set one, in GB.
+pub const DEFAULT_BUILD_CACHE_GB: u64 = 20;
+
 impl RepoConfig {
     pub fn new(repo_id: String, trunk: String) -> Self {
         Self {
@@ -221,6 +238,8 @@ impl RepoConfig {
             lane_clone_skip: Vec::new(),
             lane_clean_auto: true,
             lane_clean: None,
+            build_cache: false,
+            build_cache_max_gb: None,
             land_via: LandVia::Push,
             close_issues_on_land: true,
             account: None,
@@ -234,6 +253,13 @@ impl RepoConfig {
             Some(list) => list.clone(),
             None => DEFAULT_LANE_CLEAN.iter().map(|s| (*s).to_owned()).collect(),
         }
+    }
+
+    /// The build cache's cap per part, in bytes.
+    pub fn build_cache_max_bytes(&self) -> u64 {
+        self.build_cache_max_gb
+            .unwrap_or(DEFAULT_BUILD_CACHE_GB)
+            .saturating_mul(1_000_000_000)
     }
 
     pub fn load(path: &Path) -> Result<Self, ConfigError> {

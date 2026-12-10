@@ -124,6 +124,14 @@ impl Dir {
         plain(name)?;
         self.0.remove_empty(name)
     }
+
+    /// Remove every entry in it, at any depth, that isn't a plain file or
+    /// folder: links (the link itself, never what it points to), sockets,
+    /// fifos and devices. Folders are walked through held descriptors,
+    /// never through a link; one on another file system fails it.
+    pub fn prune(&self) -> io::Result<()> {
+        self.0.prune()
+    }
 }
 
 /// One name: not empty, `.` or `..`, and no separator or NUL. On Unix a
@@ -156,6 +164,61 @@ pub fn copy_link(from: &Path, to: &Path) -> io::Result<()> {
         } else {
             std::os::windows::fs::symlink_file(&target, to)
         }
+    }
+}
+
+/// Make `path` hold `contents`, private to its owner (0600, or 0700 when
+/// `executable`; on Windows an owner-only access list), unless it holds
+/// exactly that already. It's written as `tmp` (which mustn't exist)
+/// beside it and renamed in, so a reader never sees half of it; a failed
+/// write takes `tmp` away again.
+pub fn replace_private(
+    path: &Path,
+    tmp: &Path,
+    contents: &[u8],
+    executable: bool,
+) -> io::Result<()> {
+    if std::fs::read(path).is_ok_and(|now| now == contents) {
+        return Ok(());
+    }
+    let written = new_private(tmp, executable)
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(contents)
+        })
+        .and_then(|()| std::fs::rename(tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    written
+}
+
+/// A new owner-only file at `path`, failing if anything is there already.
+fn new_private(path: &Path, executable: bool) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mode = if executable { 0o700 } else { 0o600 };
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(path)?;
+        // The umask may have taken bits away from the mode above.
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        // Runnable or not is the file's name there, not its mode.
+        let _ = executable;
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists", path.display()),
+            ));
+        }
+        crate::private::create(path)
     }
 }
 
@@ -311,6 +374,35 @@ mod imp {
         pub fn remove_empty(&self, name: &OsStr) -> io::Result<()> {
             unlink_at(&self.fd, &c(name)?, libc::AT_REMOVEDIR)
         }
+
+        pub fn prune(&self) -> io::Result<()> {
+            prune_at(&self.fd, self.st.st_dev)
+        }
+    }
+
+    /// [`super::Dir::prune`] of the open folder `dir`, on file system
+    /// `device`.
+    fn prune_at(dir: &OwnedFd, device: libc::dev_t) -> io::Result<()> {
+        for n in names(dir)? {
+            let name = c(&n)?;
+            let st = stat_at(dir, &name)?;
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFREG => {}
+                libc::S_IFDIR => {
+                    if st.st_dev != device {
+                        return Err(changed("it is on another file system (a mount)"));
+                    }
+                    // ELOOP or ENOTDIR if it became a link meanwhile.
+                    let child = open_dir(Some(dir), &name)?;
+                    if id_of(&stat_fd(&child)?) != id_of(&st) {
+                        return Err(changed("it changed while it was being walked"));
+                    }
+                    prune_at(&child, device)?;
+                }
+                _ => unlink_at(dir, &name, 0)?,
+            }
+        }
+        Ok(())
     }
 
     /// [`super::Dir::remove`] of `name` in the open folder `dir`, on file
@@ -575,6 +667,10 @@ mod imp {
         pub fn remove_empty(&self, _: &OsStr) -> io::Result<()> {
             match *self {}
         }
+
+        pub fn prune(&self) -> io::Result<()> {
+            match *self {}
+        }
     }
 }
 
@@ -732,6 +828,36 @@ mod tests {
         assert!(trash.join("3/pkg/index.js").exists());
         // A name it must keep is never removed, even at the top.
         assert!(dir.remove(OsStr::new(".git"), None, &keep).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_drops_links_at_any_depth_without_following_them() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tree");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::write(outside.join("sub/precious"), "kept").unwrap();
+        std::fs::write(root.join("a/b/file"), "x").unwrap();
+        symlink(&outside, root.join("top")).unwrap();
+        symlink(&outside, root.join("a/b/deep")).unwrap();
+        symlink("../b/file", root.join("a/rel")).unwrap();
+        symlink(root.join("nowhere"), root.join("a/dangling")).unwrap();
+        let dir = dir(&root);
+        dir.prune().unwrap();
+        for gone in ["top", "a/b/deep", "a/rel", "a/dangling"] {
+            assert!(
+                std::fs::symlink_metadata(root.join(gone)).is_err(),
+                "{gone}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(root.join("a/b/file")).unwrap(), "x");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("sub/precious")).unwrap(),
+            "kept"
+        );
     }
 
     #[cfg(windows)]

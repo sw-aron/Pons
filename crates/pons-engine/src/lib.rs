@@ -9,6 +9,8 @@
 //! [jj-lib]: https://docs.rs/jj-lib
 
 mod bridge;
+pub mod build_cache;
+pub use build_cache::{BuildCacheStatus, SccacheStatus, Seed, SeedEntry};
 mod checks;
 mod clean;
 pub use clean::{

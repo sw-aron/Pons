@@ -1300,6 +1300,16 @@ pub struct LaneCleanupArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct BuildCacheArgs {
+    /// true to share Cargo build output between lanes, false to stop and delete what the cache holds. Omit to just show. The owner's setting.
+    pub enabled: Option<bool>,
+    /// The most each part (the seed, sccache's folder) may hold, in GB. Omit to keep. The owner's setting.
+    pub max_gb: Option<u64>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaneCloneArgs {
     /// true to make new lanes copy-on-write clones of the main checkout, false for full checkouts. Omit to just show.
     pub enabled: Option<bool>,
@@ -5331,6 +5341,26 @@ folders are archived. A person's setting: refused inside the main chat and agent
                 auto: args.enabled,
                 paths: args.paths,
                 reset: args.reset,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Show the build cache and how much it holds: whether it's on for the repo, its cap, the seed (Cargo \
+profile folders such as target/debug kept from the last finished lane, which new lanes and checks start from, the repo's own \
+crates rebuilt) and sccache (used by agent runs, checks and previews when installed). Nothing is shared while agents run in a \
+sandbox. enabled and max_gb change it: the owner's, refused inside the main chat and agent runs."
+    )]
+    async fn pons_build_cache(
+        &self,
+        Parameters(args): Parameters<BuildCacheArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::BuildCache {
+                enabled: args.enabled,
+                max_gb: args.max_gb,
             },
         )
         .await

@@ -723,6 +723,9 @@ pub fn question_reply(input: &Value, answers: &BTreeMap<String, String>) -> Valu
 /// Pons MCP tools that only read.
 pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_status",
+    // Looking at the build cache; changing it is refused in runs (see
+    // `owner_only_refusal`).
+    "pons_build_cache",
     "pons_exit_status",
     "pons_lanes",
     "pons_log",
@@ -1011,6 +1014,15 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
         || (tool == "pons_device_route"
             && input.get("checks").is_none_or(Value::is_null)
             && input.get("clear").and_then(Value::as_bool) != Some(true));
+    let changes_build_cache = tool == "pons_build_cache"
+        && ["enabled", "max_gb"]
+            .iter()
+            .any(|k| input.get(*k).is_some_and(|v| !v.is_null()));
+    if changes_build_cache {
+        return Some(format!(
+            "{tool} can't change the build cache from the main chat or agents; the owner sets it (looking at it is fine)"
+        ));
+    }
     if shows || !OWNER_ONLY.contains(&tool) {
         return None;
     }
@@ -2423,6 +2435,11 @@ mod tests {
         assert!(asks_owner("pons_lane_clone", &json!({"skip": []})));
         // Build output cleanup is the owner's setting, even to look at in a run.
         assert!(owner_only_refusal("pons_lane_cleanup", &json!({})).is_some());
+        // The build cache: anyone may look, only the owner changes it.
+        assert!(owner_only_refusal("pons_build_cache", &json!({})).is_none());
+        assert!(owner_only_refusal("pons_build_cache", &json!({"max_gb": null})).is_none());
+        assert!(owner_only_refusal("pons_build_cache", &json!({"enabled": true})).is_some());
+        assert!(owner_only_refusal("pons_build_cache", &json!({"max_gb": 5})).is_some());
     }
 
     /// A lane agent's lane tools change its own lane without asking; for

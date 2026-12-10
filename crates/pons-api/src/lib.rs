@@ -227,6 +227,16 @@ pub enum Request {
         #[serde(default)]
         reset: bool,
     },
+    /// Show or change the build cache: Cargo build output shared between
+    /// lanes through a seed from finished lanes and sccache (when
+    /// installed), its cap, and what it holds. Changing it is the owner's.
+    BuildCache {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        /// The most each part (the seed, sccache's folder) may hold, in GB.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_gb: Option<u64>,
+    },
     /// Record what's on disk; `lane: None` means the main checkout.
     Snapshot { lane: Option<String> },
     /// Move a lane (or the main checkout) onto the trunk tip.
@@ -1223,6 +1233,10 @@ impl Request {
                     paths: None,
                     reset: false,
                 }
+                | Request::BuildCache {
+                    enabled: None,
+                    max_gb: None,
+                }
                 | Request::ChatLog { .. }
                 | Request::ChatOpen { .. }
                 | Request::ChatStatus
@@ -1264,6 +1278,7 @@ impl Request {
             | Request::Account { .. }
             | Request::LaneClone { .. }
             | Request::LaneCleanup { .. }
+            | Request::BuildCache { .. }
             // The deploy command runs on the host: a setting, like authority.
             | Request::Deploy { .. }
             // How much the chat and agents may do unasked: the owner's.
@@ -1840,6 +1855,14 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             }
             json(lane_clean::settings(repo))
         }
+        Request::BuildCache { enabled, max_gb } => {
+            if enabled.is_some() || max_gb.is_some() {
+                chat::approvals::refuse_owner_only_in_runs("the build cache")?;
+                json(repo.set_build_cache(enabled, max_gb).map_err(err)?)
+            } else {
+                json(repo.build_cache_status())
+            }
+        }
         Request::LaneClone { set, skip } => {
             let config = repo.set_lane_clone(set, skip).map_err(err)?;
             json(LaneCloneSettings {
@@ -2092,8 +2115,13 @@ pub async fn test_with_log(
             return Err(e);
         }
     };
-    let run_plan = plan.clone();
+    let mut run_plan = plan.clone();
     let ran = tokio::task::spawn_blocking(move || {
+        // The build cache (opt-in, never in a sandbox): Cargo profile
+        // folders from the seed, and sccache for the commands.
+        if sandbox.is_none() {
+            pons_engine::build_cache::prepare_checks(&mut run_plan);
+        }
         run_routed(&run_plan, sandbox.as_ref(), on_log.as_ref())
     })
     .await;

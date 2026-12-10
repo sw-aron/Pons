@@ -61,7 +61,7 @@ use crate::repo::{PonsRepo, now, parent_commits};
 
 /// Where taken-out build output waits to be deleted: in the lanes folder
 /// (lane names can't start with a dot, so it's never a lane).
-const TRASH_DIR: &str = ".pons-trash";
+pub(crate) const TRASH_DIR: &str = ".pons-trash";
 
 /// Names the walk never looks into or takes, at any depth. A candidate
 /// holding one anywhere is left alone (`.git` as a file is a submodule or
@@ -137,9 +137,9 @@ pub struct LaneCleanState {
 pub struct LaneRoot {
     path: PathBuf,
     id: FileId,
-    lanes: PathBuf,
-    lanes_id: FileId,
-    name: String,
+    pub(crate) lanes: PathBuf,
+    pub(crate) lanes_id: FileId,
+    pub(crate) name: String,
 }
 
 impl LaneRoot {
@@ -589,7 +589,7 @@ pub fn recheck(root: &LaneRoot, items: &[CleanItem]) -> (Vec<CleanItem>, Vec<Cle
 /// `s`), so names are compared with Unicode case folding, which covers
 /// ASCII case, and without the characters HFS+ ignores in names (the list
 /// git checks for `.git`). Matching too much only keeps an entry.
-fn protected(name: &OsStr) -> bool {
+pub(crate) fn protected(name: &OsStr) -> bool {
     let folded = fold(name);
     NEVER
         .iter()
@@ -844,7 +844,10 @@ fn tracked_files(lane: &Path) -> Option<Vec<String>> {
 /// sent as `./<path>`, so a leading `:` is never read as pathspec magic
 /// (check-ignore refuses `--literal-pathspecs`, and doesn't glob its
 /// paths). `None` when git fails.
-fn git_ignored(lane: &Path, paths: &[String]) -> Option<std::collections::HashSet<String>> {
+pub(crate) fn git_ignored(
+    lane: &Path,
+    paths: &[String],
+) -> Option<std::collections::HashSet<String>> {
     use std::io::Write;
     let mut child = pons_platform::git::command()
         .args(["check-ignore", "-z", "--stdin"])
@@ -889,10 +892,10 @@ fn git_ignored(lane: &Path, paths: &[String]) -> Option<std::collections::HashSe
 /// A lane's trash folder, `<lanes>/.pons-trash/<lane>`, held open with
 /// the folders above it: reached from `/` without links, the owner's real
 /// folders, on the lanes folder's file system.
-struct Trash {
+pub(crate) struct Trash {
     lanes: Dir,
     top: Dir,
-    dir: Dir,
+    pub(crate) dir: Dir,
     lane: String,
 }
 
@@ -900,7 +903,7 @@ impl Trash {
     /// Open (or with `create`, make) lane `lane`'s trash folder in the
     /// lanes folder `lanes` (links resolved), which must still be
     /// `lanes_id` when given. `Ok(None)`: it isn't there.
-    fn open(
+    pub(crate) fn open(
         lanes: &Path,
         lanes_id: Option<FileId>,
         lane: &str,
@@ -944,7 +947,7 @@ impl Trash {
     /// Delete the entry `name` in it (which must be `expect`, when given),
     /// leaving any folder that holds a protected name (the reason is the
     /// error).
-    fn remove(&self, name: &OsStr, expect: Option<FileId>) -> std::io::Result<()> {
+    pub(crate) fn remove(&self, name: &OsStr, expect: Option<FileId>) -> std::io::Result<()> {
         #[cfg(test)]
         tests::before_delete();
         let keep = |name: &OsStr| {
@@ -959,7 +962,7 @@ impl Trash {
     }
 
     /// Remove the lane's trash folder, and the one above it, once empty.
-    fn tidy(self) {
+    pub(crate) fn tidy(self) {
         let Trash {
             lanes,
             top,

@@ -166,6 +166,7 @@ fn agent_workflow_over_mcp() {
             "pons_assets_drift",
             "pons_assets_inherit",
             "pons_authority",
+            "pons_build_cache",
             "pons_chat_answer",
             "pons_chat_approvals",
             "pons_chat_attachment",

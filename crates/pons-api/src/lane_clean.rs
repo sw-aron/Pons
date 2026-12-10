@@ -53,6 +53,11 @@ pub struct LaneCleanResult {
     /// entry that changed since it was planned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<CleanLeft>,
+    /// Of `items` (counted in `bytes` too: out of the lane all the same),
+    /// the Cargo profile folders kept as the build cache's seed for new
+    /// lanes instead of deleted (when the build cache is on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seeded: Vec<String>,
 }
 
 /// Result of [`crate::Request::LaneClean`].
@@ -222,6 +227,7 @@ fn result(lane: &str, path: &Path, status: &str) -> LaneCleanResult {
         items: Vec::new(),
         bytes: 0,
         left: Vec::new(),
+        seeded: Vec::new(),
     }
 }
 
@@ -324,10 +330,15 @@ async fn clean_lane(
     #[cfg(test)]
     tests::phase("moved", repo.root(), name);
     left.extend(out.left);
-    // Out of the lane; deleting is the slow part. What it keeps (a
-    // protected folder that turned up inside, say) stays in the trash and
-    // is reported with its entry.
-    let (deleted, kept) = pons_engine::lane_clean_delete(&root, out.taken);
+    // Out of the lane. With the build cache on, its Cargo profile folders
+    // become the seed for new lanes rather than being deleted.
+    let (taken, seeded) = repo.keep_build_seed(&root, out.taken);
+    // Deleting is the slow part. What it keeps (a protected folder that
+    // turned up inside, say) stays in the trash and is reported with its
+    // entry.
+    let (mut deleted, kept) = pons_engine::lane_clean_delete(&root, taken);
+    let seeded_paths: Vec<String> = seeded.iter().map(|i| i.path.clone()).collect();
+    deleted.extend(seeded);
     // Whatever stayed in the trash: the sweep tries the lane again (and
     // the trash collection reports what still can't go).
     if !deleted.is_empty() && kept.is_empty() {
@@ -341,6 +352,7 @@ async fn clean_lane(
         bytes: deleted.iter().map(|i| i.bytes).sum(),
         items: deleted,
         left: all_left,
+        seeded: seeded_paths,
         ..result(name, &path, "cleaned")
     })
 }
@@ -456,6 +468,9 @@ fn auto_clean(root: &Path, lanes: Option<Vec<String>>) -> Result<LaneCleanReport
             let left = pons_engine::empty_all_trash(&repo.lanes_dir());
             log_kept(None, &left);
             remember_kept(root, None, &left);
+            // A build cache left behind after it was turned off, or what an
+            // interrupted capture left in one.
+            pons_engine::build_cache::sweep(root, &config);
         }
         for record in repo.lane_records().map_err(|e| e.to_string())? {
             let wanted = lanes.as_ref().is_none_or(|l| l.contains(&record.name));
