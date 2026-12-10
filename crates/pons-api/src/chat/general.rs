@@ -508,6 +508,13 @@ pub fn is_watched(name_or_path: &str) -> bool {
         .any(|w| w.repos.iter().any(|r| r.path == repo.path))
 }
 
+/// The general chat's workspace and current session, if a watch includes
+/// the repo at `root` (failure alerts, #244).
+pub(crate) fn watching_session(root: &str) -> Option<(PathBuf, u64)> {
+    let (general, state) = state()?;
+    (!watching(&state, root).is_empty()).then(|| (general, state.session_number()))
+}
+
 /// The watches that include the repo at `root` (or a reference).
 fn watching(state: &super::ChatState, root: &str) -> Vec<Watch> {
     let root = key(root);
@@ -1091,8 +1098,12 @@ pub fn deliver(events: &[WatchEvent]) -> Result<Option<(PathBuf, ChatSent)>, Str
     let Some((root, state)) = state() else {
         return Ok(None);
     };
+    let settings = super::events::settings(&root);
     let events: Vec<&WatchEvent> = events
         .iter()
+        .filter(|e| {
+            e.kind != super::failures::KIND || (settings.enabled && settings.failures.enabled)
+        })
         .filter(|e| e.session == state.session_number())
         .filter(|e| e.kind == "chat_reply" || !watching(&state, &e.repo).is_empty())
         .collect();

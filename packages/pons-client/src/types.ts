@@ -374,6 +374,8 @@ export interface ChatBackgroundTask {
   description: string;
   /** Claude Code's task type: `local_bash`, `local_agent`, ... */
   task_type: string;
+  /** The shell command, when Pons saw the call that started it. */
+  command?: string;
   /** Unix milliseconds. */
   started_at: number;
 }

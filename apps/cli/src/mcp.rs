@@ -247,7 +247,18 @@ pub struct ChatEventsArgs {
     pub enable: Option<Vec<String>>,
     /// Kinds to switch off (same names, or all).
     pub disable: Option<Vec<String>>,
-    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    /// Failure alerts' switch: a command failing inside a watched chat's running turn (the general chat's watched
+    /// projects, this chat's agents) sends an event right away.
+    pub failures: Option<bool>,
+    /// At most one failure alert to this chat per this many seconds, whichever chat it watches failed (default 300);
+    /// risky commands always alert.
+    pub failure_every_secs: Option<u64>,
+    /// Risky command patterns to add: words in order, a trailing * for a prefix (e.g. "deploy*", "terraform apply").
+    pub risky_add: Option<Vec<String>>,
+    /// Risky command patterns to take out.
+    pub risky_remove: Option<Vec<String>>,
+    /// Path inside the repo or one of its lanes, or "@general" for the general chat. Defaults to the directory the
+    /// server started in.
     pub repo: Option<String>,
 }
 
@@ -4037,7 +4048,10 @@ width/height; images also come as an image block (and `data` is left out of the 
     #[tool(
         description = "Which Pons events wake the repo's main chat (each starts a turn, batched): agent finished, checks \
 failed, lane ready, approval needed, landed, queue failed. With no arguments, the settings; `on` is the master switch, \
-`enable`/`disable` switch kinds. Events the chat caused itself never wake it."
+`enable`/`disable` switch kinds. Events the chat caused itself never wake it. Also the failure alerts this chat gets as a \
+watcher (a command failing mid-turn in a watched project's chat, for repo \"@general\", or in one of this repo's agents): \
+`failures` is their switch, `failure_every_secs` the rate limit (one budget for all the chats it watches), `risky_add`/`risky_remove` the patterns \
+whose failures always alert."
     )]
     async fn pons_chat_events(
         &self,
@@ -4045,7 +4059,15 @@ failed, lane ready, approval needed, landed, queue failed. With no arguments, th
     ) -> Result<CallToolResult, McpError> {
         let enable = args.enable.unwrap_or_default();
         let disable = args.disable.unwrap_or_default();
-        let change = args.on.is_some() || !enable.is_empty() || !disable.is_empty();
+        let risky_add = args.risky_add.unwrap_or_default();
+        let risky_remove = args.risky_remove.unwrap_or_default();
+        let change = args.on.is_some()
+            || !enable.is_empty()
+            || !disable.is_empty()
+            || args.failures.is_some()
+            || args.failure_every_secs.is_some()
+            || !risky_add.is_empty()
+            || !risky_remove.is_empty();
         if change && let Some(refused) = Self::refuse_in_chat("changing pons_chat_events") {
             return Ok(refused);
         }
@@ -4055,6 +4077,10 @@ failed, lane ready, approval needed, landed, queue failed. With no arguments, th
                 on: args.on,
                 enable,
                 disable,
+                failures: args.failures,
+                failure_every_secs: args.failure_every_secs,
+                risky_add,
+                risky_remove,
             },
         )
         .await

@@ -2749,7 +2749,9 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   (protected paths), `landed`, `queue_failed` (not `lane_ready` or
   `task_status`, which the repo chat handles); its chat's and agents'
   approval and question requests (`/v1/events` `approval_request`, named as
-  the owner's to answer); and its queued exit reaching `done` or `failed`.
+  the owner's to answer); its queued exit reaching `done` or `failed`; and
+  commands failing inside its main chat's running turn (`command_failed`,
+  see [Failure alerts](#pons-events-wake-the-chat-65)).
   The `event` message lists them per repo and repeats the involved watches'
   instructions. Events aren't attributed (the general chat acting in a repo
   can hear the result), unlike a repo chat's own.
@@ -3245,7 +3247,13 @@ their temp dir when the test ends.
   the running set), `task_started` (`is_backgrounded: true`), and
   `task_updated` (`patch.status`) / `task_notification` (`status`) ending one.
   Running ones are in the chat status (`background_tasks`: `id`,
-  `description`, `task_type`, `started_at`). They don't hold off idle exit
+  `description`, `task_type`, `command` (the shell command, when the
+  stream showed the call that started it), `started_at`). A backgrounded
+  command ending (its `task_notification`) is a `task_end` transcript entry
+  (`task_id`, `tool_use_id`, `command`, `status`: `completed`, `failed`,
+  `killed` or `stopped`, `exit_code` when Claude Code says, `text`: its
+  summary), once per task. Foreground tasks don't get one: their tool result
+  says how they ended. They don't hold off idle exit
   (that is why its default is long), but an idle exit that stops one adds a
   notice ("15 minutes of silence: shutting down the chat's background
   services (…). Your next message picks up the same conversation."), and so
@@ -3266,9 +3274,18 @@ their temp dir when the test ends.
   (unless Pons's own environment sets it): Claude Code moves a foreground
   command still running after 30 s to the background, without stopping it.
   Both prompts tell the chat to background waits itself and read the output
-  file to check on them. A background command that ends while the process
-  is idle makes Claude Code start a turn by itself; recording that as a
-  turn is part 2b.
+  file to check on them.
+- **Turns Claude Code starts by itself** (L136 part 2b, the part failure
+  alerts need). A background command that ends while the process is idle
+  makes Claude Code start a turn on its own. When an `assistant` line
+  (not a subagent's) arrives with no turn running and no batch taken in,
+  from a process that has taken in a message before (one that can't do
+  live turns never echoes one), the runner starts a turn: a new turn number, a `turn_start` with no
+  messages, entries carrying that turn, and Claude Code's `result` ends it
+  with a `turn_end` and a cost record (task "Claude Code started a turn by
+  itself (a background task ended)", cost the difference from the previous
+  result). Messages sent meanwhile join it at its next step, as in any
+  turn. The `task_end` entry before it has no turn.
 - **Stop.** `chat_stop` writes a stream-json `control_request` `interrupt`;
   the turn ends with `stopped: true` and the process stays up. If the turn
   hasn't ended after 5 s the process group is killed. `--clear-queue` also
@@ -3658,6 +3675,98 @@ way CI results wake an agent.
   event messages in a row with no message from a person
   (`PONS_CHAT_EVENT_CHAIN`), events are dropped and one `notice` says so,
   until someone writes to the chat.
+
+**Failure alerts** (#244; why it's shaped this way:
+`docs/design/turn-failure-alerts.md`). A command that fails inside a watched
+chat's *running* turn alerts the watcher right away, without waiting for the
+turn to end. The event kind is `command_failed`.
+
+- **Sources and watchers.** A project's main chat is watched by the general
+  chat, while a watch includes the project. `ponsd` looks at the main chat's
+  transcript entries as the live turn emits them (`chat` `entry` events; the
+  per-turn fallback emits them the same way; a reattaching runner's replay
+  isn't looked at). A Pons-started lane agent is watched by its project's
+  main chat, while that chat wants events (used, master switch on, no
+  finishing or pausing queued exit). On each notification poll `ponsd`
+  brings each running agent's chat up to date (`agent_chat::new_entries`,
+  the same ingest a look does, already redacted with the run's secrets). A
+  run is followed from its start, but not from before `ponsd` started; a
+  run that started and ended between two polls is read too, and a finished
+  run's final log is read once. The cursor is per agent chat: a fresh chat
+  in the lane (its seqs start again) is read from the new run's start.
+  Only entries with a `turn` count, plus `task_end` entries (a background
+  command often ends after its turn). A person's `!` command, notices,
+  approval cards and the general chat's own turns don't count. Agents whose
+  logs aren't Claude stream-json (codex) don't alert.
+- **What counts** (`chat::failures::classify`, pairing each `tool_result`
+  with its `tool_call`): a shell tool's error result starting with `Exit
+  code N` (or `Error: Exit code N`), or one that timed out; an error result
+  from an MCP tool other than Pons's own (Pons's report what matters as Pons
+  events already); and in a shell tool's *successful* result, a line with a
+  capitalized `FAILED` that isn't a zero count (`0 FAILED`, `FAILED: 0`), or
+  `rolled back`, `rolling back`, `deploy failed` or `deployment failed` in
+  any case. A command that went to the background (#247: `run_in_background`,
+  the Bash hook, the 30 s net or a timeout) counts by its `task_end`:
+  `status: failed` (or a non-zero exit code), with the command from its
+  call. Its first result only says it went to the background, so it never
+  counts twice; `killed` and `stopped` (someone stopped it) don't count.
+  Not counted: `<tool_use_error>`, denials, rejections and
+  interruptions; the built-in file tools; failure text the command itself
+  contains (`grep FAILED`); and failure text from a command that reads or
+  searches (`grep`, `rg`, `cat`, `head`, `tail`, `sed`, `awk`, `jq`, `find`,
+  `ls`, `diff`, `journalctl`, `git log|show|diff|blame|grep|reflog`, any
+  `log`/`--log*`/`logs` word).
+- **Rate limit**, per receiving watcher (the general chat; a project's main
+  chat), one budget for all the chats it watches, in `ponsd`'s memory. The
+  first failure goes at once. After that, at most one per window (the
+  watcher's `every_secs`, 300 s by default), however many projects or lanes
+  failed. Failures inside the window are held and counted, and the next one
+  sent says "N more held back since the last alert". When the window passes
+  with failures held, the latest goes out as a trailing alert on a later
+  poll, and that alert starts the watcher's next window.
+- **Risky commands** always go through, past the window. Such an alert
+  carries the held count and starts a new window. Patterns are matched
+  against the words of the shell command, or of the tool's name: runs of
+  letters and digits, case-insensitive. A pattern's words must appear next
+  to each other, and a trailing `*` matches a prefix (`Start-Session` is
+  stored as `start session`). Defaults: `deploy*`, `rollout`, `ssh`, `scp`,
+  `mosh`, `ssm`, `start session`, `kubectl`, `helm`, `terraform apply`,
+  `terraform destroy`, `pulumi up`, `systemctl`, `launchctl`, `prod`,
+  `production`.
+- **The alert** is one line: the source, "a command failed" or "a risky
+  command failed", the `tool_result`'s seq, the command (160 characters at
+  most), how it failed (`exited N`, `returned an error`, `exited 0 but
+  printed "<signal>"`, `exited N in the background`, `failed in the
+  background`), an excerpt (lines that mention an error, else the
+  first lines; 300 characters at most), the held count, and the call that
+  reads it in place (`pons_chat_log repo=<root> since=<seq-1>`, or
+  `pons_agent_chat_log repo=<root> lane=<lane> since=<seq-1>`). Command and
+  excerpt are redacted before lines are selected, joined or clipped: values
+  of the secrets in the repo's scope become `[secret:NAME]`, and known key
+  formats (the land-time
+  scanner's) become `[secret:<kind>]`. Private-key blocks are withheld in
+  full. If scoped secret lookup fails, the command and excerpt are withheld
+  while the failure and log pointer still alert.
+- **Delivery.** A main chat's alert is a `WatchEvent` in the general chat's
+  batch (dropped if the watch ended or either alert switch was turned off
+  meanwhile). An agent's goes into its project chat's batch beside that
+  repo's notifications, in the same
+  message (`source` gains `command_failed`). The event-chain backstop
+  applies to both.
+- **Settings** belong to the watcher, in its `events.json` (`failures`, only
+  what differs from the defaults: `{"enabled", "every_secs", "risky_add",
+  "risky_remove"}`). The general chat has its own, under its chat dir. The
+  master switch turns failure alerts off too. `chat_events` takes
+  `failures` (bool), `failure_every_secs` (at most 86400), `risky_add` and
+  `risky_remove`. Removing a pattern that isn't in effect is refused. The
+  result gains `failures {enabled, every_secs, risky, risky_add,
+  risky_remove}`, with `risky` the list in effect. CLI `pons chat events
+  [--general] [--failures on|off] [--failure-every SECS] [--risky-add
+  PATTERN]... [--risky-remove PATTERN]...`; MCP `pons_chat_events` (`repo:
+  "@general"` for the general chat). A chat may read them but not change
+  them.
+- **Not covered yet.** Watched projects on another machine (L117). Desktop
+  and phone notifications for these alerts.
 
 ## Secrets broker (M6)
 
@@ -6797,3 +6906,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-10 | Paths that differ only by case on a case-insensitive file system (L132) are **frozen**: computed from trunk's tracked paths alone (names equal after Unicode full case folding, and everything under them), never changed by a snapshot or a landing, with edits on disk under them reported by `lane new`/`pons status` and refused at landing unless the owner passes `--drop-frozen-edits`. This replaced inferring which changes inside a colliding group were real (keeping a "deleted" path when its twin held its place on disk, proven by device and inode, and remapping added paths to tracked spellings): four review rounds each found a finer case where the inference silently lost or kept a change (a rename inside a colliding folder, `I` beside dotless `ı`, a file turned into a folder under a colliding parent). Freezing can't lose a change silently, since whatever it doesn't record it reports and landing refuses. The cost: colliding paths can only be edited on a case-sensitive file system, and names folding equates but a file system keeps apart (`I`/`ı` on APFS) are frozen too. |
 | 2026-12-10 | Decision provenance (L138): every close of a decision records its client (`closed_via`), and answering and dismissing need a named person and a person's client, with no default to the local user. ponsd derives what it can rather than trusting the claim: the remote token (phone, peer or other, with device and id) over `/v1/rpc`, and the socket peer's pid and program from the OS locally, where the client's name for itself is otherwise only its word. Chosen over a per-client secret for the desktop, which a same-user process could read anyway (L130); the OS-reported program adds an audit observation when available, but does not authenticate a human action or distinguish a person using the CLI from an agent using it. The in-run refusal moved into `pons-api`'s `dispatch`/`run_local` so every pons-api client gets it. |
 | 2026-12-10 | Long Bash commands in the chats (#247, L136 part 2a): a probe against Claude Code 2.1.337 in live stream-json mode showed background Bash works (the turn goes on, and a finished command wakes an idle process with a turn of its own), a PreToolUse hook's `updatedInput` can set `run_in_background` without bypassing permissions, and `CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS` moves a long foreground command to the background instead of stopping it. So the chats get both: the hook (`pons chat hook bash`, pure matching on the command, no external script) for obvious waits up front, and the 30 s auto-background net for the rest, rather than a hard cap (`BASH_MAX_TIMEOUT_MS`) that would kill builds. Lane agents keep Claude Code's defaults for now. |
+| 2026-12-10 | Failure alerts (#244): one detector over `ChatEntry` transcripts serves both sources, because the main chat's live turn and a lane agent's chat are written by the same stream-json parser. The main chat is read from the `chat` `entry` events `ponsd` already sees. Agents are read by `ponsd` bringing their chat up to date on each notification poll, since nothing else reads an agent's chat while it runs. False positives were the main worry, so failure text counts only in shell output, only as a capitalized `FAILED` or a few rollback and deploy phrases, and never from commands that read or search. Pons's own tools and `<tool_use_error>` hiccups don't count. The rate limit is per receiving watcher with trailing alerts, so a chat that keeps failing is heard from without flooding, and a watcher of many projects or lanes isn't flooded either (a per-source limit gave every new lane a fresh allowance). A background command's failure arrives as a `task_notification`, often after its turn, so the parser records a backgrounded task's end as a `task_end` entry that counts in or out of a turn, and a turn Claude Code starts by itself is recorded as a turn (L136 part 2b). Risky patterns bypass it; generic words such as `service` or `release` are left out because every match bypasses the limit. Settings belong to the watcher and store only the difference from the defaults, so new default patterns reach everyone. The limiter lives in memory: a `ponsd` restart costs at most one extra alert per watcher. |

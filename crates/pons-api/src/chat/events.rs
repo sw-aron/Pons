@@ -32,6 +32,7 @@ use pons_core::notify::{KindSetting, Notification, NotifyKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::failures::{self, FailureChange, FailureFile, FailureSettings};
 use super::{ChatEntry, ChatEntryKind, ChatSendOptions, ChatSent, chat_dir, lanes_dir, update};
 
 /// Event messages in a row (no message from a person in between) after
@@ -52,6 +53,9 @@ struct EventsFile {
     /// Kinds switched off. Unknown names are kept.
     #[serde(default)]
     off: BTreeSet<String>,
+    /// Failure alerts (#244): failures inside a watched chat's running turn.
+    #[serde(default, skip_serializing_if = "FailureFile::is_default")]
+    failures: FailureFile,
 }
 
 fn yes() -> bool {
@@ -63,6 +67,7 @@ impl Default for EventsFile {
         Self {
             enabled: true,
             off: BTreeSet::new(),
+            failures: FailureFile::default(),
         }
     }
 }
@@ -73,6 +78,9 @@ pub struct ChatEventSettings {
     /// Whether Pons events wake this repo's chat at all.
     pub enabled: bool,
     pub kinds: Vec<KindSetting>,
+    /// Failure alerts this chat gets as a watcher (#244).
+    #[serde(default)]
+    pub failures: FailureSettings,
 }
 
 impl ChatEventSettings {
@@ -104,6 +112,7 @@ fn view(file: &EventsFile) -> ChatEventSettings {
                 description: kind.description().to_owned(),
             })
             .collect(),
+        failures: file.failures.view(),
     }
 }
 
@@ -131,16 +140,19 @@ fn parse_kinds(names: &[String]) -> Result<Vec<NotifyKind>, String> {
 }
 
 /// Change the settings: `on` sets the master switch, then `enable` and
-/// `disable` switch kinds (`all` for every kind). Returns the new settings.
+/// `disable` switch kinds (`all` for every kind), and `failures` changes the
+/// failure alerts. Returns the new settings.
 pub fn set(
     root: &Path,
     on: Option<bool>,
     enable: &[String],
     disable: &[String],
+    failures: &FailureChange,
 ) -> Result<ChatEventSettings, String> {
     let enable = parse_kinds(enable)?;
     let disable = parse_kinds(disable)?;
     let mut file = read_file(root);
+    file.failures.apply(failures)?;
     if let Some(on) = on {
         file.enabled = on;
     }
@@ -337,8 +349,8 @@ pub fn select(root: &Path, events: Vec<Notification>, window_start: i64) -> Vec<
         .collect()
 }
 
-/// One message for a batch of events.
-pub fn render(events: &[Notification]) -> String {
+/// One message for a batch of events, and failure alert lines (#244).
+pub fn render(events: &[Notification], alerts: &[String]) -> String {
     let line = |n: &Notification| {
         let mut text = n.title.clone();
         if !n.body.trim().is_empty() {
@@ -347,16 +359,29 @@ pub fn render(events: &[Notification]) -> String {
         }
         text
     };
-    match events {
-        [one] => line(one),
+    let lines: Vec<String> = events
+        .iter()
+        .map(line)
+        .chain(alerts.iter().map(|a| uppercase_first(a)))
+        .collect();
+    match lines.as_slice() {
+        [one] => one.clone(),
         many => {
             let mut text = format!("{} things happened:", many.len());
-            for n in many {
+            for l in many {
                 text.push_str("\n- ");
-                text.push_str(&line(n));
+                text.push_str(l);
             }
             text
         }
+    }
+}
+
+fn uppercase_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -369,24 +394,38 @@ fn max_chain() -> usize {
 
 const PAUSED: &str = "Pons events paused";
 
-/// Hand a batch of events to the chat as one `event` message. Nothing
-/// happens when the chat no longer wants events, or (with a notice, once)
-/// when too many event messages came in a row. The caller starts a runner.
-pub fn deliver(root: &Path, events: &[Notification]) -> Result<Option<ChatSent>, String> {
+/// Hand a batch of events, and failure alerts from the repo's agents
+/// (#244, lines from [`failures::render`]), to the chat as one `event`
+/// message. Nothing happens when the chat no longer wants them, or (with a
+/// notice, once) when too many event messages came in a row. The caller
+/// starts a runner.
+pub fn deliver(
+    root: &Path,
+    events: &[Notification],
+    alerts: &[String],
+) -> Result<Option<ChatSent>, String> {
     let settings = settings(root);
     let events: Vec<Notification> = events
         .iter()
         .filter(|n| settings.wakes(n.kind))
         .cloned()
         .collect();
-    if events.is_empty() || !wanted(root) || chain_paused(root)? {
+    let alerts = if settings.failures.enabled {
+        alerts
+    } else {
+        &[]
+    };
+    if (events.is_empty() && alerts.is_empty()) || !wanted(root) || chain_paused(root)? {
         return Ok(None);
     }
-    let kinds: BTreeSet<&str> = events.iter().map(|n| n.kind.as_str()).collect();
+    let mut kinds: BTreeSet<&str> = events.iter().map(|n| n.kind.as_str()).collect();
+    if !alerts.is_empty() {
+        kinds.insert(failures::KIND);
+    }
     let sent = super::send(
         root,
         &ChatSendOptions {
-            text: render(&events),
+            text: render(&events, alerts),
             from: Some(EVENT_SENDER.to_owned()),
             model: None,
             effort: None,
@@ -517,12 +556,12 @@ mod tests {
         let mut a = note(NotifyKind::AgentFinished, "x");
         a.body = "claude finished".into();
         assert_eq!(
-            render(std::slice::from_ref(&a)),
+            render(std::slice::from_ref(&a), &[]),
             "agent_finished x: claude finished"
         );
         let b = note(NotifyKind::Landed, "y");
         assert_eq!(
-            render(&[a, b]),
+            render(&[a, b], &[]),
             "2 things happened:\n- agent_finished x: claude finished\n- landed y"
         );
     }

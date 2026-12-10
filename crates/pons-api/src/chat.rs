@@ -63,6 +63,7 @@ pub mod attachments;
 pub mod bash_hook;
 pub mod decisions;
 pub mod events;
+pub mod failures;
 pub mod general;
 pub mod live;
 pub mod secrets;
@@ -369,6 +370,27 @@ pub enum ChatEntryKind {
     },
     /// A line that wasn't a stream-json event (Claude Code's stderr).
     Stderr { text: String },
+    /// A command the chat ran in the background (#247: `run_in_background`,
+    /// the Bash hook, or moved there after its timeout) ended, from Claude
+    /// Code's `task_notification`. It may come after the turn that started
+    /// it, before the turn Claude Code starts by itself to look at it.
+    TaskEnd {
+        /// Claude Code's task id.
+        task_id: String,
+        /// The `tool_use` that started it, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_use_id: Option<String>,
+        /// The shell command (its description when the call wasn't seen).
+        command: String,
+        /// `completed`, `failed`, `killed` or `stopped`.
+        status: String,
+        /// The exit code, when Claude Code says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        /// Claude Code's summary (`Background command "…" failed with exit
+        /// code 1`).
+        text: String,
+    },
     TurnEnd {
         exit_code: Option<i32>,
         stopped: bool,
@@ -2750,6 +2772,126 @@ pub(crate) struct StreamParser {
     pub context_tokens: Option<u64>,
     /// The model's context window, from the result's `modelUsage`.
     pub context_window: Option<u64>,
+    /// tool_use id -> shell command, for Bash calls.
+    commands: HashMap<String, String>,
+    /// Background tasks by Claude Code's task id (#247): those that went to
+    /// the background get a `TaskEnd` entry when they end.
+    tasks: HashMap<String, StreamTask>,
+}
+
+/// A task Claude Code reported (`task_started`), or a command whose result
+/// said it went to the background.
+#[derive(Debug, Default, Clone)]
+struct StreamTask {
+    tool_use_id: Option<String>,
+    /// The shell command, else Claude Code's description.
+    command: String,
+    backgrounded: bool,
+    ended: bool,
+}
+
+/// The task id in a Bash result saying the command went to the background:
+/// `Command running in background with ID: X.` or `... was moved to the
+/// background (ID: X).`
+fn backgrounded_task(text: &str) -> Option<String> {
+    let head = text.get(..text.len().min(400)).unwrap_or(text);
+    let rest = head
+        .split_once("background with ID: ")
+        .or_else(|| head.split_once("background (ID: "))?
+        .1;
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// `... failed with exit code N` / `(exit code N)` in a task summary.
+fn summary_exit_code(summary: &str) -> Option<i32> {
+    let rest = summary.rsplit_once("exit code ")?.1;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+impl StreamParser {
+    /// The shell command (else description) of background task `id`.
+    pub(crate) fn task_command(&self, id: &str) -> Option<String> {
+        self.tasks
+            .get(id)
+            .map(|t| t.command.clone())
+            .filter(|c| !c.is_empty())
+    }
+
+    /// Track a `system` task event; a backgrounded task ending comes back
+    /// as a `TaskEnd` entry (once).
+    fn task_event(&mut self, event: &Value) -> Option<ChatEntryKind> {
+        let str_at = |k: &str| {
+            event
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let id = str_at("task_id");
+        if id.is_empty() {
+            return None;
+        }
+        let tool_use_id = Some(str_at("tool_use_id")).filter(|t| !t.is_empty());
+        let command_of = |tool: &Option<String>, commands: &HashMap<String, String>| {
+            tool.as_ref().and_then(|t| commands.get(t)).cloned()
+        };
+        match event.get("subtype").and_then(Value::as_str).unwrap_or("") {
+            "task_started" => {
+                let command = command_of(&tool_use_id, &self.commands)
+                    .unwrap_or_else(|| str_at("description"));
+                let task = self.tasks.entry(id).or_default();
+                task.tool_use_id = task.tool_use_id.take().or(tool_use_id);
+                if task.command.is_empty() {
+                    task.command = command;
+                }
+                task.backgrounded |= event["is_backgrounded"] == true;
+                None
+            }
+            "task_updated" => {
+                if event["patch"]["is_backgrounded"] == true {
+                    self.tasks.entry(id).or_default().backgrounded = true;
+                }
+                None
+            }
+            "task_notification" => {
+                let status = str_at("status");
+                if matches!(status.as_str(), "" | "running" | "pending") {
+                    return None;
+                }
+                let task = self.tasks.get_mut(&id)?;
+                if !task.backgrounded || task.ended {
+                    return None;
+                }
+                task.ended = true;
+                let tool_use_id = task.tool_use_id.clone().or(tool_use_id);
+                let command = match &task.command {
+                    c if !c.is_empty() => c.clone(),
+                    _ => command_of(&tool_use_id, &self.commands).unwrap_or_default(),
+                };
+                let summary = str_at("summary");
+                let text = if summary.trim().is_empty() {
+                    format!("Background command {status}")
+                } else {
+                    summary.clone()
+                };
+                let (text, _) = truncate(&text, RESULT_MAX);
+                Some(ChatEntryKind::TaskEnd {
+                    task_id: id,
+                    tool_use_id,
+                    command,
+                    exit_code: summary_exit_code(&summary),
+                    status,
+                    text,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 fn truncate(text: &str, max: usize) -> (String, bool) {
@@ -2792,6 +2934,7 @@ impl StreamParser {
                     self.model = Some(m);
                 }
             }
+            Some("system") => out.extend(self.task_event(&event)),
             Some("assistant") => {
                 let usage = &event["message"]["usage"];
                 if usage.is_object() {
@@ -2816,6 +2959,12 @@ impl StreamParser {
                             let id = str_at(item, "id").unwrap_or_default();
                             let name = str_at(item, "name").unwrap_or_else(|| "tool".into());
                             self.tools.insert(id.clone(), name.clone());
+                            if name == "Bash"
+                                && let Some(command) =
+                                    item["input"].get("command").and_then(Value::as_str)
+                            {
+                                self.commands.insert(id.clone(), command.to_owned());
+                            }
                             let lane_key = match name.strip_prefix("mcp__pons__") {
                                 Some("pons_lane_new") => Some("name"),
                                 Some("pons_agent_start") => Some("lane"),
@@ -2863,6 +3012,15 @@ impl StreamParser {
                         Value::Null => String::new(),
                         other => other.to_string(),
                     };
+                    if !is_error && let Some(task) = backgrounded_task(&text) {
+                        let command = self.commands.get(&id).cloned().unwrap_or_default();
+                        let entry = self.tasks.entry(task).or_default();
+                        entry.backgrounded = true;
+                        entry.tool_use_id.get_or_insert_with(|| id.clone());
+                        if entry.command.is_empty() || !command.is_empty() {
+                            entry.command = command;
+                        }
+                    }
                     let (text, truncated) = truncate(&text, RESULT_MAX);
                     out.push(ChatEntryKind::ToolResult {
                         name: self.tools.get(&id).cloned(),
@@ -2926,6 +3084,7 @@ pub fn render_entry(entry: &ChatEntry) -> String {
             }
         }
         ChatEntryKind::Stderr { text } => format!("  stderr: {text}"),
+        ChatEntryKind::TaskEnd { text, .. } => format!("  {text}"),
         ChatEntryKind::TurnEnd {
             exit_code,
             stopped,

@@ -1852,7 +1852,8 @@ enum ChatCommand {
     /// archived). `pons chat end` settles lanes and writes a summary first.
     Reset,
     /// Which Pons events (agent finished, checks failed, lane ready, approval
-    /// needed, landed, queue failed) wake the chat. No flags: show them.
+    /// needed, landed, queue failed) wake the chat, and the failure alerts it
+    /// gets as a watcher (#244). No flags: show them.
     Events {
         /// Turn events on for this repo's chat (the master switch).
         #[arg(long, conflicts_with = "off")]
@@ -1866,6 +1867,22 @@ enum ChatCommand {
         /// Switch a kind off (repeatable; `all` for every kind).
         #[arg(long, value_name = "KIND")]
         disable: Vec<String>,
+        /// Failure alerts: a command failing inside a watched chat's running
+        /// turn (the general chat's watched projects, this chat's agents).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        failures: Option<bool>,
+        /// At most one failure alert to this chat per this many seconds,
+        /// whichever chat it watches failed (default 300); risky commands
+        /// always alert.
+        #[arg(long, value_name = "SECS")]
+        failure_every: Option<u64>,
+        /// Add a risky command pattern (repeatable): words in order, a
+        /// trailing * for a prefix, e.g. "deploy*" or "terraform apply".
+        #[arg(long, value_name = "PATTERN")]
+        risky_add: Vec<String>,
+        /// Take a risky command pattern out (repeatable).
+        #[arg(long, value_name = "PATTERN")]
+        risky_remove: Vec<String>,
     },
     /// End the session: a final turn lands what's ready, removes empty lanes,
     /// leaves handoff notes and writes a summary; then the transcript is
@@ -7785,6 +7802,15 @@ fn preview_state(p: &pons_api::Preview) -> String {
     }
 }
 
+/// `on`/`off` (or `true`/`false`) for a switch flag.
+fn parse_on_off(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => Ok(true),
+        "off" | "false" | "no" => Ok(false),
+        other => Err(format!("{other:?}: use on or off")),
+    }
+}
+
 async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<()> {
     match command {
         ChatCommand::Send {
@@ -7984,6 +8010,10 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             off,
             enable,
             disable,
+            failures,
+            failure_every,
+            risky_add,
+            risky_remove,
         } => {
             let on = match (on, off) {
                 (true, _) => Some(true),
@@ -7996,6 +8026,10 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     on,
                     enable,
                     disable,
+                    failures,
+                    failure_every_secs: failure_every,
+                    risky_add,
+                    risky_remove,
                 },
             )
             .await?;
@@ -8015,6 +8049,17 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                         k.kind.as_str(),
                         k.description
                     ));
+                }
+                let f = &settings.failures;
+                if f.enabled {
+                    text.push_str(&format!(
+                        "\nFailure alerts are on: at most one every {}s (all watched chats together), \
+risky commands always ({}).",
+                        f.every_secs,
+                        f.risky.join(", ")
+                    ));
+                } else {
+                    text.push_str("\nFailure alerts are off.");
                 }
                 text
             })

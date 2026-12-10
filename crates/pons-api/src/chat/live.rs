@@ -89,6 +89,9 @@ pub struct BackgroundTask {
     /// What it runs, as Claude Code describes it.
     #[serde(default)]
     pub description: String,
+    /// The shell command, when Pons saw the call that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// Claude Code's task type (`local_bash`, `local_agent`, ...).
     #[serde(default)]
     pub task_type: String,
@@ -194,9 +197,9 @@ fn silence(d: Duration) -> String {
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
-/// Track background tasks from a `system` stream line. Returns whether the
-/// set changed.
-fn track_tasks(p: &mut LiveProcess, event: &Value) -> bool {
+/// Track background tasks from a `system` stream line (`parser` has seen
+/// it already, so it knows the commands). Returns whether the set changed.
+fn track_tasks(p: &mut LiveProcess, event: &Value, parser: &StreamParser) -> bool {
     if event.get("type").and_then(Value::as_str) != Some("system") {
         return false;
     }
@@ -220,9 +223,15 @@ fn track_tasks(p: &mut LiveProcess, event: &Value) -> bool {
                         .iter()
                         .find(|b| b.id == id)
                         .map_or(now, |b| b.started_at);
+                    let command = before
+                        .iter()
+                        .find(|b| b.id == id)
+                        .and_then(|b| b.command.clone())
+                        .or_else(|| parser.task_command(&id));
                     Some(BackgroundTask {
                         description: text(t, "description"),
                         task_type: text(t, "task_type"),
+                        command,
                         started_at,
                         id,
                     })
@@ -234,6 +243,7 @@ fn track_tasks(p: &mut LiveProcess, event: &Value) -> bool {
                 p.tasks.push(BackgroundTask {
                     description: text(event, "description"),
                     task_type: text(event, "task_type"),
+                    command: parser.task_command(&id),
                     started_at: now_ms(),
                     id,
                 });
@@ -253,6 +263,18 @@ fn track_tasks(p: &mut LiveProcess, event: &Value) -> bool {
         _ => return false,
     }
     p.tasks != before
+}
+
+/// Give background tasks the shell command that started them once the
+/// parser knows it (a result saying the command went to the background can
+/// come after the task did). Returns whether any changed.
+fn fill_commands(p: &mut LiveProcess, parser: &StreamParser) -> bool {
+    let mut changed = false;
+    for task in p.tasks.iter_mut().filter(|t| t.command.is_none()) {
+        task.command = parser.task_command(&task.id);
+        changed |= task.command.is_some();
+    }
+    changed
 }
 
 fn started_in_ask() -> ApprovalMode {
@@ -902,10 +924,25 @@ fn line_in(
     if replaying {
         return Ok(false);
     }
+    // Claude Code started a turn by itself (L136 part 2b; a background
+    // command ended while no turn ran, #247): the model speaks with no
+    // batch taken in. Record it as a turn, so its entries carry a turn
+    // number, its `result` ends it and its cost is counted.
+    let wakes = live_turn.is_none()
+        && kind == Some("assistant")
+        && event
+            .as_ref()
+            .is_some_and(|e| e.get("parent_tool_use_id").is_none_or(Value::is_null));
+    let woke = wakes.then(|| self_started(chat, t, line, no)).flatten();
+    let live_turn = woke.clone().or(live_turn);
+    let woke = woke.is_some();
     // Background tasks coming and going change the status, not the idle
     // timer: a finished task doesn't keep the process up longer.
     let tasks_changed = match (&event, chat.state.live.as_mut().filter(|p| p.n == t.n)) {
-        (Some(event), Some(p)) => track_tasks(p, event),
+        (Some(event), Some(p)) => {
+            let changed = track_tasks(p, event, &t.parser);
+            fill_commands(p, &t.parser) || changed
+        }
         _ => false,
     };
     // The running turn's step ended (L103): messages held for it go now,
@@ -921,7 +958,57 @@ fn line_in(
     for k in kinds {
         chat.push(turn, Some(no), k);
     }
-    Ok(tasks_changed || released)
+    Ok(tasks_changed || released || woke)
+}
+
+/// The `task` of a turn Claude Code started by itself (for the cost record).
+pub(crate) const WAKE_TASK: &str = "Claude Code started a turn by itself (a background task ended)";
+
+/// Start a turn Claude Code began by itself at log line `no` (no messages
+/// taken in). `None` when the process isn't the chat's anymore, or hasn't
+/// taken in a message yet: only a working live process (it echoes what it
+/// takes in, before answering) starts turns by itself, and only after a
+/// turn of its own started a background command.
+fn self_started(chat: &mut Chat, t: &mut Tail, line: &str, no: u64) -> Option<RunningTurn> {
+    let p = chat
+        .state
+        .live
+        .as_ref()
+        .filter(|p| p.n == t.n && p.consumed)?
+        .clone();
+    chat.state.turns += 1;
+    let n = chat.state.turns;
+    let resumed = p.resumed || p.turns > 0;
+    let turn = RunningTurn {
+        turn: n,
+        pid: p.pid,
+        started_at: now_ms(),
+        messages: Vec::new(),
+        session_id: p.session_id.clone(),
+        resumed,
+        model: p.model.clone(),
+        effort: p.effort.clone(),
+        stop_requested: false,
+        spawn_error: None,
+        task: WAKE_TASK.to_owned(),
+        live: Some(p.n),
+        first_line: no,
+        stop_at: None,
+        sandboxed: false,
+    };
+    chat.push(
+        Some(n),
+        Some(no),
+        ChatEntryKind::TurnStart {
+            messages: Vec::new(),
+            session_id: p.session_id.clone(),
+            resumed,
+            model: p.model.clone(),
+        },
+    );
+    chat.state.running = Some(turn.clone());
+    t.turn_raw = format!("{line}\n");
+    Some(turn)
 }
 
 /// Whether a stream entry marks the end of one of the turn's steps: the
@@ -1984,29 +2071,178 @@ mod tests {
         // Shapes from a real `claude -p --output-format stream-json` log.
         let mut p = process();
         let started = serde_json::json!({"type":"system","subtype":"task_started","task_id":"b1","run_id":"r","tool_use_id":"t","description":"Restart Metro","is_backgrounded":true,"task_type":"local_bash"});
-        assert!(track_tasks(&mut p, &started));
-        assert!(!track_tasks(&mut p, &started), "seen already");
+        assert!(track_tasks(&mut p, &started, &StreamParser::default()));
+        assert!(
+            !track_tasks(&mut p, &started, &StreamParser::default()),
+            "seen already"
+        );
         let changed = serde_json::json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r","task_type":"local_bash","description":"Restart Metro"},{"task_id":"b2","task_type":"local_bash","description":"Watch tests"}]});
         let first_seen = p.tasks[0].started_at;
-        assert!(track_tasks(&mut p, &changed));
+        assert!(track_tasks(&mut p, &changed, &StreamParser::default()));
         assert_eq!(p.tasks.len(), 2);
         assert_eq!(
             p.tasks[0].started_at, first_seen,
             "keeps when it was first seen"
         );
         let running = serde_json::json!({"type":"system","subtype":"task_updated","task_id":"b2","patch":{"status":"running"}});
-        assert!(!track_tasks(&mut p, &running));
+        assert!(!track_tasks(&mut p, &running, &StreamParser::default()));
         let killed = serde_json::json!({"type":"system","subtype":"task_updated","task_id":"b2","patch":{"status":"killed","end_time":1}});
-        assert!(track_tasks(&mut p, &killed));
+        assert!(track_tasks(&mut p, &killed, &StreamParser::default()));
         let stopped = serde_json::json!({"type":"system","subtype":"task_notification","task_id":"b1","status":"stopped","summary":"Restart Metro"});
-        assert!(track_tasks(&mut p, &stopped));
+        assert!(track_tasks(&mut p, &stopped, &StreamParser::default()));
         assert!(p.tasks.is_empty());
         let foreground = serde_json::json!({"type":"system","subtype":"task_started","task_id":"a1","is_backgrounded":false});
-        assert!(!track_tasks(&mut p, &foreground));
+        assert!(!track_tasks(&mut p, &foreground, &StreamParser::default()));
         assert!(!track_tasks(
             &mut p,
-            &serde_json::json!({"type":"assistant","task_id":"x"})
+            &serde_json::json!({"type":"assistant","task_id":"x"}),
+            &StreamParser::default()
         ));
+    }
+
+    /// L136 part 2b: a background command ends while no turn runs and
+    /// Claude Code starts a turn by itself. The task's end is recorded (with
+    /// its command), the self-started turn gets a number, a start, an end
+    /// and its own cost, and the status lists the background task with its
+    /// command while it runs.
+    #[test]
+    fn a_turn_claude_code_starts_by_itself_is_recorded() {
+        let root = super::super::tests::temp_home().join("self-started-turn");
+        let dir = chat_dir(&root);
+        update(&root, |chat| {
+            chat.state.turns = 1;
+            chat.state.running = Some(live_turn());
+            chat.state.live = Some(LiveProcess {
+                consumed: true,
+                ..process()
+            });
+            Ok(())
+        })
+        .unwrap();
+        let mut t = Tail::new(1);
+        let mut feed = |line: Value| {
+            let no = t.line_no;
+            t.line_no += 1;
+            update(&root, |chat| {
+                line_in(chat, &mut t, &line.to_string(), no, false)
+            })
+            .unwrap();
+        };
+        feed(
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"./deploy.sh prod","run_in_background":true}}]}}),
+        );
+        feed(
+            json!({"type":"system","subtype":"task_started","task_id":"bgx","tool_use_id":"c1","description":"Deploy","is_backgrounded":true,"task_type":"local_bash"}),
+        );
+        let tasks = super::super::status(&root).background_tasks;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].command.as_deref(), Some("./deploy.sh prod"));
+        assert_eq!(tasks[0].description, "Deploy");
+        feed(
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"Command running in background with ID: bgx. Output is being written to: /tmp/bgx.output"}]}}),
+        );
+        feed(json!({"type":"result","subtype":"success","total_cost_usd":1.0,"result":"started"}));
+        assert!(read_state(&dir, &root).running.is_none());
+
+        // Idle: the task fails, then Claude Code wakes itself.
+        feed(
+            json!({"type":"system","subtype":"task_updated","task_id":"bgx","patch":{"status":"failed","end_time":1}}),
+        );
+        feed(
+            json!({"type":"system","subtype":"task_notification","task_id":"bgx","tool_use_id":"c1","status":"failed","summary":"Background command \"Deploy\" failed with exit code 3"}),
+        );
+        feed(json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
+        feed(json!({"type":"system","subtype":"init","session_id":"s"}));
+        assert!(
+            read_state(&dir, &root).running.is_none(),
+            "init alone isn't a turn"
+        );
+        assert!(super::super::status(&root).background_tasks.is_empty());
+        feed(
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"The deploy failed."}]}}),
+        );
+        let state = read_state(&dir, &root);
+        let running = state.running.as_ref().expect("a self-started turn");
+        assert_eq!((running.turn, running.task.as_str()), (2, WAKE_TASK));
+        assert!(running.messages.is_empty());
+        feed(
+            json!({"type":"result","subtype":"success","total_cost_usd":1.5,"result":"The deploy failed."}),
+        );
+        let state = read_state(&dir, &root);
+        assert!(state.running.is_none());
+        assert_eq!(state.live.as_ref().unwrap().turns, 2);
+
+        let entries = super::super::read_entries(&dir);
+        let task_end = entries
+            .iter()
+            .find(|e| matches!(e.entry, ChatEntryKind::TaskEnd { .. }))
+            .expect("the task's end");
+        assert_eq!(task_end.turn, None, "it ended while no turn ran");
+        let ChatEntryKind::TaskEnd {
+            command,
+            status,
+            exit_code,
+            ..
+        } = &task_end.entry
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (command.as_str(), status.as_str(), *exit_code),
+            ("./deploy.sh prod", "failed", Some(3))
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| matches!(e.entry, ChatEntryKind::TaskEnd { .. }))
+                .count(),
+            1
+        );
+        let turn2: Vec<&ChatEntryKind> = entries
+            .iter()
+            .filter(|e| e.turn == Some(2))
+            .map(|e| &e.entry)
+            .collect();
+        assert!(
+            matches!(turn2.first(), Some(ChatEntryKind::TurnStart { messages, .. }) if messages.is_empty()),
+            "{turn2:?}"
+        );
+        assert!(
+            turn2
+                .iter()
+                .any(|e| matches!(e, ChatEntryKind::Assistant { .. }))
+        );
+        let Some(ChatEntryKind::TurnEnd { usage, error, .. }) = turn2.last() else {
+            panic!("the turn ends: {turn2:?}");
+        };
+        assert_eq!(*error, None);
+        assert_eq!(usage.cost_usd, Some(0.5), "its own cost, not the process's");
+        let records = std::fs::read_to_string(dir.join("turns.jsonl")).unwrap();
+        let last: Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
+        assert_eq!(last["task"], WAKE_TASK);
+    }
+
+    /// A process that never took a message in (one that can't do live
+    /// turns prints its answer without echoing the batch) doesn't start
+    /// turns by itself; the fallback handles it.
+    #[test]
+    fn only_a_working_live_process_starts_turns_by_itself() {
+        let root = super::super::tests::temp_home().join("no-self-start");
+        let dir = chat_dir(&root);
+        update(&root, |chat| {
+            chat.state.live = Some(process());
+            Ok(())
+        })
+        .unwrap();
+        let mut t = Tail::new(1);
+        let line = json!({"type":"assistant","message":{"content":[{"type":"text","text":"noted"}]},"parent_tool_use_id":null});
+        update(&root, |chat| {
+            line_in(chat, &mut t, &line.to_string(), 0, false)
+        })
+        .unwrap();
+        let state = read_state(&dir, &root);
+        assert!(state.running.is_none());
+        assert_eq!(state.turns, 0);
     }
 
     #[test]
@@ -2016,6 +2252,7 @@ mod tests {
         assert_eq!(tasks_stopped_notice(&p), None, "no tasks: quiet");
         p.tasks.push(BackgroundTask {
             id: "b1".into(),
+            command: None,
             description: "Restart Metro from the main checkout".into(),
             task_type: "local_bash".into(),
             started_at: 0,

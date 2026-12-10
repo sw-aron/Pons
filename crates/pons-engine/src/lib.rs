@@ -70,6 +70,6 @@ pub use repo::{
 };
 pub use save::{LanePush, wip_branch};
 pub use scope::{LaneRules, LaneVersion};
-pub use secrets::{ScanOutcome, SecretFinding, glob_match};
+pub use secrets::{ScanOutcome, SecretFinding, detect as detect_secret, glob_match};
 pub use undo::{Checkpoint, CheckpointList, UndoOutcome};
 pub use unland::UnlandOutcome;

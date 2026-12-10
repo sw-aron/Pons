@@ -352,6 +352,10 @@ async fn pons_events_wake_the_main_chat() {
                 on: None,
                 enable: vec!["all".into()],
                 disable: vec![],
+                failures: None,
+                failure_every_secs: None,
+                risky_add: vec![],
+                risky_remove: vec![],
             },
         )
         .await

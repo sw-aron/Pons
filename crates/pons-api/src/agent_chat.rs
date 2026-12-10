@@ -346,6 +346,122 @@ pub(crate) fn with_entries<T>(
     })
 }
 
+/// Which entries [`new_entries`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Since {
+    /// Every entry of the chat.
+    All,
+    /// Entries after `seq` of the chat created at `chat` (its
+    /// `created_at`). A different chat (a fresh one replaced it, its seqs
+    /// start again) gives every entry of the new one.
+    After { chat: i64, seq: u64 },
+    /// None: only bring the chat up to date and say where it is.
+    Nothing,
+}
+
+/// What [`new_entries`] found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentChatNews {
+    pub entries: Vec<ChatEntry>,
+    /// The chat's identity: its `created_at` (unix ms; 0 without a chat).
+    pub chat: i64,
+    /// The chat's last seq.
+    pub last: u64,
+    /// `Since::After` named another chat, so `entries` are all of this one.
+    pub replaced: bool,
+}
+
+/// Bring a lane's agent chat up to date with its runs' raw logs, as any look
+/// does (without moving its queue along), and return its entries `since`.
+/// For failure alerts (#244), which `ponsd` follows while the agent runs.
+/// Nothing when the lane has no agent chat.
+pub fn new_entries(repo: &str, lane: &str, since: Since) -> Result<AgentChatNews, String> {
+    let dir = dir_for(repo, lane);
+    if read_state(&dir).is_none() {
+        return Ok(AgentChatNews::default());
+    }
+    let (before, fresh, last, chat) = existing(&dir, |c| {
+        let before = c.state.last_seq;
+        ingest(c);
+        Ok((before, c.new.clone(), c.state.last_seq, c.state.created_at))
+    })?;
+    let (since, replaced) = match since {
+        Since::Nothing => {
+            return Ok(AgentChatNews {
+                entries: Vec::new(),
+                chat,
+                last,
+                replaced: false,
+            });
+        }
+        Since::All => (None, false),
+        Since::After { chat: was, seq } if was == chat => (Some(seq), false),
+        Since::After { .. } => (None, true),
+    };
+    let entries = match since {
+        // Only what this look added.
+        Some(since) if since >= before => fresh.into_iter().filter(|e| e.seq > since).collect(),
+        // Someone else's look recorded some of it first.
+        _ => {
+            let mut all = chat::read_entries(&dir);
+            if let Some(since) = since {
+                all.retain(|e| e.seq > since);
+            }
+            all
+        }
+    };
+    Ok(AgentChatNews {
+        entries,
+        chat,
+        last,
+        replaced,
+    })
+}
+
+/// The unread entries of a lane's earlier agent chats, which a fresh one
+/// moved to `history/`: those after `seq` of the chat created at `chat`,
+/// then all of each chat created after it, oldest chat first. Each is
+/// brought up to date with its runs' raw logs first, so a run's final turn
+/// still unread when the next fresh start moved its chat aside is there.
+/// For failure alerts (#244).
+pub fn replaced_entries(repo: &str, lane: &str, chat: i64, seq: u64) -> Vec<ChatEntry> {
+    let Some(name) = dir_for(repo, lane)
+        .file_name()
+        .map(|n| format!("{}.", n.to_string_lossy()))
+    else {
+        return Vec::new();
+    };
+    let Ok(dirs) = std::fs::read_dir(chats_dir().join("history")) else {
+        return Vec::new();
+    };
+    let mut chats: Vec<(i64, PathBuf)> = dirs
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&name))
+        .map(|e| e.path())
+        .filter_map(|p| read_state(&p).map(|s| (s, p)))
+        .filter(|(s, _)| s.repo == repo && s.lane == lane && s.created_at >= chat)
+        .map(|(s, p)| (s.created_at, p))
+        .collect();
+    chats.sort();
+    let mut out = Vec::new();
+    for (created, dir) in chats {
+        if existing(&dir, |c| {
+            ingest(c);
+            Ok(())
+        })
+        .is_err()
+        {
+            continue;
+        }
+        let mut entries = chat::read_entries(&dir);
+        if created == chat {
+            entries.retain(|e| e.seq > seq);
+        }
+        out.extend(entries);
+    }
+    out
+}
+
 /// Whether `lane` has an agent chat.
 pub(crate) fn has_chat(root: &Path, lane: &str) -> bool {
     read_state(&agent_chat_dir(root, lane)).is_some()
@@ -622,6 +738,21 @@ fn redact(injected: &Injection, kind: ChatEntryKind) -> ChatEntryKind {
             is_error,
             text: injected.redact(&text),
             truncated,
+        },
+        ChatEntryKind::TaskEnd {
+            task_id,
+            tool_use_id,
+            command,
+            status,
+            exit_code,
+            text,
+        } => ChatEntryKind::TaskEnd {
+            task_id,
+            tool_use_id,
+            command: injected.redact(&command),
+            status,
+            exit_code,
+            text: injected.redact(&text),
         },
         other => other,
     }

@@ -582,7 +582,9 @@ pub enum Request {
     ChatReset,
     /// Which Pons events wake the main chat (see `chat::events`): with no
     /// fields, the settings; `on` sets the master switch, `enable` and
-    /// `disable` switch notification kinds (`all` for every kind).
+    /// `disable` switch notification kinds (`all` for every kind). The
+    /// `failure*` and `risky_*` fields change the failure alerts this chat
+    /// gets as a watcher (#244, see `chat::failures`).
     ChatEvents {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
@@ -590,6 +592,18 @@ pub enum Request {
         enable: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         disable: Vec<String>,
+        /// The failure alerts' switch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failures: Option<bool>,
+        /// At most one failure alert per source chat per this many seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_every_secs: Option<u64>,
+        /// Risky command patterns to add (their failures always alert).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        risky_add: Vec<String>,
+        /// Risky command patterns to take out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        risky_remove: Vec<String>,
     },
     /// End the main chat's session: a settle turn lands what's ready, removes
     /// empty lanes, leaves handoff notes and writes a session summary; then
@@ -1088,11 +1102,21 @@ pub fn execute_chat(
             on,
             enable,
             disable,
+            failures,
+            failure_every_secs,
+            risky_add,
+            risky_remove,
         } => {
-            if on.is_none() && enable.is_empty() && disable.is_empty() {
+            let failures = chat::failures::FailureChange {
+                on: failures,
+                every_secs: failure_every_secs,
+                risky_add,
+                risky_remove,
+            };
+            if on.is_none() && enable.is_empty() && disable.is_empty() && failures.is_empty() {
                 json(&chat::events::settings(root))
             } else {
-                json(&chat::events::set(root, on, &enable, &disable)?)
+                json(&chat::events::set(root, on, &enable, &disable, &failures)?)
             }
         }
         Request::ChatEnd => {
@@ -1291,9 +1315,19 @@ impl Request {
             on,
             enable,
             disable,
+            failures,
+            failure_every_secs,
+            risky_add,
+            risky_remove,
         } = self
         {
-            return on.is_some() || !enable.is_empty() || !disable.is_empty();
+            return on.is_some()
+                || !enable.is_empty()
+                || !disable.is_empty()
+                || failures.is_some()
+                || failure_every_secs.is_some()
+                || !risky_add.is_empty()
+                || !risky_remove.is_empty();
         }
         !matches!(
             self,
