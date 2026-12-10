@@ -521,7 +521,7 @@ impl Credentials {
 
     /// `git` with this account's credentials; add the subcommand after.
     pub fn git_command(&self) -> Command {
-        let mut cmd = Command::new("git");
+        let mut cmd = pons_platform::git::command();
         cmd.args(self.git_config_args());
         cmd.envs(self.git_env());
         cmd
@@ -556,7 +556,7 @@ impl Credentials {
 pub fn git_command(creds: Option<&Credentials>) -> Command {
     match creds {
         Some(c) => c.git_command(),
-        None => Command::new("git"),
+        None => pons_platform::git::command(),
     }
 }
 

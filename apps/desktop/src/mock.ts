@@ -5,7 +5,7 @@ import type { AgentSetup } from "./generalSetupRules";
 import type {
   PairedDevice,
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  AgentOptions, AgentSettings, ApprovalMode, Decision, GitAccount, GithubApp, GithubAppStatus, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, RunTotals, SecretInfo, TailscaleState, TaskView, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, ApprovalMode, Decision, GitAccount, GithubApp, GithubAppStatus, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, RunTotals, SecretInfo, SecretRequest, TailscaleState, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -996,7 +996,8 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       for (const i of issues) if (i.pending_sync) { i.pending_sync = false; i.number = 60; i.key = "#60"; i.url = "https://github.com/you/demo/issues/60"; }
       return { github_repo: "you/demo", pulled_new: 0, pulled_updated: 1, created: [{ id: 5, number: 60, url: "https://github.com/you/demo/issues/60" }], pushed_updated: 0, pushed_comments: 1, errors: [], cursor: null };
     case "agent_start":
-      return { ...agents[0], lane: args.lane, task: args.task, agent: args.agent ?? "claude", effort: args.effort ?? null, running: true };
+      return { ...agents[0], lane: args.lane, task: args.task, agent: args.agent ?? "claude", effort: args.effort ?? null, running: true,
+        sandboxed: mockAgentSettings.sandbox && !args.withoutSandbox, without_sandbox: !!(mockAgentSettings.sandbox && args.withoutSandbox) };
     case "secret_list":
       return secrets.map((s) => ({ ...s, in_scope: args.repo ? s.global || (s.repos ?? []).includes(String(args.repo)) : null }));
     case "secret_set": {
@@ -1188,6 +1189,7 @@ let mockAgentSettings: AgentSettings = {
   soft_cap: 0,
   soft_cap_mode: "warn",
   approval_mode: "auto",
+  sandbox: false,
   orchestrator: { subscription: "claude", model: "claude-opus-5-5", effort: "medium" },
   subscriptions: {
     claude: { enabled: true, roles: ["orchestrator", "coordinator", "worker"], models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], default_model: null, default_effort: null, max_concurrent: 0 },
@@ -1206,6 +1208,7 @@ const mockAgentOptions: Omit<AgentOptions, "settings"> = {
   efforts: ["low", "medium", "high", "xhigh", "max"],
   roles: ["orchestrator", "coordinator", "worker"],
   effort_flags: ["claude: --effort <level>", "codex: -c model_reasoning_effort=\"<level>\""],
+  sandbox_supported: true,
 };
 
 // The general chat's setup page (L118): ?agents=none | signedout | codex
@@ -1426,6 +1429,21 @@ const decisionMock: Record<string, Decision[]> = {
     },
   ],
 };
+// Secret requests (L120): names and reasons only; the mock never keeps a value.
+const secretMock: Record<string, SecretRequest[]> = {
+  [REPO]: [
+    {
+      id: 1, name: "STRIPE_TEST_KEY", reason: "Run the payment tests against Stripe's test mode", repo: REPO, scope: "chat",
+      status: "open", asked_by: "agent:main-chat@claude-opus-5-5", created_at: Date.now() - 600_000,
+      expires_at: Date.now() + 86_400_000,
+    },
+  ],
+};
+function secretOf(repo: string, id: unknown): SecretRequest {
+  const r = Object.values(secretMock).flat().find((x) => x.id === id && (x.repo === repo || repo === REPO));
+  if (!r) throw `no secret request #${String(id)} in this chat`;
+  return r;
+}
 const chatMock = {
   entries: [] as MockChatEntry[],
   /** The live process's background tasks (#163). */
@@ -1452,6 +1470,7 @@ function chatPush(entry: Record<string, unknown>, ts = Date.now()) {
 function chatStatusMock(repo: string) {
   return {
     decisions: (decisionMock[repo] ?? []).filter((d) => d.state === "open").map((d) => ({ ...d })),
+    secret_requests: (secretMock[repo] ?? []).filter((r) => !r.lane).map((r) => ({ ...r })),
     repo: REPO,
     running: !!chatMock.running,
     turn: chatMock.running?.turn ?? null,
@@ -1574,6 +1593,9 @@ function sampleTurn(turn: number, messages: number[], t0: number, slug: string, 
     text: "Start Metro from the repo root, then open the app on your phone:\n\n```sh\nnpx expo start --dev-client\n```\n\nWait for `Logs for your project will appear below.` before opening the app.",
   }, t1 + 64_000);
   chatPush({ kind: "turn_end", turn: 2, exit_code: 0, stopped: false, error: null, duration_ms: 4000, usage: { input_tokens: 12, output_tokens: 120, cache_read_tokens: 40_000, cache_write_tokens: 0, cost_usd: 0.02, num_turns: 1 }, model: "claude-opus-5-5", result: null }, t1 + 65_000);
+  // The chat asked for a secret (L120): a card with a masked field.
+  const sr = secretMock[REPO][0];
+  chatPush({ kind: "secret_request", id: sr.id, name: sr.name, reason: sr.reason, scope: sr.scope, asked_by: sr.asked_by }, t1 + 66_000);
   // ?question shows a pending AskUserQuestion card (#157).
   if (typeof location !== "undefined" && new URLSearchParams(location.search).has("question")) {
     const q = mockQuestion;
@@ -1644,6 +1666,30 @@ async function mockChat(method: string, p: Record<string, unknown>, repo: string
     case "chat_decisions":
       return (decisionMock[repo] ?? []).filter((d) => p.all || d.state === "open").map((d) => ({ ...d }));
     case "chat_decision_answer":
+    case "chat_secret_fill": {
+      const r = secretOf(repo, p.id);
+      if (r.status !== "open") throw `secret request #${r.id} is already ${r.status}`;
+      const value = String(p.value ?? "").replace(/[\r\n]+$/, "");
+      if (new TextEncoder().encode(value).length < 8) throw "the value is shorter than 8 characters";
+      const lasts = (p.lasts as SecretRequest["lasts"]) ?? "day";
+      const now = Date.now();
+      Object.assign(r, {
+        status: "saved", scope: (p.scope as SecretRequest["scope"]) ?? r.scope, lasts, closed_at: now, closed_by: "human:you",
+        expires_at: lasts === "until_deleted" ? null : now + (lasts === "hour" ? 3_600_000 : 86_400_000),
+      });
+      return { request: { ...r } };
+    }
+    case "chat_secret_decline": {
+      const r = secretOf(repo, p.id);
+      if (r.status !== "open") throw `secret request #${r.id} is already ${r.status}`;
+      Object.assign(r, { status: "declined", closed_at: Date.now(), closed_by: "human:you" });
+      return { request: { ...r } };
+    }
+    case "chat_secret_delete": {
+      const r = secretOf(repo, p.id);
+      if (r.status === "saved") Object.assign(r, { status: "gone", gone_reason: "deleted", gone_at: Date.now(), closed_by: "human:you" });
+      return { request: { ...r } };
+    }
     case "chat_decision_dismiss": {
       const d = decisionMock[repo]?.find((x) => x.id === p.id);
       if (!d) throw `no decision ${String(p.id)} in this chat`;

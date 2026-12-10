@@ -95,7 +95,7 @@ when it isn't running (`PONS_DAEMON=auto|require|off`).
 ### Monorepo layout
 
 ```
-crates/pons-platform what differs between operating systems (see "Windows")
+crates/pons-platform what differs between operating systems (see "Windows"); the sandbox
 crates/pons-core     domain types, repo config, SQLite metadata store
 crates/pons-engine   repos, lanes, snapshots, landing (jj-lib + git backend)
 crates/pons-api      the request type shared by CLI, daemon and MCP; the client
@@ -615,11 +615,12 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Take back a queued chat message (#183) | `pons chat unsend <id> [--actor]` | `pons_chat_unsend` (`id`, `actor`) |
 | Read back a chat message's stored attachment (#199) | `pons chat attachment <message> [index] [--full] [--max N] [--out <file>]` | `pons_chat_attachment` (`message`, `index`, `full`, `max`) |
 | The general chat, not tied to a repo (L112) | `pons chat --general <subcommand>` | every `pons_chat_*` tool with `repo: "@general"` |
-| Every repo chat's state, agents and the watches (L112) | `pons general status` | `pons_general_status` |
+| Every repo chat's state, agents and the watches (L112); on General's computer, the owner's other computers' projects too (L117) | `pons general status` | `pons_general_status` (ponsd's `general_machines` adds `machines`) |
 | The general chat's watches | `pons general watches` | `pons_general_watches` |
 | Watch projects (their events go to the general chat) | `pons general watch <repo>… -m <instructions>` | `pons_general_watch` (`repos`, `instructions`) |
 | Stop watching | `pons general unwatch [<repo>…] [--id N] [--all]` | `pons_general_unwatch` (`id`, `repos`, `all`) |
 | Message a repo's main chat as the general chat | `pons general send <repo> <message> [--actor]` | `pons_general_send` (`repo`, `message`) |
+| Read a chat on another of the owner's computers, as the general chat (L117) | none (General's tool) | `pons_chat_log`, `pons_chat_status` with a project reference as `repo` (ponsd's `general_remote`) |
 | Decisions waiting for the owner (L116) | `pons chat decisions [--all]` | `pons_decisions` (`all`) |
 | Answer or dismiss one (a person only) | `pons chat decision answer <id> <option>\|-m <text>`, `pons chat decision dismiss <id>` | `pons_decision_answer` (`id`, `option` or `text`), `pons_decision_dismiss` (`id`) |
 | Record, withdraw, mark as answered in the chat | `pons chat decision add <question> -o <label[=description]>… [--recommend --reason --context]`, `withdraw <id>… [--reason]`, `mark <id> <answer> [--message <seq>]` | `pons_decision_add` (`decisions`), `pons_decision_withdraw` (`ids`, `reason`), `pons_decision_mark` (`id`, `answer`, `message`) |
@@ -635,7 +636,11 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Grant / revoke a secret | `pons secret grant <NAME> --to <selector>`, `pons secret revoke <NAME> --from <selector>` | `pons_secret_grant` (`confirm_human`), `pons_secret_revoke` |
 | Rotate a secret | `pons secret rotate <NAME> [--from-env VAR]` | `pons_secret_rotate` |
 | Import a `.env` | `pons secret import-env <path> [--repo\|--global] [--replace]` | `pons_secret_import_env` |
-| Run with secrets | `pons secret run [--lane L] -- <cmd...>` | `pons_secret_run` (output redacted) |
+| Run with secrets | `pons secret run [--lane L] [--secret NAME]... [--timeout SECS] -- <cmd...>` | `pons_secret_run` (`secrets`; output redacted) |
+| Ask the owner for a secret (a card in the chat, L120) | `pons secret ask <NAME> --reason <why> [--scope chat\|lane\|project] [--lane L]` | `pons_secret_ask` |
+| List a chat's secret requests (never values) | `pons secret requests [--lane L] [--all]` | `pons_secret_requests` |
+| Fill / decline a secret request (owner only) | `pons secret fill <id> [--scope] [--expires once\|1h\|24h\|until-deleted] [--from-env VAR]` (value on stdin), `pons secret decline <id>` | `pons_secret_fill` (`from_env`; `value` only with `allow_inline`), `pons_secret_decline` |
+| Delete a saved secret from a request | `pons secret delete <id>` | `pons_secret_delete` |
 | Git accounts (never tokens) | `pons account list`, `pons account show` (this repo's) | `pons_account_list`, `pons_account_show` |
 | Add a git account | `pons account add [<id>] [--name] [--email] [--login] [--host] [--ssh-key] [--label] [--token-stdin\|--token-env VAR]`, `pons account import-gh [<user>] [--list]`, `pons account login [--client-id [--save-client-id]]` | `pons_account_add` (`token_from_env` only), `pons_account_import_gh`, `pons_account_gh_logins`, `pons_account_login_start` + `pons_account_login_poll` |
 | Remove / default git account | `pons account rm <id>`, `pons account default [<id>\|--clear]` | `pons_account_remove`, `pons_account_default` |
@@ -1029,12 +1034,21 @@ pretend to stop the host's own user. Managing permissions (`pons remote
 user ...`, `pons remote can`) is host-only, like tokens, and secrets
 management isn't exposed over remote at all.
 
-**Actors.** Over remote, human actions are recorded as the principal, not
-what the client sends: an approval's actor is always `human:<principal>`
+**Actors.** Over remote, a person is the principal, not whoever the client
+names: every request that records who acts (an approval's or a lane's or a
+note's `actor`, an issue's or comment's `author`, the `by` or `from` of chat
+messages, approval and decision answers, `!` commands, the approval mode,
+watches, queued exits, and the `/v1/op` tasks' `actor` and `agent_send`'s
+`from`) records `human:<principal>` when the client names a person or no one
 (`human:phone`, or `human:alice@example.com`; human actor names may contain
-`@` since humans have no model), and a lane's `actor`, an issue's or
-comment's `author` and a note's `actor` become `human:<principal>` unless the
-client names an `agent:` actor.
+`@` since humans have no model). A client that names an `agent:` actor keeps
+it, from any token, a peer machine's included (L117): an agent is less than
+the person, never more, so what only a person does (approve, answer an
+approval or a decision, run a `!` command, change the approval mode, queue an
+exit, unsend another's message) refuses it there with nothing changed. A
+claim that isn't `kind:name[@model]` is refused. This is one conversion in
+`remote.rs` (`Caller::actor`), so a new request can't turn an agent into the
+owner by being left off a list.
 
 Remote callers can only address repos registered on the host (`pons repos
 list`), not any path.
@@ -1326,7 +1340,8 @@ identifies its agent (as the spec asks, and as `pons agent start` does) can't
 approve as a person. This guards against accidents and well-behaved agents,
 not a hostile process running as the same user. Remote callers have real
 identity: over ponsd's HTTP transport an approval needs the `owner` role
-(see "Remote access") and is recorded as the authenticated principal. For the same
+(see "Remote access") and is recorded as the authenticated principal; a
+remote request that names an agent stays the agent's and is refused. For the same
 reason, an agent can still change its own lane's scope through
 `pons lane scope`; scopes are a guardrail, protected paths are the human gate.
 
@@ -1811,6 +1826,10 @@ each job. There are no fixed tiers; named presets are optional.
   file only: the repo layer is ignored and `set --here` is refused, since a
   repo's file could be written by an agent. Changing it is the owner's
   (below).
+- **Sandbox.** `sandbox` (`true`/`false`, `on`/`off`; default off) runs
+  agents in a sandbox ("Agents run in a sandbox"). Global file only and the
+  owner's, like `approval_mode`: runs and agents can't change it (CLI and
+  MCP), and remotely it's a Settings action (owner).
 - **Presets.** `[presets.<name>]` with optional `subscription`, `model`,
   `effort`, `description`; a start naming a preset gets what it doesn't give
   itself from it.
@@ -1854,8 +1873,190 @@ each job. There are no fixed tiers; named presets are optional.
   (comma-separated), `orchestrator.effort`, `presets.quick.model`,
   `soft_cap`, `max_attempts`; `unset presets.<name>` removes a preset. The merged result is
   validated before anything is written. Remotely, reading needs `read` and
-  changing needs maintainer (the `land` action). Settings › Agents in the app
-  edits the global file as a whole form.
+  changing needs maintainer (the `land` action), but `approval_mode` and
+  `sandbox` need owner. Settings › Agents in the app edits the global file
+  as a whole form.
+
+## Agents run in a sandbox
+
+When the owner turns it on (Settings › Agents › "Run agents in a sandbox",
+or `pons agent config set sandbox on`; off by default), the runs Pons starts
+for agents run in a sandbox, with their Pons tools through a connection of
+their own. It's macOS only: elsewhere the setting can be saved but runs
+aren't sandboxed, and Pons says so.
+
+### When it's on
+
+- **Which runs.** Lane agents, which includes task workers, fixers, queued
+  agents and follow-up messages. Chats, a repo's and the general chat, both
+  the live process and single turns. Checks (`pons test`, `land --test`, the
+  merge queue). A device's checks, when that machine has it on. Previews.
+  `pons ask`'s answers and the agent CLIs' status probes (in a sandbox that
+  can't change any of Pons's places). `pons secret run` started from inside a
+  run. Not: deploys, `!` commands and "Run here" in a chat, which run as the
+  person who asked; Pons's own workers, which start the sandboxed run.
+- **What a run gets.** A lane agent's sandbox is its lane's ("What it allows
+  and denies"); a chat's is its repo's or the general chat's. Checks and
+  previews get their lane's, and checks also their cache. Claude Code gets
+  only the Pons tools through the run's connection (`--strict-mcp-config`).
+  A new session's prompt says, in a few lines, what's different inside.
+- **Codex.** In Ask and Auto, Codex keeps its own sandbox (one doesn't start
+  inside another); in Full access it runs in Pons's, with its Pons tools set
+  by `-c mcp_servers.pons.command=...` and `-c mcp_servers.pons.args=[...]`.
+  Agent checks run by Codex use Codex's own sandbox (`--sandbox
+  workspace-write`).
+- **Before it starts.** Every run checks its sandbox (`Sandbox::check`)
+  before it starts. Every run reads the setting as it starts, on every
+  system, also one that keeps a sandbox of its own (Codex in Ask and Auto,
+  `pons ask` with Codex), saved queue entries and fixers included. If the
+  check fails, or the settings can't be read, the run doesn't start, and the error says so: "agents run in a sandbox here
+  (Settings › Agents), and it couldn't be started, so the run didn't start:
+  ...". When it's off, runs start as before.
+- **It's recorded.** `AgentRun`, `ChatStatus`, a preview, a check outcome and
+  a device job each have `sandboxed` (false when absent). The app shows "in
+  the sandbox" on a lane's agent, its checks and previews, and "Sandboxed" in
+  a chat. A device's checks that didn't run in a sandbox there say so in the
+  outcome's routing.
+- **Without it, once.** The owner may start one lane agent outside the
+  sandbox: "Without the sandbox" in the app's New lane (it asks first; only
+  for a project on this computer), or `pons agent start --without-sandbox`
+  in their own terminal. Refused from a chat or an agent's run (their CLI and
+  their tools, which don't take it), remotely, and for queued agents. Only
+  that start: its follow-up messages, the lane's queued agents and fixers run
+  in the sandbox again. The run has `without_sandbox: true`, and the app
+  shows "outside the sandbox (your choice)".
+- **Changing it.** It applies to runs that start afterwards; a live chat
+  process restarts once it's idle. Running agents carry on as they are. The
+  app asks before turning it on, says what it protects and what it doesn't,
+  and suggests quitting and reopening Pons so it runs as installed.
+  `pons agent config show` has a `sandbox:` line, and `agent_options` says
+  whether this machine supports it (`sandbox_supported`).
+
+### What it allows and denies
+
+`pons_platform::confine` runs a program in macOS's `sandbox-exec`, with
+everything it starts. `pons_api::sandbox::for_run` says what's in a run's
+sandbox:
+
+| | Allowed | Denied |
+| --- | --- | --- |
+| Changing files | The run's lane. A chat's: its repo's lanes; the general chat's: its workspace and every repo's lanes. `~/.pons/handoff`. Everything that isn't listed as denied: temporary folders, languages' caches, the rest of the home folder | The rest of `~/.pons`, other lanes included. Registered repos' main checkouts. `.git`, `.jj` and `.pons` in lanes. Pons.app and its data. `~/Library/LaunchAgents`, shell profiles and `~/.ssh`. The settings of git, cargo, npm, Claude Code and Codex (not their sign-in and conversations). `/opt/homebrew` and `/usr/local`, but for their `var`, and the programs in folders on PATH, with what those run in turn (npm's packages, Rust's toolchains, nvm and the like) and the folders of the tools that links there lead to (pipx's and uv's, a virtual environment). Python's user site (`~/Library/Python`, `~/.local/lib`, `PYTHONUSERBASE`). The `pons` and `ponsd` that are running. The list of where Apple's developer tools are. Anywhere: a file that has several names (hard links) |
+| Reading files | All of it, the keychain as well | |
+| Connecting | The network, local sockets, the run's own connection to Pons | `ponsd`, and other runs' connections |
+| Other programs | Starting them (in the sandbox), and signalling those | Signalling any outside; opening apps and documents; Apple events; launchd; mounting disks; typing into its terminal; setuid programs but `ps` |
+
+- **The closest folder listed decides**, so a lane in `~/.pons` is writable
+  and its `.git` isn't. Links are followed first, and a folder on the way to a
+  protected one can't be moved or replaced. Paths go to the profile as
+  parameters, whatever is in their names. Socket paths get the same file
+  protection, including when stored elsewhere. Missing parents of program
+  folders are protected too. An error inspecting a path refuses the profile.
+  Program names and arguments are separated from the profile's options.
+  Writable roots and links to directory roots stay in place across runs;
+  missing writable roots may be made as directories with existing parents.
+- **Files with several names** can be removed or replaced, but not changed in
+  place, so builds that link files (cargo's) work. macOS itself checks, each
+  time, so it doesn't matter when a file got its names. Sockets with several
+  names can't be connected to.
+- **It starts with its standard streams and nothing else open**, whatever the
+  program that starts it has. They're closed in the new process just before
+  it's the sandboxed program. There are three ways to start one, which all do
+  this: `Sandbox::command`, `Run::Sandboxed` for background commands, and
+  `pons door`; a sandbox's command line isn't given out. A stream that isn't
+  set is `/dev/null`. An input that could be written to isn't accepted (but a
+  terminal), nor is a connection for a stream (but an unnamed pair's). Output
+  may go to a file it couldn't open itself: its log.
+- **Every folder on PATH must be a full path**, or the run doesn't start.
+- **All or nothing.** `Sandbox::check` starts the sandbox once and looks
+  whether what's protected is read-only in it. If macOS doesn't start it, or
+  anything isn't right, the run doesn't start.
+- **What's different inside.** git can read (`status`, `log`, `diff`) but not
+  commit; Pons records edits anyway. Pons's own git commands, outside, run without
+  a repo's hooks or file-system monitor (`pons_platform::git`: `-c
+  core.hooksPath=/dev/null -c core.fsmonitor=false`, and the same through
+  `GIT_CONFIG_*` for jj's git), sandbox or not. The `pons` command doesn't reach `ponsd`;
+  the Pons tools do. Agents don't update themselves, and don't install tools
+  for the whole Mac. A sandbox doesn't start inside another; tools that create
+  their own sandbox may be incompatible. So may tools that change linked files
+  in place, or that mount disk images.
+
+### A run's own connection
+
+A sandboxed run's Pons tools use a connection of its own (`pons_api::door`).
+`ponsd` isn't part of it.
+
+- **Outside**, a wrapper, the hidden `pons door --socket <path> --var
+  KEY=VALUE... --sandbox <JSON> -- <run>`, checks the sandbox, starts the run
+  in it with its own folder, environment, input and output, and listens on
+  `~/.pons/run/<id>.sock`. Its own program can't be changed in that sandbox,
+  wherever it is. For a connection it starts `pons mcp` with the run's
+  identity (the `--var`s: `PONS_ACTOR`, and `PONS_LANE` or `PONS_CHAT`, without
+  which it doesn't start at all) and passes on what each says. Its
+  `--no-sandbox` instead of `--sandbox` is for Pons's tests only: it's
+  refused unless real agents are forbidden (`PONS_TEST_FORBID_REAL_AGENTS`)
+  and the run is a test fake (under the temp folder or
+  `PONS_TEST_AGENT_ROOTS`).
+- **Inside**, the agent's MCP server is `pons mcp --door <path>`, a plain
+  pipe. Who the run is doesn't depend on anything it says, so a person's tools
+  are refused as they are to any run.
+- **It applies the run's approval mode itself**, whatever talks to it: the
+  `pons mcp` it starts (`PONS_DOOR` set) decides each call as the run's
+  permission prompt would, and asks the run's chat when that would ask. In
+  Auto that's Pons's policy; in Full access it doesn't ask, but for what's
+  below and the general chat's message to a project no watch includes, which
+  asks in every mode as its prompt does (L117: the owner's yes is recorded
+  and used up by that one send). A person's Allow on the prompt is for that
+  one call, with that input, for ten minutes. A lane agent changes only its own lane: `pons_note`,
+  `pons_lane_scope`, `pons_sync`, `pons_snapshot`, `pons_undo`, previews and
+  the lane's agents on another lane ask (reading doesn't), in every run, not
+  only sandboxed ones. A run's notes and messages are signed as the run: a
+  person's `actor` is replaced.
+- **Repos.** A sandboxed run can't make, clone, add or remove a repo
+  (`pons_init`, `pons_create`, `pons_clone`, the cloud clones,
+  `pons_repo_add`, `pons_repo_remove`): Pons would do it outside the sandbox.
+  Changing another registered repo asks, in every mode; a path that isn't in a
+  registered repo is refused. Changes to the library, a repo's assets and the
+  agent settings ask too; the approval mode and the sandbox setting are
+  refused, as the tools refuse them in any run.
+- **No new repos while runs are going.** While a sandboxed run's connection
+  is live, or a sandboxed preview runs, Pons doesn't add a repo, from anyone
+  (`pons init`, `repo add`, clones, `create`, a set's new repo): "... can't be
+  added to Pons while runs in the sandbox are going", naming them. A run's
+  sandbox is made when it starts and wouldn't protect the new one. The
+  wrapper records whose run it is next to its lock (`~/.pons/run/<id>.json`).
+- **One connection at a time**; another is closed.
+- **It ends with the run**, and exits as the run did (128 + the signal that
+  ended it). Existing clients get no grace period after the run exits.
+  Told to stop, it waits for the run to. A restart of `ponsd`
+  doesn't matter to it. What a killed wrapper leaves in `~/.pons/run`, the
+  next one removes.
+
+Both commands are Pons's own, so they have no MCP tool.
+
+The service's launchd file says where `ponsd`'s folder and socket are
+(`PONS_HOME`, `PONS_SOCKET`: the usual places). One installed before gets that
+with the next `pons daemon install`.
+
+### Testing it
+
+File and socket denials are exercised on scratch targets, with the same
+operations outside the sandbox to compare; so is ordinary development work
+(git, cargo, npm, HTTPS).
+Where no sandbox starts, the tests say `NOT RUN`; on GitHub that's a failure.
+`apps/cli/tests/sandbox_runs.rs` runs `pons` with the setting on and off
+against a fake agent in a scratch home: a lane agent changes its lane and
+leaves a note through its connection, but can't change the main checkout,
+Pons's state, a shell profile or reach `ponsd`; a chat, checks and a preview
+run sandboxed; a run whose sandbox can't start doesn't start; runs can't turn
+it off, or start an agent without it, which the owner can, once. A run that
+takes over its connection gets, in Ask and Full access, no more than its
+prompt would allow: repos aren't made, cloned or removed, another repo is
+refused, landing asks and the answer counts once, notes aren't signed as a
+person, a repo's hooks don't run, and `pons init` waits for the run. With it off,
+the same fake does what it did before. `apps/cli/tests/sandbox_setting.rs`
+checks, on every system, that `pons ask`, a saved queue entry and a fixer
+(with Codex in its own sandbox) don't start while the settings can't be read,
+and do once they can.
 
 ## Pons chat (M8)
 
@@ -2434,7 +2635,10 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   owner stops it or when the general chat's session ends** (`end` or
   `reset` clears them with a notice; a fresh session starts unwatched).
   Pending replies also end with the session, including sends to unwatched
-  repos, so they cannot wake a new session. Buffered events are tied to the
+  repos, so they cannot wake a new session. A send notes which session it
+  came from before it goes (a message to another machine waits on the
+  network outside the general chat's turn): if the session was reset or
+  ended meanwhile, the message still went but nothing waits for its answer. Buffered events are tied to the
   session that requested them. Replies follow the original message's turn;
   dropping a message cannot attribute an unrelated turn's answer to it.
   Reset discards queued general-chat events while preserving queued human
@@ -2456,7 +2660,28 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   every approval mode it reaches the permission prompt tool, where the
   policy allows it for a watched repo and otherwise asks the owner (an
   approval card: the owner's yes is "the owner asked in this
-  conversation"). `pons_general_watch` / `unwatch` are allowed for the
+  conversation"). **Pons checks this again where every message is
+  queued, so no path skips it**: `chat::send`, which every message to a
+  chat goes through (`general_send` and an ordinary `chat_send`, from the
+  CLI, MCP, ponsd's socket, `/v1/rpc`, in-process), refuses a message from
+  the general chat's agent (`from` is `agent:general-chat[@model]`) to a
+  project no watch includes before anything is queued, unless the owner
+  allowed that message this session (an allowed
+  `mcp__pons__pons_general_send` approval in the general chat for the same
+  project and text, without the `[From the general chat]` prefix, answered
+  within 10 minutes and not used yet; it's marked `used_at`, so one yes
+  sends one message; given back if it isn't queued after all) or chose
+  "always allow" for the tool this session. With no general chat on the
+  machine there's no watch or yes, so it's refused. ponsd makes the same
+  check before it relays a message to another machine's project. The error
+  tells the general chat to use `pons_general_send`, which asks, or to ask
+  the owner to watch the project. Not checked: a person's message (the
+  owner's own, `general_send` or `chat_send`), another agent's, a Pons
+  event, the general chat's own chat, and General's message relayed by the
+  machine it lives on (below). The general chat's run is the general chat
+  to the CLI whatever else `$PONS_ACTOR` calls it (`pons chat send` there
+  sends as `agent:general-chat`); its own `pons mcp` has no
+  `pons_chat_send`. `pons_general_watch` / `unwatch` are allowed for the
   general chat (the owner asked; the app shows each watch with Stop). The
   `pons_general_*` writes are denied to repo chats (deny rules and
   `decide`) and refused by `pons mcp` inside repo chats and lane agents;
@@ -2466,11 +2691,93 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   prompt says so. Over `/v1/rpc`, `general_send` and `general_watch` need
   what `chat_send` needs both host-wide and on each target repo (including
   the unscoped-agent maintainer check), respecting per-repo role overrides.
+- **Projects on the owner's other computers** (L117, release B part 2).
+  On the machine General lives on ([One General](#one-general)) its tools
+  work for the owner's other connected machines' projects too
+  (`pons_api::machines::elsewhere`, ponsd's `elsewhere.rs`).
+  - *Naming one.* A reference, `@machine:<id>:<path there>` (the machine as
+    a URI component, as the app writes it), passed as `repo`. The machine
+    may also be given by name and the project by its name there; it's
+    looked up in what ponsd last found (`machines.json`), asking no machine.
+    `pons_general_status` lists them: for General's own server it adds
+    `machines` (`[{id, name, state, error?, repos}]`), each project in the
+    same shape as this machine's, with `path` the reference, `path_there`
+    and `machine`. Connected machines are asked at once for their
+    `general_status` (15 s at most); for one that isn't, `error` says why
+    (offline, an older Pons, not answering) and its projects are the last
+    known ones without their chats. A machine Pons keeps away from (shared,
+    removed) is listed with why and none of its projects. With no other
+    machine found there's no `machines` and nothing is asked; otherwise
+    `machines_error` says why there isn't (not General's home, no ponsd).
+  - *What it may do there* is fixed and small: message a project's main chat
+    (`pons_general_send`), read that chat's log and status (`pons_chat_log`,
+    `pons_chat_status`: ponsd's `general_remote`, which takes `chat_log` and
+    `chat_status` and refuses anything else), watch it and stop
+    (`pons_general_watch` / `unwatch`). No lanes, agents, issues, files,
+    settings or answers there: it asks the project's chat, which follows its
+    own rules on its own machine, so General can't touch another machine's
+    main checkout. Its prompt says so.
+  - *The same rules.* Watches and sent messages store the reference as the
+    repo's `path` (and `machine`, its name), so the policy is the one above:
+    a watched project's chat is messaged without asking, any other only with
+    the owner's yes, whichever machine it's on. Approvals are never sent:
+    General can't ask for `chat_answer` anywhere, and a card is still the
+    owner's click on the machine that asked.
+  - *A message there* is that machine's ordinary `chat_send`, prefixed
+    `[From the general chat]`, recorded there as from
+    `agent:general-chat[@model]`: a peer token keeps that one claim instead of
+    the machine's owner, as it's less than the owner's word (a decision can't
+    be marked answered by it, for one). Over `/v1/rpc` and `/v1/op`
+    General's identity is kept on every request that records who acts (see
+    "Remote access", Actors), so the receiving machine's own check applies
+    and a machine's token is never the owner's yes: what only a person does
+    (approve, answer an approval or a decision, run a `!` command, change the
+    approval mode, queue an exit, unsend another's message) refuses General
+    with nothing changed, and what General may do (lanes, notes, issues,
+    decisions it asks or withdraws, watches, messages, tasks, `agent_send`)
+    is recorded as General's. The receiving machine
+    doesn't check a `chat_send` from General again only when the peer that
+    sends it is the machine General lives on (its node is the stored home),
+    whose ponsd checked it before relaying (`general_relay`, set only there,
+    never read from a request); from any other machine or token it's checked
+    like one sent there. A program on the home running as the owner could
+    reach that machine as the home, which is the trust limit below: it could
+    as well send as the owner. A Pons from before this records
+    whatever a machine sends as the owner's, so it says `directed: true` with
+    General's facts in `/v1/peers/exclusions`, and one that doesn't is
+    refused: "has an older Pons".
+  - *Hearing from there.* While General watches a project elsewhere or awaits
+    an answer from one, ponsd follows that machine's `/v1/events` (looked at
+    every 2 s, `$PONS_GENERAL_FOLLOW_MS`; reconnecting with backoff up to
+    30 s). Its watched projects' notifications (those that machine's
+    notification settings let through), approval requests and exits become
+    the same events as this machine's, named by reference ("api on mini"). An answer is read from the project's log (`chat_log` since the
+    message) when a turn ends there, on reconnecting, and every 15 s anyway,
+    and delivered once.
+  - *Offline, kept out, older*: a clear error (`mini is offline`, `... is
+    marked as shared ...`, `... has an older Pons ...`), nothing kept to send
+    later and nothing done here instead. Watching such a project is refused
+    too; stopping a watch needs no machine.
+  - *Who sends.* Only ponsd on General's home, for requests on its own socket
+    (`general_machines`, `general_remote`, `general_send` with a reference),
+    through `machines::rpc` and its checks (Tailscale's word that it's the
+    machine meant, and not kept out). Not the home, or not settled: refused
+    ("General lives on mini"). `/v1/rpc` refuses them all, and a watch of a
+    reference, so nothing on another machine can reach a third through this
+    one. Without ponsd (in-process) they fail. `pons mcp` passes a reference
+    on only for the general chat's own run (`PONS_CHAT` its workspace, no
+    `PONS_LANE`): lane agents, repo chats and agents outside Pons get "only by
+    the General chat"; the CLI also lets a person (no run) do it. *Limit:* as
+    elsewhere, ponsd trusts the local OS user, so a program running as the
+    owner could ask its socket directly; with the sandbox on, runs can't reach
+    ponsd and their tools say who they are through the wrapper.
 - **Desktop.** A "General" row pinned above the projects in the sidebar
   (chat icon, running dot, queued count; not draggable, no `+ New lane`,
   hidden while searching) opens it: a top bar and the shared chat panel
   (route `{kind: "general"}`). Tool-call links go to the repo the call
-  named. With several computers it may be the chat on another one
+  named: on General's computer, or the one a reference names, which may be
+  this one (`generalProject` in `machineRoute.ts`). A watched project
+  elsewhere shows as "api on mini". With several computers it may be the chat on another one
   ([One General](#one-general)); the row then says which. The row shows "Watching A, B" on a second
   line under its name (cut with an ellipsis); the page's top bar has a "Watching:
   A, B" chip per watch (instructions on hover) with Stop. In its event cards
@@ -2849,10 +3156,13 @@ per-turn runs.
 - **Recovery and fallback.** A batch not taken in within 3 minutes closes the
   process and is resent. Writing to the FIFO never happens under the chat's
   lock (#159): the batch is marked sent, then written non-blocking (writers
-  take turns via `live/<n>.in.lock`); if the line isn't all in within
-  `PONS_CHAT_WRITE_SECS` (default 30) the process isn't reading its input, so
-  its group is killed (part of the line may be in the pipe) and the batch is
-  resent to a fresh `--resume` process. `stop` waits at most 1 s to write its
+  take turns via `live/<n>.in.lock`); if the process takes in none of it for
+  `PONS_CHAT_WRITE_SECS` (default 30) it isn't reading its input, so its
+  group is killed (part of the line may be in the pipe) and the batch is
+  resent to a fresh `--resume` process. The clock restarts whenever it takes
+  some in, and a writer waiting its turn counts the writer ahead's progress
+  (bumped in the lock file's modified time), so a process that's slow to read
+  a big message on a busy computer isn't taken for stuck (#227). `stop` waits at most 1 s to write its
   interrupt and otherwise closes the process. A process that exits without taking anything in
   fails the turn, unless its stderr says the stream-json flags are unknown,
   which sets `live_unsupported` and falls back to per-turn runs. A live
@@ -3271,6 +3581,123 @@ same user, which can ask the keychain themselves. A raw log of a run that
 is still going may hold a value the agent printed until the run is
 scrubbed, and a value printed after a rotation in its old form is redacted
 only by the scrub at rotation time.
+
+## Secret requests (L120)
+
+An agent that needs a key asks for it; the owner fills it into a card; the
+value goes into the keychain and never into the chat. Modelled on T3 Code's
+`request_secret` card (pingdotgg/t3code, PR #15907 and later), with the
+broker's keychain and output redaction instead of T3's files and opaque refs.
+
+**Asking.** `pons_secret_ask` / `pons secret ask NAME --reason WHY [--scope]`
+from a chat's run (General, a repo's main chat, or a lane's agent: the run's
+`PONS_CHAT` / `PONS_LANE` say which). It adds a `secret_request` entry to the
+transcript (name, reason, suggested scope, who asked) and a record to
+`~/.pons/secret-requests.json` (locked, one file for every chat, since lane
+chats get archived). The tool returns at once; nothing waits on it, so a card
+outlives the turn and the session. At most 10 open per chat; an open request
+expires after 24 hours. Asking again for an open name returns that card.
+Names are environment variable names; `PATH`, `HOME` and the like and
+`PONS_*`, `LD_*`, `DYLD_*`, `LC_*`, `GIT_*` are refused. Remote tokens can't
+ask (only runs on the host).
+
+**Filling.** Only the owner fills, declines or deletes: the card in the app
+(desktop, phone) or `pons secret fill <id>` (value on stdin or `--from-env`).
+These are in `OWNER_ONLY`, so every run is refused whatever its approval mode,
+the sandbox's connection included, and remotely they need the `secrets` role;
+a peer machine's General stays an agent. A typed chat message never counts as
+an answer. The card's field is masked, autofill, autocorrect and password
+managers are off, and it's cleared before the request goes and when the card
+goes away. The value must be 8 bytes to 16 KB (shorter would match ordinary
+text, so it couldn't be redacted). The owner picks the scope (General: this
+chat; a main chat: this chat or the project; a lane: this lane or the
+project) and how long it lasts (one use, 1 hour, 24 hours (default), until
+deleted; one use also ends after 24 hours). Saving stores the value under a
+keychain account of its own (`pasted:<id>-<random>`, through the broker's
+backends), never in `secrets.toml`, so it's never listed, granted or injected
+when an agent starts. A newer secret with the same name and place replaces the
+older one. The agent hears "saved" or "declined" as a short message from the
+owner (main chats and General through the chat's queue; Claude lane agents
+through their queue; other lane agents see it in `pons_secret_requests`).
+
+**Using.** Only by name, in one command: `pons_secret_run secrets=[NAME]` or
+`pons secret run --secret NAME -- cmd`. The secret is injected as `NAME` into
+that command, output is always captured and the value replaced with
+`[secret:NAME]`, and the use is counted (one use deletes it). A run gets the
+narrowest matching secret: its chat's, then its lane's, then the project's.
+Inside the sandbox Pons's home is read-only, so the CLI form can't count a
+use there; use `pons_secret_run`, which goes through the run's connection and
+runs the command outside, then contained.
+
+**Ending.** Expiry, one use, Delete on the card or `pons secret delete <id>`,
+and closing a lane (its open requests close and its lane-scoped secrets
+are deleted; ones the owner gave the whole project stay). ponsd sweeps
+every minute; a keychain delete that fails is retried and the card says so.
+
+A delete counts only when the keychain confirms it: on Linux `secret-tool
+clear` is followed by a lookup that must find nothing. Until then the record
+keeps every keychain account that may hold a value (a list, so a later
+failure never overwrites an earlier one) and the card shows a fixed note,
+never the keychain's own error or an account. A fill whose keychain write
+fails is treated as possibly written: its account joins those deletes, the
+request stays open for another try, and nothing is usable. The account is
+written down before the keychain is touched, so a fill that stops halfway is
+cleaned up too.
+
+Closing a lane (landing or removing it) is recorded under the same lock as
+asking, filling and using, so a request or fill that races the close is
+either refused or closed with it: first in `~/.pons/secret-lane-closures.jsonl`,
+an append-only record of every close (repo, lane, time) that nothing
+rewrites, trims or resets (not the store, not an agent chat being replaced
+or rebuilt after it couldn't be read), then in `secret-requests.json`.
+Asking checks the lane's agent chat is there and not archived and the lane
+hasn't been recorded closed since the chat began; filling and using check
+that the lane a request was made in hasn't closed since. A lane made again
+under the same name is a new lane: earlier closes don't touch its requests.
+If the store can't be changed when the lane closes, the lane still closes
+(its chat is archived, and the daemon logs it), and the next change or the
+minute sweep revokes its secrets from the close record or the archived chat,
+even after the lane was made again or its chat rebuilt. When the chat or the
+close record can't be read, a lane's requests and secrets not already known
+closed are not used or filled, and not revoked either (the project's are
+unaffected).
+
+No lane closes without a record of it: before a lane lands or is removed,
+a pending close (repo, lane, time, the lane's change) is appended to the
+close record. If the lane doesn't exist or that can't be written, the
+landing or removal stops with an error and nothing changes. A pending close
+is settled by a close of the lane at or after it, or by a cancel line.
+Success records the close. After an error, whichever error and wherever it
+came from, the close is settled from the facts, never from the error: it is
+cancelled only when the lane is still there with the same change and that
+change (a commit carrying its `Pons-Change` trailer) is on trunk neither in
+jj nor in git's `refs/heads/<trunk>`. A landing writes git's refs one by one
+before jj commits it, and a failed export keeps the refs it did write, so
+git's trunk can have the landing when jj doesn't. When the change is on
+trunk in either, or the lane is gone or on another change, the close is
+recorded, the agent chat archived and the lane's secrets revoked before the
+error is shown. When the facts can't be read, the close stays pending, and
+the next landing or removal of that lane settles it from the same facts
+first (one under way in the same process is left alone). Until a pending
+close is settled (including when both writes of the close itself failed)
+the lane's requests and secrets are not used, filled or asked for, and not
+revoked either, whatever its agent chat says (the chat may be rebuilt). A
+syntactically valid record is not taken as proof that a close went in.
+
+**Kept out of** the transcript, chat state, the queue, approvals, events,
+notifications, logs, other devices, MCP replies and errors: the record holds
+the name, reason, scope, status and counts, never the value or its keychain
+account. Error text from the keychain is scrubbed of the value, and a
+failed read when a secret is used gives a fixed message. Chat history is not
+redacted (nothing put the value there).
+
+**What it doesn't protect against.** The command given the secret has the
+real value and so does the agent that wrote it: an agent can print it
+encoded, send it somewhere or write it to a file, on purpose. The sandbox
+doesn't change that. Scope is read from the run's environment, so it keeps
+honest agents to their own secrets, not a hostile process running as the
+owner, which could also ask the keychain directly. The app says this on every
+card. These requests need an independent security review before release.
 
 ## Git accounts (#97)
 
@@ -4957,16 +5384,20 @@ The UI needs an owner's rights there (`shell`, `settings`, `approve`). A machine
 has them unless that host's `permissions.toml` gives it, or `*`, a lower role.
 
 **Agents.** Sending to another machine (`pons_api::machines::{rpc, op,
-follow_events}`) is for the app. No CLI command, MCP tool or ponsd request does
-it, and it refuses inside a chat or lane agent, as do `pons machines allow`,
-`pons machines general` and changing the `shared` label. Agents can list (`pons_machines`).
+follow_events}`) is for the app, and for ponsd on the machine General lives
+on, for General's few tools there ([General chat](#general-chat-l112),
+"Projects on the owner's other computers"). No other CLI command, MCP tool or
+ponsd request does it, and it refuses inside a chat or lane agent, as do
+`pons machines allow`, `pons machines general` and changing the `shared`
+label. Agents can list (`pons_machines`).
 
 ### One General
 
 There's one General chat for all the owner's machines. It lives on one of them,
 its **home**; on the others the General row opens that same chat, like a
-project's elsewhere. Nothing is copied or merged. Its agent still works only
-with its own machine's projects.
+project's elsewhere. Nothing is copied or merged. Its agent works in its own
+machine's projects, and directs the other machines' through their main chats
+(release B part 2, [General chat](#general-chat-l112)).
 
 **Which one** (`pons_core::general_home`, with the rules in `next`). It settles
 by itself, the same on every machine: where General was first used. That's when
@@ -5073,6 +5504,12 @@ remains:
   token that works from anywhere. Revoke them before downgrading.
 - Remote access is now on by itself, so others on the tailnet can reach the
   port and try tokens (rate limited).
+- *General's reach* (release B part 2) is its home ponsd's: what that ponsd
+  is asked on its socket for General goes to the owner's other machines. Pons
+  gives only General's run a way to ask, but ponsd trusts the local OS user
+  (until runs are sandboxed), so a program there running as the owner could
+  ask too. It gets no more than General: a message to a project's chat, which
+  is recorded as General's and can't approve anything, and reads.
 
 ### Tests
 
@@ -5083,7 +5520,17 @@ real `ponsd`s on loopback with a fake Tailscale CLI. `machines_outbound.rs` and
 machine isn't the one meant. `machines_app.rs` makes the
 app's requests, with a project at the same path on both machines.
 `machines_general.rs` has both settle on one General, one of them after a
-Pons that doesn't know about it, and uses it from the other. The ops are
+Pons that doesn't know about it, and uses it from the other.
+`machines_general_elsewhere.rs` has General on one machine see, message,
+read, watch and hear from a project on the other, and be refused when that
+one is offline, older or shared, and when asked through another machine,
+and has the other machine's `general_send` and `chat_send` as General to a
+project on General's own machine refused before anything is queued (only
+the home relays unchecked) while the owner's own goes;
+`apps/cli/tests/chat.rs` has every run but General's refused a reference,
+and General's ordinary `chat send` checked by the CLI and MCP;
+`general_send_check.rs` has ponsd's socket and `/v1/rpc` refuse General's
+`chat_send` and `general_send` to an unwatched project before queueing. The ops are
 in `apps/desktop/src/machineRoute.fixture.json`, which the app's own test checks
 against what it sends. `$PONS_TEST_TAILNET` maps tailnet addresses
 to loopback ones and lets a loopback connection say where it's from
@@ -5320,3 +5767,15 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-08 | Your machines: before anything is sent, Tailscale is asked anew, once connected, for every connection. A few seconds' reuse was tried first and withdrawn: a new connection or a retry could send a token to whoever had the address since. That's 0.1 to 0.2 s and up to two processes per request, so requests made together share the questions, and the app reloads another machine's projects on events instead of short timers. Getting in keeps its 5 s. |
 | 2026-12-08 | Owner-only tools: one list that the policy, the deny rules and `pons mcp` share, and a test that every MCP tool is in a list, because the copies had drifted apart. Secrets, accounts, authority and the service ask the owner rather than being refused, so a chat can still set up a repo when asked. A yes to protected paths or a secret waiver names the tree and parent shown: asking again after a change is cheaper than landing something nobody looked at. |
 | 2026-12-08 | One General (L117): it lives on one machine and the others show that chat over the connection they have, because copies of a conversation that runs commands can't be merged. Where it was used first is the one fact each machine knows about itself and that doesn't change, so it picks the long-used one with no setup. But once settled it's kept, even against an older history that turns up later: moving by itself is worse than a less good home. It's stored on every machine and passed along with the exclusions, so there's no new endpoint and an older Pons notices nothing. While the home is away nothing falls back by itself, as two Generals would come of it; "for now" is the owner's click, per computer. What every machine's General asks stays in sight wherever the home is, since an owner who moves it hasn't answered anything. Approvals expire by the host's time, sent with them, because two computers' clocks needn't agree. `general_waiting`, which was local only, now answers the owner's other machines; phones and other tokens stay refused. |
+| 2026-12-08 | Agents run in a sandbox: macOS's own `sandbox-exec` around each run, which denies a list of things and allows the rest, rather than allowing a list: builds and tools write all over the home folder, and an allow list would break them one by one. It's off until the owner has tried it. A run that should be sandboxed and can't be doesn't start. Its Pons tools use a connection of the run's own, held by a wrapper outside that says which run it is, so `ponsd` didn't need to change. |
+| 2026-12-08 | Sandbox: linked files are left to macOS's own check rather than looked for before a run: looking takes seconds on a big checkout and is out of date at once. The cost is that a tool can't change its own linked files in place. Only Pons starts sandboxed programs, instead of giving callers a command line, so that what they have open is settled in one place. |
+| 2026-12-08 | General directs other machines' projects (L117, release B part 2): through their main chats only, as it does here, rather than with the full set of Pons tools there, so what crosses machines stays a message and two reads, and every project keeps its own rules, approvals and checkout on its own machine. A project is named by the same reference the app uses, and General gets it from `pons_general_status`, so there's no second naming scheme. Only the home's ponsd sends, for its own socket, as L117 decided only the app and nothing an agent can reach does; `/v1/rpc` refuses it so a machine can't be used to reach a third. The relayed message stays General's (`agent:general-chat`), not the machine owner's, and a Pons that would record it as the owner's is refused rather than trusted. Answers are read from the project's log, as here, so a missed event costs at most 15 s and nothing is reported twice. |
+| 2026-12-08 | General's messages to projects are checked in `chat::send`, where every message is queued, rather than in each request that sends one: `general_send` was checked but an ordinary `chat_send` from General's run wasn't, and a new entry point would have had to remember. Over `/v1/rpc` a peer's General stays General for `general_send` as for `chat_send`, so being one of the owner's machines never counts as the owner's yes. The receiving machine can't see the home's watches and approvals, so a message relayed by the machine General lives on is taken as checked there; one from any other machine is checked like a local one. A peer's General keeps its name on every other remote request that records who acts too, rather than on a list of them: decision answers had still turned it into the owner, so General could answer the owner's decisions past the check. |
+| 2026-12-08 | General's messages to unwatched projects (L112, L117): the owner's yes is checked where the message is sent, not only in the permission prompt, because the general chat can also reach `general_send` from its shell (`pons general send`), where the approval mode decides and Full access asks nothing. The yes is the approval the prompt (or a run asking) records, matched to the project and the text and used up by the send, rather than a token passed along, so the MCP tool and Claude Code's prompt need no new plumbing. A remote send takes the session before it waits on the other machine and doesn't note the answer as awaited if the session changed, so a late reply can't wake the next session. |
+| 2026-12-08 | A remote request that names an agent keeps it, for every request and from every token, a peer machine's included, rather than peers' claims becoming the owner and a list of requests that keep General: the list kept missing some (approvals, `!` commands, the approval mode, queued exits, watches), each one a way for a peer's General to act as the owner. An agent is less than a person, so keeping the claim can only refuse more, and the person-only checks downstream already refuse agents. One conversion (`Caller::actor` in `remote.rs`) does it, and a test reads the protocol's source so a new request that records who acts can't go untried with a peer's General. Claims that aren't `kind:name[@model]` are refused instead of guessed at. |
+| 2026-12-08 | Sandbox setting: one global, owner-only setting, `sandbox` in `agents.toml`, off by default, rather than per repo, since a repo's file could be written by an agent. It covers every run Pons starts for an agent, checks and previews included, because they run the lane's code; what a person runs (deploys, `!`, "Run here") stays outside. Codex in Ask and Auto keeps its own sandbox rather than nesting. If the settings can't be read, runs don't start, rather than guessing off. The setting is read when a run starts, so turning it on doesn't stop running agents. |
+| 2026-12-08 | Without the sandbox, once: the owner's choice for one lane agent's start, in the app or their own terminal, rather than per chat, check or preview, which is what jobs like simulators need. It isn't carried over to follow-ups, queued agents or fixers, so the exception is exactly the start the owner chose; a longer one is a new start. |
+| 2026-12-08 | Sandbox, the run's connection: it enforces the run's approval mode and Pons's policy itself rather than relying on the agent's permission prompt, since anything in the sandbox can talk to it. Auto there is Pons's policy, as Claude Code's classifier can't be checked from outside. A prompt's Allow is passed on once, for the same input, so a card isn't asked twice. Making or registering repos is refused to sandboxed runs, and no repo is added while one is going, rather than updating live sandboxes: a profile is fixed when the run starts. The cost: adding a repo waits for idle chats to end or be stopped. Pons's git runs without hooks or file-system monitor everywhere, not only around sandboxed runs, since it's the owner's git that would run them. |
+| 2026-12-09 | Secret requests (L120), rebuilt on T3 Code's model (`request_secret`, pingdotgg/t3code PR #15907) after a first design that also let the owner paste from the composer and redacted transcripts as a backstop: only an agent asks, the owner answers on a card, and the value goes from the card straight to the keychain, so no chat store ever holds it and there's no redaction of history to get right. Unlike T3 Code: the keychain rather than 0600 files, the value is used as an environment variable in one Pons-run command with its output redacted rather than as an opaque reference two tools accept or a file the agent can read, the owner picks scope and lifetime, and the tool doesn't block, so the card outlives the turn. Records live in one locked file under `~/.pons` rather than the chat's folder, since lane chats are archived and one-use must be counted once across processes. Each value has a keychain account of its own, so a delete can't race a newer save of the same name. |
+| 2026-12-09 | Secret requests' lifecycle after the security review: deletes count only when confirmed (Linux `secret-tool` checks with a lookup), a failed keychain write is treated as possibly written, and every outstanding account is kept until deleted. A lane's close is a record in the secret store (repo, lane, time) taken under its lock, with the lane's archived agent chat as a second marker the sweep reconciles from; lane identity is by time (requests made before the close) rather than the engine's lane, so the store never has to open the repo, and a fresh agent session in the same lane keeps the lane's secrets. |
+| 2026-12-09 | Secret requests: a pending lane close is settled from the facts, never from which error a landing or removal ended with (sixth security review: jj-lib exports git refs one by one and keeps the ones it wrote, so an export error can follow trunk moving in git). Cancelled only when the lane is still there on the same change and that change is on trunk neither in jj nor in git; closed when it is on trunk or the lane is gone; left pending when that can't be read, and settled from the same facts at the lane's next landing or removal. Chosen over making the export all-or-nothing, which jj-lib doesn't offer, and over closing on every error, which would revoke the secrets of lanes whose landing was refused (nothing to land, conflicts, checks). |

@@ -65,7 +65,7 @@ function CodeBlock({ lang, text, actions }: { lang: string; text: string; action
         <div className="md-code-actions">
         <button type="button" className="btn small code-action" onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</button>
         {shell && actions?.run && (
-          <button type="button" className="btn small code-action" title={`Run it ${actions.runOn ? `on ${actions.runOn}` : "here"} as you, in this chat's directory`}
+          <button type="button" className="btn small code-action" title={`Run it ${actions.runOn ? `on ${actions.runOn}` : "here"} as you, with your full access (never in the agents' sandbox), in this chat's directory`}
             onClick={() => actions.run!(commandOf(text))}>{actions.runOn ? `Run on ${actions.runOn}` : "Run here"}</button>
         )}
         {shell && actions?.openInTerminal && (

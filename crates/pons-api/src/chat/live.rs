@@ -34,10 +34,11 @@
 //! - **Attachments** (#104): image attachments go in the user message as
 //!   base64 `image` content blocks; other files are referenced by path.
 //! - **Writes never block** (#159): a batch is marked sent under the chat's
-//!   lock and written after it's let go, non-blocking, within
-//!   [`write_timeout`]. A process that doesn't read the whole line by then is
-//!   stuck: its group is killed (part of the line may be in the pipe) and the
-//!   batch is resent to a fresh `--resume` process.
+//!   lock and written after it's let go, non-blocking, giving up once the
+//!   process has taken none of it in for [`write_timeout`] (a slow reader
+//!   isn't a stuck one, #227). A stuck process's group is killed (part of
+//!   the line may be in the pipe) and the batch is resent to a fresh
+//!   `--resume` process.
 //! - **Stop** writes a stream-json `interrupt` control request; if the turn
 //!   hasn't ended within [`STOP_GRACE`] the process group is killed.
 //! - **Cost:** Claude Code's `total_cost_usd` is cumulative per process, so
@@ -139,6 +140,9 @@ pub struct LiveProcess {
     /// Its running background tasks (#163).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<BackgroundTask>,
+    /// Whether it runs in the sandbox (Settings › Agents).
+    #[serde(default)]
+    pub sandboxed: bool,
 }
 
 /// The notice for a close that stopped background tasks, or `None` when
@@ -346,9 +350,12 @@ pub(crate) fn discard(dir: &Path, state: &mut ChatState) -> Result<Option<String
     Ok(stopped)
 }
 
-/// How long writing a line to the live process may take before it's
-/// presumed stuck (it stopped reading its input): `$PONS_CHAT_WRITE_SECS`
-/// (fractions allowed), else [`DEFAULT_WRITE_SECS`].
+/// How long the live process may go without taking in any of a line being
+/// written before it's presumed stuck (it stopped reading its input):
+/// `$PONS_CHAT_WRITE_SECS` (fractions allowed), else [`DEFAULT_WRITE_SECS`].
+/// The clock restarts whenever it takes some in, so a process that's slow
+/// to read a big message (a busy computer) isn't mistaken for a stuck one
+/// (#227).
 pub fn write_timeout() -> Duration {
     std::env::var("PONS_CHAT_WRITE_SECS")
         .ok()
@@ -363,11 +370,23 @@ pub const DEFAULT_WRITE_SECS: u64 = 30;
 /// How long `stop` (under the chat's lock) waits to write its interrupt.
 const INTERRUPT_WRITE: Duration = Duration::from_secs(1);
 
+/// How [`write_line`]'s timeout counts.
+#[derive(Clone, Copy, Debug)]
+enum Patience {
+    /// Give up once the process has taken in nothing for this long: neither
+    /// this line nor, while waiting for our turn, another writer's (#227).
+    Progress(Duration),
+    /// Give up this long after starting, however it's going (for writes
+    /// under the chat's lock, which must not wait long).
+    Total(Duration),
+}
+
 /// Why a line couldn't be written to the live process.
 #[derive(Debug)]
 enum WriteError {
-    /// Not all of it went in by the deadline: the process isn't reading its
-    /// input, and part of the line may be in the pipe.
+    /// The process stopped taking in the line before it was all in (see
+    /// [`Patience`]): it isn't reading its input, and part of the line may
+    /// be in the pipe.
     Timeout,
     Failed(String),
 }
@@ -381,13 +400,22 @@ impl std::fmt::Display for WriteError {
     }
 }
 
-/// Write one line to the live process's stdin, giving up after `timeout`.
-/// Never blocks past the deadline (#159): the FIFO is written non-blocking,
+/// Write one line to the live process's stdin, giving up as `patience`
+/// says. Never blocks past that (#159): the FIFO is written non-blocking,
 /// and writers take turns through `live/<n>.in.lock` so lines don't
-/// interleave. Must not be called with a long `timeout` under the chat's
-/// lock.
-fn write_line(dir: &Path, n: u64, line: &str, timeout: Duration) -> Result<(), WriteError> {
-    let deadline = std::time::Instant::now() + timeout;
+/// interleave. The writer holding it bumps the lock file's modified time
+/// whenever the process takes some in, so a writer waiting its turn behind
+/// a big message that's going in slowly doesn't take the process for stuck.
+/// Must not be called with [`Patience::Progress`] or a long timeout under
+/// the chat's lock.
+fn write_line(dir: &Path, n: u64, line: &str, patience: Patience) -> Result<(), WriteError> {
+    use std::time::{Instant, SystemTime};
+    let (timeout, progress) = match patience {
+        Patience::Progress(t) => (t, true),
+        Patience::Total(t) => (t, false),
+    };
+    // When it last took something in (as far as this writer knows).
+    let mut moved = Instant::now();
     let fifo = fifo_path(dir, n);
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -403,7 +431,19 @@ fn write_line(dir: &Path, n: u64, line: &str, timeout: Duration) -> Result<(), W
                 return Err(WriteError::Failed(format!("locking the chat's input: {e}")));
             }
         }
-        if std::time::Instant::now() >= deadline {
+        if progress {
+            // The writer ahead of us got some in since we last looked.
+            let bumped = lock
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .and_then(|ago| Instant::now().checked_sub(ago));
+            if let Some(t) = bumped.filter(|t| *t > moved) {
+                moved = t;
+            }
+        }
+        if moved.elapsed() >= timeout {
             return Err(WriteError::Timeout);
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -429,10 +469,16 @@ fn write_line(dir: &Path, n: u64, line: &str, timeout: Duration) -> Result<(), W
                     "writing to the chat: no progress".into(),
                 ));
             }
-            Ok(k) => rest = &rest[k..],
+            Ok(k) => {
+                rest = &rest[k..];
+                if progress {
+                    moved = Instant::now();
+                    let _ = lock.set_modified(SystemTime::now());
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if std::time::Instant::now() >= deadline {
+                if moved.elapsed() >= timeout {
                     return Err(WriteError::Timeout);
                 }
                 // The process went away (closed or discarded meanwhile).
@@ -472,7 +518,13 @@ pub(crate) fn interrupt(dir: &Path, p: &LiveProcess) -> Result<(), String> {
         "request_id": format!("pons-stop-{}", now_ms()),
         "request": { "subtype": "interrupt" },
     });
-    write_line(dir, p.n, &line.to_string(), INTERRUPT_WRITE).map_err(|e| e.to_string())
+    write_line(
+        dir,
+        p.n,
+        &line.to_string(),
+        Patience::Total(INTERRUPT_WRITE),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Messages that can go to the live process now, and whether it's the settle
@@ -624,6 +676,8 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
             let mode = state
                 .approval_mode
                 .unwrap_or_else(super::default_approval_mode);
+            // Unknown: as if it changed, and the start says why it can't.
+            let sandbox = crate::sandbox::applies().unwrap_or(true);
             // What changed since the process started, for the close reason
             // (and the notice if it stops background tasks, #163).
             let changed: Vec<&str> = state.live.as_ref().map_or_else(Vec::new, |p| {
@@ -631,6 +685,7 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
                     (p.model != state.model, "model"),
                     (p.effort != state.effort, "effort"),
                     (p.approval_mode != mode, "approval mode"),
+                    (p.sandboxed != sandbox, "sandbox setting"),
                 ]
                 .into_iter()
                 .filter_map(|(c, what)| c.then_some(what))
@@ -927,6 +982,7 @@ fn taken_in(chat: &mut Chat, t: &mut Tail, uuid: &str, line: &str, no: u64) -> b
         live: Some(p.n),
         first_line: no,
         stop_at: None,
+        sandboxed: false,
     };
     if batch.briefed {
         chat.push(
@@ -1040,6 +1096,7 @@ fn exited(root: &Path, t: &mut Tail, emit: &dyn Fn(Value)) -> Result<(), String>
                     live: Some(p.n),
                     first_line: 0,
                     stop_at: None,
+                    sandboxed: false,
                 };
                 chat.push(
                     Some(n),
@@ -1185,7 +1242,12 @@ fn send(
     };
     // The process may be slow to read (or not reading at all): never block
     // on it while holding the chat's lock, and not past the deadline.
-    if let Err(e) = write_line(&chat_dir(root), n, &line, write_timeout()) {
+    if let Err(e) = write_line(
+        &chat_dir(root),
+        n,
+        &line,
+        Patience::Progress(write_timeout()),
+    ) {
         written_badly(root, n, &e, emit)?;
     }
     Ok(child)
@@ -1246,6 +1308,7 @@ fn spawn_failed(chat: &mut Chat, batch: &[QueuedMessage], error: &str) -> Result
         live: None,
         first_line: 0,
         stop_at: None,
+        sandboxed: false,
     };
     chat.push(
         Some(n),
@@ -1325,6 +1388,20 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         live: Some(n),
         first_line: 0,
         stop_at: None,
+        sandboxed: false,
+    };
+    let sandboxed = super::chat_sandbox(root, model.as_deref())?;
+    let mut run: Vec<std::ffi::OsString> = vec![super::claude_program()];
+    run.extend(
+        claude_args(root, &turn, mode, sandboxed.as_ref())?
+            .into_iter()
+            .map(Into::into),
+    );
+    // In the sandbox, Pons's wrapper runs it: its input is the FIFO, read
+    // only, as for claude itself.
+    let run = match &sandboxed {
+        Some(sandboxed) => sandboxed.argv(&run)?,
+        None => run,
     };
     let mut command = Command::new("sh");
     command
@@ -1336,8 +1413,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
             "pons_fifo=\"$PONS_CHAT_FIFO\"; pons_exit=\"$PONS_AGENT_EXIT\"; unset PONS_CHAT_FIFO PONS_AGENT_EXIT; exec 3<>\"$pons_fifo\"; \"$@\" < \"$pons_fifo\" 3<&-; echo $? > \"$pons_exit.tmp\" && mv \"$pons_exit.tmp\" \"$pons_exit\"",
         )
         .arg("sh")
-        .arg(super::claude_program())
-        .args(claude_args(root, &turn, mode)?)
+        .args(&run)
         .current_dir(root)
         .env("PONS_CHAT_FIFO", &fifo)
         .env("PONS_AGENT_EXIT", &exit)
@@ -1371,6 +1447,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         turns: 0,
         closing: None,
         tasks: Vec::new(),
+        sandboxed: sandboxed.is_some(),
     });
     Ok(Started { child, _fifo: hold })
 }
@@ -1440,6 +1517,7 @@ mod tests {
                 live: Some(1),
                 first_line: 0,
                 stop_at: None,
+                sandboxed: false,
             }),
             ..Default::default()
         };
@@ -1474,6 +1552,7 @@ mod tests {
             live: Some(1),
             first_line: 0,
             stop_at: None,
+            sandboxed: false,
         }
     }
 
@@ -1741,20 +1820,103 @@ mod tests {
             .unwrap();
         assert!(made.success());
         // A small line fits in the pipe.
-        write_line(dir, 1, "hello", Duration::from_millis(200)).unwrap();
+        write_line(
+            dir,
+            1,
+            "hello",
+            Patience::Progress(Duration::from_millis(200)),
+        )
+        .unwrap();
         // A big one (an image as base64) doesn't when nothing reads it: the
         // write gives up at the deadline instead of blocking forever.
         let big = "x".repeat(1024 * 1024);
         let start = std::time::Instant::now();
-        let err = write_line(dir, 1, &big, Duration::from_millis(300)).unwrap_err();
+        let err =
+            write_line(dir, 1, &big, Patience::Progress(Duration::from_millis(300))).unwrap_err();
         assert!(matches!(err, WriteError::Timeout), "{err}");
         assert!(start.elapsed() < Duration::from_secs(5));
         // A process that went away ends the wait early.
         std::fs::write(exit_path(dir, 1), "143\n").unwrap();
         let start = std::time::Instant::now();
-        let err = write_line(dir, 1, &big, Duration::from_secs(60)).unwrap_err();
+        let err =
+            write_line(dir, 1, &big, Patience::Progress(Duration::from_secs(60))).unwrap_err();
         assert!(matches!(err, WriteError::Failed(_)), "{err}");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Reads the FIFO slowly but steadily, like an agent on a busy computer:
+    /// a chunk every `every` until `stop` is set, counting what it read.
+    #[cfg(unix)]
+    fn slow_reader(
+        fifo: PathBuf,
+        every: Duration,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<usize> {
+        std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
+            // Read+write so opening never blocks and reads don't see EOF.
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fifo)
+                .unwrap();
+            let mut buf = [0u8; 16 * 1024];
+            let mut total = 0;
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(every);
+                total += f.read(&mut buf).unwrap();
+            }
+            total
+        })
+    }
+
+    /// A process that's slow to read a big message but keeps reading isn't
+    /// stuck (#227): the write goes on as long as it takes some in, though
+    /// the whole line takes many times the timeout. A write with a total
+    /// limit (`stop`'s interrupt, under the chat's lock) still gives up.
+    #[cfg(unix)]
+    #[test]
+    fn writes_wait_for_a_slow_reader_that_keeps_reading() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(live_dir(dir)).unwrap();
+        let made = Command::new("mkfifo")
+            .arg(fifo_path(dir, 1))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let stop = Arc::new(AtomicBool::new(false));
+        // A read every 100 ms (8 KB on macOS): a 96 KB line takes over a
+        // second, well past the timeout, but no gap comes close to it.
+        let timeout = Duration::from_millis(400);
+        let reader = slow_reader(fifo_path(dir, 1), Duration::from_millis(100), stop.clone());
+        let big = "x".repeat(96 * 1024);
+        let start = std::time::Instant::now();
+        write_line(dir, 1, &big, Patience::Progress(timeout)).unwrap();
+        assert!(start.elapsed() > timeout, "{:?}", start.elapsed());
+
+        // A second writer waits its turn behind a slow big write without
+        // taking the process for stuck, and its line goes in after.
+        let first = {
+            let dir = dir.to_owned();
+            let big = big.clone();
+            std::thread::spawn(move || write_line(&dir, 1, &big, Patience::Progress(timeout)))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        write_line(dir, 1, "after", Patience::Progress(timeout)).unwrap();
+        assert!(start.elapsed() > timeout, "{:?}", start.elapsed());
+        first.join().unwrap().unwrap();
+
+        // A total limit still gives up on a slow big write.
+        let err = write_line(dir, 1, &big, Patience::Total(timeout)).unwrap_err();
+        assert!(matches!(err, WriteError::Timeout), "{err}");
+        stop.store(true, Ordering::SeqCst);
+        // Wakes the reader if it's waiting on an empty pipe.
+        write_line(dir, 1, "", Patience::Total(timeout)).unwrap();
+        assert!(reader.join().unwrap() > 2 * big.len());
     }
 
     #[test]
@@ -1798,6 +1960,7 @@ mod tests {
             turns: 0,
             closing: None,
             tasks: Vec::new(),
+            sandboxed: false,
         }
     }
 

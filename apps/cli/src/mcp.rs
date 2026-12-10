@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use pons_api::chat::approvals::{self, RunVars};
+use pons_api::machines::elsewhere;
 use pons_api::{Request, dispatch};
 use pons_core::Actor;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -46,7 +47,8 @@ pub struct GithubAppPostChecksArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GeneralWatchArgs {
-    /// The repos to watch: registered names or paths (pons_repos).
+    /// The repos to watch: registered names or paths (pons_repos), or projects on other computers by their references
+    /// from pons_general_status.
     pub repos: Vec<String>,
     /// The owner's instructions: what to decide or do while watching (e.g. "land what's reviewed and green; ask me before starting new agents").
     pub instructions: String,
@@ -64,7 +66,8 @@ pub struct GeneralUnwatchArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GeneralSendArgs {
-    /// The repo whose main chat gets the message: a registered name or path.
+    /// The repo whose main chat gets the message: a registered name or path, or a project on another computer by its
+    /// reference from pons_general_status.
     pub repo: String,
     /// What to ask or tell that repo's main chat.
     pub message: String,
@@ -211,7 +214,8 @@ pub struct ChatLogArgs {
     pub limit: Option<usize>,
     /// Wait up to this many milliseconds (max 30000) for a new entry after `since`.
     pub wait_ms: Option<u64>,
-    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in. The general chat may
+    /// also pass a project on another computer by its reference from pons_general_status.
     pub repo: Option<String>,
 }
 
@@ -662,7 +666,8 @@ pub struct AgentOptionsArgs {
 pub struct AgentConfigSetArgs {
     /// Dotted key: soft_cap, soft_cap_mode, orchestrator.{subscription,model,effort},
     /// subscriptions.<claude|codex>.{enabled,roles,models,default_model,default_effort,max_concurrent},
-    /// presets.<name>.{subscription,model,effort,description}.
+    /// presets.<name>.{subscription,model,effort,description}. approval_mode and sandbox
+    /// are the owner's: refused from a chat or an agent.
     pub key: String,
     /// The value. Lists (roles, models) are comma-separated; empty clears a model or effort.
     pub value: String,
@@ -1052,9 +1057,66 @@ pub struct SecretImportEnvArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretAskArgs {
+    /// The environment variable name the command will use, e.g. STRIPE_TEST_KEY.
+    pub name: String,
+    /// Why you need it, in one line: the owner reads it on the card.
+    pub reason: String,
+    /// Who may use it: "chat" (this chat, the default in a main chat), "lane" (this lane's
+    /// agents, the default for a lane agent) or "project". The owner chooses in the end.
+    pub scope: Option<String>,
+    /// Ask in this lane's agent chat (default: the chat or lane this run is in).
+    pub lane: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+    /// Who asks; a run is always itself.
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretRequestsArgs {
+    /// A lane's agent chat (default: the chat this run is in, else the main chat).
+    pub lane: Option<String>,
+    /// Every chat of the repo.
+    #[serde(default)]
+    pub all: bool,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretFillArgs {
+    /// The request's id (its card's #).
+    pub id: u64,
+    /// Read the value from this environment variable of the Pons MCP server. Preferred: the value
+    /// never appears in the conversation.
+    pub from_env: Option<String>,
+    /// The value itself. Refused unless allow_inline=true, because tool arguments are kept in
+    /// transcripts. The app's card is the way to fill one in.
+    pub value: Option<String>,
+    /// Accept `value` even though the transcript will contain it.
+    #[serde(default)]
+    pub allow_inline: bool,
+    /// Who may use it: "chat", "lane" or "project" (default: what was asked for).
+    pub scope: Option<String>,
+    /// How long it lasts: "once", "1h", "24h" (default) or "until-deleted".
+    pub expires: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SecretRequestIdArgs {
+    /// The request's id (its card's #).
+    pub id: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SecretRunArgs {
-    /// The command and its arguments, e.g. ["npm", "run", "deploy"].
+    /// The command and its arguments, e.g. ["npm", "run", "deploy"]. A secret is $NAME in its
+    /// environment: to use it in an argument, run a shell, e.g. ["sh", "-c", "curl -H \"Authorization: Bearer $API_TOKEN\" …"].
     pub command: Vec<String>,
+    /// Secrets the owner saved from this chat's request cards (pons_secret_ask), by name. Each
+    /// must have been saved for this chat, lane or project; a one-use secret is spent.
+    pub secrets: Option<Vec<String>>,
     /// Match lane:<name> grants for this lane.
     pub lane: Option<String>,
     /// Stop the command after this many seconds (default 600).
@@ -2783,6 +2845,7 @@ file's values become pons-secret:<NAME> references; otherwise the file is untouc
     #[tool(
         description = "Run a command with the secrets granted to this server's actor ($PONS_ACTOR; agent:unknown if unset) \
 as environment variables, and return its exit code and output with every injected value replaced by [secret:NAME]. \
+secrets: [NAME] adds secrets the owner saved from this chat's request cards (pons_secret_ask). \
 This is the way to use a secret; no tool returns a value."
     )]
     async fn pons_secret_run(
@@ -2799,6 +2862,7 @@ This is the way to use a secret; no tool returns a value."
             actor: Some(actor),
             capture: true,
             timeout: args.timeout_secs.map(std::time::Duration::from_secs),
+            pasted: args.secrets.unwrap_or_default(),
         };
         let command = args.command;
         let result =
@@ -2806,6 +2870,148 @@ This is the way to use a secret; no tool returns a value."
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Self::reply(result)
+    }
+
+    #[tool(
+        description = "Ask the owner for a secret you need (an API key, a token, a password): a card shows in your chat, \
+in the app and on the phone, with a masked field only the owner can fill in. The value goes into the keychain, never into \
+the chat, its history or your context. Don't ask the owner to paste or type a secret in the chat; ask with this. You get a \
+message when they save it or decline (nothing waits). Then use it only by name in one command: pons_secret_run with \
+secrets: [NAME]. The command gets the real value; its output comes back with the value replaced by [secret:NAME]."
+    )]
+    async fn pons_secret_ask(
+        &self,
+        Parameters(args): Parameters<SecretAskArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let cwd = self.repo(args.repo);
+        let (root, lane) = match pons_api::chat::secrets::ask_target(&cwd, args.lane) {
+            Ok(target) => target,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
+        let by = pons_api::chat::approvals::run_actor().or(args.actor);
+        let asked = dispatch(
+            &root,
+            Request::ChatSecretAsk {
+                name: args.name,
+                reason: args.reason,
+                scope: args.scope,
+                lane,
+                by,
+            },
+        )
+        .await;
+        Self::reply(asked)
+    }
+
+    #[tool(
+        description = "Read-only: a chat's secret requests and the secrets saved from them (pons_secret_ask): id, name, \
+reason, status (open, saved, declined, expired, gone), who may use it, when it expires and how often it was used. Never values."
+    )]
+    async fn pons_secret_requests(
+        &self,
+        Parameters(args): Parameters<SecretRequestsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let cwd = self.repo(args.repo);
+        let (root, lane) = match pons_api::chat::secrets::ask_target(&cwd, args.lane) {
+            Ok(target) => target,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
+        Self::reply(
+            dispatch(
+                &root,
+                Request::ChatSecrets {
+                    lane,
+                    all: args.all,
+                },
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "The owner's: save the secret a request (pons_secret_ask) asks for, into this computer's keychain. \
+Pass from_env (an environment variable of the Pons MCP server); a plain value is refused unless allow_inline=true, because \
+transcripts keep tool arguments. Refused for chats and agents: the app's card is the way to fill one in."
+    )]
+    async fn pons_secret_fill(
+        &self,
+        Parameters(args): Parameters<SecretFillArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let name = format!("request #{}", args.id);
+        let value = match Self::secret_value(&name, args.from_env, args.value, args.allow_inline) {
+            Ok(v) => v,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
+        let Some(request) = pons_api::chat::secrets::find(args.id) else {
+            return Self::reply::<()>(Err(format!(
+                "no secret request #{} on this computer",
+                args.id
+            )));
+        };
+        Self::reply(
+            dispatch(
+                std::path::Path::new(&request.repo),
+                Request::ChatSecretFill {
+                    id: args.id,
+                    value: pons_core::broker::SecretValue::new(value),
+                    scope: args.scope,
+                    lasts: args.expires,
+                    by: None,
+                },
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "The owner's: turn a secret request down (the agent is told). Refused for chats and agents."
+    )]
+    async fn pons_secret_decline(
+        &self,
+        Parameters(args): Parameters<SecretRequestIdArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(request) = pons_api::chat::secrets::find(args.id) else {
+            return Self::reply::<()>(Err(format!(
+                "no secret request #{} on this computer",
+                args.id
+            )));
+        };
+        Self::reply(
+            dispatch(
+                std::path::Path::new(&request.repo),
+                Request::ChatSecretDecline {
+                    id: args.id,
+                    by: None,
+                },
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "The owner's: delete the secret saved from a request: no command gets it any more and it leaves the \
+keychain. Refused for chats and agents."
+    )]
+    async fn pons_secret_delete(
+        &self,
+        Parameters(args): Parameters<SecretRequestIdArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(request) = pons_api::chat::secrets::find(args.id) else {
+            return Self::reply::<()>(Err(format!(
+                "no secret request #{} on this computer",
+                args.id
+            )));
+        };
+        Self::reply(
+            dispatch(
+                std::path::Path::new(&request.repo),
+                Request::ChatSecretDelete {
+                    id: args.id,
+                    by: None,
+                },
+            )
+            .await,
+        )
     }
 
     #[tool(
@@ -2981,6 +3187,8 @@ with role=...), starting when the lane is idle; a failed step pauses the queue u
             tier: args.tier,
             queue,
             continue_on_failure: args.continue_on_failure.unwrap_or(false),
+            // The owner's, in the app or their own terminal: not a tool's.
+            without_sandbox: false,
         };
         if queue {
             return Self::reply(pons_api::agent_start_queued(&repo, &options).await);
@@ -3230,6 +3438,7 @@ not for calling directly. Applies the Pons policy and, when it says ask, waits f
         };
         let reply = pons_api::chat::approvals::permission_prompt(
             &ctx,
+            &self.default_repo,
             &args.tool_name,
             &args.input,
             args.tool_use_id,
@@ -3374,6 +3583,7 @@ repo through Pons); every pons_chat_* tool takes it."
                 model: args.model,
                 effort: args.effort,
                 attachments,
+                general_relay: false,
             },
         )
         .await
@@ -3387,15 +3597,15 @@ repo through Pons); every pons_chat_* tool takes it."
         &self,
         Parameters(args): Parameters<ChatLogArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(
-            args.repo,
-            Request::ChatLog {
-                since: args.since,
-                limit: args.limit,
-                wait_ms: args.wait_ms,
-            },
-        )
-        .await
+        let request = Request::ChatLog {
+            since: args.since,
+            limit: args.limit,
+            wait_ms: args.wait_ms,
+        };
+        if let Some(elsewhere) = self.read_elsewhere(&args.repo, &request).await {
+            return elsewhere;
+        }
+        self.run(args.repo, request).await
     }
 
     #[tool(
@@ -3416,12 +3626,16 @@ opens the general chat (status.general is true)."
         description = "Whether the main chat is running a turn, what's queued, its session (number, Claude Code session, lanes it \
 created, whether it's ending), context use (context_tokens of context_limit) and cost_usd, the estimated API-equivalent cost so \
 far (not a charge on a subscription), and background_tasks: the live process's running background tasks (e.g. a dev server it \
-started; they stop when the process idles out or closes)."
+started; they stop when the process idles out or closes). The general chat may pass a project on another computer by its \
+reference from pons_general_status."
     )]
     async fn pons_chat_status(
         &self,
         Parameters(args): Parameters<RepoArg>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(elsewhere) = self.read_elsewhere(&args.repo, &Request::ChatStatus).await {
+            return elsewhere;
+        }
         self.run(args.repo, Request::ChatStatus).await
     }
 
@@ -3797,11 +4011,55 @@ a human's click; refused for chats and agents."
         Some(pons_api::chat::general::GENERAL_ID.to_owned())
     }
 
+    /// A tool naming a project on another machine (L117): only the general
+    /// chat's own server passes that on (to ponsd, which sends it); lane
+    /// agents, repo chats and agents outside Pons are refused.
+    fn refuse_elsewhere<'a>(repos: impl IntoIterator<Item = &'a str>) -> Option<CallToolResult> {
+        let named = repos.into_iter().any(elsewhere::is_reference);
+        (named && !elsewhere::general_run())
+            .then(|| CallToolResult::error(vec![ContentBlock::text(elsewhere::NOT_FOR_RUNS)]))
+    }
+
+    /// A chat read (`chat_log`, `chat_status`) of a project on another machine,
+    /// for the general chat. None: `repo` is this machine's.
+    async fn read_elsewhere(
+        &self,
+        repo: &Option<String>,
+        request: &Request,
+    ) -> Option<Result<CallToolResult, McpError>> {
+        let repo = repo.as_deref().filter(|r| elsewhere::is_reference(r))?;
+        if let Some(refused) = Self::refuse_elsewhere([repo]) {
+            return Some(Ok(refused));
+        }
+        let request = match serde_json::to_value(request) {
+            Ok(request) => request,
+            Err(e) => return Some(Err(McpError::internal_error(e.to_string(), None))),
+        };
+        let remote = Request::GeneralRemote {
+            repo: repo.to_owned(),
+            request,
+        };
+        Some(self.run(Self::general_repo(), remote).await)
+    }
+
     #[tool(
-        description = "The general chat's view across projects (L112): every registered repo with its main chat's state (running, queue, pending approvals and questions for the owner, queued exit, session lanes), its running agents, whether a watch includes it and any message from the general chat it hasn't answered; plus the watches."
+        description = "The general chat's view across projects (L112): every registered repo with its main chat's state (running, queue, pending approvals and questions for the owner, queued exit, session lanes), its running agents, whether a watch includes it and any message from the general chat it hasn't answered; plus the watches. For the general chat on the computer it lives on, also `machines`: the owner's other computers (L117), each with its projects in the same shape, where `path` is the reference (@machine:<id>:<path there>) to pass as `repo` to pons_general_send, pons_general_watch, pons_chat_log and pons_chat_status; a computer that can't be asked has `error` (offline, kept out) and its last known projects."
     )]
     async fn pons_general_status(&self) -> Result<CallToolResult, McpError> {
-        self.run(Self::general_repo(), Request::GeneralStatus).await
+        let general = self.repo(Self::general_repo());
+        let mut status = match dispatch(&general, Request::GeneralStatus).await {
+            Ok(status) => status,
+            Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        };
+        // The owner's other machines (L117): the general chat's own server asks
+        // ponsd, which asks them.
+        if elsewhere::general_run() && elsewhere::any_other() {
+            match dispatch(&general, Request::GeneralMachines).await {
+                Ok(machines) => status["machines"] = machines,
+                Err(why) => status["machines_error"] = why.into(),
+            }
+        }
+        Self::reply(Ok(status))
     }
 
     #[tool(
@@ -3813,13 +4071,16 @@ a human's click; refused for chats and agents."
     }
 
     #[tool(
-        description = "Start watching repos for the general chat (L112), only when the owner asks (\"watch A and B and decide based on Y\"). While on, those repos' notable events (agent finished, checks failed, protected paths need approval, landed, the landing queue failed, their chat or agents ask the owner something, a queued exit ended) come to the general chat as events, and it may message their chats (pons_general_send) to act within the instructions. Approvals stay the owner's. Watches end with pons_general_unwatch or when the general chat's session ends."
+        description = "Start watching repos for the general chat (L112), only when the owner asks (\"watch A and B and decide based on Y\"). While on, those repos' notable events (agent finished, checks failed, protected paths need approval, landed, the landing queue failed, their chat or agents ask the owner something, a queued exit ended) come to the general chat as events, and it may message their chats (pons_general_send) to act within the instructions. Approvals stay the owner's. Watches end with pons_general_unwatch or when the general chat's session ends. A project on another of the owner's computers is named by its reference from pons_general_status (only the general chat, on the computer it lives on)."
     )]
     async fn pons_general_watch(
         &self,
         Parameters(args): Parameters<GeneralWatchArgs>,
     ) -> Result<CallToolResult, McpError> {
         if let Some(refused) = Self::refuse_outside_general("pons_general_watch") {
+            return Ok(refused);
+        }
+        if let Some(refused) = Self::refuse_elsewhere(args.repos.iter().map(String::as_str)) {
             return Ok(refused);
         }
         self.run(
@@ -3855,13 +4116,16 @@ a human's click; refused for chats and agents."
     }
 
     #[tool(
-        description = "Message a repo's main chat from the general chat (L112): the same path as the owner's message, from agent:general-chat. The general chat steers repo chats only this way; it isn't their agents' parent. Its answer comes back to the general chat as an event (or read it with pons_chat_log repo=<repo>). A watched repo's chat is messaged without asking; any other only when the owner asked for it in this conversation (the owner is asked to allow it)."
+        description = "Message a repo's main chat from the general chat (L112): the same path as the owner's message, from agent:general-chat. The general chat steers repo chats only this way; it isn't their agents' parent. Its answer comes back to the general chat as an event (or read it with pons_chat_log repo=<repo>). A watched repo's chat is messaged without asking; any other only when the owner asked for it in this conversation (the owner is asked to allow it). A project on another of the owner's computers is named by its reference from pons_general_status (@machine:<id>:<path there>); that computer must be online."
     )]
     async fn pons_general_send(
         &self,
         Parameters(args): Parameters<GeneralSendArgs>,
     ) -> Result<CallToolResult, McpError> {
         if let Some(refused) = Self::refuse_outside_general("pons_general_send") {
+            return Ok(refused);
+        }
+        if let Some(refused) = Self::refuse_elsewhere([args.repo.as_str()]) {
             return Ok(refused);
         }
         self.run(
@@ -4859,8 +5123,9 @@ Validated before it's written; returns the settings in effect."
         Parameters(args): Parameters<AgentConfigSetArgs>,
     ) -> Result<CallToolResult, McpError> {
         if pons_core::agent_settings::is_owner_only_key(&args.key)
-            && let Err(e) =
-                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+            && let Err(e) = pons_api::chat::approvals::refuse_owner_only_in_runs(
+                pons_core::agent_settings::owner_only_key_name(&args.key),
+            )
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(e)]));
         }
@@ -4881,8 +5146,9 @@ presets.<name> removes a preset."
         Parameters(args): Parameters<AgentConfigUnsetArgs>,
     ) -> Result<CallToolResult, McpError> {
         if pons_core::agent_settings::is_owner_only_key(&args.key)
-            && let Err(e) =
-                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
+            && let Err(e) = pons_api::chat::approvals::refuse_owner_only_in_runs(
+                pons_core::agent_settings::owner_only_key_name(&args.key),
+            )
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(e)]));
         }
@@ -5121,17 +5387,29 @@ with <<<<<<< ======= >>>>>>> in the lane and land again. Pass your identity as a
 Issues (synced with GitHub by pons_issue_sync) say what to work on: pick one from pons_issue_list and start with \
 pons_lane_new issue=<key> (its title becomes the intent); landing comments on and closes it.")]
 impl ServerHandler for PonsMcp {
-    /// Every tool call: in a run, the owner's tools are refused and some
-    /// others ask the owner first.
+    /// Every tool call: in a run, what it does is the run's (it can't sign
+    /// as a person), the owner's tools are refused and some others ask the
+    /// owner first. Behind a run's door, the run's policy and approval mode
+    /// are applied here too, whoever is on the other end.
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if approvals::in_run()
+            && let Some(args) = request.arguments.as_mut()
+        {
+            approvals::own_actor(args);
+        }
         let tool = request.name.as_ref();
         let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
         if approvals::in_run()
             && let Some(why) = approvals::owner_only_refusal(tool, &input)
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+        }
+        if pons_api::door::served()
+            && let Err(why) = approvals::door_check(&self.default_repo, tool, &input).await
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
         }

@@ -29,6 +29,11 @@ pub struct Said {
     /// Where it thinks General lives.
     #[serde(default)]
     pub home: Option<Home>,
+    /// Its Pons takes the messages General sends its projects as General's
+    /// (`agent:general-chat`), not the owner's word (L117, release B part 2).
+    /// An older one doesn't say, and General doesn't direct its projects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directed: bool,
 }
 
 impl Said {
@@ -46,6 +51,7 @@ pub fn say() -> Result<Said, String> {
     Ok(Said {
         first_used: crate::chat::general::first_used()?,
         home: general_home::read().map_err(err)?.home,
+        directed: true,
     })
 }
 

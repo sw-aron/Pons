@@ -201,6 +201,7 @@ async fn lane_agent_follow_ups_through_ponsd() {
                 model: None,
                 effort: None,
                 attachments: Vec::new(),
+                general_relay: false,
             },
         )
         .await

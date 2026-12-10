@@ -23,7 +23,7 @@
 //!   tested and landed like any other, then published.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use pons_core::trunk::{self, Health, Observed, RepoTrunk, RevertProposal, Suspect, TrunkAlert};
@@ -360,7 +360,7 @@ fn pick_target(root: &Path, state: &RepoTrunk, target: Option<&str>) -> Result<S
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = pons_platform::git::command()
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -649,7 +649,7 @@ async fn land_plain(
 /// Undo `patch` (a commit's diff) in `dir`'s working copy.
 fn apply_reverse(dir: &Path, patch: &str) -> Result<(), String> {
     use std::io::Write as _;
-    let mut child = Command::new("git")
+    let mut child = pons_platform::git::command()
         .args(["apply", "-R", "--whitespace=nowarn", "-"])
         .current_dir(dir)
         .stdin(Stdio::piped())
@@ -743,7 +743,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let run = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = std::process::Command::new("git")
                 .args(args)
                 .current_dir(root)
                 .output()

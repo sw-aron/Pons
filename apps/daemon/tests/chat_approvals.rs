@@ -241,8 +241,9 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
     assert_eq!(body["result"]["answered_by"], "human:ipad");
 
     // The approval mode is the owner's (#144): a maintainer can't change
-    // it, the owner can, and it's recorded as the device whatever `by`
-    // claims (an agent claim included).
+    // it, the owner can, and it's recorded as the device whichever person
+    // `by` names. An agent claim stays the agent's, even on the owner's
+    // token, and is refused with nothing changed (L117).
     let (status, body) = rpc(
         &addr,
         &maintainer.token,
@@ -257,7 +258,21 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
         &owner.token,
         &root,
         "chat_mode",
-        json!({ "mode": "ask", "by": "agent:main-chat" }),
+        json!({ "mode": "full", "by": "agent:main-chat" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let refused = body["error"].as_str().unwrap_or_default();
+    assert!(refused.contains("only a person"), "{body}");
+    assert!(refused.contains("agent:main-chat"), "{body}");
+    let (_, body) = rpc(&addr, &owner.token, &root, "chat_status", Value::Null).await;
+    assert!(body["result"]["approval_mode_chosen"].is_null(), "{body}");
+    let (status, body) = rpc(
+        &addr,
+        &owner.token,
+        &root,
+        "chat_mode",
+        json!({ "mode": "ask", "by": "human:someone-else" }),
     )
     .await;
     assert_eq!(status, 200, "{body}");

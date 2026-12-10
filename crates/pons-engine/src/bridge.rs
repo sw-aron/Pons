@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
@@ -1284,7 +1284,7 @@ pub(crate) fn cloud_env(root: &Path, remote: &str) -> Result<Vec<(String, String
 }
 
 fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
-    Command::new("git")
+    pons_platform::git::command()
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .current_dir(root)
         .stdin(Stdio::null())

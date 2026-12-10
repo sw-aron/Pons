@@ -98,6 +98,36 @@ pub enum Error {
         context: &'static str,
         message: String,
     },
+    /// A landing or lane removal was committed, then a later step (files,
+    /// bookkeeping, a fetch to push again) failed. The lane is closed all
+    /// the same, and this says so. Whether a lane closed is told from the
+    /// repos ([`crate::PonsRepo::lane_fate`]), never from which error this is.
+    #[error("{source} (lane {lane:?} was {done} all the same)")]
+    AfterCommit {
+        lane: String,
+        /// "landed" or "removed".
+        done: &'static str,
+        source: Box<Error>,
+    },
+}
+
+impl Error {
+    /// `e` happened after lane `lane`'s landing (or removal) committed. A
+    /// failed commit counts as committed too: whether it went through
+    /// isn't known, and taking the lane for closed is the safe side.
+    pub(crate) fn after_commit<E: Into<Error>>(
+        lane: &str,
+        done: &'static str,
+    ) -> impl Fn(E) -> Error {
+        move |e| match e.into() {
+            e @ Error::AfterCommit { .. } => e,
+            e => Error::AfterCommit {
+                lane: lane.to_owned(),
+                done,
+                source: Box::new(e),
+            },
+        }
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

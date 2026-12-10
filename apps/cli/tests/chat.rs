@@ -1458,7 +1458,7 @@ fn a_process_that_stops_reading_is_restarted_and_gets_the_message() {
     let status = env.wait_until("the messages to be answered", |s| {
         s["queued"] == 0 && s["running"] == false && s["turns"].as_u64() >= Some(2)
     });
-    assert_eq!(env.processes(), 2, "{status}");
+    assert_eq!(env.processes(), 2, "{status} {:?}", notices(&env));
     assert_eq!(env.arg_after(1, "--resume"), Some(session));
     let entries = env.entries();
     let answered: Vec<Value> = entries
@@ -1965,6 +1965,252 @@ fn general_watches_and_messages_to_repo_chats() {
     assert_eq!(env.json(&["general", "watches"]), json!([]));
 }
 
+/// Projects on the owner's other machines (L117): only the general chat's
+/// own server passes a reference on, and only to ponsd; lane agents, repo
+/// chats and agents outside Pons are refused, by MCP and by the CLI.
+#[test]
+fn only_the_general_chat_names_another_machines_project() {
+    let env = Env::new();
+    let root = std::fs::canonicalize(&env.root).unwrap();
+    let root = root.to_string_lossy().into_owned();
+    let workspace = env.json(&["chat", "--general", "status"])["repo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let elsewhere = "@machine:nOther:/somewhere/project";
+    let calls = [
+        ("pons_chat_log", json!({ "repo": elsewhere })),
+        ("pons_chat_status", json!({ "repo": elsewhere })),
+        (
+            "pons_general_send",
+            json!({ "repo": elsewhere, "message": "hi" }),
+        ),
+        (
+            "pons_general_watch",
+            json!({ "repos": [elsewhere], "instructions": "x" }),
+        ),
+    ];
+    for vars in [
+        vec![("PONS_LANE", "fix"), ("PONS_AGENT_REPO", root.as_str())],
+        // A lane agent started with the general chat's variables too.
+        vec![("PONS_LANE", "fix"), ("PONS_CHAT", workspace.as_str())],
+        vec![("PONS_CHAT", root.as_str())],
+        // An agent outside Pons, with its own `pons mcp`.
+        vec![],
+        vec![("PONS_ACTOR", "agent:general-chat")],
+    ] {
+        let (mut child, mut mcp) = start_mcp(&env, &vars);
+        for (tool, args) in &calls {
+            let (is_error, text) = mcp.call_tool(tool, args.clone());
+            assert!(is_error, "{vars:?} {tool}: {text}");
+            assert!(
+                text.contains("only by the General chat") || text.contains("general chat's"),
+                "{vars:?} {tool}: {text}"
+            );
+        }
+        child.kill().unwrap();
+    }
+    for vars in [
+        vec![("PONS_LANE", "fix")],
+        vec![("PONS_CHAT", root.as_str())],
+        vec![("PONS_ACTOR", "agent:x")],
+    ] {
+        for args in [
+            &["general", "send", elsewhere, "hi"][..],
+            &["general", "watch", elsewhere, "-m", "x"],
+        ] {
+            let out = env
+                .command()
+                .args(args)
+                .envs(vars.iter().copied())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{vars:?} {args:?}");
+            assert!(
+                stderr.contains("only by the General chat"),
+                "{vars:?} {args:?}: {stderr}"
+            );
+        }
+    }
+
+    // The general chat's own server passes it on; without ponsd on General's
+    // computer nothing goes out.
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &workspace)]);
+    for (tool, args) in &calls[..3] {
+        let (is_error, text) = mcp.call_tool(tool, args.clone());
+        assert!(is_error, "{tool}: {text}");
+        assert!(text.contains("background service"), "{tool}: {text}");
+    }
+    // Alone, its status has nothing about other computers.
+    let (is_error, text) = mcp.call_tool("pons_general_status", json!({}));
+    assert!(!is_error, "{text}");
+    let status: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        status.get("machines").is_none() && status.get("machines_error").is_none(),
+        "{status}"
+    );
+    child.kill().unwrap();
+}
+
+/// The general chat messages an unwatched project's chat only with the
+/// owner's yes to that message (L112): its run's `pons general send` and its
+/// MCP tool called without the permission prompt's yes are refused before
+/// anything is sent, in every approval mode; a watched project's go.
+#[test]
+fn the_general_chat_messages_an_unwatched_project_only_with_the_owners_yes() {
+    let env = Env::new();
+    let root = std::fs::canonicalize(&env.root).unwrap();
+    let root = root.to_string_lossy().into_owned();
+    let workspace = env.json(&["chat", "--general", "status"])["repo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let from_general = |text: &str| {
+        env.command()
+            .env("PONS_CHAT", &workspace)
+            .args(["general", "send", &root, text])
+            .output()
+            .unwrap()
+    };
+    let got = |text: &str| {
+        env.entries()
+            .iter()
+            .chain(env.json(&["chat", "status"])["queue"].as_array().unwrap())
+            .any(|e| e["text"].as_str().is_some_and(|t| t.contains(text)))
+    };
+    for mode in ["ask", "auto", "full"] {
+        env.ok(&["chat", "--general", "mode", mode]);
+        let text = format!("unwatched in {mode}");
+        let out = from_general(&text);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{mode}");
+        assert!(stderr.contains("isn't watched"), "{mode}: {stderr}");
+        let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &workspace)]);
+        let (is_error, said) = mcp.call_tool(
+            "pons_general_send",
+            json!({ "repo": root, "message": text }),
+        );
+        assert!(is_error && said.contains("isn't watched"), "{mode}: {said}");
+        assert!(!got(&text), "{mode}: nothing was sent");
+
+        let w = env.json(&["general", "watch", &root, "-m", "x"]);
+        let text = format!("watched in {mode}");
+        let out = from_general(&text);
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (is_error, said) = mcp.call_tool(
+            "pons_general_send",
+            json!({ "repo": root, "message": format!("{text} (mcp)") }),
+        );
+        assert!(!is_error, "{mode}: {said}");
+        child.kill().unwrap();
+        assert!(got(&text) && got(&format!("{text} (mcp)")), "{mode}");
+        let id = w["id"].to_string();
+        env.ok(&["general", "unwatch", "--id", &id]);
+    }
+    // A person's own message always goes.
+    env.ok(&["general", "send", &root, "from the owner"]);
+    assert!(got("from the owner"));
+}
+
+/// The general chat's ordinary `chat send` to a project gets the same check
+/// as `general send` (L112): the check is where every message is queued, so
+/// its run's CLI (as itself, or calling itself something else) and an MCP
+/// server that says it's the general chat are refused before anything is
+/// queued; the general chat's own MCP server doesn't offer the tool. A
+/// watched project's go, and so do the owner's own.
+#[test]
+fn the_general_chats_ordinary_chat_send_is_checked_too() {
+    let env = Env::new();
+    let root = std::fs::canonicalize(&env.root).unwrap();
+    let root = root.to_string_lossy().into_owned();
+    let workspace = env.json(&["chat", "--general", "status"])["repo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let got = |text: &str| {
+        env.entries()
+            .iter()
+            .chain(env.json(&["chat", "status"])["queue"].as_array().unwrap())
+            .any(|e| e["text"].as_str().is_some_and(|t| t.contains(text)))
+    };
+    let runs = [
+        vec![("PONS_CHAT", workspace.as_str())],
+        vec![
+            ("PONS_CHAT", workspace.as_str()),
+            ("PONS_ACTOR", "agent:general-chat@opus"),
+        ],
+        vec![
+            ("PONS_CHAT", workspace.as_str()),
+            ("PONS_ACTOR", "agent:someone-else"),
+        ],
+        vec![("PONS_ACTOR", "agent:general-chat")],
+    ];
+    for (i, vars) in runs.iter().enumerate() {
+        for spoof in [false, true] {
+            let text = format!("unwatched cli {i} {spoof}");
+            let mut cmd = env.command();
+            cmd.envs(vars.iter().copied()).args(["chat", "send", &text]);
+            if spoof {
+                cmd.args(["--actor", "human:owner"]);
+            }
+            let out = cmd.output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{vars:?} {spoof}");
+            assert!(stderr.contains("isn't watched"), "{vars:?}: {stderr}");
+            assert!(!got(&text), "{vars:?} {spoof}: nothing was queued");
+        }
+    }
+    // MCP: the general chat's own server has no pons_chat_send; one that
+    // says it's the general chat is checked.
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &workspace)]);
+    let (is_error, said) = mcp.call_tool(
+        "pons_chat_send",
+        json!({ "repo": root, "message": "unwatched mcp own" }),
+    );
+    assert!(is_error && said.contains("isn't available"), "{said}");
+    child.kill().unwrap();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_ACTOR", "agent:general-chat@x")]);
+    for actor in [None, Some("human:owner")] {
+        let mut args = json!({ "repo": root, "message": "unwatched mcp" });
+        if let Some(actor) = actor {
+            args["actor"] = actor.into();
+        }
+        let (is_error, said) = mcp.call_tool("pons_chat_send", args);
+        assert!(is_error && said.contains("isn't watched"), "{said}");
+    }
+    assert!(!got("unwatched mcp"), "nothing was queued");
+
+    // Watched: they go.
+    let w = env.json(&["general", "watch", &root, "-m", "x"]);
+    let out = env
+        .command()
+        .env("PONS_CHAT", &workspace)
+        .args(["chat", "send", "watched cli"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (is_error, said) = mcp.call_tool(
+        "pons_chat_send",
+        json!({ "repo": root, "message": "watched mcp" }),
+    );
+    assert!(!is_error, "{said}");
+    child.kill().unwrap();
+    assert!(got("watched cli") && got("watched mcp"));
+    env.ok(&["general", "unwatch", "--id", &w["id"].to_string()]);
+    // The owner's own always go.
+    env.ok(&["chat", "send", "from the owner"]);
+    assert!(got("from the owner"));
+}
+
 /// Approvals across projects (L119): the general chat's agent can look, but
 /// its identity and environment answer nothing in any project, whatever it
 /// claims to be; a person still can.
@@ -2150,6 +2396,9 @@ fn agent_messages_cannot_become_owner_answers() {
             );
         }
     }
+    // The general chat's messages: the repo is watched, so they go without
+    // asking (an unwatched one needs the owner's yes to each).
+    env.ok(&["general", "watch", &root, "-m", "x"]);
     let out = env
         .command()
         .env("PONS_CHAT", &general)

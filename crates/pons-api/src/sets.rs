@@ -106,6 +106,7 @@ fn resolve_repo(cwd: &Path, reference: &str) -> Result<RepoEntry, String> {
     if let Some(entry) = repos.iter().find(|r| r.path == root_str) {
         return Ok(entry.clone());
     }
+    crate::sandbox::check_new_repo(&root)?;
     registry::add(&root, None).map_err(|e| e.to_string())
 }
 

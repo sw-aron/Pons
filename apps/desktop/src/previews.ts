@@ -24,6 +24,8 @@ export interface Preview {
   exit_code: number | null;
   ended_at: number | null;
   secrets: { name: string; version: number }[];
+  /** Whether it runs in the sandbox (Settings › Agents). */
+  sandboxed?: boolean;
 }
 export interface PreviewPlan {
   command: string;

@@ -339,6 +339,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
                 model: None,
                 effort: None,
                 attachments: Vec::new(),
+                general_relay: false,
             },
         )
         .await
@@ -417,6 +418,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
                 model: None,
                 effort: None,
                 attachments: Vec::new(),
+                general_relay: false,
             },
         )
         .await

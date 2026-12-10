@@ -551,7 +551,17 @@ async fn agent_start(
     role: Option<String>,
     tier: Option<String>,
     continue_on_failure: Option<bool>,
+    without_sandbox: Option<bool>,
+    confirm_human: Option<bool>,
 ) -> Reply {
+    // Outside the sandbox only on a person's click (the app asks first).
+    let without_sandbox = without_sandbox.unwrap_or(false);
+    if without_sandbox && confirm_human != Some(true) {
+        return Err(
+            "starting an agent without the sandbox needs confirm_human, set on a person's click"
+                .into(),
+        );
+    }
     let options = pons_api::AgentStartOptions {
         lane,
         task,
@@ -566,6 +576,7 @@ async fn agent_start(
         tier,
         queue: queue.unwrap_or(false),
         continue_on_failure: continue_on_failure.unwrap_or(false),
+        without_sandbox,
         ..Default::default()
     };
     if options.queue {

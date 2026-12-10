@@ -64,6 +64,7 @@ pub mod decisions;
 pub mod events;
 pub mod general;
 pub mod live;
+pub mod secrets;
 pub mod shell;
 pub mod waiting;
 
@@ -165,6 +166,9 @@ pub struct RunningTurn {
     /// When a stop was asked for, unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_at: Option<i64>,
+    /// Whether its process runs in the sandbox (Settings › Agents).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandboxed: bool,
 }
 
 /// `chat.json`.
@@ -435,6 +439,16 @@ pub enum ChatEntryKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         capped: bool,
     },
+    /// An agent asks the owner for a secret (L120, see [`secrets`]); `id`
+    /// is the request's. The apps show it as a card with a masked field;
+    /// its state is in the chat's status (`secret_requests`). Never a value.
+    SecretRequest {
+        id: u64,
+        name: String,
+        reason: String,
+        scope: secrets::SecretScope,
+        asked_by: String,
+    },
     /// A command ended.
     ShellEnd {
         id: u64,
@@ -538,6 +552,14 @@ pub struct ChatStatus {
     /// for them: they're questions the chat left to answer when convenient.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<decisions::Decision>,
+    /// Secrets the chat asked for (L120): open, saved, and the latest
+    /// closed ones. Names and reasons, never values.
+    #[serde(default)]
+    pub secret_requests: Vec<secrets::SecretRequest>,
+    /// Whether the chat's process (the live one, or the running turn's)
+    /// runs in the sandbox (Settings › Agents).
+    #[serde(default)]
+    pub sandboxed: bool,
 }
 
 /// A chat session, archived or current (`pons chat sessions`).
@@ -648,6 +670,11 @@ pub struct ChatSendOptions {
     pub attachments: Vec<AttachmentInput>,
     /// Set for Pons events (#65): the event's source, e.g. `checks_failed`.
     pub event: Option<String>,
+    /// A message from the general chat that the machine it lives on relayed
+    /// and checked there (L117): [`send`] doesn't check it again. Only
+    /// ponsd's `/v1/rpc` sets it, for that machine; never read from a request.
+    #[serde(skip)]
+    pub general_relay: bool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -856,6 +883,11 @@ fn status_of(state: &ChatState) -> ChatStatus {
         general: general::is_general(Path::new(&state.repo)),
         watches: state.watches.clone(),
         decisions: decisions::open(state),
+        secret_requests: secrets::for_chat(Path::new(&state.repo), None),
+        sandboxed: match &state.live {
+            Some(p) => p.sandboxed,
+            None => state.running.as_ref().is_some_and(|t| t.sandboxed),
+        },
     }
 }
 
@@ -971,6 +1003,11 @@ pub fn open(root: &Path, limit: Option<usize>) -> Result<ChatOpened, String> {
 
 /// Queue a message (or a Pons event). A runner must then be started (see
 /// [`needs_runner`]); `dispatch` does that.
+///
+/// Every message to a chat comes through here, whoever sends it and by
+/// whichever path (CLI, MCP, ponsd's socket, `/v1/rpc`, `general_send`), so
+/// the general chat's are checked here ([`general::check_message`]): to a
+/// project no watch includes, only with the owner's yes to that message.
 pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> {
     let text = options.text.trim();
     if text.is_empty() && options.attachments.is_empty() {
@@ -985,13 +1022,16 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
         .from
         .clone()
         .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string());
+    // Before anything is queued.
+    let grant = general::check_message(root, &from, options)?;
     let ((id, queued), _) = update(root, |chat| {
         let sent = send_in(chat, options, &from, loaded)?;
         if let Some(effort) = &effort {
             chat.state.effort = Some(effort.clone()).filter(|e| !e.is_empty());
         }
         Ok(sent)
-    })?;
+    })
+    .inspect_err(|_| general::give_back(grant))?;
     Ok(ChatSent {
         id,
         queued,
@@ -1372,15 +1412,27 @@ pub(crate) enum MessageTurn {
 pub(crate) fn message_turn(root: &Path, id: u64) -> MessageTurn {
     let dir = chat_dir(root);
     let state = read_state(&dir, root);
-    if state.queue.iter().any(|m| m.id == id)
+    let pending = state.queue.iter().any(|m| m.id == id)
         || state
             .running
             .as_ref()
-            .is_some_and(|r| r.messages.contains(&id))
-    {
+            .is_some_and(|r| r.messages.contains(&id));
+    message_turn_in(id, pending, state.running.is_some(), &read_entries(&dir))
+}
+
+/// [`message_turn`] from what's known of a chat: whether the message is
+/// still queued or in the running turn (`pending`), whether a turn runs,
+/// and the transcript (at least everything after the message). Also for a
+/// chat on another machine (L117), read through its `chat_log`.
+pub(crate) fn message_turn_in(
+    id: u64,
+    pending: bool,
+    running: bool,
+    entries: &[ChatEntry],
+) -> MessageTurn {
+    if pending {
         return MessageTurn::Pending;
     }
-    let entries = read_entries(&dir);
     let turn = entries.iter().find_map(|e| match &e.entry {
         ChatEntryKind::TurnStart { messages, .. } | ChatEntryKind::TurnInput { messages }
             if messages.contains(&id) =>
@@ -1390,7 +1442,7 @@ pub(crate) fn message_turn(root: &Path, id: u64) -> MessageTurn {
         _ => None,
     });
     let Some(turn) = turn else {
-        if state.running.is_some() {
+        if running {
             return MessageTurn::Pending;
         }
         return MessageTurn::Ended {
@@ -2007,10 +2059,14 @@ fn start_turn(
             live: None,
             first_line: 0,
             stop_at: None,
+            sandboxed: false,
         };
         let mode = effective_approval_mode(&chat.state);
         match spawn_turn(root, &chat.dir, &turn, &prompt, mode) {
-            Ok(pid) => turn.pid = pid,
+            Ok((pid, sandboxed)) => {
+                turn.pid = pid;
+                turn.sandboxed = sandboxed;
+            }
             Err(e) => {
                 let _ = std::fs::write(turn_file(&chat.dir, n, "exit"), "127\n");
                 turn.spawn_error = Some(e);
@@ -2173,7 +2229,7 @@ pub(crate) fn claude_settings(
         let rule = format!("mcp__pons__{tool}");
         if !in_general {
             deny.push(rule);
-        } else if *tool == "pons_general_send" {
+        } else if approvals::ASK_IN_EVERY_MODE.contains(tool) {
             ask.push(rule);
         } else {
             allow.push(rule);
@@ -2208,23 +2264,43 @@ pub(crate) fn claude_settings(
     }))
 }
 
-/// The MCP config that runs this machine's `pons mcp` for the repo.
-pub(crate) fn mcp_config(root: &Path, model: Option<&str>) -> Value {
-    approvals::pons_mcp_config(&[
+/// Who the chat's runs are: its actor, thread and repo.
+fn chat_identity(root: &Path, model: Option<&str>) -> [(&'static str, String); 3] {
+    [
         ("PONS_ACTOR", chat_actor(root, model)),
         ("PONS_THREAD", chat_thread(root)),
         ("PONS_CHAT", root_string(root)),
-    ])
+    ]
 }
 
-/// The `claude` arguments for a turn (the prompt goes on stdin).
+/// The MCP config that runs this machine's `pons mcp` for the repo.
+pub(crate) fn mcp_config(root: &Path, model: Option<&str>) -> Value {
+    approvals::pons_mcp_config(&chat_identity(root, model))
+}
+
+/// The sandbox for the chat's process, if agents run in one here: its
+/// lanes (the general chat's: its workspace and every repo's lanes) are
+/// what it can change. An error means it mustn't start.
+pub(crate) fn chat_sandbox(
+    root: &Path,
+    model: Option<&str>,
+) -> Result<Option<crate::sandbox::Sandboxed>, String> {
+    crate::sandbox::for_agent(
+        crate::sandbox::Work::Chat(root),
+        &chat_identity(root, model),
+    )
+}
+
+/// The `claude` arguments for a turn (the prompt goes on stdin). In
+/// `sandboxed`, its Pons tools use that run's own connection.
 pub(crate) fn claude_args(
     root: &Path,
     turn: &RunningTurn,
     mode: ApprovalMode,
+    sandboxed: Option<&crate::sandbox::Sandboxed>,
 ) -> Result<Vec<String>, String> {
     let lanes = lanes_dir(root);
-    let prompt = if general::is_general(root) {
+    let mut prompt = if general::is_general(root) {
         general::prompt(root)
     } else {
         PROMPT
@@ -2255,6 +2331,10 @@ pub(crate) fn claude_args(
     }
     args.push("--settings".into());
     args.push(claude_settings(root, &lanes, mode)?.to_string());
+    if sandboxed.is_some() {
+        prompt.push_str("\n\n");
+        prompt.push_str(crate::sandbox::CHAT_NOTE);
+    }
     args.push("--append-system-prompt".into());
     args.push(prompt);
     // The chat's own model and effort win (#104); otherwise the orchestrator
@@ -2277,7 +2357,10 @@ pub(crate) fn claude_args(
     // Variadic, so it goes last: nothing after it can be taken for a config.
     args.push("--strict-mcp-config".into());
     args.push("--mcp-config".into());
-    args.push(mcp_config(root, turn.model.as_deref()).to_string());
+    args.push(match sandboxed {
+        Some(sandboxed) => sandboxed.mcp_config().to_string(),
+        None => mcp_config(root, turn.model.as_deref()).to_string(),
+    });
     Ok(args)
 }
 
@@ -2288,31 +2371,39 @@ pub(crate) fn claude_program() -> std::ffi::OsString {
 
 /// Start `claude` (or `$PONS_CLAUDE`) for a turn in the background, writing
 /// to the turn's log.
-/// Returns the wrapper's pid (its own process group).
+/// Returns the wrapper's pid (its own process group), and whether it's in
+/// the sandbox.
 fn spawn_turn(
     root: &Path,
     dir: &Path,
     turn: &RunningTurn,
     prompt: &str,
     mode: ApprovalMode,
-) -> Result<u32, String> {
+) -> Result<(u32, bool), String> {
     let n = turn.turn;
     let log = turn_file(dir, n, "log");
     let exit = turn_file(dir, n, "exit");
     let prompt_file = turn_file(dir, n, "prompt");
     let _ = std::fs::remove_file(&exit);
+    let sandboxed = chat_sandbox(root, turn.model.as_deref())?;
     // First: where Claude's rules don't work, it's refused.
-    let args: Vec<std::ffi::OsString> = claude_args(root, turn, mode)?
-        .into_iter()
-        .map(Into::into)
-        .collect();
+    let mut run: Vec<std::ffi::OsString> = vec![claude_program()];
+    run.extend(
+        claude_args(root, turn, mode, sandboxed.as_ref())?
+            .into_iter()
+            .map(Into::into),
+    );
+    let run = match &sandboxed {
+        Some(sandboxed) => sandboxed.argv(&run)?,
+        None => run,
+    };
     pons_platform::private::write(&prompt_file, prompt)
         .map_err(|e| format!("writing prompt: {e}"))?;
     let out =
         pons_platform::private::create(&log).map_err(|e| format!("creating turn log: {e}"))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let mut command = Background {
-        run: Run::Program(&claude_program(), &args),
+        run: Run::Program(&run[0], &run[1..]),
         exit: &exit,
         exit_var: "PONS_AGENT_EXIT",
         stdin: Some(("PONS_CHAT_PROMPT", &prompt_file)),
@@ -2335,7 +2426,7 @@ fn spawn_turn(
     crate::agent_guard::check_command(&command, &claude_program())?;
     let child = process::spawn_detached(&mut command)
         .map_err(|e| format!("could not start claude: {e}"))?;
-    Ok(child.id())
+    Ok((child.id(), sandboxed.is_some()))
 }
 
 /// Follow a turn's raw log into the transcript until the process exits, then
@@ -2845,6 +2936,9 @@ pub fn render_entry(entry: &ChatEntry) -> String {
                 parts.join(", ")
             )
         }
+        ChatEntryKind::SecretRequest {
+            id, name, reason, ..
+        } => format!("— secret request #{id}: {name} ({reason}); the owner answers on its card"),
         ChatEntryKind::Notice { text } => format!("— {text}"),
         ChatEntryKind::MessageUnsent { id, by } => match by {
             Some(by) => format!("— message {id} unsent by {by}"),
@@ -3457,6 +3551,7 @@ warning: something on stderr
             live: None,
             first_line: 0,
             stop_at: None,
+            sandboxed: false,
         };
         let root = Path::new("/r/app");
         for (mode, flag) in [
@@ -3479,7 +3574,7 @@ warning: something on stderr
                     .is_some_and(|d| d.starts_with("Edit(") && d.ends_with("/agents.toml)"))),
                 "{mode}: {deny:?}"
             );
-            let args = claude_args(root, &turn, mode).unwrap();
+            let args = claude_args(root, &turn, mode, None).unwrap();
             let i = args.iter().position(|a| a == "--permission-mode").unwrap();
             assert_eq!(args[i + 1], flag);
             assert!(args.contains(&approvals::PROMPT_TOOL.to_owned()), "{mode}");
@@ -3488,6 +3583,13 @@ warning: something on stderr
 
     /// Point `PONS_HOME` at a temp dir for the tests that store chats (only
     /// these tests in this crate read it).
+    /// The general chat is one per home, and the tests share a home: hold
+    /// this while a test uses it.
+    pub(crate) fn general_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn temp_home() -> &'static Path {
         static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         HOME.get_or_init(|| {
@@ -3497,6 +3599,14 @@ warning: something on stderr
             dir
         })
         .path()
+    }
+
+    /// Register a repo in [`temp_home`], one test at a time: the registry
+    /// is read, changed and written whole, so two at once can lose one.
+    pub(crate) fn register(root: &Path, name: &str) {
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        pons_core::registry::add(root, Some(name)).unwrap();
     }
 
     /// #183: a queued message can be taken back; one a turn has (taken in,
@@ -3530,6 +3640,7 @@ warning: something on stderr
                 live: None,
                 first_line: 0,
                 stop_at: None,
+                sandboxed: false,
             });
             Ok(())
         })
@@ -3675,6 +3786,7 @@ warning: something on stderr
                 live: None,
                 first_line: 0,
                 stop_at: None,
+                sandboxed: false,
             });
             Ok(())
         })
@@ -4009,6 +4121,7 @@ warning: something on stderr
                 live: None,
                 first_line: 0,
                 stop_at: None,
+                sandboxed: false,
             };
             std::fs::write(turn_file(&chat.dir, turn.turn, "log"), stream).unwrap();
             std::fs::write(turn_file(&chat.dir, turn.turn, "exit"), "0\n").unwrap();

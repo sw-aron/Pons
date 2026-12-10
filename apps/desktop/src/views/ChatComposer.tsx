@@ -429,7 +429,7 @@ export function Composer(props: ComposerProps) {
       {note && <div className="composer-note small-text">{note}</div>}
       {shell && (
         <div className="composer-note small-text faint ellipsis" title={runDir ?? undefined}>
-          Runs as you{machine ? ` on ${machine.name}` : ""}{runDir ? ` in ${runDir}` : ""}. Its output shows here and goes with {noun}'s next turn.
+          Runs as you{status?.sandboxed ? ", outside the sandbox" : ""}{machine ? ` on ${machine.name}` : ""}{runDir ? ` in ${runDir}` : ""}. Its output shows here and goes with {noun}'s next turn.
         </div>
       )}
       <div className="chat-composer-bar">
@@ -449,6 +449,9 @@ export function Composer(props: ComposerProps) {
         )}
         {running && canClearQueue && status && status.queued > 0 && (
           <button type="button" className="btn ghost small" onClick={() => onStop(true)}>Stop and drop queue</button>
+        )}
+        {status?.sandboxed && (
+          <span className="faint small-text" title="This chat runs in the sandbox (Settings › Agents)">Sandboxed</span>
         )}
         {mode && <ApprovalModePicker {...mode} />}
         {!textOnly && <ModelPicker repo={repo} model={model} effort={effort}

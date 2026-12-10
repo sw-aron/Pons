@@ -46,6 +46,8 @@ import type {
   WhoAmI,
   Decision,
   DecisionSent,
+  SecretAnswered,
+  SecretFillInput,
   GeneralWatch,
 } from "./types";
 
@@ -148,6 +150,15 @@ export interface PonsClient {
   decisionAnswer(repo: string, id: number, choice: { option: string } | { text: string }): Promise<DecisionSent>;
   /** Close a decision unanswered; nothing is sent. */
   decisionDismiss(repo: string, id: number): Promise<Decision>;
+  /**
+   * Save the secret a request (L120) asks for, into the host's keychain. The value goes in this one request and is
+   * never returned or kept. Needs the owner (`secrets`).
+   */
+  chatSecretFill(repo: string, fill: SecretFillInput): Promise<SecretAnswered>;
+  /** Turn a secret request down; the agent is told. */
+  chatSecretDecline(repo: string, id: number): Promise<SecretAnswered>;
+  /** Delete the secret saved from a request: no command gets it any more. */
+  chatSecretDelete(repo: string, id: number): Promise<SecretAnswered>;
   /** Stop the general chat's watches (L112): one (`id`), some repos, or all. Returns those left. */
   generalUnwatch(opts: { id?: number; repos?: string[]; all?: boolean }): Promise<GeneralWatch[]>;
 

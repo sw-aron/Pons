@@ -113,6 +113,14 @@ pub struct AgentRun {
     /// The queued agent this run started from (`q<n>`), if any.
     #[serde(default)]
     pub queue_id: Option<String>,
+    /// Whether it runs in Pons's sandbox (Settings › Agents). A Codex agent
+    /// outside Full access keeps Codex's own instead.
+    #[serde(default)]
+    pub sandboxed: bool,
+    /// Started outside the sandbox while agents run in one: the owner chose
+    /// it for this run ([`AgentStartOptions::without_sandbox`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_sandbox: bool,
 }
 
 /// What a run is as a step of the lane's agent queue (#80).
@@ -353,6 +361,13 @@ pub struct AgentStartOptions {
     /// If this step fails, start the next queued agent anyway.
     #[serde(default)]
     pub continue_on_failure: bool,
+    /// Start this agent outside the sandbox, when agents run in one: the
+    /// owner's choice for one run (in the app, or `pons` in their own
+    /// terminal), refused from a chat or an agent's run. Only for an agent
+    /// that starts now: queued agents, follow-up messages and fixers run in
+    /// the sandbox.
+    #[serde(default)]
+    pub without_sandbox: bool,
 }
 
 impl AgentStartOptions {
@@ -416,6 +431,9 @@ pub async fn agent_start_with(
     if task.is_empty() && issue.is_none() {
         return Err("give the agent a task (or an issue to work on)".into());
     }
+    if options.without_sandbox {
+        refuse_without_sandbox_in_runs()?;
+    }
     // Agent settings (#90): fill in subscription, model and effort, check
     // them, and balance when no subscription was named.
     let choice = crate::agent_options::resolve_agent(Some(repo), &options.request()?)?;
@@ -470,6 +488,7 @@ pub async fn agent_start_with(
             kind: "task".to_owned(),
             effort: options.effort.clone(),
             step: options.step(),
+            without_sandbox: options.without_sandbox,
         },
     )?;
     let run = AgentRun {
@@ -484,6 +503,15 @@ pub async fn agent_start_with(
     // of the same name, moves to history).
     crate::agent_chat::started(&run, &body, true);
     Ok(run)
+}
+
+/// An error from inside a chat or an agent's run: only the owner starts an
+/// agent outside the sandbox.
+fn refuse_without_sandbox_in_runs() -> Result<(), String> {
+    if crate::chat::approvals::in_run() {
+        return Err("only the owner can start an agent without the sandbox (in the app, or with `pons` in their own terminal): the main chat and agents can't".into());
+    }
+    Ok(())
 }
 
 /// Save a lane's current run after changing it.
@@ -523,6 +551,9 @@ pub(crate) struct SpawnSpec {
     pub effort: Option<String>,
     /// Its step in the lane's agent queue (role, tier).
     pub step: Step,
+    /// Outside the sandbox, if agents run in one: the owner's choice for
+    /// this run ([`AgentStartOptions::without_sandbox`]).
+    pub without_sandbox: bool,
 }
 
 /// Start an agent in an existing lane, in the background.
@@ -577,7 +608,7 @@ fn secrets_prompt(injection: &Injection, needs: &[String]) -> String {
     if !lacking.is_empty() {
         text.push_str(&format!(
             "\n\nThis project's pons.toml says it needs these secrets, which you don't have: {}. \
-             Don't hard-code substitutes; if you need one, say so in your summary (a person can grant it with `pons secret grant`).",
+             Don't hard-code substitutes; if you need one, ask the owner with `pons_secret_ask` (they fill it into a card; use it with `pons_secret_run` and `secrets`) or say so in your summary (a person can grant it with `pons secret grant`).",
             lacking.join(", ")
         ));
     }
@@ -603,6 +634,10 @@ pub(crate) fn spawn_with(
 ) -> Result<AgentRun, String> {
     // Also check saved queues and follow-ups, before archiving an earlier run.
     check_agent(&spec.agent)?;
+    // Whether it runs in the sandbox, read for every run, Codex's in its
+    // own sandbox too: saved queue entries and fixers come here without
+    // `resolve_agent`. If it can't be told, the run doesn't start.
+    let sandbox_on = crate::sandbox::applies()?;
     let lane = view.lane.name.as_str();
     let root = pons_engine::find_root(Path::new(&view.lane.path)).map_err(|e| e.to_string())?;
     let repo_str = root.to_string_lossy().into_owned();
@@ -674,22 +709,46 @@ pub(crate) fn spawn_with(
         (_, Some(_)) => return Err("only Claude Code agents can take follow-up messages".into()),
         _ => None,
     };
+    let identity = [
+        ("PONS_ACTOR", actor.clone()),
+        ("PONS_THREAD", format!("pons:agent/{lane}")),
+        ("PONS_LANE", lane.to_owned()),
+        ("PONS_AGENT_REPO", repo_str.clone()),
+    ];
+    // In the sandbox when the owner says so; Codex keeps its own but in
+    // Full access (one doesn't start inside another).
+    let wraps = sandbox_on && (agent_name == "claude" || mode == ApprovalMode::Full);
+    // Unless the owner chose otherwise for this run.
+    let without_sandbox = wraps && spec.without_sandbox;
+    let sandboxed = if wraps && !without_sandbox {
+        crate::sandbox::for_agent(
+            crate::sandbox::Work::Lane(Path::new(&view.lane.path)),
+            &identity,
+        )?
+    } else {
+        None
+    };
     let approvals = spec.agent == "claude" && crate::chat::approvals::agent_approvals_enabled();
     if approvals {
         // Permission prompts go to Pons (#68): the policy allows lane work,
-        // a person answers the rest in the chat. The `pons` server gets the
-        // agent's identity and lane.
+        // a person answers the rest in the chat.
         argv.extend(crate::chat::approvals::prompt_tool_args());
-        argv.push("--mcp-config".to_owned());
-        argv.push(
-            crate::chat::approvals::pons_mcp_config(&[
-                ("PONS_ACTOR", actor.clone()),
-                ("PONS_THREAD", format!("pons:agent/{lane}")),
-                ("PONS_LANE", lane.to_owned()),
-                ("PONS_AGENT_REPO", repo_str.clone()),
-            ])
-            .to_string(),
-        );
+    }
+    match (&sandboxed, agent_name) {
+        // Its Pons tools, and no other MCP servers: through its own
+        // connection, which says who it is.
+        (Some(sandboxed), "claude") => {
+            argv.push("--strict-mcp-config".to_owned());
+            argv.push("--mcp-config".to_owned());
+            argv.push(sandboxed.mcp_config().to_string());
+        }
+        (Some(sandboxed), _) => argv.extend(codex_mcp_args(sandboxed)),
+        // The `pons` server gets the agent's identity and lane.
+        (None, _) if approvals => {
+            argv.push("--mcp-config".to_owned());
+            argv.push(crate::chat::approvals::pons_mcp_config(&identity).to_string());
+        }
+        (None, _) => {}
     }
     if spec.agent == "claude" {
         argv.push("-p".to_owned());
@@ -697,8 +756,12 @@ pub(crate) fn spawn_with(
     if resume.is_some() {
         argv.push(spec.prompt.clone());
     } else {
+        let note = match sandboxed {
+            Some(_) => format!("\n\n{}", crate::sandbox::LANE_NOTE),
+            None => String::new(),
+        };
         argv.push(format!(
-            "{}{}",
+            "{}{}{note}",
             spec.prompt,
             secrets_prompt(&injection, needs)
         ));
@@ -706,9 +769,14 @@ pub(crate) fn spawn_with(
 
     // A wrapper waits for the agent and writes its exit code, so status
     // survives this process exiting.
-    let args: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
+    let run: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    let run = match &sandboxed {
+        Some(sandboxed) => sandboxed.argv(&run)?,
+        None => run,
+    };
+    let args = &run[1..];
     let mut command = Background {
-        run: Run::Program(OsStr::new(&argv[0]), &args),
+        run: Run::Program(&run[0], args),
         exit: &exit_file,
         exit_var: "PONS_AGENT_EXIT",
         stdin: None,
@@ -765,9 +833,26 @@ pub(crate) fn spawn_with(
         tier: spec.step.tier,
         continue_on_failure: spec.step.continue_on_failure,
         queue_id: spec.step.queue_id,
+        sandboxed: sandboxed.is_some(),
+        without_sandbox,
     };
     write_state(&dir.join(format!("{key}.json")), &run)?;
     Ok(run)
+}
+
+/// Codex's settings for its Pons tools in the sandbox: this run's own
+/// connection, as overrides of its `pons` MCP server. The values are TOML,
+/// which JSON's strings and lists of them are.
+fn codex_mcp_args(sandboxed: &crate::sandbox::Sandboxed) -> Vec<String> {
+    let (command, args) = sandboxed.mcp_command();
+    let command = Value::from(command.to_string_lossy().into_owned());
+    let args = Value::from(args);
+    vec![
+        "-c".to_owned(),
+        format!("mcp_servers.pons.command={command}"),
+        "-c".to_owned(),
+        format!("mcp_servers.pons.args={args}"),
+    ]
 }
 
 fn write_state(path: &Path, run: &AgentRun) -> Result<(), String> {

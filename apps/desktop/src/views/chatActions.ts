@@ -4,7 +4,7 @@
 
 import type { Route } from "../App";
 import { machineStore } from "../api";
-import { GENERAL, isGeneral, isRemote, machineRepo, parseRepo } from "../machineRoute";
+import { GENERAL, generalProject, isGeneral } from "../machineRoute";
 import { normalizeTab } from "./RepoView";
 
 export interface ActionLink {
@@ -80,13 +80,9 @@ export function describeTool(repo: string, rawName: string, input: unknown, resu
   return named ? action : { ...action, links: action.links.filter((l) => !l.route) };
 }
 
-/** The project a general chat's call names. It's on that chat's computer (L117), whatever the name looks like. */
+/** The project a general chat's call names: on that chat's computer, or the one a reference names (L117). */
 function namedProject(general: string, name: string | undefined): string | undefined {
-  if (!name || name === GENERAL || isRemote(name)) return undefined;
-  const { machine } = parseRepo(general);
-  if (!machine) return name;
-  const there = machineStore.get()?.find((m) => m.id === machine)?.repos.find((r) => r.path === name || r.name === name);
-  return machineRepo(machine, there?.path ?? name);
+  return generalProject(general, name, machineStore.get());
 }
 
 function describe(repo: string, rawName: string, input: unknown, result: string | undefined, isError: boolean): ToolAction {

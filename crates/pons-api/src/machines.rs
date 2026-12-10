@@ -10,10 +10,13 @@
 //! either, goes through `outbound`, which checks that it's still the one
 //! that's meant.
 //!
-//! Sending is for the app, for a person. There is deliberately no CLI
-//! command, MCP tool or ponsd request for it, and it refuses inside a chat
-//! or a lane agent: an agent must not act as the owner on another machine.
+//! Sending is for the app, for a person, and for ponsd on the machine General
+//! lives on, for General's own tools ([`elsewhere`]). There is deliberately
+//! no CLI command, MCP tool or ponsd request that sends for anyone else, and
+//! it refuses inside a chat or a lane agent: an agent must not act as the
+//! owner on another machine.
 
+pub mod elsewhere;
 pub mod general;
 pub mod http;
 mod outbound;
@@ -425,6 +428,15 @@ fn not_in(m: &Known) -> String {
 }
 
 async fn send(machine: &str, path: &str, body: &Value) -> Result<Value, String> {
+    send_within(machine, path, body, SEND_TIMEOUT).await
+}
+
+async fn send_within(
+    machine: &str,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Value, String> {
     crate::chat::approvals::refuse_owner_only_in_runs("acting on another machine")?;
     let cache = read_cache();
     let m = known(&cache, machine)?;
@@ -446,7 +458,7 @@ async fn send(machine: &str, path: &str, body: &Value) -> Result<Value, String> 
             HttpError::Unreachable(_) => format!("{} is offline", m.name),
             HttpError::Failed(e) => format!("Lost the connection to {}: {e}", m.name),
         };
-        let reply = http::call(&to, request, SEND_TIMEOUT).await;
+        let reply = http::call(&to, request, timeout).await;
         let (status, value) = reply.map_err(failed)?;
         // ponsd may have got a new token since this process read it. The
         // request wasn't looked at, so it's safe to send again.
@@ -478,6 +490,15 @@ async fn send(machine: &str, path: &str, body: &Value) -> Result<Value, String> 
 /// A repo request (`{"method", "params"}`) to a machine, as the person using
 /// the app. `repo` is a path there.
 pub async fn rpc(machine: &str, repo: &str, request: &Value) -> Result<Value, String> {
+    rpc_within(machine, repo, request, SEND_TIMEOUT).await
+}
+
+async fn rpc_within(
+    machine: &str,
+    repo: &str,
+    request: &Value,
+    timeout: Duration,
+) -> Result<Value, String> {
     if request["method"].as_str().is_none_or(str::is_empty) {
         return Err("bad request: no method".into());
     }
@@ -490,7 +511,7 @@ pub async fn rpc(machine: &str, repo: &str, request: &Value) -> Result<Value, St
     if let Some(params) = request.get("params").filter(|p| !p.is_null()) {
         body["params"] = params.clone();
     }
-    send(machine, "/v1/rpc", &body).await
+    send_within(machine, "/v1/rpc", &body, timeout).await
 }
 
 /// One of a machine's `/v1/op/<name>` helpers.

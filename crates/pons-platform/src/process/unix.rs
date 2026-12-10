@@ -75,6 +75,11 @@ pub fn background(bg: &Background, _pons: &Path) -> Result<Command, String> {
             let inner = shell.command(text)?;
             command.arg(inner.get_program()).args(inner.get_args())
         }
+        Run::Sandboxed(sandbox, program, args) => {
+            command.args(sandbox.wrap(program, args)?);
+            crate::confine::seal(&mut command);
+            &mut command
+        }
     };
     command.env(exit, bg.exit);
     if let Some((var, path)) = bg.stdin {

@@ -55,6 +55,25 @@ enum Command {
         #[arg(last = true, required = true)]
         run: Vec<std::ffi::OsString>,
     },
+    /// Run a sandboxed agent, with a connection to Pons of its own.
+    #[command(hide = true)]
+    Door {
+        /// Where to listen while it runs.
+        #[arg(long)]
+        socket: PathBuf,
+        /// Which run it is: variables for the Pons tools, as KEY=VALUE.
+        #[arg(long = "var", value_name = "KEY=VALUE")]
+        vars: Vec<String>,
+        /// Its sandbox, as JSON.
+        #[arg(long, value_name = "JSON", required_unless_present = "no_sandbox")]
+        sandbox: Option<String>,
+        /// Run it as it is: for Pons's tests only, refused unless real agents
+        /// are forbidden and it's a test fake.
+        #[arg(long, conflicts_with = "sandbox")]
+        no_sandbox: bool,
+        #[arg(last = true, required = true)]
+        run: Vec<std::ffi::OsString>,
+    },
     /// Start managing a repo with Pons (runs `git init` if needed).
     Init {
         /// Directory to initialize (default: current directory).
@@ -462,7 +481,11 @@ enum Command {
     #[command(subcommand, name = "github-app")]
     GithubApp(GithubAppCommand),
     /// Serve Pons to agents over MCP on stdin/stdout.
-    Mcp,
+    Mcp {
+        /// Use this run's connection to Pons (for agents in a sandbox).
+        #[arg(long, value_name = "SOCKET", hide = true)]
+        door: Option<PathBuf>,
+    },
     /// Manage ponsd, the background daemon.
     #[command(subcommand)]
     Daemon(DaemonCommand),
@@ -1355,6 +1378,11 @@ enum AgentCommand {
         /// default a failure pauses the lane's queue).
         #[arg(long)]
         continue_on_failure: bool,
+        /// When agents run in a sandbox (Settings › Agents), start this one
+        /// outside it. The owner's choice for one run: refused from a chat
+        /// or an agent, and for queued agents.
+        #[arg(long, conflicts_with = "queue")]
+        without_sandbox: bool,
     },
     /// List the agents queued in a lane (next first). --resume restarts a
     /// queue paused by a failed step.
@@ -1439,7 +1467,9 @@ enum AgentConfigCommand {
     Show,
     /// Set one key, e.g. `subscriptions.codex.enabled false`,
     /// `subscriptions.claude.models opus,sonnet,haiku`, `orchestrator.model
-    /// opus`, `presets.quick.effort low`, `soft_cap 8`.
+    /// opus`, `presets.quick.effort low`, `soft_cap 8`. The owner's own
+    /// (not from a chat or an agent): `approval_mode`, and `sandbox on`
+    /// (agents run in a sandbox, macOS only).
     Set {
         key: String,
         value: String,
@@ -1964,13 +1994,68 @@ enum SecretCommand {
     /// Run a command with your secrets as environment variables: every secret
     /// in scope for a person, only granted ones when $PONS_ACTOR is an agent.
     /// With --json, output is captured and injected values are redacted.
+    /// --secret NAME adds a secret the owner saved from this chat's request
+    /// card (by name; it must have been saved for this chat, lane or
+    /// project); then the output is always captured and redacted.
     Run {
         /// Match `lane:` grants for this lane (default: the lane you're in).
         #[arg(long)]
         lane: Option<String>,
+        /// A secret saved from a request card, by name. Repeatable.
+        #[arg(long = "secret", value_name = "NAME")]
+        secrets: Vec<String>,
+        /// With captured output: stop the command after this many seconds
+        /// (default 600).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
+    /// Ask the owner for a secret (for agents): a card shows in your chat
+    /// with a masked field. The value goes into the keychain, never into the
+    /// chat; use it afterwards with `pons secret run --secret NAME -- …`.
+    Ask {
+        /// The environment variable name, e.g. STRIPE_TEST_KEY.
+        name: String,
+        /// Why it's needed: the owner reads it on the card.
+        #[arg(long)]
+        reason: String,
+        /// Who may use it: chat, lane (a lane agent's) or project. The owner
+        /// chooses in the end.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Ask in this lane's agent chat (default: the chat you run in).
+        #[arg(long)]
+        lane: Option<String>,
+    },
+    /// Secret requests and the secrets saved from them: names, reasons and
+    /// status, never values. This chat's, or with --all the repo's.
+    Requests {
+        #[arg(long)]
+        lane: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Save the secret request ID asks for (the owner's). The value comes
+    /// from stdin (prompted without echo on a terminal) or --from-env, and
+    /// goes only into the keychain.
+    Fill {
+        id: u64,
+        /// Who may use it: chat, lane or project (default: what was asked).
+        #[arg(long)]
+        scope: Option<String>,
+        /// How long it lasts: once, 1h, 24h (default) or until-deleted.
+        #[arg(long, value_name = "WHEN")]
+        expires: Option<String>,
+        /// Read the value from this environment variable.
+        #[arg(long, value_name = "VAR")]
+        from_env: Option<String>,
+    },
+    /// Turn secret request ID down (the owner's).
+    Decline { id: u64 },
+    /// Delete the secret saved from request ID (the owner's): no command gets
+    /// it any more and it leaves the keychain.
+    Delete { id: u64 },
 }
 
 #[derive(Subcommand)]
@@ -2200,6 +2285,26 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         #[cfg(windows)]
         Command::Supervise { .. } => unreachable!("run_main runs it"),
+        Command::Door {
+            socket,
+            vars,
+            sandbox,
+            no_sandbox: _,
+            run,
+        } => {
+            let vars = vars
+                .iter()
+                .map(|var| match var.split_once('=') {
+                    Some((key, value)) => Ok((key.to_owned(), value.to_owned())),
+                    None => Err(anyhow!("--var takes KEY=VALUE, not {var}")),
+                })
+                .collect::<Result<_>>()?;
+            let sandbox = sandbox
+                .map(|json| serde_json::from_str(&json).context("reading the run's sandbox"))
+                .transpose()?;
+            let code = pons_api::door::hold(&socket, vars, sandbox, &run).await;
+            std::process::exit(code.map_err(anyhow::Error::msg)?)
+        }
         Command::Init { path, lanes_dir } => {
             let path = path.map(|p| cwd.join(p)).unwrap_or(cwd);
             let lanes_dir = lanes_dir.map(|d| d.to_string_lossy().into_owned());
@@ -2809,6 +2914,7 @@ async fn run(cli: Cli) -> Result<()> {
             queue,
             tier,
             continue_on_failure,
+            without_sandbox,
         }) => {
             pons_api::check_agent_start(&cwd, std::env::var("PONS_LANE").ok().as_deref())
                 .map_err(|e| anyhow!(e))?;
@@ -2827,6 +2933,7 @@ async fn run(cli: Cli) -> Result<()> {
                 tier,
                 queue,
                 continue_on_failure,
+                without_sandbox,
             };
             if queue {
                 let started = pons_api::agent_start_queued(&cwd, &options)
@@ -2886,8 +2993,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Agent(AgentCommand::Config(AgentConfigCommand::Set { key, value, here })) => {
             if pons_core::agent_settings::is_owner_only_key(&key) {
-                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
-                    .map_err(|e| anyhow!(e))?;
+                pons_api::chat::approvals::refuse_owner_only_in_runs(
+                    pons_core::agent_settings::owner_only_key_name(&key),
+                )
+                .map_err(|e| anyhow!(e))?;
             }
             let settings = pons_api::agent_config_set(here.then_some(cwd.as_path()), &key, &value)
                 .map_err(|e| anyhow!(e))?;
@@ -2895,8 +3004,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Agent(AgentCommand::Config(AgentConfigCommand::Unset { key, here })) => {
             if pons_core::agent_settings::is_owner_only_key(&key) {
-                pons_api::chat::approvals::refuse_owner_only_in_runs("the approval mode")
-                    .map_err(|e| anyhow!(e))?;
+                pons_api::chat::approvals::refuse_owner_only_in_runs(
+                    pons_core::agent_settings::owner_only_key_name(&key),
+                )
+                .map_err(|e| anyhow!(e))?;
             }
             let settings = pons_api::agent_config_unset(here.then_some(cwd.as_path()), &key)
                 .map_err(|e| anyhow!(e))?;
@@ -3436,10 +3547,22 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Set(cmd) => run_set(&cwd, &out, cmd).await,
         Command::Task(cmd) => run_task(&cwd, &out, cmd).await,
         Command::Issue(cmd) => run_issue(&cwd, &out, cmd).await,
-        Command::Secret(cmd) => run_secret(&cwd, &out, cmd),
+        Command::Secret(cmd) => match cmd {
+            SecretCommand::Ask { .. }
+            | SecretCommand::Requests { .. }
+            | SecretCommand::Fill { .. }
+            | SecretCommand::Decline { .. }
+            | SecretCommand::Delete { .. } => secret_requests(&cwd, &out, cmd).await,
+            cmd => run_secret(&cwd, &out, cmd),
+        },
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
         Command::GithubApp(cmd) => run_github_app(&cwd, &out, cmd).await,
-        Command::Mcp => mcp::serve(cwd).await,
+        Command::Mcp { door: None } => mcp::serve(cwd).await,
+        Command::Mcp { door: Some(socket) } => {
+            let said = pons_api::door::connect(&socket).await;
+            said.map_err(anyhow::Error::msg)?;
+            std::process::exit(0)
+        }
         Command::Cli(CliCommand::Status) => {
             let status = pons_api::cli_tools::status_from_here();
             out.print(&status, || render_cli_status(&status))
@@ -4509,8 +4632,14 @@ fn run_secret(cwd: &Path, out: &Output, cmd: SecretCommand) -> Result<()> {
                 text
             })
         }
-        SecretCommand::Run { lane, command } => {
+        SecretCommand::Run {
+            lane,
+            secrets,
+            timeout,
+            command,
+        } => {
             let lane = lane.or_else(|| current_lane(cwd));
+            let captured = out.json || !secrets.is_empty();
             let outcome = pons_api::secret_run(
                 cwd,
                 &command,
@@ -4518,12 +4647,22 @@ fn run_secret(cwd: &Path, out: &Output, cmd: SecretCommand) -> Result<()> {
                     lane,
                     actor,
                     capture: out.json,
-                    timeout: None,
+                    timeout: timeout.map(std::time::Duration::from_secs),
+                    pasted: secrets,
                 },
             )
             .map_err(|e| anyhow!(e))?;
             if out.json {
                 out.print(&outcome, String::new)?;
+            } else if captured {
+                // Redacted already: values show as [secret:NAME].
+                use std::io::Write as _;
+                if let Some(text) = &outcome.stdout {
+                    let _ = std::io::stdout().write_all(text.as_bytes());
+                }
+                if let Some(text) = &outcome.stderr {
+                    let _ = std::io::stderr().write_all(text.as_bytes());
+                }
             }
             if !out.json && !outcome.missing.is_empty() {
                 eprintln!(
@@ -4536,6 +4675,171 @@ fn run_secret(cwd: &Path, out: &Output, cmd: SecretCommand) -> Result<()> {
             }
             Ok(())
         }
+        SecretCommand::Ask { .. }
+        | SecretCommand::Requests { .. }
+        | SecretCommand::Fill { .. }
+        | SecretCommand::Decline { .. }
+        | SecretCommand::Delete { .. } => unreachable!("handled by secret_requests"),
+    }
+}
+
+fn render_secret_request(r: &pons_api::chat::secrets::SecretRequest) -> String {
+    use pons_api::chat::secrets::RequestStatus;
+    let status = match r.status {
+        RequestStatus::Open => "open".to_owned(),
+        RequestStatus::Saved => format!(
+            "saved for {} ({}{})",
+            r.place(),
+            r.lasts_text(),
+            if r.uses > 0 {
+                format!(", used {}x", r.uses)
+            } else {
+                String::new()
+            }
+        ),
+        RequestStatus::Declined => "declined".to_owned(),
+        RequestStatus::Expired => "expired".to_owned(),
+        RequestStatus::Gone => format!("gone ({})", r.gone_reason.as_deref().unwrap_or("deleted")),
+    };
+    let chat = r
+        .lane
+        .as_deref()
+        .map(|l| format!("lane {l}"))
+        .unwrap_or_else(|| "chat".to_owned());
+    let mut line = format!(
+        "#{:<4} {:<24} {:<6} {status}\n      {}",
+        r.id, r.name, chat, r.reason
+    );
+    if let Some(e) = &r.error {
+        line.push_str(&format!(
+            "\n      deleting it from the keychain failed (tried again): {e}"
+        ));
+    }
+    line
+}
+
+fn ask_target(cwd: &Path, lane: Option<String>) -> Result<(PathBuf, Option<String>)> {
+    pons_api::chat::secrets::ask_target(cwd, lane).map_err(|e| anyhow!(e))
+}
+
+/// The repo a request is in, to send its answer there.
+fn request_repo(id: u64) -> Result<PathBuf> {
+    pons_api::chat::secrets::find(id)
+        .map(|r| PathBuf::from(r.repo))
+        .ok_or_else(|| {
+            anyhow!("no secret request #{id} on this computer (see `pons secret requests --all`)")
+        })
+}
+
+async fn secret_requests(cwd: &Path, out: &Output, cmd: SecretCommand) -> Result<()> {
+    use pons_api::chat::secrets::{SecretAnswered, SecretAsked, SecretRequest};
+    let owners = |what: &str| {
+        pons_api::chat::approvals::refuse_owner_only_in_runs(what).map_err(|e| anyhow!(e))
+    };
+    match cmd {
+        SecretCommand::Ask {
+            name,
+            reason,
+            scope,
+            lane,
+        } => {
+            let (root, lane) = ask_target(cwd, lane)?;
+            let by = pons_api::chat::approvals::run_actor();
+            let asked: SecretAsked = call(
+                &root,
+                Request::ChatSecretAsk {
+                    name,
+                    reason,
+                    scope,
+                    lane,
+                    by,
+                },
+            )
+            .await?;
+            out.print(&asked, || {
+                format!(
+                    "{} secret request #{} for {}.\n{}",
+                    if asked.already_open {
+                        "Still waiting on"
+                    } else {
+                        "Asked the owner:"
+                    },
+                    asked.request.id,
+                    asked.request.name,
+                    asked.next
+                )
+            })
+        }
+        SecretCommand::Requests { lane, all } => {
+            let (root, lane) = if lane.is_some() || all {
+                ask_target(cwd, lane)?
+            } else {
+                ask_target(cwd, current_lane(cwd))?
+            };
+            let list: Vec<SecretRequest> = call(&root, Request::ChatSecrets { lane, all }).await?;
+            out.print(&list, || {
+                if list.is_empty() {
+                    "No secret requests.".to_owned()
+                } else {
+                    list.iter()
+                        .map(render_secret_request)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            })
+        }
+        SecretCommand::Fill {
+            id,
+            scope,
+            expires,
+            from_env,
+        } => {
+            owners("filling in a secret request")?;
+            let repo = request_repo(id)?;
+            let value = read_secret_value(&format!("request #{id}"), from_env.as_deref())?;
+            let answered: SecretAnswered = call(
+                &repo,
+                Request::ChatSecretFill {
+                    id,
+                    value: pons_core::broker::SecretValue::new(value),
+                    scope,
+                    lasts: expires,
+                    by: None,
+                },
+            )
+            .await?;
+            out.print(&answered, || {
+                format!(
+                    "Saved {} in the keychain for {} ({}). The chat never gets the value.",
+                    answered.request.name,
+                    answered.request.place(),
+                    answered.request.lasts_text()
+                )
+            })
+        }
+        SecretCommand::Decline { id } => {
+            owners("declining a secret request")?;
+            let repo = request_repo(id)?;
+            let answered: SecretAnswered =
+                call(&repo, Request::ChatSecretDecline { id, by: None }).await?;
+            out.print(&answered, || {
+                format!("Declined secret request #{id} ({}).", answered.request.name)
+            })
+        }
+        SecretCommand::Delete { id } => {
+            owners("deleting a saved secret")?;
+            let repo = request_repo(id)?;
+            let answered: SecretAnswered =
+                call(&repo, Request::ChatSecretDelete { id, by: None }).await?;
+            out.print(&answered, || match &answered.request.error {
+                Some(e) => format!(
+                    "No command gets {} any more; deleting it from the keychain failed and is tried again: {e}",
+                    answered.request.name
+                ),
+                None => format!("Deleted {} (request #{id}).", answered.request.name),
+            })
+        }
+        _ => unreachable!("handled by run_secret"),
     }
 }
 
@@ -5167,27 +5471,13 @@ fn actor_or_user(actor: Option<String>) -> Result<String> {
 /// Messages from a run must remain agent-authored: a later decision mark
 /// uses this identity as evidence that the owner actually replied.
 fn chat_message_actor(actor: Option<String>) -> Result<String> {
+    // Run context is sufficient even if its actor was omitted or says human.
+    if let Some(own) = pons_api::chat::approvals::run_actor() {
+        return Ok(own);
+    }
     let env_actor = std::env::var("PONS_ACTOR")
         .ok()
         .filter(|a| !a.trim().is_empty());
-    if pons_api::chat::approvals::in_run() {
-        if let Some(a) = env_actor
-            && let Ok(a) = a.parse::<Actor>()
-            && a.kind == pons_core::ActorKind::Agent
-        {
-            return Ok(a.to_string());
-        }
-        // Run context is sufficient even if its actor was omitted or says human.
-        use pons_api::chat::approvals::RunVars;
-        let name = match RunVars::from_env() {
-            Some(RunVars::Chat(root)) if pons_api::chat::general::is_general(&root) => {
-                "general-chat"
-            }
-            Some(RunVars::Chat(_)) => "main-chat",
-            Some(RunVars::Lane(_)) | None => "lane-agent",
-        };
-        return Ok(format!("agent:{name}"));
-    }
     actor_or_user(actor.or(env_actor))
 }
 
@@ -6612,6 +6902,14 @@ fn render_agent_options(o: &pons_api::AgentOptions) -> String {
         opt(&s.orchestrator.model),
         opt(&s.orchestrator.effort)
     ));
+    out.push_str(&format!(
+        "sandbox: {}\n",
+        match (s.sandbox, o.sandbox_supported) {
+            (true, true) => "on: agents' runs start in a sandbox",
+            (true, false) => "on, but agents can only run in a sandbox on macOS",
+            (false, _) => "off",
+        }
+    ));
     out.push_str(&if s.soft_cap > 0 {
         format!(
             "soft cap: {} running agents ({}); {} running now\n",
@@ -6698,6 +6996,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     model,
                     effort,
                     attachments: attachment_inputs(cwd, &attach),
+                    general_relay: false,
                 },
             )
             .await?;
@@ -7216,6 +7515,22 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
     }
 }
 
+/// Whether this command may name a project on another machine (L117): a
+/// person's, or the general chat's own; never a lane agent's or a repo
+/// chat's. ponsd on General's machine sends it.
+fn may_name_elsewhere() -> bool {
+    use pons_api::machines::elsewhere;
+    elsewhere::general_run() || !pons_api::chat::approvals::in_run()
+}
+
+fn refuse_elsewhere<'a>(repos: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    use pons_api::machines::elsewhere;
+    if repos.into_iter().any(elsewhere::is_reference) && !may_name_elsewhere() {
+        bail!(elsewhere::NOT_FOR_RUNS);
+    }
+    Ok(())
+}
+
 async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
     use pons_api::chat::general::{GeneralSent, Overview, Watch};
     let dir = pons_api::chat::general::ensure().map_err(|e| anyhow!(e))?;
@@ -7232,7 +7547,7 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
                     w.id,
                     w.repos
                         .iter()
-                        .map(|r| r.name.as_str())
+                        .map(|r| r.label())
                         .collect::<Vec<_>>()
                         .join(", "),
                     w.instructions
@@ -7243,7 +7558,19 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
     };
     match command {
         GeneralCommand::Status => {
-            let o: Overview = call(&dir, Request::GeneralStatus).await?;
+            let mut o: Overview = call(&dir, Request::GeneralStatus).await?;
+            // The owner's other machines (L117), for a person or the general chat.
+            if may_name_elsewhere() && pons_api::machines::elsewhere::any_other() {
+                match call::<Vec<pons_api::machines::elsewhere::MachineOverview>>(
+                    &dir,
+                    Request::GeneralMachines,
+                )
+                .await
+                {
+                    Ok(machines) => o.machines = machines,
+                    Err(why) => o.machines_error = Some(why.to_string()),
+                }
+            }
             out.print(&o, || {
                 let mut text = String::new();
                 for r in &o.repos {
@@ -7274,6 +7601,23 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
                     }
                     text.push_str(&format!("{}  {}\n", r.name, parts.join(", ")));
                 }
+                for m in &o.machines {
+                    text.push_str(&format!("\nOn {}:", m.name));
+                    if let Some(why) = &m.error {
+                        text.push_str(&format!(" {why}"));
+                    }
+                    text.push('\n');
+                    for r in &m.repos {
+                        text.push_str(&format!(
+                            "  {}  {}\n",
+                            r["name"].as_str().unwrap_or("?"),
+                            r["path"].as_str().unwrap_or("?")
+                        ));
+                    }
+                }
+                if let Some(why) = &o.machines_error {
+                    text.push_str(&format!("\nYour other computers: {why}\n"));
+                }
                 text.push_str(&format!("\n{}", watch_lines(&o.watches)));
                 text
             })
@@ -7286,6 +7630,7 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
             repos,
             instructions,
         } => {
+            refuse_elsewhere(repos.iter().map(String::as_str))?;
             let w: Watch = call(
                 &dir,
                 Request::GeneralWatch {
@@ -7317,6 +7662,7 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
             message,
             actor,
         } => {
+            refuse_elsewhere([repo.as_str()])?;
             let from = chat_message_actor(actor)?;
             let sent: GeneralSent = call(
                 &dir,
@@ -7330,7 +7676,8 @@ async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
             out.print(&sent, || {
                 format!(
                     "Sent to {}'s main chat (message {}); its answer goes to the general chat.",
-                    sent.repo.name, sent.sent.id
+                    sent.repo.label(),
+                    sent.sent.id
                 )
             })
         }
@@ -7955,6 +8302,8 @@ mod tests {
             ("agent worker", ""),
             #[cfg(windows)]
             ("supervise", ""),
+            // Internal: the wrapper around a sandboxed agent.
+            ("door", ""),
             ("chat send", "pons_chat_send"),
             ("chat log", "pons_chat_log"),
             ("chat open", "pons_chat_open"),
@@ -8033,6 +8382,11 @@ mod tests {
             ("secret rotate", "pons_secret_rotate"),
             ("secret import-env", "pons_secret_import_env"),
             ("secret run", "pons_secret_run"),
+            ("secret ask", "pons_secret_ask"),
+            ("secret requests", "pons_secret_requests"),
+            ("secret fill", "pons_secret_fill"),
+            ("secret decline", "pons_secret_decline"),
+            ("secret delete", "pons_secret_delete"),
             ("cli status", "pons_cli_status"),
             ("cli install", "pons_cli_install"),
             ("cli uninstall", "pons_cli_uninstall"),

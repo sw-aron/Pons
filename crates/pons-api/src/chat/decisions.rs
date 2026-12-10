@@ -655,6 +655,8 @@ mod tests {
             &ChatSendOptions {
                 text: text.into(),
                 from: Some(from.into()),
+                // The general chat's, as relayed after its checks.
+                general_relay: crate::chat::general::is_general_agent(from),
                 ..Default::default()
             },
         )
@@ -793,6 +795,7 @@ mod tests {
                 live: Some(1),
                 first_line: 0,
                 stop_at: None,
+                sandboxed: false,
             });
             Ok(())
         })
@@ -902,6 +905,7 @@ mod tests {
             lanes_dir: root.clone(),
         };
         let agent = Requester::Agent {
+            lane: "x".into(),
             lane_path: root.clone(),
             scope: Vec::new(),
         };

@@ -260,6 +260,15 @@ fn accounts_over_mcp_never_show_the_token() {
             assert!(!line.contains(TOKEN), "MCP reply has the token: {line}");
             let message: Value = serde_json::from_str(&line).unwrap();
             if message["id"] == id {
+                if method == "initialize" {
+                    writeln!(
+                        stdin,
+                        "{}",
+                        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+                    )
+                    .unwrap();
+                    stdin.flush().unwrap();
+                }
                 return message["result"].clone();
             }
         }

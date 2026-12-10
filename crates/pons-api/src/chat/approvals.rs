@@ -123,6 +123,11 @@ pub struct Approval {
     /// joined with ", " for multi-select) or the owner's own text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<BTreeMap<String, String>>,
+    /// Unix milliseconds: when an allowed approval that holds for one action
+    /// was used up (the general chat's message to an unwatched project,
+    /// L112). Not set for others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<i64>,
 }
 
 /// What a run asks for (`Request::ChatApprovalRequest`).
@@ -234,6 +239,7 @@ pub fn request(root: &Path, req: &ApprovalRequest) -> Result<Approval, String> {
             message: None,
             waiter_pid: req.waiter_pid,
             answers: None,
+            used_at: None,
         };
         chat.push(
             turn,
@@ -760,6 +766,8 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_chat_approvals",
     "pons_chat_run_output",
     "pons_decisions",
+    // Secret requests (L120): names, reasons and status, never values.
+    "pons_secret_requests",
     "pons_tasks",
     "pons_task_status",
     // Red trunk (#166). A check may raise an alert, which only tells people.
@@ -779,6 +787,12 @@ pub const GENERAL_TOOLS: &[&str] = &[
     "pons_general_unwatch",
     "pons_general_send",
 ];
+
+/// Tools whose "ask" holds in every approval mode, Full access too: the
+/// general chat's message to a project no watch includes is the owner's to
+/// allow, once (L117). Claude Code sends them to the permission prompt
+/// whatever the mode, and a run's door keeps asking about them.
+pub const ASK_IN_EVERY_MODE: &[&str] = &["pons_general_send"];
 
 /// Pons MCP tools that only change lanes (their files, notes, scope,
 /// checks, previews and agents), never trunk or settings.
@@ -807,6 +821,9 @@ pub const PONS_LANE_TOOLS: &[&str] = &[
     // Proposing a revert of a red trunk's culprit (#166) only records it
     // for the owner; reverting is theirs (pons_trunk_revert, below).
     "pons_trunk_propose_revert",
+    // Asking for a secret (L120) only puts a card in the run's own chat;
+    // filling it in is the owner's (pons_secret_fill, below).
+    "pons_secret_ask",
 ];
 
 /// Pons MCP tools the main chat (not agents) may use without asking: its
@@ -869,6 +886,11 @@ pub const OWNER_ONLY: &[&str] = &[
     "pons_device_route",
     // Which agents get a secret.
     "pons_secret_grant",
+    // Secret requests (L120): agents ask, only the owner fills one in,
+    // declines it or deletes what was saved.
+    "pons_secret_fill",
+    "pons_secret_decline",
+    "pons_secret_delete",
     // The owner's PATH and shell profile.
     "pons_cli_install",
     "pons_cli_uninstall",
@@ -992,6 +1014,9 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
         "pons_chat_run" | "pons_chat_run_stop" => "! commands are a person's",
         "pons_decision_answer" => "a person answers decisions",
         "pons_decision_dismiss" => "a person dismisses decisions",
+        "pons_secret_fill" | "pons_secret_decline" | "pons_secret_delete" => {
+            "only the owner answers a secret request, on its card in the app; ask for a secret with pons_secret_ask"
+        }
         "pons_cli_install" | "pons_cli_uninstall" => {
             "it changes the owner's PATH and shell profile. Ask the person to use Settings › Command line tools in the Pons app, or `pons cli install` in a terminal"
         }
@@ -1126,6 +1151,8 @@ pub enum Requester {
     Chat { lanes_dir: PathBuf },
     /// A lane agent; it may edit inside its lane (and scope).
     Agent {
+        /// Its lane's name.
+        lane: String,
         lane_path: PathBuf,
         scope: Vec<String>,
     },
@@ -1198,7 +1225,8 @@ pub fn decide(
         // Without a lane, sync and snapshot act on the main checkout.
         let lane_given = input.get("lane").is_some_and(|l| l.is_string());
         let lane_tool = PONS_LANE_TOOLS.contains(&pons)
-            && (lane_given || !matches!(pons, "pons_sync" | "pons_snapshot"));
+            && (lane_given || !matches!(pons, "pons_sync" | "pons_snapshot"))
+            && !another_lane(requester, pons, input);
         if PONS_READ_TOOLS.contains(&pons) || lane_tool {
             return Decision::Allow;
         }
@@ -1244,7 +1272,9 @@ pub fn decide(
                     return main_checkout_denied();
                 }
             }
-            Requester::Agent { lane_path, scope } => {
+            Requester::Agent {
+                lane_path, scope, ..
+            } => {
                 let lane = resolve(lane_path, ".");
                 if let Ok(rel) = path.strip_prefix(&lane) {
                     let rel = pons_platform::paths::to_slash(rel);
@@ -1266,6 +1296,44 @@ pub fn decide(
         return Decision::Allow;
     }
     Decision::Ask
+}
+
+/// Lane tools that change one lane: a lane agent uses them on its own lane
+/// without asking, and asks for any other (a note there steers that lane's
+/// next agent, say). Making lanes and starting agents in new ones isn't
+/// this, and the task tools have rules of their own.
+pub const OWN_LANE_TOOLS: &[&str] = &[
+    "pons_lane_describe",
+    "pons_lane_scope",
+    "pons_note",
+    "pons_snapshot",
+    "pons_sync",
+    "pons_undo",
+    "pons_agent_stop",
+    "pons_agent_queue",
+    "pons_agent_unqueue",
+    "pons_preview_start",
+    "pons_preview_stop",
+];
+
+/// Whether a lane agent's use of a lane tool changes a lane other than its
+/// own. Reading another lane's note or scope doesn't.
+fn another_lane(requester: &Requester, tool: &str, input: &Value) -> bool {
+    let Requester::Agent { lane: own, .. } = requester else {
+        return false;
+    };
+    let given = |key: &str| {
+        input
+            .get(key)
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+    };
+    let changes = match tool {
+        "pons_note" => given("text") || given("clear"),
+        "pons_lane_scope" => given("set") || given("clear") || given("exclusive"),
+        _ => true,
+    };
+    let lane = input.get("lane").and_then(Value::as_str).map(str::trim);
+    OWN_LANE_TOOLS.contains(&tool) && changes && lane.is_some_and(|lane| lane != own.trim())
 }
 
 pub(crate) fn main_checkout_denied() -> Decision {
@@ -1387,10 +1455,59 @@ pub fn agent_approvals_enabled() -> bool {
 pub fn refuse_owner_only_in_runs(what: &str) -> Result<(), String> {
     if in_run() {
         return Err(format!(
-            "{what} is the owner's: the main chat and agents can't change it (change it in the app or with `pons chat mode` in your own terminal)"
+            "{what} is the owner's: the main chat and agents can't change it (change it in the app, or with `pons` in your own terminal)"
         ));
     }
     Ok(())
+}
+
+/// Who this run is, as an agent: its `$PONS_ACTOR` when that's an agent's,
+/// else named for what it is (`agent:general-chat`, `agent:main-chat`,
+/// `agent:lane-agent`). `None` outside runs.
+pub fn run_actor() -> Option<String> {
+    if !in_run() {
+        return None;
+    }
+    let own = std::env::var("PONS_ACTOR")
+        .ok()
+        .and_then(|a| a.trim().parse::<pons_core::Actor>().ok())
+        .filter(|a| a.kind == pons_core::ActorKind::Agent);
+    if let Some(actor) = own {
+        // The general chat's run is the general chat, whatever else its
+        // environment calls it: its messages get its checks (L112).
+        if actor.name != super::general::GENERAL_AGENT && crate::machines::elsewhere::general_run()
+        {
+            return Some(format!("agent:{}", super::general::GENERAL_AGENT));
+        }
+        return Some(actor.to_string());
+    }
+    let name = match RunVars::from_env() {
+        Some(RunVars::Chat(root)) if super::general::is_general(&root) => "general-chat",
+        Some(RunVars::Chat(_)) => "main-chat",
+        Some(RunVars::Lane(_)) | None => "lane-agent",
+    };
+    Some(format!("agent:{name}"))
+}
+
+/// A run's tool arguments, signed by the run: an `actor` that isn't an
+/// agent's (a person's, say) is replaced by [`run_actor`]. What a run
+/// records is never a person's word.
+pub fn own_actor(args: &mut serde_json::Map<String, Value>) {
+    sign(args, run_actor());
+}
+
+/// [`own_actor`] for the run that's `run` (`None`: not a run).
+fn sign(args: &mut serde_json::Map<String, Value>, run: Option<String>) {
+    let Some(given) = args.get("actor").and_then(Value::as_str) else {
+        return;
+    };
+    let agent = given
+        .trim()
+        .parse::<pons_core::Actor>()
+        .is_ok_and(|a| a.kind == pons_core::ActorKind::Agent);
+    if !agent && let Some(own) = run {
+        args.insert("actor".into(), own.into());
+    }
 }
 
 /// Whether this process runs inside a chat, a lane agent or another agent
@@ -1499,6 +1616,7 @@ impl RunContext {
                     crate::dispatch(root, crate::Request::Status { lane: lane.clone() }).await?,
                 )?;
                 Ok(Requester::Agent {
+                    lane: lane.clone(),
                     lane_path: PathBuf::from(&view.lane.path),
                     scope: crate::agents::lane_scope(&view),
                 })
@@ -1541,6 +1659,7 @@ pub async fn ask(ctx: &RunContext, mut req: ApprovalRequest) -> Result<Approval,
 /// says so, and reply the way Claude Code expects.
 pub async fn permission_prompt(
     ctx: &RunContext,
+    cwd: &Path,
     tool: &str,
     input: &Value,
     tool_use_id: Option<String>,
@@ -1550,12 +1669,7 @@ pub async fn permission_prompt(
     if tool == QUESTION_TOOL {
         return ask_question(ctx, input, tool_use_id).await;
     }
-    let requester = match ctx.requester().await {
-        Ok(r) => r,
-        Err(e) => return prompt_reply(false, input, &format!("Pons couldn't check this: {e}")),
-    };
-    let always = always_allowed(ctx.root(), ctx.lane());
-    match decide(ctx.root(), &requester, tool, input, &always) {
+    match run_decision(ctx, cwd, tool, input).await {
         Decision::Allow => prompt_reply(true, input, ""),
         Decision::Deny(why) => prompt_reply(false, input, &why),
         Decision::Ask => {
@@ -1569,15 +1683,253 @@ pub async fn permission_prompt(
             };
             match ask(ctx, req).await {
                 Ok(a) => {
+                    let allowed = a.status == ApprovalStatus::Allowed;
                     let message = match a.status {
                         ApprovalStatus::Allowed => String::new(),
                         _ => refused_message(&a),
                     };
-                    prompt_reply(a.status == ApprovalStatus::Allowed, input, &message)
+                    // Behind a door, the tool use itself is checked again:
+                    // this answer is for that one use.
+                    if allowed && crate::door::served() && tool.starts_with("mcp__pons__") {
+                        grant(tool, input);
+                    }
+                    prompt_reply(allowed, input, &message)
                 }
                 Err(e) => prompt_reply(false, input, &format!("Pons couldn't ask: {e}")),
             }
         }
+    }
+}
+
+// ---------- behind a run's door ----------
+
+/// Pons MCP tools a run in the sandbox can't use, whatever its approval
+/// mode: they make, register or forget repos at paths it chooses, and Pons
+/// would then work there outside its sandbox. The owner uses them.
+pub const DOOR_REFUSED: &[&str] = &[
+    "pons_init",
+    "pons_create",
+    "pons_clone",
+    "pons_cloud_clone",
+    "pons_cloud_host_clone",
+    "pons_repo_add",
+    "pons_repo_remove",
+];
+
+/// Pons MCP tools that change what a run in the sandbox can't change
+/// itself: a repo's main checkout (its inherited assets), the asset library
+/// and the agent settings. Such a run asks the owner first, in every
+/// approval mode.
+pub const DOOR_ASK: &[&str] = &[
+    "pons_assets_apply",
+    "pons_assets_inherit",
+    "pons_library_add",
+    "pons_library_remove",
+    "pons_library_profile_new",
+    "pons_library_profile_edit",
+    "pons_agent_config_set",
+    "pons_agent_config_unset",
+];
+
+/// What the policy says about a run's tool use: [`decide`], and behind a
+/// run's door ([`crate::door::served`]) the door's own rules too
+/// ([`door_decision`]). `cwd` is where the run's Pons tools resolve paths.
+pub async fn run_decision(ctx: &RunContext, cwd: &Path, tool: &str, input: &Value) -> Decision {
+    let requester = match ctx.requester().await {
+        Ok(r) => r,
+        Err(e) => return Decision::Deny(format!("Pons couldn't check this: {e}")),
+    };
+    let always = always_allowed(ctx.root(), ctx.lane());
+    let decision = decide(ctx.root(), &requester, tool, input, &always);
+    match tool.strip_prefix("mcp__pons__") {
+        Some(pons) if crate::door::served() => {
+            let mode = super::approval_mode(ctx.root());
+            door_decision(ctx, cwd, pons, input, &always, mode, decision)
+        }
+        _ => decision,
+    }
+}
+
+/// The door's rules for a run in the sandbox, over the policy's
+/// `decision`: in Full access, what the policy would ask runs; tools that
+/// would act outside the sandbox where the run says ([`DOOR_REFUSED`]), and
+/// repos that aren't the run's or registered, are refused; another
+/// registered repo, but to read it, and [`DOOR_ASK`] tools ask the owner in
+/// every mode, unless they always allowed it. What the policy asks about
+/// in every mode ([`ASK_IN_EVERY_MODE`]) asks in Full access too.
+fn door_decision(
+    ctx: &RunContext,
+    cwd: &Path,
+    pons: &str,
+    input: &Value,
+    always: &[String],
+    mode: pons_core::agent_settings::ApprovalMode,
+    decision: Decision,
+) -> Decision {
+    if DOOR_REFUSED.contains(&pons) {
+        return Decision::Deny(format!(
+            "{pons} isn't available to a run in the sandbox: Pons would make or change a repo outside it, \
+             where the run says. Ask the owner to do it in the Pons app or their terminal"
+        ));
+    }
+    if matches!(decision, Decision::Deny(_)) {
+        return decision;
+    }
+    // Refused by the tool anyway in a run: no card for the owner.
+    if matches!(pons, "pons_agent_config_set" | "pons_agent_config_unset")
+        && let Some(key) = input.get("key").and_then(Value::as_str)
+        && pons_core::agent_settings::is_owner_only_key(key)
+    {
+        return Decision::Deny(format!(
+            "{} is the owner's: the main chat and agents can't change it (change it in the app, or with `pons` in your own terminal)",
+            pons_core::agent_settings::owner_only_key_name(key)
+        ));
+    }
+    let other_repo = match door_repo(ctx, cwd, pons, input) {
+        Ok(other) => other,
+        Err(why) => return Decision::Deny(why),
+    };
+    let full = mode == pons_core::agent_settings::ApprovalMode::Full;
+    let decision = match decision {
+        Decision::Ask if full && !ASK_IN_EVERY_MODE.contains(&pons) => Decision::Allow,
+        d => d,
+    };
+    let shows = pons == "pons_assets_apply" && input.get("dry_run") == Some(&Value::Bool(true));
+    let asks =
+        (other_repo && !PONS_READ_TOOLS.contains(&pons)) || (DOOR_ASK.contains(&pons) && !shows);
+    if asks && !always.contains(&format!("mcp__pons__{pons}")) {
+        return Decision::Ask;
+    }
+    decision
+}
+
+/// Whether a tool use names a repo other than the run's own that it may
+/// use: a registered one (for the general chat, every registered repo is
+/// its own). An error for any other: Pons would work there outside the
+/// sandbox, in a folder the run may have prepared. Repo arguments are
+/// resolved as the tools resolve them.
+fn door_repo(ctx: &RunContext, cwd: &Path, pons: &str, input: &Value) -> Result<bool, String> {
+    let canonical =
+        |p: &Path| pons_platform::paths::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    // The general chat's own tools name registered repos only.
+    if GENERAL_TOOLS.contains(&pons) {
+        return Ok(false);
+    }
+    // Change sets take a registered repo's name, or a path.
+    let by_name = matches!(pons, "pons_set_new" | "pons_set_attach" | "pons_set_detach");
+    let mut references: Vec<&str> = Vec::new();
+    references.extend(input.get("repo").and_then(Value::as_str));
+    if by_name {
+        let repos = input.get("repos").and_then(Value::as_array);
+        references.extend(repos.into_iter().flatten().filter_map(Value::as_str));
+    }
+    if references.is_empty() {
+        return Ok(false);
+    }
+    let registered = pons_core::registry::list().map_err(|e| e.to_string())?;
+    let own = canonical(ctx.root());
+    let general = matches!(ctx, RunContext::Chat { root } if super::general::is_general(root));
+    let mut other = false;
+    for reference in references {
+        let named: Vec<_> = registered.iter().filter(|r| r.name == reference).collect();
+        let root = match named.as_slice() {
+            [one] if by_name => canonical(Path::new(&one.path)),
+            _ => match pons_engine::find_root(&cwd.join(reference)) {
+                Ok(root) => canonical(&root),
+                Err(_) => {
+                    return Err(format!(
+                        "{reference:?} isn't a repo registered with Pons, so a run in the sandbox can't use it"
+                    ));
+                }
+            },
+        };
+        if root == own {
+            continue;
+        }
+        if !registered
+            .iter()
+            .any(|r| canonical(Path::new(&r.path)) == root)
+        {
+            return Err(format!(
+                "{} isn't a repo registered with Pons, so a run in the sandbox can't use it (the owner adds repos)",
+                root.display()
+            ));
+        }
+        other |= !general;
+    }
+    Ok(other)
+}
+
+/// Check a tool use that came through a run's door, before it runs: the
+/// run's policy and approval mode, as its agent's permission prompt applies
+/// them, and the door's own rules ([`door_decision`]). When they say ask,
+/// the owner is asked (unless the agent's permission prompt just asked
+/// about this very use). An error is what the run is told.
+pub async fn door_check(cwd: &Path, tool: &str, input: &Value) -> Result<(), String> {
+    // Claude Code's permission prompt applies the policy itself.
+    if PROMPT_TOOLS.contains(&tool) {
+        return Ok(());
+    }
+    let ctx = RunContext::current(cwd)?
+        .ok_or("this run's connection to Pons doesn't say whose run it is")?;
+    let name = format!("mcp__pons__{tool}");
+    match run_decision(&ctx, cwd, &name, input).await {
+        Decision::Allow => Ok(()),
+        Decision::Deny(why) => Err(why),
+        Decision::Ask => {
+            if take_grant(&name, input) {
+                return Ok(());
+            }
+            // A secret's value isn't for the approval card.
+            let mut shown = input.clone();
+            if let Some(value) = shown.get_mut("value") {
+                *value = "(hidden)".into();
+            }
+            let approval = ask(
+                &ctx,
+                ApprovalRequest {
+                    category: "tool".into(),
+                    summary: summarize(&name, &shown),
+                    tool: name,
+                    input: shown,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| format!("Pons couldn't ask the owner: {e}"))?;
+            match approval.status {
+                ApprovalStatus::Allowed => Ok(()),
+                _ => Err(refused_message(&approval)),
+            }
+        }
+    }
+}
+
+/// Tool uses a person just allowed through the permission prompt, which the
+/// door's check of that use then finds (each once, for a while).
+static GRANTS: std::sync::Mutex<Vec<(String, Value, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+/// How long such an answer waits for its tool use.
+const GRANT_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn grant(tool: &str, input: &Value) {
+    let mut grants = GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+    grants.retain(|(_, _, at)| at.elapsed() < GRANT_FOR);
+    if grants.len() >= 64 {
+        grants.remove(0);
+    }
+    grants.push((tool.to_owned(), input.clone(), std::time::Instant::now()));
+}
+
+fn take_grant(tool: &str, input: &Value) -> bool {
+    let mut grants = GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+    grants.retain(|(_, _, at)| at.elapsed() < GRANT_FOR);
+    match grants.iter().position(|(t, i, _)| t == tool && i == input) {
+        Some(at) => {
+            grants.remove(at);
+            true
+        }
+        None => false,
     }
 }
 
@@ -1825,6 +2177,7 @@ mod tests {
     fn agents_edit_their_lane_within_scope() {
         let root = Path::new("/nowhere/repo");
         let agent = Requester::Agent {
+            lane: "api".into(),
             lane_path: PathBuf::from("/nowhere/lanes/api"),
             scope: vec!["src/**".into()],
         };
@@ -2010,6 +2363,7 @@ mod tests {
     fn owner_tools_are_denied_and_owner_questions_asked_by_pons_itself() {
         let root = Path::new("/nowhere/repo");
         let agent = Requester::Agent {
+            lane: "a".into(),
             lane_path: "/nowhere/lanes/a".into(),
             scope: Vec::new(),
         };
@@ -2041,6 +2395,295 @@ mod tests {
         assert!(!asks_owner("pons_lane_clone", &json!({})));
         assert!(asks_owner("pons_lane_clone", &json!({"enabled": false})));
         assert!(asks_owner("pons_lane_clone", &json!({"skip": []})));
+    }
+
+    /// A lane agent's lane tools change its own lane without asking; for
+    /// another lane, a person is asked (reading is fine). The main chat
+    /// directs every lane.
+    #[test]
+    fn agents_change_their_own_lane_and_ask_for_others() {
+        let root = Path::new("/nowhere/repo");
+        let agent = Requester::Agent {
+            lane: "mine".into(),
+            lane_path: "/nowhere/lanes/mine".into(),
+            scope: Vec::new(),
+        };
+        let d = |who: &Requester, tool: &str, input: Value| {
+            decide(root, who, &format!("mcp__pons__{tool}"), &input, &[])
+        };
+        let note = |lane: &str| json!({"lane": lane, "text": "do x next"});
+        assert_eq!(d(&agent, "pons_note", note("mine")), Decision::Allow);
+        assert_eq!(d(&agent, "pons_note", note("other")), Decision::Ask);
+        assert_eq!(
+            d(&agent, "pons_note", json!({"lane": "other"})),
+            Decision::Allow
+        );
+        assert_eq!(
+            d(&agent, "pons_agent_stop", json!({"lane": "other"})),
+            Decision::Ask
+        );
+        assert_eq!(
+            d(&agent, "pons_lane_scope", json!({"lane": "other"})),
+            Decision::Allow
+        );
+        assert_eq!(
+            d(
+                &agent,
+                "pons_lane_scope",
+                json!({"lane": "other", "set": ["a/**"]})
+            ),
+            Decision::Ask
+        );
+        // Making lanes, and agents in them, is still the agent's.
+        for tool in ["pons_lane_new", "pons_agent_start", "pons_test"] {
+            assert_eq!(
+                d(&agent, tool, json!({"lane": "new"})),
+                Decision::Allow,
+                "{tool}"
+            );
+        }
+        assert_eq!(d(&chat(), "pons_note", note("other")), Decision::Allow);
+    }
+
+    /// In a run, what a tool records is the run's: a person's name in its
+    /// arguments is replaced; an agent's stays.
+    #[test]
+    fn a_run_cant_sign_as_a_person() {
+        let args = |actor: Value| {
+            json!({"lane": "a", "actor": actor})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let run = || Some("agent:claude@opus".to_owned());
+        for given in [json!("human:owner"), json!("owner"), json!(" human:me ")] {
+            let mut a = args(given.clone());
+            sign(&mut a, run());
+            assert_eq!(a["actor"], "agent:claude@opus", "{given}");
+        }
+        let mut a = args(json!("agent:reviewer@gpt"));
+        sign(&mut a, run());
+        assert_eq!(a["actor"], "agent:reviewer@gpt");
+        // Outside runs, and without an actor, nothing changes.
+        let mut a = args(json!("human:owner"));
+        sign(&mut a, None);
+        assert_eq!(a["actor"], "human:owner");
+        let mut none = json!({"lane": "a"}).as_object().unwrap().clone();
+        sign(&mut none, run());
+        assert!(!none.contains_key("actor"));
+    }
+
+    /// Behind a run's door: in Full access what the policy asks runs; what
+    /// would make or register repos where the run says, and repos that
+    /// aren't the run's or registered, are refused in every mode; another
+    /// registered repo, but to read it, and the owner's own things ask in
+    /// every mode.
+    #[test]
+    fn behind_a_door_the_run_gets_no_more_than_its_prompt_would_allow() {
+        use pons_core::agent_settings::ApprovalMode::{Ask, Auto, Full};
+        let home = crate::chat::tests::temp_home();
+        let repo = |name: &str, register: bool| {
+            let root = home.join(name);
+            std::fs::create_dir_all(root.join(".pons")).unwrap();
+            std::fs::write(root.join(".pons/config.toml"), "").unwrap();
+            let root = pons_platform::paths::canonicalize(&root).unwrap();
+            if register {
+                crate::chat::tests::register(&root, &format!("{name}-name"));
+            }
+            root
+        };
+        let own = repo("door-own", true);
+        let other = repo("door-other", true);
+        let made = repo("door-made", false);
+        // A folder in the run's own lane named like a registered repo, and
+        // made a Pons repo of its own.
+        let lane = home.join("door-own-lanes/mine");
+        std::fs::create_dir_all(lane.join(".jj")).unwrap();
+        std::fs::write(lane.join(".jj/pons-root"), own.to_str().unwrap()).unwrap();
+        std::fs::create_dir_all(lane.join("door-other-name/.pons")).unwrap();
+        std::fs::write(lane.join("door-other-name/.pons/config.toml"), "").unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let agent = RunContext::Agent {
+            root: own.clone(),
+            lane: "mine".into(),
+        };
+        let general_dir = super::super::general::ensure().unwrap();
+        let general = RunContext::Chat { root: general_dir };
+        let d = |ctx: &RunContext, mode, tool: &str, input: Value, always: &[String], decision| {
+            door_decision(ctx, &lane, tool, &input, always, mode, decision)
+        };
+        let deny = || Decision::Deny("policy".into());
+
+        for mode in [Ask, Auto, Full] {
+            for tool in DOOR_REFUSED {
+                let got = d(
+                    &agent,
+                    mode,
+                    tool,
+                    json!({"path": s(&made)}),
+                    &[],
+                    Decision::Allow,
+                );
+                assert!(matches!(got, Decision::Deny(_)), "{tool} {mode}: {got:?}");
+            }
+            assert_eq!(d(&agent, mode, "pons_land", json!({}), &[], deny()), deny());
+            // Repos Pons doesn't have, as the tools resolve them.
+            for repo in [s(&made), "door-other-name".into(), "/nowhere".into()] {
+                let got = d(
+                    &agent,
+                    mode,
+                    "pons_status",
+                    json!({"repo": repo}),
+                    &[],
+                    Decision::Allow,
+                );
+                assert!(matches!(got, Decision::Deny(_)), "{repo} {mode}: {got:?}");
+            }
+            // Its own repo, however it's named.
+            for repo in [s(&own), s(&lane), ".".into()] {
+                let got = d(
+                    &agent,
+                    mode,
+                    "pons_note",
+                    json!({"repo": repo}),
+                    &[],
+                    Decision::Allow,
+                );
+                assert_eq!(got, Decision::Allow, "{repo} {mode}");
+            }
+            // Another registered repo: reading it is fine; anything else asks.
+            let repo = json!({"repo": s(&other)});
+            assert_eq!(
+                d(
+                    &agent,
+                    mode,
+                    "pons_status",
+                    repo.clone(),
+                    &[],
+                    Decision::Allow
+                ),
+                Decision::Allow
+            );
+            assert_eq!(
+                d(
+                    &agent,
+                    mode,
+                    "pons_lane_new",
+                    repo.clone(),
+                    &[],
+                    Decision::Allow
+                ),
+                Decision::Ask
+            );
+            let always = ["mcp__pons__pons_lane_new".to_owned()];
+            assert_eq!(
+                d(
+                    &agent,
+                    mode,
+                    "pons_lane_new",
+                    repo.clone(),
+                    &always,
+                    Decision::Allow
+                ),
+                Decision::Allow
+            );
+            // For the general chat, every registered repo is its own.
+            assert_eq!(
+                d(&general, mode, "pons_lane_new", repo, &[], Decision::Allow),
+                Decision::Allow
+            );
+            // Its message to a project no watch includes asks the owner in
+            // every mode, Full access too (L117: the owner's yes, once); a
+            // watched one goes.
+            let message = json!({"repo": "door-other-name", "message": "hi"});
+            assert_eq!(
+                d(
+                    &general,
+                    mode,
+                    "pons_general_send",
+                    message.clone(),
+                    &[],
+                    Decision::Ask
+                ),
+                Decision::Ask,
+                "{mode}"
+            );
+            assert_eq!(
+                d(
+                    &general,
+                    mode,
+                    "pons_general_send",
+                    message,
+                    &[],
+                    Decision::Allow
+                ),
+                Decision::Allow,
+                "{mode}"
+            );
+            // A change set names repos by their registered names.
+            let set = json!({"name": "s", "repo": "door-other-name"});
+            assert_eq!(
+                d(&agent, mode, "pons_set_attach", set, &[], Decision::Allow),
+                Decision::Ask
+            );
+            let set = json!({"name": "s", "repos": ["door-own-name", s(&made)]});
+            let got = d(&agent, mode, "pons_set_new", set, &[], Decision::Allow);
+            assert!(matches!(got, Decision::Deny(_)), "{got:?}");
+            // The owner's things ask, but to look.
+            for tool in DOOR_ASK {
+                assert_eq!(
+                    d(&agent, mode, tool, json!({}), &[], Decision::Allow),
+                    Decision::Ask,
+                    "{tool}"
+                );
+            }
+            let dry = json!({"dry_run": true});
+            assert_eq!(
+                d(&agent, mode, "pons_assets_apply", dry, &[], Decision::Allow),
+                Decision::Allow
+            );
+            // What only a person may change isn't asked about: it's refused.
+            for key in ["sandbox", " sandbox ", "approval_mode"] {
+                for tool in ["pons_agent_config_set", "pons_agent_config_unset"] {
+                    let input = json!({"key": key, "value": "off"});
+                    let got = d(&agent, mode, tool, input, &[], Decision::Allow);
+                    assert!(matches!(got, Decision::Deny(_)), "{tool} {key}: {got:?}");
+                }
+            }
+        }
+        // The approval mode: what the policy asks runs in Full access only.
+        for (mode, then) in [
+            (Ask, Decision::Ask),
+            (Auto, Decision::Ask),
+            (Full, Decision::Allow),
+        ] {
+            assert_eq!(
+                d(
+                    &agent,
+                    mode,
+                    "pons_land",
+                    json!({"lane": "mine"}),
+                    &[],
+                    Decision::Ask
+                ),
+                then
+            );
+        }
+    }
+
+    /// What a person allowed in the permission prompt is for that one tool
+    /// use, once.
+    #[test]
+    fn a_prompts_answer_is_for_one_use() {
+        let input = json!({"lane": "grant-test", "n": 1});
+        grant("mcp__pons__pons_land", &input);
+        assert!(!take_grant(
+            "mcp__pons__pons_land",
+            &json!({"lane": "grant-test", "n": 2})
+        ));
+        assert!(!take_grant("mcp__pons__pons_publish", &input));
+        assert!(take_grant("mcp__pons__pons_land", &input));
+        assert!(!take_grant("mcp__pons__pons_land", &input));
     }
 
     #[test]

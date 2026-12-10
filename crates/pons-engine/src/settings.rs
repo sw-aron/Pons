@@ -112,7 +112,7 @@ fn git_identity(root: &Path) -> (CommitIdentity, Vec<PathBuf>) {
     let mut files = candidate_files(root);
     let mut name: Option<(String, &'static str, Option<String>)> = None;
     let mut email: Option<(String, &'static str, Option<String>)> = None;
-    let out = Command::new("git")
+    let out = pons_platform::git::command()
         .args(["config", "--list", "--show-origin", "--show-scope", "-z"])
         .current_dir(root)
         .stdin(Stdio::null())
@@ -209,7 +209,7 @@ fn candidate_files(root: &Path) -> Vec<PathBuf> {
 
 /// One git setting in `root`, empty if it isn't set.
 fn git_config(root: &Path, key: &str) -> String {
-    Command::new("git")
+    pons_platform::git::command()
         .args(["config", "--get", key])
         .current_dir(root)
         .stdin(Stdio::null())

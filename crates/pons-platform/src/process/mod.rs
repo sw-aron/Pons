@@ -19,6 +19,7 @@ use std::io;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 
+use crate::confine::Sandbox;
 use crate::shell::Shell;
 
 #[cfg(unix)]
@@ -170,6 +171,9 @@ pub enum Run<'a> {
     Program(&'a OsStr, &'a [OsString]),
     /// A command line for a shell.
     Shell(Shell, &'a str),
+    /// A program and its arguments, in a sandbox. The wrapper isn't in it,
+    /// and gets only its standard streams, as [`Sandbox::command`] says.
+    Sandboxed(&'a Sandbox, &'a OsStr, &'a [OsString]),
 }
 
 /// A command whose exit code is written to a file when it ends, so its

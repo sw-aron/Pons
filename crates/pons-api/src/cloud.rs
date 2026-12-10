@@ -292,7 +292,7 @@ pub const CLOUD_REMOTE: &str = "cloud";
 /// keeps its git HEAD detached, so `git clone` can't tell which branch is
 /// trunk), so Pons picks it as trunk.
 fn checkout_trunk(dest: &Path) -> Result<(), String> {
-    let out = std::process::Command::new("git")
+    let out = pons_platform::git::command()
         .args([
             "for-each-ref",
             "--format=%(refname:strip=3)",
@@ -315,7 +315,7 @@ fn checkout_trunk(dest: &Path) -> Result<(), String> {
         // An empty repo, or no way to tell: leave git's choice.
         return Ok(());
     };
-    let out = std::process::Command::new("git")
+    let out = pons_platform::git::command()
         .args([
             "checkout",
             "--quiet",

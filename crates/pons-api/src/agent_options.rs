@@ -71,6 +71,9 @@ pub struct AgentOptions {
     pub roles: Vec<String>,
     /// How each effort reaches the CLIs.
     pub effort_flags: Vec<String>,
+    /// Whether agents can run in a sandbox on this machine (macOS); the
+    /// `sandbox` setting does nothing elsewhere.
+    pub sandbox_supported: bool,
 }
 
 fn which(bin: &str) -> Option<PathBuf> {
@@ -85,9 +88,15 @@ fn which(bin: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Run a short local status command, giving up after `timeout`.
+/// Run a short local status command, giving up after `timeout`. When
+/// agents run in a sandbox, so does this: agents can change what these
+/// programs read. Nothing, if that can't start.
 fn quick(bin: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
-    let mut child = Command::new(bin)
+    let mut command = match crate::sandbox::for_program(crate::sandbox::Work::Nothing).ok()? {
+        Some(sandbox) => sandbox.command(bin).ok()?,
+        None => Command::new(bin),
+    };
+    let mut child = command
         .args(args)
         .env_remove("CLAUDECODE")
         .stdin(Stdio::null())
@@ -323,6 +332,7 @@ pub fn agent_options(repo: Option<&Path>) -> Result<AgentOptions, String> {
             "claude: --effort <level>".to_owned(),
             "codex: -c model_reasoning_effort=\"<level>\"".to_owned(),
         ],
+        sandbox_supported: pons_platform::confine::SUPPORTED,
     })
 }
 

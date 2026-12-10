@@ -42,6 +42,7 @@ import type {
   WhoAmI,
   Decision,
   DecisionSent,
+  SecretAnswered,
   GeneralWatch,
 } from "./types";
 
@@ -197,6 +198,11 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     chatMode: (repo, mode) => request<ChatStatus>(repo, "chat_mode", { mode }),
     decisionAnswer: (repo, id, choice) => request<DecisionSent>(repo, "chat_decision_answer", { id, ...choice, by: actor }),
     decisionDismiss: (repo, id) => request<Decision>(repo, "chat_decision_dismiss", { id, by: actor }),
+    // Secret requests (L120): the value goes to the host once, in this request.
+    chatSecretFill: (repo, fill) =>
+      request<SecretAnswered>(repo, "chat_secret_fill", defined({ id: fill.id, value: fill.value, scope: fill.scope, lasts: fill.lasts, by: actor })),
+    chatSecretDecline: (repo, id) => request<SecretAnswered>(repo, "chat_secret_decline", { id, by: actor }),
+    chatSecretDelete: (repo, id) => request<SecretAnswered>(repo, "chat_secret_delete", { id, by: actor }),
     generalUnwatch: (opts) => request<GeneralWatch[]>(GENERAL_CHAT, "general_unwatch", opts),
     chatReply: (repo, id, answers) =>
       request<ChatApproval>(repo, "chat_answer", answers ? { id, allow: true, answers } : { id, allow: false }),

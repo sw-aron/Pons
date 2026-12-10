@@ -174,7 +174,7 @@ async fn rerun(root: PathBuf, lane: String, sha: String) {
             .await
             .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()));
     let tree = |commit: &str| {
-        std::process::Command::new("git")
+        pons_platform::git::command()
             .args(["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
             .current_dir(&root)
             .stderr(std::process::Stdio::null())

@@ -277,7 +277,7 @@ pub fn git_env_for(host: &CloudHost) -> Result<Vec<(String, String)>, RemoteErro
 /// cloud host, else nothing. A missing token is an error only for cloud
 /// remotes; other remotes never touch the keychain.
 pub fn git_env(root: &Path, remote: &str) -> Result<Vec<(String, String)>, RemoteError> {
-    let out = std::process::Command::new("git")
+    let out = pons_platform::git::command()
         .args(["config", "--get", &format!("remote.{remote}.url")])
         .current_dir(root)
         .output();

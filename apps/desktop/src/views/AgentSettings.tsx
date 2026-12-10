@@ -89,6 +89,7 @@ export function AgentSettingsCard() {
           ))}
           <OrchestratorRow draft={draft} efforts={o.efforts} edit={edit} />
           <ApprovalModeRow draft={draft} edit={edit} />
+          <SandboxRow draft={draft} supported={o.sandbox_supported ?? false} edit={edit} />
           <SoftCapRow draft={draft} running={o.running} edit={edit} />
           <Presets draft={draft} efforts={o.efforts} edit={edit} />
           <div className="card-body small-text faint">
@@ -247,6 +248,62 @@ function ApprovalModeRow({ draft, edit }: { draft: AgentSettings; edit: (fn: (d:
         ))}
       </div>
     </div>
+  );
+}
+
+// Agents run in a sandbox: the owner's switch, off by default. Agents can't
+// change it: it's in Pons's own settings, and their Pons tools refuse it.
+const SANDBOX_ON =
+  "Agents' runs that start from now on run in a sandbox. Running agents carry on as they are, and chats switch over when they're idle.\n\n" +
+  "For the best protection, quit and reopen Pons afterwards, so that it runs as installed.";
+
+function SandboxRow({ draft, supported, edit }: { draft: AgentSettings; supported: boolean; edit: (fn: (d: AgentSettings) => void) => void }) {
+  const on = !!draft.sandbox;
+  const toggle = async () => {
+    if (!on && !(await confirmDialog(SANDBOX_ON, "Turn on"))) return;
+    edit((d) => { d.sandbox = !on; });
+  };
+  return (
+    <>
+      <div className="setting-row">
+        <div className="grow">
+          <div>Run agents in a sandbox</div>
+          <div className="small-text faint">
+            {supported
+              ? "Chats (General too), lane agents, checks and previews that Pons starts on this Mac run in a macOS sandbox. If it can't start, the run doesn't either, and says why. Off unless you turn it on; only you can change it."
+              : "Only on macOS: on this computer, agents don't run in a sandbox."}
+          </div>
+        </div>
+        <button
+          className={`switch ${on ? "on" : ""}`}
+          role="switch"
+          aria-checked={on}
+          aria-label="Run agents in a sandbox"
+          disabled={!supported && !on}
+          onClick={() => void toggle()}
+        />
+      </div>
+      {supported && (
+        <div className="card-body small-text faint" style={{ display: "grid", gap: 6, paddingTop: 0 }}>
+          <div>
+            <b>What it protects.</b> An agent can change its own lane (a chat: the lanes it directs) and temporary files. It can't
+            change Pons's own files and settings, your main checkouts, other lanes, <code>.git</code> or <code>.jj</code>, the
+            Pons app, what starts when you log in, your shell, SSH, git, Claude Code and Codex settings, or installed programs.
+            It reaches Pons only through its own Pons tools, which never include yours.
+          </div>
+          <div>
+            <b>What it doesn't.</b> It doesn't hide your secrets or your GitHub sign-in, so agents can still push as you. It
+            doesn't cover agents you start yourself, other machines, commands you run for an agent (Run here, <code>!</code>),
+            or programs already running outside the sandbox. It protects the places listed, not other files they point to.
+            Codex in Ask or Auto keeps its own sandbox instead.
+          </div>
+          <div>
+            Inside, agents can't make git commits (Pons records their edits anyway), use the <code>pons</code> command (they
+            use the Pons tools), open apps, or install tools for the whole Mac.
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 

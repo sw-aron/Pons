@@ -23,6 +23,7 @@ import { ChatDecisions } from "./Decisions";
 import { ApprovalCard, QuestionCard, type AnswerEntry } from "./ApprovalCards";
 import { useWaiting } from "../waiting";
 import { WaitingList } from "./WaitingList";
+import { SecretRequestCard, type SecretActions } from "./SecretCards";
 
 const HISTORY = 200;
 const WAIT_MS = 25000;
@@ -54,6 +55,8 @@ export interface ChatSource<S extends ChatStatus = ChatStatus> {
   unsend?: (id: number) => Promise<{ message: ChatQueued; status: S }>;
   /** A sent message's file, from the computer that has it (the main chat only). */
   attachment?: (message: number, index: number) => Promise<ChatAttachmentData>;
+  /** Answer the chat's secret requests (L120): fill in, decline, delete. */
+  secrets?: SecretActions;
 }
 
 export interface ChatPanelProps<S extends ChatStatus> {
@@ -464,6 +467,12 @@ function Transcript(props: {
       rows.push(e.category === "question"
         ? <QuestionCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} pending={asking.get(e.id)} />
         : <ApprovalCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} pending={asking.get(e.id)} />);
+      continue;
+    }
+    if (e.kind === "secret_request") {
+      rows.push(<SecretRequestCard key={e.seq} entry={e} request={status?.secret_requests?.find((r) => r.id === e.id)}
+        chat={{ lane: (status as { lane?: string } | null)?.lane ?? null, general: !!status?.general }}
+        actions={source.secrets ?? null} />);
       continue;
     }
     if (e.kind === "stderr") {

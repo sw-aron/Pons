@@ -267,6 +267,11 @@ pub struct SecretRunOptions {
     pub capture: bool,
     /// With `capture`: stop the command after this long.
     pub timeout: Option<std::time::Duration>,
+    /// Secrets the owner saved from this chat's request cards (L120) to
+    /// give the command, by name. Each must have been saved for where the
+    /// caller runs (see [`crate::chat::secrets::take`]); a one-use secret is
+    /// spent. Naming any captures the output.
+    pub pasted: Vec<String>,
 }
 
 /// What `pons secret run` did.
@@ -277,6 +282,9 @@ pub struct SecretRunOutcome {
     pub secrets: Vec<String>,
     /// Selected secrets with no value in the keychain.
     pub missing: Vec<String>,
+    /// Chat-saved secrets it got (L120), `NAME (#request)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<String>,
     /// With capture: output with injected values replaced by `[secret:NAME]`.
     pub stdout: Option<String>,
     pub stderr: Option<String>,
@@ -304,11 +312,28 @@ pub fn secret_run(
             lane: options.lane.as_deref(),
         },
     )?;
-    let injection = Injection::load(&secrets)?;
+    let mut injection = Injection::load(&secrets)?;
+    // Chat-saved secrets go only into a command that names them, and only
+    // for the chat, lane or project they were saved for.
+    let taken = crate::chat::secrets::take(
+        &crate::chat::secrets::Caller::from_env(cwd),
+        &options.pasted,
+    )?;
+    injection.extend(taken.injection);
+    let capture = options.capture || !options.pasted.is_empty();
     let mut command = Command::new(pons_platform::process::program(program));
     command.args(args).current_dir(cwd);
     injection.apply(&mut command);
-    if !options.capture {
+    // A chat's or an agent's: in the sandbox, when their runs are.
+    if let Some(sandbox) = crate::sandbox::for_caller(cwd)? {
+        command = sandbox.contain(&command)?;
+        if !capture {
+            // Its output is the caller's; its input isn't for it.
+            command.stdout(std::process::Stdio::inherit());
+            command.stderr(std::process::Stdio::inherit());
+        }
+    }
+    if !capture {
         let status = command
             .status()
             .map_err(|e| format!("could not run {program}: {e}"))?;
@@ -316,6 +341,7 @@ pub fn secret_run(
             exit_code: status.code(),
             secrets: injection.names(),
             missing: injection.missing.clone(),
+            pasted: taken.used,
             stdout: None,
             stderr: None,
         });
@@ -328,6 +354,7 @@ pub fn secret_run(
         exit_code: code,
         secrets: injection.names(),
         missing: injection.missing.clone(),
+        pasted: taken.used,
         stdout: Some(injection.redact(&stdout)),
         stderr: Some(injection.redact(&stderr)),
     })

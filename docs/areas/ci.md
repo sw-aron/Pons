@@ -16,6 +16,8 @@ change anything in `.github/`. Checked end to end on 2026-12-04 (#175).
   tests. Anything slower doesn't go on PRs.
 - **No duplicate runs.** Each commit is fully tested by GitHub at most once:
   in its release or in the nightly run.
+- **The sandbox is always tested** (SPEC › Agents run in a sandbox). On a Mac
+  where no sandbox starts, its tests fail on GitHub instead of being skipped.
 - **Owner's code only on the owner's machines.** Fork PRs and anyone but
   `sw-aron` / `aronNormal` run on GitHub's hosted runners. Each self-hosted
   runner also refuses such jobs when they start (`pons-guard`).

@@ -310,6 +310,7 @@ export function LaneView(props: {
             <div className="section">
               <h3 className="section-title">
                 Checks {r.require_checks && <span className="faint">· required to land</span>}
+                {test?.sandboxed && <span className="faint"> · ran in the sandbox</span>}
               </h3>
               <CheckList checks={test?.results ?? r.checks} configured={r.configured_checks} empty={empty && !test} />
             </div>
@@ -365,6 +366,8 @@ function AgentPanel({ repo, run, onChanged }: { repo: string; run: AgentRun; onC
           {run.agent}{run.model ? ` · ${run.model}` : ""} {state}
           <span className="faint" style={{ fontWeight: 400 }}>
             {stepLabel(run) ? ` · ${stepLabel(run)}` : ""} · started {timeAgo(run.started_at)}
+            {run.sandboxed ? " · in the sandbox" : ""}
+            {run.without_sandbox ? " · outside the sandbox (your choice)" : ""}
           </span>
         </span>
         {run.running && (
@@ -477,6 +480,12 @@ function AgentChat({ repo, lane, path, go, onChanged }: { repo: string; lane: st
     runStop: (id) => api.chatRunStop(repo, id, lane),
     runOutput: (id) => api.chatRunOutput(repo, id, lane),
     cwd: path,
+    // Secret requests (L120) from this lane's agent.
+    secrets: {
+      fill: (input) => api.chatSecretFill(repo, input),
+      decline: (id) => api.chatSecretDecline(repo, id),
+      remove: (id) => api.chatSecretDelete(repo, id),
+    },
   }), [repo, lane, path, onChanged]);
   return (
     <div className="card lane-chat" style={{ marginTop: 16 }}>

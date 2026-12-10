@@ -489,7 +489,7 @@ fn work_ps(key: &str) -> String {
 }
 
 fn git_local(root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = pons_platform::git::command()
         .args(args)
         .current_dir(root)
         .output()

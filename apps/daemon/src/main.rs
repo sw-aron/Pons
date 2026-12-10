@@ -13,6 +13,7 @@
 
 mod access;
 mod chat_events;
+mod elsewhere;
 mod events;
 mod exit;
 mod github;
@@ -153,6 +154,9 @@ impl Daemon {
         // Queueing, cancelling or dismissing an exit shows at once.
         let exit_event = matches!(request, Request::ExitQueue { .. } | Request::ExitCancel);
         // So does a decision (L116) recorded, answered or closed.
+        // So does a secret request (L120) asked, answered or deleted in the
+        // main chat or General: its status carries the cards (names and
+        // reasons only).
         let decision_event = matches!(
             request,
             Request::ChatDecisionAdd { .. }
@@ -160,7 +164,10 @@ impl Daemon {
                 | Request::ChatDecisionMark { .. }
                 | Request::ChatDecisionAnswer { .. }
                 | Request::ChatDecisionDismiss { .. }
-        );
+                | Request::ChatSecretFill { .. }
+                | Request::ChatSecretDecline { .. }
+                | Request::ChatSecretDelete { .. }
+        ) || matches!(&request, Request::ChatSecretAsk { lane: None, .. });
         let repo = root.clone();
         // The chat whose `!` commands this request may start or move.
         let shell_target = pons_api::chat::shell::Target::new(
@@ -227,6 +234,15 @@ fn main() -> Result<()> {
     unsafe {
         std::env::set_var("PONS_SOCKET", &socket);
         std::env::set_var("PONS_DAEMON", "require");
+        // The background service says where Pons's folder is. What ponsd
+        // starts needn't be told, if it's the usual one: a test with a home
+        // folder of its own means the one in there.
+        let usual = pons_platform::home_dir().map(|home| home.join(".pons"));
+        if usual
+            .is_some_and(|dir| std::env::var_os("PONS_HOME").as_deref() == Some(dir.as_os_str()))
+        {
+            std::env::remove_var("PONS_HOME");
+        }
         // launchd's PATH is short: find agents where their installers put
         // them, also ones installed while ponsd runs (L118).
         pons_api::extend_process_path();
@@ -308,8 +324,10 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     tokio::spawn(exit::watch(daemon.clone()));
     tokio::spawn(poll_devices());
     tokio::spawn(peers::find());
+    tokio::spawn(elsewhere::follow());
     tokio::spawn(github::poll());
     tokio::spawn(trunk::watch());
+    tokio::spawn(sweep_secret_requests());
 
     let mut shutdown = Shutdown::new().context("installing the shutdown handler")?;
     loop {
@@ -359,6 +377,20 @@ async fn turn_on_remote_access(daemon: Daemon) {
             return;
         }
         tokio::time::sleep(peers::poll_interval()).await;
+    }
+}
+
+/// Delete secrets saved from chats' request cards (L120) once they expire,
+/// and retry failed deletes, every minute. Only reads a small file when
+/// nothing is due.
+async fn sweep_secret_requests() {
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(pons_api::chat::secrets::sweep).await {
+            log(&format!("secret requests: {e}"));
+        }
     }
 }
 
@@ -414,7 +446,13 @@ async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
         let reply = match serde_json::from_str::<Envelope>(&line) {
             Ok(envelope) => {
                 let id = envelope.id;
-                match handle(&daemon, envelope).await {
+                // General reaching another machine (L117): only from here,
+                // this daemon's own socket.
+                let result = match elsewhere::intercept(&daemon, &envelope).await {
+                    Some(result) => result,
+                    None => handle(&daemon, envelope).await,
+                };
+                match result {
                     Ok(result) => Reply {
                         id,
                         result: Some(result),

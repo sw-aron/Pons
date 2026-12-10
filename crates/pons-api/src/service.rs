@@ -123,7 +123,7 @@ pub fn install(ponsd: Option<&Path>) -> Result<String, String> {
     }
     std::fs::create_dir_all(home().join(".pons")).map_err(|e| format!("creating ~/.pons: {e}"))?;
     if cfg!(target_os = "macos") {
-        std::fs::write(&file, launchd_plist(&ponsd, &log_file()))
+        std::fs::write(&file, launchd_plist(&ponsd, &home().join(".pons")))
             .map_err(|e| format!("writing {}: {e}", file.display()))?;
         launchd_reload(Path::new("launchctl"), &file)?;
     } else {
@@ -355,10 +355,16 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-pub fn launchd_plist(ponsd: &Path, log: &Path) -> String {
-    let ponsd = xml_escape(&ponsd.to_string_lossy());
-    let log = xml_escape(&log.to_string_lossy());
-    // launchd starts services with a minimal PATH; ponsd runs `git`.
+/// `pons` is Pons's folder, `~/.pons`.
+pub fn launchd_plist(ponsd: &Path, pons: &Path) -> String {
+    let escape = |path: &Path| xml_escape(&path.to_string_lossy());
+    let ponsd = escape(ponsd);
+    let log = escape(&pons.join("ponsd.log"));
+    let socket = escape(&pons_platform::local::default_address(pons));
+    let pons = escape(pons);
+    // launchd starts services with a minimal PATH; ponsd runs `git`. The
+    // rest is where things are anyway: what's said here is what counts,
+    // whatever else launchd's environment has.
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -371,6 +377,8 @@ pub fn launchd_plist(ponsd: &Path, log: &Path) -> String {
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PONS_HOME</key><string>{pons}</string>
+    <key>PONS_SOCKET</key><string>{socket}</string>
   </dict>
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
@@ -408,12 +416,27 @@ mod tests {
     #[test]
     fn plist_runs_the_explicit_binary() {
         let ponsd = Path::new("/Applications/Pons & Co.app/Contents/MacOS/ponsd");
-        let plist = launchd_plist(ponsd, Path::new("/Users/me/.pons/ponsd.log"));
+        let plist = launchd_plist(ponsd, Path::new("/Users/me/.pons"));
         assert!(plist.contains(
             "<key>ProgramArguments</key><array><string>/Applications/Pons &amp; Co.app/Contents/MacOS/ponsd</string></array>"
         ));
         assert!(plist.contains(&format!("<string>{LABEL}</string>")));
         assert_eq!(binary_from_plist(&plist).as_deref(), Some(ponsd));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plist_says_where_things_are() {
+        let plist = launchd_plist(Path::new("/p/ponsd"), Path::new("/Users/a & b/.pons"));
+        for (key, value) in [
+            ("PONS_HOME", "/Users/a &amp; b/.pons"),
+            ("PONS_SOCKET", "/Users/a &amp; b/.pons/ponsd.sock"),
+            ("StandardOutPath", "/Users/a &amp; b/.pons/ponsd.log"),
+            ("StandardErrorPath", "/Users/a &amp; b/.pons/ponsd.log"),
+        ] {
+            let line = format!("<key>{key}</key><string>{value}</string>\n");
+            assert_eq!(plist.matches(&line).count(), 1, "{line}{plist}");
+        }
     }
 
     #[test]

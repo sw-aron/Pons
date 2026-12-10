@@ -22,6 +22,28 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.17",
+    date: "2026-12-09",
+    items: [
+      {
+        title: "General works with every computer's projects",
+        text: "General can message project chats on your other computers too. It still asks you before messaging a project it isn't watching, and approvals stay yours.",
+      },
+      {
+        title: "Secrets, asked for by name",
+        text: "An agent can ask for a secret by name and say why. You fill it in on a card; it goes to the keychain and stays out of the chat. A command the agent runs with it can still read it.",
+      },
+      {
+        title: "An agent sandbox, off for now",
+        text: "Settings has a switch to run agents in a sandbox that keeps them away from your settings, other projects and Pons itself. It's off by default while we try it out.",
+      },
+      {
+        title: "Steadier chats on a busy computer",
+        text: "An agent that's slow to read a long message is no longer restarted as stuck.",
+      },
+    ],
+  },
+  {
     version: "0.2.16",
     date: "2026-12-08",
     items: [

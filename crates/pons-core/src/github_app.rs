@@ -1309,7 +1309,7 @@ pub fn covers_remote(http: &dyn Http, remote_url: &str) -> Option<u64> {
 /// The URL of the git remote trunk syncs with (the configured remote, else
 /// `origin`, else the first), read from git config.
 pub fn remote_url_for_root(root: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = pons_platform::git::command()
         .args(["config", "--get-regexp", r"^remote\..*\.url$"])
         .current_dir(root)
         .stdin(std::process::Stdio::null())

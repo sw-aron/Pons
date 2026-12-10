@@ -12,6 +12,7 @@ import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ChatView } from "../components/Chat";
+import { secretActions } from "../components/Secrets";
 import { Decisions } from "../components/Decisions";
 import { active as exitActive, ask as askExit, ExitRow } from "../components/Exit";
 import { headerAction } from "../components/ui";
@@ -177,6 +178,7 @@ export default function MainChat() {
           await client.chatReply(repo, id, answers);
           await chat.refresh();
         }}
+        secrets={canAdmin(me, demo) ? secretActions(client, repo, chat.refresh) : undefined}
         aboveComposer={canWrite(me, demo) ? (
           <Decisions
             decisions={st?.decisions ?? []}

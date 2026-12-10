@@ -28,3 +28,14 @@
 .waiting .chat-approval { margin: 2px 0 6px; }
 .waiting.settling .chat-approval-actions, .waiting.settling .chat-question-options { opacity: 0.6; }
 .side-item .meta.waiting-mark { color: var(--acc-text); font-weight: 600; }
+
+/* Secret requests (L120): the card's masked form. */
+.secret-form { display: flex; flex-direction: column; gap: 6px; }
+.secret-field { display: flex; flex-direction: column; gap: 2px; }
+.secret-input { padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: inherit; font: inherit; }
+.secret-input:focus { outline: none; border-color: var(--acc); }
+.secret-reveal { align-self: flex-start; }
+.secret-choices { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+.secret-choices label { display: inline-flex; gap: 4px; align-items: center; cursor: pointer; }
+.secret-choices input { accent-color: var(--acc); margin: 0; }
+.secret-card .chat-event-head svg { flex: none; }

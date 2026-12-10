@@ -6,8 +6,12 @@ import { api, slug, splitList } from "../api";
 import type { Go } from "../App";
 import { repoFolder } from "../machineRoute";
 import { AwayLine, MachineChip, useRepoMachine } from "../machines";
-import { ErrorBox, Spinner, useAction, usePoll } from "../ui";
+import { ErrorBox, Spinner, confirmDialog, useAction, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
+
+const WITHOUT_SANDBOX =
+  "This agent runs without the sandbox: it can change anything you can on this Mac, including Pons's own files and settings, your main checkout and other lanes.\n\n" +
+  "Only this run: follow-up messages, queued agents and fixers in its lane run in the sandbox again.";
 
 export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { repo: string; issue?: string; go: Go; onAgentsChanged: () => void }) {
   const machine = useRepoMachine(repo);
@@ -21,7 +25,11 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
   const [issueKey, setIssue] = useState(initialIssue ?? "");
   const [scope, setScope] = useState("");
   const [exclusive, setExclusive] = useState(false);
+  const [withoutSandbox, setWithoutSandbox] = useState(false);
   const issues = usePoll(() => api.issues(repo, "open"), [repo]);
+  // Agents run in a sandbox here: you may start this one outside it.
+  const options = usePoll(() => (machine ? Promise.resolve(null) : api.agentOptions(repo)), [repo, !!machine]);
+  const sandboxOn = !machine && !!options.data?.settings.sandbox && !!options.data?.sandbox_supported;
   const action = useAction();
   const noIssue = !!machine && who === "agent";
   const issue = noIssue ? "" : issueKey;
@@ -34,7 +42,10 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
         throw who === "agent" ? "Describe the task for the agent, or pick an issue." : "Describe what this change is for, or pick an issue.";
       const opts = { scope: splitList(scope), exclusive: exclusive && splitList(scope).length > 0, issue: issue || null };
       if (who === "agent") {
-        await api.agentStart(repo, lane, task.trim(), agent || null, model.trim() || null, { ...opts, effort: effort || null });
+        const outside = sandboxOn && withoutSandbox;
+        if (outside && !(await confirmDialog(WITHOUT_SANDBOX, "Start without the sandbox"))) return;
+        await api.agentStart(repo, lane, task.trim(), agent || null, model.trim() || null,
+          { ...opts, effort: effort || null, withoutSandbox: outside });
         onAgentsChanged();
       } else {
         await api.laneNew(repo, lane, task.trim(), opts);
@@ -138,6 +149,13 @@ export function NewLane({ repo, issue: initialIssue, go, onAgentsChanged }: { re
                   </>
                 )}
               </div>
+              {who === "agent" && sandboxOn && (
+                <label className="row small-text" style={{ gap: 6 }}
+                  title="Agents run in a sandbox (Settings › Agents). Only you can start one outside it, for this run only.">
+                  <input type="checkbox" checked={withoutSandbox} onChange={(e) => setWithoutSandbox(e.target.checked)} />
+                  Without the sandbox <span className="faint">(this run only, e.g. for simulators or tools for the whole Mac)</span>
+                </label>
+              )}
             </div>
             <div className="card-head" style={{ borderTop: "1px solid var(--border)", borderBottom: 0, fontWeight: 400 }}>
               <span className="grow faint small-text">

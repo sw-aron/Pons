@@ -232,6 +232,7 @@ async fn pons_events_wake_the_main_chat() {
                 model: None,
                 effort: None,
                 attachments: Vec::new(),
+                general_relay: false,
             },
         )
         .await
@@ -289,6 +290,7 @@ async fn pons_events_wake_the_main_chat() {
                 model: None,
                 effort: None,
                 attachments: Vec::new(),
+                general_relay: false,
             },
         )
         .await

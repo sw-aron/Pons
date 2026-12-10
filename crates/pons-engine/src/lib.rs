@@ -36,7 +36,8 @@ mod unland;
 
 pub use bridge::{AdoptOutcome, AdoptedMerge, FetchOutcome, PushOutcome, RemoteStatus, git_remote};
 pub use checks::{
-    CheckPlan, TestOutcome, broker_prompt, discard_plan, run_checks, run_command_check,
+    CheckPlan, TestOutcome, broker_prompt, discard_plan, run_checks, run_checks_in,
+    run_command_check,
 };
 pub use conflicts::{
     ConflictContext, ConflictFile, ConflictHunk, LaneOverlap, LineRange, OverlapFile, TrunkChange,
@@ -48,8 +49,8 @@ pub use publish::{
     BranchPush, LogEntry, PrRecord, PublishState, PublishStatus, UnpublishedLanding, pr_branch,
 };
 pub use repo::{
-    FileChange, LandOptions, LandOutcome, LaneView, PonsRepo, SnapshotOutcome, SyncOutcome,
-    find_root,
+    FileChange, LandOptions, LandOutcome, LaneFate, LaneView, PonsRepo, SnapshotOutcome,
+    SyncOutcome, find_root,
 };
 pub use save::{LanePush, wip_branch};
 pub use scope::{LaneRules, LaneVersion};

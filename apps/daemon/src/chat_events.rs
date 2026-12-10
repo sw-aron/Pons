@@ -53,6 +53,15 @@ pub fn observe(event: &serde_json::Value) {
     }
 }
 
+/// An event from another machine for the general chat (L117: a project it
+/// watches there, or an answer to its message), from [`crate::elsewhere`].
+pub fn observe_elsewhere(event: WatchEvent) {
+    OBSERVED
+        .lock()
+        .expect("observed events poisoned")
+        .push(event);
+}
+
 /// Whether the general chat wants anything (a watch, or an answer it's
 /// waiting for).
 pub fn general_wants() -> bool {

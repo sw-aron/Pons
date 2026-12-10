@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { ChatIcon, FoldIcon, PlusIcon } from "./icons";
-import { api, GENERAL_CHAT, inTauri, type AgentQueue, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
+import { api, GENERAL_CHAT, inTauri, watchedName, type AgentQueue, type AgentRun, type LaneView as Lane, type RepoEntry } from "./api";
 import { isRemote, machineRepo, parseRepo, repoFolder, repoPath } from "./machineRoute";
 import { listsProjects, repoMachine, useMachineAgents, useMachines, useRepoEvents, useRepoMachine, type RepoMachine } from "./machines";
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
@@ -292,8 +292,8 @@ function GeneralRow({ repo, one, known, active, chat: opened, go, hidden, report
         <span className="grow general-label">
           <span>General</span>
           {here && setup.left ? <span className="general-status">Set up</span> : watches.length > 0 && (
-            <span className="general-status" title={watches.map((w) => `${w.repos.map((r) => r.name).join(", ")}: ${w.instructions}`).join("\n")}>
-              Watching {[...new Set(watches.flatMap((w) => w.repos.map((r) => r.name)))].join(", ")}
+            <span className="general-status" title={watches.map((w) => `${w.repos.map(watchedName).join(", ")}: ${w.instructions}`).join("\n")}>
+              Watching {[...new Set(watches.flatMap((w) => w.repos.map(watchedName)))].join(", ")}
             </span>
           )}
         </span>

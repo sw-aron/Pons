@@ -326,6 +326,8 @@ export interface TestOutcome {
   config_source: string;
   results: CheckResult[];
   passed: boolean;
+  /** Whether every check ran in a sandbox (Settings › Agents). */
+  sandboxed?: boolean;
 }
 export interface LandOutcome {
   lane: string;
@@ -606,6 +608,10 @@ export interface AgentRun {
   continue_on_failure?: boolean;
   /** The queued agent it started from (`q<n>`). */
   queue_id?: string | null;
+  /** Whether it runs in the sandbox (Settings › Agents). */
+  sandboxed?: boolean;
+  /** Started outside the sandbox while agents run in one: the owner chose it for this run. */
+  without_sandbox?: boolean;
 }
 
 // Tasks (#79): a per-repo tree of goals; `pons task tree --json`. Every node
@@ -677,6 +683,8 @@ export interface AgentSettings {
   orchestrator: { subscription: string; model?: string | null; effort?: string | null };
   /** The default approval mode for chats that haven't chosen one (#144). */
   approval_mode?: ApprovalMode;
+  /** Agents run in a sandbox (macOS); the owner's, off by default. */
+  sandbox?: boolean;
   subscriptions: Record<string, AgentSubscription>;
   presets: Record<string, AgentPreset>;
 }
@@ -701,6 +709,8 @@ export interface AgentOptions {
   efforts: string[];
   roles: AgentRole[];
   effort_flags: string[];
+  /** Whether agents can run in a sandbox on this machine (macOS). */
+  sandbox_supported?: boolean;
 }
 // ---------- per-lane agent queue (#80) ----------
 export interface QueuedAgent {
@@ -1192,12 +1202,16 @@ export const GENERAL_CHAT = GENERAL;
 /** A general-chat watch (L112): repos and the owner's instructions. */
 export interface GeneralWatch {
   id: number;
-  repos: { name: string; path: string }[];
+  /** `path` is a reference for a project on another computer (L117), and `machine` its name. */
+  repos: { name: string; path: string; machine?: string }[];
   instructions: string;
   by: string;
   /** Unix milliseconds. */
   created_at: number;
 }
+
+/** A watched project's name, with its computer's when it's another one (L117). */
+export const watchedName = (r: { name: string; machine?: string }) => (r.machine ? `${r.name} on ${r.machine}` : r.name);
 
 /** A question a chat left for the owner (L116); nothing waits for it. All
  * but `answer` is the agent's text: show it as plain text. */
@@ -1217,9 +1231,48 @@ export interface Decision {
   closed_at?: number;
 }
 
+/** An agent's request for a secret (L120) and, once saved, the secret's record. Never a value.
+ * `name` and `reason` are the agent's words: show them as plain text. (Same as pons-client's.) */
+export interface SecretRequest {
+  id: number;
+  name: string;
+  reason: string;
+  repo: string;
+  lane?: string | null;
+  scope: "chat" | "lane" | "project";
+  status: "open" | "saved" | "declined" | "expired" | "gone";
+  asked_by: string;
+  created_at: number;
+  expires_at?: number | null;
+  closed_at?: number | null;
+  closed_by?: string | null;
+  lasts?: "once" | "hour" | "day" | "until_deleted" | null;
+  uses?: number;
+  last_used_at?: number | null;
+  gone_reason?: string | null;
+  gone_at?: number | null;
+  /** Why deleting it from the keychain failed (tried again). Never the value. */
+  error?: string | null;
+}
+
+export interface SecretAnswered {
+  request: SecretRequest;
+  told?: number | null;
+}
+
+/** What the owner fills into a card. The value goes once, to the chat's computer's keychain: never keep it. */
+export interface SecretFillInput {
+  id: number;
+  value: string;
+  scope?: "chat" | "lane" | "project";
+  lasts?: "once" | "hour" | "day" | "until_deleted";
+}
+
 export interface ChatStatus {
   /** The repo root, or the general chat's workspace. */
   repo: string;
+  /** Secrets the chat (or the lane's agent) asked for (L120): open, saved and the latest closed. */
+  secret_requests?: SecretRequest[];
   /** The general chat (L112), not a repo's. */
   general?: boolean;
   /** The general chat's watches (L112): projects whose events it gets. */
@@ -1260,6 +1313,8 @@ export interface ChatStatus {
   exit?: ExitState | null;
   /** `!` commands still running in this chat (#147). */
   shells?: ShellCommand[];
+  /** Whether its process runs in the sandbox (Settings › Agents). */
+  sandboxed?: boolean;
 }
 
 /** A queued exit (#129, `pons exit`): when running agents are done, the
@@ -1362,6 +1417,8 @@ export type ChatEntry = ChatEntryBase & (
     kind: "shell_end"; id: number; exit_code: number | null; stopped: boolean; duration_ms: number; bytes: number;
     tail?: string | null; note?: string | null;
   }
+  /** An agent asks the owner for a secret (L120): a card; its state is in `status.secret_requests`. */
+  | { kind: "secret_request"; id: number; name: string; reason: string; scope: "chat" | "lane" | "project"; asked_by: string }
 );
 export interface ChatLog {
   entries: ChatEntry[];
@@ -1758,10 +1815,13 @@ export const api = {
       .map((r) => ({ ...r, repo: machineRepo(machine, r.repo) })),
   /** `agent` null lets the agent settings pick the subscription (#90). */
   agentStart: (repo: string, lane: string, task: string, agent: string | null, model: string | null,
-    opts: { scope?: string[]; exclusive?: boolean; issue?: string | null; effort?: string | null; preset?: string | null } = {}) =>
+    opts: { scope?: string[]; exclusive?: boolean; issue?: string | null; effort?: string | null; preset?: string | null;
+      /** Outside the sandbox, this run only. Only after a confirmDialog. */
+      withoutSandbox?: boolean } = {}) =>
     call<AgentRun>("agent_start", {
       repo, lane, task, agent, model, scope: opts.scope ?? [], exclusive: opts.exclusive ?? false, issue: opts.issue ?? null,
       effort: opts.effort ?? null, preset: opts.preset ?? null,
+      ...(opts.withoutSandbox ? { withoutSandbox: true, confirmHuman: true } : {}),
     }),
   /** Queue an agent behind the lane's running one (#80); also `pons_agent_start queue=true`. */
   agentQueueStart: (repo: string, lane: string, task: string, agent: string | null, model: string | null,
@@ -1848,6 +1908,12 @@ export const api = {
     request<ChatSent & { decision: Decision }>(repo, "chat_decision_answer", { id, ...choice }),
   /** Only on the person's click; nothing is sent. */
   decisionDismiss: (repo: string, id: number) => request<Decision>(repo, "chat_decision_dismiss", { id }),
+  /** Save the secret a request (L120) asks for: the value goes once, to the keychain of the chat's computer. Only on
+   * the person's click. */
+  chatSecretFill: (repo: string, fill: SecretFillInput) =>
+    request<SecretAnswered>(repo, "chat_secret_fill", { ...fill }),
+  chatSecretDecline: (repo: string, id: number) => request<SecretAnswered>(repo, "chat_secret_decline", { id }),
+  chatSecretDelete: (repo: string, id: number) => request<SecretAnswered>(repo, "chat_secret_delete", { id }),
   chatApprovals: (repo: string, all = false) =>
     request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
   /** What waits for the owner in every project (L119), here or on another machine. Read only. */

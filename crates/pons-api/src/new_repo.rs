@@ -3,7 +3,6 @@
 //! the folder and it's added to this machine's list.
 
 use std::path::Path;
-use std::process::Command;
 
 use serde_json::Value;
 
@@ -64,6 +63,8 @@ pub(crate) async fn repo_clone_with(
         return Err("give the URL of a git repository to clone".into());
     }
     ensure_free(dest)?;
+    // Before git runs there.
+    crate::sandbox::check_new_repo(dest)?;
     let existed = dest.exists();
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("making {}: {e}", parent.display()))?;
@@ -71,7 +72,7 @@ pub(crate) async fn repo_clone_with(
     let (url_owned, dest_owned) = (url.to_owned(), dest.to_owned());
     let extra: Vec<String> = extra_args.iter().map(|a| (*a).to_owned()).collect();
     let output = tokio::task::spawn_blocking(move || {
-        let mut git = Command::new("git");
+        let mut git = pons_platform::git::command();
         git.arg("clone")
             .arg("--quiet")
             .args(&extra)
@@ -149,6 +150,7 @@ fn clone_error(url: &str, stderr: &str) -> String {
 /// `path` must not exist yet (or be an empty folder).
 pub async fn repo_create(path: &Path) -> Result<Value, String> {
     ensure_free(path)?;
+    crate::sandbox::check_new_repo(path)?;
     std::fs::create_dir_all(path).map_err(|e| format!("making {}: {e}", path.display()))?;
     run_local(path.to_owned(), Request::Init { lanes_dir: None }).await
 }
