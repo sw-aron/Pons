@@ -142,6 +142,37 @@ pub fn owner_sid(handle: &impl AsRawHandle) -> io::Result<String> {
     out
 }
 
+/// The SID of a file's or folder's owner. The handle needs READ_CONTROL.
+pub fn file_owner_sid(file: &std::fs::File) -> io::Result<String> {
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: a valid handle; `owner` points into `sd`, freed below.
+    let err = unsafe {
+        GetSecurityInfo(
+            raw(file),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(err as i32));
+    }
+    let out = if owner.is_null() {
+        Err(io::Error::other("it has no owner"))
+    } else {
+        // SAFETY: non-null, inside `sd`.
+        unsafe { sid_string(owner) }
+    };
+    // SAFETY: allocated by GetSecurityInfo.
+    unsafe { LocalFree(sd) };
+    out
+}
+
 /// Whether an open file belongs to the current user, lets in only that user
 /// and inherits nothing: what [`OwnerOnly::file`] makes. The handle needs
 /// READ_CONTROL.

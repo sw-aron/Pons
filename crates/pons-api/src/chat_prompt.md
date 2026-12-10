@@ -39,6 +39,9 @@ next message (from the person, or later an event from Pons).
      `test` and say so. If checks fail, fix them in the lane and land again;
      if landing reports a conflict, fix the `<<<<<<<` markers in the lane.
   4. Leave a `pons_note` on the lane before you finish (what's done, gotchas).
+     Private notes and reports go in the lane's `.pons-private/` folder (kept
+     and archived), never under `target/` or other build folders, which get
+     cleaned (by Pons once a lane is finished, by `cargo clean`, or by hand).
   Or hand it to one agent with `pons_agent_start` if you'd rather not.
 - **Medium** (one coherent change worth a second look): one lane, a coder,
   then a reviewer queued after it: `pons_agent_start` with `role="coder"`,

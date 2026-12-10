@@ -84,6 +84,8 @@ export function repoMenu(o: {
   queueExit?: () => void;
   /** Open the project's deploy command editor (#129). */
   deploy?: () => void;
+  /** Open the project's build output cleanup settings. */
+  cleanup?: () => void;
 }): MenuItem[] {
   const everything = allCollapsed(o.state, o.repos);
   // Another computer's files and its list of projects aren't reached from here.
@@ -94,6 +96,7 @@ export function repoMenu(o: {
     ...(o.queueExit ? [{ label: "Queue exit…", onSelect: o.queueExit, title: "When running agents are done: finish (land, docs, push, deploy) or pause (handoff, save lanes)" }] : []),
     ...(o.gitAccount ? [{ label: "Git account", submenu: o.gitAccount, title: "Which account commits, pushes and opens pull requests here" }] : []),
     ...(o.deploy ? [{ label: "Deploy command…", onSelect: o.deploy, title: "What a finished exit runs after pushing trunk" }] : []),
+    ...(o.cleanup ? [{ label: "Build output cleanup…", onSelect: o.cleanup, title: "Which build output finished lanes lose, and whether that happens on its own" }] : []),
     { label: o.state[o.repo] ? "Expand" : "Collapse", onSelect: () => collapse.toggle(o.repo) },
     everything
       ? { label: "Expand all projects", onSelect: () => collapse.none(o.repos) }
@@ -109,11 +112,14 @@ export function laneMenu(o: {
   open?: () => void;
   /** Ask, then remove; the caller shows errors. */
   remove: () => void;
+  /** Show what would go, ask, then delete the lane's build output; the caller shows errors. */
+  clean?: () => void;
 }): MenuItem[] {
   return [
     ...(o.open ? [{ label: "Open", onSelect: o.open }] : []),
     ...(isRemote(o.repo) ? [] : [{ label: "Show in Finder", onSelect: () => void api.reveal(o.repo, o.path), title: o.path }]),
     ...(o.open || !isRemote(o.repo) ? ["divider" as const] : []),
+    ...(o.clean ? [{ label: "Clean build output…", onSelect: o.clean, title: "Delete what builds made (target/debug, installed node_modules packages, ...); anything else in those folders, source and .pons-private stay" }] : []),
     { label: "Remove lane…", onSelect: o.remove },
   ];
 }

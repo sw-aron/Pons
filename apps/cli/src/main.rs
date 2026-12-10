@@ -443,6 +443,28 @@ enum Command {
         #[arg(long)]
         skip: Option<String>,
     },
+    /// Show or change build output cleanup.
+    ///
+    /// When on (the default), a lane's build output is deleted in the
+    /// background once it's finished: landed, nothing unlanded left, no
+    /// agent running or queued. `--paths` sets what counts, as
+    /// `<folder>/<entry>` rules: the folder name matches at any depth and
+    /// only the entry inside it goes (`target/debug`, `target/*-*/release`,
+    /// `node_modules/*[package.json]` for folders holding package.json),
+    /// never the folder. `--reset` goes back to the default list. Changing
+    /// it is the owner's.
+    LaneCleanup {
+        #[arg(value_enum)]
+        set: Option<OnOff>,
+        /// Build output rules, comma separated (e.g.
+        /// `target/debug,target/release`). Pass an empty string to delete
+        /// nothing.
+        #[arg(long, conflicts_with = "reset")]
+        paths: Option<String>,
+        /// Back to the default list.
+        #[arg(long)]
+        reset: bool,
+    },
     /// Start coding agents in their own lanes and watch them work.
     #[command(subcommand)]
     Agent(AgentCommand),
@@ -1001,8 +1023,30 @@ enum LaneCommand {
         #[arg(short, long)]
         intent: String,
     },
-    /// Remove a lane and delete its working copy.
+    /// Remove a lane and delete its working copy. Its private folder
+    /// (`.pons-private/`) is archived under `~/.pons/private/<repo id>/`.
     Rm { name: String },
+    /// Delete build output from a lane, or from every finished lane.
+    ///
+    /// Build output is what the repo's list names inside build folders
+    /// (`pons lane-cleanup`; by default `target/debug`, `target/release`,
+    /// `target/<triple>/debug`, installed packages in `node_modules`, ...),
+    /// and only where git ignores it and tracks nothing. Never a whole
+    /// folder: anything else in `target/` stays, as do source, tracked
+    /// files and the private folder. Lanes with unlanded work, conflicts, or an agent running
+    /// or queued are left alone. Pons does this on its own when a lane
+    /// lands (unless `pons lane-cleanup off`).
+    Clean {
+        /// The lane to clean.
+        #[arg(required_unless_present = "finished", conflicts_with = "finished")]
+        name: Option<String>,
+        /// Every lane that landed and has nothing unlanded left.
+        #[arg(long)]
+        finished: bool,
+        /// Only show what would be deleted and how much.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2464,6 +2508,22 @@ async fn run(cli: Cli) -> Result<()> {
                 format!("Removed lane {name}")
             })
         }
+        Command::Lane(LaneCommand::Clean {
+            name,
+            finished,
+            dry_run,
+        }) => {
+            let report: pons_api::LaneCleanReport = call(
+                &cwd,
+                Request::LaneClean {
+                    lane: name,
+                    finished,
+                    dry_run,
+                },
+            )
+            .await?;
+            out.print(&report, || render_lane_clean(&report))
+        }
         Command::Snapshot { lane } => {
             let lane = lane.or_else(|| current_lane(&cwd));
             let outcome: SnapshotOutcome =
@@ -3437,6 +3497,50 @@ async fn run(cli: Cli) -> Result<()> {
                 std::process::exit(1);
             }
             Ok(())
+        }
+        Command::LaneCleanup { set, paths, reset } => {
+            if set.is_some() || paths.is_some() || reset {
+                pons_api::chat::approvals::refuse_owner_only_in_runs(
+                    "which build output is cleaned",
+                )
+                .map_err(|e| anyhow!(e))?;
+            }
+            let auto = set.map(|v| matches!(v, OnOff::On));
+            let paths = paths.map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            });
+            let s: pons_api::LaneCleanupSettings =
+                call(&cwd, Request::LaneCleanup { auto, paths, reset }).await?;
+            out.print(&s, || {
+                let mut text = format!(
+                    "automatic cleanup of finished lanes: {}\nbuild output{}: {}\nprivate folders of removed lanes go to {}",
+                    if s.auto { "on" } else { "off" },
+                    if s.default { " (default)" } else { "" },
+                    if s.paths.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        s.paths.join(", ")
+                    },
+                    s.archive
+                );
+                for k in &s.kept {
+                    match &k.lane {
+                        Some(lane) => text.push_str(&format!(
+                            "\nkept, not deleted: {} in lane {lane}: {}",
+                            k.path, k.reason
+                        )),
+                        None => text.push_str(&format!(
+                            "\nkept, not deleted: {}: {}",
+                            k.path, k.reason
+                        )),
+                    }
+                }
+                text
+            })
         }
         Command::LaneClone { set, skip } => {
             let set = set.map(|v| matches!(v, OnOff::On));
@@ -8198,6 +8302,50 @@ fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
 }
 
+fn render_lane_clean(report: &pons_api::LaneCleanReport) -> String {
+    use pons_api::lane_clean::human_bytes;
+    if report.lanes.is_empty() {
+        return "No finished lanes.".into();
+    }
+    let mut lines = Vec::new();
+    for lane in &report.lanes {
+        match lane.status.as_str() {
+            "skipped" => lines.push(format!(
+                "{}: left alone, {}",
+                lane.lane,
+                lane.reason.as_deref().unwrap_or("busy")
+            )),
+            "nothing" => lines.push(format!("{}: no build output", lane.lane)),
+            status => {
+                let verb = if status == "would_clean" {
+                    "would delete"
+                } else {
+                    "deleted"
+                };
+                lines.push(format!("{}: {verb} {}", lane.lane, human_bytes(lane.bytes)));
+                for item in &lane.items {
+                    lines.push(format!("  {}  {}", item.path, human_bytes(item.bytes)));
+                }
+            }
+        }
+        for left in &lane.left {
+            lines.push(format!("  kept {}: {}", left.path, left.reason));
+        }
+    }
+    if report.lanes.len() > 1 && report.bytes > 0 {
+        lines.push(format!(
+            "{} {} in all",
+            if report.dry_run {
+                "Would free up to"
+            } else {
+                "Freed up to"
+            },
+            human_bytes(report.bytes)
+        ));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8245,6 +8393,7 @@ mod tests {
             ("lane show", "pons_status"),
             ("lane describe", "pons_lane_describe"),
             ("lane rm", "pons_lane_rm"),
+            ("lane clean", "pons_lane_clean"),
             ("lane scope", "pons_lane_scope"),
             ("approve", "pons_approve"),
             ("lanes", "pons_lanes"),
@@ -8283,6 +8432,7 @@ mod tests {
             ("authority", "pons_authority"),
             ("publish", "pons_publish"),
             ("lane-clone", "pons_lane_clone"),
+            ("lane-cleanup", "pons_lane_cleanup"),
             ("deploy", "pons_deploy"),
             ("exit queue", "pons_exit_queue"),
             ("exit cancel", "pons_exit_cancel"),

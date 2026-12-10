@@ -13,6 +13,7 @@ import { ActivityTab, type ActivitySection } from "./ActivityTab";
 import { RunningPreviews } from "./PreviewPanel";
 import { ChatTab } from "./ChatTab";
 import { DeployEditor, ExitBar, openDeployEditor, queueExit } from "./QueueExit";
+import { CleanupEditor, openCleanupEditor } from "./BuildCleanup";
 import { openContextMenu, openMenuBelow } from "../contextMenu";
 import { repoPath } from "../machineRoute";
 import { AwayLine, MachineChip, useRepoMachine } from "../machines";
@@ -78,6 +79,7 @@ export function RepoView(props: {
             if (err) action.setError(err);
           }),
           deploy: () => openDeployEditor(repo),
+          cleanup: () => openCleanupEditor(repo),
           gitAccount: () => Promise.all([api.accounts(repo), api.repoAccount(repo)]).then(([list, current]) =>
             accountMenu({
               list,
@@ -104,6 +106,7 @@ export function RepoView(props: {
       <ErrorBox error={action.error} />
       {!machine?.away && <ExitBar repo={repo} agents={agents} />}
       <DeployEditor repo={repo} />
+      <CleanupEditor repo={repo} />
       <RunningPreviews repo={repo} go={go} />
       <div className="content" style={{ overflow: tab === "files" || tab === "chat" ? "hidden" : "auto" }}>
         {tab === "chat" && <ChatTab repo={repo} go={go} />}

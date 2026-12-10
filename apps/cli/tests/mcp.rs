@@ -244,6 +244,8 @@ fn agent_workflow_over_mcp() {
             "pons_issue_show",
             "pons_issue_sync",
             "pons_land",
+            "pons_lane_clean",
+            "pons_lane_cleanup",
             "pons_lane_clone",
             "pons_lane_describe",
             "pons_lane_new",

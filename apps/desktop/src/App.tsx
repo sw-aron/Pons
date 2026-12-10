@@ -30,6 +30,7 @@ import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, inactiveKe
 import { LaneRow, TaskRows, taskLanes } from "./sidebarTasks";
 import { inactiveRows } from "./sidebarInactive";
 import { exitLabel, openDeployEditor, queueExit } from "./views/QueueExit";
+import { cleanLaneFromMenu, openCleanupEditor } from "./views/BuildCleanup";
 import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
 import { ResizeHandle, SIDEBAR, SidebarToggle, useSidebar } from "./sidePanel";
 import { shortMachineName } from "./sidePanelRules";
@@ -386,6 +387,10 @@ function RepoGroup(props: {
         // The project view mounts its editor first.
         setTimeout(() => openDeployEditor(repo.path), 50);
       },
+      cleanup: () => {
+        go({ kind: "repo", repo: repo.path, tab: "chat" });
+        setTimeout(() => openCleanupEditor(repo.path), 50);
+      },
     }));
   };
   const inactiveId = useId();
@@ -448,7 +453,8 @@ function RepoGroup(props: {
           collapsed={props.collapsed} query={taskQuery} runOf={latestRun} />
         {open.filter((l) => pick(inactive.lanes.has(l.name))).map((lane) => (
           <LaneRow key={lane.name} repo={repo.path} lane={lane} run={latestRun(lane.name)} route={route} go={go}
-            remove={() => void removeLane(lane.name)} />
+            remove={() => void removeLane(lane.name)}
+            clean={() => void cleanLaneFromMenu(repo.path, lane.name).catch(fail)} />
         ))}
       </>
     );

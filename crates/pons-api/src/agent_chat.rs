@@ -1016,6 +1016,9 @@ pub async fn agent_send(
         ));
     }
     let from = options.from.clone().unwrap_or_else(default_sender);
+    // A waiting follow-up keeps the lane's build output: a cleanup either
+    // sees it queued or has finished moving things out.
+    let hold = crate::lane_clean::hold(&root, &lane)?;
     let id = existing(&dir, |c| {
         if c.state.archived.is_some() {
             return Err(format!("the agent chat in lane {lane:?} is archived"));
@@ -1049,6 +1052,8 @@ pub async fn agent_send(
         }
         Ok(id)
     })?;
+    // Queued now, which a cleanup checks; starting it asks ponsd things.
+    drop(hold);
     let run = advance(&root, &dir, &lane).await?;
     let state = read_state(&dir).unwrap_or_default();
     let queued = state.queue.iter().any(|m| m.id == id);

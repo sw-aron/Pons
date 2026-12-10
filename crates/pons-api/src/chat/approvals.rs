@@ -859,6 +859,8 @@ pub const OWNER_ONLY: &[&str] = &[
     "pons_exit_queue",
     "pons_exit_cancel",
     "pons_deploy",
+    // Which build output finished lanes lose, like the deploy command.
+    "pons_lane_cleanup",
     // `!` commands are the person's own (#147).
     "pons_chat_run",
     "pons_chat_run_stop",
@@ -968,6 +970,7 @@ pub const MODE_TOOLS: &[&str] = &[
     "pons_issue_new",
     "pons_issue_reopen",
     "pons_issue_sync",
+    "pons_lane_clean",
     "pons_lane_rm",
     "pons_library_add",
     "pons_library_profile_edit",
@@ -1017,6 +1020,7 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
         "pons_secret_fill" | "pons_secret_decline" | "pons_secret_delete" => {
             "only the owner answers a secret request, on its card in the app; ask for a secret with pons_secret_ask"
         }
+        "pons_lane_cleanup" => "the owner chooses what build output is deleted",
         "pons_cli_install" | "pons_cli_uninstall" => {
             "it changes the owner's PATH and shell profile. Ask the person to use Settings › Command line tools in the Pons app, or `pons cli install` in a terminal"
         }
@@ -1278,7 +1282,13 @@ pub fn decide(
                 let lane = resolve(lane_path, ".");
                 if let Ok(rel) = path.strip_prefix(&lane) {
                     let rel = pons_platform::paths::to_slash(rel);
+                    let private = pons_core::config::LANE_PRIVATE_DIR;
+                    let in_private = rel == private
+                        || rel
+                            .strip_prefix(private)
+                            .is_some_and(|rest| rest.starts_with('/'));
                     if scope.is_empty()
+                        || in_private
                         || scope
                             .iter()
                             .any(|g| pons_core::scope::glob_matches(g, &rel))
@@ -2187,6 +2197,15 @@ mod tests {
             Decision::Allow
         );
         assert_eq!(d("Edit", json!({"file_path": "src/b.rs"})), Decision::Allow);
+        // The private folder is writable whatever the scope; lookalikes aren't.
+        assert_eq!(
+            d("Write", json!({"file_path": ".pons-private/report.md"})),
+            Decision::Allow
+        );
+        assert_eq!(
+            d("Write", json!({"file_path": ".pons-private-x/a.md"})),
+            Decision::Ask
+        );
         assert_eq!(
             d("mcp__pons__pons_land", json!({"lane": "api"})),
             Decision::Ask,
@@ -2395,6 +2414,8 @@ mod tests {
         assert!(!asks_owner("pons_lane_clone", &json!({})));
         assert!(asks_owner("pons_lane_clone", &json!({"enabled": false})));
         assert!(asks_owner("pons_lane_clone", &json!({"skip": []})));
+        // Build output cleanup is the owner's setting, even to look at in a run.
+        assert!(owner_only_refusal("pons_lane_cleanup", &json!({})).is_some());
     }
 
     /// A lane agent's lane tools change its own lane without asking; for

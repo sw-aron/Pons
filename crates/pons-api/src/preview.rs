@@ -424,6 +424,10 @@ pub async fn preview_start(repo: &Path, options: &PreviewOptions) -> Result<Prev
         .stderr(log_err);
     injection.apply(&mut cmd);
     pons_platform::run_env::clear(&mut cmd);
+    // From here until it's recorded as running (no requests in between): a
+    // cleanup of the lane's build output either sees it or has finished
+    // moving things out.
+    let hold = crate::lane_clean::hold(&root, lane)?;
     let mut child = process::spawn_detached(&mut cmd)
         .map_err(|e| format!("could not start the preview: {e}"))?;
     let pid = child.id();
@@ -453,6 +457,7 @@ pub async fn preview_start(repo: &Path, options: &PreviewOptions) -> Result<Prev
         sandboxed: sandbox.is_some(),
     };
     write_state(&preview)?;
+    drop(hold);
 
     let deadline = std::time::Instant::now() + timeout;
     let ready_path = policy.ready_path.clone();

@@ -1243,6 +1243,33 @@ pub struct DeployArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct LaneCleanArgs {
+    /// The lane to clean. Omit with finished=true for every finished lane.
+    pub lane: Option<String>,
+    /// Every lane that landed and has nothing unlanded left.
+    #[serde(default)]
+    pub finished: bool,
+    /// Only report what would be deleted and how much.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LaneCleanupArgs {
+    /// true to clean finished lanes automatically, false to only clean by hand. Omit to keep.
+    pub enabled: Option<bool>,
+    /// Build output rules as <folder>/<entry> (e.g. target/debug, target/*-*/release, node_modules/*[package.json]): the folder name matches at any depth and only the entry inside it is deleted, never the folder. Omit to keep; [] deletes nothing.
+    pub paths: Option<Vec<String>>,
+    /// true goes back to the default list.
+    #[serde(default)]
+    pub reset: bool,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaneCloneArgs {
     /// true to make new lanes copy-on-write clones of the main checkout, false for full checkouts. Omit to just show.
     pub enabled: Option<bool>,
@@ -5182,7 +5209,51 @@ presets.<name> removes a preset."
     }
 
     #[tool(
-        description = "Remove a lane and delete its working directory. Unlanded work in it is dropped."
+        description = "Delete build output from a lane (lane), or from every finished lane (finished=true): only \
+what the repo's rules (pons_lane_cleanup) name inside build folders, such as target/debug, target/release, \
+target/<triple>/debug and installed node_modules packages, where git ignores it and tracks nothing. Never a whole folder: \
+other files in target/, source, tracked files and the private folder (.pons-private/) stay. Lanes with unlanded work, conflicts, \
+or an agent running or queued are skipped, with the reason. dry_run=true only reports what would go and its size. Pons \
+also does this on its own when a lane lands."
+    )]
+    async fn pons_lane_clean(
+        &self,
+        Parameters(args): Parameters<LaneCleanArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::LaneClean {
+                lane: args.lane,
+                finished: args.finished,
+                dry_run: args.dry_run,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Show or change build output cleanup: whether finished lanes (landed, nothing unlanded, no agent \
+running or queued) lose their build output automatically, and which folders count. Also says where removed lanes' private \
+folders are archived. A person's setting: refused inside the main chat and agent runs."
+    )]
+    async fn pons_lane_cleanup(
+        &self,
+        Parameters(args): Parameters<LaneCleanupArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::LaneCleanup {
+                auto: args.enabled,
+                paths: args.paths,
+                reset: args.reset,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Remove a lane and delete its working directory. Unlanded work in it is dropped. Its private \
+folder (.pons-private/) is archived under ~/.pons/private/<repo id>/."
     )]
     async fn pons_lane_rm(
         &self,

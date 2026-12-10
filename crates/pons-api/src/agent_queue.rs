@@ -178,6 +178,9 @@ fn update<T>(
 ) -> Result<T, String> {
     let dir = queues_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    // A queued agent keeps the lane's build output: a cleanup either sees
+    // it queued or has finished moving things out.
+    let _hold = crate::lane_clean::hold(Path::new(repo), lane)?;
     let key = agents::key(repo, lane);
     let lock = OpenOptions::new()
         .create(true)

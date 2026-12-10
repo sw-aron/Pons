@@ -183,7 +183,12 @@ pub(crate) fn lane_prompt(body: &str, lane_path: &str, scope: &[String]) -> Stri
          Your edits are recorded automatically; don't commit, push or switch branches. Someone will review \
          and land the change after you finish, so end with a short summary of what you changed and how you \
          checked it. Before you finish, leave a handoff note for whoever picks this lane up next (what's done, \
-         what's next, gotchas) with the `pons_note` MCP tool or `pons note <lane> \"...\"`."
+         what's next, gotchas) with the `pons_note` MCP tool or `pons note <lane> \"...\"`. \
+         Keep private notes and reports (anything for the owner that isn't part of the change) in the lane's \
+         `{private}/` folder: it's git-ignored, kept when build output is cleaned, and archived when the lane is \
+         removed. Never keep them under `target/` or other build folders, which get cleaned (by Pons once the lane is \
+         finished, by `cargo clean`, or by hand).",
+        private = pons_engine::LANE_PRIVATE_DIR,
     );
     if !scope.is_empty() {
         text.push_str(&format!(
@@ -209,8 +214,11 @@ pub(crate) fn lane_scope(view: &pons_engine::LaneView) -> Vec<String> {
 /// approval mode, the Pons tools no run may use and Pons's own state denied
 /// (#144).
 fn claude_scope_settings(scope: &[String]) -> Result<String, String> {
+    // The private folder is writable in any scope (it's never part of the change).
+    let private = format!("{}/**", pons_engine::LANE_PRIVATE_DIR);
     let allow: Vec<String> = scope
         .iter()
+        .chain((!scope.is_empty()).then_some(&private))
         .flat_map(|glob| {
             ["Edit", "Write", "MultiEdit", "NotebookEdit"]
                 .iter()
@@ -641,6 +649,9 @@ pub(crate) fn spawn_with(
     let lane = view.lane.name.as_str();
     let root = pons_engine::find_root(Path::new(&view.lane.path)).map_err(|e| e.to_string())?;
     let repo_str = root.to_string_lossy().into_owned();
+    // Until the run is recorded: a cleanup of the lane's build output
+    // either sees it or has finished moving things out.
+    let _hold = crate::lane_clean::hold(&root, lane)?;
 
     let dir = agents_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
@@ -1781,6 +1792,7 @@ plain text from stderr
         assert!(lane_prompt("t", "/l", &["docs/*.md".to_owned()]).contains("scope is: docs/*.md"));
         assert!(!lane_prompt("t", "/l", &[]).contains("scope"));
         assert!(lane_prompt("t", "/l", &[]).contains("pons_note"));
+        assert!(lane_prompt("t", "/l", &[]).contains(".pons-private/"));
     }
 
     #[test]

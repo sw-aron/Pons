@@ -593,7 +593,9 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Lane scope | `pons lane new … --scope <glob> [--exclusive]`, `pons lane scope <name> [--set <glob>…] [--clear] [--exclusive\|--shared]` | `pons_lane_new` (`scope`, `exclusive`), `pons_lane_scope` |
 | Approve protected changes (humans only) | `pons approve [lane] [--actor human:<name>]` | `pons_approve` (`confirm_human: true`) |
 | Land | `pons land [lane] [--test] [--fix [--agent] [--model]] [--allow-secret <file:line>]...` | `pons_land` (`test`, `fix`, `agent`, `model`, `allow_secrets`) |
-| Remove a lane | `pons lane rm <name>` | `pons_lane_rm` |
+| Remove a lane (its private folder is archived) | `pons lane rm <name>` | `pons_lane_rm` |
+| Delete build output from a lane or every finished lane | `pons lane clean [<lane>\|--finished] [--dry-run]` | `pons_lane_clean` (`lane`, `finished`, `dry_run`) |
+| Build output cleanup settings (changing them is the owner's) | `pons lane-cleanup [on\|off] [--paths a,b\|--reset]` | `pons_lane_cleanup` (`enabled`, `paths`, `reset`) |
 | Recent landings | `pons log [-n]` | `pons_log` |
 | Move onto the trunk tip | `pons sync [lane] [--main]` | `pons_sync` |
 | Why does this line exist | `pons why <file>[:<line>] [--lane\|--trunk]` | `pons_why` |
@@ -4224,9 +4226,161 @@ never hide a change. It runs after a full checkout too.
 
 Ignored files (`node_modules`, `target/`, other build output) are cloned too, so
 a new lane starts with a warm build at no disk cost. That is the "shared build
-cache" for now. Filesystems without reflinks (ext4, tmpfs, network mounts) fall
+cache" for now; once the lane is finished its build output is deleted (see
+"Build output cleanup and private notes" below). `.pons-private/` is never
+cloned. Filesystems without reflinks (ext4, tmpfs, network mounts) fall
 back to a normal checkout. `pons lane-clone on|off [--skip a,b]` changes the
 setting; `PONS_COW=off` overrides it for one process.
+
+### Build output cleanup and private notes
+
+Cloned build output doesn't stay shared: a build in a lane rewrites most of
+it (Cargo's `target/` mostly rebuilds per lane), and lanes stay on disk after
+landing, so each one can grow by 15 to 50 GB. Pons deletes a lane's build
+output once the lane is finished:
+
+- **When.** After a landing that leaves nothing unlanded, and by hand
+  with `pons lane clean <lane>` or `pons lane clean --finished` (`--dry-run`
+  lists each folder and its size and changes nothing at all: no move, no
+  trash emptied, nothing recorded). A landing only queues the lane: the
+  checks, the walk and the deletion run on a background thread with their
+  own repo handle, one automatic cleanup at a time, so neither the landing
+  nor `ponsd`'s repo thread waits for them. Automatic cleanup is internal,
+  never a request; `lane_clean` requests always mean what they say. `ponsd` also sweeps
+  every 5 minutes (`PONS_LANE_CLEAN_INTERVAL_MS`) for lanes that were busy
+  when they landed: an agent that lands its own lane is still running then.
+  A lane is only walked again once its change moves on (the change it was
+  cleaned at is kept in `.pons/cleaned/<lane>`). Removing a lane deletes its
+  whole working copy, build output included, as before.
+- **Never.** A lane with unlanded work (files in its change, or commits under
+  it that aren't on trunk), conflicts, an agent running or queued, follow-ups
+  waiting in its chat, or a running preview; the main checkout, or a lane
+  that contains it; a lane folder that isn't a real folder directly in the
+  repo's lanes folder (links resolved) or isn't the owner's. `--finished` and the automatic paths only take lanes
+  that landed; by name, a lane that never landed but has nothing unlanded is
+  allowed.
+- **What.** Only what a build tool itself creates inside its folder, never
+  the folder: anything else kept there (notes, reports) stays. The repo's
+  list (`lane_clean` in `.pons/config.toml`) holds `<folder>/<entry>`
+  rules. The folder name matches at any depth; the entry (one or more
+  segments, `*` and `?` within a name) is what goes; a final `[file]` keeps
+  only folders that contain `file`. A rule with no entry is refused, so no
+  list can delete `target/` itself. The default:
+  - Cargo: `target/debug`, `target/release`, `target/*-*/debug`,
+    `target/*-*/release` (per target triple), `target/*/incremental`,
+    `target/doc`, `target/tmp`, `target/package`, `target/.rustc_info.json`,
+    `target/.future-incompat-report.json`, `target/CACHEDIR.TAG`;
+  - npm, pnpm, yarn: `node_modules/*[package.json]` (installed packages),
+    `node_modules/@*`, `.bin`, `.pnpm`, `.cache`, `.vite`,
+    `.package-lock.json`, `.modules.yaml`, `.yarn-state.yml`,
+    `.yarn-integrity`;
+  - Next.js: `.next/` `cache`, `server`, `static`, `standalone`, `types`,
+    `trace`, `BUILD_ID`, `*-manifest.json`, `package.json`;
+  - SvelteKit: `.svelte-kit/` `generated`, `output`, `types`,
+    `ambient.d.ts`, `non-ambient.d.ts`, `tsconfig.json`;
+  - Turborepo: `.turbo/` `cache`, `cookies`, `daemon`;
+  - Python: `__pycache__/*.pyc`, `.pytest_cache/` `v`, `CACHEDIR.TAG`,
+    `README.md`, `.gitignore`; `.mypy_cache/` `3.*`, `missing_stubs`,
+    `CACHEDIR.TAG`, `.gitignore`; `.ruff_cache/` `0.*`, `CACHEDIR.TAG`,
+    `.gitignore`.
+
+  Generic output folders (`dist`, `build`, `coverage`, `out`) aren't in the
+  default: what's in them is a project's own choice, so Pons can't tell the
+  tool's files from anyone else's. A repo can add rules for its own
+  layout (e.g. `dist/assets`). Only entries git ignores (`git check-ignore`)
+  that hold no tracked files go, so source and tracked files are always
+  kept. Paths go to `git check-ignore` as `./<path>`, so none is read as
+  pathspec magic, and tracked files come from the whole index (`git
+  ls-files`, no pathspecs), compared without case. A rule folder isn't
+  searched for nested rule folders. `.git`, `.jj`, `.pons` and the private
+  folder are never looked into or taken at any depth, nor a nested
+  repository (a folder with its own `.git`): the lane's index says nothing
+  about another repository's files. Those names count however a file
+  system may spell them: compared with Unicode case folding (`.GIT` and
+  `.PONS-PRIVATE` on a case-insensitive file system; APFS also folds `ſ`
+  to `s`) and without the characters HFS+ ignores in names. A candidate's
+  whole tree is inspected, and one holding any of those names anywhere, or
+  crossing into another file system (a mount), stays; results list what
+  stayed and why (`left`). On Unix a backslash is an ordinary character in
+  a name: a dry run and the real run treat it alike.
+- **How.** Check and plan without a lock (stop here for a dry run), then
+  take the lane's lock alone (`.pons/locks/<lane>.lock`) and, under it,
+  check the lane folder's identity, scan each planned entry again (still
+  the same file, still ignored and untracked, and its whole tree still free
+  of protected names and mounts: one that gained one stays in the lane,
+  reported), and only after that last scan check the lane itself: a fresh
+  snapshot (same change, still finished, nothing new), agents, queues, chat
+  follow-ups and previews. The moves come right after. It is the lane's
+  lock, not only cleanup's: everything that changes a lane (landing,
+  unlanding, syncing, undoing or removing it, and recording new work: every
+  snapshot of a lane) holds it shared in the engine, rewrites that move
+  lanes (adopting git's changes when they move lanes, fetch rebasing trunk
+  onto the remote) hold every lane's, in name order, from their snapshots
+  through their checkouts (the main checkout alone waits for nothing), and
+  so does whatever
+  starts work in a lane (an agent, a queued agent or follow-up, a preview)
+  while it marks the lane busy. Each waits while a cleanup holds the lane
+  (up to two minutes, then fails saying why), so it either happens before
+  the last check and shows up in it, or after the moves. A cleanup that
+  can't get the lock within 10 seconds leaves the lane for next time. Each
+  entry is renamed into `<lanes dir>/.pons-trash/<lane>/` (instant, so a
+  lane never holds a half-deleted `node_modules`) relative to folders held
+  open: the lane root and the trash folder are opened from `/` one folder
+  at a time with `O_NOFOLLOW` (a link anywhere on the path fails it) and
+  checked against their identities from planning, then `openat` leads down
+  to the entry, whose identity is checked before `renameat`. A rename never
+  copies, and one that fails leaves the entry where it is, reported;
+  nothing is ever deleted in place. The trash folder must be the owner's
+  real folder in the lanes folder. Deleting goes through the same held
+  folders: each folder is opened with `openat` and `O_NOFOLLOW`, checked
+  against what `fstatat` (`AT_SYMLINK_NOFOLLOW`) just saw (device and
+  inode) and to be on the trash's file system, and listed whole before
+  anything in it goes (`unlinkat`). So a link is removed rather than
+  followed, a mount is never entered, and a folder holding a protected
+  name stays as it is, with the folders above it. What deleting keeps is
+  reported with its entry (`left`, saying where in the trash it is), never
+  as cleaned. `pons lane clean` reports once it has deleted; `ponsd` runs it
+  on a thread of its own, so the repo's other requests don't wait. Trash an
+  interrupted run leaves is deleted by the next sweep. What a cleanup (by
+  hand or automatic) kept is logged and recorded in
+  `.pons/cleanup-kept.json`: the latest for each lane and what the sweep
+  couldn't empty from the trash, shown by `pons lane-cleanup` (`kept`) and
+  the desktop's build output row until it's gone. A lane whose deletion kept
+  something isn't marked cleaned, so the sweep tries it again. Run in-process (no
+  daemon), a landing waits for its background cleanup before the command
+  exits, since nothing would finish it afterwards. Windows has no `openat`,
+  so cleanup isn't supported there yet: every lane is skipped, saying so,
+  dry runs included.
+- **Symlinks** are never followed: the walk doesn't enter them, a symlink is
+  never a candidate (not even one named `target`), a folder on the way that
+  became a link fails the move, symlinks inside a rule folder (pnpm's
+  package links) are left in place, and deleting a folder removes links
+  inside it rather than what they point to.
+- **Setting.** `pons lane-cleanup [on|off] [--paths a,b] [--reset]`
+  (`lane_clean_auto`, on by default, and `lane_clean`; an empty list deletes
+  nothing). It's the owner's, like the deploy command: the MCP tool
+  `pons_lane_cleanup` is owner-only (refused in chats and agent runs, even
+  to look at; `pons lane clean --dry-run` shows what would go), the CLI
+  refuses changes from a run the same way (showing is fine), and a remote
+  change needs the settings role. The desktop app has "Build output
+  cleanup…" in the project menu and "Clean build output…" in the lane menu
+  (a dry run, then a confirmation with the size; afterwards it says nothing
+  when everything went, and otherwise what was kept and where, and whether
+  the lane got busy and was left alone).
+
+**Private notes.** Each lane has `.pons-private/`, made with the lane, for
+reports and notes that aren't part of the change. Agents are told to keep
+them there instead of `target/` (agents had been keeping private reviews
+under `target/`, and a manual cleanup lost them). It's ignored twice: jj's
+base ignores always include `/.pons-private/` (so a folder an agent makes by
+hand never lands either), and a `.gitignore` of `*` inside it hides it from
+git. Cleanup never deletes it, new lanes don't clone it from the main
+checkout, and scoped agents may write in it whatever their scope. When a lane
+is removed, its private folder (if it has anything besides the `.gitignore`)
+moves to `~/.pons/private/<repo id>/<lane>-<unix time>/` first. On another
+volume it's copied faithfully (links as links, never what they point to);
+anything that can't be read or recreated fails the archive, and then the
+lane isn't removed.
 
 ## Scale targets
 
@@ -5779,3 +5933,6 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-09 | Secret requests (L120), rebuilt on T3 Code's model (`request_secret`, pingdotgg/t3code PR #15907) after a first design that also let the owner paste from the composer and redacted transcripts as a backstop: only an agent asks, the owner answers on a card, and the value goes from the card straight to the keychain, so no chat store ever holds it and there's no redaction of history to get right. Unlike T3 Code: the keychain rather than 0600 files, the value is used as an environment variable in one Pons-run command with its output redacted rather than as an opaque reference two tools accept or a file the agent can read, the owner picks scope and lifetime, and the tool doesn't block, so the card outlives the turn. Records live in one locked file under `~/.pons` rather than the chat's folder, since lane chats are archived and one-use must be counted once across processes. Each value has a keychain account of its own, so a delete can't race a newer save of the same name. |
 | 2026-12-09 | Secret requests' lifecycle after the security review: deletes count only when confirmed (Linux `secret-tool` checks with a lookup), a failed keychain write is treated as possibly written, and every outstanding account is kept until deleted. A lane's close is a record in the secret store (repo, lane, time) taken under its lock, with the lane's archived agent chat as a second marker the sweep reconciles from; lane identity is by time (requests made before the close) rather than the engine's lane, so the store never has to open the repo, and a fresh agent session in the same lane keeps the lane's secrets. |
 | 2026-12-09 | Secret requests: a pending lane close is settled from the facts, never from which error a landing or removal ended with (sixth security review: jj-lib exports git refs one by one and keeps the ones it wrote, so an export error can follow trunk moving in git). Cancelled only when the lane is still there on the same change and that change is on trunk neither in jj nor in git; closed when it is on trunk or the lane is gone; left pending when that can't be read, and settled from the same facts at the lane's next landing or removal. Chosen over making the export all-or-nothing, which jj-lib doesn't offer, and over closing on every error, which would revoke the secrets of lanes whose landing was refused (nothing to land, conflicts, checks). |
+| 2026-12-09 | Build output cleanup (stage 1 of lane storage): delete a finished lane's build output rather than share it between lanes or skip cloning it, because builds rewrite most of it anyway and lanes stay after landing. What counts is a per-repo list of `<folder>/<entry>` rules naming only what a tool itself creates inside its folder (`target/debug`, never `target/`), after the owner lost notes kept in `target/` to a whole-folder cleanup; generic output folders like `dist` aren't in the default because their contents can't be told apart. Only git-ignored entries without tracked files ever go, so a wrong list can cost a rebuild, never source or someone's notes beside the build. Folders are renamed out of the lane before deletion so an interruption leaves trash, not a half-deleted `node_modules`. Agents running or queued, chat follow-ups and previews make a lane busy; `ponsd` sweeps for lanes that were busy when they landed. Private notes get their own ignored folder in each lane, archived under `~/.pons/private/` on removal, rather than relying on agents to avoid build folders. |
+| 2026-12-09 | Build output cleanup's safety boundary: every path (dry run, by hand, automatic) goes through one planner, and the last check (a fresh snapshot, agents, previews, the lane folder and each entry's identity) runs under a per-lane file lock that agent, queue, follow-up and preview starts also take, shared, while they mark the lane busy, rather than a second unsynchronized check. Cleanup only moves entries out with checked, no-follow renames (directory-relative on Unix) and never deletes in place: a failed rename is reported and left. Candidate trees holding a repository, Pons's folders or a mount stay whole. Automatic cleanup became internal, so a request can't mix dry run and automatic mode, and a landing only queues it. |
+| 2026-12-09 | Build output cleanup, after the second review: the cleanup lock became the lane's lock (the only per-lane lock there was), held shared by every engine operation that changes a lane (land, unland, sync, undo, removal, lane snapshots) as well as agent, queue, follow-up and preview starts, rather than a second lock or more checks: a check can't stop a writer that never looks. Snapshots wait instead of failing, since every status read snapshots. Under the lock the last snapshot comes after the last scan of the build output, and each entry's tree is inspected again there. Deleting uses held folder handles from `/` (`openat`, `fstatat`, `unlinkat`, device and inode checked on the way) instead of a path-based `remove_dir_all` after a separate inspection; it stops at protected names rather than inspecting first, since the entries were inspected in the lane moments before and only build output can go before the stop. So the report can say what deleting kept, `pons lane clean` deletes before it answers, on its own thread in `ponsd`. Protected names are compared with Unicode case folding, not just ASCII, because APFS treats `ſ` as `s`. Windows has no `openat`: cleanup is refused there for now rather than kept on a by-path check. |

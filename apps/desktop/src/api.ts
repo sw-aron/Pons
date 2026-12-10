@@ -1379,6 +1379,45 @@ export interface ShellOutput {
 export interface DeploySettings {
   command: string | null;
 }
+/** One folder of build output in a lane (`lane_clean`). */
+export interface LaneCleanItem {
+  path: string;
+  bytes: number;
+}
+/** Something a rule named that stays, and why (a repository or private
+ * folder inside it, another file system, a failed move, a change since the
+ * plan). */
+export interface LaneCleanLeft {
+  path: string;
+  reason: string;
+}
+export interface LaneCleanResult {
+  lane: string;
+  path: string;
+  /** cleaned, would_clean (dry run), nothing, skipped (see reason). */
+  status: "cleaned" | "would_clean" | "nothing" | "skipped";
+  reason?: string;
+  items: LaneCleanItem[];
+  bytes: number;
+  /** Absent when nothing stayed. */
+  left?: LaneCleanLeft[];
+}
+export interface LaneCleanReport {
+  dry_run: boolean;
+  lanes: LaneCleanResult[];
+  bytes: number;
+}
+/** `lane_cleanup`: build output cleanup of finished lanes. */
+export interface LaneCleanupSettings {
+  auto: boolean;
+  paths: string[];
+  /** paths is the default list. */
+  default: boolean;
+  /** Where removed lanes' private folders are archived. */
+  archive: string;
+  /** What cleanup couldn't delete, and why (lane absent: leftover trash). */
+  kept?: { lane?: string; path: string; reason: string }[];
+}
 interface ChatEntryBase {
   seq: number;
   /** Unix milliseconds. */
@@ -1779,6 +1818,14 @@ export const api = {
   describe: (repo: string, lane: string, intent: string) =>
     request<LaneView>(repo, "lane_describe", { lane, intent }),
   laneRemove: (repo: string, lane: string) => request<unknown>(repo, "lane_remove", { lane }),
+  /** Delete build output from a lane, or (lane null) every finished lane; MCP tool pons_lane_clean. */
+  laneClean: (repo: string, lane: string | null, dryRun: boolean) =>
+    request<LaneCleanReport>(repo, "lane_clean", { ...(lane ? { lane } : { finished: true }), dry_run: dryRun }),
+  /** MCP tool pons_lane_cleanup. */
+  laneCleanup: (repo: string) => request<LaneCleanupSettings>(repo, "lane_cleanup", {}),
+  /** The owner's change, only on their Save. */
+  laneCleanupSet: (repo: string, change: { auto?: boolean; paths?: string[]; reset?: boolean }) =>
+    request<LaneCleanupSettings>(repo, "lane_cleanup", change),
   sync: (repo: string, lane: string | null) => request<SyncOutcome>(repo, "sync", { lane }),
   land: (repo: string, lane: string, allowSecrets: string[] = [], version?: LaneVersion | null) =>
     request<LandOutcome>(repo, "land", { lane, ...waiverArgs(allowSecrets, version) }),

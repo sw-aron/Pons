@@ -169,6 +169,8 @@ export function LaneRow(props: {
   route: Route | null;
   go: (r: Route) => void;
   remove: () => void;
+  /** Lane menu's "Clean build output…"; the caller asks and shows errors. */
+  clean?: () => void;
 }) {
   const { repo, lane, run, route, go } = props;
   const active = route?.kind === "lane" && route.repo === repo && route.lane === lane.name;
@@ -180,7 +182,7 @@ export function LaneRow(props: {
       style={{ paddingLeft: 26 }}
       onClick={open}
       title={`${lane.intent || lane.name}\n${line}`}
-      onContextMenu={(e) => openContextMenu(e, laneMenu({ repo, path: lane.path, open, remove: props.remove }))}
+      onContextMenu={(e) => openContextMenu(e, laneMenu({ repo, path: lane.path, open, remove: props.remove, clean: props.clean }))}
     >
       <span className="task-mark">
         <span className={run?.running ? "dot pulse" : "dot"} style={{ opacity: run?.running ? 1 : 0.6 }} />

@@ -323,6 +323,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     tokio::spawn(events::watch_notifications(notify_every, daemon.clone()));
     tokio::spawn(exit::watch(daemon.clone()));
     tokio::spawn(poll_devices());
+    tokio::spawn(sweep_finished_lanes());
     tokio::spawn(peers::find());
     tokio::spawn(elsewhere::follow());
     tokio::spawn(github::poll());
@@ -390,6 +391,59 @@ async fn sweep_secret_requests() {
         tick.tick().await;
         if let Ok(Err(e)) = tokio::task::spawn_blocking(pons_api::chat::secrets::sweep).await {
             log(&format!("secret requests: {e}"));
+        }
+    }
+}
+
+/// Delete build output from finished lanes every 5 minutes (or
+/// `$PONS_LANE_CLEAN_INTERVAL_MS`), off the repo threads. Landing queues it
+/// already; this catches
+/// lanes that were busy then (an agent that lands its own lane is still
+/// running when it lands) and leftover trash. Each repo's lanes are only
+/// walked again once they've moved on.
+async fn sweep_finished_lanes() {
+    let every = std::env::var("PONS_LANE_CLEAN_INTERVAL_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(5 * 60));
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Not right at startup: the daemon has enough to do then.
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        let repos = pons_api::registered_repos().unwrap_or_default();
+        for entry in repos {
+            let root = std::path::PathBuf::from(&entry.path);
+            if !root.join(".pons").is_dir() {
+                continue;
+            }
+            match pons_api::lane_clean::sweep(&root).await {
+                Ok(report) => {
+                    for lane in report.lanes.iter().filter(|l| l.status == "cleaned") {
+                        log(&format!(
+                            "lane clean: {}: deleted {} of {}'s build output",
+                            root.display(),
+                            pons_api::lane_clean::human_bytes(lane.bytes),
+                            lane.lane
+                        ));
+                    }
+                    for (lane, left) in report
+                        .lanes
+                        .iter()
+                        .flat_map(|l| l.left.iter().map(move |left| (&l.lane, left)))
+                    {
+                        log(&format!(
+                            "lane clean: {}: kept {lane}/{}: {}",
+                            root.display(),
+                            left.path,
+                            left.reason
+                        ));
+                    }
+                }
+                Err(e) => log(&format!("lane clean: {}: {e}", root.display())),
+            }
         }
     }
 }
@@ -514,6 +568,21 @@ pub(crate) async fn handle(
     let root = pons_engine::find_root(&envelope.repo).map_err(|e| e.to_string())?;
     if envelope.request.is_chat() {
         return daemon.chat(root, envelope.request).await;
+    }
+    // Walking and deleting build output can take a while: never on the
+    // repo's thread, where every other request for the repo would wait.
+    if matches!(envelope.request, Request::LaneClean { .. }) {
+        let write = envelope.request.is_write();
+        let result = pons_api::lane_clean::serve(&root, envelope.request).await;
+        if write {
+            events::emit(serde_json::json!({
+                "type": "request",
+                "repo": root,
+                "method": "lane_clean",
+                "ok": result.is_ok(),
+            }));
+        }
+        return result;
     }
     let handle = {
         let mut repos = daemon.repos.lock().expect("repo registry poisoned");

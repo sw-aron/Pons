@@ -1045,6 +1045,23 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
           else if (typeof p.set === "string") deployMock[repo] = p.set.trim() || null;
           return { command: deployMock[repo] ?? null };
         }
+        case "lane_cleanup": {
+          const repo = String(args.repo);
+          const c = (cleanupMock[repo] ??= { auto: true, paths: null });
+          if (typeof p.auto === "boolean") c.auto = p.auto;
+          if (p.reset) c.paths = null;
+          if (Array.isArray(p.paths)) c.paths = p.paths.map(String);
+          return { auto: c.auto, paths: c.paths ?? ["target/debug", "target/release", "target/*-*/debug", "target/*-*/release", "target/doc", "node_modules/*[package.json]", "node_modules/.bin"], default: c.paths === null, archive: "~/.pons/private/sample", kept: [] };
+        }
+        case "lane_clean": {
+          // A sample: the named lane (or "parser-fix" for finished lanes) has build output once.
+          const lane = typeof p.lane === "string" ? p.lane : "parser-fix";
+          const items = cleanedMock.has(lane) ? [] : [{ path: "target/debug", bytes: 18_400_000_000 }, { path: "target/doc", bytes: 90_000_000 }, { path: "web/node_modules/react", bytes: 4_000_000 }];
+          if (!p.dry_run) cleanedMock.add(lane);
+          const bytes = items.reduce((n, i) => n + i.bytes, 0);
+          const status = items.length === 0 ? "nothing" : p.dry_run ? "would_clean" : "cleaned";
+          return { dry_run: !!p.dry_run, bytes, lanes: [{ lane, path: `/Users/you/.pons/lanes/sample/${lane}`, status, items, bytes }] };
+        }
         case "lane_remove":
           return null; // The sample lanes are fixed; the lane comes back on the next poll.
         case "lanes":
@@ -1500,6 +1517,8 @@ function chatStatusMock(repo: string) {
 // done on timers, so the status row and the sidebar label can be seen.
 const exitMock: Record<string, Record<string, unknown> | null> = {};
 const deployMock: Record<string, string | null> = { [REPO]: null };
+const cleanupMock: Record<string, { auto: boolean; paths: string[] | null }> = {};
+const cleanedMock = new Set<string>();
 function exitStep(repo: string, patch: Record<string, unknown>, next?: () => void, ms = 2500) {
   const e = exitMock[repo];
   if (!e) return;

@@ -14,6 +14,7 @@ import { openContextMenu } from "../contextMenu";
 import { repoFolder } from "../machineRoute";
 import { AwayLine, MachineChip, useRepoMachine } from "../machines";
 import { confirmRemoveLane, laneMenu } from "../menus";
+import { cleanLaneFromMenu } from "./BuildCleanup";
 import { currentWaivers, reviewVersion, type WaivedFindings } from "../laneApprovals";
 
 export function LaneView(props: {
@@ -169,7 +170,7 @@ export function LaneView(props: {
   return (
     <>
       <TopBar title={lane} crumb={repoName} tip={r.path}
-        onContextMenu={(e) => openContextMenu(e, laneMenu({ repo, path: r.path, remove: () => void doRemove() }))}>
+        onContextMenu={(e) => openContextMenu(e, laneMenu({ repo, path: r.path, remove: () => void doRemove(), clean: () => void action.run("clean", () => cleanLaneFromMenu(repo, lane)) }))}>
         <MachineChip machine={machine} />
         <button className="btn ghost small" onClick={() => void doRemove()} disabled={!!busy || !!machine?.away}>Remove</button>
       </TopBar>
