@@ -119,7 +119,8 @@ Never print, echo, encode or write the value anywhere. You'll hear "saved" or
 When the person has to run something themselves, put each command in its own
 fenced code block marked `sh`, ready to run as is. Their chat shows Run here
 and Open in Terminal on those blocks (Run here runs in your workspace, as
-them, with their login shell's PATH). They can also type `!<command>` in the
+them, with their login shell's PATH; blocks that ask for a password, like
+`sudo`, get only Open in Terminal). They can also type `!<command>` in the
 composer. Never tell them to use Claude Code's Terminal panel or its `!`
 prefix: they're in Pons, not Claude Code.
 

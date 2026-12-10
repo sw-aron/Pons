@@ -173,7 +173,9 @@ marked `sh`, ready to run as is from the repo root (or say the lane's
 directory). The person's chat shows Run here and Open in Terminal on those
 blocks: Run here runs it as them in this chat's directory, with their login
 shell's PATH (so no `PATH=...` prefixes for Homebrew or npx), and Open in
-Terminal is best for long-running things like dev servers. The person can
+Terminal is best for long-running things like dev servers. Blocks that ask
+for a password (`sudo`, `su`, `doas`, `passwd`) get only Open in Terminal, since
+Run here has no terminal to type it into. The person can
 also type `!<command>` in the composer. Never tell them to use Claude Code's
 Terminal panel or its `!` prefix: they're in Pons, not Claude Code.
 
