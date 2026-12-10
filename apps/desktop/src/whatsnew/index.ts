@@ -22,6 +22,24 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.18",
+    date: "2026-12-09",
+    items: [
+      {
+        title: "Finished lanes give their disk space back",
+        text: "When a lane lands and nothing is running in it, Pons deletes the build output it knows, like target/debug or node_modules, and nothing else. Your files, and notes kept beside the build, stay. You can change the list or turn it off for each project.",
+      },
+      {
+        title: "A private notes folder in every lane",
+        text: "Each lane has a .pons-private folder for reports and notes that aren't part of the change. It never lands, cleanup never touches it, and when a lane is removed it's kept under ~/.pons/private.",
+      },
+      {
+        title: "A warning before the disk fills up",
+        text: "When free space runs low, Pons warns you and says how much finished lanes would free. If it gets very low, it cleans finished lanes oldest first, and only holds new agents back if that isn't enough; you can still start them.",
+      },
+    ],
+  },
+  {
     version: "0.2.17",
     date: "2026-12-09",
     items: [
