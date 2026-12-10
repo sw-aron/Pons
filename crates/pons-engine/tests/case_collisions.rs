@@ -135,9 +135,17 @@ fn strs(list: &[(&str, &str)]) -> Vec<(String, String)> {
 
 /// The name on disk, in `dir`, of the entry `name` opens.
 fn name_on_disk(dir: &Path, name: &str) -> String {
-    std::fs::read_dir(dir)
+    // The exact name if it's there: on a case-sensitive file system both
+    // spellings exist, and the order of read_dir is arbitrary.
+    let names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    if names.iter().any(|n| n == name) {
+        return name.to_string();
+    }
+    names
+        .into_iter()
         .find(|n| n.to_lowercase() == name.to_lowercase())
         .unwrap()
 }

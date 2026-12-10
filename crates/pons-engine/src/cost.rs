@@ -559,6 +559,9 @@ mod tests {
         let lane = tmp.path().join("lane");
         let deps = lane.join("target/debug/deps");
         std::fs::create_dir_all(&deps).unwrap();
+        // Every folder is made before the first measurement: on ext4 a new
+        // folder takes a block of its own, which isn't what this measures.
+        std::fs::create_dir_all(lane.join("bin")).unwrap();
         let file = deps.join("libx-123.rlib");
         std::fs::write(&file, vec![3u8; BIG]).unwrap();
         std::fs::File::open(&file).unwrap().sync_all().unwrap();
@@ -589,7 +592,6 @@ mod tests {
 
         // A name outside build output: deleting build output frees nothing
         // of it, removing the lane still does.
-        std::fs::create_dir_all(lane.join("bin")).unwrap();
         std::fs::hard_link(&file, lane.join("bin/x")).unwrap();
         let three = measure("lane", &lane, vec!["target".into()], None);
         assert_eq!(three.total.allocated_bytes, one.total.allocated_bytes);
