@@ -322,6 +322,7 @@ fn agent_workflow_over_mcp() {
             "pons_set_status",
             "pons_snapshot",
             "pons_status",
+            "pons_storage",
             "pons_sync",
             "pons_task_land",
             "pons_task_new",

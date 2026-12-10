@@ -11,6 +11,7 @@ import { heardTime, replyTime, ticks } from "./hostClock";
 import { machineWaiting } from "./waitingRules";
 import { mock } from "./mock";
 import { waiverArgs, type LaneVersion } from "./laneApprovals";
+import { removeFinishedError } from "./storageRules";
 
 export interface Actor {
   kind: "human" | "agent";
@@ -1457,6 +1458,59 @@ export interface LaneCleanReport {
   lanes: LaneCleanResult[];
   bytes: number;
 }
+/** `storage` (lane storage, stage 3): a set of files' room on disk. `bytes`
+ * counts blocks shared with clones in full (an upper bound, "up to");
+ * `own` is what only these files hold, where the file system says (APFS). */
+export interface StorageSize {
+  bytes: number;
+  own?: number;
+  entries: number;
+  /** Bytes (in `bytes`, never in `own`) of hard-linked files with a name outside this set: deleting it frees none of
+   *  them while that name stays. Absent when none. */
+  shared?: number;
+}
+export interface LaneSizes {
+  measured_at: number;
+  change_id: string;
+  source: StorageSize;
+  build: StorageSize;
+  private: StorageSize;
+  newest?: number;
+  /** Why it couldn't be measured. */
+  error?: string;
+}
+export interface LaneStorage {
+  lane: string;
+  path: string;
+  intent: string;
+  status: "open" | "landed";
+  /** Why something is using it (agent running or queued, follow-ups, preview). */
+  busy?: string;
+  last_activity: number;
+  /** Absent until measured. */
+  sizes?: LaneSizes;
+  /** What cleaning its build output frees (landed and not busy only). */
+  would_free?: StorageSize;
+  /** Why it can't be cleaned or removed from the storage view. */
+  blocked?: string;
+}
+export interface StorageReport {
+  repo: string;
+  measured_at?: number;
+  measuring: boolean;
+  measuring_lane?: string;
+  lanes: LaneStorage[];
+  total: StorageSize;
+  reclaimable: StorageSize;
+  trash?: StorageSize;
+  trash_path: string;
+  archive?: StorageSize;
+  archive_path: string;
+  archive_all?: StorageSize;
+  archive_all_path: string;
+  auto_clean: boolean;
+}
+
 /** `lane_cleanup`: build output cleanup of finished lanes. */
 export interface LaneCleanupSettings {
   auto: boolean;
@@ -1875,9 +1929,22 @@ export const api = {
   describe: (repo: string, lane: string, intent: string) =>
     request<LaneView>(repo, "lane_describe", { lane, intent }),
   laneRemove: (repo: string, lane: string) => request<unknown>(repo, "lane_remove", { lane }),
+  /** Remove a lane only if it's still finished (landed, nothing unlanded, nothing running or waiting), checked by
+   *  ponsd at the moment of removal under the lane's lock; refused otherwise. MCP tool pons_lane_rm with if_finished.
+   *  Its own request, so an older ponsd refuses it (asking to update Pons) instead of removing unchecked; never
+   *  retried as lane_remove. */
+  laneRemoveFinished: async (repo: string, lane: string) => {
+    try {
+      return await request<unknown>(repo, "lane_remove_finished", { lane });
+    } catch (err) {
+      throw new Error(removeFinishedError(errorText(err)));
+    }
+  },
   /** Delete build output from a lane, or (lane null) every finished lane; MCP tool pons_lane_clean. */
   laneClean: (repo: string, lane: string | null, dryRun: boolean) =>
     request<LaneCleanReport>(repo, "lane_clean", { ...(lane ? { lane } : { finished: true }), dry_run: dryRun }),
+  /** What lanes take on disk, from ponsd's last measurement; `refresh` starts a new one (answers at once). MCP tool pons_storage. */
+  storage: (repo: string, refresh = false) => request<StorageReport>(repo, "storage", refresh ? { refresh: true } : {}),
   /** MCP tool pons_lane_cleanup. */
   laneCleanup: (repo: string) => request<LaneCleanupSettings>(repo, "lane_cleanup", {}),
   /** The owner's change, only on their Save. */

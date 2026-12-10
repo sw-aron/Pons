@@ -558,6 +558,19 @@ enum Command {
     /// agents if that isn't enough. Changing it is the owner's.
     #[command(subcommand)]
     DiskGuard(DiskGuardCommand),
+    /// What lanes take on disk: each lane's source, build output and
+    /// private notes, its status, and what cleanup would free; plus the
+    /// trash and the private-notes archive. Answers from the last
+    /// measurement (ponsd measures again in the background when it's more
+    /// than 15 minutes old). Sizes are allocated blocks, so copy-on-write
+    /// clones make them "up to"; on APFS the figure that only the lane
+    /// holds is shown too. Clean with `pons lane clean`, remove with
+    /// `pons lane rm`.
+    Storage {
+        /// Measure again now and wait for it.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Notifications (agent finished, checks failed, lane ready, approval
     /// needed, landed, queue failed): which kinds are on. The app and ponsd's
     /// /v1/events follow these settings (~/.pons/notify.toml).
@@ -1096,7 +1109,14 @@ enum LaneCommand {
     },
     /// Remove a lane and delete its working copy. Its private folder
     /// (`.pons-private/`) is archived under `~/.pons/private/<repo id>/`.
-    Rm { name: String },
+    Rm {
+        name: String,
+        /// Only if it's finished: landed, nothing unlanded, no agent,
+        /// follow-up or preview. Checked at the moment of removal, under
+        /// the lane's lock.
+        #[arg(long)]
+        if_finished: bool,
+    },
     /// Delete build output from a lane, or from every finished lane.
     ///
     /// Build output is what the repo's list names inside build folders
@@ -2572,9 +2592,15 @@ async fn run(cli: Cli) -> Result<()> {
                 format!("Lane {}: {}", view.lane.name, view.lane.intent)
             })
         }
-        Command::Lane(LaneCommand::Rm { name }) => {
-            let _: serde_json::Value =
-                call(&cwd, Request::LaneRemove { lane: name.clone() }).await?;
+        Command::Lane(LaneCommand::Rm { name, if_finished }) => {
+            // `--if-finished` is its own request, so an older ponsd refuses
+            // it rather than ignoring the guard and removing anyway.
+            let request = if if_finished {
+                Request::LaneRemoveFinished { lane: name.clone() }
+            } else {
+                Request::LaneRemove { lane: name.clone() }
+            };
+            let _: serde_json::Value = call(&cwd, request).await?;
             out.print(&serde_json::json!({ "removed": name }), || {
                 format!("Removed lane {name}")
             })
@@ -4028,6 +4054,17 @@ async fn run(cli: Cli) -> Result<()> {
             .map_err(|e| anyhow!(e))?;
             out.print(&report, || render_disk_guard(&report))
         }
+        Command::Storage { refresh } => {
+            let report: pons_api::StorageReport = call(
+                &cwd,
+                Request::Storage {
+                    refresh,
+                    wait: refresh,
+                },
+            )
+            .await?;
+            out.print(&report, || render_storage(&report))
+        }
         Command::Notify(NotifyCommand::List) => {
             let kinds = pons_api::notify_list().map_err(|e| anyhow!(e))?;
             out.print(&kinds, || render_notify(&kinds))
@@ -4054,6 +4091,100 @@ async fn run(cli: Cli) -> Result<()> {
             })
         }
     }
+}
+
+/// A size as the storage view says it: exact, or "up to" with what's
+/// known to be the files' own.
+fn storage_size(size: &pons_api::Size) -> String {
+    use pons_api::lane_clean::human_bytes;
+    let text = match size.own {
+        _ if size.exact() => human_bytes(size.bytes),
+        Some(own) => format!(
+            "up to {} ({} its own)",
+            human_bytes(size.bytes),
+            human_bytes(own)
+        ),
+        None => format!("up to {}", human_bytes(size.bytes)),
+    };
+    // Hard-linked files with a name elsewhere: deleting frees none of it.
+    if size.shared > 0 {
+        format!("{text}, {} shared", human_bytes(size.shared))
+    } else {
+        text
+    }
+}
+
+fn render_storage(r: &pons_api::StorageReport) -> String {
+    let mut lines = Vec::new();
+    match r.measured_at {
+        None if r.measuring => lines.push("Measuring lanes now; ask again in a while.".to_owned()),
+        None => lines.push(
+            "Not measured yet: `pons storage --refresh` measures now (ponsd does it in the background)."
+                .to_owned(),
+        ),
+        Some(_) => {
+            lines.push(format!("Lanes: {}", storage_size(&r.total)));
+            if r.measuring {
+                lines.push("(measuring again now)".to_owned());
+            }
+        }
+    }
+    for lane in &r.lanes {
+        let state = match (&lane.busy, lane.status.as_str()) {
+            (Some(why), _) => format!("busy: {why}"),
+            (None, status) => status.to_owned(),
+        };
+        let Some(sizes) = &lane.sizes else {
+            lines.push(format!("  {} ({state}): not measured yet", lane.lane));
+            continue;
+        };
+        if let Some(e) = &sizes.error {
+            lines.push(format!("  {} ({state}): can't be measured, {e}", lane.lane));
+            continue;
+        }
+        let mut line = format!(
+            "  {} ({state}): {} = source {}, build output {}, private notes {}",
+            lane.lane,
+            storage_size(&sizes.total()),
+            storage_size(&sizes.source),
+            storage_size(&sizes.build),
+            storage_size(&sizes.private),
+        );
+        if let Some(free) = &lane.would_free
+            && free.bytes > 0
+        {
+            line.push_str(&format!("; cleaning frees {}", storage_size(free)));
+        }
+        lines.push(line);
+    }
+    if r.reclaimable.bytes > 0 {
+        lines.push(format!(
+            "Finished lanes' build output: {} (`pons lane clean --finished`)",
+            storage_size(&r.reclaimable)
+        ));
+    }
+    if let Some(trash) = &r.trash {
+        lines.push(format!(
+            "Trash: {} in {}",
+            storage_size(trash),
+            r.trash_path
+        ));
+    }
+    if let Some(archive) = &r.archive {
+        lines.push(format!(
+            "Private notes archive: {} in {}",
+            storage_size(archive),
+            r.archive_path
+        ));
+    }
+    if let Some(all) = &r.archive_all {
+        lines.push(format!(
+            "All projects' archived notes: {} in {}",
+            storage_size(all),
+            r.archive_all_path
+        ));
+    }
+    lines.join("\n")
 }
 
 fn render_disk_guard(r: &pons_api::disk_guard::DiskGuardReport) -> String {
@@ -8837,6 +8968,7 @@ mod tests {
             ("github-app webhook", ""),
             ("github-app trust", ""),
             ("github-app untrust", ""),
+            ("storage", "pons_storage"),
             ("disk-guard show", "pons_disk_guard"),
             ("disk-guard clean", "pons_disk_guard_clean"),
             ("disk-guard set", "pons_disk_guard_set"),

@@ -1,4 +1,4 @@
-import { actorLabel, timeAgo, type AgentRun } from "@pons/client";
+import { actorLabel, storageSummary, timeAgo, type AgentRun } from "@pons/client";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { approvalTitle } from "../components/Chat";
@@ -20,15 +20,17 @@ export default function Project() {
 
   const { data, error, loading, reload } = usePoll(
     async () => {
-      const [lanes, agents, landings, remote, chat, queue] = await Promise.all([
+      const [lanes, agents, landings, remote, chat, queue, storage] = await Promise.all([
         client.lanes(repo),
         client.agents(repo),
         client.log(repo, 5),
         client.remote(repo),
         client.chatLog(repo, { limit: 30 }).catch(() => null),
         client.queue(repo).catch(() => []),
+        // Read-only, and an older host doesn't know it.
+        client.storage(repo).catch(() => null),
       ]);
-      return { lanes, agents, landings, remote, chat, queue };
+      return { lanes, agents, landings, remote, chat, queue, storage };
     },
     [repo],
     4000,
@@ -132,6 +134,20 @@ export default function Project() {
                     </View>
                   </Row>
                 ))}
+              </Card>
+            </>
+          )}
+
+          {storageSummary(data.storage) && (
+            <>
+              <Label>Storage</Label>
+              <Card>
+                <Row last>
+                  <View style={{ flex: 1, gap: 3 }}>
+                    <Text style={{ color: t.text, fontSize: 15 }}>{storageSummary(data.storage)}</Text>
+                    <Text style={{ color: t.text3, fontSize: 12 }}>Clean up from the Storage page in Pons on the computer.</Text>
+                  </View>
+                </Row>
               </Card>
             </>
           )}

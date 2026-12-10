@@ -32,6 +32,7 @@ mod github_app;
 mod issues;
 pub mod lane_clean;
 pub use lane_clean::{CleanupKept, LaneCleanReport, LaneCleanResult, LaneCleanupSettings};
+pub use storage::{LaneSizes, LaneStorage, Size, StorageReport};
 pub mod machines;
 mod new_repo;
 mod notify;
@@ -45,6 +46,7 @@ mod secrets;
 pub mod service;
 mod sets;
 mod stopping;
+pub mod storage;
 mod tasks;
 mod titles;
 pub mod trunk;
@@ -202,6 +204,17 @@ pub enum Request {
     /// Remove a lane and delete its working copy. Its private folder
     /// (`.pons-private/`) is archived under `~/.pons/private/<repo id>/`.
     LaneRemove { lane: String },
+    /// Remove a lane like [`Request::LaneRemove`], but only if it's
+    /// finished, checked at the moment of removal under the lane's lock
+    /// (the one build output cleanup takes): landed, nothing unlanded or
+    /// conflicted, no agent running or queued, no follow-up waiting, no
+    /// preview running. Refused otherwise, whatever the caller saw before.
+    ///
+    /// Its own request, not a field on `lane_remove`: a daemon from before
+    /// it would ignore an unknown field and remove anyway, but it rejects
+    /// an unknown request ([`REMOVE_FINISHED_NEEDS_UPDATE`]). Callers never
+    /// fall back to `lane_remove`.
+    LaneRemoveFinished { lane: String },
     /// Delete build output (the repo's `lane_clean` list: git-ignored
     /// folders with no tracked files) from one lane, or from every finished
     /// lane. Source, tracked files and the private folder stay. Lanes with
@@ -236,6 +249,18 @@ pub enum Request {
         /// The most each part (the seed, sccache's folder) may hold, in GB.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_gb: Option<u64>,
+    },
+    /// What each lane takes on disk (source, build output, private
+    /// notes), its status and what cleanup would free, and the repo's
+    /// trash and private-notes archive. Answers at once from the last
+    /// measurement and starts a new one in the background when that's
+    /// stale or `refresh` asks; `wait` answers once it's done. Deletes
+    /// nothing.
+    Storage {
+        #[serde(default)]
+        refresh: bool,
+        #[serde(default)]
+        wait: bool,
     },
     /// Record what's on disk; `lane: None` means the main checkout.
     Snapshot { lane: Option<String> },
@@ -1228,6 +1253,7 @@ impl Request {
                     skip: None,
                 }
                 | Request::LaneClean { dry_run: true, .. }
+                | Request::Storage { .. }
                 | Request::LaneCleanup {
                     auto: None,
                     paths: None,
@@ -1404,7 +1430,10 @@ impl Drop for LaneClose<'_> {
 /// Start closing `lane` (landing or removing it): settle its earlier
 /// closes the facts can decide, then record this one as pending. No lane,
 /// or no record: an error, and nothing changes.
-async fn begin_lane_close<'a>(repo: &'a PonsRepo, lane: &'a str) -> Result<LaneClose<'a>, String> {
+pub(crate) async fn begin_lane_close<'a>(
+    repo: &'a PonsRepo,
+    lane: &'a str,
+) -> Result<LaneClose<'a>, String> {
     let change = repo
         .lane_records()
         .map_err(|e| e.to_string())?
@@ -1427,7 +1456,7 @@ async fn begin_lane_close<'a>(repo: &'a PonsRepo, lane: &'a str) -> Result<LaneC
 /// the lane is closed (its agent chat archived, its secrets revoked). An
 /// error, whichever: decided from the facts ([`settle_from_facts`]), and
 /// still reported.
-async fn settle_lane_close<T, E: std::fmt::Display>(
+pub(crate) async fn settle_lane_close<T, E: std::fmt::Display>(
     repo: &PonsRepo,
     close: LaneClose<'_>,
     done: &str,
@@ -1673,6 +1702,9 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::LaneDescribe { lane, intent } => {
             json(repo.lane_describe(&lane, &intent).await.map_err(err)?)
         }
+        Request::LaneRemoveFinished { lane } => {
+            json(lane_clean::remove_finished(repo, &lane).await?)
+        }
         Request::LaneRemove { lane } => {
             // No removal without a record of it for the lane's secrets
             // (L120): an error here changes nothing.
@@ -1848,6 +1880,9 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             finished,
             dry_run,
         } => json(lane_clean::clean(repo, lane, finished, dry_run).await?),
+        Request::Storage { refresh, wait } => {
+            json(storage::show(repo.root(), refresh, wait).await?)
+        }
         Request::LaneCleanup { auto, paths, reset } => {
             if auto.is_some() || paths.is_some() || reset {
                 chat::approvals::refuse_owner_only_in_runs("which build output is cleaned")?;
@@ -2456,6 +2491,10 @@ impl DaemonVersion {
     }
 }
 
+/// What a caller says when the running ponsd doesn't know
+/// `lane_remove_finished` (it's older). Nothing was removed.
+pub const REMOVE_FINISHED_NEEDS_UPDATE: &str = "Update Pons on this computer: its background service is too old to remove a lane only if it's finished, so nothing was removed.";
+
 /// The command that points the background service at the ponsd that
 /// matches this `pons`.
 pub const DAEMON_FIX_COMMAND: &str = "pons daemon install";
@@ -2579,13 +2618,20 @@ impl Client {
     }
 
     pub async fn call(&mut self, repo: &Path, request: Request) -> Result<Value, String> {
+        let guarded_removal = matches!(request, Request::LaneRemoveFinished { .. });
         let (id, reply) = self.roundtrip(repo, request).await?;
         if is_unreadable_request(reply.id, reply.error.as_deref()) {
             // Ask what it is on the same connection, so the error can name
             // both versions. A daemon that can't even answer `ping` stays
             // "unknown".
             let daemon = self.daemon_version().await.ok();
-            return Err(old_daemon_error(daemon.as_ref(), reply.error.as_deref()));
+            let old = old_daemon_error(daemon.as_ref(), reply.error.as_deref());
+            if guarded_removal {
+                // Never retried as a plain `lane_remove`: that one doesn't
+                // check the lane is finished.
+                return Err(format!("{REMOVE_FINISHED_NEEDS_UPDATE} {old}"));
+            }
+            return Err(old);
         }
         if reply.id != id {
             return Err(format!(
@@ -2806,6 +2852,71 @@ mod tests {
             drop(client);
             server.await.unwrap();
         });
+    }
+
+    /// Removing a finished lane is its own request: an older ponsd (which
+    /// would ignore a `finished` field on `lane_remove` and remove anyway)
+    /// rejects it, the caller is told to update Pons, and nothing retries
+    /// it as a plain `lane_remove`.
+    #[test]
+    fn old_daemon_refuses_removing_a_finished_lane_and_nothing_falls_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("ponsd.sock");
+        block_on(async {
+            fn removed(method: &str) -> Value {
+                assert_ne!(method, "lane_remove", "fell back to the unguarded removal");
+                old_ping(method)
+            }
+            // It knows `lane_remove` (and would remove), not the guarded one.
+            let server = fake_daemon(&socket, &["ping", "lane_remove"], removed).await;
+            let mut client = Client::connect(&socket).await.unwrap();
+            let err = client
+                .call(
+                    Path::new("/r"),
+                    Request::LaneRemoveFinished {
+                        lane: "done".into(),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(err.starts_with(REMOVE_FINISHED_NEEDS_UPDATE), "{err}");
+            assert!(err.contains("nothing was removed"), "{err}");
+            assert!(err.contains("ponsd v0.2.1"), "{err}");
+            assert!(
+                err.contains("unknown variant `lane_remove_finished`"),
+                "{err}"
+            );
+            drop(client);
+            server.await.unwrap();
+        });
+        // What goes over the wire: the method alone says it's guarded.
+        let wire = serde_json::to_value(Request::LaneRemoveFinished {
+            lane: "done".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({ "method": "lane_remove_finished", "params": { "lane": "done" } })
+        );
+        let plain = serde_json::to_value(Request::LaneRemove {
+            lane: "done".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            plain,
+            serde_json::json!({ "method": "lane_remove", "params": { "lane": "done" } })
+        );
+    }
+
+    /// Removing a lane, guarded or not, is lane work: the same permission.
+    #[test]
+    fn removing_a_finished_lane_needs_what_removing_a_lane_needs() {
+        let guarded = Request::LaneRemoveFinished { lane: "a".into() };
+        let plain = Request::LaneRemove { lane: "a".into() };
+        assert!(guarded.is_write());
+        assert_eq!(guarded.action(), plain.action());
+        assert_eq!(guarded.action(), pons_core::permissions::Action::Write);
+        assert_eq!(guarded.required_scope(), plain.required_scope());
     }
 
     #[test]

@@ -1039,3 +1039,12 @@ button.attachment-chip:hover { color: var(--text); border-color: var(--text-3, v
 .exit-bar .input { height: 26px; }
 .exit-details { display: grid; gap: 2px; padding: 6px 0 2px 15px; }
 .exit-error { color: var(--text); font-weight: 500; }
+
+/* Storage (views/StorageView.tsx) */
+.storage-page { max-width: 1180px; }
+.storage-page .section-title { margin-top: 18px; }
+.storage-repo { margin-top: 16px; }
+.storage-lanes th.num, .storage-lanes td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.storage-lanes td { vertical-align: middle; }
+.storage-actions { white-space: nowrap; text-align: right; }
+.storage-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; border-top: 1px solid var(--border); }

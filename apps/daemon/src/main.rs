@@ -617,6 +617,11 @@ pub(crate) async fn handle(
         }
         return result;
     }
+    // Sizes are measured on a thread of their own; a request that waits
+    // for one mustn't hold up the repo's thread either.
+    if matches!(envelope.request, Request::Storage { .. }) {
+        return pons_api::storage::serve(&root, envelope.request).await;
+    }
     let handle = {
         let mut repos = daemon.repos.lock().expect("repo registry poisoned");
         match repos.get(&root) {

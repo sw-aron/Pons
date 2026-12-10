@@ -88,6 +88,17 @@ pub struct LaneArg {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct LaneRmArg {
+    /// Lane name.
+    pub lane: String,
+    /// Only remove it if it's finished (landed, nothing unlanded, no agent, follow-up or preview), checked at the
+    /// moment of removal. Refused otherwise.
+    pub if_finished: Option<bool>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct OptionalLaneArg {
     /// Lane name. Omit to act on the main checkout.
     pub lane: Option<String>,
@@ -1282,6 +1293,15 @@ pub struct LaneCleanArgs {
     /// Only report what would be deleted and how much.
     #[serde(default)]
     pub dry_run: bool,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StorageArgs {
+    /// Measure again now and wait for it (can take minutes on big build folders). Omit for the last measurement.
+    #[serde(default)]
+    pub refresh: bool,
     /// Path inside the repo. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -5327,6 +5347,27 @@ also does this on its own when a lane lands."
     }
 
     #[tool(
+        description = "What each lane takes on disk: source, build output (what pons_lane_clean would delete) and \
+private notes (.pons-private/), with its status (open, landed, busy), last activity and what cleaning would free; plus \
+the repo's cleanup trash and its archive of removed lanes' private notes. Sizes are allocated blocks, so lanes cloned \
+copy-on-write count shared blocks in full: `bytes` is an upper bound and `own` (APFS only) what only those files hold. \
+Answers from the last measurement; refresh=true measures again and waits. Changes nothing."
+    )]
+    async fn pons_storage(
+        &self,
+        Parameters(args): Parameters<StorageArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::Storage {
+                refresh: args.refresh,
+                wait: args.refresh,
+            },
+        )
+        .await
+    }
+
+    #[tool(
         description = "Show or change build output cleanup: whether finished lanes (landed, nothing unlanded, no agent \
 running or queued) lose their build output automatically, and which folders count. Also says where removed lanes' private \
 folders are archived. A person's setting: refused inside the main chat and agent runs."
@@ -5368,14 +5409,21 @@ sandbox. enabled and max_gb change it: the owner's, refused inside the main chat
 
     #[tool(
         description = "Remove a lane and delete its working directory. Unlanded work in it is dropped. Its private \
-folder (.pons-private/) is archived under ~/.pons/private/<repo id>/."
+folder (.pons-private/) is archived under ~/.pons/private/<repo id>/. With if_finished, only a finished lane \
+(landed, nothing unlanded, no agent, follow-up or preview), checked at the moment of removal; refused otherwise."
     )]
     async fn pons_lane_rm(
         &self,
-        Parameters(args): Parameters<LaneArg>,
+        Parameters(args): Parameters<LaneRmArg>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(args.repo, Request::LaneRemove { lane: args.lane })
-            .await
+        // if_finished is its own request, so an older ponsd refuses it
+        // rather than ignoring the guard and removing anyway.
+        let request = if args.if_finished.unwrap_or(false) {
+            Request::LaneRemoveFinished { lane: args.lane }
+        } else {
+            Request::LaneRemove { lane: args.lane }
+        };
+        self.run(args.repo, request).await
     }
 
     #[tool(

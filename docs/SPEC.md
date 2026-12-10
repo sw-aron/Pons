@@ -593,7 +593,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Lane scope | `pons lane new … --scope <glob> [--exclusive]`, `pons lane scope <name> [--set <glob>…] [--clear] [--exclusive\|--shared]` | `pons_lane_new` (`scope`, `exclusive`), `pons_lane_scope` |
 | Approve protected changes (humans only) | `pons approve [lane] [--actor human:<name>]` | `pons_approve` (`confirm_human: true`) |
 | Land | `pons land [lane] [--test] [--fix [--agent] [--model]] [--allow-secret <file:line>]...` | `pons_land` (`test`, `fix`, `agent`, `model`, `allow_secrets`) |
-| Remove a lane (its private folder is archived) | `pons lane rm <name>` | `pons_lane_rm` |
+| Remove a lane (its private folder is archived; `--if-finished`: only if it's still finished when removed) | `pons lane rm <name> [--if-finished]` | `pons_lane_rm` |
 | Delete build output from a lane or every finished lane | `pons lane clean [<lane>\|--finished] [--dry-run]` | `pons_lane_clean` (`lane`, `finished`, `dry_run`) |
 | Build output cleanup settings (changing them is the owner's) | `pons lane-cleanup [on\|off] [--paths a,b\|--reset]` | `pons_lane_cleanup` (`enabled`, `paths`, `reset`) |
 | Free space: the disk guard's state (volumes, thresholds, what's reclaimable, whether starts are refused) | `pons disk-guard show [--reclaimable]` | `pons_disk_guard` (`reclaimable`) |
@@ -4627,6 +4627,81 @@ trusted nearly everything in it. The workspace's own crates are most of this
 repo's build. A repo whose dependencies dominate gains more. sccache wasn't
 measured.
 
+### Storage view
+
+Stage 3 of lane storage: one place to see what lanes take and to clean up
+finished ones, built on stages 1 and 2 with no deletion path of its own.
+
+- **Reading it.** `pons storage [--refresh]` / `pons_storage` (`refresh`;
+  RPC `storage` with `refresh` and `wait`) reports, per repo, each lane's
+  size split into source (the checkout and anything else kept there),
+  build output (what stage 1's rules name, so what `pons lane clean` would
+  delete) and private notes (`.pons-private/`), with its status (`open`,
+  `landed`, and `busy` with stage 1's reason: an agent running or queued,
+  chat follow-ups, a preview), last activity (the latest of its creation,
+  its last landing and the newest change to anything in it) and what
+  cleaning would free (landed lanes nothing is using only); plus the repo's
+  cleanup trash (`<lanes dir>/.pons-trash`), its private-notes archive
+  (`~/.pons/private/<repo id>`) and the whole archive (`~/.pons/private`).
+  It's a read, open to agents and read-only remote tokens.
+- **Measured in the background.** Walking build folders can take minutes,
+  so sizes are measured on a thread of their own (in `ponsd` when it runs,
+  never on the repo's thread) and kept in `.pons/storage.json`, written
+  after each lane so a first measurement fills in as it goes. A request
+  answers at once from that cache with the lanes' live status, and starts
+  a new measurement when the last is more than 15 minutes old, a lane is
+  missing from it, or `refresh` asks (one at a time per repo; a refresh
+  asked for during one gets a pass of its own after it); only `wait`
+  (the CLI's `--refresh`, the MCP tool's `refresh`) answers after it.
+  Without `ponsd`, a measurement started by a command that doesn't wait
+  ends with the command.
+- **Sizes are honest about clones.** Lanes are copy-on-write clones, so
+  sizes are allocated blocks, counting blocks shared with the main
+  checkout and other lanes in full: an upper bound, said "up to". On APFS
+  each file's private size (`getattrlist`'s `ATTR_CMNEXT_PRIVATESIZE`:
+  bytes no clone or snapshot shares, freed at once on deletion) is added
+  up too (`own`), so the view can say how much is only that lane's; a
+  size is shown exact only when the two agree. Other file systems give no
+  such figure, so their sizes are always "up to". Hard links count once
+  per lane, and a hard-linked file is part of `own` only when all its
+  names are in the same part (all in the build output, say); one with a
+  name elsewhere (a package manager's cache, the source) is `shared`:
+  counted in the size, never as freed, so the size says "up to". Links
+  are never followed and the walk doesn't cross into
+  another file system. A lane folder that fails stage 1's checks isn't
+  walked (the report says why).
+- **Desktop.** A Storage entry in the sidebar (beside Shared assets) opens
+  a page with free space per volume and the disk guard's lines (from
+  `pons disk-guard show`), then a card per project on this computer: each
+  lane's sizes, status, last activity and what cleaning frees, the trash
+  and the archive. Actions, offered only for landed lanes nothing is
+  using: clean a lane's build output (stage 1's flow: a dry run, a
+  confirmation listing each folder and its size, then `lane_clean`), clean
+  every finished lane (per project, or across projects with one
+  confirmation from every project's dry run), remove a lane (stage 1's dry
+  run of that lane first, which snapshots it, so unlanded work, conflicts,
+  agents and previews refuse it even if the page is behind; then a
+  confirmation naming the folder, its source and build output sizes and
+  where its private notes are archived; then `lane_remove_finished`
+  (`pons lane rm --if-finished`, `pons_lane_rm` with `if_finished`), its
+  own request rather than a field on `lane_remove` so that an older ponsd,
+  which would ignore the field and remove anyway, rejects it as unknown
+  instead: the caller says to update Pons on this computer and never
+  retries with plain `lane_remove`. It checks the lane again at the moment of removal,
+  under the lane's lock alone, the one stage 1's last check takes: still
+  landed, nothing unlanded or conflicted, no agent running or queued, no
+  follow-up waiting, no preview running. Anything that starts in the lane
+  or changes it waits for that lock, so nothing slips in between; if the
+  lane changed while the owner read the confirmation, it's refused. The
+  confirmation is a courtesy. It archives the private notes as stage 1
+  does), and open its folder. Each action measures the
+  project again afterwards. On Windows, where stage 1 doesn't run yet, its
+  dry run skips every lane, so removing from this page is refused too (the
+  lane menu still removes).
+- **Phone.** The project screen shows one read-only line (what lanes take,
+  what finished lanes' build output would free, trash and archived notes)
+  when the host knows `storage`; cleaning is done on the computer.
+
 ## Scale targets
 
 The benchmark repo is the Linux kernel (about 90k files, about 1.3M commits).
@@ -6185,3 +6260,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-09 | Disk guard (stage 2 of lane storage): one per machine, over every volume holding lanes or main checkouts, rather than per repo, since repos share disks. Each line is the smaller of a percentage and a size, so neither big nor small volumes get silly thresholds. Cleaning below the action line goes through stage 1's per-lane cleanup only (oldest landing first, stopping once above the warning line), so the guard adds no deletion path and inherits its locks and refusals; repos with automatic cleanup off are left alone and reported apart. When cleanup can't free enough, agent starts (not lane creation, queued continuations or follow-ups) are refused until the owner's time-limited override, kept in the settings file so only the owner can set it. Notifications go through an inbox the existing watchers read, like red-trunk alerts. Tests use a fake free-space file (`PONS_DISK_FAKE`), never the real disk. |
 | 2026-12-09 | Shared build cache (stage 4 of lane storage), opt-in per repo: a seed of Cargo profile folders kept from the last finished lane (moved out of cleanup's trash, never copied) and cloned copy-on-write into new lanes and checks, with every package but the checkout's registry and git packages stripped of its build state; plus sccache with a cache folder, cap and Unix-socket server of Pons's own when it's installed, through a wrapper that reads the settings at each compile (so runs already going follow a new cap or off) and a local-only config of Pons's (so the user's sccache config can't send compiles to remote storage or distributed compilation). Seeds and their clones hold no links. Not a shared or copied target folder: cargo trusts timestamps and sizes, and measured here a copied one reused almost everything, including a same-size edit with an older timestamp, a stale build. Dependencies are what's safe to share; the workspace's crates are rebuilt. Off while agents run in a sandbox, so a sandboxed lane's output never reaches another lane or a compile server outside it. |
 | 2026-12-09 | Build cache, stopping Pons's sccache server: with a control config of Pons's and the binary the wrapper recorded, rather than the user's config and whatever `PATH` holds then, since sccache reads its config before every command and a stop that fails leaves the old cap in use. When it fails anyway the socket is removed, rather than reporting success or failing the settings change: no compile reaches the old server, which exits once idle. Only a socket that can't be removed fails the change. |
+| 2026-12-09 | Storage view (stage 3 of lane storage): sizes are measured in the background into a per-repo cache (`.pons/storage.json`) that requests answer from at once, rather than walked on demand, because build folders take minutes to walk; a stale cache starts a new measurement and only an explicit wait blocks. Build output is stage 1's planner's answer, so "what cleaning frees" matches what `pons lane clean` deletes. Sizes are allocated blocks, an upper bound under copy-on-write clones ("up to"), with APFS's per-file private size as the lower bound where it exists, rather than a single figure that is either inflated or unknowable. The page adds no deletion path: cleaning is stage 1's flow and removal is `lane_remove` after stage 1's dry run has re-checked the lane, both offered only for landed lanes nothing is using. The phone gets a one-line read-only summary, since it was a single read request. |

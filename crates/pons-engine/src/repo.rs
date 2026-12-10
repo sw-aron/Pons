@@ -1062,8 +1062,25 @@ impl PonsRepo {
     /// delete its working copy. Unlanded work in it is kept in the operation
     /// log but no longer visible.
     pub async fn lane_remove(&self, name: &str) -> Result<()> {
-        let lane = self.require_lane(name)?;
+        self.require_lane(name)?;
         let _hold = self.hold_lane(name)?;
+        self.remove_lane(name).await
+    }
+
+    /// [`PonsRepo::lane_remove`] for a caller that holds the lane's lock
+    /// alone ([`crate::reserve_lane`]) and has just checked the lane under
+    /// it, so nothing changes it or starts in it between that check and
+    /// the removal. Without the lock held (`reserved` holds none outside a
+    /// Pons repo), takes it shared like [`PonsRepo::lane_remove`].
+    pub async fn lane_remove_held(&self, name: &str, reserved: &crate::LaneHold) -> Result<()> {
+        if !reserved.is_held() {
+            return self.lane_remove(name).await;
+        }
+        self.remove_lane(name).await
+    }
+
+    async fn remove_lane(&self, name: &str) -> Result<()> {
+        let lane = self.require_lane(name)?;
         let path = PathBuf::from(&lane.path);
         let deletes = path.starts_with(self.lanes_dir()) && path.exists();
         // The private folder outlives the lane. Before anything else, so a
