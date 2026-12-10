@@ -1092,7 +1092,7 @@ pub struct McpConnectionAddArgs {
     pub name: String,
     /// The server's https:// address.
     pub url: String,
-    /// secret:<NAME> (a bearer token kept as the Pons secret NAME) or oauth (browser sign-in; coming later).
+    /// secret:<NAME> (a bearer token kept as the Pons secret NAME) or oauth (the owner signs in in the browser: pons_mcp_connection_sign_in).
     pub auth: String,
     /// Only "http" (Streamable HTTP) for now.
     pub transport: Option<String>,
@@ -1101,6 +1101,23 @@ pub struct McpConnectionAddArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct McpConnectionNameArg {
     pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpConnectionSignInArgs {
+    pub name: String,
+    /// Open the sign-in page in this machine's browser (default true).
+    pub open: Option<bool>,
+    /// Signing in is a person's: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpConnectionStatusArgs {
+    pub name: String,
+    /// Path inside the repo to say whether it may use the connection. Defaults to the directory the server started in.
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2927,8 +2944,8 @@ server's $PONS_ACTOR is an agent."
 
     #[tool(
         description = "List MCP connections (remote HTTP MCP servers for chats and agents): name, URL, transport, auth \
-(secret:<NAME> or oauth), which repos may use it, whether the repo may, and status (ready, missing_secret, signed_out). \
-Never returns tokens."
+(secret:<NAME> or oauth), which repos may use it, whether the repo may, and status (ready, missing_secret, signed_out, \
+expired) with status_text. Never returns tokens."
     )]
     async fn pons_mcp_connection_list(
         &self,
@@ -2941,7 +2958,8 @@ Never returns tokens."
 
     #[tool(
         description = "Add an MCP connection: a remote MCP server (https URL) that signs in with a bearer token kept as a \
-Pons secret (auth=secret:<NAME>) or OAuth (auth=oauth; sign-in comes later). No repo may use it until the owner grants one."
+Pons secret (auth=secret:<NAME>) or OAuth (auth=oauth; the owner then signs in with pons_mcp_connection_sign_in). No repo may \
+use it until the owner grants one."
     )]
     async fn pons_mcp_connection_add(
         &self,
@@ -2955,14 +2973,57 @@ Pons secret (auth=secret:<NAME>) or OAuth (auth=oauth; sign-in comes later). No 
         ))
     }
 
-    #[tool(description = "Remove an MCP connection. Its tools stop working at once.")]
+    #[tool(
+        description = "Remove an MCP connection. Its tools stop working at once. An OAuth connection's tokens are revoked \
+(where its server offers that) and deleted: tokens says revoked, deleted (note says why not revoked) or none."
+    )]
     async fn pons_mcp_connection_remove(
         &self,
         Parameters(args): Parameters<McpConnectionNameArg>,
     ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::mcp_connections::connection_remove(&args.name).await)
+    }
+
+    #[tool(
+        description = "Start signing in to an OAuth MCP connection: ponsd discovers its authorization server, registers \
+Pons and returns the url to open in the browser (opened on this machine unless open=false); poll pons_mcp_connection_status \
+until sign_in is connected or failed. Tokens stay in ponsd and the keychain. The owner's: needs confirm_human=true (set only \
+on a human's click) and is refused for chats and agents, which may only ask the owner to sign in."
+    )]
+    async fn pons_mcp_connection_sign_in(
+        &self,
+        Parameters(args): Parameters<McpConnectionSignInArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !args.confirm_human {
+            return Self::reply::<()>(Err(
+                "signing in to an MCP connection is the owner's, in their browser; it needs confirm_human=true, set only on a human's click".into(),
+            ));
+        }
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        let started =
+            pons_api::mcp_connections::connection_sign_in(&args.name, actor.as_deref()).await;
+        if let Ok(started) = &started
+            && args.open.unwrap_or(true)
+            && let Some(url) = &started.url
+        {
+            crate::open_in_browser(url);
+        }
+        Self::reply(started)
+    }
+
+    #[tool(
+        description = "An MCP connection's status: status (ready = connected, expired = sign in again, signed_out = never \
+signed in, missing_secret) with status_text, and sign_in: the latest sign-in ponsd started (pending with its url, connected \
+or failed with error). Never returns tokens."
+    )]
+    async fn pons_mcp_connection_status(
+        &self,
+        Parameters(args): Parameters<McpConnectionStatusArgs>,
+    ) -> Result<CallToolResult, McpError> {
         Self::reply(
-            pons_api::mcp_connections::connection_remove(&args.name)
-                .map(|removed| serde_json::json!({ "removed": removed })),
+            pons_api::mcp_connections::connection_status(&self.repo(args.repo), &args.name).await,
         )
     }
 

@@ -650,6 +650,8 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Delete a saved secret from a request | `pons secret delete <id>` | `pons_secret_delete` |
 | MCP connections (L127; never tokens) | `pons mcp-connection list`, `pons mcp-connection add <name> <url> --auth secret:<NAME>\|oauth [--transport http]`, `pons mcp-connection rm <name>` | `pons_mcp_connection_list`, `pons_mcp_connection_add`, `pons_mcp_connection_remove` |
 | Which repos may use an MCP connection (owner only) | `pons mcp-connection grant\|revoke <name> [--repo <path>\|--all]` | `pons_mcp_connection_grant` (`confirm_human`), `pons_mcp_connection_revoke` |
+| Sign in to an OAuth MCP connection (owner only; ponsd) | `pons mcp-connection sign-in <name> [--no-browser] [--no-wait]` | `pons_mcp_connection_sign_in` (`confirm_human`, `open`) |
+| An MCP connection's status (connected, expired, never signed in; a sign-in under way) | `pons mcp-connection status <name>` | `pons_mcp_connection_status` |
 | Git accounts (never tokens) | `pons account list`, `pons account show` (this repo's) | `pons_account_list`, `pons_account_show` |
 | Add a git account | `pons account add [<id>] [--name] [--email] [--login] [--host] [--ssh-key] [--label] [--token-stdin\|--token-env VAR]`, `pons account import-gh [<user>] [--list]`, `pons account login [--client-id [--save-client-id]]` | `pons_account_add` (`token_from_env` only), `pons_account_import_gh`, `pons_account_gh_logins`, `pons_account_login_start` + `pons_account_login_poll` |
 | Remove / default git account | `pons account rm <id>`, `pons account default [<id>\|--clear]` | `pons_account_remove`, `pons_account_default` |
@@ -3712,11 +3714,11 @@ card. These requests need an independent security review before release.
 
 The owner connects remote (HTTP) MCP servers once, and chats and agents of
 the repos they choose get their tools, without Claude Code's own `/mcp`
-screen. Built in three steps: the store, access and pass-through (step 1,
-this section); OAuth sign-in in the browser (step 2: discovery, dynamic
-client registration, PKCE, a loopback redirect, refresh, all in `ponsd`);
-the app's MCP connections page (step 3: add, sign in, connected or expired,
-remove).
+screen. Built in three steps: the store, access and pass-through (step 1);
+OAuth sign-in in the browser (step 2: discovery, dynamic client
+registration, PKCE, a loopback redirect, refresh, revocation, all in
+`ponsd`; "OAuth sign-in" below); the app's MCP connections page (step 3:
+add, sign in, connected or expired, remove).
 
 **Tokens never enter a chat or agent session.** `ponsd` holds the
 connections and reads their tokens from the keychain, and it is the only
@@ -3729,12 +3731,20 @@ already gets, and `pons mcp` forwards calls to `ponsd`.
 `pons`; no `_`, so the first `__` in `<name>__<tool>` ends the name), `url`
 (`https://`, or `http://` only to `localhost`, `127.0.0.1` or `[::1]`; no
 user or password), `transport` (`http`, Streamable HTTP), `auth`, access
-(`global`, or `repos` = repo roots) and `created_at`. `auth` is
+(`global`, or `repos` = repo roots), `created_at` and `generation` (a
+random id made when it's added: one removed and added again under the same
+name has another, so a sign-in, refresh or removal begun for the old one
+can't touch the new one). `auth` is
 `secret:<NAME>`, a bearer token kept as the Pons secret `NAME` (servers that
-take a static token, and tests), or `oauth`. No token is ever in this file:
-secrets and, from step 2, OAuth tokens live in the keychain. Status: `ready`,
-`missing_secret` (its secret isn't set) or `signed_out` (OAuth before step
-2); step 2 adds `expired`. Every change takes one cross-process lock
+take a static token, and tests), or `oauth`. An OAuth connection that has
+been signed in to also has an `[connection.oauth]` table: `issuer`,
+`signed_in_at`, `expires_at` (the access token's), `refreshable` and
+`expired`, what its status needs and nothing more. No token is ever in this
+file: secrets and OAuth tokens live in the keychain. Status (`status`, and
+`status_text` in words): `ready` ("connected"), `missing_secret` (its
+secret isn't set), `signed_out` ("never signed in") or `expired` ("expired:
+sign in again": a refresh was refused, or the access token has expired with
+no refresh token). Every change takes one cross-process lock
 (`~/.pons/mcp-connections.lock`), so a change made from a stale read can't
 undo another (a revoke stays revoked); readers don't lock, since the file is
 replaced whole. The file is in the deny rules every chat and agent run gets
@@ -3809,16 +3819,121 @@ holds the token and can always leak it in a form no check knows. What Pons
 guarantees is that Pons itself never puts the token in a session, argv, a
 file or a log.
 
-**Step 2 plugs in** at `pons_core::mcp_connections::authorization` (read the
-OAuth access token from the keychain, refresh it, return it), the `status`
-of an OAuth connection, and `connection_remove` (delete its tokens and
-client registration). Since only `ponsd` uses tokens, refreshing needs no
-session to be told.
+**OAuth sign-in (step 2).** `ponsd` signs in, holds the tokens and
+refreshes them (`pons_api::mcp_oauth`); no other process reads them.
+
+- *Starting.* `pons mcp-connection sign-in NAME` (or
+  `pons_mcp_connection_sign_in`; the app's page in step 3) sends
+  `Request::McpConnectionSignIn` to `ponsd`, which discovers, registers,
+  binds `127.0.0.1:0` (a random port) and answers at once with the URL to
+  open (`sign_in: pending`, `url`, `expires_at`). The CLI opens the browser
+  (`--no-browser` prints the URL only) and polls
+  `Request::McpConnectionSignInStatus` until `connected` or `failed`
+  (`--no-wait` returns after starting; `pons mcp-connection status NAME`
+  shows the sign-in under way). The owner has 10 minutes. A new sign-in for
+  the same connection replaces one still waiting. Signing in is the
+  owner's: refused inside a chat's or agent's run and for an agent actor,
+  `pons_mcp_connection_sign_in` is `OWNER_ONLY` and needs `confirm_human`;
+  an agent may only ask. The three requests are on `ponsd`'s socket only,
+  like the tool requests: refused without `ponsd` and over remote access
+  (the browser and the loopback port are this machine's).
+- *Discovery*, per the MCP authorization spec: an unauthenticated
+  `initialize` to the server, whose 401 `WWW-Authenticate: Bearer` gives
+  `resource_metadata` and `scope`; else
+  `/.well-known/oauth-protected-resource` with the server's path inserted,
+  then without. The metadata's `resource` must have the server's origin and
+  a path that is the server's or above it, or Pons refuses; it is the
+  `resource` (RFC 8707) of every authorization and token request (the
+  server's URL when the metadata has none). The first of
+  `authorization_servers` is the issuer; its metadata is looked for in the
+  MCP spec's order: for an issuer with a path,
+  `/.well-known/oauth-authorization-server/<path>`, then
+  `/.well-known/openid-configuration/<path>`, then
+  `<issuer>/.well-known/openid-configuration`; for one without,
+  `/.well-known/oauth-authorization-server`, then
+  `/.well-known/openid-configuration`. The root's is never tried for an
+  issuer with a path (it would be another issuer's). Its `issuer` must be
+  exactly the one asked for (RFC 8414: no case folding, no trailing `/`).
+  A server with no protected-resource metadata at
+  all is taken to be its own authorization server (the 2025-03-26 spec).
+  Every endpoint must be `https://` (or `http://` to this machine), the
+  server must list `S256` in `code_challenge_methods_supported`, and it must
+  offer `registration_endpoint`; otherwise sign-in stops with a fixed reason
+  (and for no registration, the hint to use a static token as a Pons
+  secret). The scope asked for is the 401's, else the metadata's
+  `scopes_supported`, else none.
+- *Registration* (RFC 7591) per sign-in, since the redirect's port changes:
+  `client_name: Pons`, `redirect_uris: [http://127.0.0.1:<port>/callback]`,
+  `authorization_code` and `refresh_token` grants,
+  `token_endpoint_auth_method: none`. A server that issues a secret anyway
+  and says `client_secret_post` or `_basic` gets it that way.
+- *Authorization*: `response_type=code`, PKCE `S256` (a 32-byte random
+  verifier), a 32-byte random `state`, `resource`, `scope`. The loopback
+  listener answers only `GET /callback` whose `state` matches (compared in
+  constant time); anything else gets an error page and the sign-in keeps
+  waiting, so another local program can't end it. Then `iss` (RFC 9207),
+  before anything else in the answer, an error as much as a code: when
+  sent it must be exactly the issuer, and when the metadata says it's
+  always sent it must be there; otherwise the sign-in ends ("another
+  authorization server"). An `error` ends it with only the error code
+  shown. The code is exchanged with the verifier,
+  `redirect_uri`, `client_id` and `resource`; the token type must be
+  Bearer. The browser gets a short page saying signed in or why not.
+- *Keeping.* One keychain item per connection through the secrets
+  backend's raw store (account `mcp-connection:NAME:oauth`, never listed,
+  granted or injected): access and refresh tokens, expiry, the client, the
+  issuer and the token and revocation endpoints. Endpoints live there, not
+  in the store, so editing `mcp-connections.toml` can't send a token
+  anywhere. Only the status fields go in the store.
+- *Binding.* A sign-in, a refresh, marking a sign-in expired and a
+  removal's cleanup are bound to the connection's name, `generation` and
+  URL when they begin, and checked under the store's lock at the moment
+  they're kept (the keychain item records the generation and URL too, and
+  is only used for that connection). A sign-in is also checked for being
+  cancelled (replaced by a newer one, or its connection being removed) at
+  that moment, and a refresh for the tokens it refreshed still being the
+  stored ones. Otherwise nothing is kept: a sign-in that finishes after its
+  connection was removed, or removed and added again, keeps nothing for
+  the new one, and a refresh overtaken by a new sign-in doesn't overwrite
+  it or mark it expired.
+- *Refresh*, when a call needs the token: a minute before the access token
+  expires, and when the server answers 401 (then the request is sent once
+  more with the new token; a 401 means it wasn't taken). Refreshes are one
+  at a time in `ponsd`, and one already made for the same token is reused,
+  so a server that rotates refresh tokens never sees one spent twice. A new
+  refresh token replaces the old; one not reissued is kept. If the
+  authorization server refuses (any 4xx), the connection is marked
+  `expired`. With no refresh token, the access token is used as it is until
+  it has actually expired or a server refuses it (a 401), and only then
+  marked `expired`. Expired: its tools aren't offered, `pons mcp` says
+  why on its stderr, calls fail with "the MCP connection NAME's sign-in has
+  expired: sign in again", and the tokens stay in the keychain until the
+  next sign-in or removal (so removal can still revoke them). When it can't
+  be reached (5xx, transport), the call fails and nothing changes.
+- *Removal* (`pons mcp-connection rm`) asks `ponsd`
+  (`Request::McpConnectionForget` with the removed connection's
+  `generation`, refused while a connection of that generation exists) to
+  stop its sign-in if one is waiting, take the keychain item out (only if
+  it was kept for that generation: a new connection of the same name keeps
+  its own), and revoke the refresh token, then the access token (RFC 7009),
+  when the authorization server has a `revocation_endpoint`. The reply says `tokens`: `revoked`, `deleted`
+  (with a `note` why not revoked: no endpoint, an error, or no `ponsd`, in
+  which case the CLI deletes the item without reading it) or `none`.
+- *What's passed on.* Nothing an authorization server or MCP server sends
+  reaches a reply, an error or the log as text: errors are fixed, plus an
+  OAuth error code from a fixed list (RFC 6749's and RFC 7591's, and RFC
+  8707's `invalid_target`; anything else is `unknown_error`) or an HTTP
+  status. `error_description` and `error_uri` are never read. Redirects aren't followed (codes and tokens go to
+  the endpoint named only), answers are capped at 1 MiB, requests time out
+  after 20 s (revocation 10 s).
 
 **Threat model.** Pons never gives a session a token: not in its
 environment, argv, MCP config, transcript or Pons's own tool results and
 errors, and no file under the repo, its lanes or `~/.pons` holds one but
-the keychain. A remote server's own results are the server's: Pons
+the keychain. OAuth sign-in adds a loopback port for up to 10 minutes:
+any local program can connect to it, but only a request carrying the
+sign-in's random `state` ends it, and the code it brings is useless without
+the PKCE verifier, which never leaves `ponsd`. A remote server's own results are the server's: Pons
 withholds those it can see the token in (above), but a server that wants
 to leak the token it holds can. What a run can do with a
 connection is call its tools, under its approval mode like any tool (in
@@ -6445,3 +6560,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-09 | MCP connections (L127), step 1: a machine-level store of remote MCP servers with per-repo access granted only by the owner. Static bearer tokens come from existing Pons secrets until OAuth sign-in (step 2) and the app page (step 3). |
 | 2026-12-09 | MCP connections pass through Pons (the owner's decision) instead of reaching sessions as `http` servers with a `headersHelper`: two security reviews of the helper design found the token on argv as a session capability, the run's identity selectable by the caller, redaction that missed rotated and shadowed values, and approval cards keeping tool inputs, and each fix added machinery while sessions could still read the token. Now `ponsd` alone holds tokens and calls the servers, sessions see the tools on Pons's own `pons` server as `<connection>__<tool>`, and `pons mcp` forwards calls on `ponsd`'s socket for the run it serves, the identity approvals already use, with the grant checked on every call. Redaction, sessions and the helper went; OAuth refresh (step 2) needs only `ponsd`. |
 | 2026-12-09 | Lane cost (stage 5 of lane storage, stage A: measure): `pons lane cost` reports counts (files, folders, links), data bytes and allocated blocks per lane, with build output taken from cleanup's own planner so stage 1, stage 2 and this report agree on what build output is, and jj's stat cache and the git index apart. Shared blocks are reported as the file system allows instead of guessed: APFS turned out to say per file how much no other file shares (`ATTR_CMNEXT_PRIVATESIZE`), so on macOS the report adds that up; on ext4 allocated blocks are real; on btrfs and XFS it says it can't tell rather than reading extent maps (`FIEMAP`), which nothing here could test. It reads only, takes no lock, and in `ponsd` runs off the repo's thread like `lane clean`. `lane new`'s `PONS_TIMING` phases were split further (load repo, index fill, lane files, metadata, view; a line for scoped lanes and one for the API request) and `scripts/bench.sh` gained a scoped-lane row, the cost report per lane and the phases. |
+| 2026-12-10 | MCP connections (L127), step 2: OAuth sign-in is done by `ponsd`, which alone holds the tokens, with the start-then-poll shape the app's page will use (start returns the URL, a status request follows it). The client is registered dynamically per sign-in as a public client (the loopback port changes each time, and many servers don't allow any port), with PKCE S256 and `resource` required; servers without dynamic registration are told to use a static token as a Pons secret rather than Pons keeping pre-registered client ids. Tokens, the client and the endpoints share one keychain item and the store keeps only status fields, so the store can't redirect a token; refresh is lazy (when a call needs the token, a minute early, or on a 401) and serialized so rotating refresh tokens aren't spent twice; a refused refresh marks the connection expired rather than deleting the tokens, so removal can still revoke them. |

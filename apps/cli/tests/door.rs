@@ -382,6 +382,10 @@ fn the_wrapper_says_who_it_is() {
             json!({ "name": "docs", "all": true }),
         ),
         (
+            "pons_mcp_connection_sign_in",
+            json!({ "name": "docs", "open": false, "confirm_human": true }),
+        ),
+        (
             "pons_exit_queue",
             json!({ "lane": "mine", "confirm_human": true }),
         ),

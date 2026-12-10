@@ -776,6 +776,7 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_secret_requests",
     // MCP connections (L127): names, URLs and access, never tokens.
     "pons_mcp_connection_list",
+    "pons_mcp_connection_status",
     "pons_tasks",
     "pons_task_status",
     // Red trunk (#166). A check may raise an alert, which only tells people.
@@ -906,6 +907,8 @@ pub const OWNER_ONLY: &[&str] = &[
     // Which repos' chats and agents may use an MCP connection (L127).
     "pons_mcp_connection_grant",
     "pons_mcp_connection_revoke",
+    // Signing in to one, in the owner's browser (L127 step 2).
+    "pons_mcp_connection_sign_in",
     // The owner's PATH and shell profile.
     "pons_cli_install",
     "pons_cli_uninstall",
@@ -1052,6 +1055,9 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
         }
         "pons_mcp_connection_grant" | "pons_mcp_connection_revoke" => {
             "the owner decides which repos may use an MCP connection; ask them to grant it (Settings, or `pons mcp-connection grant` in their terminal)"
+        }
+        "pons_mcp_connection_sign_in" => {
+            "the owner signs in to an MCP connection, in their browser; ask them to (Settings, or `pons mcp-connection sign-in NAME` in their terminal)"
         }
         "pons_cli_install" | "pons_cli_uninstall" => {
             "it changes the owner's PATH and shell profile. Ask the person to use Settings › Command line tools in the Pons app, or `pons cli install` in a terminal"

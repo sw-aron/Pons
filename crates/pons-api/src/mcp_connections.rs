@@ -3,7 +3,9 @@
 //! [`pons_core::mcp_connections`]; this is what uses it.
 //!
 //! - **Managing**: list, add and remove a connection; grant and revoke a
-//!   repo's access. Granting and revoking are the owner's: refused from
+//!   repo's access; sign in to an OAuth connection ([`connection_sign_in`],
+//!   done by `ponsd` in [`crate::mcp_oauth`]) and see where it stands
+//!   ([`connection_status`]). Signing in is the owner's, like granting. Granting and revoking are the owner's: refused from
 //!   inside a chat's or agent's run and for an agent actor (an agent may
 //!   only ask). Adding and removing ask the owner when a run does them (see
 //!   `ASK_OWNER` in [`crate::chat::approvals`]).
@@ -56,10 +58,27 @@ pub struct ConnectionInfo {
     /// Whether the repo the list was made from may use it (`null` outside
     /// a repo).
     pub in_scope: Option<bool>,
-    /// `ready`, `missing_secret` (its secret isn't set) or `signed_out`
-    /// (an OAuth connection nobody has signed in to; step 2), later also
-    /// `expired`.
+    /// `ready` (connected), `missing_secret` (its secret isn't set),
+    /// `signed_out` (an OAuth connection nobody has signed in to) or
+    /// `expired` (its sign-in expired and couldn't be refreshed: sign in
+    /// again).
     pub status: String,
+    /// The status in words: "connected", "never signed in", "expired: sign
+    /// in again", "its secret NAME isn't set".
+    #[serde(default)]
+    pub status_text: String,
+}
+
+impl ConnectionInfo {
+    fn new(connection: Connection, in_scope: Option<bool>) -> Self {
+        let status = status(&connection);
+        Self {
+            in_scope,
+            status: status.to_owned(),
+            status_text: status_text(&connection, status),
+            connection,
+        }
+    }
 }
 
 /// Where a connection stands, without reading the keychain.
@@ -67,8 +86,21 @@ fn status(connection: &Connection) -> &'static str {
     match &connection.auth {
         Auth::Secret(name) if broker::get_meta(name).is_ok() => "ready",
         Auth::Secret(_) => "missing_secret",
-        // Step 2: "ready" or "expired" from the keychain's token record.
-        Auth::OAuth => "signed_out",
+        Auth::OAuth => match &connection.oauth {
+            None => "signed_out",
+            Some(state) if state.needs_sign_in(store::now()) => "expired",
+            Some(_) => "ready",
+        },
+    }
+}
+
+fn status_text(connection: &Connection, status: &str) -> String {
+    match (status, &connection.auth) {
+        ("ready", _) => "connected".to_owned(),
+        ("missing_secret", Auth::Secret(name)) => format!("its secret {name} isn't set"),
+        ("signed_out", _) => "never signed in".to_owned(),
+        ("expired", _) => "expired: sign in again".to_owned(),
+        (other, _) => other.to_owned(),
     }
 }
 
@@ -81,10 +113,9 @@ pub fn connection_list(cwd: &Path) -> Result<Vec<ConnectionInfo>, String> {
     let root = root_of(cwd);
     Ok(store::list()?
         .into_iter()
-        .map(|connection| ConnectionInfo {
-            in_scope: root.as_deref().map(|r| connection.allowed_in(Some(r))),
-            status: status(&connection).to_owned(),
-            connection,
+        .map(|connection| {
+            let in_scope = root.as_deref().map(|r| connection.allowed_in(Some(r)));
+            ConnectionInfo::new(connection, in_scope)
         })
         .collect())
 }
@@ -100,19 +131,127 @@ pub fn connection_add(
     let transport = transport.map(Transport::parse).transpose()?;
     let auth = Auth::parse(auth)?;
     let connection = store::add(name, url, transport.unwrap_or_default(), auth)?;
-    Ok(ConnectionInfo {
-        in_scope: None,
-        status: status(&connection).to_owned(),
-        connection,
-    })
+    Ok(ConnectionInfo::new(connection, None))
 }
 
-/// Remove a connection. False if there was none. Its tools stop working at
-/// once: `ponsd` looks it up on every call.
-pub fn connection_remove(name: &str) -> Result<bool, String> {
-    // Step 2: delete its OAuth tokens and client registration from the
-    // keychain here too.
-    store::remove(name)
+/// What removing a connection did.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Removed {
+    pub removed: bool,
+    /// An OAuth connection's tokens: `revoked` (the server was told, then
+    /// they were deleted), `deleted` (deleted only; `note` says why) or
+    /// `none` (it had none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Remove a connection. Its tools stop working at once: `ponsd` looks it
+/// up on every call. An OAuth connection's tokens are revoked (where the
+/// server offers that) and deleted by `ponsd`, which alone reads them;
+/// without `ponsd` they're deleted from the keychain unread, and not
+/// revoked.
+pub async fn connection_remove(name: &str) -> Result<Removed, String> {
+    let removed = store::remove(name)?;
+    let mut out = Removed {
+        removed: removed.is_some(),
+        tokens: None,
+        note: None,
+    };
+    let Some(connection) = removed.filter(|c| c.auth == Auth::OAuth) else {
+        return Ok(out);
+    };
+    // Bound to the removed connection's generation: a new one of the same
+    // name, added meanwhile, keeps its sign-in.
+    let request = crate::Request::McpConnectionForget {
+        name: name.to_owned(),
+        generation: connection.generation.clone(),
+    };
+    match crate::dispatch(Path::new("/"), request).await {
+        Ok(value) => {
+            let forgotten: crate::mcp_oauth::Forgotten =
+                serde_json::from_value(value).map_err(|e| e.to_string())?;
+            out.tokens = Some(forgotten.tokens);
+            out.note = forgotten.note;
+        }
+        Err(e) => {
+            store::take_oauth_tokens(name, &connection.generation)?;
+            if connection.oauth.is_some() {
+                out.tokens = Some("deleted".into());
+                out.note = Some(if e == NEEDS_PONSD {
+                    "ponsd isn't running, so the server wasn't told; they stop working when they expire".into()
+                } else {
+                    format!("they weren't revoked ({e})")
+                });
+            } else {
+                out.tokens = Some("none".into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Start signing in to an OAuth connection: `ponsd` does it, and the URL
+/// to open in the browser comes back. Poll [`connection_sign_in_status`].
+/// The owner's: refused inside a run and for an agent actor (an agent may
+/// ask the owner to sign in).
+pub async fn connection_sign_in(
+    name: &str,
+    actor: Option<&str>,
+) -> Result<crate::mcp_oauth::SignInProgress, String> {
+    owners_only("signing in to an MCP connection", actor)?;
+    let connection = store::get(name)?;
+    if connection.auth != Auth::OAuth {
+        return Err(format!(
+            "the MCP connection {name} signs in with {}, not OAuth; there's nothing to sign in to",
+            connection.auth
+        ));
+    }
+    let request = crate::Request::McpConnectionSignIn {
+        name: name.to_owned(),
+    };
+    crate::decode(crate::dispatch(Path::new("/"), request).await?)
+}
+
+/// Where a sign-in `ponsd` started stands.
+pub async fn connection_sign_in_status(
+    name: &str,
+) -> Result<crate::mcp_oauth::SignInProgress, String> {
+    let request = crate::Request::McpConnectionSignInStatus {
+        name: name.to_owned(),
+    };
+    crate::decode(crate::dispatch(Path::new("/"), request).await?)
+}
+
+/// A connection with its status, and its sign-in under way if `ponsd` has
+/// one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionStatus {
+    #[serde(flatten)]
+    pub info: ConnectionInfo,
+    /// The latest sign-in `ponsd` started (none without `ponsd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<crate::mcp_oauth::SignInProgress>,
+}
+
+/// One connection's status: connected, expired or never signed in (and
+/// for `secret:` connections, whether the secret is set).
+pub async fn connection_status(cwd: &Path, name: &str) -> Result<ConnectionStatus, String> {
+    let connection = store::get(name)?;
+    let in_scope = root_of(cwd).map(|r| connection.allowed_in(Some(&r)));
+    let sign_in = if connection.auth == Auth::OAuth {
+        connection_sign_in_status(name)
+            .await
+            .ok()
+            .filter(|p| p.sign_in != "none")
+    } else {
+        None
+    };
+    Ok(ConnectionStatus {
+        info: ConnectionInfo::new(connection, in_scope),
+        sign_in,
+    })
 }
 
 /// Who a grant or revoke is for: `all`, else the repo `repo` names (any
@@ -262,6 +401,23 @@ pub async fn run_call(cwd: &Path, tool: &str, arguments: Value) -> Result<Value,
 /// Failures are logged on `ponsd`'s stderr (its log) as the run gets them:
 /// safe text, never a token or what a server sent ([`Session::refused`]).
 pub fn serve(repo: &Path, request: crate::Request) -> Result<Value, String> {
+    // Sign-in (L127 step 2): about a connection, not a run's repo.
+    let to_value = |v| serde_json::to_value(v).map_err(|e| e.to_string());
+    match request {
+        crate::Request::McpConnectionSignIn { name } => {
+            return crate::mcp_oauth::start(&name)
+                .inspect_err(|e| eprintln!("ponsd: signing in to the MCP connection {name}: {e}"))
+                .and_then(to_value);
+        }
+        crate::Request::McpConnectionSignInStatus { name } => {
+            return to_value(crate::mcp_oauth::progress(&name));
+        }
+        crate::Request::McpConnectionForget { name, generation } => {
+            return crate::mcp_oauth::forget(&name, &generation)
+                .and_then(|f| serde_json::to_value(f).map_err(|e| e.to_string()));
+        }
+        _ => {}
+    }
     let root = caller_root(repo)?;
     match request {
         crate::Request::McpConnectionTools => {
@@ -298,6 +454,15 @@ fn caller_root(repo: &Path) -> Result<PathBuf, String> {
 
 fn tools_for(root: &Path) -> Result<ConnectionTools, String> {
     let connections = session_connections(root)?;
+    // Expired sign-ins: said, so the owner knows to sign in again.
+    let expired: Vec<ToolsError> = store::allowed(Some(root))?
+        .into_iter()
+        .filter(|c| status(c) == "expired")
+        .map(|c| ToolsError {
+            error: store::expired_error(&c.name),
+            connection: c.name,
+        })
+        .collect();
     let listed: Vec<(&Connection, Result<ConnectionTools, String>)> = std::thread::scope(|scope| {
         let running: Vec<_> = connections
             .iter()
@@ -313,7 +478,10 @@ fn tools_for(root: &Path) -> Result<ConnectionTools, String> {
             })
             .collect()
     });
-    let mut out = ConnectionTools::default();
+    let mut out = ConnectionTools {
+        errors: expired,
+        ..Default::default()
+    };
     for (connection, listed) in listed {
         match listed {
             Ok(listed) => {
@@ -533,7 +701,7 @@ fn json_unescape(text: &str) -> String {
 }
 
 /// URL percent-encoding (and `+` for a space) decoded.
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -611,8 +779,16 @@ fn base64_decodings(text: &str, shortest: usize, mut found: impl FnMut(&str) -> 
 /// What a run and `ponsd`'s log are told when a connection's server can't
 /// be reached: fixed text by the kind of failure, never the HTTP library's
 /// own (which can quote what the server sent).
-fn transport_failure(name: &str, error: &ureq::Error) -> String {
-    let why = match error {
+pub(crate) fn transport_failure(name: &str, error: &ureq::Error) -> String {
+    format!(
+        "couldn't reach the MCP connection {name}: {}",
+        transport_why(error)
+    )
+}
+
+/// Why a server couldn't be reached, in fixed text.
+pub(crate) fn transport_why(error: &ureq::Error) -> &'static str {
+    match error {
         ureq::Error::Timeout(_) => "it timed out",
         ureq::Error::HostNotFound => "unreachable: its host wasn't found",
         ureq::Error::ConnectionFailed => "unreachable: the connection failed",
@@ -624,8 +800,7 @@ fn transport_failure(name: &str, error: &ureq::Error) -> String {
         ureq::Error::Tls(_) => "a TLS failure",
         ureq::Error::BadUri(_) => "its URL isn't usable; check it",
         _ => "a transport error",
-    };
-    format!("couldn't reach the MCP connection {name}: {why}")
+    }
 }
 
 /// One MCP session with a connection's server, over Streamable HTTP: open
@@ -643,10 +818,10 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     fn open(connection: &'a Connection, timeout: Duration) -> Result<Self, String> {
-        let authorization = store::authorization(connection)?.ok_or_else(|| {
+        let authorization = crate::mcp_oauth::authorization(connection)?.ok_or_else(|| {
             format!(
-                "nobody has signed in to the MCP connection {} yet (OAuth sign-in comes with the MCP connections page)",
-                connection.name
+                "nobody has signed in to the MCP connection {name} yet (the owner signs in with `pons mcp-connection sign-in {name}`)",
+                name = connection.name
             )
         })?;
         let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -685,6 +860,22 @@ impl<'a> Session<'a> {
 
     fn name(&self) -> &str {
         &self.connection.name
+    }
+
+    /// [`Self::post`], and for an OAuth connection whose server answers
+    /// 401, a refresh and one more try (a 401 means the request wasn't
+    /// taken, so it's safe to send again).
+    fn send(&mut self, body: &Value) -> Result<ureq::http::Response<ureq::Body>, String> {
+        let response = self.post(body)?;
+        if response.status().as_u16() != 401 || self.connection.auth != Auth::OAuth {
+            return Ok(response);
+        }
+        drop(response);
+        self.authorization = crate::mcp_oauth::refresh(
+            &self.connection.binding(),
+            Some(self.authorization.token()),
+        )?;
+        self.post(body)
     }
 
     fn post(&self, body: &Value) -> Result<ureq::http::Response<ureq::Body>, String> {
@@ -739,7 +930,7 @@ impl<'a> Session<'a> {
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        let response = self.post(&json!({
+        let response = self.send(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
@@ -801,7 +992,7 @@ impl<'a> Session<'a> {
     }
 
     fn notify(&mut self, method: &str) -> Result<(), String> {
-        let response = self.post(&json!({ "jsonrpc": "2.0", "method": method }))?;
+        let response = self.send(&json!({ "jsonrpc": "2.0", "method": method }))?;
         if !response.status().is_success() {
             return Err(self.refused(response));
         }
@@ -875,8 +1066,8 @@ fn answer_in(data: &str, id: u64) -> Option<Value> {
 }
 
 /// The connections `repo`'s chats and agents get: allowed for it, and
-/// usable now (a `secret:` connection whose secret exists; OAuth ones once
-/// step 2 has signed them in).
+/// usable now (a `secret:` connection whose secret exists; an OAuth one
+/// signed in and not expired).
 pub(crate) fn session_connections(repo: &Path) -> Result<Vec<Connection>, String> {
     Ok(store::allowed(Some(repo))?
         .into_iter()
@@ -1059,6 +1250,16 @@ mod tests {
         };
         assert!(request.is_mcp_connection());
         assert!(crate::Request::McpConnectionTools.is_mcp_connection());
+        for request in [
+            crate::Request::McpConnectionSignIn { name: "d".into() },
+            crate::Request::McpConnectionSignInStatus { name: "d".into() },
+            crate::Request::McpConnectionForget {
+                name: "d".into(),
+                generation: String::new(),
+            },
+        ] {
+            assert!(request.is_mcp_connection(), "{request:?}");
+        }
         assert!(!crate::Request::Lanes.is_mcp_connection());
     }
 
@@ -1070,7 +1271,11 @@ mod tests {
     #[test]
     fn grants_are_owner_only_tools() {
         use crate::chat::approvals::{ASK_OWNER, OWNER_ONLY, owner_only_refusal};
-        for tool in ["pons_mcp_connection_grant", "pons_mcp_connection_revoke"] {
+        for tool in [
+            "pons_mcp_connection_grant",
+            "pons_mcp_connection_revoke",
+            "pons_mcp_connection_sign_in",
+        ] {
             assert!(OWNER_ONLY.contains(&tool));
             let why = owner_only_refusal(tool, &json!({})).unwrap();
             assert!(why.contains("owner"), "{why}");

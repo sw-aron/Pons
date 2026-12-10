@@ -36,6 +36,7 @@ pub use lane_clean::{CleanupKept, LaneCleanReport, LaneCleanResult, LaneCleanupS
 pub use storage::{LaneSizes, LaneStorage, Size, StorageReport};
 pub mod machines;
 pub mod mcp_connections;
+pub mod mcp_oauth;
 mod new_repo;
 mod notify;
 pub mod paired_devices;
@@ -825,6 +826,22 @@ pub enum Request {
         #[serde(default)]
         arguments: Value,
     },
+    /// Start signing in to an OAuth MCP connection (L127 step 2): ponsd
+    /// discovers its authorization server, registers, listens on a
+    /// loopback port and answers with the URL to open
+    /// ([`mcp_oauth::SignInProgress`]). The owner's; ponsd's socket only,
+    /// like [`Request::McpConnectionTools`].
+    McpConnectionSignIn { name: String },
+    /// Where a sign-in ponsd started stands ([`mcp_oauth::SignInProgress`]).
+    McpConnectionSignInStatus { name: String },
+    /// Revoke and delete a removed OAuth connection's tokens
+    /// ([`mcp_oauth::forget`]), those of its `generation` only; refused
+    /// while a connection of that generation exists.
+    McpConnectionForget {
+        name: String,
+        #[serde(default)]
+        generation: String,
+    },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -891,7 +908,11 @@ impl Request {
     pub fn is_mcp_connection(&self) -> bool {
         matches!(
             self,
-            Request::McpConnectionTools | Request::McpConnectionCall { .. }
+            Request::McpConnectionTools
+                | Request::McpConnectionCall { .. }
+                | Request::McpConnectionSignIn { .. }
+                | Request::McpConnectionSignInStatus { .. }
+                | Request::McpConnectionForget { .. }
         )
     }
 
@@ -1582,9 +1603,11 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
     match request {
         Request::Ping => json(ping_info()),
         // ponsd's socket takes these first; anywhere else no token is read.
-        Request::McpConnectionTools | Request::McpConnectionCall { .. } => {
-            Err(mcp_connections::NEEDS_PONSD.into())
-        }
+        Request::McpConnectionTools
+        | Request::McpConnectionCall { .. }
+        | Request::McpConnectionSignIn { .. }
+        | Request::McpConnectionSignInStatus { .. }
+        | Request::McpConnectionForget { .. } => Err(mcp_connections::NEEDS_PONSD.into()),
         Request::Version => json(version_info()),
         request @ (Request::ChatSend { .. }
         | Request::ChatLog { .. }

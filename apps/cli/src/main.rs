@@ -2227,15 +2227,34 @@ enum McpConnectionCommand {
         /// The server's https:// address.
         url: String,
         /// How it signs in: secret:<NAME> (a bearer token kept as the Pons
-        /// secret NAME) or oauth (sign-in in the browser; coming later).
+        /// secret NAME) or oauth (sign in in the browser with
+        /// `pons mcp-connection sign-in NAME`).
         #[arg(long)]
         auth: String,
         /// Only http (Streamable HTTP) for now.
         #[arg(long)]
         transport: Option<String>,
     },
-    /// Remove a connection. Its tools stop working at once.
+    /// Remove a connection. Its tools stop working at once; an OAuth
+    /// connection's tokens are revoked (where the server offers that) and
+    /// deleted.
     Rm { name: String },
+    /// Sign in to an OAuth connection in your browser. ponsd does it and
+    /// keeps the tokens in the keychain, refreshing them as needed. People
+    /// only.
+    SignIn {
+        name: String,
+        /// Print the address instead of opening the browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Start the sign-in and return: follow it with
+        /// `pons mcp-connection status NAME`.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// A connection's status: connected, expired (sign in again) or never
+    /// signed in, and a sign-in under way.
+    Status { name: String },
     /// Let a repo's chats and agents use a connection (default: the repo
     /// you're in). People only.
     Grant {
@@ -3834,7 +3853,7 @@ async fn run(cli: Cli) -> Result<()> {
             | SecretCommand::Delete { .. } => secret_requests(&cwd, &out, cmd).await,
             cmd => run_secret(&cwd, &out, cmd),
         },
-        Command::McpConnection(cmd) => run_mcp_connection(&cwd, &out, cmd),
+        Command::McpConnection(cmd) => run_mcp_connection(&cwd, &out, cmd).await,
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
         Command::GithubApp(cmd) => run_github_app(&cwd, &out, cmd).await,
         Command::Mcp { door: None } => mcp::serve(cwd).await,
@@ -5001,13 +5020,51 @@ fn render_mcp_connection(c: &pons_api::mcp_connections::ConnectionInfo) -> Strin
         conn.name,
         conn.url,
         conn.auth,
-        c.status,
+        c.status_text,
         "",
         conn.access_label()
     )
 }
 
-fn run_mcp_connection(cwd: &Path, out: &Output, cmd: McpConnectionCommand) -> Result<()> {
+fn render_mcp_connection_status(s: &pons_api::mcp_connections::ConnectionStatus) -> String {
+    let conn = &s.info.connection;
+    let name = &conn.name;
+    let mut text = format!("{name}: {}", s.info.status_text);
+    match s.info.status.as_str() {
+        "signed_out" | "expired" => {
+            text.push_str(&format!(" (pons mcp-connection sign-in {name})"))
+        }
+        "missing_secret" => {
+            if let Some(secret) = conn.auth.secret() {
+                text.push_str(&format!(" (pons secret set {secret})"));
+            }
+        }
+        _ => {}
+    }
+    if let Some(oauth) = &conn.oauth {
+        text.push_str(&format!("\n  signed in with {}", oauth.issuer));
+        if s.info.status == "ready" && oauth.refreshable {
+            text.push_str("; Pons refreshes the sign-in itself");
+        }
+    }
+    if let Some(sign_in) = &s.sign_in {
+        match sign_in.sign_in.as_str() {
+            "pending" => text.push_str(&format!(
+                "\n  a sign-in is waiting for the browser: {}",
+                sign_in.url.as_deref().unwrap_or_default()
+            )),
+            "failed" => text.push_str(&format!(
+                "\n  the last sign-in failed: {}",
+                sign_in.error.as_deref().unwrap_or_default()
+            )),
+            _ => {}
+        }
+    }
+    text.push_str(&format!("\n  access: {}", conn.access_label()));
+    text
+}
+
+async fn run_mcp_connection(cwd: &Path, out: &Output, cmd: McpConnectionCommand) -> Result<()> {
     use pons_api::mcp_connections as conns;
     let actor = std::env::var("PONS_ACTOR")
         .ok()
@@ -5041,14 +5098,80 @@ fn run_mcp_connection(cwd: &Path, out: &Output, cmd: McpConnectionCommand) -> Re
             })
         }
         McpConnectionCommand::Rm { name } => {
-            let removed = conns::connection_remove(&name).map_err(|e| anyhow!(e))?;
-            out.print(&serde_json::json!({ "removed": removed }), || {
-                if removed {
-                    format!("Removed {name}")
-                } else {
-                    format!("No MCP connection named {name}")
+            let removed = conns::connection_remove(&name)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&removed, || {
+                if !removed.removed {
+                    return format!("No MCP connection named {name}");
                 }
+                let tokens = match removed.tokens.as_deref() {
+                    Some("revoked") => "; its sign-in was revoked and deleted".to_owned(),
+                    Some("deleted") => format!(
+                        "; its sign-in was deleted{}",
+                        removed
+                            .note
+                            .as_deref()
+                            .map(|n| format!(" ({n})"))
+                            .unwrap_or_default()
+                    ),
+                    _ => String::new(),
+                };
+                format!("Removed {name}{tokens}")
             })
+        }
+        McpConnectionCommand::SignIn {
+            name,
+            no_browser,
+            no_wait,
+        } => {
+            let started = conns::connection_sign_in(&name, actor.as_deref())
+                .await
+                .map_err(|e| anyhow!(e))?;
+            let url = started.url.clone().unwrap_or_default();
+            eprintln!("Sign in to {name} in your browser:\n  {url}");
+            if !no_browser && !open_in_browser(&url) {
+                eprintln!("(Couldn't open a browser; open the address above.)");
+            }
+            if no_wait {
+                return out.print(&started, || {
+                    format!("Waiting for the browser; see `pons mcp-connection status {name}`.")
+                });
+            }
+            eprintln!("Waiting for you to finish in the browser…");
+            let give_up = started.expires_at.unwrap_or(0) + 5;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let progress = conns::connection_sign_in_status(&name)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                match progress.sign_in.as_str() {
+                    "pending" if pons_core::mcp_connections::now() <= give_up => continue,
+                    "connected" => {
+                        let status = conns::connection_status(cwd, &name)
+                            .await
+                            .map_err(|e| anyhow!(e))?;
+                        return out.print(&status, || {
+                            format!("Signed in to {name}: {}", status.info.status_text)
+                        });
+                    }
+                    "failed" => {
+                        return Err(anyhow!(
+                            "signing in to {name} failed: {}",
+                            progress.error.unwrap_or_default()
+                        ));
+                    }
+                    _ => {
+                        return Err(anyhow!("signing in to {name} didn't finish; start again"));
+                    }
+                }
+            }
+        }
+        McpConnectionCommand::Status { name } => {
+            let status = conns::connection_status(cwd, &name)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&status, || render_mcp_connection_status(&status))
         }
         McpConnectionCommand::Grant { name, repo, all } => {
             let conn = conns::connection_grant(cwd, &name, repo.as_deref(), all, actor.as_deref())
@@ -9187,6 +9310,8 @@ mod tests {
             ("mcp-connection rm", "pons_mcp_connection_remove"),
             ("mcp-connection grant", "pons_mcp_connection_grant"),
             ("mcp-connection revoke", "pons_mcp_connection_revoke"),
+            ("mcp-connection sign-in", "pons_mcp_connection_sign_in"),
+            ("mcp-connection status", "pons_mcp_connection_status"),
             ("cli status", "pons_cli_status"),
             ("cli install", "pons_cli_install"),
             ("cli uninstall", "pons_cli_uninstall"),

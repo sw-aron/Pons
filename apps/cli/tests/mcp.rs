@@ -271,6 +271,8 @@ fn agent_workflow_over_mcp() {
             "pons_mcp_connection_list",
             "pons_mcp_connection_remove",
             "pons_mcp_connection_revoke",
+            "pons_mcp_connection_sign_in",
+            "pons_mcp_connection_status",
             "pons_note",
             "pons_notify_list",
             "pons_notify_set",
