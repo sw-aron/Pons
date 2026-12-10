@@ -16,6 +16,7 @@ pub mod general_home;
 pub mod github_app;
 pub mod issues;
 pub mod library;
+pub mod mcp_connections;
 pub mod meta;
 pub mod notify;
 pub mod peers;

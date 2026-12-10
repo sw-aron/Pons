@@ -265,6 +265,11 @@ fn agent_workflow_over_mcp() {
             "pons_library_show",
             "pons_log",
             "pons_machines",
+            "pons_mcp_connection_add",
+            "pons_mcp_connection_grant",
+            "pons_mcp_connection_list",
+            "pons_mcp_connection_remove",
+            "pons_mcp_connection_revoke",
             "pons_note",
             "pons_notify_list",
             "pons_notify_set",
@@ -817,11 +822,11 @@ fn paired_devices_are_owner_only_over_mcp() {
     let (mut child, mut mcp) = start(&[]);
     let (is_error, text) = mcp.call_tool(
         "pons_remote_token_rename",
-        json!({ "id": id, "name": "aron-phone" }),
+        json!({ "id": id, "name": "my-phone" }),
     );
     assert!(!is_error, "{text}");
     assert!(
-        text.contains("aron-phone") && !text.contains(&secret),
+        text.contains("my-phone") && !text.contains(&secret),
         "{text}"
     );
     let (is_error, text) = mcp.call_tool(

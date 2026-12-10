@@ -773,6 +773,8 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_decisions",
     // Secret requests (L120): names, reasons and status, never values.
     "pons_secret_requests",
+    // MCP connections (L127): names, URLs and access, never tokens.
+    "pons_mcp_connection_list",
     "pons_tasks",
     "pons_task_status",
     // Red trunk (#166). A check may raise an alert, which only tells people.
@@ -900,6 +902,9 @@ pub const OWNER_ONLY: &[&str] = &[
     "pons_secret_fill",
     "pons_secret_decline",
     "pons_secret_delete",
+    // Which repos' chats and agents may use an MCP connection (L127).
+    "pons_mcp_connection_grant",
+    "pons_mcp_connection_revoke",
     // The owner's PATH and shell profile.
     "pons_cli_install",
     "pons_cli_uninstall",
@@ -914,6 +919,9 @@ pub const ASK_OWNER: &[&str] = &[
     "pons_secret_remove",
     "pons_secret_revoke",
     "pons_secret_import_env",
+    // An MCP connection may point a secret at a server (L127).
+    "pons_mcp_connection_add",
+    "pons_mcp_connection_remove",
     "pons_account_add",
     "pons_account_import_gh",
     "pons_account_login_start",
@@ -1041,6 +1049,9 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
         "pons_disk_guard_set" => {
             "the owner sets the disk guard's thresholds and decides whether agents start when space is low"
         }
+        "pons_mcp_connection_grant" | "pons_mcp_connection_revoke" => {
+            "the owner decides which repos may use an MCP connection; ask them to grant it (Settings, or `pons mcp-connection grant` in their terminal)"
+        }
         "pons_cli_install" | "pons_cli_uninstall" => {
             "it changes the owner's PATH and shell profile. Ask the person to use Settings › Command line tools in the Pons app, or `pons cli install` in a terminal"
         }
@@ -1140,9 +1151,10 @@ pub const EXIT_WRAP_UP_TOOLS: &[&str] = &["pons_issue_comment", "pons_issue_clos
 
 /// Claude Code deny rules for Pons's own state under `~/.pons` that no run
 /// may edit with its file tools, whatever the approval mode (#144): the
-/// agent settings (the default approval mode), remote permissions and the
-/// chats (approvals, the chosen mode). Lanes may live under `~/.pons` too,
-/// so this names files rather than the whole directory.
+/// agent settings (the default approval mode), remote permissions, the
+/// chats (approvals, the chosen mode), and the MCP connections (L127):
+/// which repos may use each. Lanes may live under `~/.pons` too, so this names files rather
+/// than the whole directory.
 ///
 /// An error where such rules aren't known to work ([`claude_rule`]): the run
 /// must not start without them.
@@ -1156,6 +1168,7 @@ pub fn pons_state_denies() -> Result<Vec<String>, String> {
         rule(&home.join("agents.toml"))?,
         rule(&home.join("permissions.toml"))?,
         format!("{}/**", rule(&home.join("chat"))?),
+        rule(&home.join("mcp-connections.toml"))?,
     ];
     Ok(EDIT_TOOLS
         .iter()
@@ -1206,6 +1219,15 @@ pub fn decide(
         return Decision::Ask;
     }
     if let Some(pons) = tool.strip_prefix("mcp__pons__") {
+        // An MCP connection's tool (L127): Pons can't tell what it does, so
+        // a person says unless they always allowed it.
+        if crate::mcp_connections::split_tool(pons).is_some() {
+            return if always.iter().any(|a| a == tool) {
+                Decision::Allow
+            } else {
+                Decision::Ask
+            };
+        }
         let chat = matches!(requester, Requester::Chat { .. });
         // The general chat's tools (L112): its own, never a repo chat's or
         // an agent's. It messages a watched repo's chat without asking;
@@ -1796,6 +1818,15 @@ fn door_decision(
     mode: pons_core::agent_settings::ApprovalMode,
     decision: Decision,
 ) -> Decision {
+    // An MCP connection's tool (L127) acts on its server, not on a repo or
+    // a path the run names: the approval mode decides.
+    if crate::mcp_connections::split_tool(pons).is_some() {
+        let full = mode == pons_core::agent_settings::ApprovalMode::Full;
+        return match decision {
+            Decision::Ask if full => Decision::Allow,
+            d => d,
+        };
+    }
     if DOOR_REFUSED.contains(&pons) {
         return Decision::Deny(format!(
             "{pons} isn't available to a run in the sandbox: Pons would make or change a repo outside it, \

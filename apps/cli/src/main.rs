@@ -509,6 +509,13 @@ enum Command {
     /// prints a value; use `pons secret run -- <cmd>`.
     #[command(subcommand)]
     Secret(SecretCommand),
+    /// MCP connections: remote (HTTP) MCP servers for the chats and agents
+    /// of the repos you choose. Names, URLs and access live in
+    /// ~/.pons/mcp-connections.toml; tokens stay in the OS keychain (a Pons
+    /// secret for now, OAuth sign-in later) and only ponsd uses them: chats
+    /// and agents call the tools through Pons. Granting a repo is yours alone.
+    #[command(subcommand)]
+    McpConnection(McpConnectionCommand),
     /// Git accounts, one per repo: who commits, pushes, fetches and opens
     /// pull requests. Non-secret fields in ~/.pons/accounts.toml, tokens in
     /// the OS keychain; nothing prints a token, and nothing touches your
@@ -2194,6 +2201,48 @@ enum SecretCommand {
 }
 
 #[derive(Subcommand)]
+enum McpConnectionCommand {
+    /// List connections: name, URL, how they sign in, which repos may use
+    /// them and whether they're ready. Never tokens.
+    List,
+    /// Add a remote MCP server. No repo may use it until you grant one.
+    Add {
+        /// Its name: lowercase letters, digits and '-'. Sessions see its
+        /// tools through Pons's own server as `<name>__<tool>`.
+        name: String,
+        /// The server's https:// address.
+        url: String,
+        /// How it signs in: secret:<NAME> (a bearer token kept as the Pons
+        /// secret NAME) or oauth (sign-in in the browser; coming later).
+        #[arg(long)]
+        auth: String,
+        /// Only http (Streamable HTTP) for now.
+        #[arg(long)]
+        transport: Option<String>,
+    },
+    /// Remove a connection. Its tools stop working at once.
+    Rm { name: String },
+    /// Let a repo's chats and agents use a connection (default: the repo
+    /// you're in). People only.
+    Grant {
+        name: String,
+        #[arg(long, value_name = "PATH", conflicts_with = "all")]
+        repo: Option<PathBuf>,
+        /// Every repo's chats and agents.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Take a repo's access away (default: the repo you're in). People only.
+    Revoke {
+        name: String,
+        #[arg(long, value_name = "PATH", conflicts_with = "all")]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum AssetsCommand {
     /// The inventory (same as plain `pons assets`).
     List,
@@ -3766,6 +3815,7 @@ async fn run(cli: Cli) -> Result<()> {
             | SecretCommand::Delete { .. } => secret_requests(&cwd, &out, cmd).await,
             cmd => run_secret(&cwd, &out, cmd),
         },
+        Command::McpConnection(cmd) => run_mcp_connection(&cwd, &out, cmd),
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
         Command::GithubApp(cmd) => run_github_app(&cwd, &out, cmd).await,
         Command::Mcp { door: None } => mcp::serve(cwd).await,
@@ -4918,6 +4968,84 @@ fn render_secret(s: &pons_core::broker::SecretMeta) -> String {
         line.push_str(&format!("\n{:<24} in: {}", "", s.repos.join(", ")));
     }
     line
+}
+
+fn render_mcp_connection(c: &pons_api::mcp_connections::ConnectionInfo) -> String {
+    let conn = &c.connection;
+    let here = match c.in_scope {
+        Some(true) => ", allowed here",
+        Some(false) => ", not allowed here",
+        None => "",
+    };
+    format!(
+        "{:<20} {} ({}, {}{here})\n{:<20} access: {}",
+        conn.name,
+        conn.url,
+        conn.auth,
+        c.status,
+        "",
+        conn.access_label()
+    )
+}
+
+fn run_mcp_connection(cwd: &Path, out: &Output, cmd: McpConnectionCommand) -> Result<()> {
+    use pons_api::mcp_connections as conns;
+    let actor = std::env::var("PONS_ACTOR")
+        .ok()
+        .filter(|a| !a.trim().is_empty());
+    match cmd {
+        McpConnectionCommand::List => {
+            let list = conns::connection_list(cwd).map_err(|e| anyhow!(e))?;
+            out.print(&list, || {
+                if list.is_empty() {
+                    return "No MCP connections. Add one with `pons mcp-connection add NAME URL --auth secret:NAME`.".to_owned();
+                }
+                list.iter()
+                    .map(render_mcp_connection)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        McpConnectionCommand::Add {
+            name,
+            url,
+            auth,
+            transport,
+        } => {
+            let added = conns::connection_add(&name, &url, transport.as_deref(), &auth)
+                .map_err(|e| anyhow!(e))?;
+            out.print(&added, || {
+                format!(
+                    "Added {} ({}, {})\n  let a repo use it: pons mcp-connection grant {} --repo <path>",
+                    added.connection.name, added.connection.url, added.status, added.connection.name
+                )
+            })
+        }
+        McpConnectionCommand::Rm { name } => {
+            let removed = conns::connection_remove(&name).map_err(|e| anyhow!(e))?;
+            out.print(&serde_json::json!({ "removed": removed }), || {
+                if removed {
+                    format!("Removed {name}")
+                } else {
+                    format!("No MCP connection named {name}")
+                }
+            })
+        }
+        McpConnectionCommand::Grant { name, repo, all } => {
+            let conn = conns::connection_grant(cwd, &name, repo.as_deref(), all, actor.as_deref())
+                .map_err(|e| anyhow!(e))?;
+            out.print(&conn, || {
+                format!("{} may be used by: {}", conn.name, conn.access_label())
+            })
+        }
+        McpConnectionCommand::Revoke { name, repo, all } => {
+            let conn = conns::connection_revoke(cwd, &name, repo.as_deref(), all, actor.as_deref())
+                .map_err(|e| anyhow!(e))?;
+            out.print(&conn, || {
+                format!("{} may be used by: {}", conn.name, conn.access_label())
+            })
+        }
+    }
 }
 
 fn run_secret(cwd: &Path, out: &Output, cmd: SecretCommand) -> Result<()> {
@@ -8904,6 +9032,11 @@ mod tests {
             ("secret fill", "pons_secret_fill"),
             ("secret decline", "pons_secret_decline"),
             ("secret delete", "pons_secret_delete"),
+            ("mcp-connection list", "pons_mcp_connection_list"),
+            ("mcp-connection add", "pons_mcp_connection_add"),
+            ("mcp-connection rm", "pons_mcp_connection_remove"),
+            ("mcp-connection grant", "pons_mcp_connection_grant"),
+            ("mcp-connection revoke", "pons_mcp_connection_revoke"),
             ("cli status", "pons_cli_status"),
             ("cli install", "pons_cli_install"),
             ("cli uninstall", "pons_cli_uninstall"),

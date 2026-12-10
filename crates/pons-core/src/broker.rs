@@ -363,6 +363,14 @@ pub fn select_in_scope(repo: Option<&Path>) -> Result<Vec<SecretMeta>, String> {
     Ok(list()?.into_iter().filter(|s| s.in_scope(repo)).collect())
 }
 
+/// The value of secret `name`, for a bearer token `ponsd` sends on the
+/// owner's behalf: an MCP connection's `Authorization` header (see
+/// [`crate::mcp_connections::authorization`]). It stays in this crate; no
+/// chat or agent process ever gets it.
+pub(crate) fn fetch_for_header(name: &str) -> Result<Option<String>, String> {
+    Backend::from_env()?.fetch(name)
+}
+
 /// A secret Pons injected, with its value.
 #[derive(Clone)]
 pub struct Injected {

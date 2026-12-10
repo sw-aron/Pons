@@ -34,6 +34,7 @@ pub mod lane_clean;
 pub use lane_clean::{CleanupKept, LaneCleanReport, LaneCleanResult, LaneCleanupSettings};
 pub use storage::{LaneSizes, LaneStorage, Size, StorageReport};
 pub mod machines;
+pub mod mcp_connections;
 mod new_repo;
 mod notify;
 pub mod paired_devices;
@@ -801,6 +802,20 @@ pub enum Request {
     /// `chat_status` request. Like [`Request::GeneralMachines`], ponsd's
     /// socket only.
     GeneralRemote { repo: String, request: Value },
+    /// The tools of the MCP connections the repo's chats and agents may use
+    /// (L127), named `<connection>__<tool>`, for a run's `pons` server to
+    /// list ([`mcp_connections::ConnectionTools`]). Only ponsd answers it,
+    /// on its socket: it alone holds the connections' tokens.
+    McpConnectionTools,
+    /// Call an MCP connection's tool (`<connection>__<tool>`) for one of the
+    /// repo's chats or agents (L127): ponsd checks the grant and calls the
+    /// server with the token itself, and the server's `tools/call` result
+    /// comes back. ponsd's socket only, like [`Request::McpConnectionTools`].
+    McpConnectionCall {
+        tool: String,
+        #[serde(default)]
+        arguments: Value,
+    },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -859,6 +874,15 @@ impl Request {
                 | Request::GeneralSend { .. }
                 | Request::GeneralMachines
                 | Request::GeneralRemote { .. }
+        )
+    }
+
+    /// Whether this goes to an MCP connection's server (L127), which only
+    /// ponsd does, for its socket.
+    pub fn is_mcp_connection(&self) -> bool {
+        matches!(
+            self,
+            Request::McpConnectionTools | Request::McpConnectionCall { .. }
         )
     }
 
@@ -1547,6 +1571,10 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
     let err = |e: pons_engine::Error| e.to_string();
     match request {
         Request::Ping => json(ping_info()),
+        // ponsd's socket takes these first; anywhere else no token is read.
+        Request::McpConnectionTools | Request::McpConnectionCall { .. } => {
+            Err(mcp_connections::NEEDS_PONSD.into())
+        }
         Request::Version => json(version_info()),
         request @ (Request::ChatSend { .. }
         | Request::ChatLog { .. }
@@ -2702,6 +2730,10 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
                 Request::Ping => return Ok(ping_info()),
                 Request::Version => return Ok(version_info()),
                 Request::Init { lanes_dir } => return init(&repo, lanes_dir).await,
+                // Only ponsd holds MCP connections' tokens (L127).
+                ref r if r.is_mcp_connection() => {
+                    return Err(mcp_connections::NEEDS_PONSD.into());
+                }
                 _ => {}
             }
             if let Some(root) = general_chat_root(&repo, &request)? {

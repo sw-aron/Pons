@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use pons_api::chat::approvals::{self, RunVars};
 use pons_api::machines::elsewhere;
+use pons_api::mcp_connections as connections;
 use pons_api::{Request, dispatch};
 use pons_core::Actor;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -1083,6 +1084,36 @@ pub struct SecretRevokeArgs {
     pub name: String,
     /// The grant to remove, as listed by pons_secret_list.
     pub selector: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpConnectionAddArgs {
+    /// Its name: lowercase letters, digits and '-'. Chats and agents see its tools as <name>__<tool> on Pons's own server.
+    pub name: String,
+    /// The server's https:// address.
+    pub url: String,
+    /// secret:<NAME> (a bearer token kept as the Pons secret NAME) or oauth (browser sign-in; coming later).
+    pub auth: String,
+    /// Only "http" (Streamable HTTP) for now.
+    pub transport: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpConnectionNameArg {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpConnectionAccessArgs {
+    pub name: String,
+    /// Path inside the repo whose chats and agents it's about. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+    /// Every repo instead of one.
+    #[serde(default)]
+    pub all: bool,
+    /// Access is a person's decision: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2882,6 +2913,94 @@ server's $PONS_ACTOR is an agent."
         Self::reply(pons_api::secret_grant(
             &args.name,
             &args.selector,
+            actor.as_deref(),
+        ))
+    }
+
+    #[tool(
+        description = "List MCP connections (remote HTTP MCP servers for chats and agents): name, URL, transport, auth \
+(secret:<NAME> or oauth), which repos may use it, whether the repo may, and status (ready, missing_secret, signed_out). \
+Never returns tokens."
+    )]
+    async fn pons_mcp_connection_list(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::mcp_connections::connection_list(
+            &self.repo(args.repo),
+        ))
+    }
+
+    #[tool(
+        description = "Add an MCP connection: a remote MCP server (https URL) that signs in with a bearer token kept as a \
+Pons secret (auth=secret:<NAME>) or OAuth (auth=oauth; sign-in comes later). No repo may use it until the owner grants one."
+    )]
+    async fn pons_mcp_connection_add(
+        &self,
+        Parameters(args): Parameters<McpConnectionAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::mcp_connections::connection_add(
+            &args.name,
+            &args.url,
+            args.transport.as_deref(),
+            &args.auth,
+        ))
+    }
+
+    #[tool(description = "Remove an MCP connection. Its tools stop working at once.")]
+    async fn pons_mcp_connection_remove(
+        &self,
+        Parameters(args): Parameters<McpConnectionNameArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            pons_api::mcp_connections::connection_remove(&args.name)
+                .map(|removed| serde_json::json!({ "removed": removed })),
+        )
+    }
+
+    #[tool(
+        description = "Let a repo's (or with all=true every repo's) chats and agents use an MCP connection. The owner's \
+decision: needs confirm_human=true (set only on a human's click) and is refused for chats and agents."
+    )]
+    async fn pons_mcp_connection_grant(
+        &self,
+        Parameters(args): Parameters<McpConnectionAccessArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !args.confirm_human {
+            return Self::reply::<()>(Err(
+                "pons_mcp_connection_grant widens what chats and agents reach; it needs confirm_human=true, set only on a human's click".into(),
+            ));
+        }
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        let cwd = self.repo(args.repo);
+        Self::reply(pons_api::mcp_connections::connection_grant(
+            &cwd,
+            &args.name,
+            None,
+            args.all,
+            actor.as_deref(),
+        ))
+    }
+
+    #[tool(
+        description = "Take a repo's (or with all=true every repo's) access to an MCP connection away; its tools \
+stop working there at once. The owner's decision: refused for chats and agents."
+    )]
+    async fn pons_mcp_connection_revoke(
+        &self,
+        Parameters(args): Parameters<McpConnectionAccessArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        let cwd = self.repo(args.repo);
+        Self::reply(pons_api::mcp_connections::connection_revoke(
+            &cwd,
+            &args.name,
+            None,
+            args.all,
             actor.as_deref(),
         ))
     }
@@ -5609,6 +5728,44 @@ and what the agent runs on each cost (runs: tokens, USD, time)."
     }
 }
 
+impl PonsMcp {
+    /// The tools of the MCP connections this server's run may use (L127),
+    /// from ponsd: `<connection>__<tool>`. None outside a Pons run, or
+    /// when they can't be listed (said on stderr, never a token).
+    async fn connection_tools(&self) -> Vec<rmcp::model::Tool> {
+        let listed = match connections::run_tools(&self.default_repo).await {
+            Ok(listed) => listed,
+            Err(why) => {
+                eprintln!("pons mcp: MCP connections' tools aren't listed: {why}");
+                return Vec::new();
+            }
+        };
+        for e in &listed.errors {
+            eprintln!("pons mcp: MCP connection {}: {}", e.connection, e.error);
+        }
+        listed
+            .tools
+            .into_iter()
+            .filter_map(|tool| serde_json::from_value(tool).ok())
+            .collect()
+    }
+
+    /// Call an MCP connection's tool through ponsd, which holds its token,
+    /// and pass the server's answer on as it is.
+    async fn call_connection_tool(
+        &self,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> CallToolResult {
+        match connections::run_call(&self.default_repo, tool, arguments).await {
+            Ok(result) => serde_json::from_value(result.clone()).unwrap_or_else(|_| {
+                CallToolResult::success(vec![ContentBlock::text(result.to_string())])
+            }),
+            Err(why) => CallToolResult::error(vec![ContentBlock::text(why)]),
+        }
+    }
+}
+
 #[tool_handler(router = self.tool_router, instructions = "Pons is source control for agents. Work in a lane, not the main checkout: \
 create one with pons_lane_new (give a clear intent), edit files in the lane directory it returns, \
 check progress with pons_status, review it with pons_review, run checks with pons_test, then pons_land \
@@ -5621,6 +5778,28 @@ with <<<<<<< ======= >>>>>>> in the lane and land again. Pass your identity as a
 Issues (synced with GitHub by pons_issue_sync) say what to work on: pick one from pons_issue_list and start with \
 pons_lane_new issue=<key> (its title becomes the intent); landing comments on and closes it.")]
 impl ServerHandler for PonsMcp {
+    /// Pons's tools, and the tools of the MCP connections the run's repo may
+    /// use (L127). Not to be cached: a grant or revoke changes them.
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        let hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        let mut tools = self.tool_router.list_all();
+        tools.extend(self.connection_tools().await);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: hints.then_some(0),
+            cache_scope: hints.then_some(rmcp::model::CacheScope::Private),
+        })
+    }
+
     /// Every tool call: in a run, what it does is the run's (it can't sign
     /// as a person), the owner's tools are refused and some others ask the
     /// owner first. Behind a run's door, the run's policy and approval mode
@@ -5630,7 +5809,10 @@ impl ServerHandler for PonsMcp {
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        // An MCP connection's tool (L127): its arguments are the server's.
+        let connection_tool = connections::split_tool(&request.name).is_some();
         if approvals::in_run()
+            && !connection_tool
             && let Some(args) = request.arguments.as_mut()
         {
             approvals::own_actor(args);
@@ -5646,6 +5828,9 @@ impl ServerHandler for PonsMcp {
             && let Err(why) = approvals::door_check(&self.default_repo, tool, &input).await
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+        }
+        if connection_tool {
+            return Ok(self.call_connection_tool(tool, input).await.into());
         }
         if let Err(why) = approvals::ask_owner_first(&self.default_repo, tool, &input).await {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());

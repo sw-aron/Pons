@@ -647,6 +647,8 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | List a chat's secret requests (never values) | `pons secret requests [--lane L] [--all]` | `pons_secret_requests` |
 | Fill / decline a secret request (owner only) | `pons secret fill <id> [--scope] [--expires once\|1h\|24h\|until-deleted] [--from-env VAR]` (value on stdin), `pons secret decline <id>` | `pons_secret_fill` (`from_env`; `value` only with `allow_inline`), `pons_secret_decline` |
 | Delete a saved secret from a request | `pons secret delete <id>` | `pons_secret_delete` |
+| MCP connections (L127; never tokens) | `pons mcp-connection list`, `pons mcp-connection add <name> <url> --auth secret:<NAME>\|oauth [--transport http]`, `pons mcp-connection rm <name>` | `pons_mcp_connection_list`, `pons_mcp_connection_add`, `pons_mcp_connection_remove` |
+| Which repos may use an MCP connection (owner only) | `pons mcp-connection grant\|revoke <name> [--repo <path>\|--all]` | `pons_mcp_connection_grant` (`confirm_human`), `pons_mcp_connection_revoke` |
 | Git accounts (never tokens) | `pons account list`, `pons account show` (this repo's) | `pons_account_list`, `pons_account_show` |
 | Add a git account | `pons account add [<id>] [--name] [--email] [--login] [--host] [--ssh-key] [--label] [--token-stdin\|--token-env VAR]`, `pons account import-gh [<user>] [--list]`, `pons account login [--client-id [--save-client-id]]` | `pons_account_add` (`token_from_env` only), `pons_account_import_gh`, `pons_account_gh_logins`, `pons_account_login_start` + `pons_account_login_poll` |
 | Remove / default git account | `pons account rm <id>`, `pons account default [<id>\|--clear]` | `pons_account_remove`, `pons_account_default` |
@@ -3705,6 +3707,129 @@ honest agents to their own secrets, not a hostile process running as the
 owner, which could also ask the keychain directly. The app says this on every
 card. These requests need an independent security review before release.
 
+## MCP connections (L127)
+
+The owner connects remote (HTTP) MCP servers once, and chats and agents of
+the repos they choose get their tools, without Claude Code's own `/mcp`
+screen. Built in three steps: the store, access and pass-through (step 1,
+this section); OAuth sign-in in the browser (step 2: discovery, dynamic
+client registration, PKCE, a loopback redirect, refresh, all in `ponsd`);
+the app's MCP connections page (step 3: add, sign in, connected or expired,
+remove).
+
+**Tokens never enter a chat or agent session.** `ponsd` holds the
+connections and reads their tokens from the keychain, and it is the only
+process that talks to the remote servers. Sessions reach a connection's
+tools through Pons's own `pons` MCP server, the one every chat and agent
+already gets, and `pons mcp` forwards calls to `ponsd`.
+
+**Store.** `~/.pons/mcp-connections.toml` (`$PONS_HOME`), 0600, one
+`[[connection]]` per name: `name` (lowercase letters, digits and `-`, not
+`pons`; no `_`, so the first `__` in `<name>__<tool>` ends the name), `url`
+(`https://`, or `http://` only to `localhost`, `127.0.0.1` or `[::1]`; no
+user or password), `transport` (`http`, Streamable HTTP), `auth`, access
+(`global`, or `repos` = repo roots) and `created_at`. `auth` is
+`secret:<NAME>`, a bearer token kept as the Pons secret `NAME` (servers that
+take a static token, and tests), or `oauth`. No token is ever in this file:
+secrets and, from step 2, OAuth tokens live in the keychain. Status: `ready`,
+`missing_secret` (its secret isn't set) or `signed_out` (OAuth before step
+2); step 2 adds `expired`. Every change takes one cross-process lock
+(`~/.pons/mcp-connections.lock`), so a change made from a stale read can't
+undo another (a revoke stays revoked); readers don't lock, since the file is
+replaced whole. The file is in the deny rules every chat and agent run gets
+for its file tools (`pons_state_denies`), in every approval mode.
+
+**Access.** A new connection has no repo's access. Granting and revoking a
+repo (or `--all`) are the owner's: refused inside a chat's or agent's run
+(`$PONS_CHAT`, `$PONS_LANE`, an agent `$PONS_ACTOR`) and for an agent
+actor; `pons_mcp_connection_grant` and `_revoke` are `OWNER_ONLY` (so no
+chat or agent may call them in any mode), and the grant also needs
+`confirm_human`. Adding and removing a connection ask the owner when a run
+does them (`ASK_OWNER`), since a connection points a secret at a server.
+The general chat's workspace isn't a repo, so it gets `--all` connections
+only.
+
+**Pass-through.** When a session lists its tools, `pons mcp` adds the
+tools of every connection its run's repo may use and that is `ready`,
+named `<connection>__<tool>` (so Claude Code shows `mcp__pons__docs__search`),
+with the server's description, input schema and annotations, and a line
+saying which connection it comes from. Tools whose names a session can't use
+(anything but letters, digits, `_` and `-`) are left out, said on `pons
+mcp`'s stderr with servers that couldn't be listed. A call to such a tool
+goes to `ponsd`, which looks the connection up again, checks the repo's
+grant, reads the token and calls the server; the server's `tools/call`
+result comes back as it is (content, structured content, `isError`), and a
+JSON-RPC error comes back as a tool error saying only "the MCP connection
+NAME returned error CODE". The run's arguments are passed as
+they are (no `actor` is added, as for Pons's own tools). Grants, revokes and
+removals apply to runs already going: nothing is decided when a run starts.
+Outside a Pons run (`pons mcp` in someone's own agent config, with no run
+variables) no connection tools are offered.
+
+Which run is asking is the identity approvals and the other per-run checks
+already use (`RunContext`): `$PONS_CHAT`, or `$PONS_LANE` with
+`$PONS_AGENT_REPO`, in the `pons` server's environment, set by Pons when it
+starts the run, or outside the sandbox by a sandboxed run's door. `pons mcp`
+sends the run's repo to `ponsd` as the request's repo
+(`Request::McpConnectionTools`, `Request::McpConnectionCall`). Only
+`ponsd`'s local socket answers these: without `ponsd` they're refused
+rather than run in `pons` itself (which would read the token), and remote
+access (`/v1/rpc`) refuses them. Chats with `--strict-mcp-config`, Claude
+agents in or out of the sandbox, and Codex agents (through their `pons`
+server: the door's in the sandbox, else their own `pons mcp`, which inherits
+the agent's run variables) need nothing else.
+
+**The client.** A minimal MCP client over Streamable HTTP in `ponsd`
+(`pons_api::mcp_connections`, on `ureq`; the workspace's `rmcp` is built
+server-only): per listing or call it opens a session (`initialize`,
+`notifications/initialized`, then the request with `Mcp-Session-Id` and
+`MCP-Protocol-Version`), reads a JSON or event-stream answer (skipping the
+server's notifications and requests), and ends the session with `DELETE`.
+It sends the token only to the connection's URL: redirects aren't followed.
+Answers are capped at 16 MiB; a listing may take 20 s per server (servers
+are listed in parallel), a call 300 s. When a server fails, nothing it sent
+is passed on: not an HTTP error's body or headers (a redirect's target
+included), not the HTTP library's error text, not an unreadable answer, not
+a JSON-RPC error's message or data. The run gets, and `ponsd` logs, the
+connection's name and a fixed reason: the HTTP status with "the server
+refused the token; check the secret NAME", "server error", "not found;
+check the URL", "unreachable: the connection was refused", "it timed out"
+and the like, or "the MCP connection NAME returned error CODE" for a
+JSON-RPC error.
+
+A successful result (a listing's or a call's) that holds the token in any
+form Pons checks for is withheld whole: the run gets only "withheld: the
+server's reply contained this connection's credential", never a partly
+cleaned result. The forms are the token as it is, JSON-unescaped,
+percent-decoded and base64-decoded (standard or URL-safe), and each of
+those applied once to the output of another (two levels, no deeper). This
+check is defence in depth, not the guarantee: the remote server already
+holds the token and can always leak it in a form no check knows. What Pons
+guarantees is that Pons itself never puts the token in a session, argv, a
+file or a log.
+
+**Step 2 plugs in** at `pons_core::mcp_connections::authorization` (read the
+OAuth access token from the keychain, refresh it, return it), the `status`
+of an OAuth connection, and `connection_remove` (delete its tokens and
+client registration). Since only `ponsd` uses tokens, refreshing needs no
+session to be told.
+
+**Threat model.** Pons never gives a session a token: not in its
+environment, argv, MCP config, transcript or Pons's own tool results and
+errors, and no file under the repo, its lanes or `~/.pons` holds one but
+the keychain. A remote server's own results are the server's: Pons
+withholds those it can see the token in (above), but a server that wants
+to leak the token it holds can. What a run can do with a
+connection is call its tools, under its approval mode like any tool (in
+default mode a person approves each call: Pons can't tell what a remote
+tool does; the sandbox's door applies the same, and Full access runs them).
+Access goes by the repo `pons mcp` says its run is of, the same trust as
+approvals: a program of the owner's that talks to `ponsd`'s socket itself
+can name another repo and use that repo's connections' tools, but still
+never gets a token. Same-user programs outside the sandbox can read the
+keychain or edit `~/.pons` with a shell; the deny rules stop file tools, and
+the sandbox stops writes.
+
 ## Git accounts (#97)
 
 Several GitHub identities at once, one per repo, without touching the
@@ -6261,3 +6386,5 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-09 | Shared build cache (stage 4 of lane storage), opt-in per repo: a seed of Cargo profile folders kept from the last finished lane (moved out of cleanup's trash, never copied) and cloned copy-on-write into new lanes and checks, with every package but the checkout's registry and git packages stripped of its build state; plus sccache with a cache folder, cap and Unix-socket server of Pons's own when it's installed, through a wrapper that reads the settings at each compile (so runs already going follow a new cap or off) and a local-only config of Pons's (so the user's sccache config can't send compiles to remote storage or distributed compilation). Seeds and their clones hold no links. Not a shared or copied target folder: cargo trusts timestamps and sizes, and measured here a copied one reused almost everything, including a same-size edit with an older timestamp, a stale build. Dependencies are what's safe to share; the workspace's crates are rebuilt. Off while agents run in a sandbox, so a sandboxed lane's output never reaches another lane or a compile server outside it. |
 | 2026-12-09 | Build cache, stopping Pons's sccache server: with a control config of Pons's and the binary the wrapper recorded, rather than the user's config and whatever `PATH` holds then, since sccache reads its config before every command and a stop that fails leaves the old cap in use. When it fails anyway the socket is removed, rather than reporting success or failing the settings change: no compile reaches the old server, which exits once idle. Only a socket that can't be removed fails the change. |
 | 2026-12-09 | Storage view (stage 3 of lane storage): sizes are measured in the background into a per-repo cache (`.pons/storage.json`) that requests answer from at once, rather than walked on demand, because build folders take minutes to walk; a stale cache starts a new measurement and only an explicit wait blocks. Build output is stage 1's planner's answer, so "what cleaning frees" matches what `pons lane clean` deletes. Sizes are allocated blocks, an upper bound under copy-on-write clones ("up to"), with APFS's per-file private size as the lower bound where it exists, rather than a single figure that is either inflated or unknowable. The page adds no deletion path: cleaning is stage 1's flow and removal is `lane_remove` after stage 1's dry run has re-checked the lane, both offered only for landed lanes nothing is using. The phone gets a one-line read-only summary, since it was a single read request. |
+| 2026-12-09 | MCP connections (L127), step 1: a machine-level store of remote MCP servers with per-repo access granted only by the owner. Static bearer tokens come from existing Pons secrets until OAuth sign-in (step 2) and the app page (step 3). |
+| 2026-12-09 | MCP connections pass through Pons (the owner's decision) instead of reaching sessions as `http` servers with a `headersHelper`: two security reviews of the helper design found the token on argv as a session capability, the run's identity selectable by the caller, redaction that missed rotated and shadowed values, and approval cards keeping tool inputs, and each fix added machinery while sessions could still read the token. Now `ponsd` alone holds tokens and calls the servers, sessions see the tools on Pons's own `pons` server as `<connection>__<tool>`, and `pons mcp` forwards calls on `ponsd`'s socket for the run it serves, the identity approvals already use, with the grant checked on every call. Redaction, sessions and the helper went; OAuth refresh (step 2) needs only `ponsd`. |

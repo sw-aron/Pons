@@ -374,6 +374,14 @@ fn the_wrapper_says_who_it_is() {
             json!({ "name": "KEY", "selector": "all-agents", "confirm_human": true }),
         ),
         (
+            "pons_mcp_connection_grant",
+            json!({ "name": "docs", "all": true, "confirm_human": true }),
+        ),
+        (
+            "pons_mcp_connection_revoke",
+            json!({ "name": "docs", "all": true }),
+        ),
+        (
             "pons_exit_queue",
             json!({ "lane": "mine", "confirm_human": true }),
         ),
