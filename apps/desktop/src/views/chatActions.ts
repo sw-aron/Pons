@@ -122,6 +122,8 @@ function describe(repo: string, rawName: string, input: unknown, result: string 
     case "pons_lane_describe": return a("Renamed the intent of", undefined, laneLink());
     case "pons_lane_scope": return a("Set the scope of", undefined, laneLink());
     case "pons_lane_clone": return a("Changed lane cloning");
+    case "pons_lane_clean": return a(inp.dry_run ? "Checked build output of" : "Cleaned build output of", str(inp.lane) ?? "finished lanes");
+    case "pons_lane_cleanup": return a("Changed build output cleanup");
     case "pons_land": {
       const lane = str(inp.lane);
       const landed = !isError && (out ? !("land" in o) || o.land !== null : true);

@@ -551,6 +551,8 @@ impl PonsRepo {
         }
         t.mark("git index stats");
         ignore_jj_dir(&path)?;
+        // Best effort: agents are told to keep private notes here.
+        let _ = crate::clean::ensure_private_dir(&path);
         let pointer = path.join(".jj").join(LANE_ROOT_POINTER);
         std::fs::write(&pointer, self.root.to_string_lossy().as_bytes())
             .map_err(io_err(format!("writing {}", pointer.display())))?;
@@ -585,8 +587,24 @@ impl PonsRepo {
     }
 
     pub(crate) async fn snapshot_path(&self, path: &Path) -> Result<SnapshotOutcome> {
+        self.snapshot_path_as(path, true).await
+    }
+
+    /// [`PonsRepo::snapshot_path`] for a caller that already holds the
+    /// lane's lock alone (a cleanup's last check), so it isn't taken again.
+    pub(crate) async fn snapshot_path_held(&self, path: &Path) -> Result<SnapshotOutcome> {
+        self.snapshot_path_as(path, false).await
+    }
+
+    async fn snapshot_path_as(&self, path: &Path, lock: bool) -> Result<SnapshotOutcome> {
         let mut t = crate::timing::Phases::new("snapshot");
         let mut ws = self.load_workspace(path)?;
+        // Recording new work changes a lane: never while a cleanup checks
+        // it and moves its build output out (see `lane_lock`).
+        let _hold = match ws.workspace_name() {
+            name if lock && name != WorkspaceName::DEFAULT => Some(self.hold_lane(name.as_str())?),
+            _ => None,
+        };
         let repo = ws
             .repo_loader()
             .load_at_head(None)
@@ -764,6 +782,7 @@ impl PonsRepo {
 
     /// [`PonsRepo::land`] with options (e.g. secret-scan waivers).
     pub async fn land_with(&self, name: &str, options: &LandOptions) -> Result<LandOutcome> {
+        let _hold = self.hold_lane(name)?;
         self.adopt().await?;
         let remote = self.syncs_with_remote();
         if remote {
@@ -884,6 +903,7 @@ impl PonsRepo {
                 .commit(format!("pons: rebase lane {name} (conflicted)"))
                 .await
                 .ctx("committing rebase")?;
+            crate::lane_lock::before_lane_write(&self.root, name);
             lane_ws
                 .check_out(repo.op_id().clone(), None, &commit)
                 .await
@@ -966,6 +986,7 @@ impl PonsRepo {
             .await
             .ctx("committing landing")
             .map_err(&landed_err)?;
+        crate::lane_lock::before_lane_write(&self.root, name);
         lane_ws
             .check_out(repo.op_id().clone(), None, &next)
             .await
@@ -1043,6 +1064,14 @@ impl PonsRepo {
     /// log but no longer visible.
     pub async fn lane_remove(&self, name: &str) -> Result<()> {
         let lane = self.require_lane(name)?;
+        let _hold = self.hold_lane(name)?;
+        let path = PathBuf::from(&lane.path);
+        let deletes = path.starts_with(self.lanes_dir()) && path.exists();
+        // The private folder outlives the lane. Before anything else, so a
+        // failure leaves the lane as it was.
+        if deletes {
+            self.archive_private_dir(name, &path)?;
+        }
         let repo = self.load_repo().await?;
         let ws_name = WorkspaceNameBuf::from(name);
         let mut tx = repo.start_transaction();
@@ -1068,15 +1097,16 @@ impl PonsRepo {
             .forget(&[&ws_name])
             .ctx("forgetting lane workspace")
             .map_err(&removed)?;
-        let path = PathBuf::from(&lane.path);
         // Best effort: a failure here only leaves stale git bookkeeping.
         let options = self.git_subprocess_options().map_err(&removed)?;
         let _ = git::unlink_worktree(repo.store(), options, &path);
-        if path.starts_with(self.lanes_dir()) && path.exists() {
+        if deletes {
             std::fs::remove_dir_all(&path)
                 .map_err(io_err(format!("deleting {}", path.display())))
                 .map_err(&removed)?;
+            crate::clean::empty_trash(&self.lanes_dir(), name);
         }
+        self.forget_lane_cleaned(name);
         self.meta.delete_lane(name).map_err(&meta_err)?;
         // Releases the lane's lock, if its scope was exclusive.
         self.meta.delete_lane_scope(name).map_err(&meta_err)?;
@@ -1090,6 +1120,7 @@ impl PonsRepo {
     /// current trunk tip, carrying its unlanded work along. Conflicts are
     /// written into the working copy to resolve in place.
     pub async fn sync(&self, lane: Option<&str>) -> Result<SyncOutcome> {
+        let _hold = lane.map(|name| self.hold_lane(name)).transpose()?;
         let adopted = self.adopt().await?;
         if lane.is_none()
             && let Some(pending) = adopted.pending
@@ -1153,6 +1184,9 @@ impl PonsRepo {
             .commit(format!("pons: sync {label}"))
             .await
             .ctx("committing sync")?;
+        if let Some(name) = lane {
+            crate::lane_lock::before_lane_write(&self.root, name);
+        }
         ws.check_out(repo.op_id().clone(), None, &rebased)
             .await
             .ctx("updating files")?;
@@ -1166,6 +1200,11 @@ impl PonsRepo {
             trunk_commit_id: trunk.id().hex(),
             union_merged,
         })
+    }
+
+    /// When each lane last landed (unix seconds), by lane name.
+    pub fn lane_landed_times(&self) -> Result<std::collections::HashMap<String, i64>> {
+        Ok(self.meta.last_landed_at()?)
     }
 
     /// Lanes as recorded, without touching their working copies.
@@ -1300,6 +1339,27 @@ impl PonsRepo {
         Ok((repo, commit, lane))
     }
 
+    /// Hold lane `name`'s lock, shared, while changing it: waits while a
+    /// cleanup checks it and moves its build output out (see `lane_lock`).
+    pub(crate) fn hold_lane(&self, name: &str) -> Result<crate::LaneHold> {
+        crate::lane_lock::hold_lane(&self.root, name)
+    }
+
+    /// Hold every lane's lock, shared, in name order: for a rewrite that
+    /// can move any lane (adopting git's changes, rebasing trunk onto the
+    /// remote), from its snapshots through its checkouts.
+    pub(crate) fn hold_all_lanes(&self) -> Result<Vec<crate::LaneHold>> {
+        let mut names: Vec<String> = self
+            .meta
+            .list_lanes()?
+            .into_iter()
+            .map(|l| l.name)
+            .collect();
+        names.sort();
+        names.dedup();
+        names.iter().map(|name| self.hold_lane(name)).collect()
+    }
+
     pub(crate) fn require_lane(&self, name: &str) -> Result<Lane> {
         self.meta
             .get_lane(name)?
@@ -1307,7 +1367,12 @@ impl PonsRepo {
     }
 
     fn base_ignores(&self) -> Result<Arc<GitIgnoreFile>> {
+        // A lane's private folder is never part of its change, even before
+        // its own `.gitignore` exists (an agent may create it by hand).
+        let private = format!("/{}/\n", crate::clean::LANE_PRIVATE_DIR);
         GitIgnoreFile::empty()
+            .chain(RepoPath::root(), Path::new(""), private.as_bytes())
+            .ctx("ignoring the private folder")?
             .chain_with_file(
                 RepoPath::root(),
                 self.root.join(".git").join("info").join("exclude"),
@@ -1321,7 +1386,7 @@ impl PonsRepo {
     /// filesystem can't clone; the caller then does a normal checkout.
     fn clone_main_checkout(&self, lane: &Path, t: &mut crate::timing::Phases) -> bool {
         let config = self.config();
-        let mut skip: Vec<&str> = vec![".git", ".jj", ".pons"];
+        let mut skip: Vec<&str> = vec![".git", ".jj", ".pons", crate::clean::LANE_PRIVATE_DIR];
         skip.extend(config.lane_clone_skip.iter().map(String::as_str));
         let lanes_dir = canonical(&self.lanes_dir());
         // Never clone a folder that contains the lanes themselves.

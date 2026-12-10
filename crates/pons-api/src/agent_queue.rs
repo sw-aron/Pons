@@ -178,6 +178,9 @@ fn update<T>(
 ) -> Result<T, String> {
     let dir = queues_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    // A queued agent keeps the lane's build output: a cleanup either sees
+    // it queued or has finished moving things out.
+    let _hold = crate::lane_clean::hold(Path::new(repo), lane)?;
     let key = agents::key(repo, lane);
     let lock = OpenOptions::new()
         .create(true)
@@ -314,6 +317,14 @@ pub async fn agent_start_queued(
     let current = agents::current_run(&root_s, lane);
     let idle = !current.as_ref().is_some_and(|r| r.running)
         && !crate::agent_chat::has_queued_messages(&root_s, lane);
+    // It would start now: refused below the disk guard's action line, like
+    // any new agent, and its warnings go on the run. (Queued behind a
+    // running one, it waits.)
+    let disk = if idle {
+        crate::disk_guard::before_agent_start(&root).await?
+    } else {
+        Vec::new()
+    };
     if idle && choice.delay_ms > 0 {
         // The "slow" soft cap, as for a direct start.
         tokio::time::sleep(std::time::Duration::from_millis(choice.delay_ms)).await;
@@ -336,7 +347,7 @@ pub async fn agent_start_queued(
     match started {
         Some(run) if run.queue_id.as_deref() == Some(item.id.as_str()) => Ok(AgentStartResult {
             queued: false,
-            run: Some(run),
+            run: Some(agents::with_warnings(run, disk)?),
             item: None,
             position: None,
             paused: None,

@@ -10,6 +10,12 @@
 
 mod bridge;
 mod checks;
+mod clean;
+pub use clean::{
+    CleanItem, CleanLeft, CleanPlan, LANE_PRIVATE_DIR, LaneCleanState, LaneRoot, TakeOut,
+    delete_taken as lane_clean_delete, empty_all_trash, empty_trash, ensure_private_dir,
+    plan as lane_clean_plan, recheck as lane_clean_recheck, take_out as lane_clean_take_out,
+};
 mod conflicts;
 mod cow;
 pub use cow::enabled as cow_enabled;
@@ -21,6 +27,8 @@ pub use github_checks::CheckRunsPosted;
 mod inspect;
 mod issues;
 mod lane_index;
+mod lane_lock;
+pub use lane_lock::{LaneHold, hold_lane, reserve_lane, set_lane_hold_wait, set_lane_write_probe};
 mod notes;
 mod publish;
 mod queue;
@@ -54,6 +62,6 @@ pub use repo::{
 };
 pub use save::{LanePush, wip_branch};
 pub use scope::{LaneRules, LaneVersion};
-pub use secrets::{ScanOutcome, SecretFinding};
+pub use secrets::{ScanOutcome, SecretFinding, glob_match};
 pub use undo::{Checkpoint, CheckpointList, UndoOutcome};
 pub use unland::UnlandOutcome;

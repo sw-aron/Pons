@@ -33,6 +33,7 @@ const LABEL: Record<NotifyKind, string> = {
   chat_approval: "Chat asks to allow something",
   trunk_red: "Trunk is red after a merge",
   lanes_overlap: "Lanes change the same lines",
+  disk_space: "Disk space is low",
 };
 
 /**

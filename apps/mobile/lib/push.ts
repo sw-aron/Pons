@@ -34,6 +34,7 @@ const CHANNELS: [string, string, Notifications.AndroidImportance][] = [
   ["queue_failed", "Landing queue failures", Notifications.AndroidImportance.DEFAULT],
   ["task_status", "Task status changes", Notifications.AndroidImportance.DEFAULT],
   ["lanes_overlap", "Lanes changing the same lines", Notifications.AndroidImportance.DEFAULT],
+  ["disk_space", "Disk space is low", Notifications.AndroidImportance.DEFAULT],
 ];
 
 let configured = false;

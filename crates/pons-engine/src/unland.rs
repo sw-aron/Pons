@@ -49,6 +49,7 @@ impl PonsRepo {
     /// remote already, or the lane has moved off it (synced elsewhere).
     pub async fn unland(&self, lane: &str, change_id: &str) -> Result<UnlandOutcome> {
         let record = self.require_lane(lane)?;
+        let _hold = self.hold_lane(lane)?;
         // An empty change id means the lane's most recent landing.
         let latest;
         let change_id = if change_id.trim().is_empty() {
@@ -187,6 +188,7 @@ impl PonsRepo {
             ))
             .await
             .ctx("committing rollback")?;
+        crate::lane_lock::before_lane_write(&self.root, lane);
         lane_ws
             .check_out(repo.op_id().clone(), None, &restored)
             .await

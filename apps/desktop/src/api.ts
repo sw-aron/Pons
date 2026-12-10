@@ -921,7 +921,57 @@ export type NotifyKind =
   | "chat_reply"
   | "chat_approval"
   | "trunk_red"
-  | "lanes_overlap";
+  | "lanes_overlap"
+  | "disk_space";
+
+/** `pons disk-guard`: free space on the volumes holding lanes and main
+ * checkouts (lane storage, stage 2). Sizes in bytes. */
+export type DiskLevel = "ok" | "warn" | "act";
+export interface DiskGuardVolume {
+  volume: string;
+  places: { path: string; kind: "lanes" | "repo_lanes" | "main_checkout"; repo?: string }[];
+  total: number;
+  free: number;
+  warn_below: number | null;
+  act_below: number | null;
+  level: DiskLevel;
+  /** What finished lanes' build output would free (null: not measured yet). */
+  reclaimable: number | null;
+  reclaimable_lanes: number;
+  /** In projects with automatic cleanup off. */
+  reclaimable_by_hand: number;
+  reclaimable_at?: number;
+}
+export interface DiskGuardCleanup {
+  at: number;
+  volume: string;
+  free_before: number;
+  free_after: number;
+  freed: number;
+  lanes: { repo: string; lane: string; bytes: number }[];
+  skipped?: { repo: string; lane: string; bytes: number; reason?: string }[];
+  enough: boolean;
+  message: string;
+}
+export interface DiskGuardReport {
+  settings: {
+    enabled: boolean;
+    warn_percent: number;
+    warn_gb: number;
+    act_percent: number;
+    act_gb: number;
+    starts_allowed_until?: number;
+  };
+  level: DiskLevel;
+  volumes: DiskGuardVolume[];
+  starts_refused: boolean;
+  starts_overridden: boolean;
+  message?: string;
+  last_cleanup?: DiskGuardCleanup;
+  cleanups?: DiskGuardCleanup[];
+  errors?: string[];
+  checked_at: number;
+}
 
 /** What a machine reported about itself (#134); its automatic labels come from this. */
 export interface DeviceInfo {
@@ -1379,6 +1429,45 @@ export interface ShellOutput {
 export interface DeploySettings {
   command: string | null;
 }
+/** One folder of build output in a lane (`lane_clean`). */
+export interface LaneCleanItem {
+  path: string;
+  bytes: number;
+}
+/** Something a rule named that stays, and why (a repository or private
+ * folder inside it, another file system, a failed move, a change since the
+ * plan). */
+export interface LaneCleanLeft {
+  path: string;
+  reason: string;
+}
+export interface LaneCleanResult {
+  lane: string;
+  path: string;
+  /** cleaned, would_clean (dry run), nothing, skipped (see reason). */
+  status: "cleaned" | "would_clean" | "nothing" | "skipped";
+  reason?: string;
+  items: LaneCleanItem[];
+  bytes: number;
+  /** Absent when nothing stayed. */
+  left?: LaneCleanLeft[];
+}
+export interface LaneCleanReport {
+  dry_run: boolean;
+  lanes: LaneCleanResult[];
+  bytes: number;
+}
+/** `lane_cleanup`: build output cleanup of finished lanes. */
+export interface LaneCleanupSettings {
+  auto: boolean;
+  paths: string[];
+  /** paths is the default list. */
+  default: boolean;
+  /** Where removed lanes' private folders are archived. */
+  archive: string;
+  /** What cleanup couldn't delete, and why (lane absent: leftover trash). */
+  kept?: { lane?: string; path: string; reason: string }[];
+}
 interface ChatEntryBase {
   seq: number;
   /** Unix milliseconds. */
@@ -1642,6 +1731,13 @@ function onMachineOf(repo: string | undefined): Record<string, unknown> {
 }
 
 export const api = {
+  /** MCP tool pons_disk_guard (this machine). */
+  diskGuard: (reclaimable = false) => call<DiskGuardReport>("disk_guard_status", { reclaimable }),
+  /** MCP tool pons_disk_guard_clean: clean finished lanes where space is low. */
+  diskGuardClean: () => call<DiskGuardReport>("disk_guard_clean"),
+  /** MCP tool pons_disk_guard_set (the owner's): here, the override. */
+  diskGuardOverride: (minutes: number | null) =>
+    call<DiskGuardReport>("disk_guard_override", { minutes }),
   notifyList: () => call<NotifyKindSetting[]>("notify_list"),
   notifySet: (kind: NotifyKind, enabled: boolean) => call<NotifyKindSetting[]>("notify_set", { kind, enabled }),
   notifyTest: (kind?: NotifyKind) => call<void>("notify_test", { kind: kind ?? null }),
@@ -1779,6 +1875,14 @@ export const api = {
   describe: (repo: string, lane: string, intent: string) =>
     request<LaneView>(repo, "lane_describe", { lane, intent }),
   laneRemove: (repo: string, lane: string) => request<unknown>(repo, "lane_remove", { lane }),
+  /** Delete build output from a lane, or (lane null) every finished lane; MCP tool pons_lane_clean. */
+  laneClean: (repo: string, lane: string | null, dryRun: boolean) =>
+    request<LaneCleanReport>(repo, "lane_clean", { ...(lane ? { lane } : { finished: true }), dry_run: dryRun }),
+  /** MCP tool pons_lane_cleanup. */
+  laneCleanup: (repo: string) => request<LaneCleanupSettings>(repo, "lane_cleanup", {}),
+  /** The owner's change, only on their Save. */
+  laneCleanupSet: (repo: string, change: { auto?: boolean; paths?: string[]; reset?: boolean }) =>
+    request<LaneCleanupSettings>(repo, "lane_cleanup", change),
   sync: (repo: string, lane: string | null) => request<SyncOutcome>(repo, "sync", { lane }),
   land: (repo: string, lane: string, allowSecrets: string[] = [], version?: LaneVersion | null) =>
     request<LandOutcome>(repo, "land", { lane, ...waiverArgs(allowSecrets, version) }),

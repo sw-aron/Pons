@@ -14,6 +14,9 @@
 //!   so no `ponsd` under test finds the developer's tailnet and joins it
 //!   (L117);
 //! - `PONS_AGENT_DETECT=off` unless the test set it (opt in by setting it);
+//! - `PONS_DISK_FAKE` names a fake disk with plenty of room unless the test
+//!   set one, so the disk guard never reads the real disk's state (or
+//!   refuses a test's agent because the developer's disk is full);
 //! - `PONS_TEST_FORBID_REAL_AGENTS=1`, which makes Pons itself refuse to
 //!   start an agent CLI that isn't under the temp dir (see
 //!   `pons_api::agent_guard`).
@@ -119,6 +122,18 @@ pub fn pons_home() -> PathBuf {
     let dir = base().join("pons-home");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// A fake disk with plenty of room for the disk guard (`PONS_DISK_FAKE`):
+/// 500 GB free of 1000 GB, wherever the path.
+pub fn roomy_disk() -> PathBuf {
+    let file = base().join("roomy-disk.json");
+    install(
+        &file,
+        r#"{"volumes":[{"prefix":"","total":1000000000000,"free":500000000000}]}"#,
+        0o644,
+    );
+    file
 }
 
 /// A Tailscale CLI that doesn't exist.
@@ -231,6 +246,9 @@ pub fn isolate(cmd: &mut Command) -> &mut Command {
     if explicit(cmd, FORBID_ENV).is_none() {
         cmd.env(FORBID_ENV, "1");
     }
+    if explicit(cmd, "PONS_DISK_FAKE").is_none() && !process_isolated() {
+        cmd.env("PONS_DISK_FAKE", roomy_disk());
+    }
     cmd
 }
 
@@ -264,6 +282,7 @@ pub unsafe fn isolate_process() {
         std::env::set_var("PONS_AGENT_DETECT", "off");
         std::env::set_var("PONS_TAILSCALE_CLI", no_tailscale());
         std::env::set_var(FORBID_ENV, "1");
+        std::env::set_var("PONS_DISK_FAKE", roomy_disk());
         std::env::set_var(PROCESS_MARK, "1");
     }
 }

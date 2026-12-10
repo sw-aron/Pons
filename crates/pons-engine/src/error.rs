@@ -84,6 +84,10 @@ pub enum Error {
     HumanRequired(String),
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// Something else has the lane right now (a cleanup checking it and
+    /// moving its build output out); trying again shortly works.
+    #[error("{0}")]
+    Busy(String),
     #[error(transparent)]
     Meta(#[from] pons_core::meta::MetaError),
     #[error(transparent)]

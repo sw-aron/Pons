@@ -743,7 +743,8 @@ export type NotifyKind =
   | "chat_reply"
   | "chat_approval"
   | "trunk_red"
-  | "lanes_overlap";
+  | "lanes_overlap"
+  | "disk_space";
 export interface NotifyKindSetting {
   kind: NotifyKind;
   enabled: boolean;

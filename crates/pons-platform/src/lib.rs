@@ -1,6 +1,9 @@
 //! What differs between macOS, Linux and Windows, behind one interface:
 //!
 //! - [`confine`]: programs in a sandbox (macOS).
+//! - [`disk`]: how full a volume is.
+//! - [`fs`]: file identities and owners, and moving entries out of a
+//!   checked folder without following links.
 //! - [`local`]: how `pons` talks to `ponsd` on the same machine (a Unix
 //!   socket, or a named pipe on Windows). Same JSON lines either way.
 //! - [`private`]: files only their owner can read (mode 0600, or an
@@ -19,6 +22,8 @@ pub mod confine;
 pub mod console;
 #[cfg(windows)]
 pub mod credentials;
+pub mod disk;
+pub mod fs;
 pub mod git;
 pub mod local;
 pub mod net;

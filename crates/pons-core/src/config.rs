@@ -78,6 +78,18 @@ pub struct RepoConfig {
     /// included, is cloned copy-on-write so lanes start warm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lane_clone_skip: Vec<String>,
+    /// Delete a lane's build output (see `lane_clean`) automatically once
+    /// it's finished: landed with nothing unlanded left and no agent running
+    /// or queued. `pons lane clean` works either way.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub lane_clean_auto: bool,
+    /// What counts as build output in finished lanes, as `<folder>/<entry>`
+    /// rules (see [`DEFAULT_LANE_CLEAN`]): only entries the tool creates
+    /// inside a build folder, never the folder. Only git-ignored entries
+    /// holding no tracked files are deleted. Unset: the default; empty:
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_clean: Option<Vec<String>>,
     /// Under git authority: push trunk on every land (`push`), or land
     /// locally and publish through pull requests (`pr`, see `pons publish`).
     #[serde(default, skip_serializing_if = "is_push")]
@@ -117,6 +129,77 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
 }
 
+/// A lane's private folder: git-ignored, never cleaned, and archived to
+/// `~/.pons/private/<repo id>/` when the lane is removed. Agents keep
+/// reports and notes there instead of `target/`.
+pub const LANE_PRIVATE_DIR: &str = ".pons-private";
+
+/// Build output deleted from finished lanes unless the repo sets its own
+/// list (`pons lane-cleanup --paths`). Each entry is `<folder>/<entry>`:
+/// the folder name matches at any depth, and only the entries the tool
+/// itself creates inside it go, never the folder, so anything else kept
+/// there (notes, reports) stays. `*` and `?` match within a name; a final
+/// `[file]` keeps only folders containing `file`.
+pub const DEFAULT_LANE_CLEAN: &[&str] = &[
+    // Cargo: profiles, per-target profiles, incremental, docs, scratch.
+    "target/debug",
+    "target/release",
+    "target/*-*/debug",
+    "target/*-*/release",
+    "target/*/incremental",
+    "target/doc",
+    "target/tmp",
+    "target/package",
+    "target/.rustc_info.json",
+    "target/.future-incompat-report.json",
+    "target/CACHEDIR.TAG",
+    // npm, pnpm, yarn: installed packages and the managers' own files.
+    "node_modules/*[package.json]",
+    "node_modules/@*",
+    "node_modules/.bin",
+    "node_modules/.pnpm",
+    "node_modules/.cache",
+    "node_modules/.vite",
+    "node_modules/.package-lock.json",
+    "node_modules/.modules.yaml",
+    "node_modules/.yarn-state.yml",
+    "node_modules/.yarn-integrity",
+    // Next.js.
+    ".next/cache",
+    ".next/server",
+    ".next/static",
+    ".next/standalone",
+    ".next/types",
+    ".next/trace",
+    ".next/BUILD_ID",
+    ".next/*-manifest.json",
+    ".next/package.json",
+    // SvelteKit.
+    ".svelte-kit/generated",
+    ".svelte-kit/output",
+    ".svelte-kit/types",
+    ".svelte-kit/ambient.d.ts",
+    ".svelte-kit/non-ambient.d.ts",
+    ".svelte-kit/tsconfig.json",
+    // Turborepo.
+    ".turbo/cache",
+    ".turbo/cookies",
+    ".turbo/daemon",
+    // Python.
+    "__pycache__/*.pyc",
+    ".pytest_cache/v",
+    ".pytest_cache/CACHEDIR.TAG",
+    ".pytest_cache/README.md",
+    ".pytest_cache/.gitignore",
+    ".mypy_cache/3.*",
+    ".mypy_cache/missing_stubs",
+    ".mypy_cache/CACHEDIR.TAG",
+    ".mypy_cache/.gitignore",
+    ".ruff_cache/0.*",
+    ".ruff_cache/CACHEDIR.TAG",
+    ".ruff_cache/.gitignore",
+];
+
 fn yes() -> bool {
     true
 }
@@ -136,10 +219,20 @@ impl RepoConfig {
             remote: None,
             lane_clone: true,
             lane_clone_skip: Vec::new(),
+            lane_clean_auto: true,
+            lane_clean: None,
             land_via: LandVia::Push,
             close_issues_on_land: true,
             account: None,
             deploy: None,
+        }
+    }
+
+    /// The build output list in effect (the repo's, else the default).
+    pub fn lane_clean_paths(&self) -> Vec<String> {
+        match &self.lane_clean {
+            Some(list) => list.clone(),
+            None => DEFAULT_LANE_CLEAN.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
 
@@ -190,5 +283,30 @@ mod tests {
                 .contains("land_via = \"pr\"")
         );
         assert_eq!(RepoConfig::load(&path).unwrap(), pr);
+    }
+
+    #[test]
+    fn lane_clean_defaults_until_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = RepoConfig::new("abc123".into(), "main".into());
+        assert!(config.lane_clean_auto);
+        assert!(
+            config
+                .lane_clean_paths()
+                .contains(&"target/debug".to_owned())
+        );
+        config.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("lane_clean"),
+            "defaults are left out: {text}"
+        );
+        config.lane_clean = Some(Vec::new());
+        config.lane_clean_auto = false;
+        config.save(&path).unwrap();
+        let loaded = RepoConfig::load(&path).unwrap();
+        assert!(loaded.lane_clean_paths().is_empty());
+        assert!(!loaded.lane_clean_auto);
     }
 }

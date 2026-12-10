@@ -112,6 +112,7 @@ impl PonsRepo {
     /// result is a new snapshot; the state it replaces stays a checkpoint.
     pub async fn undo(&self, lane: &str, to: Option<&str>) -> Result<UndoOutcome> {
         let record = self.require_lane(lane)?;
+        let _hold = self.hold_lane(lane)?;
         let lane_path = PathBuf::from(&record.path);
         // Record what's on disk first, so the undo itself never loses edits.
         self.snapshot_path(&lane_path).await?;
@@ -215,6 +216,7 @@ impl PonsRepo {
             ))
             .await
             .ctx("committing undo")?;
+        crate::lane_lock::before_lane_write(&self.root, lane);
         ws.check_out(repo.op_id().clone(), None, &restored)
             .await
             .ctx("updating lane files")?;

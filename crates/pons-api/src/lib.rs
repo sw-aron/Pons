@@ -24,11 +24,14 @@ pub mod cloud;
 mod cost;
 pub mod devices;
 pub mod devices_ssh;
+pub mod disk_guard;
 pub mod door;
 pub mod exit;
 mod fix;
 mod github_app;
 mod issues;
+pub mod lane_clean;
+pub use lane_clean::{CleanupKept, LaneCleanReport, LaneCleanResult, LaneCleanupSettings};
 pub mod machines;
 mod new_repo;
 mod notify;
@@ -196,8 +199,34 @@ pub enum Request {
     },
     /// Set the intent of a lane's current change.
     LaneDescribe { lane: String, intent: String },
-    /// Remove a lane and delete its working copy.
+    /// Remove a lane and delete its working copy. Its private folder
+    /// (`.pons-private/`) is archived under `~/.pons/private/<repo id>/`.
     LaneRemove { lane: String },
+    /// Delete build output (the repo's `lane_clean` list: git-ignored
+    /// folders with no tracked files) from one lane, or from every finished
+    /// lane. Source, tracked files and the private folder stay. Lanes with
+    /// unlanded work, conflicts, or an agent running or queued are skipped.
+    LaneClean {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+        /// Every lane that landed and has nothing unlanded left.
+        #[serde(default)]
+        finished: bool,
+        /// Only say what would go and how much; changes nothing at all.
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Show or change build output cleanup: whether finished lanes are
+    /// cleaned automatically, and which folders count (`reset`: the default
+    /// list). Changing it is the owner's.
+    LaneCleanup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<Vec<String>>,
+        #[serde(default)]
+        reset: bool,
+    },
     /// Record what's on disk; `lane: None` means the main checkout.
     Snapshot { lane: Option<String> },
     /// Move a lane (or the main checkout) onto the trunk tip.
@@ -1188,6 +1217,12 @@ impl Request {
                     set: None,
                     skip: None,
                 }
+                | Request::LaneClean { dry_run: true, .. }
+                | Request::LaneCleanup {
+                    auto: None,
+                    paths: None,
+                    reset: false,
+                }
                 | Request::ChatLog { .. }
                 | Request::ChatOpen { .. }
                 | Request::ChatStatus
@@ -1228,6 +1263,7 @@ impl Request {
             | Request::AddRemote { .. }
             | Request::Account { .. }
             | Request::LaneClone { .. }
+            | Request::LaneCleanup { .. }
             // The deploy command runs on the host: a setting, like authority.
             | Request::Deploy { .. }
             // How much the chat and agents may do unasked: the owner's.
@@ -1538,6 +1574,9 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                         .map_err(|e: pons_core::ParseError| e.0)?,
                 )
             };
+            // Low on space: the disk guard starts cleaning finished lanes in
+            // the background (the lane is made either way).
+            disk_guard::before_lane_new(repo.root());
             let view = repo
                 .lane_new_scoped(&name, &intent, Provenance { actor, thread }, scope)
                 .await
@@ -1653,7 +1692,11 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                     },
                 )
                 .await;
-            json(settle_lane_close(repo, close, "landed", landed).await?)
+            let landed = settle_lane_close(repo, close, "landed", landed).await?;
+            // Queued for cleanup in the background (the checks too), if
+            // automatic cleanup is on.
+            lane_clean::after_land(repo, &lane);
+            json(landed)
         }
         Request::Unland { lane, change_id } => {
             json(repo.unland(&lane, &change_id).await.map_err(err)?)
@@ -1784,6 +1827,18 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         }
         Request::CheckRunsPost { commit } => {
             json(repo.post_check_runs(commit.as_deref()).map_err(err)?)
+        }
+        Request::LaneClean {
+            lane,
+            finished,
+            dry_run,
+        } => json(lane_clean::clean(repo, lane, finished, dry_run).await?),
+        Request::LaneCleanup { auto, paths, reset } => {
+            if auto.is_some() || paths.is_some() || reset {
+                chat::approvals::refuse_owner_only_in_runs("which build output is cleaned")?;
+                repo.set_lane_cleanup(auto, paths, reset).map_err(err)?;
+            }
+            json(lane_clean::settings(repo))
         }
         Request::LaneClone { set, skip } => {
             let config = repo.set_lane_clone(set, skip).map_err(err)?;
@@ -2579,7 +2634,10 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
                 return execute_chat(&root, request, &chat::ensure_local_runner);
             }
             let repo = PonsRepo::open(&repo).map_err(|e| e.to_string())?;
-            execute(&repo, request).await
+            let result = execute(&repo, request).await;
+            // No daemon to finish build output cleanup after this process.
+            lane_clean::wait_for_background();
+            result
         })
     });
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2637,6 +2695,61 @@ mod tests {
 
     fn old_ping(_: &str) -> Value {
         serde_json::json!({ "name": "ponsd", "version": "0.2.1", "protocol": 1 })
+    }
+
+    /// Cleanup requests: a dry run is a read whatever else it says, any
+    /// other clean is lane work, and changing the settings is the owner's.
+    #[test]
+    fn lane_cleanup_requests_are_classified_by_what_they_do() {
+        use pons_core::permissions::Action;
+        for lane in [None, Some("a".to_owned())] {
+            for finished in [false, true] {
+                for dry_run in [false, true] {
+                    let r = Request::LaneClean {
+                        lane: lane.clone(),
+                        finished,
+                        dry_run,
+                    };
+                    assert_eq!(r.is_write(), !dry_run, "{r:?}");
+                    let want = if dry_run { Action::Read } else { Action::Write };
+                    assert_eq!(r.action(), want, "{r:?}");
+                }
+            }
+        }
+        let show = Request::LaneCleanup {
+            auto: None,
+            paths: None,
+            reset: false,
+        };
+        assert_eq!(show.action(), Action::Read);
+        for change in [
+            Request::LaneCleanup {
+                auto: Some(false),
+                paths: None,
+                reset: false,
+            },
+            Request::LaneCleanup {
+                auto: None,
+                paths: Some(vec!["target/debug".into()]),
+                reset: false,
+            },
+            Request::LaneCleanup {
+                auto: None,
+                paths: None,
+                reset: true,
+            },
+        ] {
+            assert_eq!(change.action(), Action::Settings, "{change:?}");
+        }
+        // Automatic cleanup isn't a request: an `auto` field is ignored.
+        let r: Request = serde_json::from_str(
+            r#"{"method":"lane_clean","params":{"finished":true,"auto":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["params"].get("auto"),
+            None
+        );
     }
 
     #[test]

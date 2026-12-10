@@ -24,12 +24,14 @@ import type { SettingsSectionId } from "./views/settingsSections";
 import { SettingsMenu } from "./settingsMenu";
 import { UpdateToast } from "./updates";
 import { DaemonBanner } from "./cliTools";
+import { DiskGuardBanner } from "./diskGuard";
 import { useNotificationClicks } from "./notifications";
 import { ContextMenuHost, openContextMenu } from "./contextMenu";
 import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, inactiveKey, repoMenu, useCollapsed } from "./menus";
 import { LaneRow, TaskRows, taskLanes } from "./sidebarTasks";
 import { inactiveRows } from "./sidebarInactive";
 import { exitLabel, openDeployEditor, queueExit } from "./views/QueueExit";
+import { cleanLaneFromMenu, openCleanupEditor } from "./views/BuildCleanup";
 import { matchesSearch, SidebarTopRow } from "./sidebarAdd";
 import { ResizeHandle, SIDEBAR, SidebarToggle, useSidebar } from "./sidePanel";
 import { shortMachineName } from "./sidePanelRules";
@@ -138,6 +140,7 @@ export function App() {
       <TourHost repos={repos.data} reposFailed={!!repos.error} route={route} go={go} />
       <UpdateToast />
       <DaemonBanner />
+      <DiskGuardBanner />
       {sidebar.hidden && <SidebarToggle {...sidebar} />}
       <aside className="sidebar" hidden={sidebar.hidden} style={{ width: `min(${sidebar.width}px, calc(100vw - 480px))` }}>
         <div className="side-top" data-tauri-drag-region>
@@ -386,6 +389,10 @@ function RepoGroup(props: {
         // The project view mounts its editor first.
         setTimeout(() => openDeployEditor(repo.path), 50);
       },
+      cleanup: () => {
+        go({ kind: "repo", repo: repo.path, tab: "chat" });
+        setTimeout(() => openCleanupEditor(repo.path), 50);
+      },
     }));
   };
   const inactiveId = useId();
@@ -448,7 +455,8 @@ function RepoGroup(props: {
           collapsed={props.collapsed} query={taskQuery} runOf={latestRun} />
         {open.filter((l) => pick(inactive.lanes.has(l.name))).map((lane) => (
           <LaneRow key={lane.name} repo={repo.path} lane={lane} run={latestRun(lane.name)} route={route} go={go}
-            remove={() => void removeLane(lane.name)} />
+            remove={() => void removeLane(lane.name)}
+            clean={() => void cleanLaneFromMenu(repo.path, lane.name).catch(fail)} />
         ))}
       </>
     );

@@ -138,7 +138,11 @@ impl PonsRepo {
             Some(old) => self.trunk_moved_outside(old),
             None => None,
         };
+        // Lanes move below: none while a cleanup checks it (see
+        // `lane_lock`), from these snapshots through the checkouts.
+        let mut holds = Vec::new();
         if moved.is_some() {
+            holds = self.hold_all_lanes()?;
             self.snapshot_path(&self.root).await?;
             for lane in self.meta.list_lanes()? {
                 self.snapshot_path(Path::new(&lane.path)).await?;
@@ -253,6 +257,15 @@ impl PonsRepo {
         let mut rewritten = before;
         if new_wc.is_some() {
             rewritten.remove(WorkspaceName::DEFAULT);
+        }
+        // Moving a lane (rarely, without a moved trunk) holds the lanes too,
+        // from here through the checkouts; otherwise nothing waits.
+        let lanes_move = rewritten.iter().any(|(name, id)| {
+            name.as_str() != WorkspaceName::DEFAULT.as_str()
+                && tx.repo_mut().view().get_wc_commit_id(name) != Some(id)
+        });
+        if lanes_move && holds.is_empty() {
+            holds.extend(self.hold_all_lanes()?);
         }
         let rewritten = self.move_workspaces(&mut tx, &rewritten).await?;
         if tx.repo_mut().has_changes() {
@@ -694,6 +707,9 @@ impl PonsRepo {
         &self,
         onto: &str,
     ) -> Result<std::result::Result<(usize, Vec<AdoptedMerge>), String>> {
+        // Every lane may move: none while a cleanup checks it (see
+        // `lane_lock`), from these snapshots through the checkouts.
+        let _holds = self.hold_all_lanes()?;
         // Capture unrecorded edits everywhere first; working copies get rewritten below.
         self.snapshot_path(&self.root).await?;
         for lane in self.meta.list_lanes()? {
@@ -756,23 +772,7 @@ impl PonsRepo {
             .commit("pons: rebase trunk onto remote")
             .await
             .ctx("committing rebase")?;
-        for (path, commit) in moved {
-            // Check out with this workspace's own store (jj requires one store per comparison).
-            let mut ws = self.load_workspace(&path)?;
-            let ws_repo = ws
-                .repo_loader()
-                .load_at_head(None)
-                .await
-                .ctx("loading repo")?;
-            let commit = ws_repo
-                .store()
-                .get_commit_async(commit.id())
-                .await
-                .ctx("reading working copy")?;
-            ws.check_out(repo.op_id().clone(), None, &commit)
-                .await
-                .ctx("updating working copy")?;
-        }
+        self.check_out_moved(&repo, moved).await?;
         let mut adopted = Vec::new();
         for (old, squash) in matched {
             self.meta.update_landing_commit(&old, &squash.commit_id)?;
@@ -878,12 +878,13 @@ impl PonsRepo {
     }
 
     /// After a rewrite, point each moved workspace's git HEAD at its new
-    /// change and return the working copies whose files need updating.
+    /// change and return the working copies whose files need updating (with
+    /// the lane's name; none for the main checkout).
     async fn move_workspaces(
         &self,
         tx: &mut Transaction,
         before: &BTreeMap<WorkspaceNameBuf, CommitId>,
-    ) -> Result<Vec<(PathBuf, Commit)>> {
+    ) -> Result<Vec<(Option<String>, PathBuf, Commit)>> {
         let after = tx.repo_mut().view().wc_commit_ids().clone();
         let mut moved = Vec::new();
         for (name, new_id) in &after {
@@ -893,11 +894,11 @@ impl PonsRepo {
             if old_id == new_id {
                 continue;
             }
-            let path = if name.as_str() == WorkspaceName::DEFAULT.as_str() {
-                self.root.clone()
+            let (lane, path) = if name.as_str() == WorkspaceName::DEFAULT.as_str() {
+                (None, self.root.clone())
             } else {
                 match self.meta.get_lane(name.as_str())? {
-                    Some(lane) => PathBuf::from(lane.path),
+                    Some(lane) => (Some(lane.name), PathBuf::from(lane.path)),
                     None => continue,
                 }
             };
@@ -913,7 +914,7 @@ impl PonsRepo {
             git::reset_head(tx.repo_mut(), name, &path, (Some(&old), &new))
                 .await
                 .ctx("setting git HEAD")?;
-            moved.push((path, new));
+            moved.push((lane, path, new));
         }
         Ok(moved)
     }
@@ -1131,9 +1132,12 @@ impl PonsRepo {
     async fn check_out_moved(
         &self,
         repo: &std::sync::Arc<jj_lib::repo::ReadonlyRepo>,
-        moved: Vec<(PathBuf, Commit)>,
+        moved: Vec<(Option<String>, PathBuf, Commit)>,
     ) -> Result<()> {
-        for (path, commit) in moved {
+        for (lane, path, commit) in moved {
+            if let Some(lane) = &lane {
+                crate::lane_lock::before_lane_write(&self.root, lane);
+            }
             // Each workspace's own store (jj requires one store per comparison).
             let mut ws = self.load_workspace(&path)?;
             let ws_repo = ws
@@ -1283,7 +1287,7 @@ pub(crate) fn cloud_env(root: &Path, remote: &str) -> Result<Vec<(String, String
     pons_core::cloud::git_env(root, remote).map_err(|e| Error::Invalid(e.to_string()))
 }
 
-fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
+pub(crate) fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
     pons_platform::git::command()
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .current_dir(root)

@@ -688,9 +688,39 @@ pub struct AgentConfigUnsetArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct DiskGuardArgs {
+    /// true works out what finished lanes' build output would free now, even where free space is fine
+    /// (otherwise only on volumes below the warning line).
+    #[serde(default)]
+    pub reclaimable: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DiskGuardSetArgs {
+    /// true switches the guard on, false off. Omit to keep.
+    pub enabled: Option<bool>,
+    /// Warn below this percentage of the volume free (0 leaves it out). Omit to keep.
+    pub warn_percent: Option<f64>,
+    /// Warn below this many GB free (0 leaves it out). Omit to keep.
+    pub warn_gb: Option<f64>,
+    /// Clean finished lanes below this percentage free (0 leaves it out). Omit to keep.
+    pub act_percent: Option<f64>,
+    /// Clean finished lanes below this many GB free (0 leaves it out). Omit to keep.
+    pub act_gb: Option<f64>,
+    /// true goes back to the default thresholds (15% or 30 GB, 8% or 15 GB) and on.
+    #[serde(default)]
+    pub reset: bool,
+    /// Let agents start for this many minutes even below the action line.
+    pub allow_starts_minutes: Option<u64>,
+    /// true ends that override.
+    #[serde(default)]
+    pub end_override: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct NotifySetArgs {
     /// agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, task_status,
-    /// chat_reply, chat_approval, trunk_red or lanes_overlap.
+    /// chat_reply, chat_approval, trunk_red, lanes_overlap or disk_space.
     pub kind: String,
     /// true switches it on, false off.
     pub enabled: bool,
@@ -1238,6 +1268,33 @@ pub struct DeployArgs {
     /// true removes the deploy command.
     #[serde(default)]
     pub clear: bool,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LaneCleanArgs {
+    /// The lane to clean. Omit with finished=true for every finished lane.
+    pub lane: Option<String>,
+    /// Every lane that landed and has nothing unlanded left.
+    #[serde(default)]
+    pub finished: bool,
+    /// Only report what would be deleted and how much.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LaneCleanupArgs {
+    /// true to clean finished lanes automatically, false to only clean by hand. Omit to keep.
+    pub enabled: Option<bool>,
+    /// Build output rules as <folder>/<entry> (e.g. target/debug, target/*-*/release, node_modules/*[package.json]): the folder name matches at any depth and only the entry inside it is deleted, never the folder. Omit to keep; [] deletes nothing.
+    pub paths: Option<Vec<String>>,
+    /// true goes back to the default list.
+    #[serde(default)]
+    pub reset: bool,
     /// Path inside the repo. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -4999,7 +5056,7 @@ in Tailscale mode, or that it's waiting for Tailscale), the remote config and th
     }
 
     #[tool(
-        description = "List notification kinds (agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, task_status, chat_reply, chat_approval) and whether each is on. \
+        description = "List notification kinds (agent_finished, checks_failed, lane_ready, approval_needed, landed, queue_failed, task_status, chat_reply, chat_approval, trunk_red, lanes_overlap, disk_space) and whether each is on. \
 The Pons app and ponsd's /v1/events follow these settings."
     )]
     async fn pons_notify_list(
@@ -5017,6 +5074,61 @@ The Pons app and ponsd's /v1/events follow these settings."
         Parameters(args): Parameters<NotifySetArgs>,
     ) -> Result<CallToolResult, McpError> {
         Self::reply(pons_api::notify_set(&args.kind, args.enabled))
+    }
+
+    #[tool(
+        description = "The disk guard on this machine: free space on each volume holding lanes or main checkouts, the \
+thresholds (warn below 15% or 30 GB free, whichever is smaller; clean finished lanes' build output below 8% or 15 GB), the \
+level (ok, warn, act), what finished lanes' build output would free, the last cleanup, and whether new agent starts are \
+refused (starts_refused, with a message saying what to do). Changes nothing."
+    )]
+    async fn pons_disk_guard(
+        &self,
+        Parameters(args): Parameters<DiskGuardArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::disk_guard::show(args.reclaimable).await)
+    }
+
+    #[tool(
+        description = "Clean finished lanes' build output now on every volume below the disk guard's warning line, \
+oldest landing first, until free space is back above it. Exactly pons_lane_clean's cleanup (landed lanes only; never \
+unlanded work, a running or queued agent, follow-ups or a preview; repos with automatic cleanup off are left alone). \
+Does nothing where free space is fine."
+    )]
+    async fn pons_disk_guard_clean(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::disk_guard::clean_now().await)
+    }
+
+    #[tool(
+        description = "Change the disk guard's thresholds, switch it on or off, or let agents start for a while even \
+though free space is below the action line (allow_starts_minutes; end_override ends it). A person's setting: refused \
+inside the main chat and agent runs. Use pons_disk_guard to look."
+    )]
+    async fn pons_disk_guard_set(
+        &self,
+        Parameters(args): Parameters<DiskGuardSetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Err(e) =
+            pons_api::chat::approvals::refuse_owner_only_in_runs("the disk guard's settings")
+        {
+            return Self::reply::<()>(Err(e));
+        }
+        Self::reply(
+            pons_api::disk_guard::set(pons_api::disk_guard::GuardChange {
+                enabled: args.enabled,
+                warn_percent: args.warn_percent,
+                warn_gb: args.warn_gb,
+                act_percent: args.act_percent,
+                act_gb: args.act_gb,
+                reset: args.reset,
+                allow_starts_minutes: args.allow_starts_minutes,
+                end_override: args.end_override,
+            })
+            .await,
+        )
     }
 
     #[tool(
@@ -5182,7 +5294,51 @@ presets.<name> removes a preset."
     }
 
     #[tool(
-        description = "Remove a lane and delete its working directory. Unlanded work in it is dropped."
+        description = "Delete build output from a lane (lane), or from every finished lane (finished=true): only \
+what the repo's rules (pons_lane_cleanup) name inside build folders, such as target/debug, target/release, \
+target/<triple>/debug and installed node_modules packages, where git ignores it and tracks nothing. Never a whole folder: \
+other files in target/, source, tracked files and the private folder (.pons-private/) stay. Lanes with unlanded work, conflicts, \
+or an agent running or queued are skipped, with the reason. dry_run=true only reports what would go and its size. Pons \
+also does this on its own when a lane lands."
+    )]
+    async fn pons_lane_clean(
+        &self,
+        Parameters(args): Parameters<LaneCleanArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::LaneClean {
+                lane: args.lane,
+                finished: args.finished,
+                dry_run: args.dry_run,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Show or change build output cleanup: whether finished lanes (landed, nothing unlanded, no agent \
+running or queued) lose their build output automatically, and which folders count. Also says where removed lanes' private \
+folders are archived. A person's setting: refused inside the main chat and agent runs."
+    )]
+    async fn pons_lane_cleanup(
+        &self,
+        Parameters(args): Parameters<LaneCleanupArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::LaneCleanup {
+                auto: args.enabled,
+                paths: args.paths,
+                reset: args.reset,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Remove a lane and delete its working directory. Unlanded work in it is dropped. Its private \
+folder (.pons-private/) is archived under ~/.pons/private/<repo id>/."
     )]
     async fn pons_lane_rm(
         &self,

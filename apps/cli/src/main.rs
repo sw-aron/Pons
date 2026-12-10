@@ -443,6 +443,28 @@ enum Command {
         #[arg(long)]
         skip: Option<String>,
     },
+    /// Show or change build output cleanup.
+    ///
+    /// When on (the default), a lane's build output is deleted in the
+    /// background once it's finished: landed, nothing unlanded left, no
+    /// agent running or queued. `--paths` sets what counts, as
+    /// `<folder>/<entry>` rules: the folder name matches at any depth and
+    /// only the entry inside it goes (`target/debug`, `target/*-*/release`,
+    /// `node_modules/*[package.json]` for folders holding package.json),
+    /// never the folder. `--reset` goes back to the default list. Changing
+    /// it is the owner's.
+    LaneCleanup {
+        #[arg(value_enum)]
+        set: Option<OnOff>,
+        /// Build output rules, comma separated (e.g.
+        /// `target/debug,target/release`). Pass an empty string to delete
+        /// nothing.
+        #[arg(long, conflicts_with = "reset")]
+        paths: Option<String>,
+        /// Back to the default list.
+        #[arg(long)]
+        reset: bool,
+    },
     /// Start coding agents in their own lanes and watch them work.
     #[command(subcommand)]
     Agent(AgentCommand),
@@ -510,6 +532,13 @@ enum Command {
         #[command(subcommand)]
         command: Option<MachinesCommand>,
     },
+    /// The disk guard: free space on the volumes holding lanes and main
+    /// checkouts. Below the warning line (default 15% or 30 GB, whichever
+    /// is smaller) it tells you; below the action line (8% or 15 GB) it
+    /// cleans finished lanes' build output, oldest first, and refuses new
+    /// agents if that isn't enough. Changing it is the owner's.
+    #[command(subcommand)]
+    DiskGuard(DiskGuardCommand),
     /// Notifications (agent finished, checks failed, lane ready, approval
     /// needed, landed, queue failed): which kinds are on. The app and ponsd's
     /// /v1/events follow these settings (~/.pons/notify.toml).
@@ -708,12 +737,57 @@ enum GithubAppCommand {
 }
 
 #[derive(Subcommand)]
+enum DiskGuardCommand {
+    /// Free space on each volume, the thresholds, what finished lanes'
+    /// build output would free, and whether agent starts are refused.
+    Show {
+        /// Work out what's reclaimable now even where free space is fine.
+        #[arg(long)]
+        reclaimable: bool,
+    },
+    /// Clean finished lanes' build output now on every volume below the
+    /// warning line, oldest first, until it's back above it.
+    Clean,
+    /// Change the thresholds or switch the guard on or off (the owner's).
+    /// A percentage or size of 0 is left out; both 0 turns that level off.
+    Set {
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+        /// Warn below this percentage of the volume free.
+        #[arg(long)]
+        warn_percent: Option<f64>,
+        /// Warn below this many GB free.
+        #[arg(long)]
+        warn_gb: Option<f64>,
+        /// Clean finished lanes below this percentage free.
+        #[arg(long)]
+        act_percent: Option<f64>,
+        /// Clean finished lanes below this many GB free.
+        #[arg(long)]
+        act_gb: Option<f64>,
+        /// Back to the default thresholds, and on.
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Let agents start even though free space is below the action line,
+    /// for a while (the owner's).
+    Override {
+        /// How long, in minutes.
+        #[arg(long, default_value_t = pons_api::disk_guard::DEFAULT_OVERRIDE_MINUTES, conflicts_with = "end")]
+        minutes: u64,
+        /// End the override now.
+        #[arg(long)]
+        end: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum NotifyCommand {
     /// Every notification kind and whether it's on.
     List,
     /// Switch a kind on or off: agent_finished, checks_failed, lane_ready,
     /// approval_needed, landed, queue_failed, task_status, chat_reply,
-    /// chat_approval, trunk_red or lanes_overlap.
+    /// chat_approval, trunk_red, lanes_overlap or disk_space.
     Set {
         kind: String,
         #[arg(value_enum)]
@@ -1001,8 +1075,30 @@ enum LaneCommand {
         #[arg(short, long)]
         intent: String,
     },
-    /// Remove a lane and delete its working copy.
+    /// Remove a lane and delete its working copy. Its private folder
+    /// (`.pons-private/`) is archived under `~/.pons/private/<repo id>/`.
     Rm { name: String },
+    /// Delete build output from a lane, or from every finished lane.
+    ///
+    /// Build output is what the repo's list names inside build folders
+    /// (`pons lane-cleanup`; by default `target/debug`, `target/release`,
+    /// `target/<triple>/debug`, installed packages in `node_modules`, ...),
+    /// and only where git ignores it and tracks nothing. Never a whole
+    /// folder: anything else in `target/` stays, as do source, tracked
+    /// files and the private folder. Lanes with unlanded work, conflicts, or an agent running
+    /// or queued are left alone. Pons does this on its own when a lane
+    /// lands (unless `pons lane-cleanup off`).
+    Clean {
+        /// The lane to clean.
+        #[arg(required_unless_present = "finished", conflicts_with = "finished")]
+        name: Option<String>,
+        /// Every lane that landed and has nothing unlanded left.
+        #[arg(long)]
+        finished: bool,
+        /// Only show what would be deleted and how much.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2464,6 +2560,22 @@ async fn run(cli: Cli) -> Result<()> {
                 format!("Removed lane {name}")
             })
         }
+        Command::Lane(LaneCommand::Clean {
+            name,
+            finished,
+            dry_run,
+        }) => {
+            let report: pons_api::LaneCleanReport = call(
+                &cwd,
+                Request::LaneClean {
+                    lane: name,
+                    finished,
+                    dry_run,
+                },
+            )
+            .await?;
+            out.print(&report, || render_lane_clean(&report))
+        }
         Command::Snapshot { lane } => {
             let lane = lane.or_else(|| current_lane(&cwd));
             let outcome: SnapshotOutcome =
@@ -3438,6 +3550,50 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::LaneCleanup { set, paths, reset } => {
+            if set.is_some() || paths.is_some() || reset {
+                pons_api::chat::approvals::refuse_owner_only_in_runs(
+                    "which build output is cleaned",
+                )
+                .map_err(|e| anyhow!(e))?;
+            }
+            let auto = set.map(|v| matches!(v, OnOff::On));
+            let paths = paths.map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            });
+            let s: pons_api::LaneCleanupSettings =
+                call(&cwd, Request::LaneCleanup { auto, paths, reset }).await?;
+            out.print(&s, || {
+                let mut text = format!(
+                    "automatic cleanup of finished lanes: {}\nbuild output{}: {}\nprivate folders of removed lanes go to {}",
+                    if s.auto { "on" } else { "off" },
+                    if s.default { " (default)" } else { "" },
+                    if s.paths.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        s.paths.join(", ")
+                    },
+                    s.archive
+                );
+                for k in &s.kept {
+                    match &k.lane {
+                        Some(lane) => text.push_str(&format!(
+                            "\nkept, not deleted: {} in lane {lane}: {}",
+                            k.path, k.reason
+                        )),
+                        None => text.push_str(&format!(
+                            "\nkept, not deleted: {}: {}",
+                            k.path, k.reason
+                        )),
+                    }
+                }
+                text
+            })
+        }
         Command::LaneClone { set, skip } => {
             let set = set.map(|v| matches!(v, OnOff::On));
             let skip = skip.map(|s| {
@@ -3806,6 +3962,43 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::DiskGuard(cmd) => {
+            let report = match cmd {
+                DiskGuardCommand::Show { reclaimable } => {
+                    pons_api::disk_guard::show(reclaimable).await
+                }
+                DiskGuardCommand::Clean => pons_api::disk_guard::clean_now().await,
+                DiskGuardCommand::Set {
+                    state,
+                    warn_percent,
+                    warn_gb,
+                    act_percent,
+                    act_gb,
+                    reset,
+                } => {
+                    pons_api::disk_guard::set(pons_api::disk_guard::GuardChange {
+                        enabled: state.map(|v| matches!(v, OnOff::On)),
+                        warn_percent,
+                        warn_gb,
+                        act_percent,
+                        act_gb,
+                        reset,
+                        ..Default::default()
+                    })
+                    .await
+                }
+                DiskGuardCommand::Override { minutes, end } => {
+                    pons_api::disk_guard::set(pons_api::disk_guard::GuardChange {
+                        allow_starts_minutes: (!end).then_some(minutes),
+                        end_override: end,
+                        ..Default::default()
+                    })
+                    .await
+                }
+            }
+            .map_err(|e| anyhow!(e))?;
+            out.print(&report, || render_disk_guard(&report))
+        }
         Command::Notify(NotifyCommand::List) => {
             let kinds = pons_api::notify_list().map_err(|e| anyhow!(e))?;
             out.print(&kinds, || render_notify(&kinds))
@@ -3832,6 +4025,65 @@ async fn run(cli: Cli) -> Result<()> {
             })
         }
     }
+}
+
+fn render_disk_guard(r: &pons_api::disk_guard::DiskGuardReport) -> String {
+    use pons_api::lane_clean::human_bytes;
+    let s = &r.settings;
+    let part = |percent: f64, gb: f64| match (percent > 0.0, gb > 0.0) {
+        (true, true) => format!("{percent}% or {gb} GB, whichever is smaller"),
+        (true, false) => format!("{percent}%"),
+        (false, true) => format!("{gb} GB"),
+        (false, false) => "off".to_owned(),
+    };
+    let mut lines = vec![format!(
+        "disk guard: {}; warn below {}, clean finished lanes below {}",
+        if s.enabled { "on" } else { "off" },
+        part(s.warn_percent, s.warn_gb),
+        part(s.act_percent, s.act_gb)
+    )];
+    for v in &r.volumes {
+        let mut line = format!(
+            "{}: {} free of {} ({})",
+            v.places
+                .iter()
+                .map(|p| p.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            human_bytes(v.free),
+            human_bytes(v.total),
+            v.level.as_str()
+        );
+        if let Some(bytes) = v.reclaimable {
+            line.push_str(&format!(
+                "; finished lanes' build output: {} in {} lane(s)",
+                human_bytes(bytes),
+                v.reclaimable_lanes
+            ));
+        }
+        if v.reclaimable_by_hand > 0 {
+            line.push_str(&format!(
+                ", {} more where automatic cleanup is off",
+                human_bytes(v.reclaimable_by_hand)
+            ));
+        }
+        lines.push(line);
+    }
+    for c in &r.cleanups {
+        lines.push(c.message.clone());
+    }
+    if r.cleanups.is_empty()
+        && let Some(c) = &r.last_cleanup
+    {
+        lines.push(format!("last cleanup: {}", c.message));
+    }
+    if let Some(m) = &r.message {
+        lines.push(m.clone());
+    }
+    for e in &r.errors {
+        lines.push(format!("couldn't measure: {e}"));
+    }
+    lines.join("\n")
 }
 
 fn render_trunk_status(s: &pons_api::TrunkStatus) -> String {
@@ -8198,6 +8450,50 @@ fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
 }
 
+fn render_lane_clean(report: &pons_api::LaneCleanReport) -> String {
+    use pons_api::lane_clean::human_bytes;
+    if report.lanes.is_empty() {
+        return "No finished lanes.".into();
+    }
+    let mut lines = Vec::new();
+    for lane in &report.lanes {
+        match lane.status.as_str() {
+            "skipped" => lines.push(format!(
+                "{}: left alone, {}",
+                lane.lane,
+                lane.reason.as_deref().unwrap_or("busy")
+            )),
+            "nothing" => lines.push(format!("{}: no build output", lane.lane)),
+            status => {
+                let verb = if status == "would_clean" {
+                    "would delete"
+                } else {
+                    "deleted"
+                };
+                lines.push(format!("{}: {verb} {}", lane.lane, human_bytes(lane.bytes)));
+                for item in &lane.items {
+                    lines.push(format!("  {}  {}", item.path, human_bytes(item.bytes)));
+                }
+            }
+        }
+        for left in &lane.left {
+            lines.push(format!("  kept {}: {}", left.path, left.reason));
+        }
+    }
+    if report.lanes.len() > 1 && report.bytes > 0 {
+        lines.push(format!(
+            "{} {} in all",
+            if report.dry_run {
+                "Would free up to"
+            } else {
+                "Freed up to"
+            },
+            human_bytes(report.bytes)
+        ));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8245,6 +8541,7 @@ mod tests {
             ("lane show", "pons_status"),
             ("lane describe", "pons_lane_describe"),
             ("lane rm", "pons_lane_rm"),
+            ("lane clean", "pons_lane_clean"),
             ("lane scope", "pons_lane_scope"),
             ("approve", "pons_approve"),
             ("lanes", "pons_lanes"),
@@ -8283,6 +8580,7 @@ mod tests {
             ("authority", "pons_authority"),
             ("publish", "pons_publish"),
             ("lane-clone", "pons_lane_clone"),
+            ("lane-cleanup", "pons_lane_cleanup"),
             ("deploy", "pons_deploy"),
             ("exit queue", "pons_exit_queue"),
             ("exit cancel", "pons_exit_cancel"),
@@ -8451,6 +8749,10 @@ mod tests {
             ("github-app webhook", ""),
             ("github-app trust", ""),
             ("github-app untrust", ""),
+            ("disk-guard show", "pons_disk_guard"),
+            ("disk-guard clean", "pons_disk_guard_clean"),
+            ("disk-guard set", "pons_disk_guard_set"),
+            ("disk-guard override", "pons_disk_guard_set"),
             ("notify list", "pons_notify_list"),
             ("notify set", "pons_notify_set"),
             ("notify test", "pons_notify_test"),

@@ -679,6 +679,10 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "github_app_trust":
     case "github_app_untrust":
       return mockGithubApp(command, args);
+    case "disk_guard_status":
+    case "disk_guard_clean":
+    case "disk_guard_override":
+      return mockDiskGuard(command, args);
     case "notify_list":
       return notifySettings;
     case "pair_phone": {
@@ -1045,6 +1049,23 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
           else if (typeof p.set === "string") deployMock[repo] = p.set.trim() || null;
           return { command: deployMock[repo] ?? null };
         }
+        case "lane_cleanup": {
+          const repo = String(args.repo);
+          const c = (cleanupMock[repo] ??= { auto: true, paths: null });
+          if (typeof p.auto === "boolean") c.auto = p.auto;
+          if (p.reset) c.paths = null;
+          if (Array.isArray(p.paths)) c.paths = p.paths.map(String);
+          return { auto: c.auto, paths: c.paths ?? ["target/debug", "target/release", "target/*-*/debug", "target/*-*/release", "target/doc", "node_modules/*[package.json]", "node_modules/.bin"], default: c.paths === null, archive: "~/.pons/private/sample", kept: [] };
+        }
+        case "lane_clean": {
+          // A sample: the named lane (or "parser-fix" for finished lanes) has build output once.
+          const lane = typeof p.lane === "string" ? p.lane : "parser-fix";
+          const items = cleanedMock.has(lane) ? [] : [{ path: "target/debug", bytes: 18_400_000_000 }, { path: "target/doc", bytes: 90_000_000 }, { path: "web/node_modules/react", bytes: 4_000_000 }];
+          if (!p.dry_run) cleanedMock.add(lane);
+          const bytes = items.reduce((n, i) => n + i.bytes, 0);
+          const status = items.length === 0 ? "nothing" : p.dry_run ? "would_clean" : "cleaned";
+          return { dry_run: !!p.dry_run, bytes, lanes: [{ lane, path: `/Users/you/.pons/lanes/sample/${lane}`, status, items, bytes }] };
+        }
         case "lane_remove":
           return null; // The sample lanes are fixed; the lane comes back on the next poll.
         case "lanes":
@@ -1262,6 +1283,7 @@ const notifySettings: NotifyKindSetting[] = [
   { kind: "chat_approval", enabled: true, description: "The chat or an agent asks you to allow something (phone pushes), or that's about to expire" },
   { kind: "trunk_red", enabled: true, description: "CI failed on trunk after a merge (here or on a paired machine)" },
   { kind: "lanes_overlap", enabled: true, description: "Two lanes change the same lines (whichever lands second will conflict)" },
+  { kind: "disk_space", enabled: true, description: "Free space is low, Pons cleaned finished lanes' build output, or agent starts are paused" },
 ];
 
 let simulatedUpdate: UpdateInfo | null = null;
@@ -1500,6 +1522,8 @@ function chatStatusMock(repo: string) {
 // done on timers, so the status row and the sidebar label can be seen.
 const exitMock: Record<string, Record<string, unknown> | null> = {};
 const deployMock: Record<string, string | null> = { [REPO]: null };
+const cleanupMock: Record<string, { auto: boolean; paths: string[] | null }> = {};
+const cleanedMock = new Set<string>();
 function exitStep(repo: string, patch: Record<string, unknown>, next?: () => void, ms = 2500) {
   const e = exitMock[repo];
   if (!e) return;
@@ -2033,4 +2057,31 @@ async function mockGithubApp(command: string, args: Record<string, unknown>): Pr
       return ghApp;
   }
   return null;
+}
+
+// The disk guard: plenty of room in the browser preview, unless
+// `localStorage["pons.mockDisk"]` says "warn" or "act" (to see the banner).
+function mockDiskGuard(command: string, args: Record<string, unknown>) {
+  const G = 1_000_000_000;
+  let level: "ok" | "warn" | "act" = "ok";
+  try {
+    const v = localStorage.getItem("pons.mockDisk");
+    if (v === "warn" || v === "act") level = v;
+  } catch { /* not remembered */ }
+  if (command === "disk_guard_clean") level = "ok";
+  const free = level === "ok" ? 212 * G : level === "warn" ? 22 * G : 9 * G;
+  const until = command === "disk_guard_override" && args.minutes ? Date.now() / 1000 + Number(args.minutes) * 60 : 0;
+  const overridden = level === "act" && until > 0;
+  return {
+    settings: { enabled: true, warn_percent: 15, warn_gb: 30, act_percent: 8, act_gb: 15, starts_allowed_until: until },
+    level,
+    volumes: [{
+      volume: "1", places: [{ path: "~/.pons/lanes", kind: "lanes" }], total: 1000 * G, free,
+      warn_below: 30 * G, act_below: 15 * G, level, reclaimable: level === "ok" ? 0 : 41 * G,
+      reclaimable_lanes: level === "ok" ? 0 : 6, reclaimable_by_hand: 0,
+    }],
+    starts_refused: level === "act" && !overridden,
+    starts_overridden: overridden,
+    checked_at: Date.now() / 1000,
+  };
 }
