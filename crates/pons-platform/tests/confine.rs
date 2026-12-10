@@ -1199,13 +1199,21 @@ fn nothing_is_started_outside() {
     };
     let (out, opened) = open(true, "free/inside");
     assert!(!out.status.success(), "{}", said(&out));
-    // Without someone logged in, nothing opens outside either.
+    // Without someone logged in, nothing opens outside either. A CI Mac's
+    // runner may have no login session; launchd then refuses every launch
+    // ("Domain does not support specified action"), so the comparison
+    // can't be made there. The denial inside is still checked above.
     let (out, control) = open(false, "free/outside");
     if !wait_for("the scratch app", 20, || control.exists()) {
-        not_run(&format!(
-            "opening an app outside, to compare: {}",
-            said(&out)
-        ));
+        let why = said(&out);
+        if why.contains("OSLaunchdErrorDomain Code=125") {
+            let _ = writeln!(
+                std::io::stderr(),
+                "NOT RUN: nothing_is_started_outside: no login session to open an app in: {why}"
+            );
+        } else {
+            not_run(&format!("opening an app outside, to compare: {why}"));
+        }
     }
     assert!(!opened.exists());
 }

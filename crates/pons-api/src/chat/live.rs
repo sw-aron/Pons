@@ -1888,11 +1888,12 @@ mod tests {
             .unwrap();
         assert!(made.success());
         let stop = Arc::new(AtomicBool::new(false));
-        // A read every 100 ms (8 KB on macOS): a 96 KB line takes over a
-        // second, well past the timeout, but no gap comes close to it.
+        // A read every 100 ms (8 KB on macOS, 16 KB on Linux): past what the
+        // pipe holds (64 KB on Linux), a 192 KB line takes 800 ms or more,
+        // well past the timeout, but no gap comes close to it.
         let timeout = Duration::from_millis(400);
         let reader = slow_reader(fifo_path(dir, 1), Duration::from_millis(100), stop.clone());
-        let big = "x".repeat(96 * 1024);
+        let big = "x".repeat(192 * 1024);
         let start = std::time::Instant::now();
         write_line(dir, 1, &big, Patience::Progress(timeout)).unwrap();
         assert!(start.elapsed() > timeout, "{:?}", start.elapsed());
