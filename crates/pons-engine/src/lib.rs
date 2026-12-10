@@ -19,6 +19,8 @@ pub use clean::{
     plan as lane_clean_plan, recheck as lane_clean_recheck, take_out as lane_clean_take_out,
 };
 mod conflicts;
+mod cost;
+pub use cost::{BlocksShared, CostTally, LaneCost};
 mod cow;
 pub use cow::enabled as cow_enabled;
 mod error;
@@ -40,7 +42,7 @@ mod save;
 mod scope;
 mod secrets;
 mod settings;
-mod timing;
+pub mod timing;
 mod undo;
 mod unland;
 

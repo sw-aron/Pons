@@ -1145,6 +1145,20 @@ enum LaneCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// What a lane costs on disk, or every lane with none named: files,
+    /// folders, bytes, blocks where the file system reports them, build
+    /// output separately, jj's stat cache and the git index.
+    ///
+    /// Copy-on-write clones share blocks, so allocated sizes (what `du`
+    /// adds up) overstate a cloned lane. On APFS the report adds up each
+    /// file's private size (blocks no other file shares); on ext4 there
+    /// are no clones, so allocated is real; on btrfs or XFS it can't tell
+    /// and says so. File system records per file aren't counted: the file
+    /// and folder counts stand for them. Reads only.
+    Cost {
+        /// The lane to measure. Omit for every lane.
+        name: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2669,6 +2683,11 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await?;
             out.print(&report, || render_lane_clean(&report))
+        }
+        Command::Lane(LaneCommand::Cost { name }) => {
+            let report: pons_api::lane_cost::LaneCostReport =
+                call(&cwd, Request::LaneCost { lane: name }).await?;
+            out.print(&report, || render_lane_cost(&report))
         }
         Command::Snapshot { lane } => {
             let lane = lane.or_else(|| current_lane(&cwd));
@@ -8796,6 +8815,136 @@ fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
 }
 
+fn render_lane_cost(report: &pons_api::lane_cost::LaneCostReport) -> String {
+    use pons_api::lane_clean::human_bytes;
+    use pons_engine::{BlocksShared, CostTally};
+    let count = |n: u64| {
+        let digits = n.to_string();
+        let mut out = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out
+    };
+    let sizes = |t: &CostTally, shared: Option<BlocksShared>| {
+        let n = |k: u64, one: &str, many: &str| {
+            format!("{} {}", count(k), if k == 1 { one } else { many })
+        };
+        let mut parts = vec![
+            n(t.files, "file", "files"),
+            n(t.folders, "folder", "folders"),
+        ];
+        if t.links > 0 {
+            parts.push(n(t.links, "link", "links"));
+        }
+        parts.push(format!("{} of data", human_bytes(t.bytes)));
+        match t.allocated_bytes {
+            Some(a) => parts.push(format!("{} allocated", human_bytes(a))),
+            // A sum where some lane's couldn't be read (Windows lanes
+            // aren't asked; not worth a word when none is).
+            None if shared.is_none()
+                && report
+                    .lanes
+                    .iter()
+                    .any(|l| l.total.allocated_bytes.is_some()) =>
+            {
+                parts.push("allocated not known for every lane".into())
+            }
+            None => {}
+        }
+        match (t.private_bytes, shared) {
+            (Some(p), _) => parts.push(format!("{} its own", human_bytes(p))),
+            (None, Some(BlocksShared::Unknown)) => parts.push("shared blocks unknown".into()),
+            (None, None) if report.lanes.iter().any(|l| l.total.private_bytes.is_some()) => {
+                parts.push("its own not known for every lane".into())
+            }
+            _ => {}
+        }
+        parts.join(", ")
+    };
+    let mut lines = Vec::new();
+    if report.lanes.is_empty() && report.errors.is_empty() {
+        return "No lanes.".into();
+    }
+    for lane in &report.lanes {
+        let fs = lane.filesystem.as_deref().unwrap_or("file system unknown");
+        lines.push(format!("{} ({fs}): {}", lane.lane, lane.path));
+        lines.push(format!(
+            "  all: {}",
+            sizes(&lane.total, Some(lane.blocks_shared))
+        ));
+        match &lane.build_output_unknown {
+            Some(why) => lines.push(format!("  build output: can't tell ({why})")),
+            None if lane.build_output.entries() == 0 => {
+                lines.push("  build output: none".into());
+            }
+            None => lines.push(format!(
+                "  build output ({}): {}",
+                lane.build_output_paths.join(", "),
+                sizes(&lane.build_output, Some(lane.blocks_shared))
+            )),
+        }
+        let mut books = Vec::new();
+        if let Some(b) = lane.tree_state_bytes {
+            books.push(format!("jj stat cache {}", human_bytes(b)));
+        }
+        if let Some(b) = lane.git_index_bytes {
+            books.push(format!("git index {}", human_bytes(b)));
+        }
+        if !books.is_empty() {
+            lines.push(format!("  {}", books.join(", ")));
+        }
+        if lane.unreadable > 0 {
+            lines.push(format!("  {} entries couldn't be read", lane.unreadable));
+        }
+        if lane.other_filesystems > 0 {
+            lines.push(format!(
+                "  {} folders on another file system left out",
+                lane.other_filesystems
+            ));
+        }
+    }
+    if report.lanes.len() > 1 {
+        let incomplete = if report.incomplete {
+            " (incomplete: some lanes or entries couldn't be measured, see above and below)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "All lanes{incomplete}: {}",
+            sizes(&report.total, None)
+        ));
+        lines.push(format!(
+            "  build output: {}; jj stat caches {}, git indexes {}",
+            sizes(&report.build_output, None),
+            human_bytes(report.tree_state_bytes),
+            human_bytes(report.git_index_bytes)
+        ));
+    }
+    let shared: Vec<BlocksShared> = report.lanes.iter().map(|l| l.blocks_shared).collect();
+    if shared.contains(&BlocksShared::Measured) {
+        lines.push(
+            "\"Its own\" is blocks no other file shares (APFS): about what removing the lane \
+frees, besides file system records for its files and folders."
+                .into(),
+        );
+    }
+    if shared.contains(&BlocksShared::Unknown) {
+        lines.push(
+            "Clones may share blocks here and the file system doesn't say how many: allocated is \
+an upper bound. Compare free space before and after making a lane for the real figure."
+                .into(),
+        );
+    }
+    for e in &report.errors {
+        lines.push(format!("couldn't measure {e}"));
+    }
+    lines.join("\n")
+}
+
 fn render_lane_clean(report: &pons_api::LaneCleanReport) -> String {
     use pons_api::lane_clean::human_bytes;
     if report.lanes.is_empty() {
@@ -8888,6 +9037,7 @@ mod tests {
             ("lane describe", "pons_lane_describe"),
             ("lane rm", "pons_lane_rm"),
             ("lane clean", "pons_lane_clean"),
+            ("lane cost", "pons_lane_cost"),
             ("lane scope", "pons_lane_scope"),
             ("approve", "pons_approve"),
             ("lanes", "pons_lanes"),

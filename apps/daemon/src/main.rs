@@ -637,6 +637,11 @@ pub(crate) async fn handle(
     if matches!(envelope.request, Request::Storage { .. }) {
         return pons_api::storage::serve(&root, envelope.request).await;
     }
+    // Measuring lanes walks every file in them: not on the repo's thread
+    // either.
+    if matches!(envelope.request, Request::LaneCost { .. }) {
+        return pons_api::lane_cost::serve(&root, envelope.request).await;
+    }
     let handle = {
         let mut repos = daemon.repos.lock().expect("repo registry poisoned");
         match repos.get(&root) {

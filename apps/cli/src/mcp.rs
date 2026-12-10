@@ -1338,6 +1338,14 @@ pub struct StorageArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct LaneCostArgs {
+    /// The lane to measure. Omit for every lane.
+    pub lane: Option<String>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaneCleanupArgs {
     /// true to clean finished lanes automatically, false to only clean by hand. Omit to keep.
     pub enabled: Option<bool>,
@@ -5484,6 +5492,24 @@ Answers from the last measurement; refresh=true measures again and waits. Change
             },
         )
         .await
+    }
+
+    #[tool(
+        description = "What a lane (lane) or every lane (omit lane) costs on disk: files, folders, links, bytes of \
+data, allocated blocks, build output separately (what pons_lane_cleanup's rules name, with its paths), jj's stat cache \
+(tree_state_bytes) and the lane's git index (git_index_bytes), plus totals. Copy-on-write clones share blocks: \
+blocks_shared says whether private_bytes (blocks no other file shares; APFS) was measured, there are no clones \
+(none: allocated is real, e.g. ext4), or it can't be told (unknown: allocated is an upper bound, e.g. btrfs). File \
+system records per file aren't counted; the file and folder counts stand for them. Hard-linked files' blocks count \
+once (private only if every name is inside). A size missing for some file or lane is absent from the sum, not zero; \
+incomplete marks totals that miss a lane, unreadable entries or unknown build output. Reads only."
+    )]
+    async fn pons_lane_cost(
+        &self,
+        Parameters(args): Parameters<LaneCostArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::LaneCost { lane: args.lane })
+            .await
     }
 
     #[tool(

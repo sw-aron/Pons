@@ -251,6 +251,7 @@ fn agent_workflow_over_mcp() {
             "pons_lane_clean",
             "pons_lane_cleanup",
             "pons_lane_clone",
+            "pons_lane_cost",
             "pons_lane_describe",
             "pons_lane_new",
             "pons_lane_rm",

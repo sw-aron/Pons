@@ -31,6 +31,7 @@ mod fix;
 mod github_app;
 mod issues;
 pub mod lane_clean;
+pub mod lane_cost;
 pub use lane_clean::{CleanupKept, LaneCleanReport, LaneCleanResult, LaneCleanupSettings};
 pub use storage::{LaneSizes, LaneStorage, Size, StorageReport};
 pub mod machines;
@@ -229,6 +230,14 @@ pub enum Request {
         /// Only say what would go and how much; changes nothing at all.
         #[serde(default)]
         dry_run: bool,
+    },
+    /// What a lane (or every lane) costs on disk: files, folders, bytes,
+    /// blocks where the file system reports them (APFS: blocks no other
+    /// file shares), build output separately, jj's stat cache and the git
+    /// index. Reads only.
+    LaneCost {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
     },
     /// Show or change build output cleanup: whether finished lanes are
     /// cleaned automatically, and which folders count (`reset`: the default
@@ -1278,6 +1287,7 @@ impl Request {
                 }
                 | Request::LaneClean { dry_run: true, .. }
                 | Request::Storage { .. }
+                | Request::LaneCost { .. }
                 | Request::LaneCleanup {
                     auto: None,
                     paths: None,
@@ -1646,13 +1656,16 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                         .map_err(|e: pons_core::ParseError| e.0)?,
                 )
             };
+            let mut t = pons_engine::timing::Phases::new("lane new request");
             // Low on space: the disk guard starts cleaning finished lanes in
             // the background (the lane is made either way).
             disk_guard::before_lane_new(repo.root());
+            t.mark("disk guard");
             let view = repo
                 .lane_new_scoped(&name, &intent, Provenance { actor, thread }, scope)
                 .await
                 .map_err(err)?;
+            t.mark("lane");
             match issue {
                 Some(issue) => {
                     repo.link_lane_issue(&name, &format!("L{}", issue.id))
@@ -1911,6 +1924,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::Storage { refresh, wait } => {
             json(storage::show(repo.root(), refresh, wait).await?)
         }
+        Request::LaneCost { lane } => json(lane_cost::cost(repo, lane)?),
         Request::LaneCleanup { auto, paths, reset } => {
             if auto.is_some() || paths.is_some() || reset {
                 chat::approvals::refuse_owner_only_in_runs("which build output is cleaned")?;

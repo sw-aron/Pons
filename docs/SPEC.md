@@ -595,6 +595,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Land | `pons land [lane] [--test] [--fix [--agent] [--model]] [--allow-secret <file:line>]...` | `pons_land` (`test`, `fix`, `agent`, `model`, `allow_secrets`) |
 | Remove a lane (its private folder is archived; `--if-finished`: only if it's still finished when removed) | `pons lane rm <name> [--if-finished]` | `pons_lane_rm` |
 | Delete build output from a lane or every finished lane | `pons lane clean [<lane>\|--finished] [--dry-run]` | `pons_lane_clean` (`lane`, `finished`, `dry_run`) |
+| What lanes cost on disk (files, folders, bytes, blocks, build output, stat cache, git index) | `pons lane cost [<lane>]` | `pons_lane_cost` (`lane`) |
 | Build output cleanup settings (changing them is the owner's) | `pons lane-cleanup [on\|off] [--paths a,b\|--reset]` | `pons_lane_cleanup` (`enabled`, `paths`, `reset`) |
 | Free space: the disk guard's state (volumes, thresholds, what's reclaimable, whether starts are refused) | `pons disk-guard show [--reclaimable]` | `pons_disk_guard` (`reclaimable`) |
 | Clean finished lanes where free space is below the warning line | `pons disk-guard clean` | `pons_disk_guard_clean` |
@@ -4351,7 +4352,62 @@ the kind matches, and the path isn't one where step 4 found a difference.
 Anything else is left for git to check by content, so this can only skip work,
 never hide a change. It runs after a full checkout too.
 
-`PONS_TIMING=1` prints each phase of `lane new` in milliseconds to stderr.
+`PONS_TIMING=1` prints each phase of `lane new` in milliseconds to stderr:
+`adopt`, `load repo`, `git worktree`, `workspace init`, `lane change`, `git
+index write` (jj writing the lane's index from trunk's tree), `commit op`,
+then `clone` (the attempt) and `tree_state copy`, `check out`, `verify
+snapshot`, `save wc`, or, where the file system can't clone, `clone refused`
+(clearing up) and `full check out`, `index fill` (the git index stat
+data), `lane files` (the `.jj` ignore, the private folder, the pointer back
+to the main checkout), `metadata` and `view`. A scoped lane prints a second
+line, `lane new scoped` (`exclusive check`, `lane new`, `scope permissions`,
+`view`), and a request through the API a third, `lane new request` (`disk
+guard`, `lane`).
+
+### What a lane costs (`pons lane cost`)
+
+`pons lane cost [<lane>] [--json]` (MCP `pons_lane_cost`) measures one lane,
+or every lane with none named, and adds them up. It reads only and takes no
+lock. Per lane:
+
+- **`total`**: files, folders and symbolic links in the lane folder (not
+  its `.git` file or `.jj` folder; the private folder counts), the bytes of
+  data in the files, and the blocks allocated to them (`allocated_bytes`,
+  `st_blocks`; absent on Windows).
+- **`build_output`**: the part of `total` that the repo's cleanup rules
+  (`pons lane-cleanup`) name where git ignores it, the same planner `pons
+  lane clean` uses, with its paths. Where the lane folder fails cleanup's
+  checks (on Windows, for now) `build_output_unknown` says why.
+- **`tree_state_bytes`** (jj's stat cache) and **`git_index_bytes`** (the
+  lane's index in `.git/worktrees/<lane>/`).
+- **`blocks_shared`**: clones share blocks, so allocated sizes (what `du`
+  adds up) overstate a cloned lane. `measured`: the file system said how much
+  of each file no other file shares (APFS's private size,
+  `ATTR_CMNEXT_PRIVATESIZE`), added up as `private_bytes`, about what
+  removing the lane frees (data just written may not count until the file
+  system writes it out, a few seconds later). `none`: no clones on this file system (ext4,
+  HFS+, Windows, where Pons doesn't clone), so allocated is real. `unknown`:
+  clones may share blocks and the file system doesn't say how many (btrfs,
+  XFS, ...), so allocated is an upper bound; compare free space before and
+  after making a lane (`scripts/bench.sh` does).
+
+A file with several names (hard links; cargo makes them in `target/`)
+counts once per name in the counts and data bytes but its blocks once, and
+its private blocks only where every name is in the lane (for
+`build_output`, in build output): a name elsewhere keeps them. A size that
+couldn't be read for some file, or some lane, is left out of the sum
+(absent), not counted as zero; with every lane, `incomplete` says the totals
+miss a lane that couldn't be measured, unreadable entries or build output
+that couldn't be told apart.
+
+None of these count the file system's own records for each file and folder
+(inodes, extent maps), which is all an unchanged clone costs; the counts
+stand for them. Mounts inside a lane aren't entered (`other_filesystems`).
+In `ponsd` the walk runs on a thread of its own, not the repo's.
+`PONS_TIMING=1` prints `lane cost` phases (the build output plan, the walk).
+What the measurements showed, and what they mean for sparse lanes and a seed
+checkout: [docs/design/lighter-lanes.md](design/lighter-lanes.md) ›
+Measurements (stage A).
 
 Ignored files (`node_modules`, `target/`, other build output) are cloned too, so
 a new lane starts with whatever the main checkout has built, at no disk cost;
@@ -6388,3 +6444,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-09 | Storage view (stage 3 of lane storage): sizes are measured in the background into a per-repo cache (`.pons/storage.json`) that requests answer from at once, rather than walked on demand, because build folders take minutes to walk; a stale cache starts a new measurement and only an explicit wait blocks. Build output is stage 1's planner's answer, so "what cleaning frees" matches what `pons lane clean` deletes. Sizes are allocated blocks, an upper bound under copy-on-write clones ("up to"), with APFS's per-file private size as the lower bound where it exists, rather than a single figure that is either inflated or unknowable. The page adds no deletion path: cleaning is stage 1's flow and removal is `lane_remove` after stage 1's dry run has re-checked the lane, both offered only for landed lanes nothing is using. The phone gets a one-line read-only summary, since it was a single read request. |
 | 2026-12-09 | MCP connections (L127), step 1: a machine-level store of remote MCP servers with per-repo access granted only by the owner. Static bearer tokens come from existing Pons secrets until OAuth sign-in (step 2) and the app page (step 3). |
 | 2026-12-09 | MCP connections pass through Pons (the owner's decision) instead of reaching sessions as `http` servers with a `headersHelper`: two security reviews of the helper design found the token on argv as a session capability, the run's identity selectable by the caller, redaction that missed rotated and shadowed values, and approval cards keeping tool inputs, and each fix added machinery while sessions could still read the token. Now `ponsd` alone holds tokens and calls the servers, sessions see the tools on Pons's own `pons` server as `<connection>__<tool>`, and `pons mcp` forwards calls on `ponsd`'s socket for the run it serves, the identity approvals already use, with the grant checked on every call. Redaction, sessions and the helper went; OAuth refresh (step 2) needs only `ponsd`. |
+| 2026-12-09 | Lane cost (stage 5 of lane storage, stage A: measure): `pons lane cost` reports counts (files, folders, links), data bytes and allocated blocks per lane, with build output taken from cleanup's own planner so stage 1, stage 2 and this report agree on what build output is, and jj's stat cache and the git index apart. Shared blocks are reported as the file system allows instead of guessed: APFS turned out to say per file how much no other file shares (`ATTR_CMNEXT_PRIVATESIZE`), so on macOS the report adds that up; on ext4 allocated blocks are real; on btrfs and XFS it says it can't tell rather than reading extent maps (`FIEMAP`), which nothing here could test. It reads only, takes no lock, and in `ponsd` runs off the repo's thread like `lane clean`. `lane new`'s `PONS_TIMING` phases were split further (load repo, index fill, lane files, metadata, view; a line for scoped lanes and one for the API request) and `scripts/bench.sh` gained a scoped-lane row, the cost report per lane and the phases. |

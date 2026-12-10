@@ -438,6 +438,7 @@ impl PonsRepo {
             .await
             .ctx("loading repo")?;
         let trunk = self.trunk_commit(&repo).await?;
+        t.mark("load repo");
         // Back the lane with a real git worktree, so git, editors and agents
         // that expect a git repo work inside it.
         git::create_worktree(repo.store(), self.git_subprocess_options()?, &path)
@@ -479,7 +480,8 @@ impl PonsRepo {
         git::reset_head(tx.repo_mut(), &ws_name, &path, (None, &wc))
             .await
             .ctx("setting lane git HEAD")?;
-        t.mark("git index");
+        // jj writes the lane's whole git index from trunk's tree here.
+        t.mark("git index write");
         let repo = tx
             .commit(format!("pons: new lane {name}"))
             .await
@@ -545,7 +547,7 @@ impl PonsRepo {
         if let Some(differs) = differs {
             self.fill_lane_git_index(&path, &wc, differs).await;
         }
-        t.mark("git index stats");
+        t.mark("index fill");
         ignore_jj_dir(&path)?;
         // Best effort: agents are told to keep private notes here.
         let _ = crate::clean::ensure_private_dir(&path);
@@ -555,6 +557,7 @@ impl PonsRepo {
         let pointer = path.join(".jj").join(LANE_ROOT_POINTER);
         std::fs::write(&pointer, self.root.to_string_lossy().as_bytes())
             .map_err(io_err(format!("writing {}", pointer.display())))?;
+        t.mark("lane files");
 
         let lane = Lane {
             name: name.to_owned(),
@@ -566,8 +569,9 @@ impl PonsRepo {
             created_at: now(),
         };
         self.meta.insert_lane(&lane)?;
+        t.mark("metadata");
         let view = self.view_lane(&repo, lane).await;
-        t.mark("finish");
+        t.mark("view");
         view
     }
 
@@ -1408,16 +1412,17 @@ impl PonsRepo {
         // Never clone a folder that contains the lanes themselves.
         let keep_out = |p: &Path| lanes_dir.starts_with(canonical(p));
         let state = |root: &Path| root.join(".jj").join("working_copy").join("tree_state");
-        let result =
-            crate::cow::clone_dir_contents(&self.root, lane, &skip, &keep_out).and_then(|_| {
-                t.mark("clonefile");
-                std::fs::copy(state(&self.root), state(lane)).map(|_| ())
-            });
-        t.mark("tree_state copy");
+        let cloned = crate::cow::clone_dir_contents(&self.root, lane, &skip, &keep_out);
+        t.mark("clone");
+        let result = cloned.and_then(|_| std::fs::copy(state(&self.root), state(lane)).map(|_| ()));
         match result {
-            Ok(()) => true,
+            Ok(()) => {
+                t.mark("tree_state copy");
+                true
+            }
             Err(_) => {
                 let _ = crate::cow::clear_dir(lane, &[".git", ".jj"]);
+                t.mark("clone refused");
                 false
             }
         }

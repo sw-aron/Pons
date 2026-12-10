@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 /// Whether `PONS_TIMING` asks for timings.
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     matches!(
         std::env::var("PONS_TIMING").ok().as_deref().map(str::trim),
         Some("1" | "on" | "true" | "yes")
@@ -19,7 +19,7 @@ pub(crate) fn enabled() -> bool {
 
 /// Records the time between successive [`Phases::mark`] calls and prints
 /// them when dropped, if timing is enabled. Costs nothing otherwise.
-pub(crate) struct Phases {
+pub struct Phases {
     label: &'static str,
     start: Instant,
     last: Instant,
@@ -27,7 +27,7 @@ pub(crate) struct Phases {
 }
 
 impl Phases {
-    pub(crate) fn new(label: &'static str) -> Self {
+    pub fn new(label: &'static str) -> Self {
         let now = Instant::now();
         Phases {
             label,
@@ -38,7 +38,7 @@ impl Phases {
     }
 
     /// End the current phase and name it.
-    pub(crate) fn mark(&mut self, phase: &'static str) {
+    pub fn mark(&mut self, phase: &'static str) {
         if let Some(phases) = &mut self.phases {
             let now = Instant::now();
             phases.push((phase, now.duration_since(self.last).as_millis()));

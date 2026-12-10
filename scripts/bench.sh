@@ -12,6 +12,14 @@
 #   PONSD     ponsd binary for the daemon measurements (default: next to
 #             $PONS, else on PATH); "skip" leaves them out
 #   DISK_TARGET_MB  max real disk growth per new lane for a pass (default: 64)
+#   SCOPE     glob for the scoped-lane row (default: the first tracked
+#             top-level folder not starting with a dot, as `<folder>/**`)
+#
+# Lanes it makes: bench-a (default: copy-on-write where the file system
+# supports it), bench-b (PONS_COW=off: a full checkout, what a file system
+# without reflinks gets) and bench-s (default, scoped to $SCOPE). For each it
+# records the time, the `df` delta, `du`, `pons lane cost` and the
+# PONS_TIMING phases of `lane new`.
 set -euo pipefail
 
 REPO_URL="${REPO_URL:-https://github.com/torvalds/linux.git}"
@@ -87,6 +95,12 @@ REPO_KB=$(du -sk "$REPO" | awk '{ print $1 }')
 
 git -C "$REPO" config user.name "pons-bench"
 git -C "$REPO" config user.email "bench@example.invalid"
+# The bench measures Pons, not the repo's own checks: without this a repo
+# that requires checks before landing (Pons itself) can't land bench-a.
+if [ -f "$REPO/pons.toml" ]; then
+  git -C "$REPO" rm --quiet pons.toml
+  git -C "$REPO" commit --quiet -m "bench: no landing checks"
+fi
 
 timed "$PONS" -C "$REPO" init --lanes-dir "$WORK/lanes"
 INIT_MS=$LAST_MS
@@ -94,23 +108,73 @@ INIT_MS=$LAST_MS
 
 lane_path() { "$PONS" -C "$REPO" lane show "$1" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["path"])'; }
 
-create_lane() { # name -> sets LAST_MS, LANE_FREE_KB, LANE_DU_KB, LANE_DIR
-  local name="$1" before after
+# `pons lane cost <lane> --json`, that lane's entry, compact.
+lane_cost_json() {
+  "$PONS" -C "$REPO" lane cost "$1" --json |
+    python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["lanes"][0], separators=(",", ":")))'
+}
+
+# The PONS_TIMING lines in a stderr capture, as a JSON list.
+timing_json() {
+  python3 -c '
+import json, sys
+print(json.dumps([l.strip() for l in open(sys.argv[1]) if l.startswith("pons timing ")]))
+' "$1"
+}
+
+create_lane() { # name [lane new args...] -> sets LAST_MS, LANE_FREE_KB, LANE_DU_KB, LANE_DIR, LANE_COST, LANE_TIMING, COST_MS
+  local name="$1" before after err start end
+  shift
+  err="$WORK/lane-new-$name.err"
   sync
   before=$(free_kb)
-  timed "$PONS" -C "$REPO" lane new "$name" -i "bench"
+  start=$(now_ms)
+  PONS_TIMING=1 "$PONS" -C "$REPO" lane new "$name" -i "bench" "$@" >/dev/null 2>"$err" || { cat "$err" >&2; return 1; }
+  end=$(now_ms)
+  LAST_MS=$((end - start))
+  grep "pons timing" "$err" >&2 || true
   sync
   after=$(free_kb)
   LANE_FREE_KB=$((before - after))
   LANE_DIR="$(lane_path "$name")"
   LANE_DU_KB=$(du -sk "$LANE_DIR" | awk '{ print $1 }')
+  LANE_TIMING="$(timing_json "$err")"
+  start=$(now_ms)
+  LANE_COST="$(lane_cost_json "$name")"
+  end=$(now_ms)
+  COST_MS=$((end - start))
 }
 
 create_lane bench-a
 LANE_A_MS=$LAST_MS; LANE_A_FREE_KB=$LANE_FREE_KB; LANE_A_DU_KB=$LANE_DU_KB; LANE_A_DIR="$LANE_DIR"
+LANE_A_COST="$LANE_COST"; LANE_A_TIMING="$LANE_TIMING"; COST_A_MS=$COST_MS
+
+# Where the mount table didn't say (macOS paths through a firmlink like
+# /tmp), the file system `pons lane cost` saw.
+if [ -z "$FS" ]; then
+  FS="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("filesystem") or "")' "$LANE_A_COST")"
+fi
 
 PONS_COW=off create_lane bench-b
 LANE_B_MS=$LAST_MS; LANE_B_FREE_KB=$LANE_FREE_KB; LANE_B_DU_KB=$LANE_DU_KB
+LANE_B_COST="$LANE_COST"; LANE_B_TIMING="$LANE_TIMING"
+
+# (awk reads to the end: stopping early would kill git with SIGPIPE, which
+# pipefail turns into a failed bench.)
+if [ -z "${SCOPE:-}" ]; then
+  SCOPE="$(git -C "$REPO" ls-files | awk -F/ 'NF > 1 && $1 !~ /^\./ && !found { print $1; found = 1 }')/**"
+fi
+# Tracked files the scope covers (a `<folder>/**` scope by prefix, any
+# other by a shell-style match; only a guide to how much it leaves out).
+SCOPE_FILES=$(git -C "$REPO" ls-files | python3 -c '
+import fnmatch, sys
+g = sys.argv[1]
+pre = g[:-2] if g.endswith("/**") else None
+print(sum(1 for l in sys.stdin if (l.startswith(pre) if pre else fnmatch.fnmatch(l.strip(), g))))
+' "$SCOPE")
+create_lane bench-s --scope "$SCOPE"
+LANE_S_MS=$LAST_MS; LANE_S_FREE_KB=$LANE_FREE_KB; LANE_S_DU_KB=$LANE_DU_KB
+LANE_S_COST="$LANE_COST"; LANE_S_TIMING="$LANE_TIMING"
 
 timed "$PONS" -C "$LANE_A_DIR" snapshot
 SNAP_NOOP_MS=$LAST_MS
@@ -162,6 +226,33 @@ else
 fi
 
 mb() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1024 }'; }
+
+cost_rows() {
+  python3 - "$LANE_A_COST" "$LANE_B_COST" "$LANE_S_COST" <<'PYEOF'
+import json, sys
+def mb(b):
+    if b is None:
+        return "n/a"
+    return f"{b / 1048576:.1f} MB" if b >= 1048576 else f"{b / 1024:.0f} KB"
+print("| `pons lane cost` | files | folders | data | allocated | its own | blocks shared | jj stat cache | git index | build output |")
+print("|---|---|---|---|---|---|---|---|---|---|")
+for name, raw in zip(["default", "`PONS_COW=off`", "scoped"], sys.argv[1:]):
+    c = json.loads(raw)
+    t = c["total"]
+    print(f"| {name} | {t['files']} | {t['folders']} | {mb(t['bytes'])} | {mb(t.get('allocated_bytes'))} | "
+          f"{mb(t.get('private_bytes'))} | {c['blocks_shared']} | {mb(c.get('tree_state_bytes'))} | "
+          f"{mb(c.get('git_index_bytes'))} | {mb(c['build_output']['bytes'])} |")
+PYEOF
+}
+
+timing_rows() {
+  python3 - "$LANE_A_TIMING" "$LANE_B_TIMING" "$LANE_S_TIMING" <<'PYEOF'
+import json, sys
+for name, raw in zip(["default", "PONS_COW=off", "scoped"], sys.argv[1:]):
+    for line in json.loads(raw):
+        print(f"- {name}: `{line}`")
+PYEOF
+}
 disk_verdict() { if [ $(($1 / 1024)) -lt "$DISK_TARGET_MB" ]; then echo pass; else echo miss; fi; }
 
 V_INIT=$(verdict "$INIT_MS" 60000)
@@ -187,6 +278,8 @@ cat > "$WORK/bench.json" <<JSON
     "init": $INIT_MS,
     "lane_new_default": $LANE_A_MS,
     "lane_new_cow_off": $LANE_B_MS,
+    "lane_new_scoped": $LANE_S_MS,
+    "lane_cost_default": $COST_A_MS,
     "snapshot_noop": $SNAP_NOOP_MS,
     "snapshot_one_file_edit": $SNAP_EDIT_MS,
     "land_one_file": $LAND_MS,
@@ -198,7 +291,20 @@ cat > "$WORK/bench.json" <<JSON
     "lane_default_du": $LANE_A_DU_KB,
     "lane_default_free_delta": $LANE_A_FREE_KB,
     "lane_cow_off_du": $LANE_B_DU_KB,
-    "lane_cow_off_free_delta": $LANE_B_FREE_KB
+    "lane_cow_off_free_delta": $LANE_B_FREE_KB,
+    "lane_scoped_du": $LANE_S_DU_KB,
+    "lane_scoped_free_delta": $LANE_S_FREE_KB
+  },
+  "scope": {"glob": "$SCOPE", "files": $SCOPE_FILES},
+  "lane_cost": {
+    "default": $LANE_A_COST,
+    "cow_off": $LANE_B_COST,
+    "scoped": $LANE_S_COST
+  },
+  "lane_new_timing": {
+    "default": $LANE_A_TIMING,
+    "cow_off": $LANE_B_TIMING,
+    "scoped": $LANE_S_TIMING
   },
   "targets": {
     "init_ms": {"target": 60000, "verdict": "$V_INIT"},
@@ -221,7 +327,9 @@ cat <<MD
 | git clone | $CLONE_MS ms | | |
 | \`pons init\` | $INIT_MS ms | < 60000 ms | $V_INIT |
 | \`lane new\` (default, copy-on-write if supported) | $LANE_A_MS ms | < 2000 ms | $V_LANE |
-| \`lane new\` (\`PONS_COW=off\`, full checkout) | $LANE_B_MS ms | | |
+| \`lane new\` (\`PONS_COW=off\`: full checkout, as without reflinks) | $LANE_B_MS ms | | |
+| \`lane new --scope '$SCOPE'\` (default; $SCOPE_FILES files in scope) | $LANE_S_MS ms | | |
+| \`lane cost\` of the default lane | $COST_A_MS ms | | |
 | \`snapshot\`, nothing changed (no daemon, full scan) | $SNAP_NOOP_MS ms | | |
 | \`snapshot\`, one file edited (no daemon) | $SNAP_EDIT_MS ms | | |
 | \`snapshot\` through ponsd, first (full scan) | $D_FIRST_MS ms | | |
@@ -233,7 +341,15 @@ cat <<MD
 |---|---|---|---|---|
 | default | $(mb "$LANE_A_DU_KB") MB | $(mb "$LANE_A_FREE_KB") MB | ~0 (< $DISK_TARGET_MB MB) | $V_DISK |
 | \`PONS_COW=off\` | $(mb "$LANE_B_DU_KB") MB | $(mb "$LANE_B_FREE_KB") MB | | |
+| scoped | $(mb "$LANE_S_DU_KB") MB | $(mb "$LANE_S_FREE_KB") MB | | |
 
-\`du\` counts cloned files at full size on APFS, so trust the \`df\` delta.
+$(cost_rows)
+
+\`du\` counts cloned files at full size on APFS, so trust the \`df\` delta,
+or "its own" (blocks no other file shares) where the file system measures it.
+
+\`lane new\` phases (PONS_TIMING, ms):
+
+$(timing_rows)
 Raw numbers: \`$WORK/bench.json\`.
 MD
