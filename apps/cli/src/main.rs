@@ -2254,7 +2254,13 @@ enum McpConnectionCommand {
     },
     /// A connection's status: connected, expired (sign in again) or never
     /// signed in, and a sign-in under way.
-    Status { name: String },
+    Status {
+        name: String,
+        /// Also ask its server (through ponsd) whether it answers and how
+        /// many tools it offers.
+        #[arg(long)]
+        check: bool,
+    },
     /// Let a repo's chats and agents use a connection (default: the repo
     /// you're in). People only.
     Grant {
@@ -5060,6 +5066,18 @@ fn render_mcp_connection_status(s: &pons_api::mcp_connections::ConnectionStatus)
             _ => {}
         }
     }
+    if let Some(check) = &s.check {
+        text.push_str(&match (check.check.as_str(), check.tools) {
+            ("ok", Some(tools)) => format!(
+                "\n  its server answered: {tools} tool{}",
+                if tools == 1 { "" } else { "s" }
+            ),
+            (kind, _) => format!(
+                "\n  checking its server: {kind}: {}",
+                check.error.as_deref().unwrap_or_default()
+            ),
+        });
+    }
     text.push_str(&format!("\n  access: {}", conn.access_label()));
     text
 }
@@ -5167,10 +5185,17 @@ async fn run_mcp_connection(cwd: &Path, out: &Output, cmd: McpConnectionCommand)
                 }
             }
         }
-        McpConnectionCommand::Status { name } => {
-            let status = conns::connection_status(cwd, &name)
+        McpConnectionCommand::Status { name, check } => {
+            let mut status = conns::connection_status(cwd, &name)
                 .await
                 .map_err(|e| anyhow!(e))?;
+            if check {
+                status.check = Some(
+                    conns::connection_check(&name, actor.as_deref())
+                        .await
+                        .map_err(|e| anyhow!(e))?,
+                );
+            }
             out.print(&status, || render_mcp_connection_status(&status))
         }
         McpConnectionCommand::Grant { name, repo, all } => {

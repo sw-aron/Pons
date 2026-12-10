@@ -5,7 +5,8 @@
 //! - **Managing**: list, add and remove a connection; grant and revoke a
 //!   repo's access; sign in to an OAuth connection ([`connection_sign_in`],
 //!   done by `ponsd` in [`crate::mcp_oauth`]) and see where it stands
-//!   ([`connection_status`]). Signing in is the owner's, like granting. Granting and revoking are the owner's: refused from
+//!   ([`connection_status`]). Signing in and checking a server
+//!   ([`connection_check`]) are the owner's, like granting. Granting and revoking are the owner's: refused from
 //!   inside a chat's or agent's run and for an agent actor (an agent may
 //!   only ask). Adding and removing ask the owner when a run does them (see
 //!   `ASK_OWNER` in [`crate::chat::approvals`]).
@@ -233,6 +234,99 @@ pub struct ConnectionStatus {
     /// The latest sign-in `ponsd` started (none without `ponsd`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<crate::mcp_oauth::SignInProgress>,
+    /// What asking its server just now found, when asked for
+    /// ([`connection_check`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<ConnectionCheck>,
+}
+
+/// What checking a connection found: whether its server answers with the
+/// token, and how many tools it offers. Fixed text only, like every
+/// failure here: nothing the server sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionCheck {
+    /// `ok` (it answered and listed its tools), `unreachable` (it couldn't
+    /// be reached, timed out or had a server error), `refused` (it refused
+    /// the token), `not_ready` (not signed in, expired, or its secret isn't
+    /// set: nothing was sent) or `error` (anything else).
+    pub check: String,
+    /// How many tools it offers, when `ok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<usize>,
+    /// Why not, when not `ok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Unix seconds.
+    pub checked_at: i64,
+}
+
+/// Ask a connection's server, through `ponsd` (which alone reads its
+/// token), whether it answers and how many tools it offers. Its tools
+/// aren't passed on, only counted.
+///
+/// The owner's, like granting and signing in: it sends the token and may
+/// refresh an OAuth sign-in (or find it expired), whichever repos may use
+/// the connection. Refused inside a run and for an agent actor, before
+/// anything reaches `ponsd`; a chat or agent sees its connections' status
+/// and uses their tools instead.
+pub async fn connection_check(name: &str, actor: Option<&str>) -> Result<ConnectionCheck, String> {
+    owners_only("checking an MCP connection's server", actor)?;
+    store::get(name)?;
+    let request = crate::Request::McpConnectionCheck {
+        name: name.to_owned(),
+    };
+    crate::decode(crate::dispatch(Path::new("/"), request).await?)
+}
+
+/// [`connection_check`]'s work, in `ponsd`.
+fn check(name: &str) -> Result<ConnectionCheck, String> {
+    let connection = store::get(name)?;
+    let checked_at = store::now();
+    let before = status(&connection);
+    if before != "ready" {
+        return Ok(ConnectionCheck {
+            check: "not_ready".into(),
+            tools: None,
+            error: Some(status_text(&connection, before)),
+            checked_at,
+        });
+    }
+    let error = match list_tools(&connection) {
+        Ok(listed) => {
+            return Ok(ConnectionCheck {
+                check: "ok".into(),
+                tools: Some(listed.tools.len()),
+                error: None,
+                checked_at,
+            });
+        }
+        Err(error) => error,
+    };
+    // A refresh refused while checking marks it expired: say that.
+    let (check, error) = match store::get(name) {
+        Ok(now) if status(&now) == "expired" => ("not_ready", status_text(&now, "expired")),
+        _ => (check_kind(&error), error),
+    };
+    Ok(ConnectionCheck {
+        check: check.into(),
+        tools: None,
+        error: Some(error),
+        checked_at,
+    })
+}
+
+/// Which kind of failure a check's error is, from the fixed texts
+/// [`transport_failure`] and [`Session::refused`] make.
+fn check_kind(error: &str) -> &'static str {
+    let http = |c: u16| error.contains(&format!(" answered HTTP {c}:"));
+    if error.starts_with("couldn't reach the MCP connection ") || http(408) || (500..600).any(http)
+    {
+        "unreachable"
+    } else if http(401) || http(403) {
+        "refused"
+    } else {
+        "error"
+    }
 }
 
 /// One connection's status: connected, expired or never signed in (and
@@ -251,6 +345,7 @@ pub async fn connection_status(cwd: &Path, name: &str) -> Result<ConnectionStatu
     Ok(ConnectionStatus {
         info: ConnectionInfo::new(connection, in_scope),
         sign_in,
+        check: None,
     })
 }
 
@@ -415,6 +510,13 @@ pub fn serve(repo: &Path, request: crate::Request) -> Result<Value, String> {
         crate::Request::McpConnectionForget { name, generation } => {
             return crate::mcp_oauth::forget(&name, &generation)
                 .and_then(|f| serde_json::to_value(f).map_err(|e| e.to_string()));
+        }
+        crate::Request::McpConnectionCheck { name } => {
+            let checked = check(&name)?;
+            if let Some(error) = &checked.error {
+                eprintln!("ponsd: checking the MCP connection {name}: {error}");
+            }
+            return serde_json::to_value(checked).map_err(|e| e.to_string());
         }
         _ => {}
     }
@@ -1229,6 +1331,25 @@ mod tests {
     }
 
     #[test]
+    fn check_failures_are_sorted_by_their_fixed_text() {
+        let unreachable = transport_failure("docs", &ureq::Error::ConnectionFailed);
+        assert_eq!(check_kind(&unreachable), "unreachable");
+        let no_host = transport_failure("docs", &ureq::Error::HostNotFound);
+        assert_eq!(check_kind(&no_host), "unreachable");
+        let said = |status: u16| format!("the MCP connection docs answered HTTP {status}: why");
+        assert_eq!(check_kind(&said(503)), "unreachable");
+        assert_eq!(check_kind(&said(504)), "unreachable");
+        assert_eq!(check_kind(&said(401)), "refused");
+        assert_eq!(check_kind(&said(403)), "refused");
+        assert_eq!(check_kind(&said(404)), "error");
+        assert_eq!(
+            check_kind(&rpc_error("docs", &json!({"code": -32601}))),
+            "error"
+        );
+        assert_eq!(check_kind(WITHHELD), "error");
+    }
+
+    #[test]
     fn an_event_stream_answer_is_found_past_other_messages() {
         let stream = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n\
                       : a comment\n\
@@ -1257,6 +1378,7 @@ mod tests {
                 name: "d".into(),
                 generation: String::new(),
             },
+            crate::Request::McpConnectionCheck { name: "d".into() },
         ] {
             assert!(request.is_mcp_connection(), "{request:?}");
         }
@@ -1266,6 +1388,17 @@ mod tests {
     #[test]
     fn agents_cannot_grant() {
         assert!(owners_only("x", Some("agent:claude")).is_err());
+    }
+
+    /// Checking sends the token (and may refresh it), so an agent is
+    /// refused before anything is asked of ponsd or the store: the
+    /// connection here doesn't even exist.
+    #[tokio::test]
+    async fn agents_cannot_check_a_connection() {
+        let why = connection_check("nowhere", Some("agent:claude@test"))
+            .await
+            .unwrap_err();
+        assert!(why.contains("owner's"), "{why}");
     }
 
     #[test]
@@ -1280,6 +1413,12 @@ mod tests {
             let why = owner_only_refusal(tool, &json!({})).unwrap();
             assert!(why.contains("owner"), "{why}");
         }
+        // Its status is a run's to read; checking its server is the owner's.
+        let status = "pons_mcp_connection_status";
+        assert!(owner_only_refusal(status, &json!({"name": "d"})).is_none());
+        assert!(owner_only_refusal(status, &json!({"name": "d", "check": false})).is_none());
+        let why = owner_only_refusal(status, &json!({"name": "d", "check": true})).unwrap();
+        assert!(why.contains("owner"), "{why}");
         assert!(ASK_OWNER.contains(&"pons_mcp_connection_add"));
         assert!(ASK_OWNER.contains(&"pons_mcp_connection_remove"));
     }

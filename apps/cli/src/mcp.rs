@@ -1118,6 +1118,9 @@ pub struct McpConnectionStatusArgs {
     pub name: String,
     /// Path inside the repo to say whether it may use the connection. Defaults to the directory the server started in.
     pub repo: Option<String>,
+    /// Also ask its server (through ponsd) whether it answers and how many tools it offers. The owner's: refused for chats and agents.
+    #[serde(default)]
+    pub check: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3016,15 +3019,29 @@ on a human's click) and is refused for chats and agents, which may only ask the 
     #[tool(
         description = "An MCP connection's status: status (ready = connected, expired = sign in again, signed_out = never \
 signed in, missing_secret) with status_text, and sign_in: the latest sign-in ponsd started (pending with its url, connected \
-or failed with error). Never returns tokens."
+or failed with error). With check=true, also check: whether its server answers (ok with its tools' count, unreachable, \
+refused, not_ready or error); checking is the owner's, refused for chats and agents. Never returns tokens."
     )]
     async fn pons_mcp_connection_status(
         &self,
         Parameters(args): Parameters<McpConnectionStatusArgs>,
     ) -> Result<CallToolResult, McpError> {
-        Self::reply(
-            pons_api::mcp_connections::connection_status(&self.repo(args.repo), &args.name).await,
-        )
+        use pons_api::mcp_connections as conns;
+        let status = conns::connection_status(&self.repo(args.repo), &args.name).await;
+        // Checking is the owner's (`pons mcp` already refuses it in runs).
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        let status = match status {
+            Ok(mut status) if args.check => conns::connection_check(&args.name, actor.as_deref())
+                .await
+                .map(|check| {
+                    status.check = Some(check);
+                    status
+                }),
+            other => other,
+        };
+        Self::reply(status)
     }
 
     #[tool(

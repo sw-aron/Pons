@@ -842,6 +842,11 @@ pub enum Request {
         #[serde(default)]
         generation: String,
     },
+    /// Whether a connection's server answers with its token, and how many
+    /// tools it offers ([`mcp_connections::ConnectionCheck`]; the app's
+    /// page, `pons mcp-connection status --check`). ponsd's socket only,
+    /// like [`Request::McpConnectionTools`].
+    McpConnectionCheck { name: String },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -913,6 +918,7 @@ impl Request {
                 | Request::McpConnectionSignIn { .. }
                 | Request::McpConnectionSignInStatus { .. }
                 | Request::McpConnectionForget { .. }
+                | Request::McpConnectionCheck { .. }
         )
     }
 
@@ -1607,7 +1613,8 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::McpConnectionCall { .. }
         | Request::McpConnectionSignIn { .. }
         | Request::McpConnectionSignInStatus { .. }
-        | Request::McpConnectionForget { .. } => Err(mcp_connections::NEEDS_PONSD.into()),
+        | Request::McpConnectionForget { .. }
+        | Request::McpConnectionCheck { .. } => Err(mcp_connections::NEEDS_PONSD.into()),
         Request::Version => json(version_info()),
         request @ (Request::ChatSend { .. }
         | Request::ChatLog { .. }

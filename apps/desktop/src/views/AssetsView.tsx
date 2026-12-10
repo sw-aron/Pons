@@ -2,12 +2,14 @@
 // key list across your config and your repos, so you can see what each
 // project has and what's duplicated. Sharing them comes in milestone 6.
 // Machines (#134) live here too: the owner's computers and where checks run.
+// So do secrets and MCP connections (L127), the machine-level things agents use.
 
 import { useEffect, useMemo, useState } from "react";
 import { api, type Asset, type AssetKind } from "../api";
 import { Empty, ErrorBox, Spinner, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
 import { SecretsSection } from "./Secrets";
+import { MCP_CONNECTIONS_ID, McpConnectionsSection } from "./McpConnections";
 import { MachinesSection, YourMachines } from "./Machines";
 
 const KINDS: { kind: AssetKind | "all"; label: string }[] = [
@@ -19,7 +21,9 @@ const KINDS: { kind: AssetKind | "all"; label: string }[] = [
   { kind: "env_keys", label: "Env keys" },
 ];
 
-export function AssetsView({ section, at }: { section?: "machines"; at?: number } = {}) {
+export type AssetsSection = "machines" | "mcp-connections";
+
+export function AssetsView({ section, at }: { section?: AssetsSection; at?: number } = {}) {
   const assets = usePoll(() => api.assets(), [], 0);
   const [kind, setKind] = useState<AssetKind | "all">("all");
   const [query, setQuery] = useState("");
@@ -46,6 +50,7 @@ export function AssetsView({ section, at }: { section?: "machines"; at?: number 
 
   useEffect(() => {
     if (section === "machines") document.getElementById("assets-machines")?.scrollIntoView({ block: "start" });
+    if (section === "mcp-connections") document.getElementById(MCP_CONNECTIONS_ID)?.scrollIntoView({ block: "start" });
   }, [section, at]);
 
   const groups = useMemo(() => {
@@ -69,6 +74,7 @@ export function AssetsView({ section, at }: { section?: "machines"; at?: number 
             only names. Sharing these between projects is coming next.
           </p>
           <SecretsSection />
+          <McpConnectionsSection />
           <YourMachines />
           <MachinesSection />
           <div className="row wrap" style={{ margin: "14px 0" }}>

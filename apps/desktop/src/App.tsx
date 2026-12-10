@@ -15,7 +15,7 @@ import { DecisionsPage, DecisionsRow, NO_CHAT, useDecisions, useReportDecisions 
 import { WaitingMark } from "./views/WaitingList";
 import { normalizeTab, RepoView, type RepoTab } from "./views/RepoView";
 import type { ActivitySection } from "./views/ActivityTab";
-import { AssetsView } from "./views/AssetsView";
+import { AssetsView, type AssetsSection } from "./views/AssetsView";
 import { StorageView } from "./views/StorageView";
 import { AddRepo } from "./views/AddRepo";
 import { TourHost } from "./tour/Tours";
@@ -42,7 +42,7 @@ export type Route =
   | { kind: "lane"; repo: string; lane: string }
   | { kind: "new"; repo: string; issue?: string }
   | { kind: "repo"; repo: string; tab: RepoTab; section?: ActivitySection; /** Activity › Landed: the commit to scroll to. */ focus?: string }
-  | { kind: "assets"; section?: "machines"; at?: number }
+  | { kind: "assets"; section?: AssetsSection; at?: number }
   /** What lanes take on disk (lane storage, stage 3). */
   | { kind: "storage" }
   | { kind: "settings"; section?: SettingsSectionId; /** Changes on each pick, so the same section scrolls again. */ at?: number }

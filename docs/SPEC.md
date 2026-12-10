@@ -651,7 +651,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | MCP connections (L127; never tokens) | `pons mcp-connection list`, `pons mcp-connection add <name> <url> --auth secret:<NAME>\|oauth [--transport http]`, `pons mcp-connection rm <name>` | `pons_mcp_connection_list`, `pons_mcp_connection_add`, `pons_mcp_connection_remove` |
 | Which repos may use an MCP connection (owner only) | `pons mcp-connection grant\|revoke <name> [--repo <path>\|--all]` | `pons_mcp_connection_grant` (`confirm_human`), `pons_mcp_connection_revoke` |
 | Sign in to an OAuth MCP connection (owner only; ponsd) | `pons mcp-connection sign-in <name> [--no-browser] [--no-wait]` | `pons_mcp_connection_sign_in` (`confirm_human`, `open`) |
-| An MCP connection's status (connected, expired, never signed in; a sign-in under way) | `pons mcp-connection status <name>` | `pons_mcp_connection_status` |
+| An MCP connection's status (connected, expired, never signed in; a sign-in under way; with `--check`, whether its server answers: owner only) | `pons mcp-connection status <name> [--check]` | `pons_mcp_connection_status` (`check`) |
 | Git accounts (never tokens) | `pons account list`, `pons account show` (this repo's) | `pons_account_list`, `pons_account_show` |
 | Add a git account | `pons account add [<id>] [--name] [--email] [--login] [--host] [--ssh-key] [--label] [--token-stdin\|--token-env VAR]`, `pons account import-gh [<user>] [--list]`, `pons account login [--client-id [--save-client-id]]` | `pons_account_add` (`token_from_env` only), `pons_account_import_gh`, `pons_account_gh_logins`, `pons_account_login_start` + `pons_account_login_poll` |
 | Remove / default git account | `pons account rm <id>`, `pons account default [<id>\|--clear]` | `pons_account_remove`, `pons_account_default` |
@@ -3718,7 +3718,8 @@ screen. Built in three steps: the store, access and pass-through (step 1);
 OAuth sign-in in the browser (step 2: discovery, dynamic client
 registration, PKCE, a loopback redirect, refresh, revocation, all in
 `ponsd`; "OAuth sign-in" below); the app's MCP connections page (step 3:
-add, sign in, connected or expired, remove).
+add, sign in, connected, expired or unreachable, access, remove; "The
+app's page" below).
 
 **Tokens never enter a chat or agent session.** `ponsd` holds the
 connections and reads their tokens from the keychain, and it is the only
@@ -3926,6 +3927,77 @@ refreshes them (`pons_api::mcp_oauth`); no other process reads them.
   status. `error_description` and `error_uri` are never read. Redirects aren't followed (codes and tokens go to
   the endpoint named only), answers are capped at 1 MiB, requests time out
   after 20 s (revocation 10 s).
+
+**Checking a connection.** `pons mcp-connection status NAME --check`
+(`pons_mcp_connection_status` with `check`; the app's page) also asks the
+server, through `ponsd` (`Request::McpConnectionCheck`, on its socket
+only, like the tool requests): it opens a session and lists the tools,
+as a run's listing would, and answers `check` with `checked_at` and one
+of `ok` (with `tools`, how many a session can use), `unreachable` (it
+couldn't be reached, timed out, or answered 408 or 5xx), `refused` (401
+or 403), `not_ready` (never signed in, expired, or its secret isn't set:
+nothing is sent; also when a refresh was refused while checking) or
+`error`, with the same fixed reason a run gets. The tools themselves
+aren't passed on. A check uses the token like a call, so a refresh it
+needs happens and a refused one marks the connection expired. That makes
+checking the owner's, like granting and signing in, whichever repos may
+use the connection: `connection_check` refuses it inside a run and for an
+agent actor before anything reaches `ponsd`, and a run's
+`pons_mcp_connection_status` with `check` is refused by `pons mcp` and
+the approval policy (its status without `check` stays a read).
+
+**The app's page (step 3).** Shared assets › MCP connections, below
+Secrets (machine-level things agents use; the sidebar's Settings is the
+app's own preferences). Every action calls the same `pons-api` functions
+as `pons mcp-connection`, as the owner (the app is never a run); grant
+and sign-in carry `confirm_human`, set on a click. No token ever reaches
+the app: the page shows names, URLs and status fields only.
+
+- *A row per connection*: name; status: "connected" (with its tools'
+  count once checked), "expired: sign in again", "never signed in",
+  "unreachable" (with the reason), "token refused", the secret not set,
+  or "waiting for the browser" during a sign-in; auth ("OAuth", or
+  "Bearer · NAME" for a secret); URL; and "Used by" with each repo (by
+  its sidebar name) or "every repo". Ready connections are checked once
+  when the page lists them, and again with **Check** or after a sign-in.
+  A check's result belongs to the connection (its name, URL, auth and
+  when it was added), not its name: removing one forgets its result,
+  one removed and added again under its name (a new address, or a bearer
+  token instead of OAuth) is checked afresh, and an answer that comes
+  back after its connection was removed, replaced or checked again is
+  dropped.
+- *Add server*: address, a name suggested from the host (the store's
+  rules are hinted as you type; the store decides), and "Signs in with":
+  OAuth in the browser, or a bearer token from an existing Pons secret
+  (picked from Secrets; the page never takes a token itself). No repo
+  may use it until the owner gives one access.
+- *Sign in* (or *Sign in again*): starts the sign-in in `ponsd`, opens the
+  URL it returns in the browser, then polls every second until
+  connected or failed (10 minutes; **Open again** reopens the page), and
+  says the result. A sign-in already waiting (from the CLI) is picked up.
+- *Access*: "+ give access to…" lists the repos without it and "every
+  repo", and asks first; a chip's ✕ asks too before taking a repo's
+  access away, and for "every repo" says that every repo's chats and
+  agents and the general chat lose its tools, and that repos which should
+  keep it must be given access again one by one.
+- *Remove*: asks first, saying it signs out (revokes where the server
+  offers that, then deletes from the keychain) or, for a bearer
+  connection, that the secret stays; then says what happened
+  (`tokens`: revoked, deleted with the reason, or none).
+- *There's no separate sign-out*: removing signs out. Signing out while
+  keeping a connection and its grants would need `ponsd` to forget the
+  tokens of a connection that still exists, which step 2's removal
+  binding refuses by design; it's a follow-up if wanted.
+- *A project's chat header* shows "MCP: N connections" when its chats
+  and agents get any (the general chat: every-repo ones only), saying how
+  many need the owner (expired, never signed in, secret missing); the
+  tooltip lists them and a click opens the page. Read-only, and not for
+  projects on another computer (their connections are that computer's).
+- *The phone* doesn't show connections yet: it talks to a machine over
+  remote access, where listing connections isn't a request (the CLI and
+  the app read the store directly) and checking one is refused
+  (`NOT_OVER_REMOTE`); a read-only list would need a new remote request
+  and a screen, more than this step's scope.
 
 **Threat model.** Pons never gives a session a token: not in its
 environment, argv, MCP config, transcript or Pons's own tool results and
@@ -5177,7 +5249,8 @@ An early version exists already (started alongside M3):
   sync, "Start work on this"), a Cost tab, and publish state and cost on each
   landing in History (since #91 the Landing, History, Agents and Cost tabs
   are one Activity tab; see "Project tabs"); secrets in Shared assets (names, scopes, grants, stale
-  runs; set, rotate, grant, revoke, delete); and an issue picker and scope
+  runs; set, rotate, grant, revoke, delete) and MCP connections beside them
+  (see "MCP connections › The app's page"); and an issue picker and scope
   when starting work
 
 Its look is two colors (gray and blue) and mimics T3 Code until a custom
@@ -6561,3 +6634,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-09 | MCP connections pass through Pons (the owner's decision) instead of reaching sessions as `http` servers with a `headersHelper`: two security reviews of the helper design found the token on argv as a session capability, the run's identity selectable by the caller, redaction that missed rotated and shadowed values, and approval cards keeping tool inputs, and each fix added machinery while sessions could still read the token. Now `ponsd` alone holds tokens and calls the servers, sessions see the tools on Pons's own `pons` server as `<connection>__<tool>`, and `pons mcp` forwards calls on `ponsd`'s socket for the run it serves, the identity approvals already use, with the grant checked on every call. Redaction, sessions and the helper went; OAuth refresh (step 2) needs only `ponsd`. |
 | 2026-12-09 | Lane cost (stage 5 of lane storage, stage A: measure): `pons lane cost` reports counts (files, folders, links), data bytes and allocated blocks per lane, with build output taken from cleanup's own planner so stage 1, stage 2 and this report agree on what build output is, and jj's stat cache and the git index apart. Shared blocks are reported as the file system allows instead of guessed: APFS turned out to say per file how much no other file shares (`ATTR_CMNEXT_PRIVATESIZE`), so on macOS the report adds that up; on ext4 allocated blocks are real; on btrfs and XFS it says it can't tell rather than reading extent maps (`FIEMAP`), which nothing here could test. It reads only, takes no lock, and in `ponsd` runs off the repo's thread like `lane clean`. `lane new`'s `PONS_TIMING` phases were split further (load repo, index fill, lane files, metadata, view; a line for scoped lanes and one for the API request) and `scripts/bench.sh` gained a scoped-lane row, the cost report per lane and the phases. |
 | 2026-12-10 | MCP connections (L127), step 2: OAuth sign-in is done by `ponsd`, which alone holds the tokens, with the start-then-poll shape the app's page will use (start returns the URL, a status request follows it). The client is registered dynamically per sign-in as a public client (the loopback port changes each time, and many servers don't allow any port), with PKCE S256 and `resource` required; servers without dynamic registration are told to use a static token as a Pons secret rather than Pons keeping pre-registered client ids. Tokens, the client and the endpoints share one keychain item and the store keeps only status fields, so the store can't redirect a token; refresh is lazy (when a call needs the token, a minute early, or on a 401) and serialized so rotating refresh tokens aren't spent twice; a refused refresh marks the connection expired rather than deleting the tokens, so removal can still revoke them. |
+| 2026-12-10 | MCP connections (L127), step 3: the app's page lives in Shared assets beside Secrets rather than in Settings, since connections, like secrets, are machine-level things agents use, and Settings holds the app's own preferences. "Unreachable" comes from a check `ponsd` makes on request (listing the server's tools and returning only a count or a fixed reason), run once when the page lists a ready connection and on **Check**, rather than a status kept in the store, so the store stays status fields of sign-in only and nothing polls remote servers in the background. Remove doubles as sign-out: a separate sign-out would need `ponsd` to forget a live connection's tokens, which step 2's removal binding refuses by design. The phone gets no list (listing isn't a remote request; adding one and a screen was more than this step). |

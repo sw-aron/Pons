@@ -321,6 +321,50 @@ export interface SecretInfo {
   in_scope: boolean | null;
   stale_runs: StaleRun[];
 }
+/** An MCP connection (L127): a remote MCP server for the chats and agents of the repos the owner grants. Never a
+ * token: `ponsd` alone reads those, from the keychain. */
+export interface McpConnection {
+  name: string;
+  url: string;
+  transport: string;
+  /** `oauth`, or `secret:<NAME>` (a bearer token kept as that Pons secret). */
+  auth: string;
+  /** Every repo's chats and agents may use it. */
+  global: boolean;
+  /** Repo roots whose chats and agents may use it (when not global). */
+  repos?: string[];
+  created_at: number;
+  /** An OAuth connection's sign-in, once there's been one. */
+  oauth?: { issuer: string; signed_in_at: number; expires_at?: number | null; refreshable: boolean; expired: boolean } | null;
+  /** Whether the repo the list was made for may use it (null without one). */
+  in_scope: boolean | null;
+  status: "ready" | "missing_secret" | "signed_out" | "expired";
+  status_text: string;
+}
+/** Where a sign-in `ponsd` started stands. */
+export interface McpSignIn {
+  name: string;
+  sign_in: "pending" | "connected" | "failed" | "none";
+  /** While pending: the address to open in the browser. */
+  url?: string;
+  /** While pending: when it stops waiting (Unix seconds). */
+  expires_at?: number;
+  /** When failed: why (fixed text). */
+  error?: string;
+}
+/** What asking a connection's server found, through `ponsd`. */
+export interface McpCheck {
+  check: "ok" | "unreachable" | "refused" | "not_ready" | "error";
+  tools?: number;
+  error?: string;
+  checked_at: number;
+}
+/** What removing a connection did to its sign-in. */
+export interface McpRemoved {
+  removed: boolean;
+  tokens?: "revoked" | "deleted" | "none";
+  note?: string;
+}
 export interface TestOutcome {
   lane: string;
   commit_id: string;
@@ -1925,6 +1969,19 @@ export const api = {
   /** Human-only: call only from a click, after a confirmation. */
   secretGrant: (name: string, to: string) => call<SecretInfo>("secret_grant", { name, to, confirm_human: true }),
   secretRevoke: (name: string, from: string) => call<SecretInfo>("secret_revoke", { name, from }),
+  /** MCP connections (L127). `repo` decides `in_scope`. */
+  mcpConnections: (repo: string | null = null) => call<McpConnection[]>("mcp_connection_list", { repo }),
+  mcpConnectionAdd: (name: string, url: string, auth: string) => call<McpConnection>("mcp_connection_add", { name, url, auth }),
+  mcpConnectionRemove: (name: string) => call<McpRemoved>("mcp_connection_remove", { name }),
+  /** Human-only: call only from a click. ponsd answers with the URL to open. */
+  mcpConnectionSignIn: (name: string) => call<McpSignIn>("mcp_connection_sign_in", { name, confirm_human: true }),
+  mcpConnectionSignInStatus: (name: string) => call<McpSignIn>("mcp_connection_sign_in_status", { name }),
+  mcpConnectionCheck: (name: string) => call<McpCheck>("mcp_connection_check", { name }),
+  /** Human-only: call only from a click, after a confirmation. `repo` null with `all` for every repo. */
+  mcpConnectionGrant: (name: string, repo: string | null, all: boolean) =>
+    call<unknown>("mcp_connection_grant", { name, repo, all, confirm_human: true }),
+  mcpConnectionRevoke: (name: string, repo: string | null, all: boolean) =>
+    call<unknown>("mcp_connection_revoke", { name, repo, all }),
   openUrl: (url: string) => (inTauri ? call<void>("open_url", { url }) : Promise.resolve(void window.open(url, "_blank"))),
   describe: (repo: string, lane: string, intent: string) =>
     request<LaneView>(repo, "lane_describe", { lane, intent }),

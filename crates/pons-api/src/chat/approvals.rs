@@ -1036,6 +1036,15 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
             "{tool} can't change the build cache from the main chat or agents; the owner sets it (looking at it is fine)"
         ));
     }
+    // Checking a connection's server sends its token and may refresh an
+    // OAuth sign-in, whichever repos may use it: the owner's (L127).
+    if tool == "pons_mcp_connection_status"
+        && input.get("check").and_then(Value::as_bool) == Some(true)
+    {
+        return Some(format!(
+            "{tool} can't check an MCP connection's server from the main chat or agents; the owner checks it (Settings, or `pons mcp-connection status NAME --check` in their terminal). Its status without check=true is fine"
+        ));
+    }
     if shows || !OWNER_ONLY.contains(&tool) {
         return None;
     }
@@ -1234,6 +1243,14 @@ pub fn decide(
             } else {
                 Decision::Ask
             };
+        }
+        // A read tool used to change or reach what's the owner's (the build
+        // cache's settings, checking a connection's server): refused, even
+        // if a person once allowed the tool for good.
+        if !OWNER_ONLY.contains(&pons)
+            && let Some(why) = owner_only_refusal(pons, input)
+        {
+            return Decision::Deny(why);
         }
         let chat = matches!(requester, Requester::Chat { .. });
         // The general chat's tools (L112): its own, never a repo chat's or

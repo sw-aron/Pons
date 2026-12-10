@@ -1044,6 +1044,82 @@ fn a_failing_server_never_passes_the_token_on() {
             .all(|c| c.authorization.as_deref() == Some(format!("Bearer {TOKEN}").as_str()))
     );
 
+    // Checking a connection (the app's page): ponsd asks the server and
+    // says only whether it answered, how many tools, or the fixed reason.
+    let checked = |name: &str| {
+        let out = env
+            .command(&env.root, &[], true)
+            .args(["--json", "mcp-connection", "status", name, "--check"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!text.contains(TOKEN), "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()["check"].clone()
+    };
+    let docs = checked("docs");
+    assert_eq!(docs["check"], "ok", "{docs}");
+    // Its fourth tool's name can't be used, so it isn't counted.
+    assert_eq!(docs["tools"], 3, "{docs}");
+    let refused = checked("refuses");
+    assert_eq!(refused["check"], "refused", "{refused}");
+    assert_eq!(refused["error"], expected[0].1.as_str());
+    assert_eq!(checked("broken")["check"], "unreachable");
+    let gone = checked("gone");
+    assert_eq!(gone["check"], "unreachable", "{gone}");
+    assert_eq!(gone["error"], expected[6].1.as_str());
+    // Never signed in: nothing is sent.
+    let later = checked("later");
+    assert_eq!(later["check"], "not_ready", "{later}");
+    assert_eq!(later["error"], "never signed in");
+    // Without ponsd, which alone reads the token, there's no check.
+    let out = env
+        .command(&env.root, &[], false)
+        .args(["mcp-connection", "status", "docs", "--check"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ponsd"));
+
+    // Checking sends the token and may refresh a sign-in, so it's the
+    // owner's: a run (here the chat, whose repo isn't granted `elsewhere`)
+    // or an agent is refused, and the server hears nothing at all.
+    let heard = server.seen().len();
+    let root_path = env.root.clone();
+    for name in ["docs", "elsewhere"] {
+        for vars in [
+            &[("PONS_CHAT", root.as_str())][..],
+            &[("PONS_ACTOR", "agent:claude@claude-test")][..],
+        ] {
+            let refused = env.fails_in(
+                &root_path,
+                &["mcp-connection", "status", name, "--check"],
+                vars,
+            );
+            assert!(refused.contains("owner's"), "{name} {vars:?}: {refused}");
+        }
+        let (is_error, text) = chat.call(
+            "pons_mcp_connection_status",
+            json!({ "name": name, "check": true }),
+        );
+        assert!(is_error && text.contains("owner"), "{name}: {text}");
+        // Its status, without asking the server, is the run's to read.
+        let (is_error, text) = chat.call("pons_mcp_connection_status", json!({ "name": name }));
+        assert!(!is_error, "{name}: {text}");
+        assert!(!text.contains("\"check\""), "{name}: {text}");
+    }
+    assert_eq!(
+        server.seen().len(),
+        heard,
+        "a refused check reached the server"
+    );
+
     let transcript = chat.transcript.clone();
     drop(chat);
     drop(ponsd);

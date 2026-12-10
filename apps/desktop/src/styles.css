@@ -578,6 +578,9 @@ table.plain tr:last-child td { border-bottom: 0; }
 .bar > div { height: 100%; background: var(--acc); border-radius: 2px; }
 .secret-row { padding: 12px 14px; border-top: 1px solid var(--border); }
 .card-head + .secret-row { border-top: 0; }
+.mcp-dot.ok { background: #30a46c; }
+.mcp-dot.warn { background: #f5a524; }
+.mcp-dot.bad { background: var(--stop); }
 
 /* Tours: first-run, connect your agents, what's new */
 .tour-layer { position: fixed; inset: 0; z-index: 40; }
