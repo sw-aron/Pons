@@ -820,6 +820,13 @@ pub(crate) fn spawn_with(
         .stderr(log_err);
     injection.apply(&mut command);
     pons_platform::run_env::clear(&mut command);
+    if sandboxed.is_none() {
+        // sccache, when the repo's build cache is on (never in a sandbox).
+        pons_engine::build_cache::apply_compiler_cache(
+            &mut command,
+            &pons_engine::build_cache::compiler_cache_env_at(Path::new(&repo_str)),
+        );
+    }
     if approvals {
         crate::chat::approvals::claude_env(&mut command);
     }

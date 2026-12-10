@@ -166,6 +166,7 @@ fn agent_workflow_over_mcp() {
             "pons_assets_drift",
             "pons_assets_inherit",
             "pons_authority",
+            "pons_build_cache",
             "pons_chat_answer",
             "pons_chat_approvals",
             "pons_chat_attachment",
@@ -250,6 +251,7 @@ fn agent_workflow_over_mcp() {
             "pons_lane_clean",
             "pons_lane_cleanup",
             "pons_lane_clone",
+            "pons_lane_cost",
             "pons_lane_describe",
             "pons_lane_new",
             "pons_lane_rm",
@@ -264,6 +266,13 @@ fn agent_workflow_over_mcp() {
             "pons_library_show",
             "pons_log",
             "pons_machines",
+            "pons_mcp_connection_add",
+            "pons_mcp_connection_grant",
+            "pons_mcp_connection_list",
+            "pons_mcp_connection_remove",
+            "pons_mcp_connection_revoke",
+            "pons_mcp_connection_sign_in",
+            "pons_mcp_connection_status",
             "pons_note",
             "pons_notify_list",
             "pons_notify_set",
@@ -321,6 +330,7 @@ fn agent_workflow_over_mcp() {
             "pons_set_status",
             "pons_snapshot",
             "pons_status",
+            "pons_storage",
             "pons_sync",
             "pons_task_land",
             "pons_task_new",
@@ -815,11 +825,11 @@ fn paired_devices_are_owner_only_over_mcp() {
     let (mut child, mut mcp) = start(&[]);
     let (is_error, text) = mcp.call_tool(
         "pons_remote_token_rename",
-        json!({ "id": id, "name": "aron-phone" }),
+        json!({ "id": id, "name": "my-phone" }),
     );
     assert!(!is_error, "{text}");
     assert!(
-        text.contains("aron-phone") && !text.contains(&secret),
+        text.contains("my-phone") && !text.contains(&secret),
         "{text}"
     );
     let (is_error, text) = mcp.call_tool(

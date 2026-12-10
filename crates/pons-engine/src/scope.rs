@@ -88,11 +88,17 @@ impl PonsRepo {
         let Some(scope) = scope else {
             return self.lane_new(name, intent, provenance).await;
         };
+        let mut t = crate::timing::Phases::new("lane new scoped");
         self.check_exclusive(name, &scope)?;
+        t.mark("exclusive check");
         self.lane_new(name, intent, provenance).await?;
+        t.mark("lane new");
         self.meta.set_lane_scope(name, &scope, now())?;
         self.apply_scope_permissions(name).await?;
-        self.lane(name).await
+        t.mark("scope permissions");
+        let view = self.lane(name).await;
+        t.mark("view");
+        view
     }
 
     /// Show or change a lane's scope. `set` replaces the globs, `clear`

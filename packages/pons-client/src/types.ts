@@ -901,3 +901,29 @@ export interface PushDevice {
   created_at: number;
   expo_token: string;
 }
+
+/** `storage` (lane storage, stage 3): a set of files' room on disk. `bytes`
+ * counts blocks shared with copy-on-write clones in full (an upper bound);
+ * `own` is what only these files hold, where the file system says (APFS). */
+export interface StorageSize {
+  bytes: number;
+  own?: number;
+  entries: number;
+  /** Bytes (in `bytes`, never in `own`) of hard-linked files with a name outside this set. */
+  shared?: number;
+}
+
+/** What the phone reads of `pons storage` (the desktop shows the rest). */
+export interface StorageSummary {
+  /** Absent until the host has measured once. */
+  measured_at?: number;
+  measuring: boolean;
+  lanes: { lane: string; status: "open" | "landed"; busy?: string }[];
+  /** Every measured lane together. */
+  total: StorageSize;
+  /** What cleaning every finished lane's build output would free. */
+  reclaimable: StorageSize;
+  trash?: StorageSize;
+  /** This project's removed lanes' private notes. */
+  archive?: StorageSize;
+}

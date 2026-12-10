@@ -723,6 +723,9 @@ pub fn question_reply(input: &Value, answers: &BTreeMap<String, String>) -> Valu
 /// Pons MCP tools that only read.
 pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_status",
+    // Looking at the build cache; changing it is refused in runs (see
+    // `owner_only_refusal`).
+    "pons_build_cache",
     "pons_exit_status",
     "pons_lanes",
     "pons_log",
@@ -753,6 +756,8 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_notify_list",
     "pons_agent_options",
     "pons_disk_guard",
+    "pons_storage",
+    "pons_lane_cost",
     "pons_secret_list",
     "pons_daemon_status",
     "pons_remote_status",
@@ -769,6 +774,9 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_decisions",
     // Secret requests (L120): names, reasons and status, never values.
     "pons_secret_requests",
+    // MCP connections (L127): names, URLs and access, never tokens.
+    "pons_mcp_connection_list",
+    "pons_mcp_connection_status",
     "pons_tasks",
     "pons_task_status",
     // Red trunk (#166). A check may raise an alert, which only tells people.
@@ -896,6 +904,11 @@ pub const OWNER_ONLY: &[&str] = &[
     "pons_secret_fill",
     "pons_secret_decline",
     "pons_secret_delete",
+    // Which repos' chats and agents may use an MCP connection (L127).
+    "pons_mcp_connection_grant",
+    "pons_mcp_connection_revoke",
+    // Signing in to one, in the owner's browser (L127 step 2).
+    "pons_mcp_connection_sign_in",
     // The owner's PATH and shell profile.
     "pons_cli_install",
     "pons_cli_uninstall",
@@ -910,6 +923,9 @@ pub const ASK_OWNER: &[&str] = &[
     "pons_secret_remove",
     "pons_secret_revoke",
     "pons_secret_import_env",
+    // An MCP connection may point a secret at a server (L127).
+    "pons_mcp_connection_add",
+    "pons_mcp_connection_remove",
     "pons_account_add",
     "pons_account_import_gh",
     "pons_account_login_start",
@@ -1011,6 +1027,24 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
         || (tool == "pons_device_route"
             && input.get("checks").is_none_or(Value::is_null)
             && input.get("clear").and_then(Value::as_bool) != Some(true));
+    let changes_build_cache = tool == "pons_build_cache"
+        && ["enabled", "max_gb"]
+            .iter()
+            .any(|k| input.get(*k).is_some_and(|v| !v.is_null()));
+    if changes_build_cache {
+        return Some(format!(
+            "{tool} can't change the build cache from the main chat or agents; the owner sets it (looking at it is fine)"
+        ));
+    }
+    // Checking a connection's server sends its token and may refresh an
+    // OAuth sign-in, whichever repos may use it: the owner's (L127).
+    if tool == "pons_mcp_connection_status"
+        && input.get("check").and_then(Value::as_bool) == Some(true)
+    {
+        return Some(format!(
+            "{tool} can't check an MCP connection's server from the main chat or agents; the owner checks it (Settings, or `pons mcp-connection status NAME --check` in their terminal). Its status without check=true is fine"
+        ));
+    }
     if shows || !OWNER_ONLY.contains(&tool) {
         return None;
     }
@@ -1027,6 +1061,12 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
         "pons_lane_cleanup" => "the owner chooses what build output is deleted",
         "pons_disk_guard_set" => {
             "the owner sets the disk guard's thresholds and decides whether agents start when space is low"
+        }
+        "pons_mcp_connection_grant" | "pons_mcp_connection_revoke" => {
+            "the owner decides which repos may use an MCP connection; ask them to grant it (Settings, or `pons mcp-connection grant` in their terminal)"
+        }
+        "pons_mcp_connection_sign_in" => {
+            "the owner signs in to an MCP connection, in their browser; ask them to (Settings, or `pons mcp-connection sign-in NAME` in their terminal)"
         }
         "pons_cli_install" | "pons_cli_uninstall" => {
             "it changes the owner's PATH and shell profile. Ask the person to use Settings › Command line tools in the Pons app, or `pons cli install` in a terminal"
@@ -1127,9 +1167,10 @@ pub const EXIT_WRAP_UP_TOOLS: &[&str] = &["pons_issue_comment", "pons_issue_clos
 
 /// Claude Code deny rules for Pons's own state under `~/.pons` that no run
 /// may edit with its file tools, whatever the approval mode (#144): the
-/// agent settings (the default approval mode), remote permissions and the
-/// chats (approvals, the chosen mode). Lanes may live under `~/.pons` too,
-/// so this names files rather than the whole directory.
+/// agent settings (the default approval mode), remote permissions, the
+/// chats (approvals, the chosen mode), and the MCP connections (L127):
+/// which repos may use each. Lanes may live under `~/.pons` too, so this names files rather
+/// than the whole directory.
 ///
 /// An error where such rules aren't known to work ([`claude_rule`]): the run
 /// must not start without them.
@@ -1143,6 +1184,7 @@ pub fn pons_state_denies() -> Result<Vec<String>, String> {
         rule(&home.join("agents.toml"))?,
         rule(&home.join("permissions.toml"))?,
         format!("{}/**", rule(&home.join("chat"))?),
+        rule(&home.join("mcp-connections.toml"))?,
     ];
     Ok(EDIT_TOOLS
         .iter()
@@ -1193,6 +1235,23 @@ pub fn decide(
         return Decision::Ask;
     }
     if let Some(pons) = tool.strip_prefix("mcp__pons__") {
+        // An MCP connection's tool (L127): Pons can't tell what it does, so
+        // a person says unless they always allowed it.
+        if crate::mcp_connections::split_tool(pons).is_some() {
+            return if always.iter().any(|a| a == tool) {
+                Decision::Allow
+            } else {
+                Decision::Ask
+            };
+        }
+        // A read tool used to change or reach what's the owner's (the build
+        // cache's settings, checking a connection's server): refused, even
+        // if a person once allowed the tool for good.
+        if !OWNER_ONLY.contains(&pons)
+            && let Some(why) = owner_only_refusal(pons, input)
+        {
+            return Decision::Deny(why);
+        }
         let chat = matches!(requester, Requester::Chat { .. });
         // The general chat's tools (L112): its own, never a repo chat's or
         // an agent's. It messages a watched repo's chat without asking;
@@ -1783,6 +1842,15 @@ fn door_decision(
     mode: pons_core::agent_settings::ApprovalMode,
     decision: Decision,
 ) -> Decision {
+    // An MCP connection's tool (L127) acts on its server, not on a repo or
+    // a path the run names: the approval mode decides.
+    if crate::mcp_connections::split_tool(pons).is_some() {
+        let full = mode == pons_core::agent_settings::ApprovalMode::Full;
+        return match decision {
+            Decision::Ask if full => Decision::Allow,
+            d => d,
+        };
+    }
     if DOOR_REFUSED.contains(&pons) {
         return Decision::Deny(format!(
             "{pons} isn't available to a run in the sandbox: Pons would make or change a repo outside it, \
@@ -1959,13 +2027,17 @@ pub struct Waivers {
     /// has another by then. `None`: whatever is there (a person's own
     /// `--allow-secret`).
     pub version: Option<pons_engine::LaneVersion>,
+    /// Land without the lane's edits under frozen paths (paths that differ
+    /// only by case, on a file system that ignores case). Only a person's
+    /// own `--drop-frozen-edits`: never a run's.
+    pub drop_frozen_edits: bool,
 }
 
 impl From<Vec<String>> for Waivers {
     fn from(allow_secrets: Vec<String>) -> Self {
         Self {
             allow_secrets,
-            version: None,
+            ..Self::default()
         }
     }
 }
@@ -1976,12 +2048,14 @@ impl From<Vec<String>> for Waivers {
 /// land again. Their answer is for exactly the version they were shown.
 /// A run can't waive findings itself: what it asked to waive is ignored and
 /// the findings are asked about. Without a run the error is returned as it
-/// is.
+/// is. Landing without the edits under frozen paths (`drop_frozen_edits`)
+/// is the owner's call, so a run is refused it.
 pub async fn land_with_approvals<T, F, Fut>(
     ctx: Option<&RunContext>,
     repo: &Path,
     lane: &str,
     allow_secrets: Vec<String>,
+    drop_frozen_edits: bool,
     mut land: F,
 ) -> Result<T, String>
 where
@@ -1989,8 +2063,19 @@ where
     Fut: std::future::Future<Output = Result<T, String>>,
 {
     let Some(ctx) = ctx else {
-        return land(allow_secrets.into()).await;
+        return land(Waivers {
+            allow_secrets,
+            version: None,
+            drop_frozen_edits,
+        })
+        .await;
     };
+    if drop_frozen_edits {
+        return Err(format!(
+            "landing {lane} without its edits under frozen paths is the owner's call: ask them \
+             to run `pons land {lane} --drop-frozen-edits`"
+        ));
+    }
     let mut waivers = Waivers::default();
     for _ in 0..4 {
         let error = match land(waivers.clone()).await {
@@ -2100,6 +2185,7 @@ where
             waivers = Waivers {
                 allow_secrets,
                 version: Some(version),
+                drop_frozen_edits: false,
             };
         }
     }
@@ -2423,6 +2509,11 @@ mod tests {
         assert!(asks_owner("pons_lane_clone", &json!({"skip": []})));
         // Build output cleanup is the owner's setting, even to look at in a run.
         assert!(owner_only_refusal("pons_lane_cleanup", &json!({})).is_some());
+        // The build cache: anyone may look, only the owner changes it.
+        assert!(owner_only_refusal("pons_build_cache", &json!({})).is_none());
+        assert!(owner_only_refusal("pons_build_cache", &json!({"max_gb": null})).is_none());
+        assert!(owner_only_refusal("pons_build_cache", &json!({"enabled": true})).is_some());
+        assert!(owner_only_refusal("pons_build_cache", &json!({"max_gb": 5})).is_some());
     }
 
     /// A lane agent's lane tools change its own lane without asking; for

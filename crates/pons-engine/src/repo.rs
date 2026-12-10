@@ -66,6 +66,10 @@ pub struct SnapshotOutcome {
     /// only looked at those (through `ponsd`). Absent after a full scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watched_paths: Option<usize>,
+    /// Edits on disk under frozen paths (L132) that this snapshot found and
+    /// didn't record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frozen_edits: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +99,61 @@ pub struct LaneView {
     /// The issue the lane works on (`pons lane new --issue`), with its labels.
     #[serde(default)]
     pub issue: Option<pons_core::issues::IssueRef>,
+    /// Paths that differ only by case in the lane's trunk, when the lane is
+    /// on a file system that ignores case (L132): groups of names that are
+    /// one entry there, folders ending in `/`. They and everything under
+    /// them are frozen: snapshots never record a change to them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frozen_paths: Vec<Vec<String>>,
+    /// Frozen paths whose contents on disk differ from trunk's, as of the
+    /// last snapshot: edits that won't be recorded. Landing refuses while
+    /// there are any, unless told to land without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frozen_edits: Vec<String>,
+}
+
+impl LaneView {
+    /// The warning for a lane with frozen paths (L132), naming them.
+    pub fn frozen_warning(&self) -> Option<String> {
+        frozen_warning(&self.frozen_paths)
+    }
+
+    /// The warning for edits under frozen paths that won't be recorded.
+    pub fn frozen_edits_warning(&self) -> Option<String> {
+        frozen_edits_warning(&self.frozen_edits)
+    }
+}
+
+/// See [`LaneView::frozen_warning`].
+pub fn frozen_warning(groups: &[Vec<String>]) -> Option<String> {
+    if groups.is_empty() {
+        return None;
+    }
+    let groups: Vec<String> = groups.iter().map(|group| group.join(" / ")).collect();
+    Some(format!(
+        "frozen paths: {}. These paths differ only by case; this file system ignores case, \
+         so they can't be changed on this disk (Pons won't record any change to them, or to \
+         anything under them). Edit them on a case-sensitive one.",
+        groups.join(", ")
+    ))
+}
+
+/// See [`LaneView::frozen_edits_warning`].
+pub fn frozen_edits_warning(edits: &[String]) -> Option<String> {
+    if edits.is_empty() {
+        return None;
+    }
+    const SHOWN: usize = 10;
+    let mut list = edits[..edits.len().min(SHOWN)].join(", ");
+    if edits.len() > SHOWN {
+        list.push_str(&format!(" and {} more", edits.len() - SHOWN));
+    }
+    Some(format!(
+        "{} edit{} under frozen paths won't be recorded: {list}. Landing refuses until they're \
+         undone; `pons land --drop-frozen-edits` lands the rest without them.",
+        edits.len(),
+        if edits.len() == 1 { "" } else { "s" },
+    ))
 }
 
 /// Options for [`PonsRepo::land_with`].
@@ -111,6 +170,10 @@ pub struct LandOptions {
     /// as a `Pons-Set` trailer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<String>,
+    /// Land although the lane has edits under frozen paths (L132), without
+    /// them: trunk keeps its version of every frozen path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_frozen_edits: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,11 +457,7 @@ impl PonsRepo {
 
     /// Directory that holds lane working copies.
     pub fn lanes_dir(&self) -> PathBuf {
-        let config = self.config.borrow();
-        match &config.lanes_dir {
-            Some(dir) => PathBuf::from(dir),
-            None => home_dir().join(".pons").join("lanes").join(&config.repo_id),
-        }
+        lanes_dir_of(&self.config.borrow())
     }
 
     /// Create a lane: a new workspace whose working copy starts at trunk, with
@@ -442,6 +501,7 @@ impl PonsRepo {
             .await
             .ctx("loading repo")?;
         let trunk = self.trunk_commit(&repo).await?;
+        t.mark("load repo");
         // Back the lane with a real git worktree, so git, editors and agents
         // that expect a git repo work inside it.
         git::create_worktree(repo.store(), self.git_subprocess_options()?, &path)
@@ -483,7 +543,8 @@ impl PonsRepo {
         git::reset_head(tx.repo_mut(), &ws_name, &path, (None, &wc))
             .await
             .ctx("setting lane git HEAD")?;
-        t.mark("git index");
+        // jj writes the lane's whole git index from trunk's tree here.
+        t.mark("git index write");
         let repo = tx
             .commit(format!("pons: new lane {name}"))
             .await
@@ -549,13 +610,17 @@ impl PonsRepo {
         if let Some(differs) = differs {
             self.fill_lane_git_index(&path, &wc, differs).await;
         }
-        t.mark("git index stats");
+        t.mark("index fill");
         ignore_jj_dir(&path)?;
         // Best effort: agents are told to keep private notes here.
         let _ = crate::clean::ensure_private_dir(&path);
+        // Opt-in: Cargo profile folders the lane lacks, from the seed.
+        crate::build_cache::seed_checkout(&self.root, &self.config(), &path);
+        t.mark("build seed");
         let pointer = path.join(".jj").join(LANE_ROOT_POINTER);
         std::fs::write(&pointer, self.root.to_string_lossy().as_bytes())
             .map_err(io_err(format!("writing {}", pointer.display())))?;
+        t.mark("lane files");
 
         let lane = Lane {
             name: name.to_owned(),
@@ -567,8 +632,10 @@ impl PonsRepo {
             created_at: now(),
         };
         self.meta.insert_lane(&lane)?;
+        t.mark("metadata");
+        // The view lists frozen paths (L132), if any.
         let view = self.view_lane(&repo, lane).await;
-        t.mark("finish");
+        t.mark("view");
         view
     }
 
@@ -647,7 +714,15 @@ impl PonsRepo {
         if let Some(monitor) = &self.fsmonitor {
             let changed = monitor.begin_snapshot(path, &tree_key(locked.locked_wc().old_tree()));
             t.mark("watcher sync");
-            if let Some(changed) = changed {
+            // With frozen paths (L132) every snapshot looks at all of them
+            // again, to keep counting the edits under them it won't record;
+            // the watcher reports a file only once. An error here mustn't
+            // skip `end_snapshot`, so it counts as frozen: a full scan.
+            let frozen = match changed {
+                Some(_) => frozen_in(&repo, &wc_commit, path).await.unwrap_or(true),
+                None => false,
+            };
+            if let Some(changed) = changed.filter(|_| !frozen) {
                 // Anything but jj's local working copy scans everything.
                 if let Some(local) = locked.locked_wc().downcast_mut::<LockedLocalWorkingCopy>() {
                     watched_paths = Some(changed.len());
@@ -658,7 +733,7 @@ impl PonsRepo {
             }
         }
         let result = self
-            .finish_snapshot(&repo, &ws_name, &wc_commit, locked, &mut t)
+            .finish_snapshot(&repo, &ws_name, &wc_commit, locked, path, &mut t)
             .await;
         if let Some(monitor) = &self.fsmonitor {
             match &result {
@@ -680,6 +755,7 @@ impl PonsRepo {
         ws_name: &WorkspaceName,
         wc_commit: &Commit,
         mut locked: jj_lib::workspace::LockedWorkspace<'_>,
+        path: &Path,
         t: &mut crate::timing::Phases,
     ) -> Result<(SnapshotOutcome, String)> {
         let base_ignores = self.base_ignores()?;
@@ -696,8 +772,49 @@ impl PonsRepo {
             .await
             .ctx("snapshotting")?;
         t.mark("scan");
+        // On a file system that ignores case, paths that differ only by case
+        // in trunk are frozen (L132): put trunk's version of each back, and
+        // remember the edits on disk under them that this drops. The working
+        // copy then records the frozen tree too, so it matches its commit
+        // (and the next snapshot looks at those paths again).
+        // Failing to record those edits fails the snapshot (nothing is
+        // recorded): status, landing and checkouts rely on them.
+        let mut frozen_tree = false;
+        let mut frozen_edits = Vec::new();
+        let new_tree = if new_tree.tree_ids() == wc_commit.tree().tree_ids() {
+            new_tree
+        } else {
+            let parents = parent_commits(repo, wc_commit).await?;
+            let trunk_tree = merge_commit_trees(repo.as_ref(), &parents)
+                .await
+                .ctx("merging parents")?;
+            match crate::case_freeze::frozen(&trunk_tree, path).await? {
+                Some(frozen) => {
+                    let freeze =
+                        crate::case_freeze::freeze(&trunk_tree, &new_tree, &frozen, Some(path))
+                            .await?;
+                    frozen_edits = freeze.edits;
+                    frozen_tree = freeze.tree.tree_ids() != new_tree.tree_ids();
+                    t.mark("freeze");
+                    freeze.tree
+                }
+                None => new_tree,
+            }
+        };
+        // Only where frozen paths can exist: a case-sensitive file system
+        // never reads the record.
+        if crate::case_freeze::ignores_case(path) {
+            crate::case_freeze::save_edits(path, &frozen_edits)?;
+        }
         let key = tree_key(&new_tree);
         if new_tree.tree_ids() == wc_commit.tree().tree_ids() {
+            if frozen_tree {
+                locked
+                    .locked_wc()
+                    .reset(wc_commit)
+                    .await
+                    .ctx("keeping frozen paths")?;
+            }
             // Still save the working-copy state: its stat cache may have changed.
             locked
                 .finish(repo.op_id().clone())
@@ -710,6 +827,7 @@ impl PonsRepo {
                     change_id: wc_commit.change_id().reverse_hex(),
                     commit_id: wc_commit.id().hex(),
                     watched_paths: None,
+                    frozen_edits,
                 },
                 key,
             ));
@@ -731,6 +849,13 @@ impl PonsRepo {
             .commit(format!("pons: snapshot {}", ws_name.as_str()))
             .await
             .ctx("committing snapshot")?;
+        if frozen_tree {
+            locked
+                .locked_wc()
+                .reset(&new_commit)
+                .await
+                .ctx("keeping frozen paths")?;
+        }
         locked
             .finish(repo.op_id().clone())
             .await
@@ -742,6 +867,7 @@ impl PonsRepo {
                 change_id: new_commit.change_id().reverse_hex(),
                 commit_id: new_commit.id().hex(),
                 watched_paths: None,
+                frozen_edits,
             },
             key,
         ))
@@ -835,7 +961,9 @@ impl PonsRepo {
     async fn land_local(&self, name: &str, options: &LandOptions) -> Result<LandOutcome> {
         let lane = self.require_lane(name)?;
         let lane_path = PathBuf::from(&lane.path);
-        self.snapshot_path(&lane_path).await?;
+        // The edits under frozen paths this snapshot found (L132), from it
+        // directly rather than its record.
+        let frozen_edits = self.snapshot_path(&lane_path).await?.frozen_edits;
 
         let mut lane_ws = self.load_workspace(&lane_path)?;
         let repo = lane_ws
@@ -858,6 +986,25 @@ impl PonsRepo {
         let parent_tree = merge_commit_trees(repo.as_ref(), &parents)
             .await
             .ctx("merging parents")?;
+        // Edits on disk under frozen paths (L132) are never recorded, and
+        // never dropped silently: landing without them is an explicit call.
+        if !frozen_edits.is_empty()
+            && !options.drop_frozen_edits
+            && crate::case_freeze::ignores_case(&lane_path)
+        {
+            return Err(Error::Invalid(format!(
+                "lane {name} has {} under frozen paths that won't be recorded: {}. Those paths \
+                 differ only by case on trunk and this file system ignores case, so Pons can't \
+                 tell real edits there from the file system's. Undo them, or make them on a \
+                 case-sensitive file system; `pons land {name} --drop-frozen-edits` lands the \
+                 rest of the lane without them",
+                match frozen_edits.len() {
+                    1 => "an edit".to_owned(),
+                    n => format!("{n} edits"),
+                },
+                frozen_edits.join(", ")
+            )));
+        }
         if parent_tree.tree_ids() == wc_commit.tree().tree_ids() {
             return Err(Error::NothingToLand {
                 lane: name.to_owned(),
@@ -890,6 +1037,15 @@ impl PonsRepo {
         // Add-only files keep both sides instead of conflicting.
         let (commit, union_merged) = self.union_rewrite(&mut tx, commit, &trunk).await?;
         if commit.tree().has_conflict() {
+            // Writing the conflicts mustn't overwrite unrecorded edits.
+            crate::case_freeze::refuse_overwrite(
+                repo.as_ref(),
+                &lane_path,
+                &format!("land lane {name}"),
+                &wc_commit,
+                &commit.tree(),
+            )
+            .await?;
             // Keep the rebase so the lane can resolve the conflicts in place.
             git::reset_head(
                 tx.repo_mut(),
@@ -913,6 +1069,62 @@ impl PonsRepo {
                 path: lane_path,
             });
         }
+
+        // Trunk's version of every path frozen there (L132) lands unchanged.
+        // Snapshots never record changes to them, but a lane recorded by an
+        // older Pons, or one that changed a path trunk has since given a
+        // case twin, may hold some.
+        let commit = match crate::case_freeze::frozen(&trunk.tree(), &lane_path).await? {
+            Some(frozen) => {
+                let changed =
+                    crate::case_freeze::changes(&trunk.tree(), &commit.tree(), &frozen).await?;
+                if changed.is_empty() {
+                    commit
+                } else if !options.drop_frozen_edits {
+                    return Err(Error::Invalid(format!(
+                        "lane {name} changes frozen paths: {}. They differ only by case on trunk \
+                         and this file system ignores case, so Pons won't land changes to them; \
+                         make them on a case-sensitive file system. \
+                         `pons land {name} --drop-frozen-edits` lands the rest of the lane with \
+                         trunk's version of them",
+                        changed.join(", ")
+                    )));
+                } else {
+                    let tree =
+                        crate::case_freeze::freeze(&trunk.tree(), &commit.tree(), &frozen, None)
+                            .await?
+                            .tree;
+                    if tree.tree_ids() == trunk.tree().tree_ids() {
+                        return Err(Error::NothingToLand {
+                            lane: name.to_owned(),
+                        });
+                    }
+                    let commit = tx
+                        .repo_mut()
+                        .rewrite_commit(&commit)
+                        .set_tree(tree)
+                        .write()
+                        .await
+                        .ctx("keeping frozen paths")?;
+                    tx.repo_mut()
+                        .rebase_descendants()
+                        .await
+                        .ctx("rebasing descendants")?;
+                    commit
+                }
+            }
+            None => commit,
+        };
+        // The lane's files become what lands: that mustn't overwrite edits
+        // under frozen paths no snapshot recorded (landed without them).
+        crate::case_freeze::refuse_overwrite(
+            repo.as_ref(),
+            &lane_path,
+            &format!("land lane {name}"),
+            &wc_commit,
+            &commit.tree(),
+        )
+        .await?;
 
         let base = if commit.description().trim().is_empty() {
             if lane.intent.trim().is_empty() {
@@ -1063,8 +1275,25 @@ impl PonsRepo {
     /// delete its working copy. Unlanded work in it is kept in the operation
     /// log but no longer visible.
     pub async fn lane_remove(&self, name: &str) -> Result<()> {
-        let lane = self.require_lane(name)?;
+        self.require_lane(name)?;
         let _hold = self.hold_lane(name)?;
+        self.remove_lane(name).await
+    }
+
+    /// [`PonsRepo::lane_remove`] for a caller that holds the lane's lock
+    /// alone ([`crate::reserve_lane`]) and has just checked the lane under
+    /// it, so nothing changes it or starts in it between that check and
+    /// the removal. Without the lock held (`reserved` holds none outside a
+    /// Pons repo), takes it shared like [`PonsRepo::lane_remove`].
+    pub async fn lane_remove_held(&self, name: &str, reserved: &crate::LaneHold) -> Result<()> {
+        if !reserved.is_held() {
+            return self.lane_remove(name).await;
+        }
+        self.remove_lane(name).await
+    }
+
+    async fn remove_lane(&self, name: &str) -> Result<()> {
+        let lane = self.require_lane(name)?;
         let path = PathBuf::from(&lane.path);
         let deletes = path.starts_with(self.lanes_dir()) && path.exists();
         // The private folder outlives the lane. Before anything else, so a
@@ -1177,6 +1406,16 @@ impl PonsRepo {
             .ctx("rebasing descendants")?;
         // Add-only files keep both sides instead of conflicting.
         let (rebased, union_merged) = self.union_rewrite(&mut tx, rebased, &trunk).await?;
+        // Moving the files mustn't overwrite edits under frozen paths (L132)
+        // that no snapshot recorded.
+        crate::case_freeze::refuse_overwrite(
+            repo.as_ref(),
+            &path,
+            &format!("sync {label}"),
+            &wc_commit,
+            &rebased.tree(),
+        )
+        .await?;
         git::reset_head(tx.repo_mut(), &ws_name, &path, (Some(&wc_commit), &rebased))
             .await
             .ctx("setting git HEAD")?;
@@ -1392,16 +1631,17 @@ impl PonsRepo {
         // Never clone a folder that contains the lanes themselves.
         let keep_out = |p: &Path| lanes_dir.starts_with(canonical(p));
         let state = |root: &Path| root.join(".jj").join("working_copy").join("tree_state");
-        let result =
-            crate::cow::clone_dir_contents(&self.root, lane, &skip, &keep_out).and_then(|_| {
-                t.mark("clonefile");
-                std::fs::copy(state(&self.root), state(lane)).map(|_| ())
-            });
-        t.mark("tree_state copy");
+        let cloned = crate::cow::clone_dir_contents(&self.root, lane, &skip, &keep_out);
+        t.mark("clone");
+        let result = cloned.and_then(|_| std::fs::copy(state(&self.root), state(lane)).map(|_| ()));
         match result {
-            Ok(()) => true,
+            Ok(()) => {
+                t.mark("tree_state copy");
+                true
+            }
             Err(_) => {
                 let _ = crate::cow::clear_dir(lane, &[".git", ".jj"]);
+                t.mark("clone refused");
                 false
             }
         }
@@ -1492,6 +1732,18 @@ impl PonsRepo {
         };
         let note = self.meta.get_note(&lane.name)?;
         let issue = self.lane_issue(&lane.name)?;
+        // Frozen paths come from the lane's trunk, not from what's on disk.
+        let lane_path = Path::new(&lane.path);
+        let (frozen_paths, frozen_edits) = match crate::case_freeze::frozen(&parent_tree, lane_path)
+            .await?
+        {
+            // An unreadable record isn't "no edits": status says so.
+            Some(frozen) => (
+                frozen.groups,
+                crate::case_freeze::saved_edits(lane_path).unwrap_or_else(|e| vec![e.to_string()]),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
         Ok(LaneView {
             lane: Lane {
                 change_id: commit.change_id().reverse_hex(),
@@ -1504,6 +1756,8 @@ impl PonsRepo {
             scope,
             note,
             issue,
+            frozen_paths,
+            frozen_edits,
         })
     }
 }
@@ -1528,6 +1782,17 @@ pub fn find_root(start: &Path) -> Result<PathBuf> {
         }
     }
     Err(Error::NotARepo(start))
+}
+
+/// Whether the checkout at `path`, on `commit`, has frozen paths (L132).
+async fn frozen_in(repo: &Arc<ReadonlyRepo>, commit: &Commit, path: &Path) -> Result<bool> {
+    let parents = parent_commits(repo, commit).await?;
+    let trunk_tree = merge_commit_trees(repo.as_ref(), &parents)
+        .await
+        .ctx("merging parents")?;
+    Ok(crate::case_freeze::frozen(&trunk_tree, path)
+        .await?
+        .is_some())
 }
 
 pub(crate) async fn parent_commits(
@@ -1639,6 +1904,14 @@ pub(crate) fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// The folder that holds a repo's lane working copies, by its config.
+pub(crate) fn lanes_dir_of(config: &RepoConfig) -> PathBuf {
+    match &config.lanes_dir {
+        Some(dir) => PathBuf::from(dir),
+        None => home_dir().join(".pons").join("lanes").join(&config.repo_id),
+    }
 }
 
 fn home_dir() -> PathBuf {

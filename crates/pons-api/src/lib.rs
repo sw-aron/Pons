@@ -31,8 +31,12 @@ mod fix;
 mod github_app;
 mod issues;
 pub mod lane_clean;
+pub mod lane_cost;
 pub use lane_clean::{CleanupKept, LaneCleanReport, LaneCleanResult, LaneCleanupSettings};
+pub use storage::{LaneSizes, LaneStorage, Size, StorageReport};
 pub mod machines;
+pub mod mcp_connections;
+pub mod mcp_oauth;
 mod new_repo;
 mod notify;
 pub mod paired_devices;
@@ -45,6 +49,7 @@ mod secrets;
 pub mod service;
 mod sets;
 mod stopping;
+pub mod storage;
 mod tasks;
 mod titles;
 pub mod trunk;
@@ -202,6 +207,17 @@ pub enum Request {
     /// Remove a lane and delete its working copy. Its private folder
     /// (`.pons-private/`) is archived under `~/.pons/private/<repo id>/`.
     LaneRemove { lane: String },
+    /// Remove a lane like [`Request::LaneRemove`], but only if it's
+    /// finished, checked at the moment of removal under the lane's lock
+    /// (the one build output cleanup takes): landed, nothing unlanded or
+    /// conflicted, no agent running or queued, no follow-up waiting, no
+    /// preview running. Refused otherwise, whatever the caller saw before.
+    ///
+    /// Its own request, not a field on `lane_remove`: a daemon from before
+    /// it would ignore an unknown field and remove anyway, but it rejects
+    /// an unknown request ([`REMOVE_FINISHED_NEEDS_UPDATE`]). Callers never
+    /// fall back to `lane_remove`.
+    LaneRemoveFinished { lane: String },
     /// Delete build output (the repo's `lane_clean` list: git-ignored
     /// folders with no tracked files) from one lane, or from every finished
     /// lane. Source, tracked files and the private folder stay. Lanes with
@@ -216,6 +232,14 @@ pub enum Request {
         #[serde(default)]
         dry_run: bool,
     },
+    /// What a lane (or every lane) costs on disk: files, folders, bytes,
+    /// blocks where the file system reports them (APFS: blocks no other
+    /// file shares), build output separately, jj's stat cache and the git
+    /// index. Reads only.
+    LaneCost {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+    },
     /// Show or change build output cleanup: whether finished lanes are
     /// cleaned automatically, and which folders count (`reset`: the default
     /// list). Changing it is the owner's.
@@ -226,6 +250,28 @@ pub enum Request {
         paths: Option<Vec<String>>,
         #[serde(default)]
         reset: bool,
+    },
+    /// Show or change the build cache: Cargo build output shared between
+    /// lanes through a seed from finished lanes and sccache (when
+    /// installed), its cap, and what it holds. Changing it is the owner's.
+    BuildCache {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        /// The most each part (the seed, sccache's folder) may hold, in GB.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_gb: Option<u64>,
+    },
+    /// What each lane takes on disk (source, build output, private
+    /// notes), its status and what cleanup would free, and the repo's
+    /// trash and private-notes archive. Answers at once from the last
+    /// measurement and starts a new one in the background when that's
+    /// stale or `refresh` asks; `wait` answers once it's done. Deletes
+    /// nothing.
+    Storage {
+        #[serde(default)]
+        refresh: bool,
+        #[serde(default)]
+        wait: bool,
     },
     /// Record what's on disk; `lane: None` means the main checkout.
     Snapshot { lane: Option<String> },
@@ -244,6 +290,11 @@ pub enum Request {
         /// The change set this landing belongs to (a `Pons-Set` trailer).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         set: Option<String>,
+        /// Land although the lane has edits under frozen paths (paths that
+        /// differ only by case, on a file system that ignores case), without
+        /// them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drop_frozen_edits: bool,
     },
     /// Take a lane's latest landing off trunk again and put its change back
     /// in the lane (used by `pons set land` when a later repo fails). Only
@@ -766,6 +817,41 @@ pub enum Request {
     /// `chat_status` request. Like [`Request::GeneralMachines`], ponsd's
     /// socket only.
     GeneralRemote { repo: String, request: Value },
+    /// The tools of the MCP connections the repo's chats and agents may use
+    /// (L127), named `<connection>__<tool>`, for a run's `pons` server to
+    /// list ([`mcp_connections::ConnectionTools`]). Only ponsd answers it,
+    /// on its socket: it alone holds the connections' tokens.
+    McpConnectionTools,
+    /// Call an MCP connection's tool (`<connection>__<tool>`) for one of the
+    /// repo's chats or agents (L127): ponsd checks the grant and calls the
+    /// server with the token itself, and the server's `tools/call` result
+    /// comes back. ponsd's socket only, like [`Request::McpConnectionTools`].
+    McpConnectionCall {
+        tool: String,
+        #[serde(default)]
+        arguments: Value,
+    },
+    /// Start signing in to an OAuth MCP connection (L127 step 2): ponsd
+    /// discovers its authorization server, registers, listens on a
+    /// loopback port and answers with the URL to open
+    /// ([`mcp_oauth::SignInProgress`]). The owner's; ponsd's socket only,
+    /// like [`Request::McpConnectionTools`].
+    McpConnectionSignIn { name: String },
+    /// Where a sign-in ponsd started stands ([`mcp_oauth::SignInProgress`]).
+    McpConnectionSignInStatus { name: String },
+    /// Revoke and delete a removed OAuth connection's tokens
+    /// ([`mcp_oauth::forget`]), those of its `generation` only; refused
+    /// while a connection of that generation exists.
+    McpConnectionForget {
+        name: String,
+        #[serde(default)]
+        generation: String,
+    },
+    /// Whether a connection's server answers with its token, and how many
+    /// tools it offers ([`mcp_connections::ConnectionCheck`]; the app's
+    /// page, `pons mcp-connection status --check`). ponsd's socket only,
+    /// like [`Request::McpConnectionTools`].
+    McpConnectionCheck { name: String },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -824,6 +910,20 @@ impl Request {
                 | Request::GeneralSend { .. }
                 | Request::GeneralMachines
                 | Request::GeneralRemote { .. }
+        )
+    }
+
+    /// Whether this goes to an MCP connection's server (L127), which only
+    /// ponsd does, for its socket.
+    pub fn is_mcp_connection(&self) -> bool {
+        matches!(
+            self,
+            Request::McpConnectionTools
+                | Request::McpConnectionCall { .. }
+                | Request::McpConnectionSignIn { .. }
+                | Request::McpConnectionSignInStatus { .. }
+                | Request::McpConnectionForget { .. }
+                | Request::McpConnectionCheck { .. }
         )
     }
 
@@ -1218,10 +1318,16 @@ impl Request {
                     skip: None,
                 }
                 | Request::LaneClean { dry_run: true, .. }
+                | Request::Storage { .. }
+                | Request::LaneCost { .. }
                 | Request::LaneCleanup {
                     auto: None,
                     paths: None,
                     reset: false,
+                }
+                | Request::BuildCache {
+                    enabled: None,
+                    max_gb: None,
                 }
                 | Request::ChatLog { .. }
                 | Request::ChatOpen { .. }
@@ -1264,6 +1370,7 @@ impl Request {
             | Request::Account { .. }
             | Request::LaneClone { .. }
             | Request::LaneCleanup { .. }
+            | Request::BuildCache { .. }
             // The deploy command runs on the host: a setting, like authority.
             | Request::Deploy { .. }
             // How much the chat and agents may do unasked: the owner's.
@@ -1389,7 +1496,10 @@ impl Drop for LaneClose<'_> {
 /// Start closing `lane` (landing or removing it): settle its earlier
 /// closes the facts can decide, then record this one as pending. No lane,
 /// or no record: an error, and nothing changes.
-async fn begin_lane_close<'a>(repo: &'a PonsRepo, lane: &'a str) -> Result<LaneClose<'a>, String> {
+pub(crate) async fn begin_lane_close<'a>(
+    repo: &'a PonsRepo,
+    lane: &'a str,
+) -> Result<LaneClose<'a>, String> {
     let change = repo
         .lane_records()
         .map_err(|e| e.to_string())?
@@ -1412,7 +1522,7 @@ async fn begin_lane_close<'a>(repo: &'a PonsRepo, lane: &'a str) -> Result<LaneC
 /// the lane is closed (its agent chat archived, its secrets revoked). An
 /// error, whichever: decided from the facts ([`settle_from_facts`]), and
 /// still reported.
-async fn settle_lane_close<T, E: std::fmt::Display>(
+pub(crate) async fn settle_lane_close<T, E: std::fmt::Display>(
     repo: &PonsRepo,
     close: LaneClose<'_>,
     done: &str,
@@ -1503,6 +1613,13 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
     let err = |e: pons_engine::Error| e.to_string();
     match request {
         Request::Ping => json(ping_info()),
+        // ponsd's socket takes these first; anywhere else no token is read.
+        Request::McpConnectionTools
+        | Request::McpConnectionCall { .. }
+        | Request::McpConnectionSignIn { .. }
+        | Request::McpConnectionSignInStatus { .. }
+        | Request::McpConnectionForget { .. }
+        | Request::McpConnectionCheck { .. } => Err(mcp_connections::NEEDS_PONSD.into()),
         Request::Version => json(version_info()),
         request @ (Request::ChatSend { .. }
         | Request::ChatLog { .. }
@@ -1574,13 +1691,16 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                         .map_err(|e: pons_core::ParseError| e.0)?,
                 )
             };
+            let mut t = pons_engine::timing::Phases::new("lane new request");
             // Low on space: the disk guard starts cleaning finished lanes in
             // the background (the lane is made either way).
             disk_guard::before_lane_new(repo.root());
+            t.mark("disk guard");
             let view = repo
                 .lane_new_scoped(&name, &intent, Provenance { actor, thread }, scope)
                 .await
                 .map_err(err)?;
+            t.mark("lane");
             match issue {
                 Some(issue) => {
                     repo.link_lane_issue(&name, &format!("L{}", issue.id))
@@ -1658,6 +1778,9 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         Request::LaneDescribe { lane, intent } => {
             json(repo.lane_describe(&lane, &intent).await.map_err(err)?)
         }
+        Request::LaneRemoveFinished { lane } => {
+            json(lane_clean::remove_finished(repo, &lane).await?)
+        }
         Request::LaneRemove { lane } => {
             // No removal without a record of it for the lane's secrets
             // (L120): an error here changes nothing.
@@ -1677,6 +1800,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             allow_secrets,
             waived_version,
             set,
+            drop_frozen_edits,
         } => {
             agents::sync_runs(repo);
             // No landing without a record of it for the lane's secrets
@@ -1689,6 +1813,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                         allow_secrets,
                         waived_version,
                         set,
+                        drop_frozen_edits,
                     },
                 )
                 .await;
@@ -1833,12 +1958,24 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
             finished,
             dry_run,
         } => json(lane_clean::clean(repo, lane, finished, dry_run).await?),
+        Request::Storage { refresh, wait } => {
+            json(storage::show(repo.root(), refresh, wait).await?)
+        }
+        Request::LaneCost { lane } => json(lane_cost::cost(repo, lane)?),
         Request::LaneCleanup { auto, paths, reset } => {
             if auto.is_some() || paths.is_some() || reset {
                 chat::approvals::refuse_owner_only_in_runs("which build output is cleaned")?;
                 repo.set_lane_cleanup(auto, paths, reset).map_err(err)?;
             }
             json(lane_clean::settings(repo))
+        }
+        Request::BuildCache { enabled, max_gb } => {
+            if enabled.is_some() || max_gb.is_some() {
+                chat::approvals::refuse_owner_only_in_runs("the build cache")?;
+                json(repo.set_build_cache(enabled, max_gb).map_err(err)?)
+            } else {
+                json(repo.build_cache_status())
+            }
         }
         Request::LaneClone { set, skip } => {
             let config = repo.set_lane_clone(set, skip).map_err(err)?;
@@ -2092,8 +2229,13 @@ pub async fn test_with_log(
             return Err(e);
         }
     };
-    let run_plan = plan.clone();
+    let mut run_plan = plan.clone();
     let ran = tokio::task::spawn_blocking(move || {
+        // The build cache (opt-in, never in a sandbox): Cargo profile
+        // folders from the seed, and sccache for the commands.
+        if sandbox.is_none() {
+            pons_engine::build_cache::prepare_checks(&mut run_plan);
+        }
         run_routed(&run_plan, sandbox.as_ref(), on_log.as_ref())
     })
     .await;
@@ -2299,6 +2441,7 @@ pub async fn land_tested_with(
                     allow_secrets: waivers.allow_secrets.clone(),
                     waived_version: waivers.version.clone(),
                     set: None,
+                    drop_frozen_edits: waivers.drop_frozen_edits,
                 },
             )
             .await?,
@@ -2335,6 +2478,7 @@ pub async fn land_fixing(
             allow_secrets: waivers.allow_secrets.clone(),
             waived_version: waivers.version.clone(),
             set: None,
+            drop_frozen_edits: waivers.drop_frozen_edits,
         },
     )
     .await;
@@ -2427,6 +2571,10 @@ impl DaemonVersion {
         }
     }
 }
+
+/// What a caller says when the running ponsd doesn't know
+/// `lane_remove_finished` (it's older). Nothing was removed.
+pub const REMOVE_FINISHED_NEEDS_UPDATE: &str = "Update Pons on this computer: its background service is too old to remove a lane only if it's finished, so nothing was removed.";
 
 /// The command that points the background service at the ponsd that
 /// matches this `pons`.
@@ -2551,13 +2699,20 @@ impl Client {
     }
 
     pub async fn call(&mut self, repo: &Path, request: Request) -> Result<Value, String> {
+        let guarded_removal = matches!(request, Request::LaneRemoveFinished { .. });
         let (id, reply) = self.roundtrip(repo, request).await?;
         if is_unreadable_request(reply.id, reply.error.as_deref()) {
             // Ask what it is on the same connection, so the error can name
             // both versions. A daemon that can't even answer `ping` stays
             // "unknown".
             let daemon = self.daemon_version().await.ok();
-            return Err(old_daemon_error(daemon.as_ref(), reply.error.as_deref()));
+            let old = old_daemon_error(daemon.as_ref(), reply.error.as_deref());
+            if guarded_removal {
+                // Never retried as a plain `lane_remove`: that one doesn't
+                // check the lane is finished.
+                return Err(format!("{REMOVE_FINISHED_NEEDS_UPDATE} {old}"));
+            }
+            return Err(old);
         }
         if reply.id != id {
             return Err(format!(
@@ -2628,6 +2783,10 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
                 Request::Ping => return Ok(ping_info()),
                 Request::Version => return Ok(version_info()),
                 Request::Init { lanes_dir } => return init(&repo, lanes_dir).await,
+                // Only ponsd holds MCP connections' tokens (L127).
+                ref r if r.is_mcp_connection() => {
+                    return Err(mcp_connections::NEEDS_PONSD.into());
+                }
                 _ => {}
             }
             if let Some(root) = general_chat_root(&repo, &request)? {
@@ -2780,6 +2939,71 @@ mod tests {
         });
     }
 
+    /// Removing a finished lane is its own request: an older ponsd (which
+    /// would ignore a `finished` field on `lane_remove` and remove anyway)
+    /// rejects it, the caller is told to update Pons, and nothing retries
+    /// it as a plain `lane_remove`.
+    #[test]
+    fn old_daemon_refuses_removing_a_finished_lane_and_nothing_falls_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("ponsd.sock");
+        block_on(async {
+            fn removed(method: &str) -> Value {
+                assert_ne!(method, "lane_remove", "fell back to the unguarded removal");
+                old_ping(method)
+            }
+            // It knows `lane_remove` (and would remove), not the guarded one.
+            let server = fake_daemon(&socket, &["ping", "lane_remove"], removed).await;
+            let mut client = Client::connect(&socket).await.unwrap();
+            let err = client
+                .call(
+                    Path::new("/r"),
+                    Request::LaneRemoveFinished {
+                        lane: "done".into(),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(err.starts_with(REMOVE_FINISHED_NEEDS_UPDATE), "{err}");
+            assert!(err.contains("nothing was removed"), "{err}");
+            assert!(err.contains("ponsd v0.2.1"), "{err}");
+            assert!(
+                err.contains("unknown variant `lane_remove_finished`"),
+                "{err}"
+            );
+            drop(client);
+            server.await.unwrap();
+        });
+        // What goes over the wire: the method alone says it's guarded.
+        let wire = serde_json::to_value(Request::LaneRemoveFinished {
+            lane: "done".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({ "method": "lane_remove_finished", "params": { "lane": "done" } })
+        );
+        let plain = serde_json::to_value(Request::LaneRemove {
+            lane: "done".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            plain,
+            serde_json::json!({ "method": "lane_remove", "params": { "lane": "done" } })
+        );
+    }
+
+    /// Removing a lane, guarded or not, is lane work: the same permission.
+    #[test]
+    fn removing_a_finished_lane_needs_what_removing_a_lane_needs() {
+        let guarded = Request::LaneRemoveFinished { lane: "a".into() };
+        let plain = Request::LaneRemove { lane: "a".into() };
+        assert!(guarded.is_write());
+        assert_eq!(guarded.action(), plain.action());
+        assert_eq!(guarded.action(), pons_core::permissions::Action::Write);
+        assert_eq!(guarded.required_scope(), plain.required_scope());
+    }
+
     #[test]
     fn version_handshake_falls_back_to_ping_on_an_old_daemon() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2888,6 +3112,7 @@ mod tests {
         let land = Request::Land {
             lane: "a".into(),
             allow_secrets: Vec::new(),
+            drop_frozen_edits: false,
             set: None,
             waived_version: None,
         };
@@ -2939,6 +3164,7 @@ mod tests {
             Request::Land {
                 lane: "a".into(),
                 allow_secrets: Vec::new(),
+                drop_frozen_edits: false,
                 set: None,
                 waived_version: None
             }

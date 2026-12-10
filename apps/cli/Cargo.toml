@@ -26,4 +26,5 @@ tokio = { workspace = true, features = ["io-std"] }
 
 [dev-dependencies]
 pons-testkit.workspace = true
+sha2.workspace = true
 tempfile.workspace = true

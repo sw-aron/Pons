@@ -1,7 +1,18 @@
 # Lighter lanes (lane storage, stage 5)
 
-Status: design and estimate only. Nothing here is built. When a stage
-lands, SPEC.md ("Copy-on-write lanes", "Storage", "Scale targets", the
+Status: stage A (measure) is built: `pons lane cost` / `pons_lane_cost`,
+finer `PONS_TIMING` phases for `lane new`, and new `scripts/bench.sh` rows
+(SPEC › What a lane costs). Results and what they mean for B and C are in
+"Measurements (stage A)" at the end. Nothing from B or C is built.
+
+**Decision (2026-12-10, owner): stop after stage A.** B (sparse lanes) and
+C (the seed checkout) are not being built. On copy-on-write file systems a
+lane's source files are already cheap, and build output is handled by
+stages 1, 2 and 4. Revisit if Windows users with large repos show up,
+since lanes there are full checkouts.
+
+When a
+stage lands, SPEC.md ("Copy-on-write lanes", "Storage", "Scale targets", the
 decisions log) gets updated in that change, as AGENTS.md asks.
 
 Related: SPEC › Copy-on-write lanes (M4), › Build output cleanup and private
@@ -451,11 +462,61 @@ used, costs 1.5 to 2.
   follow the same lane-lock rules as every other working copy writer.
 - **Seed and stage 4 pulling in different directions (C).** Build C after
   stage 4's design, not before.
-- **Disk accounting is hard (A).** `du` counts cloned blocks in full; APFS
-  doesn't say how many blocks a clone shares. Report files, folders and
-  `df` deltas around creation instead of pretending to be exact.
+- **Disk accounting is hard (A).** `du` counts cloned blocks in full.
+  (Correction, found while building A: APFS does say per file how much no
+  other file shares, `ATTR_CMNEXT_PRIVATESIZE`, and `pons lane cost` adds
+  it up. btrfs and XFS would need extent maps, `FIEMAP`, which A doesn't
+  read; there it reports files, folders and allocated blocks as an upper
+  bound, and `scripts/bench.sh` the `df` delta around creation.)
 - **jj-lib upgrades.** Sparse patterns are a stable jj feature, but the API
   around locked working copies changes between releases; the pinned version
   contains it.
 - **Windows (D).** ReFS block cloning only exists on Dev Drives and server
   volumes; most Windows machines stay on full checkouts plus sparse lanes.
+
+## Measurements (stage A)
+
+Measured with `pons lane cost` and `scripts/bench.sh` on APFS (macOS),
+ext4 (Linux) and NTFS (Windows), for a small repo (Pons's own) and large
+ones (tens of thousands to about 100k files). Exact figures depend on the
+machine and aren't recorded here; the conclusions:
+
+- **On copy-on-write file systems a lane's source costs almost nothing.**
+  A cloned lane holds next to no blocks of its own even at kernel size;
+  what it costs is file system records for its entries, plus jj's stat
+  cache and the lane's git index. On a repo of Pons's size every figure is
+  negligible.
+- **Without reflinks a lane is a full copy** (ext4, NTFS), the same as
+  `PONS_COW=off` anywhere, in disk and in time. On ext4 `df` and `lane
+  cost` agree closely, apart from the separately reported stat cache and
+  git index.
+- **On Windows time, not disk, is the problem.** A large repo's lane is
+  a full checkout written one file at a time, several times slower than
+  `git worktree add` or a multi-threaded copy of the same tree.
+- **Scoped lanes pay one `chmod` per tracked file.** On APFS clones that
+  was a large phase of a scoped lane of a big repo; whether chmod alone is
+  slower there wasn't isolated.
+- **Build output dominates.** In the agent lanes of Pons itself, build
+  output (`target/`) held the great majority of the blocks lanes hold
+  alone; the rest of a typical lane was small.
+- `lane cost` itself takes seconds on a 100k-file lane: fine on demand,
+  not for polling every lane.
+
+What this means for the plan:
+
+- **Stop after A for now.** Lanes' source checkouts are already light where
+  Pons is used today (APFS, repos far below kernel size). The money is in
+  build output: stages 1, 2 and 4.
+- **B (sparse lanes) waits** for a real user of a large repo (tens of
+  thousands of files) on a file system without reflinks (ext4, the cloud host,
+  Windows), where it would save gigabytes and seconds per lane. Its risks
+  (silent partial views, unrecorded writes) aren't worth taking before
+  then. The scoped-lane `chmod` cost has cheaper fixes than B (skip files
+  already in the right mode, do it in parallel, or rethink read-only bits on
+  very large repos) and is worth its own issue.
+- **C (seed checkout) waits for stage 4.** It saves little time (part of a
+  sub-second verifying snapshot) and no meaningful disk; its value is not
+  inheriting the main checkout's ignored files and a place for a warm build.
+  If stage 4 doesn't want a trunk build to clone from, a default that skips
+  ignored files except named ones solves the inheritance problem with far
+  less code.

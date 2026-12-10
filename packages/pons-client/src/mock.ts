@@ -22,6 +22,7 @@ import type {
   SyncOutcome,
   TestOutcome,
   TestedLanding,
+  StorageSummary,
 } from "./types";
 
 const claude: Actor = { kind: "agent", name: "claude", model: "claude-opus-5-5" };
@@ -357,6 +358,19 @@ export function createMockClient(): PonsClient {
     async remote(path) {
       await delay(80);
       return remoteStatus(repo(path));
+    },
+    async storage(path): Promise<StorageSummary> {
+      await delay(80);
+      const G = 1_000_000_000;
+      return {
+        measured_at: Math.floor(Date.now() / 1000) - 120,
+        measuring: false,
+        lanes: repo(path).lanes.map((l) => ({ lane: l.view.name, status: l.view.status === "landed" ? "landed" : "open" })),
+        total: { bytes: 42 * G, own: 31 * G, entries: 1 },
+        reclaimable: { bytes: 19 * G, own: 19 * G, entries: 1 },
+        trash: { bytes: 0.3 * G, own: 0.3 * G, entries: 1 },
+        archive: { bytes: 220_000, own: 220_000, entries: 1 },
+      };
     },
     async lanes(path) {
       await delay(120);

@@ -13,6 +13,7 @@
 //! - [`run_env`]: the `PONS_*` variables a run starts with.
 //! - [`shell`]: the shell that runs checks, previews and deploy commands.
 //! - [`signal`]: when to shut down.
+//! - [`usage`]: how much room a file takes, clones counted honestly.
 //! - [`paths`], [`home_dir`], [`user_name`], [`random`]: the rest.
 //!
 //! Nothing here falls back to something weaker: what can't be done on a
@@ -33,6 +34,7 @@ pub mod process;
 pub mod run_env;
 pub mod shell;
 pub mod signal;
+pub mod usage;
 #[cfg(windows)]
 mod win;
 

@@ -49,6 +49,13 @@ pub(crate) fn clone_dir_contents(
     Ok(cloned)
 }
 
+/// Clone one file or folder tree `from` to `to` (which must not exist),
+/// keeping timestamps. [`Unsupported`](io::ErrorKind::Unsupported) where
+/// the file system can't clone, or `to` is on another one: never a copy.
+pub(crate) fn clone_tree(from: &Path, to: &Path) -> io::Result<()> {
+    clone_entry(from, to)
+}
+
 /// Delete everything in `dir` except the names in `keep`. Used to undo a
 /// partial clone before falling back to a normal checkout.
 pub(crate) fn clear_dir(dir: &Path, keep: &[&str]) -> io::Result<()> {

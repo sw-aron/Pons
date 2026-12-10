@@ -227,6 +227,83 @@ remote are recorded in lane `(remote)`. A merge is one landing: the commits
 of the branch it merged come along as its second parent and aren't recorded
 separately (git still has them).
 
+### Paths that differ only by case (L132)
+
+APFS and NTFS ignore case by default, so `a/Foo.h` and `a/foo.h` (the Linux
+kernel has 13 such pairs) are one file there, and a checkout holds only one of
+each pair: jj writes the first and skips the second, git keeps whichever it
+wrote last. Folders collide the same way (with `Dir/one.txt` and `dir/two.txt`
+tracked, `two.txt` lives in `Dir/` on disk), and so do a file and a folder
+(`Foo` and `foo/child`: only one of them can be on disk). jj's snapshot walks
+folders by name, so it used to record the missing spelling as **deleted** (and
+`two.txt` as moved to `Dir/`), and landing any unrelated edit then changed
+trunk.
+
+What a snapshot sees under such paths can't be told apart from real edits, so
+on a case-insensitive file system they are **frozen**:
+
+- **Which paths.** The colliding groups come from the lane's trunk tree alone
+  (the lane's parent; the target trunk when landing): entries of one folder
+  whose names are equal after **Unicode full case folding** (CaseFolding.txt,
+  statuses C and F, as APFS folds: `S.txt`/`ſ.txt`, `Σ.txt`/`ς.txt`,
+  `ß.txt`/`ss.txt`; plus dotless `ı` to `i`, since NTFS compares upper cases).
+  Every tracked path at or under a colliding entry is frozen, and so is any
+  path whose folded form falls inside one (`DIR/new.txt` beside a colliding
+  `Dir/` and `dir/`). Folding a little too much only freezes a little more:
+  `I/` and `ı/` are frozen even on APFS, which keeps them apart. Names that
+  differ only in Unicode normalization (NFC/NFD) aren't equated.
+- **Snapshots** (lanes and the main checkout, with or without the daemon's
+  file watcher) never record a change to a frozen path: no add, delete,
+  modify or type change, in either direction. After the scan, trunk's version
+  of every frozen path is put back and new frozen paths are left out; the
+  working copy records that tree too, so it matches its commit and the next
+  snapshot looks at those paths again. With frozen paths the watcher's list is
+  ignored and every snapshot scans in full, so edits stay counted.
+- **Landing** carries trunk's version of every frozen path through unchanged.
+- **Loud, never silent.** `lane new` and `pons status` (and `lane show`) list
+  the frozen groups (`frozen_paths` in JSON, folders ending in `/`) with a
+  warning: they differ only by case, can't be changed on this disk, edit them
+  on a case-sensitive one. Each snapshot also compares what's on disk under
+  frozen paths with trunk and remembers what trunk can't account for
+  (`.jj/pons-frozen-edits.json` in the checkout); status shows those as
+  `frozen_edits` ("N edits under frozen paths won't be recorded") and
+  `pons lanes` flags the lane. A checkout leaves one entry on disk per folded
+  name, spelled and filled like one of trunk's paths of that name, or a file
+  where trunk has a folder of that name or the other way round; anything else
+  is an edit: changed contents, a new spelling, a deletion, a new file, a file
+  turned into a folder. Each of trunk's frozen paths is also looked up on disk
+  by its exact name, so the file system, not folding, says which names are
+  one entry: nothing by that name is a deletion (APFS keeps `I` and `ı` apart,
+  so the one left doesn't stand in for the other), and an entry trunk has two
+  names for only on paper must hold its own contents. A lookup that fails
+  counts as an edit. (An edit that turns a file into exactly the contents of
+  a twin the file system equates with it, or into another of trunk's
+  spellings, can't be seen, and loses nothing trunk doesn't hold.) Failing to
+  write that record fails the snapshot (nothing is recorded), and an
+  unreadable record is never "no edits": checkouts refuse, and status shows
+  the problem as a frozen edit; landing uses the edits its own snapshot found.
+- **Checkouts never overwrite them.** Those edits exist only on disk, so
+  anything that rewrites a lane's or the main checkout's files (sync, undo,
+  landing's conflict write-out and its move to the next change, the main
+  checkout's rebase of its git commits, lanes following a rewritten trunk)
+  first checks: with such edits, if it would change any frozen path it
+  refuses before changing anything, naming the edits. A checkout only writes
+  what it changes, so otherwise they stay on disk.
+- **Landing refuses** while there are such edits, and refuses a lane whose
+  recorded change touches a path frozen on the target trunk (recorded by an
+  older Pons, or before trunk gave the path a case twin), naming the paths.
+  `pons land --drop-frozen-edits` (MCP `drop_frozen_edits`) lands the rest
+  of the lane without them; it's the owner's call, so a chat or agent run is
+  refused it.
+
+Nothing changes on a case-sensitive file system (probed once per checkout: a
+mixed-case file in its `.jj` folder looked up by its upper-case name), or in a
+tree without colliding names: there a case-only rename is recorded as before.
+Finding the groups is one walk of trunk's tree, remembered per tree for the
+process's life (the daemon starts many lanes from one trunk); it runs only on
+case-insensitive file systems, for the lane view and for snapshots that saw a
+change.
+
 ## Authority modes
 
 | | `git` (default) | `local` |
@@ -593,12 +670,14 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Lane scope | `pons lane new … --scope <glob> [--exclusive]`, `pons lane scope <name> [--set <glob>…] [--clear] [--exclusive\|--shared]` | `pons_lane_new` (`scope`, `exclusive`), `pons_lane_scope` |
 | Approve protected changes (humans only) | `pons approve [lane] [--actor human:<name>]` | `pons_approve` (`confirm_human: true`) |
 | Land | `pons land [lane] [--test] [--fix [--agent] [--model]] [--allow-secret <file:line>]...` | `pons_land` (`test`, `fix`, `agent`, `model`, `allow_secrets`) |
-| Remove a lane (its private folder is archived) | `pons lane rm <name>` | `pons_lane_rm` |
+| Remove a lane (its private folder is archived; `--if-finished`: only if it's still finished when removed) | `pons lane rm <name> [--if-finished]` | `pons_lane_rm` |
 | Delete build output from a lane or every finished lane | `pons lane clean [<lane>\|--finished] [--dry-run]` | `pons_lane_clean` (`lane`, `finished`, `dry_run`) |
+| What lanes cost on disk (files, folders, bytes, blocks, build output, stat cache, git index) | `pons lane cost [<lane>]` | `pons_lane_cost` (`lane`) |
 | Build output cleanup settings (changing them is the owner's) | `pons lane-cleanup [on\|off] [--paths a,b\|--reset]` | `pons_lane_cleanup` (`enabled`, `paths`, `reset`) |
 | Free space: the disk guard's state (volumes, thresholds, what's reclaimable, whether starts are refused) | `pons disk-guard show [--reclaimable]` | `pons_disk_guard` (`reclaimable`) |
 | Clean finished lanes where free space is below the warning line | `pons disk-guard clean` | `pons_disk_guard_clean` |
 | Disk guard settings and the start override (the owner's) | `pons disk-guard set [on\|off] [--warn-percent] [--warn-gb] [--act-percent] [--act-gb] [--reset]`, `pons disk-guard override [--minutes N\|--end]` | `pons_disk_guard_set` (`enabled`, `warn_percent`, `warn_gb`, `act_percent`, `act_gb`, `reset`, `allow_starts_minutes`, `end_override`) |
+| Build cache: what it holds; settings (changing them is the owner's) | `pons build-cache [on\|off] [--max-gb N]` | `pons_build_cache` (`enabled`, `max_gb`) |
 | Recent landings | `pons log [-n]` | `pons_log` |
 | Move onto the trunk tip | `pons sync [lane] [--main]` | `pons_sync` |
 | Why does this line exist | `pons why <file>[:<line>] [--lane\|--trunk]` | `pons_why` |
@@ -646,6 +725,10 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | List a chat's secret requests (never values) | `pons secret requests [--lane L] [--all]` | `pons_secret_requests` |
 | Fill / decline a secret request (owner only) | `pons secret fill <id> [--scope] [--expires once\|1h\|24h\|until-deleted] [--from-env VAR]` (value on stdin), `pons secret decline <id>` | `pons_secret_fill` (`from_env`; `value` only with `allow_inline`), `pons_secret_decline` |
 | Delete a saved secret from a request | `pons secret delete <id>` | `pons_secret_delete` |
+| MCP connections (L127; never tokens) | `pons mcp-connection list`, `pons mcp-connection add <name> <url> --auth secret:<NAME>\|oauth [--transport http]`, `pons mcp-connection rm <name>` | `pons_mcp_connection_list`, `pons_mcp_connection_add`, `pons_mcp_connection_remove` |
+| Which repos may use an MCP connection (owner only) | `pons mcp-connection grant\|revoke <name> [--repo <path>\|--all]` | `pons_mcp_connection_grant` (`confirm_human`), `pons_mcp_connection_revoke` |
+| Sign in to an OAuth MCP connection (owner only; ponsd) | `pons mcp-connection sign-in <name> [--no-browser] [--no-wait]` | `pons_mcp_connection_sign_in` (`confirm_human`, `open`) |
+| An MCP connection's status (connected, expired, never signed in; a sign-in under way; with `--check`, whether its server answers: owner only) | `pons mcp-connection status <name> [--check]` | `pons_mcp_connection_status` (`check`) |
 | Git accounts (never tokens) | `pons account list`, `pons account show` (this repo's) | `pons_account_list`, `pons_account_show` |
 | Add a git account | `pons account add [<id>] [--name] [--email] [--login] [--host] [--ssh-key] [--label] [--token-stdin\|--token-env VAR]`, `pons account import-gh [<user>] [--list]`, `pons account login [--client-id [--save-client-id]]` | `pons_account_add` (`token_from_env` only), `pons_account_import_gh`, `pons_account_gh_logins`, `pons_account_login_start` + `pons_account_login_poll` |
 | Remove / default git account | `pons account rm <id>`, `pons account default [<id>\|--clear]` | `pons_account_remove`, `pons_account_default` |
@@ -3704,6 +3787,314 @@ honest agents to their own secrets, not a hostile process running as the
 owner, which could also ask the keychain directly. The app says this on every
 card. These requests need an independent security review before release.
 
+## MCP connections (L127)
+
+The owner connects remote (HTTP) MCP servers once, and chats and agents of
+the repos they choose get their tools, without Claude Code's own `/mcp`
+screen. Built in three steps: the store, access and pass-through (step 1);
+OAuth sign-in in the browser (step 2: discovery, dynamic client
+registration, PKCE, a loopback redirect, refresh, revocation, all in
+`ponsd`; "OAuth sign-in" below); the app's MCP connections page (step 3:
+add, sign in, connected, expired or unreachable, access, remove; "The
+app's page" below).
+
+**Tokens never enter a chat or agent session.** `ponsd` holds the
+connections and reads their tokens from the keychain, and it is the only
+process that talks to the remote servers. Sessions reach a connection's
+tools through Pons's own `pons` MCP server, the one every chat and agent
+already gets, and `pons mcp` forwards calls to `ponsd`.
+
+**Store.** `~/.pons/mcp-connections.toml` (`$PONS_HOME`), 0600, one
+`[[connection]]` per name: `name` (lowercase letters, digits and `-`, not
+`pons`; no `_`, so the first `__` in `<name>__<tool>` ends the name), `url`
+(`https://`, or `http://` only to `localhost`, `127.0.0.1` or `[::1]`; no
+user or password), `transport` (`http`, Streamable HTTP), `auth`, access
+(`global`, or `repos` = repo roots), `created_at` and `generation` (a
+random id made when it's added: one removed and added again under the same
+name has another, so a sign-in, refresh or removal begun for the old one
+can't touch the new one). `auth` is
+`secret:<NAME>`, a bearer token kept as the Pons secret `NAME` (servers that
+take a static token, and tests), or `oauth`. An OAuth connection that has
+been signed in to also has an `[connection.oauth]` table: `issuer`,
+`signed_in_at`, `expires_at` (the access token's), `refreshable` and
+`expired`, what its status needs and nothing more. No token is ever in this
+file: secrets and OAuth tokens live in the keychain. Status (`status`, and
+`status_text` in words): `ready` ("connected"), `missing_secret` (its
+secret isn't set), `signed_out` ("never signed in") or `expired` ("expired:
+sign in again": a refresh was refused, or the access token has expired with
+no refresh token). Every change takes one cross-process lock
+(`~/.pons/mcp-connections.lock`), so a change made from a stale read can't
+undo another (a revoke stays revoked); readers don't lock, since the file is
+replaced whole. The file is in the deny rules every chat and agent run gets
+for its file tools (`pons_state_denies`), in every approval mode.
+
+**Access.** A new connection has no repo's access. Granting and revoking a
+repo (or `--all`) are the owner's: refused inside a chat's or agent's run
+(`$PONS_CHAT`, `$PONS_LANE`, an agent `$PONS_ACTOR`) and for an agent
+actor; `pons_mcp_connection_grant` and `_revoke` are `OWNER_ONLY` (so no
+chat or agent may call them in any mode), and the grant also needs
+`confirm_human`. Adding and removing a connection ask the owner when a run
+does them (`ASK_OWNER`), since a connection points a secret at a server.
+The general chat's workspace isn't a repo, so it gets `--all` connections
+only.
+
+**Pass-through.** When a session lists its tools, `pons mcp` adds the
+tools of every connection its run's repo may use and that is `ready`,
+named `<connection>__<tool>` (so Claude Code shows `mcp__pons__docs__search`),
+with the server's description, input schema and annotations, and a line
+saying which connection it comes from. Tools whose names a session can't use
+(anything but letters, digits, `_` and `-`) are left out, said on `pons
+mcp`'s stderr with servers that couldn't be listed. A call to such a tool
+goes to `ponsd`, which looks the connection up again, checks the repo's
+grant, reads the token and calls the server; the server's `tools/call`
+result comes back as it is (content, structured content, `isError`), and a
+JSON-RPC error comes back as a tool error saying only "the MCP connection
+NAME returned error CODE". The run's arguments are passed as
+they are (no `actor` is added, as for Pons's own tools). Grants, revokes and
+removals apply to runs already going: nothing is decided when a run starts.
+Outside a Pons run (`pons mcp` in someone's own agent config, with no run
+variables) no connection tools are offered.
+
+Which run is asking is the identity approvals and the other per-run checks
+already use (`RunContext`): `$PONS_CHAT`, or `$PONS_LANE` with
+`$PONS_AGENT_REPO`, in the `pons` server's environment, set by Pons when it
+starts the run, or outside the sandbox by a sandboxed run's door. `pons mcp`
+sends the run's repo to `ponsd` as the request's repo
+(`Request::McpConnectionTools`, `Request::McpConnectionCall`). Only
+`ponsd`'s local socket answers these: without `ponsd` they're refused
+rather than run in `pons` itself (which would read the token), and remote
+access (`/v1/rpc`) refuses them. Chats with `--strict-mcp-config`, Claude
+agents in or out of the sandbox, and Codex agents (through their `pons`
+server: the door's in the sandbox, else their own `pons mcp`, which inherits
+the agent's run variables) need nothing else.
+
+**The client.** A minimal MCP client over Streamable HTTP in `ponsd`
+(`pons_api::mcp_connections`, on `ureq`; the workspace's `rmcp` is built
+server-only): per listing or call it opens a session (`initialize`,
+`notifications/initialized`, then the request with `Mcp-Session-Id` and
+`MCP-Protocol-Version`), reads a JSON or event-stream answer (skipping the
+server's notifications and requests), and ends the session with `DELETE`.
+It sends the token only to the connection's URL: redirects aren't followed.
+Answers are capped at 16 MiB; a listing may take 20 s per server (servers
+are listed in parallel), a call 300 s. When a server fails, nothing it sent
+is passed on: not an HTTP error's body or headers (a redirect's target
+included), not the HTTP library's error text, not an unreadable answer, not
+a JSON-RPC error's message or data. The run gets, and `ponsd` logs, the
+connection's name and a fixed reason: the HTTP status with "the server
+refused the token; check the secret NAME", "server error", "not found;
+check the URL", "unreachable: the connection was refused", "it timed out"
+and the like, or "the MCP connection NAME returned error CODE" for a
+JSON-RPC error.
+
+A successful result (a listing's or a call's) that holds the token in any
+form Pons checks for is withheld whole: the run gets only "withheld: the
+server's reply contained this connection's credential", never a partly
+cleaned result. The forms are the token as it is, JSON-unescaped,
+percent-decoded and base64-decoded (standard or URL-safe), and each of
+those applied once to the output of another (two levels, no deeper). This
+check is defence in depth, not the guarantee: the remote server already
+holds the token and can always leak it in a form no check knows. What Pons
+guarantees is that Pons itself never puts the token in a session, argv, a
+file or a log.
+
+**OAuth sign-in (step 2).** `ponsd` signs in, holds the tokens and
+refreshes them (`pons_api::mcp_oauth`); no other process reads them.
+
+- *Starting.* `pons mcp-connection sign-in NAME` (or
+  `pons_mcp_connection_sign_in`; the app's page in step 3) sends
+  `Request::McpConnectionSignIn` to `ponsd`, which discovers, registers,
+  binds `127.0.0.1:0` (a random port) and answers at once with the URL to
+  open (`sign_in: pending`, `url`, `expires_at`). The CLI opens the browser
+  (`--no-browser` prints the URL only) and polls
+  `Request::McpConnectionSignInStatus` until `connected` or `failed`
+  (`--no-wait` returns after starting; `pons mcp-connection status NAME`
+  shows the sign-in under way). The owner has 10 minutes. A new sign-in for
+  the same connection replaces one still waiting. Signing in is the
+  owner's: refused inside a chat's or agent's run and for an agent actor,
+  `pons_mcp_connection_sign_in` is `OWNER_ONLY` and needs `confirm_human`;
+  an agent may only ask. The three requests are on `ponsd`'s socket only,
+  like the tool requests: refused without `ponsd` and over remote access
+  (the browser and the loopback port are this machine's).
+- *Discovery*, per the MCP authorization spec: an unauthenticated
+  `initialize` to the server, whose 401 `WWW-Authenticate: Bearer` gives
+  `resource_metadata` and `scope`; else
+  `/.well-known/oauth-protected-resource` with the server's path inserted,
+  then without. The metadata's `resource` must have the server's origin and
+  a path that is the server's or above it, or Pons refuses; it is the
+  `resource` (RFC 8707) of every authorization and token request (the
+  server's URL when the metadata has none). The first of
+  `authorization_servers` is the issuer; its metadata is looked for in the
+  MCP spec's order: for an issuer with a path,
+  `/.well-known/oauth-authorization-server/<path>`, then
+  `/.well-known/openid-configuration/<path>`, then
+  `<issuer>/.well-known/openid-configuration`; for one without,
+  `/.well-known/oauth-authorization-server`, then
+  `/.well-known/openid-configuration`. The root's is never tried for an
+  issuer with a path (it would be another issuer's). Its `issuer` must be
+  exactly the one asked for (RFC 8414: no case folding, no trailing `/`).
+  A server with no protected-resource metadata at
+  all is taken to be its own authorization server (the 2025-03-26 spec).
+  Every endpoint must be `https://` (or `http://` to this machine), the
+  server must list `S256` in `code_challenge_methods_supported`, and it must
+  offer `registration_endpoint`; otherwise sign-in stops with a fixed reason
+  (and for no registration, the hint to use a static token as a Pons
+  secret). The scope asked for is the 401's, else the metadata's
+  `scopes_supported`, else none.
+- *Registration* (RFC 7591) per sign-in, since the redirect's port changes:
+  `client_name: Pons`, `redirect_uris: [http://127.0.0.1:<port>/callback]`,
+  `authorization_code` and `refresh_token` grants,
+  `token_endpoint_auth_method: none`. A server that issues a secret anyway
+  and says `client_secret_post` or `_basic` gets it that way.
+- *Authorization*: `response_type=code`, PKCE `S256` (a 32-byte random
+  verifier), a 32-byte random `state`, `resource`, `scope`. The loopback
+  listener answers only `GET /callback` whose `state` matches (compared in
+  constant time); anything else gets an error page and the sign-in keeps
+  waiting, so another local program can't end it. Then `iss` (RFC 9207),
+  before anything else in the answer, an error as much as a code: when
+  sent it must be exactly the issuer, and when the metadata says it's
+  always sent it must be there; otherwise the sign-in ends ("another
+  authorization server"). An `error` ends it with only the error code
+  shown. The code is exchanged with the verifier,
+  `redirect_uri`, `client_id` and `resource`; the token type must be
+  Bearer. The browser gets a short page saying signed in or why not.
+- *Keeping.* One keychain item per connection through the secrets
+  backend's raw store (account `mcp-connection:NAME:oauth`, never listed,
+  granted or injected): access and refresh tokens, expiry, the client, the
+  issuer and the token and revocation endpoints. Endpoints live there, not
+  in the store, so editing `mcp-connections.toml` can't send a token
+  anywhere. Only the status fields go in the store.
+- *Binding.* A sign-in, a refresh, marking a sign-in expired and a
+  removal's cleanup are bound to the connection's name, `generation` and
+  URL when they begin, and checked under the store's lock at the moment
+  they're kept (the keychain item records the generation and URL too, and
+  is only used for that connection). A sign-in is also checked for being
+  cancelled (replaced by a newer one, or its connection being removed) at
+  that moment, and a refresh for the tokens it refreshed still being the
+  stored ones. Otherwise nothing is kept: a sign-in that finishes after its
+  connection was removed, or removed and added again, keeps nothing for
+  the new one, and a refresh overtaken by a new sign-in doesn't overwrite
+  it or mark it expired.
+- *Refresh*, when a call needs the token: a minute before the access token
+  expires, and when the server answers 401 (then the request is sent once
+  more with the new token; a 401 means it wasn't taken). Refreshes are one
+  at a time in `ponsd`, and one already made for the same token is reused,
+  so a server that rotates refresh tokens never sees one spent twice. A new
+  refresh token replaces the old; one not reissued is kept. If the
+  authorization server refuses (any 4xx), the connection is marked
+  `expired`. With no refresh token, the access token is used as it is until
+  it has actually expired or a server refuses it (a 401), and only then
+  marked `expired`. Expired: its tools aren't offered, `pons mcp` says
+  why on its stderr, calls fail with "the MCP connection NAME's sign-in has
+  expired: sign in again", and the tokens stay in the keychain until the
+  next sign-in or removal (so removal can still revoke them). When it can't
+  be reached (5xx, transport), the call fails and nothing changes.
+- *Removal* (`pons mcp-connection rm`) asks `ponsd`
+  (`Request::McpConnectionForget` with the removed connection's
+  `generation`, refused while a connection of that generation exists) to
+  stop its sign-in if one is waiting, take the keychain item out (only if
+  it was kept for that generation: a new connection of the same name keeps
+  its own), and revoke the refresh token, then the access token (RFC 7009),
+  when the authorization server has a `revocation_endpoint`. The reply says `tokens`: `revoked`, `deleted`
+  (with a `note` why not revoked: no endpoint, an error, or no `ponsd`, in
+  which case the CLI deletes the item without reading it) or `none`.
+- *What's passed on.* Nothing an authorization server or MCP server sends
+  reaches a reply, an error or the log as text: errors are fixed, plus an
+  OAuth error code from a fixed list (RFC 6749's and RFC 7591's, and RFC
+  8707's `invalid_target`; anything else is `unknown_error`) or an HTTP
+  status. `error_description` and `error_uri` are never read. Redirects aren't followed (codes and tokens go to
+  the endpoint named only), answers are capped at 1 MiB, requests time out
+  after 20 s (revocation 10 s).
+
+**Checking a connection.** `pons mcp-connection status NAME --check`
+(`pons_mcp_connection_status` with `check`; the app's page) also asks the
+server, through `ponsd` (`Request::McpConnectionCheck`, on its socket
+only, like the tool requests): it opens a session and lists the tools,
+as a run's listing would, and answers `check` with `checked_at` and one
+of `ok` (with `tools`, how many a session can use), `unreachable` (it
+couldn't be reached, timed out, or answered 408 or 5xx), `refused` (401
+or 403), `not_ready` (never signed in, expired, or its secret isn't set:
+nothing is sent; also when a refresh was refused while checking) or
+`error`, with the same fixed reason a run gets. The tools themselves
+aren't passed on. A check uses the token like a call, so a refresh it
+needs happens and a refused one marks the connection expired. That makes
+checking the owner's, like granting and signing in, whichever repos may
+use the connection: `connection_check` refuses it inside a run and for an
+agent actor before anything reaches `ponsd`, and a run's
+`pons_mcp_connection_status` with `check` is refused by `pons mcp` and
+the approval policy (its status without `check` stays a read).
+
+**The app's page (step 3).** Shared assets › MCP connections, below
+Secrets (machine-level things agents use; the sidebar's Settings is the
+app's own preferences). Every action calls the same `pons-api` functions
+as `pons mcp-connection`, as the owner (the app is never a run); grant
+and sign-in carry `confirm_human`, set on a click. No token ever reaches
+the app: the page shows names, URLs and status fields only.
+
+- *A row per connection*: name; status: "connected" (with its tools'
+  count once checked), "expired: sign in again", "never signed in",
+  "unreachable" (with the reason), "token refused", the secret not set,
+  or "waiting for the browser" during a sign-in; auth ("OAuth", or
+  "Bearer · NAME" for a secret); URL; and "Used by" with each repo (by
+  its sidebar name) or "every repo". Ready connections are checked once
+  when the page lists them, and again with **Check** or after a sign-in.
+  A check's result belongs to the connection (its name, URL, auth and
+  when it was added), not its name: removing one forgets its result,
+  one removed and added again under its name (a new address, or a bearer
+  token instead of OAuth) is checked afresh, and an answer that comes
+  back after its connection was removed, replaced or checked again is
+  dropped.
+- *Add server*: address, a name suggested from the host (the store's
+  rules are hinted as you type; the store decides), and "Signs in with":
+  OAuth in the browser, or a bearer token from an existing Pons secret
+  (picked from Secrets; the page never takes a token itself). No repo
+  may use it until the owner gives one access.
+- *Sign in* (or *Sign in again*): starts the sign-in in `ponsd`, opens the
+  URL it returns in the browser, then polls every second until
+  connected or failed (10 minutes; **Open again** reopens the page), and
+  says the result. A sign-in already waiting (from the CLI) is picked up.
+- *Access*: "+ give access to…" lists the repos without it and "every
+  repo", and asks first; a chip's ✕ asks too before taking a repo's
+  access away, and for "every repo" says that every repo's chats and
+  agents and the general chat lose its tools, and that repos which should
+  keep it must be given access again one by one.
+- *Remove*: asks first, saying it signs out (revokes where the server
+  offers that, then deletes from the keychain) or, for a bearer
+  connection, that the secret stays; then says what happened
+  (`tokens`: revoked, deleted with the reason, or none).
+- *There's no separate sign-out*: removing signs out. Signing out while
+  keeping a connection and its grants would need `ponsd` to forget the
+  tokens of a connection that still exists, which step 2's removal
+  binding refuses by design; it's a follow-up if wanted.
+- *A project's chat header* shows "MCP: N connections" when its chats
+  and agents get any (the general chat: every-repo ones only), saying how
+  many need the owner (expired, never signed in, secret missing); the
+  tooltip lists them and a click opens the page. Read-only, and not for
+  projects on another computer (their connections are that computer's).
+- *The phone* doesn't show connections yet: it talks to a machine over
+  remote access, where listing connections isn't a request (the CLI and
+  the app read the store directly) and checking one is refused
+  (`NOT_OVER_REMOTE`); a read-only list would need a new remote request
+  and a screen, more than this step's scope.
+
+**Threat model.** Pons never gives a session a token: not in its
+environment, argv, MCP config, transcript or Pons's own tool results and
+errors, and no file under the repo, its lanes or `~/.pons` holds one but
+the keychain. OAuth sign-in adds a loopback port for up to 10 minutes:
+any local program can connect to it, but only a request carrying the
+sign-in's random `state` ends it, and the code it brings is useless without
+the PKCE verifier, which never leaves `ponsd`. A remote server's own results are the server's: Pons
+withholds those it can see the token in (above), but a server that wants
+to leak the token it holds can. What a run can do with a
+connection is call its tools, under its approval mode like any tool (in
+default mode a person approves each call: Pons can't tell what a remote
+tool does; the sandbox's door applies the same, and Full access runs them).
+Access goes by the repo `pons mcp` says its run is of, the same trust as
+approvals: a program of the owner's that talks to `ponsd`'s socket itself
+can name another repo and use that repo's connections' tools, but still
+never gets a token. Same-user programs outside the sandbox can read the
+keychain or edit `~/.pons` with a shell; the deny rules stop file tools, and
+the sandbox stops writes.
+
 ## Git accounts (#97)
 
 Several GitHub identities at once, one per repo, without touching the
@@ -4225,12 +4616,70 @@ the kind matches, and the path isn't one where step 4 found a difference.
 Anything else is left for git to check by content, so this can only skip work,
 never hide a change. It runs after a full checkout too.
 
-`PONS_TIMING=1` prints each phase of `lane new` in milliseconds to stderr.
+`PONS_TIMING=1` prints each phase of `lane new` in milliseconds to stderr:
+`adopt`, `load repo`, `git worktree`, `workspace init`, `lane change`, `git
+index write` (jj writing the lane's index from trunk's tree), `commit op`,
+then `clone` (the attempt) and `tree_state copy`, `check out`, `verify
+snapshot`, `save wc`, or, where the file system can't clone, `clone refused`
+(clearing up) and `full check out`, `index fill` (the git index stat
+data), `lane files` (the `.jj` ignore, the private folder, the pointer back
+to the main checkout), `metadata` and `view`. A scoped lane prints a second
+line, `lane new scoped` (`exclusive check`, `lane new`, `scope permissions`,
+`view`), and a request through the API a third, `lane new request` (`disk
+guard`, `lane`).
+
+### What a lane costs (`pons lane cost`)
+
+`pons lane cost [<lane>] [--json]` (MCP `pons_lane_cost`) measures one lane,
+or every lane with none named, and adds them up. It reads only and takes no
+lock. Per lane:
+
+- **`total`**: files, folders and symbolic links in the lane folder (not
+  its `.git` file or `.jj` folder; the private folder counts), the bytes of
+  data in the files, and the blocks allocated to them (`allocated_bytes`,
+  `st_blocks`; absent on Windows).
+- **`build_output`**: the part of `total` that the repo's cleanup rules
+  (`pons lane-cleanup`) name where git ignores it, the same planner `pons
+  lane clean` uses, with its paths. Where the lane folder fails cleanup's
+  checks (on Windows, for now) `build_output_unknown` says why.
+- **`tree_state_bytes`** (jj's stat cache) and **`git_index_bytes`** (the
+  lane's index in `.git/worktrees/<lane>/`).
+- **`blocks_shared`**: clones share blocks, so allocated sizes (what `du`
+  adds up) overstate a cloned lane. `measured`: the file system said how much
+  of each file no other file shares (APFS's private size,
+  `ATTR_CMNEXT_PRIVATESIZE`), added up as `private_bytes`, about what
+  removing the lane frees (data just written may not count until the file
+  system writes it out, a few seconds later). `none`: no clones on this file system (ext4,
+  HFS+, Windows, where Pons doesn't clone), so allocated is real. `unknown`:
+  clones may share blocks and the file system doesn't say how many (btrfs,
+  XFS, ...), so allocated is an upper bound; compare free space before and
+  after making a lane (`scripts/bench.sh` does).
+
+A file with several names (hard links; cargo makes them in `target/`)
+counts once per name in the counts and data bytes but its blocks once, and
+its private blocks only where every name is in the lane (for
+`build_output`, in build output): a name elsewhere keeps them. A size that
+couldn't be read for some file, or some lane, is left out of the sum
+(absent), not counted as zero; with every lane, `incomplete` says the totals
+miss a lane that couldn't be measured, unreadable entries or build output
+that couldn't be told apart.
+
+None of these count the file system's own records for each file and folder
+(inodes, extent maps), which is all an unchanged clone costs; the counts
+stand for them. Mounts inside a lane aren't entered (`other_filesystems`).
+In `ponsd` the walk runs on a thread of its own, not the repo's.
+`PONS_TIMING=1` prints `lane cost` phases (the build output plan, the walk).
+What the measurements showed, and what they mean for sparse lanes and a seed
+checkout: [docs/design/lighter-lanes.md](design/lighter-lanes.md) ›
+Measurements (stage A).
 
 Ignored files (`node_modules`, `target/`, other build output) are cloned too, so
-a new lane starts with a warm build at no disk cost. That is the "shared build
-cache" for now; once the lane is finished its build output is deleted (see
-"Build output cleanup and private notes" below). `.pons-private/` is never
+a new lane starts with whatever the main checkout has built, at no disk cost;
+once the lane is finished its build output is deleted (see "Build output
+cleanup and private notes" below). That's safe because the files come from the
+same tree the build came from. When the main checkout isn't built (work
+happens in lanes), the opt-in build cache seeds new lanes from the last
+finished one instead (see "Shared build cache"). `.pons-private/` is never
 cloned. Filesystems without reflinks (ext4, tmpfs, network mounts) fall
 back to a normal checkout. `pons lane-clone on|off [--skip a,b]` changes the
 setting; `PONS_COW=off` overrides it for one process.
@@ -4469,6 +4918,235 @@ path).
   tests never measure. Only debug builds read it, so in a shipped build a
   run can't fake room to get past a refusal.
 
+### Shared build cache
+
+Stage 4 of lane storage: a new lane shouldn't rebuild everything, without
+lanes sharing a mutable target folder. Opt-in per repo, off by default.
+
+**Why not share or copy a target folder.** Cargo decides what's fresh by
+file timestamps and sizes. A target folder shared by lanes passes one lane's
+build off as another's. A copy is no better: cargo reuses a target folder
+that moved to another checkout (on Pons's own workspace a relocated copy
+rebuilt one crate of several hundred), and a source file whose content
+differs but whose size matches and whose timestamp is older than the build
+counts as built. That case is the normal one between lanes, whose files
+come from the main checkout with its timestamps, so a copied target folder
+gives stale builds. (Seeding from the main checkout, as lane cloning does,
+is safe only because the files come with the build.)
+
+**The seed.** When build output cleanup takes a finished lane's Cargo
+profile folders (`target/debug`, `target/release`, `target/<triple>/…`,
+in any folder that has a `Cargo.lock` beside its `target`) out of the lane,
+they're moved into the repo's seed instead of being deleted: one rename from
+the lane's trash into `<lanes dir>/.pons-build-cache/seed/`, through the
+same held folders cleanup uses, never a copy. The seed records the lane, when
+it was kept, each folder's path and size, and the path packages (no
+`source`) of the `Cargo.lock` beside it. A seed holds no links: cleanup
+allows them inside what it takes (deleting a link is safe), but one in a
+seed could lead to another lane's build state or out of the seed, so every
+link (and anything else that isn't a plain file or folder) is dropped from
+it, through held folders and never followed, and cargo rebuilds what it
+stood for. A new lane, and each check's
+throwaway checkout, gets a copy-on-write clone of every seed folder it
+doesn't have, where git ignores that path and a `Cargo.lock` sits beside its
+`target`. Before a clone goes in place, it loses the build state
+(fingerprints and outputs, in cargo's current layout `build/<package>` and
+in the older one `.fingerprint/<package>-<hash>` and `build/<package>-<hash>`)
+of every package that isn't a registry or git package of the checkout's own
+`Cargo.lock`, or that was a path package where the seed was built. That's an
+allowlist, so an unrecognised name is rebuilt too. The clone loses its links
+first, the same way, and stripping walks only real folders, through held
+folders, so it never reaches outside the clone and no lane's build state is
+a link to another's. Cargo then builds the
+workspace's crates and path dependencies again and reuses the dependencies,
+whose sources are the same files for every lane. rustc's incremental caches
+stay, since rustc checks those by content. The clone is made beside its
+place under a temporary name and renamed in, so an interrupted seeding never
+leaves an unstripped folder. Seeding never fails a lane or a check: on a file
+system without copy-on-write, or with any doubt (a link where a folder should
+be, no `Cargo.lock`, not ignored), that folder is just built.
+
+- **Replacement and cap.** One seed per repo. The next finished lane's
+  folders replace it, unless they add up to less than half of a seed
+  younger than 7 days (a lane that only ran `cargo check` doesn't throw away
+  a full build). Folders that would take the seed past the cap aren't kept
+  (they're deleted as usual). Lowering the cap below the seed's size drops
+  it. The old seed goes through the trash folder, so an interrupted
+  replacement is cleaned by the next sweep. A capture cut short leaves an
+  `incoming-*` folder in the cache's folder: status counts it
+  (`leftover_bytes`, in `bytes`), and the daemon's sweep, the next settings
+  change or the next capture deletes it. Captures, settings changes and the
+  sweep hold `.pons/build-cache.lock` alone; seeding and a run reading the
+  settings hold it shared.
+- **Cleanup.** The cache folder is beside the lanes, never in one, so lane
+  cleanup never walks or counts it. A cleanup result lists what became the
+  seed (`seeded`) among its items. The seed comes only from cleanup, so it
+  needs automatic or manual cleanup.
+
+**sccache.** When it's installed (on `PATH`, `~/.cargo/bin`, Homebrew's or
+`/usr/local/bin`; `PONS_SCCACHE=<absolute path>` or `off` overrides), 0.10 or newer,
+and `RUSTC_WRAPPER` isn't already set, agent runs, checks and previews in
+the repo get `RUSTC_WRAPPER=<repo>/.pons/rustc-wrapper`, a small script
+Pons writes, and no other `SCCACHE_*` variable (inherited ones are
+dropped). macOS and Linux only: Pons's server needs a Unix socket. At each
+compile the wrapper drops every `SCCACHE_*` variable the run has and, while
+Pons's sccache config `<lanes dir>/.pons-build-cache/sccache.toml` is
+there, runs sccache with `SCCACHE_CONF` set to it and its server on the
+Unix socket `SCCACHE_SERVER_UDS=<lanes dir>/.pons-build-cache/sccache.sock`,
+in an owner-only folder, rather than the shared TCP port. The config holds
+a local disk cache alone (`[cache.disk]`: `dir` is
+`<lanes dir>/.pons-build-cache/sccache`, `size` the cap in bytes, since
+sccache's `G` means GiB), so neither the user's own sccache config nor a
+run's environment can send compiles to remote storage or distributed
+compilation. Without the config the wrapper runs the compiler alone. Pons
+never installs sccache. Its cache is content-addressed and safe across
+lanes. A wrapper doesn't change cargo's fingerprints, so terminal builds
+without it don't rebuild what runs built. sccache doesn't cache incremental
+crates, and its hash includes absolute source paths, so in practice it
+shares dependencies, as the seed does, and covers what the seed can't: the
+first lanes, and dependencies that changed.
+
+Settings changes reach runs already going, because the wrapper reads the
+config at each compile: a new cap rewrites it and stops Pons's server, so
+the next compile starts one with the new cap; turning the cache off deletes
+the config before stopping the server, so the next compile is the compiler
+alone and nothing starts sccache again. The wrapper stays in `.pons`, so
+runs still going keep building. While agents run in a sandbox, the sweep
+deletes the config and stops the server the same way.
+
+Stopping the server goes through the binary the wrapper last used
+(recorded as `<lanes dir>/.pons-build-cache/sccache-bin`, so a binary given
+to a run with `PONS_SCCACHE` is the one that stops it), falling back to the
+usual lookup, with `SCCACHE_CONF` set to Pons's own
+`sccache-control.toml` (the same local disk cache). sccache reads a config
+before every command, the stop included, so the user's own config never
+gets a say there: one it can't use would otherwise fail the stop and leave
+the server running with the old cap. A server that won't stop has its
+socket removed instead, so no compile reaches it again and the next one
+starts a new server; the old one exits when it's idle, and
+`pons build-cache` says so in a `warning`. A socket nothing serves is a
+server that's gone already and just removed. Only when even the socket
+can't be removed does the settings change fail (the settings stay saved),
+and the sweep tries again while the cache can't be used.
+
+**npm and pnpm** need nothing from Pons: their own global caches (`~/.npm`,
+pnpm's store) already serve every lane and check. Pons doesn't change `HOME`
+or their cache settings for runs, the sandbox leaves those caches writable,
+and lanes live on the home folder's volume by default, which pnpm's hard links
+need. A new lane also gets the main checkout's `node_modules` cloned.
+
+**Never with the sandbox.** While agents run in a sandbox (or whether they
+do can't be told), nothing is shared: no seed is kept or used and no run gets
+sccache. A sandboxed lane's build output must not reach other lanes or an
+unsandboxed build, and a sandboxed run's compiles (proc macros run in the
+compiler) must not run in a server outside its sandbox.
+
+**Setting.** `pons build-cache [on|off] [--max-gb N]` (`build_cache`,
+off, and `build_cache_max_gb`, 20 by default, in `.pons/config.toml`). The
+cap applies to each part, the seed and sccache's folder, in GB of
+1,000,000,000 bytes (what sccache gets is that many bytes). Turning it off
+deletes what the cache holds (and the daemon's sweep deletes a cache left
+behind by an edited config). Showing it is for anyone (`pons_build_cache`
+with no arguments, from runs too): on or off, the cap, why nothing is shared
+if it isn't, the seed's lane, folders and size, what interrupted captures
+left, whether runs use sccache (or why not), and the sizes. Changing it is the owner's: refused from the main
+chat and agent runs through the CLI and MCP alike, and a remote change needs
+the settings role.
+
+**Measured** once, with the stripping described above, on Pons's own
+workspace (a Rust workspace of several hundred crates; `cargo test
+--workspace --no-run`, `CARGO_TARGET_DIR` in the lane, sccache off): a cold
+lane built, landed and cleaned up (its build becoming the seed), then a
+seeded lane built.
+
+| Lane | Time | New disk |
+|---|---|---|
+| Cold | 100% | 100% |
+| Seeded (dependencies reused, the workspace's crates rebuilt) | about 67% | about 72% |
+
+One run, not a controlled benchmark. Time is the build alone (not making
+the lane or seeding it), and new disk is the volume's growth during the
+build, so it's approximate. An earlier run showed why a copied target folder
+is no answer: unstripped, it took about 8% of the time, because cargo
+trusted nearly everything in it. The workspace's own crates are most of this
+repo's build. A repo whose dependencies dominate gains more. sccache wasn't
+measured.
+
+### Storage view
+
+Stage 3 of lane storage: one place to see what lanes take and to clean up
+finished ones, built on stages 1 and 2 with no deletion path of its own.
+
+- **Reading it.** `pons storage [--refresh]` / `pons_storage` (`refresh`;
+  RPC `storage` with `refresh` and `wait`) reports, per repo, each lane's
+  size split into source (the checkout and anything else kept there),
+  build output (what stage 1's rules name, so what `pons lane clean` would
+  delete) and private notes (`.pons-private/`), with its status (`open`,
+  `landed`, and `busy` with stage 1's reason: an agent running or queued,
+  chat follow-ups, a preview), last activity (the latest of its creation,
+  its last landing and the newest change to anything in it) and what
+  cleaning would free (landed lanes nothing is using only); plus the repo's
+  cleanup trash (`<lanes dir>/.pons-trash`), its private-notes archive
+  (`~/.pons/private/<repo id>`) and the whole archive (`~/.pons/private`).
+  It's a read, open to agents and read-only remote tokens.
+- **Measured in the background.** Walking build folders can take minutes,
+  so sizes are measured on a thread of their own (in `ponsd` when it runs,
+  never on the repo's thread) and kept in `.pons/storage.json`, written
+  after each lane so a first measurement fills in as it goes. A request
+  answers at once from that cache with the lanes' live status, and starts
+  a new measurement when the last is more than 15 minutes old, a lane is
+  missing from it, or `refresh` asks (one at a time per repo; a refresh
+  asked for during one gets a pass of its own after it); only `wait`
+  (the CLI's `--refresh`, the MCP tool's `refresh`) answers after it.
+  Without `ponsd`, a measurement started by a command that doesn't wait
+  ends with the command.
+- **Sizes are honest about clones.** Lanes are copy-on-write clones, so
+  sizes are allocated blocks, counting blocks shared with the main
+  checkout and other lanes in full: an upper bound, said "up to". On APFS
+  each file's private size (`getattrlist`'s `ATTR_CMNEXT_PRIVATESIZE`:
+  bytes no clone or snapshot shares, freed at once on deletion) is added
+  up too (`own`), so the view can say how much is only that lane's; a
+  size is shown exact only when the two agree. Other file systems give no
+  such figure, so their sizes are always "up to". Hard links count once
+  per lane, and a hard-linked file is part of `own` only when all its
+  names are in the same part (all in the build output, say); one with a
+  name elsewhere (a package manager's cache, the source) is `shared`:
+  counted in the size, never as freed, so the size says "up to". Links
+  are never followed and the walk doesn't cross into
+  another file system. A lane folder that fails stage 1's checks isn't
+  walked (the report says why).
+- **Desktop.** A Storage entry in the sidebar (beside Shared assets) opens
+  a page with free space per volume and the disk guard's lines (from
+  `pons disk-guard show`), then a card per project on this computer: each
+  lane's sizes, status, last activity and what cleaning frees, the trash
+  and the archive. Actions, offered only for landed lanes nothing is
+  using: clean a lane's build output (stage 1's flow: a dry run, a
+  confirmation listing each folder and its size, then `lane_clean`), clean
+  every finished lane (per project, or across projects with one
+  confirmation from every project's dry run), remove a lane (stage 1's dry
+  run of that lane first, which snapshots it, so unlanded work, conflicts,
+  agents and previews refuse it even if the page is behind; then a
+  confirmation naming the folder, its source and build output sizes and
+  where its private notes are archived; then `lane_remove_finished`
+  (`pons lane rm --if-finished`, `pons_lane_rm` with `if_finished`), its
+  own request rather than a field on `lane_remove` so that an older ponsd,
+  which would ignore the field and remove anyway, rejects it as unknown
+  instead: the caller says to update Pons on this computer and never
+  retries with plain `lane_remove`. It checks the lane again at the moment of removal,
+  under the lane's lock alone, the one stage 1's last check takes: still
+  landed, nothing unlanded or conflicted, no agent running or queued, no
+  follow-up waiting, no preview running. Anything that starts in the lane
+  or changes it waits for that lock, so nothing slips in between; if the
+  lane changed while the owner read the confirmation, it's refused. The
+  confirmation is a courtesy. It archives the private notes as stage 1
+  does), and open its folder. Each action measures the
+  project again afterwards. On Windows, where stage 1 doesn't run yet, its
+  dry run skips every lane, so removing from this page is refused too (the
+  lane menu still removes).
+- **Phone.** The project screen shows one read-only line (what lanes take,
+  what finished lanes' build output would free, trash and archived notes)
+  when the host knows `storage`; cleaning is done on the computer.
+
 ## Scale targets
 
 The benchmark repo is the Linux kernel (about 90k files, about 1.3M commits).
@@ -4648,7 +5326,8 @@ An early version exists already (started alongside M3):
   sync, "Start work on this"), a Cost tab, and publish state and cost on each
   landing in History (since #91 the Landing, History, Agents and Cost tabs
   are one Activity tab; see "Project tabs"); secrets in Shared assets (names, scopes, grants, stale
-  runs; set, rotate, grant, revoke, delete); and an issue picker and scope
+  runs; set, rotate, grant, revoke, delete) and MCP connections beside them
+  (see "MCP connections › The app's page"); and an issue picker and scope
   when starting work
 
 Its look is two colors (gray and blue) and mimics T3 Code until a custom
@@ -5807,6 +6486,7 @@ runs of the same person meeting, disks without access lists, and using the app.
 | Shell for checks, previews, deploys, `!` | `sh` (`!`: `$SHELL`) | `cmd`, or `$PONS_SHELL`, or `shell` in `~/.pons/machine.toml` |
 | Secrets | `security`, `secret-tool` | Credential Manager |
 | Service | launchd, systemd | none |
+| Names differing only by case | probed per folder (APFS: one file; ext4: two) | probed (NTFS: one file); see "Paths that differ only by case" |
 
 - **Pipe.** The daemon creates the first instance or fails, refuses remote
   clients, and sets an owner-only DACL. The name could be claimed first by
@@ -6025,3 +6705,12 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-09 | Build output cleanup's safety boundary: every path (dry run, by hand, automatic) goes through one planner, and the last check (a fresh snapshot, agents, previews, the lane folder and each entry's identity) runs under a per-lane file lock that agent, queue, follow-up and preview starts also take, shared, while they mark the lane busy, rather than a second unsynchronized check. Cleanup only moves entries out with checked, no-follow renames (directory-relative on Unix) and never deletes in place: a failed rename is reported and left. Candidate trees holding a repository, Pons's folders or a mount stay whole. Automatic cleanup became internal, so a request can't mix dry run and automatic mode, and a landing only queues it. |
 | 2026-12-09 | Build output cleanup, after the second review: the cleanup lock became the lane's lock (the only per-lane lock there was), held shared by every engine operation that changes a lane (land, unland, sync, undo, removal, lane snapshots) as well as agent, queue, follow-up and preview starts, rather than a second lock or more checks: a check can't stop a writer that never looks. Snapshots wait instead of failing, since every status read snapshots. Under the lock the last snapshot comes after the last scan of the build output, and each entry's tree is inspected again there. Deleting uses held folder handles from `/` (`openat`, `fstatat`, `unlinkat`, device and inode checked on the way) instead of a path-based `remove_dir_all` after a separate inspection; it stops at protected names rather than inspecting first, since the entries were inspected in the lane moments before and only build output can go before the stop. So the report can say what deleting kept, `pons lane clean` deletes before it answers, on its own thread in `ponsd`. Protected names are compared with Unicode case folding, not just ASCII, because APFS treats `ſ` as `s`. Windows has no `openat`: cleanup is refused there for now rather than kept on a by-path check. |
 | 2026-12-09 | Disk guard (stage 2 of lane storage): one per machine, over every volume holding lanes or main checkouts, rather than per repo, since repos share disks. Each line is the smaller of a percentage and a size, so neither big nor small volumes get silly thresholds. Cleaning below the action line goes through stage 1's per-lane cleanup only (oldest landing first, stopping once above the warning line), so the guard adds no deletion path and inherits its locks and refusals; repos with automatic cleanup off are left alone and reported apart. When cleanup can't free enough, agent starts (not lane creation, queued continuations or follow-ups) are refused until the owner's time-limited override, kept in the settings file so only the owner can set it. Notifications go through an inbox the existing watchers read, like red-trunk alerts. Tests use a fake free-space file (`PONS_DISK_FAKE`), never the real disk. |
+| 2026-12-09 | Shared build cache (stage 4 of lane storage), opt-in per repo: a seed of Cargo profile folders kept from the last finished lane (moved out of cleanup's trash, never copied) and cloned copy-on-write into new lanes and checks, with every package but the checkout's registry and git packages stripped of its build state; plus sccache with a cache folder, cap and Unix-socket server of Pons's own when it's installed, through a wrapper that reads the settings at each compile (so runs already going follow a new cap or off) and a local-only config of Pons's (so the user's sccache config can't send compiles to remote storage or distributed compilation). Seeds and their clones hold no links. Not a shared or copied target folder: cargo trusts timestamps and sizes, and measured here a copied one reused almost everything, including a same-size edit with an older timestamp, a stale build. Dependencies are what's safe to share; the workspace's crates are rebuilt. Off while agents run in a sandbox, so a sandboxed lane's output never reaches another lane or a compile server outside it. |
+| 2026-12-09 | Build cache, stopping Pons's sccache server: with a control config of Pons's and the binary the wrapper recorded, rather than the user's config and whatever `PATH` holds then, since sccache reads its config before every command and a stop that fails leaves the old cap in use. When it fails anyway the socket is removed, rather than reporting success or failing the settings change: no compile reaches the old server, which exits once idle. Only a socket that can't be removed fails the change. |
+| 2026-12-09 | Storage view (stage 3 of lane storage): sizes are measured in the background into a per-repo cache (`.pons/storage.json`) that requests answer from at once, rather than walked on demand, because build folders take minutes to walk; a stale cache starts a new measurement and only an explicit wait blocks. Build output is stage 1's planner's answer, so "what cleaning frees" matches what `pons lane clean` deletes. Sizes are allocated blocks, an upper bound under copy-on-write clones ("up to"), with APFS's per-file private size as the lower bound where it exists, rather than a single figure that is either inflated or unknowable. The page adds no deletion path: cleaning is stage 1's flow and removal is `lane_remove` after stage 1's dry run has re-checked the lane, both offered only for landed lanes nothing is using. The phone gets a one-line read-only summary, since it was a single read request. |
+| 2026-12-09 | MCP connections (L127), step 1: a machine-level store of remote MCP servers with per-repo access granted only by the owner. Static bearer tokens come from existing Pons secrets until OAuth sign-in (step 2) and the app page (step 3). |
+| 2026-12-09 | MCP connections pass through Pons (the owner's decision) instead of reaching sessions as `http` servers with a `headersHelper`: two security reviews of the helper design found the token on argv as a session capability, the run's identity selectable by the caller, redaction that missed rotated and shadowed values, and approval cards keeping tool inputs, and each fix added machinery while sessions could still read the token. Now `ponsd` alone holds tokens and calls the servers, sessions see the tools on Pons's own `pons` server as `<connection>__<tool>`, and `pons mcp` forwards calls on `ponsd`'s socket for the run it serves, the identity approvals already use, with the grant checked on every call. Redaction, sessions and the helper went; OAuth refresh (step 2) needs only `ponsd`. |
+| 2026-12-09 | Lane cost (stage 5 of lane storage, stage A: measure): `pons lane cost` reports counts (files, folders, links), data bytes and allocated blocks per lane, with build output taken from cleanup's own planner so stage 1, stage 2 and this report agree on what build output is, and jj's stat cache and the git index apart. Shared blocks are reported as the file system allows instead of guessed: APFS turned out to say per file how much no other file shares (`ATTR_CMNEXT_PRIVATESIZE`), so on macOS the report adds that up; on ext4 allocated blocks are real; on btrfs and XFS it says it can't tell rather than reading extent maps (`FIEMAP`), which nothing here could test. It reads only, takes no lock, and in `ponsd` runs off the repo's thread like `lane clean`. `lane new`'s `PONS_TIMING` phases were split further (load repo, index fill, lane files, metadata, view; a line for scoped lanes and one for the API request) and `scripts/bench.sh` gained a scoped-lane row, the cost report per lane and the phases. |
+| 2026-12-10 | MCP connections (L127), step 2: OAuth sign-in is done by `ponsd`, which alone holds the tokens, with the start-then-poll shape the app's page will use (start returns the URL, a status request follows it). The client is registered dynamically per sign-in as a public client (the loopback port changes each time, and many servers don't allow any port), with PKCE S256 and `resource` required; servers without dynamic registration are told to use a static token as a Pons secret rather than Pons keeping pre-registered client ids. Tokens, the client and the endpoints share one keychain item and the store keeps only status fields, so the store can't redirect a token; refresh is lazy (when a call needs the token, a minute early, or on a 401) and serialized so rotating refresh tokens aren't spent twice; a refused refresh marks the connection expired rather than deleting the tokens, so removal can still revoke them. |
+| 2026-12-10 | MCP connections (L127), step 3: the app's page lives in Shared assets beside Secrets rather than in Settings, since connections, like secrets, are machine-level things agents use, and Settings holds the app's own preferences. "Unreachable" comes from a check `ponsd` makes on request (listing the server's tools and returning only a count or a fixed reason), run once when the page lists a ready connection and on **Check**, rather than a status kept in the store, so the store stays status fields of sign-in only and nothing polls remote servers in the background. Remove doubles as sign-out: a separate sign-out would need `ponsd` to forget a live connection's tokens, which step 2's removal binding refuses by design. The phone gets no list (listing isn't a remote request; adding one and a screen was more than this step). |
+| 2026-12-10 | Paths that differ only by case on a case-insensitive file system (L132) are **frozen**: computed from trunk's tracked paths alone (names equal after Unicode full case folding, and everything under them), never changed by a snapshot or a landing, with edits on disk under them reported by `lane new`/`pons status` and refused at landing unless the owner passes `--drop-frozen-edits`. This replaced inferring which changes inside a colliding group were real (keeping a "deleted" path when its twin held its place on disk, proven by device and inode, and remapping added paths to tracked spellings): four review rounds each found a finer case where the inference silently lost or kept a change (a rename inside a colliding folder, `I` beside dotless `ı`, a file turned into a folder under a colliding parent). Freezing can't lose a change silently, since whatever it doesn't record it reports and landing refuses. The cost: colliding paths can only be edited on a case-sensitive file system, and names folding equates but a file system keeps apart (`I`/`ı` on APFS) are frozen too. |

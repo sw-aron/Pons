@@ -49,6 +49,7 @@ import type {
   SecretAnswered,
   SecretFillInput,
   GeneralWatch,
+  StorageSummary,
 } from "./types";
 
 /**
@@ -60,6 +61,8 @@ export interface PonsClient {
   /** Projects this backend serves. */
   repos(): Promise<RepoEntry[]>;
   remote(repo: string): Promise<RemoteStatus>;
+  /** What lanes take on the host's disk (`pons storage`); read-only here. */
+  storage(repo: string): Promise<StorageSummary>;
 
   lanes(repo: string): Promise<LaneView[]>;
   review(repo: string, lane: string): Promise<Review>;

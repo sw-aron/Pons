@@ -977,6 +977,14 @@ impl Remote {
                 pons_api::machines::elsewhere::NOT_OVER_REMOTE,
             );
         }
+        // MCP connections' tools are for runs on this machine (L127): their
+        // tokens and servers aren't reached over remote access.
+        if envelope.request.is_mcp_connection() {
+            return error(
+                StatusCode::FORBIDDEN,
+                pons_api::mcp_connections::NOT_OVER_REMOTE,
+            );
+        }
         // Approval requests come from runs on this machine (`pons mcp`).
         if matches!(envelope.request, Request::ChatApprovalRequest { .. }) {
             return error(

@@ -53,6 +53,11 @@ pub struct LaneCleanResult {
     /// entry that changed since it was planned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<CleanLeft>,
+    /// Of `items` (counted in `bytes` too: out of the lane all the same),
+    /// the Cargo profile folders kept as the build cache's seed for new
+    /// lanes instead of deleted (when the build cache is on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seeded: Vec<String>,
 }
 
 /// Result of [`crate::Request::LaneClean`].
@@ -192,7 +197,7 @@ fn reserve(root: &Path, lane: &str) -> Result<Option<pons_engine::LaneHold>, Str
 // ---------- one lane ----------
 
 /// Why something else is using the lane right now, if it is.
-fn in_use(root: &Path, lane: &str) -> Option<String> {
+pub(crate) fn in_use(root: &Path, lane: &str) -> Option<String> {
     let repo = root.to_string_lossy();
     if crate::agents::current_run(&repo, lane).is_some_and(|r| r.running) {
         return Some("an agent is running in it".into());
@@ -222,6 +227,7 @@ fn result(lane: &str, path: &Path, status: &str) -> LaneCleanResult {
         items: Vec::new(),
         bytes: 0,
         left: Vec::new(),
+        seeded: Vec::new(),
     }
 }
 
@@ -324,10 +330,15 @@ async fn clean_lane(
     #[cfg(test)]
     tests::phase("moved", repo.root(), name);
     left.extend(out.left);
-    // Out of the lane; deleting is the slow part. What it keeps (a
-    // protected folder that turned up inside, say) stays in the trash and
-    // is reported with its entry.
-    let (deleted, kept) = pons_engine::lane_clean_delete(&root, out.taken);
+    // Out of the lane. With the build cache on, its Cargo profile folders
+    // become the seed for new lanes rather than being deleted.
+    let (taken, seeded) = repo.keep_build_seed(&root, out.taken);
+    // Deleting is the slow part. What it keeps (a protected folder that
+    // turned up inside, say) stays in the trash and is reported with its
+    // entry.
+    let (mut deleted, kept) = pons_engine::lane_clean_delete(&root, taken);
+    let seeded_paths: Vec<String> = seeded.iter().map(|i| i.path.clone()).collect();
+    deleted.extend(seeded);
     // Whatever stayed in the trash: the sweep tries the lane again (and
     // the trash collection reports what still can't go).
     if !deleted.is_empty() && kept.is_empty() {
@@ -341,8 +352,50 @@ async fn clean_lane(
         bytes: deleted.iter().map(|i| i.bytes).sum(),
         items: deleted,
         left: all_left,
+        seeded: seeded_paths,
         ..result(name, &path, "cleaned")
     })
+}
+
+// ---------- removing a finished lane ----------
+
+/// Remove lane `name` only if it's finished, checked at the moment of
+/// removal (`lane_remove_finished`, the storage view's Remove):
+/// under the lane's lock alone, the one a cleanup's last check takes, a
+/// fresh snapshot says it landed with nothing unlanded or conflicted, and
+/// nothing runs or waits in it (agents, queues, follow-ups, previews).
+/// Whatever starts work in the lane or changes it waits for that lock, so
+/// nothing slips in between the check and the removal. Refused otherwise,
+/// whatever the caller was shown before.
+pub(crate) async fn remove_finished(
+    repo: &PonsRepo,
+    name: &str,
+) -> Result<serde_json::Value, String> {
+    let refused = |why: &str| format!("lane {name} wasn't removed: {why}");
+    let Some(hold) = reserve(repo.root(), name)? else {
+        return Err(refused("something is changing it or starting in it"));
+    };
+    #[cfg(test)]
+    tests::phase("reserved", repo.root(), name);
+    let state = repo
+        .lane_clean_state_held(name, &hold)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(why) = refusal(repo.root(), &state, true) {
+        return Err(refused(&why));
+    }
+    // No removal without a record of it for the lane's secrets (L120).
+    let close = crate::begin_lane_close(repo, name).await?;
+    let removed = match crate::preview::forget_lane(repo.root(), name) {
+        Ok(()) => repo
+            .lane_remove_held(name, &hold)
+            .await
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
+    drop(hold);
+    crate::settle_lane_close(repo, close, "removed", removed).await?;
+    Ok(serde_json::json!({ "removed": name }))
 }
 
 // ---------- requests ----------
@@ -456,6 +509,9 @@ fn auto_clean(root: &Path, lanes: Option<Vec<String>>) -> Result<LaneCleanReport
             let left = pons_engine::empty_all_trash(&repo.lanes_dir());
             log_kept(None, &left);
             remember_kept(root, None, &left);
+            // A build cache left behind after it was turned off, or what an
+            // interrupted capture left in one.
+            pons_engine::build_cache::sweep(root, &config);
         }
         for record in repo.lane_records().map_err(|e| e.to_string())? {
             let wanted = lanes.as_ref().is_none_or(|l| l.contains(&record.name));
@@ -625,7 +681,8 @@ mod tests {
         /// Runs at each phase of a cleanup on this thread: `planned`
         /// (before the lane's lock), `scanned` (under it, after the last
         /// scan of the build output) and `moved` (entries in the trash,
-        /// not yet deleted).
+        /// not yet deleted); and `reserved` when removing a finished lane
+        /// (under the lane's lock, before the last check).
         static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
     }
 
@@ -805,6 +862,85 @@ mod tests {
         assert!(leftover.exists());
     }
 
+    /// Removing a finished lane checks it again when it removes, whatever
+    /// a check before the owner's confirmation said: work written after
+    /// that check (here, right as the removal takes the lane's lock) keeps
+    /// the lane.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn work_after_the_check_stops_removing_a_finished_lane() {
+        let (_tmp, repo, lane) = landed_lane(1).await;
+        repo.land("done").await.unwrap();
+        // What the storage view checks before asking.
+        let dry = clean(&repo, Some("done".into()), true, true).await.unwrap();
+        assert_eq!(dry.lanes[0].status, "would_clean", "{dry:?}");
+
+        on("reserved", |root, lane| {
+            std::fs::write(lane_dir(root, lane).join("new.txt"), "new work\n").unwrap();
+        });
+        let err = remove_finished(&repo, "done").await.unwrap_err();
+        off();
+        assert!(err.contains("unlanded"), "{err}");
+        assert!(lane.join("new.txt").exists());
+        assert!(
+            repo.lane_records()
+                .unwrap()
+                .iter()
+                .any(|l| l.name == "done")
+        );
+    }
+
+    /// Something starting in the lane between the check and the removal:
+    /// still starting (it holds the lock), the removal is refused; and
+    /// once the removal has the lane, a start waits until the lane is gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_after_the_check_stops_removing_a_finished_lane() {
+        let _one = wait_lock().await;
+        RESERVE_WAIT_MS.store(200, std::sync::atomic::Ordering::Relaxed);
+        let (_tmp, repo, lane) = landed_lane(1).await;
+        repo.land("done").await.unwrap();
+        let starting = hold(repo.root(), "done").unwrap();
+        let err = remove_finished(&repo, "done").await.unwrap_err();
+        assert!(err.contains("starting in it"), "{err}");
+        assert!(lane.exists());
+        drop(starting);
+
+        // A start that comes while the removal checks: it gets the lane
+        // only after the lane is gone.
+        let (tx, rx) = std::sync::mpsc::channel();
+        on("reserved", move |root, name| {
+            let (root, name, tx) = (root.to_owned(), name.to_owned(), tx.clone());
+            std::thread::spawn(move || {
+                let started = hold(&root, &name);
+                let _ = tx.send((started.is_ok(), lane_dir(&root, &name).exists()));
+            });
+            // Give it time to try.
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let removed = remove_finished(&repo, "done").await;
+        off();
+        RESERVE_WAIT_MS.store(10_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(removed.is_ok(), "{removed:?}");
+        let (started, lane_there) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(started);
+        assert!(!lane_there, "a start got in before the removal");
+        assert!(!lane.exists());
+    }
+
+    /// A lane that hasn't landed is never removed as finished.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unlanded_lane_is_not_removed_as_finished() {
+        let (_tmp, repo, lane) = landed_lane(0).await;
+        let err = remove_finished(&repo, "done").await.unwrap_err();
+        assert!(
+            err.contains("hasn't landed") || err.contains("unlanded"),
+            "{err}"
+        );
+        assert!(lane.join("app.txt").exists());
+    }
+
     /// Landing only queues the cleanup: it returns while the cleanup still
     /// waits (here for a starter holding the lane), however much output
     /// there is; the cleanup finishes once the lane is free.
@@ -820,6 +956,7 @@ mod tests {
             crate::Request::Land {
                 lane: "done".into(),
                 allow_secrets: Vec::new(),
+                drop_frozen_edits: false,
                 waived_version: None,
                 set: None,
             },

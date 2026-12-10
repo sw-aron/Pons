@@ -589,6 +589,7 @@ pub async fn set_land(set_ref: &str, options: &SetLandOptions) -> Result<SetLand
             Request::Land {
                 lane: r.lane.clone(),
                 allow_secrets: Vec::new(),
+                drop_frozen_edits: false,
                 waived_version: None,
                 set: Some(set.id.clone()),
             },

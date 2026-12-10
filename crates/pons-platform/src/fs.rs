@@ -37,6 +37,66 @@ pub fn is_mine(path: &Path) -> io::Result<bool> {
     imp::is_mine(path)
 }
 
+/// Whether the file system holding the folder `dir` treats names that differ
+/// only by case as the same file (APFS and NTFS by default; ext4 doesn't).
+/// It's a property of the volume, not the OS, so it's probed: a file with a
+/// mixed-case name is created in `dir` and looked up by its upper-case
+/// spelling, then removed.
+pub fn ignores_case(dir: &Path) -> io::Result<bool> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!(".pons-case-probe-{}-{n}", std::process::id());
+    let probe = dir.join(&name);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    let other = std::fs::symlink_metadata(dir.join(name.to_uppercase()));
+    let _ = std::fs::remove_file(&probe);
+    match other {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`ignores_case`] without writing anything, for a folder that can't be
+/// written to: an entry already in `dir` whose name has ASCII letters is
+/// looked up with their case swapped. The same entry by the other name:
+/// ignores case; nothing by it, or another entry: doesn't. None when no
+/// entry answers (an empty folder, no such names, lookups that fail), so the
+/// caller decides what an unknown means.
+pub fn ignores_case_read_only(dir: &Path) -> Option<bool> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.take(64) {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.bytes().any(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        let swapped: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                }
+            })
+            .collect();
+        let Ok(this) = id(&dir.join(name)) else {
+            continue;
+        };
+        match id(&dir.join(&swapped)) {
+            Ok(other) => return Some(other == this),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(false),
+            Err(_) => continue,
+        }
+    }
+    None
+}
+
 /// Why [`Dir::remove`] must leave a folder holding an entry of this name,
 /// if it must.
 pub type Keep<'a> = &'a dyn Fn(&OsStr) -> Option<String>;
@@ -124,6 +184,14 @@ impl Dir {
         plain(name)?;
         self.0.remove_empty(name)
     }
+
+    /// Remove every entry in it, at any depth, that isn't a plain file or
+    /// folder: links (the link itself, never what it points to), sockets,
+    /// fifos and devices. Folders are walked through held descriptors,
+    /// never through a link; one on another file system fails it.
+    pub fn prune(&self) -> io::Result<()> {
+        self.0.prune()
+    }
 }
 
 /// One name: not empty, `.` or `..`, and no separator or NUL. On Unix a
@@ -156,6 +224,61 @@ pub fn copy_link(from: &Path, to: &Path) -> io::Result<()> {
         } else {
             std::os::windows::fs::symlink_file(&target, to)
         }
+    }
+}
+
+/// Make `path` hold `contents`, private to its owner (0600, or 0700 when
+/// `executable`; on Windows an owner-only access list), unless it holds
+/// exactly that already. It's written as `tmp` (which mustn't exist)
+/// beside it and renamed in, so a reader never sees half of it; a failed
+/// write takes `tmp` away again.
+pub fn replace_private(
+    path: &Path,
+    tmp: &Path,
+    contents: &[u8],
+    executable: bool,
+) -> io::Result<()> {
+    if std::fs::read(path).is_ok_and(|now| now == contents) {
+        return Ok(());
+    }
+    let written = new_private(tmp, executable)
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(contents)
+        })
+        .and_then(|()| std::fs::rename(tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    written
+}
+
+/// A new owner-only file at `path`, failing if anything is there already.
+fn new_private(path: &Path, executable: bool) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mode = if executable { 0o700 } else { 0o600 };
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(path)?;
+        // The umask may have taken bits away from the mode above.
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        // Runnable or not is the file's name there, not its mode.
+        let _ = executable;
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists", path.display()),
+            ));
+        }
+        crate::private::create(path)
     }
 }
 
@@ -311,6 +434,35 @@ mod imp {
         pub fn remove_empty(&self, name: &OsStr) -> io::Result<()> {
             unlink_at(&self.fd, &c(name)?, libc::AT_REMOVEDIR)
         }
+
+        pub fn prune(&self) -> io::Result<()> {
+            prune_at(&self.fd, self.st.st_dev)
+        }
+    }
+
+    /// [`super::Dir::prune`] of the open folder `dir`, on file system
+    /// `device`.
+    fn prune_at(dir: &OwnedFd, device: libc::dev_t) -> io::Result<()> {
+        for n in names(dir)? {
+            let name = c(&n)?;
+            let st = stat_at(dir, &name)?;
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFREG => {}
+                libc::S_IFDIR => {
+                    if st.st_dev != device {
+                        return Err(changed("it is on another file system (a mount)"));
+                    }
+                    // ELOOP or ENOTDIR if it became a link meanwhile.
+                    let child = open_dir(Some(dir), &name)?;
+                    if id_of(&stat_fd(&child)?) != id_of(&st) {
+                        return Err(changed("it changed while it was being walked"));
+                    }
+                    prune_at(&child, device)?;
+                }
+                _ => unlink_at(dir, &name, 0)?,
+            }
+        }
+        Ok(())
     }
 
     /// [`super::Dir::remove`] of `name` in the open folder `dir`, on file
@@ -575,12 +727,45 @@ mod imp {
         pub fn remove_empty(&self, _: &OsStr) -> io::Result<()> {
             match *self {}
         }
+
+        pub fn prune(&self) -> io::Result<()> {
+            match *self {}
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probing_case_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ignores = ignores_case(tmp.path()).unwrap();
+        // Linux file systems are case-sensitive; macOS and Windows default
+        // to case-insensitive ones (a tester may have changed that).
+        if cfg!(target_os = "linux") {
+            assert!(!ignores);
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_read_only_probe_agrees_with_the_writing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Nothing to look up: no answer.
+        assert_eq!(ignores_case_read_only(tmp.path()), None);
+        std::fs::write(tmp.path().join("123"), "").unwrap();
+        assert_eq!(ignores_case_read_only(tmp.path()), None);
+        std::fs::write(tmp.path().join("repo"), "").unwrap();
+        let ignores = ignores_case(tmp.path()).unwrap();
+        assert_eq!(ignores_case_read_only(tmp.path()), Some(ignores));
+        assert_eq!(
+            ignores_case_read_only(&tmp.path().join("missing")),
+            None,
+            "an unreadable folder answers nothing"
+        );
+    }
 
     #[cfg(unix)]
     fn dir(path: &Path) -> Dir {
@@ -732,6 +917,36 @@ mod tests {
         assert!(trash.join("3/pkg/index.js").exists());
         // A name it must keep is never removed, even at the top.
         assert!(dir.remove(OsStr::new(".git"), None, &keep).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_drops_links_at_any_depth_without_following_them() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tree");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::write(outside.join("sub/precious"), "kept").unwrap();
+        std::fs::write(root.join("a/b/file"), "x").unwrap();
+        symlink(&outside, root.join("top")).unwrap();
+        symlink(&outside, root.join("a/b/deep")).unwrap();
+        symlink("../b/file", root.join("a/rel")).unwrap();
+        symlink(root.join("nowhere"), root.join("a/dangling")).unwrap();
+        let dir = dir(&root);
+        dir.prune().unwrap();
+        for gone in ["top", "a/b/deep", "a/rel", "a/dangling"] {
+            assert!(
+                std::fs::symlink_metadata(root.join(gone)).is_err(),
+                "{gone}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(root.join("a/b/file")).unwrap(), "x");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("sub/precious")).unwrap(),
+            "kept"
+        );
     }
 
     #[cfg(windows)]

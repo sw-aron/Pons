@@ -58,6 +58,10 @@ pub struct CheckPlan {
     /// them injected (values are read when the checks run, never stored).
     #[serde(default)]
     pub secrets_needed: Vec<String>,
+    /// The compiler cache's environment for its commands (sccache, when
+    /// the build cache is on; see [`crate::build_cache::prepare_checks`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_env: Vec<(String, String)>,
 }
 
 /// Result of `pons test`.
@@ -173,6 +177,7 @@ impl PonsRepo {
             diff,
             diff_truncated,
             secrets_needed,
+            cache_env: Vec::new(),
         })
     }
 
@@ -514,6 +519,7 @@ fn run_captured(
     sandbox: Option<&Sandbox>,
 ) -> Result<Finished, String> {
     injection.apply(&mut command);
+    crate::build_cache::apply_compiler_cache(&mut command, &plan.cache_env);
     let log_path = plan
         .workdir
         .with_extension(format!("{}.log", sanitize(&spec.name)));

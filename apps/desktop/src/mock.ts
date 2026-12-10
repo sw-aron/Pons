@@ -5,7 +5,7 @@ import type { AgentSetup } from "./generalSetupRules";
 import type {
   PairedDevice,
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
-  AgentOptions, AgentSettings, ApprovalMode, Decision, GitAccount, GithubApp, GithubAppStatus, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, RunTotals, SecretInfo, SecretRequest, TailscaleState, TaskView, UpdateInfo, WhyOutcome,
+  AgentOptions, AgentSettings, ApprovalMode, Decision, GitAccount, McpConnection, GithubApp, GithubAppStatus, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, RunTotals, SecretInfo, SecretRequest, TailscaleState, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
 
 import pkg from "../package.json";
@@ -474,6 +474,67 @@ function checkpoints(lane: string): CheckpointList {
       { commit_id: "e01c7d3b5f68", time: now - 1800, operation: `pons: lane new ${lane}`, files: [], summary: "started from trunk", current: false },
     ],
   };
+}
+
+// MCP connections (L127): one connected, one never signed in, one bearer whose server is down.
+const mcpConnections: McpConnection[] = [
+  { name: "docs", url: "https://mcp.example.com/mcp", transport: "http", auth: "oauth", global: false, repos: [REPO],
+    created_at: now - 86400 * 2, oauth: { issuer: "https://auth.example.com", signed_in_at: now - 86400, expires_at: now + 3000,
+      refreshable: true, expired: false }, in_scope: null, status: "ready", status_text: "connected" },
+  { name: "tracker", url: "https://tracker.example.com/mcp", transport: "http", auth: "oauth", global: false, created_at: now - 3600,
+    in_scope: null, status: "signed_out", status_text: "never signed in" },
+  { name: "search", url: "https://search.example.com/mcp", transport: "http", auth: "secret:STRIPE_KEY", global: true,
+    created_at: now - 86400 * 9, in_scope: null, status: "ready", status_text: "connected" },
+];
+const mcpSignIns = new Map<string, { started: number }>();
+
+function mockMcpConnections(command: string, args: Record<string, unknown>): unknown {
+  const name = String(args.name ?? "");
+  const found = mcpConnections.find((c) => c.name === name);
+  const t = Math.floor(Date.now() / 1000);
+  switch (command) {
+    case "mcp_connection_list":
+      return mcpConnections.map((c) => ({ ...c, in_scope: args.repo ? c.global || (c.repos ?? []).includes(String(args.repo)) : null }));
+    case "mcp_connection_add": {
+      if (found) throw `an MCP connection named ${name} already exists`;
+      const c: McpConnection = { name, url: String(args.url), transport: "http", auth: String(args.auth), global: false, created_at: t,
+        in_scope: null, status: args.auth === "oauth" ? "signed_out" : "ready", status_text: args.auth === "oauth" ? "never signed in" : "connected" };
+      mcpConnections.push(c);
+      return c;
+    }
+    case "mcp_connection_remove": {
+      if (!found) return { removed: false };
+      mcpConnections.splice(mcpConnections.indexOf(found), 1);
+      return { removed: true, tokens: found.oauth ? "revoked" : undefined };
+    }
+    case "mcp_connection_sign_in":
+      if (args.confirm_human !== true) throw "signing in needs confirm_human";
+      mcpSignIns.set(name, { started: t });
+      return { name, sign_in: "pending", url: "https://auth.example.com/authorize?mock=1", expires_at: t + 600 };
+    case "mcp_connection_sign_in_status": {
+      const s = mcpSignIns.get(name);
+      if (!s) return { name, sign_in: "none" };
+      if (t - s.started < 4) return { name, sign_in: "pending", url: "https://auth.example.com/authorize?mock=1", expires_at: s.started + 600 };
+      if (found) {
+        found.status = "ready"; found.status_text = "connected";
+        found.oauth = { issuer: "https://auth.example.com", signed_in_at: t, expires_at: t + 3600, refreshable: true, expired: false };
+      }
+      return { name, sign_in: "connected" };
+    }
+    case "mcp_connection_check":
+      if (name === "search") return { check: "unreachable", error: "couldn't reach the MCP connection search: unreachable: the connection was refused", checked_at: t };
+      return found?.status === "ready" ? { check: "ok", tools: 7, checked_at: t } : { check: "not_ready", error: found?.status_text, checked_at: t };
+    case "mcp_connection_grant":
+      if (args.confirm_human !== true) throw "granting needs confirm_human";
+      if (args.all) found!.global = true;
+      else found!.repos = [...(found!.repos ?? []).filter((r) => r !== args.repo), String(args.repo)];
+      return found;
+    case "mcp_connection_revoke":
+      if (args.all) found!.global = false;
+      else found!.repos = (found!.repos ?? []).filter((r) => r !== args.repo);
+      return found;
+  }
+  return undefined;
 }
 
 const secrets: SecretInfo[] = [
@@ -1002,6 +1063,15 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "agent_start":
       return { ...agents[0], lane: args.lane, task: args.task, agent: args.agent ?? "claude", effort: args.effort ?? null, running: true,
         sandboxed: mockAgentSettings.sandbox && !args.withoutSandbox, without_sandbox: !!(mockAgentSettings.sandbox && args.withoutSandbox) };
+    case "mcp_connection_list":
+    case "mcp_connection_add":
+    case "mcp_connection_remove":
+    case "mcp_connection_sign_in":
+    case "mcp_connection_sign_in_status":
+    case "mcp_connection_check":
+    case "mcp_connection_grant":
+    case "mcp_connection_revoke":
+      return mockMcpConnections(command, args);
     case "secret_list":
       return secrets.map((s) => ({ ...s, in_scope: args.repo ? s.global || (s.repos ?? []).includes(String(args.repo)) : null }));
     case "secret_set": {
@@ -1066,7 +1136,10 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
           const status = items.length === 0 ? "nothing" : p.dry_run ? "would_clean" : "cleaned";
           return { dry_run: !!p.dry_run, bytes, lanes: [{ lane, path: `/Users/you/.pons/lanes/sample/${lane}`, status, items, bytes }] };
         }
+        case "storage":
+          return storageMock(String(args.repo));
         case "lane_remove":
+        case "lane_remove_finished":
           return null; // The sample lanes are fixed; the lane comes back on the next poll.
         case "lanes":
           // The task trees' lanes only exist in the sample repo.
@@ -2083,5 +2156,33 @@ function mockDiskGuard(command: string, args: Record<string, unknown>) {
     starts_refused: level === "act" && !overridden,
     starts_overridden: overridden,
     checked_at: Date.now() / 1000,
+  };
+}
+
+/** `storage` (lane storage, stage 3): sample sizes for the browser preview.
+ * Cloned lanes share most of their source with the main checkout. */
+function storageMock(repo: string) {
+  const G = 1_000_000_000;
+  const now = Math.floor(Date.now() / 1000);
+  const size = (bytes: number, own?: number) => ({ bytes, own, entries: 1 });
+  const lane = (name: string, status: "open" | "landed", build: number, extra: Record<string, unknown> = {}) => {
+    const built = cleanedMock.has(name) ? 0 : build;
+    const sizes = { measured_at: now - 120, change_id: "x", source: size(1.4 * G, 0.06 * G), build: size(built, built), private: size(48_000, 48_000), newest: now - 3600 };
+    const blocked = (extra.busy as string | undefined) ?? (status === "landed" ? undefined : "it hasn't landed");
+    return { lane: name, path: `/Users/you/.pons/lanes/sample/${name}`, intent: `Sample lane ${name}`, status, last_activity: now - 3600, sizes, would_free: blocked ? undefined : sizes.build, blocked, ...extra };
+  };
+  const lanes = [
+    lane("parser-fix", "landed", 18.5 * G),
+    lane("docs-pass", "landed", 0.2 * G),
+    lane("api-v2", "open", 12 * G),
+    lane("tests-flaky", "landed", 6 * G, { busy: "an agent is running in it" }),
+  ];
+  const total = lanes.reduce((n, l) => n + l.sizes.source.bytes + l.sizes.build.bytes + l.sizes.private.bytes, 0);
+  const free = lanes.reduce((n, l) => n + (l.would_free?.bytes ?? 0), 0);
+  return {
+    repo, measured_at: now - 120, measuring: false, lanes, total: size(total), reclaimable: size(free, free),
+    trash: size(0.3 * G, 0.3 * G), trash_path: "/Users/you/.pons/lanes/sample/.pons-trash",
+    archive: size(220_000, 220_000), archive_path: "/Users/you/.pons/private/sample",
+    archive_all: size(1_400_000, 1_400_000), archive_all_path: "/Users/you/.pons/private", auto_clean: true,
   };
 }

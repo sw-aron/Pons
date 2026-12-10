@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use pons_api::chat::approvals::{self, RunVars};
 use pons_api::machines::elsewhere;
+use pons_api::mcp_connections as connections;
 use pons_api::{Request, dispatch};
 use pons_core::Actor;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -83,6 +84,17 @@ pub struct RepoArg {
 pub struct LaneArg {
     /// Lane name.
     pub lane: String,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LaneRmArg {
+    /// Lane name.
+    pub lane: String,
+    /// Only remove it if it's finished (landed, nothing unlanded, no agent, follow-up or preview), checked at the
+    /// moment of removal. Refused otherwise.
+    pub if_finished: Option<bool>,
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -822,6 +834,10 @@ pub struct LandArgs {
     /// Secret-scan findings that are false positives, as "file:line" (or a whole file).
     /// The main chat and agents can't waive them: the owner is asked.
     pub allow_secrets: Option<Vec<String>>,
+    /// Land although the lane has edits under frozen paths (`frozen_edits` in pons_status: paths that differ
+    /// only by case, on a file system that ignores case), without them. The owner's call: refused within a
+    /// chat or agent run.
+    pub drop_frozen_edits: Option<bool>,
     /// Start a fixer agent in the lane when landing stops (it never lands): if the lane conflicts with trunk,
     /// one that resolves the conflicts with both sides' intents and diffs; with test=true, also one that fixes
     /// failing checks.
@@ -1075,6 +1091,56 @@ pub struct SecretRevokeArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpConnectionAddArgs {
+    /// Its name: lowercase letters, digits and '-'. Chats and agents see its tools as <name>__<tool> on Pons's own server.
+    pub name: String,
+    /// The server's https:// address.
+    pub url: String,
+    /// secret:<NAME> (a bearer token kept as the Pons secret NAME) or oauth (the owner signs in in the browser: pons_mcp_connection_sign_in).
+    pub auth: String,
+    /// Only "http" (Streamable HTTP) for now.
+    pub transport: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpConnectionNameArg {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpConnectionSignInArgs {
+    pub name: String,
+    /// Open the sign-in page in this machine's browser (default true).
+    pub open: Option<bool>,
+    /// Signing in is a person's: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpConnectionStatusArgs {
+    pub name: String,
+    /// Path inside the repo to say whether it may use the connection. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+    /// Also ask its server (through ponsd) whether it answers and how many tools it offers. The owner's: refused for chats and agents.
+    #[serde(default)]
+    pub check: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpConnectionAccessArgs {
+    pub name: String,
+    /// Path inside the repo whose chats and agents it's about. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+    /// Every repo instead of one.
+    #[serde(default)]
+    pub all: bool,
+    /// Access is a person's decision: set only on a human's click in an app.
+    #[serde(default)]
+    pub confirm_human: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SecretImportEnvArgs {
     /// Path to the .env file (relative to the server's directory).
     pub path: String,
@@ -1287,6 +1353,23 @@ pub struct LaneCleanArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct StorageArgs {
+    /// Measure again now and wait for it (can take minutes on big build folders). Omit for the last measurement.
+    #[serde(default)]
+    pub refresh: bool,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LaneCostArgs {
+    /// The lane to measure. Omit for every lane.
+    pub lane: Option<String>,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaneCleanupArgs {
     /// true to clean finished lanes automatically, false to only clean by hand. Omit to keep.
     pub enabled: Option<bool>,
@@ -1295,6 +1378,16 @@ pub struct LaneCleanupArgs {
     /// true goes back to the default list.
     #[serde(default)]
     pub reset: bool,
+    /// Path inside the repo. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BuildCacheArgs {
+    /// true to share Cargo build output between lanes, false to stop and delete what the cache holds. Omit to just show. The owner's setting.
+    pub enabled: Option<bool>,
+    /// The most each part (the seed, sccache's folder) may hold, in GB. Omit to keep. The owner's setting.
+    pub max_gb: Option<u64>,
     /// Path inside the repo. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -1768,7 +1861,8 @@ impl PonsMcp {
 
     #[tool(
         description = "Create a lane: an isolated working directory starting from trunk, for one change. \
-Returns the lane's path; do all edits there."
+Returns the lane's path; do all edits there. A non-empty frozen_paths lists trunk paths that differ only by case, on a \
+file system that ignores case: they and everything under them can't be changed in this lane (edit them on a case-sensitive one)."
     )]
     async fn pons_lane_new(
         &self,
@@ -1855,7 +1949,9 @@ server's actor ($PONS_ACTOR) or the given actor is an agent."
     }
 
     #[tool(
-        description = "Show one lane: intent, actor, changed files, conflicts, and whether it's behind trunk."
+        description = "Show one lane: intent, actor, changed files, conflicts, and whether it's behind trunk. \
+frozen_paths lists paths that differ only by case on a file system that ignores case (never recorded in this lane); \
+frozen_edits lists edits on disk under them that won't be recorded, and landing refuses while there are any."
     )]
     async fn pons_status(
         &self,
@@ -1900,6 +1996,7 @@ If the repo requires checks, landing without passing checks is refused."
         Parameters(args): Parameters<LandArgs>,
     ) -> Result<CallToolResult, McpError> {
         let allow_secrets = args.allow_secrets.unwrap_or_default();
+        let drop_frozen_edits = args.drop_frozen_edits == Some(true);
         // Called by a chat turn or agent, Pons's own approvals (protected
         // paths, secrets) ask a person in the chat and land on "allow".
         let run = match approvals::RunContext::current(&self.default_repo) {
@@ -1922,6 +2019,7 @@ If the repo requires checks, landing without passing checks is refused."
                 &repo,
                 &lane,
                 allow_secrets,
+                drop_frozen_edits,
                 |waivers| {
                     let repo = repo.clone();
                     let lane = lane.clone();
@@ -1945,6 +2043,7 @@ If the repo requires checks, landing without passing checks is refused."
             &repo,
             &lane,
             allow_secrets,
+            drop_frozen_edits,
             |waivers| {
                 let repo = repo.clone();
                 let lane = lane.clone();
@@ -2852,6 +2951,152 @@ server's $PONS_ACTOR is an agent."
         Self::reply(pons_api::secret_grant(
             &args.name,
             &args.selector,
+            actor.as_deref(),
+        ))
+    }
+
+    #[tool(
+        description = "List MCP connections (remote HTTP MCP servers for chats and agents): name, URL, transport, auth \
+(secret:<NAME> or oauth), which repos may use it, whether the repo may, and status (ready, missing_secret, signed_out, \
+expired) with status_text. Never returns tokens."
+    )]
+    async fn pons_mcp_connection_list(
+        &self,
+        Parameters(args): Parameters<RepoArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::mcp_connections::connection_list(
+            &self.repo(args.repo),
+        ))
+    }
+
+    #[tool(
+        description = "Add an MCP connection: a remote MCP server (https URL) that signs in with a bearer token kept as a \
+Pons secret (auth=secret:<NAME>) or OAuth (auth=oauth; the owner then signs in with pons_mcp_connection_sign_in). No repo may \
+use it until the owner grants one."
+    )]
+    async fn pons_mcp_connection_add(
+        &self,
+        Parameters(args): Parameters<McpConnectionAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::mcp_connections::connection_add(
+            &args.name,
+            &args.url,
+            args.transport.as_deref(),
+            &args.auth,
+        ))
+    }
+
+    #[tool(
+        description = "Remove an MCP connection. Its tools stop working at once. An OAuth connection's tokens are revoked \
+(where its server offers that) and deleted: tokens says revoked, deleted (note says why not revoked) or none."
+    )]
+    async fn pons_mcp_connection_remove(
+        &self,
+        Parameters(args): Parameters<McpConnectionNameArg>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::mcp_connections::connection_remove(&args.name).await)
+    }
+
+    #[tool(
+        description = "Start signing in to an OAuth MCP connection: ponsd discovers its authorization server, registers \
+Pons and returns the url to open in the browser (opened on this machine unless open=false); poll pons_mcp_connection_status \
+until sign_in is connected or failed. Tokens stay in ponsd and the keychain. The owner's: needs confirm_human=true (set only \
+on a human's click) and is refused for chats and agents, which may only ask the owner to sign in."
+    )]
+    async fn pons_mcp_connection_sign_in(
+        &self,
+        Parameters(args): Parameters<McpConnectionSignInArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !args.confirm_human {
+            return Self::reply::<()>(Err(
+                "signing in to an MCP connection is the owner's, in their browser; it needs confirm_human=true, set only on a human's click".into(),
+            ));
+        }
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        let started =
+            pons_api::mcp_connections::connection_sign_in(&args.name, actor.as_deref()).await;
+        if let Ok(started) = &started
+            && args.open.unwrap_or(true)
+            && let Some(url) = &started.url
+        {
+            crate::open_in_browser(url);
+        }
+        Self::reply(started)
+    }
+
+    #[tool(
+        description = "An MCP connection's status: status (ready = connected, expired = sign in again, signed_out = never \
+signed in, missing_secret) with status_text, and sign_in: the latest sign-in ponsd started (pending with its url, connected \
+or failed with error). With check=true, also check: whether its server answers (ok with its tools' count, unreachable, \
+refused, not_ready or error); checking is the owner's, refused for chats and agents. Never returns tokens."
+    )]
+    async fn pons_mcp_connection_status(
+        &self,
+        Parameters(args): Parameters<McpConnectionStatusArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        use pons_api::mcp_connections as conns;
+        let status = conns::connection_status(&self.repo(args.repo), &args.name).await;
+        // Checking is the owner's (`pons mcp` already refuses it in runs).
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        let status = match status {
+            Ok(mut status) if args.check => conns::connection_check(&args.name, actor.as_deref())
+                .await
+                .map(|check| {
+                    status.check = Some(check);
+                    status
+                }),
+            other => other,
+        };
+        Self::reply(status)
+    }
+
+    #[tool(
+        description = "Let a repo's (or with all=true every repo's) chats and agents use an MCP connection. The owner's \
+decision: needs confirm_human=true (set only on a human's click) and is refused for chats and agents."
+    )]
+    async fn pons_mcp_connection_grant(
+        &self,
+        Parameters(args): Parameters<McpConnectionAccessArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !args.confirm_human {
+            return Self::reply::<()>(Err(
+                "pons_mcp_connection_grant widens what chats and agents reach; it needs confirm_human=true, set only on a human's click".into(),
+            ));
+        }
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        let cwd = self.repo(args.repo);
+        Self::reply(pons_api::mcp_connections::connection_grant(
+            &cwd,
+            &args.name,
+            None,
+            args.all,
+            actor.as_deref(),
+        ))
+    }
+
+    #[tool(
+        description = "Take a repo's (or with all=true every repo's) access to an MCP connection away; its tools \
+stop working there at once. The owner's decision: refused for chats and agents."
+    )]
+    async fn pons_mcp_connection_revoke(
+        &self,
+        Parameters(args): Parameters<McpConnectionAccessArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let actor = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty());
+        let cwd = self.repo(args.repo);
+        Self::reply(pons_api::mcp_connections::connection_revoke(
+            &cwd,
+            &args.name,
+            None,
+            args.all,
             actor.as_deref(),
         ))
     }
@@ -5317,6 +5562,45 @@ also does this on its own when a lane lands."
     }
 
     #[tool(
+        description = "What each lane takes on disk: source, build output (what pons_lane_clean would delete) and \
+private notes (.pons-private/), with its status (open, landed, busy), last activity and what cleaning would free; plus \
+the repo's cleanup trash and its archive of removed lanes' private notes. Sizes are allocated blocks, so lanes cloned \
+copy-on-write count shared blocks in full: `bytes` is an upper bound and `own` (APFS only) what only those files hold. \
+Answers from the last measurement; refresh=true measures again and waits. Changes nothing."
+    )]
+    async fn pons_storage(
+        &self,
+        Parameters(args): Parameters<StorageArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::Storage {
+                refresh: args.refresh,
+                wait: args.refresh,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "What a lane (lane) or every lane (omit lane) costs on disk: files, folders, links, bytes of \
+data, allocated blocks, build output separately (what pons_lane_cleanup's rules name, with its paths), jj's stat cache \
+(tree_state_bytes) and the lane's git index (git_index_bytes), plus totals. Copy-on-write clones share blocks: \
+blocks_shared says whether private_bytes (blocks no other file shares; APFS) was measured, there are no clones \
+(none: allocated is real, e.g. ext4), or it can't be told (unknown: allocated is an upper bound, e.g. btrfs). File \
+system records per file aren't counted; the file and folder counts stand for them. Hard-linked files' blocks count \
+once (private only if every name is inside). A size missing for some file or lane is absent from the sum, not zero; \
+incomplete marks totals that miss a lane, unreadable entries or unknown build output. Reads only."
+    )]
+    async fn pons_lane_cost(
+        &self,
+        Parameters(args): Parameters<LaneCostArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(args.repo, Request::LaneCost { lane: args.lane })
+            .await
+    }
+
+    #[tool(
         description = "Show or change build output cleanup: whether finished lanes (landed, nothing unlanded, no agent \
 running or queued) lose their build output automatically, and which folders count. Also says where removed lanes' private \
 folders are archived. A person's setting: refused inside the main chat and agent runs."
@@ -5337,15 +5621,42 @@ folders are archived. A person's setting: refused inside the main chat and agent
     }
 
     #[tool(
+        description = "Show the build cache and how much it holds: whether it's on for the repo, its cap, the seed (Cargo \
+profile folders such as target/debug kept from the last finished lane, which new lanes and checks start from, the repo's own \
+crates rebuilt) and sccache (used by agent runs, checks and previews when installed). Nothing is shared while agents run in a \
+sandbox. enabled and max_gb change it: the owner's, refused inside the main chat and agent runs."
+    )]
+    async fn pons_build_cache(
+        &self,
+        Parameters(args): Parameters<BuildCacheArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            args.repo,
+            Request::BuildCache {
+                enabled: args.enabled,
+                max_gb: args.max_gb,
+            },
+        )
+        .await
+    }
+
+    #[tool(
         description = "Remove a lane and delete its working directory. Unlanded work in it is dropped. Its private \
-folder (.pons-private/) is archived under ~/.pons/private/<repo id>/."
+folder (.pons-private/) is archived under ~/.pons/private/<repo id>/. With if_finished, only a finished lane \
+(landed, nothing unlanded, no agent, follow-up or preview), checked at the moment of removal; refused otherwise."
     )]
     async fn pons_lane_rm(
         &self,
-        Parameters(args): Parameters<LaneArg>,
+        Parameters(args): Parameters<LaneRmArg>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(args.repo, Request::LaneRemove { lane: args.lane })
-            .await
+        // if_finished is its own request, so an older ponsd refuses it
+        // rather than ignoring the guard and removing anyway.
+        let request = if args.if_finished.unwrap_or(false) {
+            Request::LaneRemoveFinished { lane: args.lane }
+        } else {
+            Request::LaneRemove { lane: args.lane }
+        };
+        self.run(args.repo, request).await
     }
 
     #[tool(
@@ -5531,6 +5842,44 @@ and what the agent runs on each cost (runs: tokens, USD, time)."
     }
 }
 
+impl PonsMcp {
+    /// The tools of the MCP connections this server's run may use (L127),
+    /// from ponsd: `<connection>__<tool>`. None outside a Pons run, or
+    /// when they can't be listed (said on stderr, never a token).
+    async fn connection_tools(&self) -> Vec<rmcp::model::Tool> {
+        let listed = match connections::run_tools(&self.default_repo).await {
+            Ok(listed) => listed,
+            Err(why) => {
+                eprintln!("pons mcp: MCP connections' tools aren't listed: {why}");
+                return Vec::new();
+            }
+        };
+        for e in &listed.errors {
+            eprintln!("pons mcp: MCP connection {}: {}", e.connection, e.error);
+        }
+        listed
+            .tools
+            .into_iter()
+            .filter_map(|tool| serde_json::from_value(tool).ok())
+            .collect()
+    }
+
+    /// Call an MCP connection's tool through ponsd, which holds its token,
+    /// and pass the server's answer on as it is.
+    async fn call_connection_tool(
+        &self,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> CallToolResult {
+        match connections::run_call(&self.default_repo, tool, arguments).await {
+            Ok(result) => serde_json::from_value(result.clone()).unwrap_or_else(|_| {
+                CallToolResult::success(vec![ContentBlock::text(result.to_string())])
+            }),
+            Err(why) => CallToolResult::error(vec![ContentBlock::text(why)]),
+        }
+    }
+}
+
 #[tool_handler(router = self.tool_router, instructions = "Pons is source control for agents. Work in a lane, not the main checkout: \
 create one with pons_lane_new (give a clear intent), edit files in the lane directory it returns, \
 check progress with pons_status, review it with pons_review, run checks with pons_test, then pons_land \
@@ -5543,6 +5892,28 @@ with <<<<<<< ======= >>>>>>> in the lane and land again. Pass your identity as a
 Issues (synced with GitHub by pons_issue_sync) say what to work on: pick one from pons_issue_list and start with \
 pons_lane_new issue=<key> (its title becomes the intent); landing comments on and closes it.")]
 impl ServerHandler for PonsMcp {
+    /// Pons's tools, and the tools of the MCP connections the run's repo may
+    /// use (L127). Not to be cached: a grant or revoke changes them.
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        let hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        let mut tools = self.tool_router.list_all();
+        tools.extend(self.connection_tools().await);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: hints.then_some(0),
+            cache_scope: hints.then_some(rmcp::model::CacheScope::Private),
+        })
+    }
+
     /// Every tool call: in a run, what it does is the run's (it can't sign
     /// as a person), the owner's tools are refused and some others ask the
     /// owner first. Behind a run's door, the run's policy and approval mode
@@ -5552,7 +5923,10 @@ impl ServerHandler for PonsMcp {
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        // An MCP connection's tool (L127): its arguments are the server's.
+        let connection_tool = connections::split_tool(&request.name).is_some();
         if approvals::in_run()
+            && !connection_tool
             && let Some(args) = request.arguments.as_mut()
         {
             approvals::own_actor(args);
@@ -5568,6 +5942,9 @@ impl ServerHandler for PonsMcp {
             && let Err(why) = approvals::door_check(&self.default_repo, tool, &input).await
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+        }
+        if connection_tool {
+            return Ok(self.call_connection_tool(tool, input).await.into());
         }
         if let Err(why) = approvals::ask_owner_first(&self.default_repo, tool, &input).await {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());

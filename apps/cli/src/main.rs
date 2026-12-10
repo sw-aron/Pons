@@ -120,6 +120,12 @@ enum Command {
         /// file:line (or a whole file). Repeatable.
         #[arg(long = "allow-secret", value_name = "FILE:LINE")]
         allow_secret: Vec<String>,
+        /// Land although the lane has edits under frozen paths (paths that
+        /// differ only by case, on a file system that ignores case), without
+        /// them: trunk keeps its version of those paths. The owner's call;
+        /// an agent run is refused it.
+        #[arg(long)]
+        drop_frozen_edits: bool,
         /// Start a fixer agent in the lane when landing stops: on a conflict
         /// with trunk, one that resolves it (it gets both sides' intents and
         /// diffs); with --test, also one that fixes failing checks. It never
@@ -465,6 +471,25 @@ enum Command {
         #[arg(long)]
         reset: bool,
     },
+    /// Show or change the build cache, and how much it holds.
+    ///
+    /// Off unless you turn it on for the repo. When on, a finished lane's
+    /// Cargo profile folders (`target/debug`, ...) are kept as a seed when
+    /// cleanup takes them out, and new lanes and checks start from a
+    /// copy-on-write clone of it, with the repo's own crates left for cargo
+    /// to build again (it reuses the dependencies). Agent runs, checks and
+    /// previews also use sccache if it's installed (Pons doesn't install
+    /// it), with a cache folder, cap and server of Pons's own. Nothing is
+    /// shared while agents run in a sandbox. `--max-gb` caps each part (the
+    /// seed, sccache's folder). Turning it off deletes what it holds.
+    /// Changing it is the owner's.
+    BuildCache {
+        #[arg(value_enum)]
+        set: Option<OnOff>,
+        /// The most each part may hold, in GB (default 20).
+        #[arg(long)]
+        max_gb: Option<u64>,
+    },
     /// Start coding agents in their own lanes and watch them work.
     #[command(subcommand)]
     Agent(AgentCommand),
@@ -490,6 +515,13 @@ enum Command {
     /// prints a value; use `pons secret run -- <cmd>`.
     #[command(subcommand)]
     Secret(SecretCommand),
+    /// MCP connections: remote (HTTP) MCP servers for the chats and agents
+    /// of the repos you choose. Names, URLs and access live in
+    /// ~/.pons/mcp-connections.toml; tokens stay in the OS keychain (a Pons
+    /// secret for now, OAuth sign-in later) and only ponsd uses them: chats
+    /// and agents call the tools through Pons. Granting a repo is yours alone.
+    #[command(subcommand)]
+    McpConnection(McpConnectionCommand),
     /// Git accounts, one per repo: who commits, pushes, fetches and opens
     /// pull requests. Non-secret fields in ~/.pons/accounts.toml, tokens in
     /// the OS keychain; nothing prints a token, and nothing touches your
@@ -539,6 +571,19 @@ enum Command {
     /// agents if that isn't enough. Changing it is the owner's.
     #[command(subcommand)]
     DiskGuard(DiskGuardCommand),
+    /// What lanes take on disk: each lane's source, build output and
+    /// private notes, its status, and what cleanup would free; plus the
+    /// trash and the private-notes archive. Answers from the last
+    /// measurement (ponsd measures again in the background when it's more
+    /// than 15 minutes old). Sizes are allocated blocks, so copy-on-write
+    /// clones make them "up to"; on APFS the figure that only the lane
+    /// holds is shown too. Clean with `pons lane clean`, remove with
+    /// `pons lane rm`.
+    Storage {
+        /// Measure again now and wait for it.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Notifications (agent finished, checks failed, lane ready, approval
     /// needed, landed, queue failed): which kinds are on. The app and ponsd's
     /// /v1/events follow these settings (~/.pons/notify.toml).
@@ -1077,7 +1122,14 @@ enum LaneCommand {
     },
     /// Remove a lane and delete its working copy. Its private folder
     /// (`.pons-private/`) is archived under `~/.pons/private/<repo id>/`.
-    Rm { name: String },
+    Rm {
+        name: String,
+        /// Only if it's finished: landed, nothing unlanded, no agent,
+        /// follow-up or preview. Checked at the moment of removal, under
+        /// the lane's lock.
+        #[arg(long)]
+        if_finished: bool,
+    },
     /// Delete build output from a lane, or from every finished lane.
     ///
     /// Build output is what the repo's list names inside build folders
@@ -1098,6 +1150,20 @@ enum LaneCommand {
         /// Only show what would be deleted and how much.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// What a lane costs on disk, or every lane with none named: files,
+    /// folders, bytes, blocks where the file system reports them, build
+    /// output separately, jj's stat cache and the git index.
+    ///
+    /// Copy-on-write clones share blocks, so allocated sizes (what `du`
+    /// adds up) overstate a cloned lane. On APFS the report adds up each
+    /// file's private size (blocks no other file shares); on ext4 there
+    /// are no clones, so allocated is real; on btrfs or XFS it can't tell
+    /// and says so. File system records per file aren't counted: the file
+    /// and folder counts stand for them. Reads only.
+    Cost {
+        /// The lane to measure. Omit for every lane.
+        name: Option<String>,
     },
 }
 
@@ -2155,6 +2221,73 @@ enum SecretCommand {
 }
 
 #[derive(Subcommand)]
+enum McpConnectionCommand {
+    /// List connections: name, URL, how they sign in, which repos may use
+    /// them and whether they're ready. Never tokens.
+    List,
+    /// Add a remote MCP server. No repo may use it until you grant one.
+    Add {
+        /// Its name: lowercase letters, digits and '-'. Sessions see its
+        /// tools through Pons's own server as `<name>__<tool>`.
+        name: String,
+        /// The server's https:// address.
+        url: String,
+        /// How it signs in: secret:<NAME> (a bearer token kept as the Pons
+        /// secret NAME) or oauth (sign in in the browser with
+        /// `pons mcp-connection sign-in NAME`).
+        #[arg(long)]
+        auth: String,
+        /// Only http (Streamable HTTP) for now.
+        #[arg(long)]
+        transport: Option<String>,
+    },
+    /// Remove a connection. Its tools stop working at once; an OAuth
+    /// connection's tokens are revoked (where the server offers that) and
+    /// deleted.
+    Rm { name: String },
+    /// Sign in to an OAuth connection in your browser. ponsd does it and
+    /// keeps the tokens in the keychain, refreshing them as needed. People
+    /// only.
+    SignIn {
+        name: String,
+        /// Print the address instead of opening the browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Start the sign-in and return: follow it with
+        /// `pons mcp-connection status NAME`.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// A connection's status: connected, expired (sign in again) or never
+    /// signed in, and a sign-in under way.
+    Status {
+        name: String,
+        /// Also ask its server (through ponsd) whether it answers and how
+        /// many tools it offers.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Let a repo's chats and agents use a connection (default: the repo
+    /// you're in). People only.
+    Grant {
+        name: String,
+        #[arg(long, value_name = "PATH", conflicts_with = "all")]
+        repo: Option<PathBuf>,
+        /// Every repo's chats and agents.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Take a repo's access away (default: the repo you're in). People only.
+    Revoke {
+        name: String,
+        #[arg(long, value_name = "PATH", conflicts_with = "all")]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum AssetsCommand {
     /// The inventory (same as plain `pons assets`).
     List,
@@ -2477,6 +2610,9 @@ async fn run(cli: Cli) -> Result<()> {
                 if let Some(scope) = &view.scope {
                     text.push_str(&format!("\n  scope: {}", render_scope(scope)));
                 }
+                if let Some(warning) = view.frozen_warning() {
+                    text.push_str(&format!("\n\nwarning: {warning}"));
+                }
                 text
             })
         }
@@ -2553,9 +2689,15 @@ async fn run(cli: Cli) -> Result<()> {
                 format!("Lane {}: {}", view.lane.name, view.lane.intent)
             })
         }
-        Command::Lane(LaneCommand::Rm { name }) => {
-            let _: serde_json::Value =
-                call(&cwd, Request::LaneRemove { lane: name.clone() }).await?;
+        Command::Lane(LaneCommand::Rm { name, if_finished }) => {
+            // `--if-finished` is its own request, so an older ponsd refuses
+            // it rather than ignoring the guard and removing anyway.
+            let request = if if_finished {
+                Request::LaneRemoveFinished { lane: name.clone() }
+            } else {
+                Request::LaneRemove { lane: name.clone() }
+            };
+            let _: serde_json::Value = call(&cwd, request).await?;
             out.print(&serde_json::json!({ "removed": name }), || {
                 format!("Removed lane {name}")
             })
@@ -2575,6 +2717,11 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await?;
             out.print(&report, || render_lane_clean(&report))
+        }
+        Command::Lane(LaneCommand::Cost { name }) => {
+            let report: pons_api::lane_cost::LaneCostReport =
+                call(&cwd, Request::LaneCost { lane: name }).await?;
+            out.print(&report, || render_lane_cost(&report))
         }
         Command::Snapshot { lane } => {
             let lane = lane.or_else(|| current_lane(&cwd));
@@ -2625,6 +2772,7 @@ async fn run(cli: Cli) -> Result<()> {
             lane,
             test: false,
             allow_secret,
+            drop_frozen_edits,
             fix,
             agent,
             model,
@@ -2637,6 +2785,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &cwd,
                 &lane,
                 allow_secret,
+                drop_frozen_edits,
                 |waivers| {
                     let (cwd, lane, options) = (&cwd, &lane, &options);
                     async move {
@@ -2655,6 +2804,7 @@ async fn run(cli: Cli) -> Result<()> {
             lane,
             test: true,
             allow_secret,
+            drop_frozen_edits,
             fix,
             agent,
             model,
@@ -2667,6 +2817,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &cwd,
                 &lane,
                 allow_secret,
+                drop_frozen_edits,
                 |waivers| {
                     let (cwd, lane, options) = (&cwd, &lane, &options);
                     async move {
@@ -3594,6 +3745,16 @@ async fn run(cli: Cli) -> Result<()> {
                 text
             })
         }
+        Command::BuildCache { set, max_gb } => {
+            let enabled = set.map(|v| matches!(v, OnOff::On));
+            if enabled.is_some() || max_gb.is_some() {
+                pons_api::chat::approvals::refuse_owner_only_in_runs("the build cache")
+                    .map_err(|e| anyhow!(e))?;
+            }
+            let s: pons_engine::BuildCacheStatus =
+                call(&cwd, Request::BuildCache { enabled, max_gb }).await?;
+            out.print(&s, || render_build_cache(&s))
+        }
         Command::LaneClone { set, skip } => {
             let set = set.map(|v| matches!(v, OnOff::On));
             let skip = skip.map(|s| {
@@ -3711,6 +3872,7 @@ async fn run(cli: Cli) -> Result<()> {
             | SecretCommand::Delete { .. } => secret_requests(&cwd, &out, cmd).await,
             cmd => run_secret(&cwd, &out, cmd),
         },
+        Command::McpConnection(cmd) => run_mcp_connection(&cwd, &out, cmd).await,
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
         Command::GithubApp(cmd) => run_github_app(&cwd, &out, cmd).await,
         Command::Mcp { door: None } => mcp::serve(cwd).await,
@@ -3999,6 +4161,17 @@ async fn run(cli: Cli) -> Result<()> {
             .map_err(|e| anyhow!(e))?;
             out.print(&report, || render_disk_guard(&report))
         }
+        Command::Storage { refresh } => {
+            let report: pons_api::StorageReport = call(
+                &cwd,
+                Request::Storage {
+                    refresh,
+                    wait: refresh,
+                },
+            )
+            .await?;
+            out.print(&report, || render_storage(&report))
+        }
         Command::Notify(NotifyCommand::List) => {
             let kinds = pons_api::notify_list().map_err(|e| anyhow!(e))?;
             out.print(&kinds, || render_notify(&kinds))
@@ -4025,6 +4198,100 @@ async fn run(cli: Cli) -> Result<()> {
             })
         }
     }
+}
+
+/// A size as the storage view says it: exact, or "up to" with what's
+/// known to be the files' own.
+fn storage_size(size: &pons_api::Size) -> String {
+    use pons_api::lane_clean::human_bytes;
+    let text = match size.own {
+        _ if size.exact() => human_bytes(size.bytes),
+        Some(own) => format!(
+            "up to {} ({} its own)",
+            human_bytes(size.bytes),
+            human_bytes(own)
+        ),
+        None => format!("up to {}", human_bytes(size.bytes)),
+    };
+    // Hard-linked files with a name elsewhere: deleting frees none of it.
+    if size.shared > 0 {
+        format!("{text}, {} shared", human_bytes(size.shared))
+    } else {
+        text
+    }
+}
+
+fn render_storage(r: &pons_api::StorageReport) -> String {
+    let mut lines = Vec::new();
+    match r.measured_at {
+        None if r.measuring => lines.push("Measuring lanes now; ask again in a while.".to_owned()),
+        None => lines.push(
+            "Not measured yet: `pons storage --refresh` measures now (ponsd does it in the background)."
+                .to_owned(),
+        ),
+        Some(_) => {
+            lines.push(format!("Lanes: {}", storage_size(&r.total)));
+            if r.measuring {
+                lines.push("(measuring again now)".to_owned());
+            }
+        }
+    }
+    for lane in &r.lanes {
+        let state = match (&lane.busy, lane.status.as_str()) {
+            (Some(why), _) => format!("busy: {why}"),
+            (None, status) => status.to_owned(),
+        };
+        let Some(sizes) = &lane.sizes else {
+            lines.push(format!("  {} ({state}): not measured yet", lane.lane));
+            continue;
+        };
+        if let Some(e) = &sizes.error {
+            lines.push(format!("  {} ({state}): can't be measured, {e}", lane.lane));
+            continue;
+        }
+        let mut line = format!(
+            "  {} ({state}): {} = source {}, build output {}, private notes {}",
+            lane.lane,
+            storage_size(&sizes.total()),
+            storage_size(&sizes.source),
+            storage_size(&sizes.build),
+            storage_size(&sizes.private),
+        );
+        if let Some(free) = &lane.would_free
+            && free.bytes > 0
+        {
+            line.push_str(&format!("; cleaning frees {}", storage_size(free)));
+        }
+        lines.push(line);
+    }
+    if r.reclaimable.bytes > 0 {
+        lines.push(format!(
+            "Finished lanes' build output: {} (`pons lane clean --finished`)",
+            storage_size(&r.reclaimable)
+        ));
+    }
+    if let Some(trash) = &r.trash {
+        lines.push(format!(
+            "Trash: {} in {}",
+            storage_size(trash),
+            r.trash_path
+        ));
+    }
+    if let Some(archive) = &r.archive {
+        lines.push(format!(
+            "Private notes archive: {} in {}",
+            storage_size(archive),
+            r.archive_path
+        ));
+    }
+    if let Some(all) = &r.archive_all {
+        lines.push(format!(
+            "All projects' archived notes: {} in {}",
+            storage_size(all),
+            r.archive_all_path
+        ));
+    }
+    lines.join("\n")
 }
 
 fn render_disk_guard(r: &pons_api::disk_guard::DiskGuardReport) -> String {
@@ -4758,6 +5025,207 @@ fn render_secret(s: &pons_core::broker::SecretMeta) -> String {
         line.push_str(&format!("\n{:<24} in: {}", "", s.repos.join(", ")));
     }
     line
+}
+
+fn render_mcp_connection(c: &pons_api::mcp_connections::ConnectionInfo) -> String {
+    let conn = &c.connection;
+    let here = match c.in_scope {
+        Some(true) => ", allowed here",
+        Some(false) => ", not allowed here",
+        None => "",
+    };
+    format!(
+        "{:<20} {} ({}, {}{here})\n{:<20} access: {}",
+        conn.name,
+        conn.url,
+        conn.auth,
+        c.status_text,
+        "",
+        conn.access_label()
+    )
+}
+
+fn render_mcp_connection_status(s: &pons_api::mcp_connections::ConnectionStatus) -> String {
+    let conn = &s.info.connection;
+    let name = &conn.name;
+    let mut text = format!("{name}: {}", s.info.status_text);
+    match s.info.status.as_str() {
+        "signed_out" | "expired" => {
+            text.push_str(&format!(" (pons mcp-connection sign-in {name})"))
+        }
+        "missing_secret" => {
+            if let Some(secret) = conn.auth.secret() {
+                text.push_str(&format!(" (pons secret set {secret})"));
+            }
+        }
+        _ => {}
+    }
+    if let Some(oauth) = &conn.oauth {
+        text.push_str(&format!("\n  signed in with {}", oauth.issuer));
+        if s.info.status == "ready" && oauth.refreshable {
+            text.push_str("; Pons refreshes the sign-in itself");
+        }
+    }
+    if let Some(sign_in) = &s.sign_in {
+        match sign_in.sign_in.as_str() {
+            "pending" => text.push_str(&format!(
+                "\n  a sign-in is waiting for the browser: {}",
+                sign_in.url.as_deref().unwrap_or_default()
+            )),
+            "failed" => text.push_str(&format!(
+                "\n  the last sign-in failed: {}",
+                sign_in.error.as_deref().unwrap_or_default()
+            )),
+            _ => {}
+        }
+    }
+    if let Some(check) = &s.check {
+        text.push_str(&match (check.check.as_str(), check.tools) {
+            ("ok", Some(tools)) => format!(
+                "\n  its server answered: {tools} tool{}",
+                if tools == 1 { "" } else { "s" }
+            ),
+            (kind, _) => format!(
+                "\n  checking its server: {kind}: {}",
+                check.error.as_deref().unwrap_or_default()
+            ),
+        });
+    }
+    text.push_str(&format!("\n  access: {}", conn.access_label()));
+    text
+}
+
+async fn run_mcp_connection(cwd: &Path, out: &Output, cmd: McpConnectionCommand) -> Result<()> {
+    use pons_api::mcp_connections as conns;
+    let actor = std::env::var("PONS_ACTOR")
+        .ok()
+        .filter(|a| !a.trim().is_empty());
+    match cmd {
+        McpConnectionCommand::List => {
+            let list = conns::connection_list(cwd).map_err(|e| anyhow!(e))?;
+            out.print(&list, || {
+                if list.is_empty() {
+                    return "No MCP connections. Add one with `pons mcp-connection add NAME URL --auth secret:NAME`.".to_owned();
+                }
+                list.iter()
+                    .map(render_mcp_connection)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        McpConnectionCommand::Add {
+            name,
+            url,
+            auth,
+            transport,
+        } => {
+            let added = conns::connection_add(&name, &url, transport.as_deref(), &auth)
+                .map_err(|e| anyhow!(e))?;
+            out.print(&added, || {
+                format!(
+                    "Added {} ({}, {})\n  let a repo use it: pons mcp-connection grant {} --repo <path>",
+                    added.connection.name, added.connection.url, added.status, added.connection.name
+                )
+            })
+        }
+        McpConnectionCommand::Rm { name } => {
+            let removed = conns::connection_remove(&name)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&removed, || {
+                if !removed.removed {
+                    return format!("No MCP connection named {name}");
+                }
+                let tokens = match removed.tokens.as_deref() {
+                    Some("revoked") => "; its sign-in was revoked and deleted".to_owned(),
+                    Some("deleted") => format!(
+                        "; its sign-in was deleted{}",
+                        removed
+                            .note
+                            .as_deref()
+                            .map(|n| format!(" ({n})"))
+                            .unwrap_or_default()
+                    ),
+                    _ => String::new(),
+                };
+                format!("Removed {name}{tokens}")
+            })
+        }
+        McpConnectionCommand::SignIn {
+            name,
+            no_browser,
+            no_wait,
+        } => {
+            let started = conns::connection_sign_in(&name, actor.as_deref())
+                .await
+                .map_err(|e| anyhow!(e))?;
+            let url = started.url.clone().unwrap_or_default();
+            eprintln!("Sign in to {name} in your browser:\n  {url}");
+            if !no_browser && !open_in_browser(&url) {
+                eprintln!("(Couldn't open a browser; open the address above.)");
+            }
+            if no_wait {
+                return out.print(&started, || {
+                    format!("Waiting for the browser; see `pons mcp-connection status {name}`.")
+                });
+            }
+            eprintln!("Waiting for you to finish in the browser…");
+            let give_up = started.expires_at.unwrap_or(0) + 5;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let progress = conns::connection_sign_in_status(&name)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                match progress.sign_in.as_str() {
+                    "pending" if pons_core::mcp_connections::now() <= give_up => continue,
+                    "connected" => {
+                        let status = conns::connection_status(cwd, &name)
+                            .await
+                            .map_err(|e| anyhow!(e))?;
+                        return out.print(&status, || {
+                            format!("Signed in to {name}: {}", status.info.status_text)
+                        });
+                    }
+                    "failed" => {
+                        return Err(anyhow!(
+                            "signing in to {name} failed: {}",
+                            progress.error.unwrap_or_default()
+                        ));
+                    }
+                    _ => {
+                        return Err(anyhow!("signing in to {name} didn't finish; start again"));
+                    }
+                }
+            }
+        }
+        McpConnectionCommand::Status { name, check } => {
+            let mut status = conns::connection_status(cwd, &name)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            if check {
+                status.check = Some(
+                    conns::connection_check(&name, actor.as_deref())
+                        .await
+                        .map_err(|e| anyhow!(e))?,
+                );
+            }
+            out.print(&status, || render_mcp_connection_status(&status))
+        }
+        McpConnectionCommand::Grant { name, repo, all } => {
+            let conn = conns::connection_grant(cwd, &name, repo.as_deref(), all, actor.as_deref())
+                .map_err(|e| anyhow!(e))?;
+            out.print(&conn, || {
+                format!("{} may be used by: {}", conn.name, conn.access_label())
+            })
+        }
+        McpConnectionCommand::Revoke { name, repo, all } => {
+            let conn = conns::connection_revoke(cwd, &name, repo.as_deref(), all, actor.as_deref())
+                .map_err(|e| anyhow!(e))?;
+            out.print(&conn, || {
+                format!("{} may be used by: {}", conn.name, conn.access_label())
+            })
+        }
+    }
 }
 
 fn run_secret(cwd: &Path, out: &Output, cmd: SecretCommand) -> Result<()> {
@@ -6223,6 +6691,64 @@ fn render_landed(landed: &LandOutcome) -> String {
     text
 }
 
+fn render_build_cache(s: &pons_engine::BuildCacheStatus) -> String {
+    use pons_api::lane_clean::human_bytes;
+    let mut lines = vec![format!(
+        "build cache: {} (each part up to {} GB), holding {}",
+        if s.enabled { "on" } else { "off" },
+        s.max_gb,
+        human_bytes(s.bytes)
+    )];
+    if let Some(why) = &s.blocked {
+        lines.push(format!("  nothing is shared now: {why}"));
+    }
+    if let Some(warning) = &s.warning {
+        lines.push(format!("  warning: {warning}"));
+    }
+    match &s.seed {
+        Some(seed) => lines.push(format!(
+            "  seed: {} from lane {} ({})",
+            human_bytes(s.seed_bytes),
+            seed.lane,
+            seed.entries
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        None => lines.push("  seed: none yet (kept from the next finished lane)".into()),
+    }
+    if s.leftover_bytes > 0 {
+        lines.push(format!(
+            "  left by an interrupted capture: {} (deleted by the next sweep)",
+            human_bytes(s.leftover_bytes)
+        ));
+    }
+    let sccache = &s.sccache;
+    match (&sccache.path, sccache.used) {
+        (Some(path), true) => lines.push(format!(
+            "  sccache {} ({path}): used, {}",
+            sccache.version.as_deref().unwrap_or("?"),
+            human_bytes(sccache.bytes)
+        )),
+        _ => lines.push(format!(
+            "  sccache: not used{}{}",
+            sccache
+                .reason
+                .as_deref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default(),
+            if sccache.bytes > 0 {
+                format!(" ({} left in its folder)", human_bytes(sccache.bytes))
+            } else {
+                String::new()
+            }
+        )),
+    }
+    lines.push(format!("  folder: {}", s.dir));
+    lines.join("\n")
+}
+
 fn render_publish_state(l: &pons_engine::UnpublishedLanding) -> String {
     let mut state = match l.state {
         pons_engine::PublishState::Unpublished => "no pull request yet".to_owned(),
@@ -6687,6 +7213,9 @@ fn render_lane_list(lanes: &[LaneView]) -> String {
             if !v.on_trunk_tip {
                 flags.push("behind trunk");
             }
+            if !v.frozen_edits.is_empty() {
+                flags.push("edits under frozen paths");
+            }
             let flags = if flags.is_empty() {
                 String::new()
             } else {
@@ -6745,6 +7274,12 @@ fn render_lane(v: &LaneView) -> String {
     }
     if !v.on_trunk_tip {
         out.push_str("  behind trunk: `pons sync` or `pons land` will rebase it\n");
+    }
+    if let Some(warning) = v.frozen_warning() {
+        out.push_str(&format!("  warning: {warning}\n"));
+    }
+    if let Some(warning) = v.frozen_edits_warning() {
+        out.push_str(&format!("  WARNING: {warning}\n"));
     }
     if v.files.is_empty() {
         out.push_str("  no changes");
@@ -8450,6 +8985,136 @@ fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
 }
 
+fn render_lane_cost(report: &pons_api::lane_cost::LaneCostReport) -> String {
+    use pons_api::lane_clean::human_bytes;
+    use pons_engine::{BlocksShared, CostTally};
+    let count = |n: u64| {
+        let digits = n.to_string();
+        let mut out = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out
+    };
+    let sizes = |t: &CostTally, shared: Option<BlocksShared>| {
+        let n = |k: u64, one: &str, many: &str| {
+            format!("{} {}", count(k), if k == 1 { one } else { many })
+        };
+        let mut parts = vec![
+            n(t.files, "file", "files"),
+            n(t.folders, "folder", "folders"),
+        ];
+        if t.links > 0 {
+            parts.push(n(t.links, "link", "links"));
+        }
+        parts.push(format!("{} of data", human_bytes(t.bytes)));
+        match t.allocated_bytes {
+            Some(a) => parts.push(format!("{} allocated", human_bytes(a))),
+            // A sum where some lane's couldn't be read (Windows lanes
+            // aren't asked; not worth a word when none is).
+            None if shared.is_none()
+                && report
+                    .lanes
+                    .iter()
+                    .any(|l| l.total.allocated_bytes.is_some()) =>
+            {
+                parts.push("allocated not known for every lane".into())
+            }
+            None => {}
+        }
+        match (t.private_bytes, shared) {
+            (Some(p), _) => parts.push(format!("{} its own", human_bytes(p))),
+            (None, Some(BlocksShared::Unknown)) => parts.push("shared blocks unknown".into()),
+            (None, None) if report.lanes.iter().any(|l| l.total.private_bytes.is_some()) => {
+                parts.push("its own not known for every lane".into())
+            }
+            _ => {}
+        }
+        parts.join(", ")
+    };
+    let mut lines = Vec::new();
+    if report.lanes.is_empty() && report.errors.is_empty() {
+        return "No lanes.".into();
+    }
+    for lane in &report.lanes {
+        let fs = lane.filesystem.as_deref().unwrap_or("file system unknown");
+        lines.push(format!("{} ({fs}): {}", lane.lane, lane.path));
+        lines.push(format!(
+            "  all: {}",
+            sizes(&lane.total, Some(lane.blocks_shared))
+        ));
+        match &lane.build_output_unknown {
+            Some(why) => lines.push(format!("  build output: can't tell ({why})")),
+            None if lane.build_output.entries() == 0 => {
+                lines.push("  build output: none".into());
+            }
+            None => lines.push(format!(
+                "  build output ({}): {}",
+                lane.build_output_paths.join(", "),
+                sizes(&lane.build_output, Some(lane.blocks_shared))
+            )),
+        }
+        let mut books = Vec::new();
+        if let Some(b) = lane.tree_state_bytes {
+            books.push(format!("jj stat cache {}", human_bytes(b)));
+        }
+        if let Some(b) = lane.git_index_bytes {
+            books.push(format!("git index {}", human_bytes(b)));
+        }
+        if !books.is_empty() {
+            lines.push(format!("  {}", books.join(", ")));
+        }
+        if lane.unreadable > 0 {
+            lines.push(format!("  {} entries couldn't be read", lane.unreadable));
+        }
+        if lane.other_filesystems > 0 {
+            lines.push(format!(
+                "  {} folders on another file system left out",
+                lane.other_filesystems
+            ));
+        }
+    }
+    if report.lanes.len() > 1 {
+        let incomplete = if report.incomplete {
+            " (incomplete: some lanes or entries couldn't be measured, see above and below)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "All lanes{incomplete}: {}",
+            sizes(&report.total, None)
+        ));
+        lines.push(format!(
+            "  build output: {}; jj stat caches {}, git indexes {}",
+            sizes(&report.build_output, None),
+            human_bytes(report.tree_state_bytes),
+            human_bytes(report.git_index_bytes)
+        ));
+    }
+    let shared: Vec<BlocksShared> = report.lanes.iter().map(|l| l.blocks_shared).collect();
+    if shared.contains(&BlocksShared::Measured) {
+        lines.push(
+            "\"Its own\" is blocks no other file shares (APFS): about what removing the lane \
+frees, besides file system records for its files and folders."
+                .into(),
+        );
+    }
+    if shared.contains(&BlocksShared::Unknown) {
+        lines.push(
+            "Clones may share blocks here and the file system doesn't say how many: allocated is \
+an upper bound. Compare free space before and after making a lane for the real figure."
+                .into(),
+        );
+    }
+    for e in &report.errors {
+        lines.push(format!("couldn't measure {e}"));
+    }
+    lines.join("\n")
+}
+
 fn render_lane_clean(report: &pons_api::LaneCleanReport) -> String {
     use pons_api::lane_clean::human_bytes;
     if report.lanes.is_empty() {
@@ -8542,6 +9207,7 @@ mod tests {
             ("lane describe", "pons_lane_describe"),
             ("lane rm", "pons_lane_rm"),
             ("lane clean", "pons_lane_clean"),
+            ("lane cost", "pons_lane_cost"),
             ("lane scope", "pons_lane_scope"),
             ("approve", "pons_approve"),
             ("lanes", "pons_lanes"),
@@ -8581,6 +9247,7 @@ mod tests {
             ("publish", "pons_publish"),
             ("lane-clone", "pons_lane_clone"),
             ("lane-cleanup", "pons_lane_cleanup"),
+            ("build-cache", "pons_build_cache"),
             ("deploy", "pons_deploy"),
             ("exit queue", "pons_exit_queue"),
             ("exit cancel", "pons_exit_cancel"),
@@ -8685,6 +9352,13 @@ mod tests {
             ("secret fill", "pons_secret_fill"),
             ("secret decline", "pons_secret_decline"),
             ("secret delete", "pons_secret_delete"),
+            ("mcp-connection list", "pons_mcp_connection_list"),
+            ("mcp-connection add", "pons_mcp_connection_add"),
+            ("mcp-connection rm", "pons_mcp_connection_remove"),
+            ("mcp-connection grant", "pons_mcp_connection_grant"),
+            ("mcp-connection revoke", "pons_mcp_connection_revoke"),
+            ("mcp-connection sign-in", "pons_mcp_connection_sign_in"),
+            ("mcp-connection status", "pons_mcp_connection_status"),
             ("cli status", "pons_cli_status"),
             ("cli install", "pons_cli_install"),
             ("cli uninstall", "pons_cli_uninstall"),
@@ -8749,6 +9423,7 @@ mod tests {
             ("github-app webhook", ""),
             ("github-app trust", ""),
             ("github-app untrust", ""),
+            ("storage", "pons_storage"),
             ("disk-guard show", "pons_disk_guard"),
             ("disk-guard clean", "pons_disk_guard_clean"),
             ("disk-guard set", "pons_disk_guard_set"),

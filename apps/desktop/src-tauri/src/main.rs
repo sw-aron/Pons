@@ -57,6 +57,7 @@ async fn land_tested(
     let waivers = pons_api::chat::approvals::Waivers {
         allow_secrets: allow_secrets.unwrap_or_default(),
         version: waived_version,
+        drop_frozen_edits: false,
     };
     notifications::record_action(&repo, Some(&lane));
     let outcome = pons_api::land_tested_with(Path::new(&repo), &lane, &waivers, None).await;
@@ -308,6 +309,101 @@ async fn secret_grant(name: String, to: String, confirm_human: bool) -> Reply {
 #[tauri::command]
 async fn secret_revoke(name: String, from: String) -> Reply {
     blocking(move || pons_api::secret_revoke(&name, &from)).await
+}
+
+// ---------- MCP connections (L127): the owner's, never a token ----------
+//
+// The same pons-api calls `pons mcp-connection` makes, as the owner (the
+// app is never a chat's or agent's run). Sign-in, checking and revoking on
+// removal are done by ponsd, which alone reads the tokens.
+
+/// Every connection with its status; `repo` decides `in_scope`.
+#[tauri::command]
+async fn mcp_connection_list(repo: Option<String>) -> Reply {
+    let cwd = PathBuf::from(repo.unwrap_or_else(|| "/".into()));
+    blocking(move || pons_api::mcp_connections::connection_list(&cwd)).await
+}
+
+/// Add a connection: `auth` is `oauth` or `secret:<NAME>`. No repo may use
+/// it until the owner grants one.
+#[tauri::command]
+async fn mcp_connection_add(name: String, url: String, auth: String) -> Reply {
+    blocking(move || pons_api::mcp_connections::connection_add(&name, &url, None, &auth)).await
+}
+
+/// Remove a connection; an OAuth one's tokens are revoked where the server
+/// offers that, and deleted.
+#[tauri::command]
+async fn mcp_connection_remove(name: String) -> Reply {
+    json(pons_api::mcp_connections::connection_remove(&name).await?)
+}
+
+/// Start signing in: ponsd answers with the URL to open. A person's
+/// decision, so only sent on a click after the app set `confirm_human`.
+#[tauri::command]
+async fn mcp_connection_sign_in(name: String, confirm_human: bool) -> Reply {
+    if !confirm_human {
+        return Err(
+            "signing in to an MCP connection needs confirm_human, set on a person's click".into(),
+        );
+    }
+    json(pons_api::mcp_connections::connection_sign_in(&name, Some(&whoami())).await?)
+}
+
+/// Where the sign-in ponsd started stands.
+#[tauri::command]
+async fn mcp_connection_sign_in_status(name: String) -> Reply {
+    json(pons_api::mcp_connections::connection_sign_in_status(&name).await?)
+}
+
+/// Ask a connection's server, through ponsd, whether it answers and how
+/// many tools it offers. The owner's, like signing in.
+#[tauri::command]
+async fn mcp_connection_check(name: String) -> Reply {
+    json(pons_api::mcp_connections::connection_check(&name, Some(&whoami())).await?)
+}
+
+/// Let a repo's (or, with `all`, every repo's) chats and agents use a
+/// connection. A person's decision, like granting a secret.
+#[tauri::command]
+async fn mcp_connection_grant(
+    name: String,
+    repo: Option<String>,
+    all: bool,
+    confirm_human: bool,
+) -> Reply {
+    if !confirm_human {
+        return Err(
+            "granting an MCP connection needs confirm_human, set on a person's click".into(),
+        );
+    }
+    blocking(move || {
+        let repo = repo.map(PathBuf::from);
+        pons_api::mcp_connections::connection_grant(
+            Path::new("/"),
+            &name,
+            repo.as_deref(),
+            all,
+            Some(&whoami()),
+        )
+    })
+    .await
+}
+
+/// Take a repo's (or every repo's) access away.
+#[tauri::command]
+async fn mcp_connection_revoke(name: String, repo: Option<String>, all: bool) -> Reply {
+    blocking(move || {
+        let repo = repo.map(PathBuf::from);
+        pons_api::mcp_connections::connection_revoke(
+            Path::new("/"),
+            &name,
+            repo.as_deref(),
+            all,
+            Some(&whoami()),
+        )
+    })
+    .await
 }
 
 // ---------- git accounts (#97); never returns a token ----------
@@ -1039,6 +1135,14 @@ fn main() {
             secret_remove,
             secret_grant,
             secret_revoke,
+            mcp_connection_list,
+            mcp_connection_add,
+            mcp_connection_remove,
+            mcp_connection_sign_in,
+            mcp_connection_sign_in_status,
+            mcp_connection_check,
+            mcp_connection_grant,
+            mcp_connection_revoke,
             account_list,
             account_add_token,
             account_gh_logins,

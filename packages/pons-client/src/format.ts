@@ -1,6 +1,6 @@
 // Display helpers shared by the apps (same behavior as apps/desktop/src/api.ts).
 
-import type { Actor, ApprovalMode, ChatStatus } from "./types";
+import type { Actor, ApprovalMode, ChatStatus, StorageSize, StorageSummary } from "./types";
 
 /** How people see an approval mode (#144). */
 export function approvalModeLabel(mode: ApprovalMode): string {
@@ -103,4 +103,34 @@ export function parseDiff(diff: string): DiffFile[] {
   }
   for (const f of files) while (f.lines.length && f.lines[f.lines.length - 1].text === "") f.lines.pop();
   return files;
+}
+
+/** `1.4 GB`, `320 MB`, `12 KB` (decimal units, like Finder). */
+export function formatBytes(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit += 1;
+  }
+  if (unit === 0) return `${bytes} B`;
+  return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+}
+
+/** A size said honestly: exact when every block is the files' own,
+ * otherwise "up to" (clones share blocks). */
+export function storageSize(size: StorageSize): string {
+  return size.own === size.bytes ? formatBytes(size.bytes) : `up to ${formatBytes(size.bytes)}`;
+}
+
+/** The phone's one-line storage summary of a project, or null before the
+ * host has measured. Read-only: cleaning is done on the computer. */
+export function storageSummary(report: StorageSummary | null | undefined): string | null {
+  if (!report || report.measured_at === undefined) return null;
+  const parts = [`Lanes take ${storageSize(report.total)}`];
+  if (report.reclaimable.bytes > 0) parts.push(`finished lanes' build output ${storageSize(report.reclaimable)}`);
+  if (report.trash && report.trash.bytes > 0) parts.push(`trash ${storageSize(report.trash)}`);
+  if (report.archive && report.archive.bytes > 0) parts.push(`archived notes ${storageSize(report.archive)}`);
+  return parts.join(" · ");
 }

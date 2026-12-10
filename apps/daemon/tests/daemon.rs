@@ -162,6 +162,7 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
             Request::Land {
                 lane: "auto".into(),
                 allow_secrets: Vec::new(),
+                drop_frozen_edits: false,
                 waived_version: None,
                 set: None,
             },
@@ -180,6 +181,7 @@ async fn daemon_serves_requests_and_snapshots_automatically() {
             Request::Land {
                 lane: "nope".into(),
                 allow_secrets: Vec::new(),
+                drop_frozen_edits: false,
                 waived_version: None,
                 set: None,
             },
@@ -241,6 +243,7 @@ async fn concurrent_clients_are_serialized_per_repo() {
                     Request::Land {
                         lane: name,
                         allow_secrets: Vec::new(),
+                        drop_frozen_edits: false,
                         waived_version: None,
                         set: None,
                     },

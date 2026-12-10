@@ -154,6 +154,7 @@ async fn land_one(repo: &Path, lane: &str) -> QueueLaneResult {
         Request::Land {
             lane: lane.to_owned(),
             allow_secrets: Vec::new(),
+            drop_frozen_edits: false,
             waived_version: None,
             set: None,
         },

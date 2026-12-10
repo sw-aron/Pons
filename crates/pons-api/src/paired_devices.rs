@@ -202,7 +202,7 @@ mod tests {
         );
         assert_eq!(kind_of(&token("x", Some("phone")), 0), DeviceKind::Phone);
         assert_eq!(kind_of(&token("x", None), 1), DeviceKind::Phone);
-        assert_eq!(kind_of(&token("arons-iPhone", None), 0), DeviceKind::Phone);
+        assert_eq!(kind_of(&token("my-iPhone", None), 0), DeviceKind::Phone);
         assert_eq!(kind_of(&token("laptop", None), 0), DeviceKind::Other);
     }
 

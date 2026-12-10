@@ -5,6 +5,13 @@
 //! and the volume is the path's device number. On Windows,
 //! `GetDiskFreeSpaceExW` (the bytes free to the caller, quotas included),
 //! and the volume is the path's volume root (`GetVolumePathNameW`).
+//!
+//! Also what one file takes on disk ([`usage`]) and what kind of file
+//! system holds a path ([`fs_name`]), for `pons lane cost`. Clones share
+//! blocks, so a file's allocated size overstates what it really costs:
+//! APFS says how much of a file no other file shares (its private size,
+//! `ATTR_CMNEXT_PRIVATESIZE`); Linux and Windows aren't asked (Pons doesn't
+//! clone on Windows, and ext4 can't).
 
 use std::io;
 use std::path::Path;
@@ -27,9 +34,35 @@ pub fn space(path: &Path) -> io::Result<Space> {
     imp::space(path)
 }
 
+/// What one file takes on disk, where the file system says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Bytes in the blocks allocated to it (`st_blocks`), blocks it shares
+    /// with clones counted in full. `None` on Windows.
+    pub allocated: Option<u64>,
+    /// Bytes in blocks no other file shares: what deleting it would free,
+    /// file system metadata aside. APFS only (`None` elsewhere, and for
+    /// anything but a regular file).
+    pub private: Option<u64>,
+    /// The device it's on (Unix), to tell mounts apart without another
+    /// `stat`.
+    pub device: Option<u64>,
+}
+
+/// What `meta` (the `symlink_metadata` of `path`) takes on disk.
+pub fn usage(path: &Path, meta: &std::fs::Metadata) -> Usage {
+    imp::usage(path, meta)
+}
+
+/// The kind of file system holding `path`, lowercase (`apfs`, `ext4`,
+/// `btrfs`, `xfs`, `ntfs`, ...), where it can be told.
+pub fn fs_name(path: &Path) -> Option<String> {
+    imp::fs_name(path)
+}
+
 #[cfg(unix)]
 mod imp {
-    use super::Space;
+    use super::{Space, Usage};
     use std::ffi::CString;
     use std::io;
     use std::os::unix::ffi::OsStrExt;
@@ -58,6 +91,109 @@ mod imp {
         ))
     }
 
+    pub fn usage(path: &Path, meta: &std::fs::Metadata) -> Usage {
+        Usage {
+            allocated: Some(meta.blocks().saturating_mul(512)),
+            private: if meta.is_file() {
+                private_size(path)
+            } else {
+                None
+            },
+            device: Some(meta.dev()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn private_size(path: &Path) -> Option<u64> {
+        #[repr(C, packed(4))]
+        struct Reply {
+            _length: u32,
+            returned: libc::attribute_set_t,
+            private: libc::off_t,
+        }
+        let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: zeroed attrlist and reply are valid; `c` is
+        // NUL-terminated; the call writes at most `size_of::<Reply>()`
+        // bytes into `reply`.
+        let mut list: libc::attrlist = unsafe { std::mem::zeroed() };
+        list.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+        list.commonattr = libc::ATTR_CMN_RETURNED_ATTRS;
+        list.forkattr = libc::ATTR_CMNEXT_PRIVATESIZE;
+        let mut reply: Reply = unsafe { std::mem::zeroed() };
+        let done = unsafe {
+            libc::getattrlist(
+                c.as_ptr(),
+                (&mut list as *mut libc::attrlist).cast(),
+                (&mut reply as *mut Reply).cast(),
+                std::mem::size_of::<Reply>(),
+                libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED,
+            )
+        };
+        let returned = reply.returned;
+        let private = reply.private;
+        (done == 0 && returned.forkattr & libc::ATTR_CMNEXT_PRIVATESIZE != 0)
+            .then(|| u64::try_from(private).unwrap_or(0))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn private_size(_: &Path) -> Option<u64> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn fs_name(path: &Path) -> Option<String> {
+        let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `c` is NUL-terminated and `stat` a zeroed statfs the
+        // call fills in; `f_fstypename` is NUL-terminated.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+        Some(name.to_string_lossy().to_lowercase())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn fs_name(path: &Path) -> Option<String> {
+        let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `c` is NUL-terminated and `stat` a zeroed statfs the
+        // call fills in.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        // `f_type`'s width differs between libcs; the magic numbers fit
+        // in 32 bits.
+        #[allow(clippy::unnecessary_cast)]
+        let magic = (stat.f_type as u64) & 0xffff_ffff;
+        Some(linux_fs_name(magic))
+    }
+
+    /// The name for a Linux file system's magic number (`statfs(2)`).
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_fs_name(magic: u64) -> String {
+        match magic {
+            0xEF53 => "ext4",
+            0x9123_683E => "btrfs",
+            0x5846_5342 => "xfs",
+            0xCA45_1A4E => "bcachefs",
+            0x2FC1_2FC1 => "zfs",
+            0x0102_1994 => "tmpfs",
+            0x794C_7630 => "overlayfs",
+            0x6969 => "nfs",
+            0xF2F5_2010 => "f2fs",
+            0x6573_5546 => "fuse",
+            0xFF53_4D42 | 0xFE53_4D42 => "cifs",
+            other => return format!("0x{other:x}"),
+        }
+        .to_owned()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn fs_name(_: &Path) -> Option<String> {
+        None
+    }
+
     /// `statvfs`'s numbers as a [`Space`]: blocks are `frsize` bytes (or
     /// `bsize`, where `frsize` isn't set); free is what this user may
     /// write (`bavail`).
@@ -79,7 +215,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::Space;
+    use super::{Space, Usage};
     use std::io;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::Path;
@@ -108,6 +244,14 @@ mod imp {
             volume,
         })
     }
+
+    pub fn usage(_: &Path, _: &std::fs::Metadata) -> Usage {
+        Usage::default()
+    }
+
+    pub fn fs_name(_: &Path) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +274,36 @@ mod tests {
         );
         assert_eq!(imp::from_blocks(0, 512, 10, 4, 1).total, 5120);
         assert_eq!(imp::from_blocks(u64::MAX, 0, 2, 0, 1).total, u64::MAX);
+    }
+
+    /// A file has an allocated size on Unix; on APFS a fresh copy holds
+    /// its blocks alone, and a clone of it shares them all.
+    #[test]
+    fn usage_of_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a");
+        std::fs::write(&file, vec![7u8; 256 * 1024]).unwrap();
+        // APFS only gives data blocks (and a private size) once they're
+        // written out.
+        std::fs::File::open(&file).unwrap().sync_all().unwrap();
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        let u = usage(&file, &meta);
+        if cfg!(unix) {
+            assert!(u.allocated.unwrap() >= 256 * 1024, "{u:?}");
+        }
+        if fs_name(tmp.path()).as_deref() == Some("apfs") {
+            assert_eq!(u.private, Some(u.allocated.unwrap()), "{u:?}");
+        }
+        let dir_meta = std::fs::symlink_metadata(tmp.path()).unwrap();
+        assert_eq!(usage(tmp.path(), &dir_meta).private, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_names() {
+        assert_eq!(imp::linux_fs_name(0xEF53), "ext4");
+        assert_eq!(imp::linux_fs_name(0x9123_683E), "btrfs");
+        assert_eq!(imp::linux_fs_name(0x1234), "0x1234");
     }
 
     /// A missing path is an error before anything is measured.

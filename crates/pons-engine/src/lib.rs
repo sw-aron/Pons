@@ -9,6 +9,11 @@
 //! [jj-lib]: https://docs.rs/jj-lib
 
 mod bridge;
+pub mod build_cache;
+mod case_fold_table;
+mod case_freeze;
+pub use build_cache::{BuildCacheStatus, SccacheStatus, Seed, SeedEntry};
+pub use case_freeze::forget_case_probe;
 mod checks;
 mod clean;
 pub use clean::{
@@ -17,6 +22,8 @@ pub use clean::{
     plan as lane_clean_plan, recheck as lane_clean_recheck, take_out as lane_clean_take_out,
 };
 mod conflicts;
+mod cost;
+pub use cost::{BlocksShared, CostTally, LaneCost};
 mod cow;
 pub use cow::enabled as cow_enabled;
 mod error;
@@ -38,7 +45,7 @@ mod save;
 mod scope;
 mod secrets;
 mod settings;
-mod timing;
+pub mod timing;
 mod undo;
 mod unland;
 

@@ -147,6 +147,19 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
     )
     .await;
     assert_eq!(status, 403, "{body}");
+    // So do MCP connections' tools (L127): their servers and tokens aren't
+    // reached over remote access, not even by the owner's device.
+    for (method, params) in [
+        ("mcp_connection_tools", Value::Null),
+        (
+            "mcp_connection_call",
+            json!({ "tool": "docs__search", "arguments": {} }),
+        ),
+    ] {
+        let (status, body) = rpc(&addr, &owner.token, &root, method, params).await;
+        assert_eq!(status, 403, "{method}: {body}");
+        assert!(body.to_string().contains("remote access"), "{body}");
+    }
 
     // The app on this machine sees every project's at once (L119); over
     // remote each repo is asked, with the caller's role there.

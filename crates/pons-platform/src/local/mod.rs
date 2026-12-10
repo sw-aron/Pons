@@ -22,6 +22,21 @@ pub fn default_address(pons_dir: &Path) -> PathBuf {
     socket
 }
 
+/// Whether something accepts connections on the Unix socket at `address`
+/// now (blocking; for sockets other programs serve, like sccache's). Never
+/// on Windows, where nothing Pons starts serves one.
+pub fn unix_socket_serving(address: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(address).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = address;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

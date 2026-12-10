@@ -11,6 +11,7 @@ import { heardTime, replyTime, ticks } from "./hostClock";
 import { machineWaiting } from "./waitingRules";
 import { mock } from "./mock";
 import { waiverArgs, type LaneVersion } from "./laneApprovals";
+import { removeFinishedError } from "./storageRules";
 
 export interface Actor {
   kind: "human" | "agent";
@@ -319,6 +320,50 @@ export interface SecretInfo {
   grants?: string[];
   in_scope: boolean | null;
   stale_runs: StaleRun[];
+}
+/** An MCP connection (L127): a remote MCP server for the chats and agents of the repos the owner grants. Never a
+ * token: `ponsd` alone reads those, from the keychain. */
+export interface McpConnection {
+  name: string;
+  url: string;
+  transport: string;
+  /** `oauth`, or `secret:<NAME>` (a bearer token kept as that Pons secret). */
+  auth: string;
+  /** Every repo's chats and agents may use it. */
+  global: boolean;
+  /** Repo roots whose chats and agents may use it (when not global). */
+  repos?: string[];
+  created_at: number;
+  /** An OAuth connection's sign-in, once there's been one. */
+  oauth?: { issuer: string; signed_in_at: number; expires_at?: number | null; refreshable: boolean; expired: boolean } | null;
+  /** Whether the repo the list was made for may use it (null without one). */
+  in_scope: boolean | null;
+  status: "ready" | "missing_secret" | "signed_out" | "expired";
+  status_text: string;
+}
+/** Where a sign-in `ponsd` started stands. */
+export interface McpSignIn {
+  name: string;
+  sign_in: "pending" | "connected" | "failed" | "none";
+  /** While pending: the address to open in the browser. */
+  url?: string;
+  /** While pending: when it stops waiting (Unix seconds). */
+  expires_at?: number;
+  /** When failed: why (fixed text). */
+  error?: string;
+}
+/** What asking a connection's server found, through `ponsd`. */
+export interface McpCheck {
+  check: "ok" | "unreachable" | "refused" | "not_ready" | "error";
+  tools?: number;
+  error?: string;
+  checked_at: number;
+}
+/** What removing a connection did to its sign-in. */
+export interface McpRemoved {
+  removed: boolean;
+  tokens?: "revoked" | "deleted" | "none";
+  note?: string;
 }
 export interface TestOutcome {
   lane: string;
@@ -1457,6 +1502,59 @@ export interface LaneCleanReport {
   lanes: LaneCleanResult[];
   bytes: number;
 }
+/** `storage` (lane storage, stage 3): a set of files' room on disk. `bytes`
+ * counts blocks shared with clones in full (an upper bound, "up to");
+ * `own` is what only these files hold, where the file system says (APFS). */
+export interface StorageSize {
+  bytes: number;
+  own?: number;
+  entries: number;
+  /** Bytes (in `bytes`, never in `own`) of hard-linked files with a name outside this set: deleting it frees none of
+   *  them while that name stays. Absent when none. */
+  shared?: number;
+}
+export interface LaneSizes {
+  measured_at: number;
+  change_id: string;
+  source: StorageSize;
+  build: StorageSize;
+  private: StorageSize;
+  newest?: number;
+  /** Why it couldn't be measured. */
+  error?: string;
+}
+export interface LaneStorage {
+  lane: string;
+  path: string;
+  intent: string;
+  status: "open" | "landed";
+  /** Why something is using it (agent running or queued, follow-ups, preview). */
+  busy?: string;
+  last_activity: number;
+  /** Absent until measured. */
+  sizes?: LaneSizes;
+  /** What cleaning its build output frees (landed and not busy only). */
+  would_free?: StorageSize;
+  /** Why it can't be cleaned or removed from the storage view. */
+  blocked?: string;
+}
+export interface StorageReport {
+  repo: string;
+  measured_at?: number;
+  measuring: boolean;
+  measuring_lane?: string;
+  lanes: LaneStorage[];
+  total: StorageSize;
+  reclaimable: StorageSize;
+  trash?: StorageSize;
+  trash_path: string;
+  archive?: StorageSize;
+  archive_path: string;
+  archive_all?: StorageSize;
+  archive_all_path: string;
+  auto_clean: boolean;
+}
+
 /** `lane_cleanup`: build output cleanup of finished lanes. */
 export interface LaneCleanupSettings {
   auto: boolean;
@@ -1871,13 +1969,39 @@ export const api = {
   /** Human-only: call only from a click, after a confirmation. */
   secretGrant: (name: string, to: string) => call<SecretInfo>("secret_grant", { name, to, confirm_human: true }),
   secretRevoke: (name: string, from: string) => call<SecretInfo>("secret_revoke", { name, from }),
+  /** MCP connections (L127). `repo` decides `in_scope`. */
+  mcpConnections: (repo: string | null = null) => call<McpConnection[]>("mcp_connection_list", { repo }),
+  mcpConnectionAdd: (name: string, url: string, auth: string) => call<McpConnection>("mcp_connection_add", { name, url, auth }),
+  mcpConnectionRemove: (name: string) => call<McpRemoved>("mcp_connection_remove", { name }),
+  /** Human-only: call only from a click. ponsd answers with the URL to open. */
+  mcpConnectionSignIn: (name: string) => call<McpSignIn>("mcp_connection_sign_in", { name, confirm_human: true }),
+  mcpConnectionSignInStatus: (name: string) => call<McpSignIn>("mcp_connection_sign_in_status", { name }),
+  mcpConnectionCheck: (name: string) => call<McpCheck>("mcp_connection_check", { name }),
+  /** Human-only: call only from a click, after a confirmation. `repo` null with `all` for every repo. */
+  mcpConnectionGrant: (name: string, repo: string | null, all: boolean) =>
+    call<unknown>("mcp_connection_grant", { name, repo, all, confirm_human: true }),
+  mcpConnectionRevoke: (name: string, repo: string | null, all: boolean) =>
+    call<unknown>("mcp_connection_revoke", { name, repo, all }),
   openUrl: (url: string) => (inTauri ? call<void>("open_url", { url }) : Promise.resolve(void window.open(url, "_blank"))),
   describe: (repo: string, lane: string, intent: string) =>
     request<LaneView>(repo, "lane_describe", { lane, intent }),
   laneRemove: (repo: string, lane: string) => request<unknown>(repo, "lane_remove", { lane }),
+  /** Remove a lane only if it's still finished (landed, nothing unlanded, nothing running or waiting), checked by
+   *  ponsd at the moment of removal under the lane's lock; refused otherwise. MCP tool pons_lane_rm with if_finished.
+   *  Its own request, so an older ponsd refuses it (asking to update Pons) instead of removing unchecked; never
+   *  retried as lane_remove. */
+  laneRemoveFinished: async (repo: string, lane: string) => {
+    try {
+      return await request<unknown>(repo, "lane_remove_finished", { lane });
+    } catch (err) {
+      throw new Error(removeFinishedError(errorText(err)));
+    }
+  },
   /** Delete build output from a lane, or (lane null) every finished lane; MCP tool pons_lane_clean. */
   laneClean: (repo: string, lane: string | null, dryRun: boolean) =>
     request<LaneCleanReport>(repo, "lane_clean", { ...(lane ? { lane } : { finished: true }), dry_run: dryRun }),
+  /** What lanes take on disk, from ponsd's last measurement; `refresh` starts a new one (answers at once). MCP tool pons_storage. */
+  storage: (repo: string, refresh = false) => request<StorageReport>(repo, "storage", refresh ? { refresh: true } : {}),
   /** MCP tool pons_lane_cleanup. */
   laneCleanup: (repo: string) => request<LaneCleanupSettings>(repo, "lane_cleanup", {}),
   /** The owner's change, only on their Save. */

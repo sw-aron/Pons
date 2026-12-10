@@ -4388,7 +4388,7 @@ checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
 
 [[package]]
 name = "pons-api"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "image",
  "libc",
@@ -4397,6 +4397,7 @@ dependencies = [
  "pons-platform",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "tempfile",
  "tokio",
@@ -4405,7 +4406,7 @@ dependencies = [
 
 [[package]]
 name = "pons-cli"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "clap",
@@ -4418,13 +4419,14 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "pons-core"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "pons-platform",
  "ring",
@@ -4440,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "pons-daemon"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "clap",
@@ -4465,7 +4467,7 @@ dependencies = [
 
 [[package]]
 name = "pons-desktop"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "pons-api",
  "pons-core",
@@ -4484,7 +4486,7 @@ dependencies = [
 
 [[package]]
 name = "pons-engine"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "futures",
  "gix",
@@ -4502,7 +4504,7 @@ dependencies = [
 
 [[package]]
 name = "pons-platform"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "dunce",
  "getrandom 0.4.3",
@@ -4516,7 +4518,7 @@ dependencies = [
 
 [[package]]
 name = "pons-testkit"
-version = "0.2.18"
+version = "0.2.19"
 
 [[package]]
 name = "portable-atomic"

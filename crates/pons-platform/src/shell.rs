@@ -89,6 +89,41 @@ impl Shell {
     }
 }
 
+/// `s` quoted for `sh`, as one word.
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// A `sh` script to use as `RUSTC_WRAPPER` (Unix only) that sends each
+/// compile through the sccache at `sccache` with the config at `conf` alone
+/// and its server on the socket at `socket`, while that config is there
+/// (checked at each compile), and otherwise runs the compiler alone. Every
+/// `SCCACHE_*` setting it's given is dropped first, so the run's
+/// environment can't add any.
+pub fn sccache_wrapper_script(sccache: &str, conf: &str, socket: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+# Pons's rustc wrapper for this repo's build cache, written by Pons. Each
+# compile follows the settings as they are: through Pons's own sccache, with
+# Pons's config alone, while that config is there; otherwise the compiler
+# alone.
+for v in $(env | sed -n 's/^\(SCCACHE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+conf={conf}
+sccache={sccache}
+if [ -f "$conf" ] && [ -x "$sccache" ]; then
+  SCCACHE_CONF="$conf"
+  SCCACHE_SERVER_UDS={socket}
+  export SCCACHE_CONF SCCACHE_SERVER_UDS
+  exec "$sccache" "$@"
+fi
+exec "$@"
+"#,
+        conf = sh_quote(conf),
+        sccache = sh_quote(sccache),
+        socket = sh_quote(socket),
+    )
+}
+
 /// A file in `C:\Windows\System32`, by its full path: what PATH says doesn't
 /// matter.
 #[cfg(windows)]

@@ -749,8 +749,8 @@ mod tests {
             "TailscaleIPs": ["100.101.102.103", "fd7a:115c:a1e0::1234:5678"],
             "Self": {
                 "ID": "n123",
-                "HostName": "Arons-MacBook-Pro",
-                "DNSName": "arons-macbook-pro.tail1a2b3.ts.net.",
+                "HostName": "My-MacBook-Pro",
+                "DNSName": "my-macbook-pro.tail1a2b3.ts.net.",
                 "OS": "macOS",
                 "TailscaleIPs": ["100.101.102.103", "fd7a:115c:a1e0::1234:5678"],
                 "Online": true
@@ -775,11 +775,11 @@ mod tests {
         );
         assert_eq!(
             info.dns_name.as_deref(),
-            Some("arons-macbook-pro.tail1a2b3.ts.net")
+            Some("my-macbook-pro.tail1a2b3.ts.net")
         );
         assert_eq!(
             info.magicdns_url(7878).as_deref(),
-            Some("http://arons-macbook-pro.tail1a2b3.ts.net:7878")
+            Some("http://my-macbook-pro.tail1a2b3.ts.net:7878")
         );
         assert_eq!(
             info.ip_url(7878).as_deref(),
@@ -851,11 +851,11 @@ mod tests {
     fn machine_states() {
         let m = parse_machine(&sample(), "tailscale");
         assert_eq!(m.state, "running");
-        assert_eq!(m.device.as_deref(), Some("Arons-MacBook-Pro"));
+        assert_eq!(m.device.as_deref(), Some("My-MacBook-Pro"));
         assert_eq!(m.tailnet.as_deref(), Some("someone@example.com"));
         assert_eq!(
             m.dns_name.as_deref(),
-            Some("arons-macbook-pro.tail1a2b3.ts.net")
+            Some("my-macbook-pro.tail1a2b3.ts.net")
         );
         assert_eq!(m.magicdns_suffix.as_deref(), Some("tail1a2b3.ts.net"));
         assert_eq!(m.ipv4, Some("100.101.102.103".parse().unwrap()));

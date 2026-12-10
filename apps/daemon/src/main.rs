@@ -533,11 +533,16 @@ async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
         let reply = match serde_json::from_str::<Envelope>(&line) {
             Ok(envelope) => {
                 let id = envelope.id;
-                // General reaching another machine (L117): only from here,
-                // this daemon's own socket.
-                let result = match elsewhere::intercept(&daemon, &envelope).await {
-                    Some(result) => result,
-                    None => handle(&daemon, envelope).await,
+                // MCP connections' servers (L127): ponsd calls them, with
+                // their tokens, for runs on this machine; only from here.
+                // General reaching another machine (L117): the same.
+                let result = if envelope.request.is_mcp_connection() {
+                    mcp_connection(envelope).await
+                } else {
+                    match elsewhere::intercept(&daemon, &envelope).await {
+                        Some(result) => result,
+                        None => handle(&daemon, envelope).await,
+                    }
                 };
                 match result {
                     Ok(result) => Reply {
@@ -563,6 +568,16 @@ async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
         write.write_all(out.as_bytes()).await?;
     }
     Ok(())
+}
+
+/// An MCP connection request from a run's `pons` server (L127), off the
+/// async threads: it waits on the connection's server.
+async fn mcp_connection(envelope: Envelope) -> Result<serde_json::Value, String> {
+    pons_core::peers::refuse_remote_repo(&envelope.repo)?;
+    let Envelope { repo, request, .. } = envelope;
+    tokio::task::spawn_blocking(move || pons_api::mcp_connections::serve(&repo, request))
+        .await
+        .map_err(|e| format!("the MCP connection call failed: {e}"))?
 }
 
 pub(crate) async fn handle(
@@ -616,6 +631,16 @@ pub(crate) async fn handle(
             }));
         }
         return result;
+    }
+    // Sizes are measured on a thread of their own; a request that waits
+    // for one mustn't hold up the repo's thread either.
+    if matches!(envelope.request, Request::Storage { .. }) {
+        return pons_api::storage::serve(&root, envelope.request).await;
+    }
+    // Measuring lanes walks every file in them: not on the repo's thread
+    // either.
+    if matches!(envelope.request, Request::LaneCost { .. }) {
+        return pons_api::lane_cost::serve(&root, envelope.request).await;
     }
     let handle = {
         let mut repos = daemon.repos.lock().expect("repo registry poisoned");

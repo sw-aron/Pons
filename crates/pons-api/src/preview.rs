@@ -424,6 +424,13 @@ pub async fn preview_start(repo: &Path, options: &PreviewOptions) -> Result<Prev
         .stderr(log_err);
     injection.apply(&mut cmd);
     pons_platform::run_env::clear(&mut cmd);
+    if sandbox.is_none() {
+        // sccache, when the repo's build cache is on (never in a sandbox).
+        pons_engine::build_cache::apply_compiler_cache(
+            &mut cmd,
+            &pons_engine::build_cache::compiler_cache_env_at(&root),
+        );
+    }
     // From here until it's recorded as running (no requests in between): a
     // cleanup of the lane's build output either sees it or has finished
     // moving things out.

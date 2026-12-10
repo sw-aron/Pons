@@ -22,6 +22,7 @@ import { TopBar } from "./LaneView";
 import { rememberGeneralChat, useGeneralSetup, useSetupHold } from "../generalSetup";
 import { GeneralSetup, SetupNotice } from "./GeneralSetup";
 import { ChatPanel, COST_NOTE, type ChatSource } from "./ChatPanel";
+import { ProjectConnections } from "./McpConnections";
 
 /** The general chat's page (L112): no tabs, no lanes or landing of its own.
  * It's the one General, on whichever of the owner's computers it lives (L117),
@@ -186,7 +187,9 @@ export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: s
           } catch (err) { setError(errorText(err)); }
         };
         return <ChatHeader status={status} label={general ? "General chat" : "Main chat"}
-          onReset={() => void reset()} onStopBackground={() => void stopBackground()} />;
+          onReset={() => void reset()} onStopBackground={() => void stopBackground()}
+          connections={<ProjectConnections repo={repo} general={general}
+            open={() => go({ kind: "assets", section: "mcp-connections", at: Date.now() })} />} />;
       }}
       empty={general ? (
         <div className="chat-empty">
@@ -213,11 +216,13 @@ export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: s
   );
 }
 
-function ChatHeader({ status, label, onReset, onStopBackground }: {
+function ChatHeader({ status, label, onReset, onStopBackground, connections }: {
   status: ChatStatus | null;
   label: string;
   onReset: () => void;
   onStopBackground: () => void;
+  /** The MCP connections its chats and agents get (read-only, L127). */
+  connections?: ReactNode;
 }) {
   const background = status?.background_tasks ?? [];
   const parts: string[] = [];
@@ -233,6 +238,7 @@ function ChatHeader({ status, label, onReset, onStopBackground }: {
           {label}{parts.length ? ` · ${parts.join(" · ")}` : ""}
           {status && status.cost_usd > 0 && <span title={COST_NOTE}> · ${status.cost_usd.toFixed(2)} est.</span>}
         </span>
+        {connections}
         <button className="btn ghost small" disabled={!status || status.running}
           title={status?.running ? "Wait for the turn to finish, or stop it, first" : "Start a new session; this one is archived"}
           onClick={onReset}>

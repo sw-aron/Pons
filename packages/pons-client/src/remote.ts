@@ -44,6 +44,7 @@ import type {
   DecisionSent,
   SecretAnswered,
   GeneralWatch,
+  StorageSummary,
 } from "./types";
 
 export interface RemoteOptions {
@@ -127,6 +128,7 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
   return {
     repos: () => op<RepoEntry[]>("repos"),
     remote: (repo) => request<RemoteStatus>(repo, "authority", { set: null, remote: null }),
+    storage: (repo) => request<StorageSummary>(repo, "storage", {}),
     lanes: (repo) => request<LaneView[]>(repo, "lanes"),
     review: (repo, lane) => request<Review>(repo, "review", { lane }),
     laneNew: (repo, name, intent) => request<LaneView>(repo, "lane_new", { name, intent, actor, thread: null }),

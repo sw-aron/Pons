@@ -395,6 +395,16 @@ impl PonsRepo {
             outcome.trunk_commit_id = trunk.id().hex();
             return Ok(outcome);
         }
+        // The main checkout's files follow: that mustn't overwrite edits
+        // under frozen paths (L132) that no snapshot recorded.
+        crate::case_freeze::refuse_overwrite(
+            repo.as_ref(),
+            &self.root,
+            "rebase the main checkout's git commits onto trunk",
+            &old_wc,
+            &new_wc.tree(),
+        )
+        .await?;
         tx.repo_mut().set_local_bookmark_target(
             RefName::new(&trunk_name),
             RefTarget::normal(new_head.clone()),
@@ -911,6 +921,15 @@ impl PonsRepo {
                 .get_commit_async(new_id)
                 .await
                 .ctx("reading working copy")?;
+            // Its files follow: that mustn't overwrite edits under frozen
+            // paths (L132) that no snapshot recorded. Nothing is committed
+            // yet, so refusing changes nothing.
+            let doing = match &lane {
+                Some(lane) => format!("move lane {lane} onto the new trunk"),
+                None => "move the main checkout onto the new trunk".to_owned(),
+            };
+            crate::case_freeze::refuse_overwrite(tx.repo_mut(), &path, &doing, &old, &new.tree())
+                .await?;
             git::reset_head(tx.repo_mut(), name, &path, (Some(&old), &new))
                 .await
                 .ctx("setting git HEAD")?;
