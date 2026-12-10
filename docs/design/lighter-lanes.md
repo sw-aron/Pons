@@ -3,7 +3,15 @@
 Status: stage A (measure) is built: `pons lane cost` / `pons_lane_cost`,
 finer `PONS_TIMING` phases for `lane new`, and new `scripts/bench.sh` rows
 (SPEC › What a lane costs). Results and what they mean for B and C are in
-"Measurements (stage A)" at the end. Nothing from B or C is built. When a
+"Measurements (stage A)" at the end. Nothing from B or C is built.
+
+**Decision (2026-12-10, owner): stop after stage A.** B (sparse lanes) and
+C (the seed checkout) are not being built. On copy-on-write file systems a
+lane's source files are already cheap, and build output is handled by
+stages 1, 2 and 4. Revisit if Windows users with large repos show up,
+since lanes there are full checkouts.
+
+When a
 stage lands, SPEC.md ("Copy-on-write lanes", "Storage", "Scale targets", the
 decisions log) gets updated in that change, as AGENTS.md asks.
 

@@ -22,6 +22,28 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.19",
+    date: "2026-12-10",
+    items: [
+      {
+        title: "MCP connections",
+        text: "Connect remote MCP servers once, sign in with OAuth or a Pons secret, and choose which projects' chats and agents may use them. Pons holds the sign-in and makes the calls, so sessions never see a token. Find it in Shared assets, beside Secrets.",
+      },
+      {
+        title: "See what your lanes take up",
+        text: "A storage page shows each lane's size, how much is build output, and what cleaning would free. Clean or remove finished lanes from there.",
+      },
+      {
+        title: "New lanes build faster",
+        text: "Turn on the shared build cache for a project and new lanes start from the last finished lane's built dependencies instead of building everything again.",
+      },
+      {
+        title: "No more lost files that differ only by case",
+        text: "On a Mac, files whose names differ only by upper and lower case (like README and readme) could be deleted when a lane landed. Pons now leaves them as they are on trunk and warns you if you edited them.",
+      },
+    ],
+  },
+  {
     version: "0.2.18",
     date: "2026-12-09",
     items: [
