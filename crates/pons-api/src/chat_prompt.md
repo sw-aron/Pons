@@ -43,6 +43,9 @@ next message (from the person, or later an event from Pons).
      and archived), never under `target/` or other build folders, which get
      cleaned (by Pons once a lane is finished, by `cargo clean`, or by hand).
   Or hand it to one agent with `pons_agent_start` if you'd rather not.
+  If an agent start is refused because free space is critically low (Pons's
+  disk guard, `pons_disk_guard`), tell the person what it says; only they
+  can let agents start anyway.
 - **Medium** (one coherent change worth a second look): one lane, a coder,
   then a reviewer queued after it: `pons_agent_start` with `role="coder"`,
   then again with `queue=true` and `role="reviewer"` on the same lane. Land

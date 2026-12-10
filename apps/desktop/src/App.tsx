@@ -24,6 +24,7 @@ import type { SettingsSectionId } from "./views/settingsSections";
 import { SettingsMenu } from "./settingsMenu";
 import { UpdateToast } from "./updates";
 import { DaemonBanner } from "./cliTools";
+import { DiskGuardBanner } from "./diskGuard";
 import { useNotificationClicks } from "./notifications";
 import { ContextMenuHost, openContextMenu } from "./contextMenu";
 import { accountMenu, collapse, confirmForgetRepo, confirmRemoveLane, inactiveKey, repoMenu, useCollapsed } from "./menus";
@@ -139,6 +140,7 @@ export function App() {
       <TourHost repos={repos.data} reposFailed={!!repos.error} route={route} go={go} />
       <UpdateToast />
       <DaemonBanner />
+      <DiskGuardBanner />
       {sidebar.hidden && <SidebarToggle {...sidebar} />}
       <aside className="sidebar" hidden={sidebar.hidden} style={{ width: `min(${sidebar.width}px, calc(100vw - 480px))` }}>
         <div className="side-top" data-tauri-drag-region>

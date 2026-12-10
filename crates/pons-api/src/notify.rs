@@ -175,6 +175,9 @@ pub struct NotifyWatcher {
     /// Approvals already warned about (L119) and when they expire; `None`
     /// until the first poll, which only records.
     warned: Option<HashMap<(String, u64, i64), i64>>,
+    /// The disk guard's notifications already seen; `None` until the first
+    /// poll, which only records.
+    seen_disk: Option<BTreeSet<String>>,
 }
 
 impl NotifyWatcher {
@@ -215,6 +218,7 @@ impl NotifyWatcher {
         }
         self.prev = seen;
         out.extend(self.new_alerts(&local));
+        out.extend(self.new_disk_events(crate::disk_guard::events()));
         let now = now_ms();
         out.extend(self.new_warnings(now, crate::chat::waiting::expiring(now)));
         out
@@ -246,11 +250,22 @@ impl NotifyWatcher {
             .collect()
     }
 
+    /// The disk guard's notifications that reached its inbox since the
+    /// last poll.
+    fn new_disk_events(&mut self, events: Vec<crate::disk_guard::GuardEvent>) -> Vec<Notification> {
+        let ids: BTreeSet<String> = events.iter().map(|e| e.id.clone()).collect();
+        let Some(seen) = self.seen_disk.replace(ids) else {
+            return Vec::new();
+        };
+        crate::disk_guard::new_notifications(&events, &seen)
+    }
+
     /// Forget every snapshot (the next poll only records).
     pub fn reset(&mut self) {
         self.prev.clear();
         self.seen_alerts = None;
         self.warned = None;
+        self.seen_disk = None;
     }
 }
 

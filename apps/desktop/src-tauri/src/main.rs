@@ -720,6 +720,33 @@ async fn daemon_status() -> Reply {
     }
 }
 
+/// The disk guard's state on this machine (the banner): `pons disk-guard`.
+#[tauri::command]
+async fn disk_guard_status(reclaimable: Option<bool>) -> Reply {
+    json(pons_api::disk_guard::show(reclaimable.unwrap_or(false)).await?)
+}
+
+/// Clean finished lanes where space is low ("Clean now"): `pons disk-guard
+/// clean`.
+#[tauri::command]
+async fn disk_guard_clean() -> Reply {
+    json(pons_api::disk_guard::clean_now().await?)
+}
+
+/// Start agents anyway for `minutes`, or end that (`None`): `pons
+/// disk-guard override`. The owner's, on their click.
+#[tauri::command]
+async fn disk_guard_override(minutes: Option<u64>) -> Reply {
+    json(
+        pons_api::disk_guard::set(pons_api::disk_guard::GuardChange {
+            allow_starts_minutes: minutes,
+            end_override: minutes.is_none(),
+            ..Default::default()
+        })
+        .await?,
+    )
+}
+
 /// Remote access (Settings card): mode, the running daemon's listener and
 /// the URLs to give clients. Same as `pons remote status`.
 #[tauri::command]
@@ -1087,6 +1114,9 @@ fn main() {
             machines::machine_op,
             machines::machine_allow,
             machines::machine_general,
+            disk_guard_status,
+            disk_guard_clean,
+            disk_guard_override,
             remote_access_status,
             remote_access_set,
             tailscale_state,

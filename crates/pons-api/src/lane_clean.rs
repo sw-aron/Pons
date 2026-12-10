@@ -354,7 +354,7 @@ static PENDING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
 /// One automatic cleanup at a time in this process.
 static AUTO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn in_background(name: &str, work: impl FnOnce() + Send + 'static) {
+pub(crate) fn in_background(name: &str, work: impl FnOnce() + Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name(format!("pons-clean-{name}"))
         .spawn(work);
@@ -471,6 +471,55 @@ fn auto_clean(root: &Path, lanes: Option<Vec<String>>) -> Result<LaneCleanReport
         }
         Ok(report)
     })
+}
+
+/// The disk guard's cleanup of one finished lane (see `crate::disk_guard`):
+/// stage 1's, exactly as automatic cleanup runs it (the same checks, lock
+/// and deletion), on the calling thread with its own repo handle, after any
+/// other automatic cleanup in this process. Must not be called from inside
+/// an async runtime.
+pub(crate) fn clean_finished_lane(root: &Path, lane: &str) -> LaneCleanResult {
+    let _one = AUTO.lock().unwrap_or_else(|e| e.into_inner());
+    let run = || -> Result<LaneCleanResult, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(async {
+            let repo = PonsRepo::open(root).map_err(|e| e.to_string())?;
+            let config = repo.config();
+            // Read again under the lock: the owner may have turned it off
+            // since the guard listed this lane.
+            if !config.lane_clean_auto {
+                return Ok(skipped(
+                    lane,
+                    Path::new(""),
+                    "automatic cleanup is off in this project",
+                ));
+            }
+            let patterns = config.lane_clean_paths();
+            clean_lane(&repo, lane, &patterns, true, false).await
+        })
+    };
+    let done = run().unwrap_or_else(|e| skipped(lane, Path::new(""), e));
+    log_kept(Some(lane), &done.left);
+    done
+}
+
+/// Delete what interrupted cleanups left in the repo's trash folder now
+/// (the disk guard, before it cleans lanes), if automatic cleanup is on
+/// there: what stays is logged and kept in view, as the sweep does.
+pub(crate) fn empty_trash(root: &Path) {
+    let _one = AUTO.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(repo) = PonsRepo::open(root) else {
+        return;
+    };
+    if !repo.config().lane_clean_auto {
+        return;
+    }
+    let left = pons_engine::empty_all_trash(&repo.lanes_dir());
+    log_kept(None, &left);
+    remember_kept(repo.root(), None, &left);
 }
 
 /// After a landing: queue the lane for automatic cleanup, if that's on.

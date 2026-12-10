@@ -446,6 +446,9 @@ pub async fn agent_start_with(
     // them, and balance when no subscription was named.
     let choice = crate::agent_options::resolve_agent(Some(repo), &options.request()?)?;
     check_agent(&choice.subscription)?;
+    // Free space: low is a warning; below the disk guard's action line
+    // (after it cleans finished lanes) a refusal, unless the owner overrides.
+    let disk = crate::disk_guard::before_agent_start(repo).await?;
     if choice.delay_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(choice.delay_ms)).await;
     }
@@ -501,7 +504,7 @@ pub async fn agent_start_with(
     )?;
     let run = AgentRun {
         picked: (choice.reason != "requested").then(|| choice.reason.clone()),
-        warnings: choice.warnings.clone(),
+        warnings: choice.warnings.iter().cloned().chain(disk).collect(),
         ..run
     };
     if run.picked.is_some() || !run.warnings.is_empty() {
@@ -571,6 +574,9 @@ pub(crate) async fn spawn_in_lane(
     spec: SpawnSpec,
 ) -> Result<AgentRun, String> {
     check_agent(&spec.agent)?;
+    // A new agent (a fixer): refused below the disk guard's action line;
+    // low space is a warning on its run.
+    let disk = crate::disk_guard::before_agent_start(repo).await?;
     let view: pons_engine::LaneView = crate::decode(
         dispatch(
             repo,
@@ -582,8 +588,17 @@ pub(crate) async fn spawn_in_lane(
     )?;
     let needs = crate::fix::trunk_project(repo).await.secrets.needs;
     let task = spec.task.clone();
-    let run = spawn(&view, &needs, spec)?;
+    let run = with_warnings(spawn(&view, &needs, spec)?, disk)?;
     crate::agent_chat::started(&run, &task, false);
+    Ok(run)
+}
+
+/// `run` with `warnings` (the disk guard's, at its start) added and saved.
+pub(crate) fn with_warnings(mut run: AgentRun, warnings: Vec<String>) -> Result<AgentRun, String> {
+    if !warnings.is_empty() {
+        run.warnings.extend(warnings);
+        save_run(&run)?;
+    }
     Ok(run)
 }
 

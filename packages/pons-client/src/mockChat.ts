@@ -129,6 +129,7 @@ const DEFAULT_NOTIFY: NotifyKindSetting[] = [
   { kind: "chat_approval", enabled: true, description: "The chat or an agent asks you to allow something (phone pushes), or that's about to expire" },
   { kind: "trunk_red", enabled: true, description: "CI failed on trunk after a merge (here or on a paired machine)" },
   { kind: "lanes_overlap", enabled: true, description: "Two lanes change the same lines (whichever lands second will conflict)" },
+  { kind: "disk_space", enabled: true, description: "Free space is low, Pons cleaned finished lanes' build output, or agent starts are paused" },
 ];
 
 export function createMockChats(ctx: Ctx): Extras {

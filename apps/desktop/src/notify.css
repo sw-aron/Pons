@@ -19,6 +19,9 @@
 .toast .grow { flex: 1; min-width: 0; }
 /* The daemon-version banner sits top right, clear of the update toast. */
 .toast.daemon-toast { top: 44px; bottom: auto; max-width: 520px; }
+/* The disk guard's banner: top right too, below the daemon's if both show. */
+.toast.disk-toast { top: 44px; bottom: auto; max-width: 560px; }
+.toast.daemon-toast ~ .toast.disk-toast { top: 120px; }
 
 .update-pill {
   position: fixed;

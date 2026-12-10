@@ -359,6 +359,22 @@ impl MetaStore {
         row.transpose()
     }
 
+    /// When each lane last landed (unix seconds), by lane name.
+    pub fn last_landed_at(&self) -> Result<std::collections::HashMap<String, i64>, MetaError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT lane, MAX(landed_at) FROM landings GROUP BY lane")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (lane, at) = row?;
+            out.insert(lane, at);
+        }
+        Ok(out)
+    }
+
     /// Forget a landing that was rolled back (its commit is no longer on trunk).
     pub fn delete_landing(&self, change_id: &str, commit_id: &str) -> Result<(), MetaError> {
         self.conn.execute(

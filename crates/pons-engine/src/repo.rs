@@ -1202,6 +1202,11 @@ impl PonsRepo {
         })
     }
 
+    /// When each lane last landed (unix seconds), by lane name.
+    pub fn lane_landed_times(&self) -> Result<std::collections::HashMap<String, i64>> {
+        Ok(self.meta.last_landed_at()?)
+    }
+
     /// Lanes as recorded, without touching their working copies.
     pub fn lane_records(&self) -> Result<Vec<Lane>> {
         Ok(self.meta.list_lanes()?)

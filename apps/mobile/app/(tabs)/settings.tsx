@@ -28,6 +28,7 @@ const LABEL: Record<string, string> = {
   chat_approval: "Chat asks to allow something",
   trunk_red: "Trunk is red after a merge",
   lanes_overlap: "Lanes change the same lines",
+  disk_space: "Disk space is low",
 };
 
 export default function Settings() {

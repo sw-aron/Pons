@@ -752,6 +752,7 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     "pons_assets_drift",
     "pons_notify_list",
     "pons_agent_options",
+    "pons_disk_guard",
     "pons_secret_list",
     "pons_daemon_status",
     "pons_remote_status",
@@ -861,6 +862,8 @@ pub const OWNER_ONLY: &[&str] = &[
     "pons_deploy",
     // Which build output finished lanes lose, like the deploy command.
     "pons_lane_cleanup",
+    // When the disk guard warns, cleans and refuses starts, and its override.
+    "pons_disk_guard_set",
     // `!` commands are the person's own (#147).
     "pons_chat_run",
     "pons_chat_run_stop",
@@ -959,6 +962,7 @@ pub const MODE_TOOLS: &[&str] = &[
     "pons_create",
     "pons_daemon_restart",
     "pons_devices",
+    "pons_disk_guard_clean",
     "pons_fetch",
     "pons_github_app_installations",
     "pons_github_app_post_checks",
@@ -1021,6 +1025,9 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
             "only the owner answers a secret request, on its card in the app; ask for a secret with pons_secret_ask"
         }
         "pons_lane_cleanup" => "the owner chooses what build output is deleted",
+        "pons_disk_guard_set" => {
+            "the owner sets the disk guard's thresholds and decides whether agents start when space is low"
+        }
         "pons_cli_install" | "pons_cli_uninstall" => {
             "it changes the owner's PATH and shell profile. Ask the person to use Settings › Command line tools in the Pons app, or `pons cli install` in a terminal"
         }

@@ -596,6 +596,9 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Remove a lane (its private folder is archived) | `pons lane rm <name>` | `pons_lane_rm` |
 | Delete build output from a lane or every finished lane | `pons lane clean [<lane>\|--finished] [--dry-run]` | `pons_lane_clean` (`lane`, `finished`, `dry_run`) |
 | Build output cleanup settings (changing them is the owner's) | `pons lane-cleanup [on\|off] [--paths a,b\|--reset]` | `pons_lane_cleanup` (`enabled`, `paths`, `reset`) |
+| Free space: the disk guard's state (volumes, thresholds, what's reclaimable, whether starts are refused) | `pons disk-guard show [--reclaimable]` | `pons_disk_guard` (`reclaimable`) |
+| Clean finished lanes where free space is below the warning line | `pons disk-guard clean` | `pons_disk_guard_clean` |
+| Disk guard settings and the start override (the owner's) | `pons disk-guard set [on\|off] [--warn-percent] [--warn-gb] [--act-percent] [--act-gb] [--reset]`, `pons disk-guard override [--minutes N\|--end]` | `pons_disk_guard_set` (`enabled`, `warn_percent`, `warn_gb`, `act_percent`, `act_gb`, `reset`, `allow_starts_minutes`, `end_override`) |
 | Recent landings | `pons log [-n]` | `pons_log` |
 | Move onto the trunk tip | `pons sync [lane] [--main]` | `pons_sync` |
 | Why does this line exist | `pons why <file>[:<line>] [--lane\|--trunk]` | `pons_why` |
@@ -4382,6 +4385,90 @@ volume it's copied faithfully (links as links, never what they point to);
 anything that can't be read or recreated fails the archive, and then the
 lane isn't removed.
 
+### Disk guard
+
+Stage 2 of lane storage: warn and clean before free space gets low, rather
+than finding out when a build fails with a full disk. It's per machine and
+builds on build output cleanup above: every deletion is that cleanup's,
+lane by lane, with its rules, lock and checks (there's no second deletion
+path).
+
+- **Where.** The volumes holding `~/.pons/lanes` and each registered
+  repo's main checkout and lanes folder, grouped by volume (device number,
+  or volume root on Windows). Free space is what this user may still write
+  (`statvfs`'s available blocks; `GetDiskFreeSpaceExW` on Windows).
+- **When.** `ponsd` checks every 5 minutes (`PONS_DISK_GUARD_INTERVAL_MS`),
+  first right after it starts. An agent start checks its repo's volumes
+  first (a new lane with an agent, a queued agent that would start now, a
+  check or conflict fixer); so does creating a lane, which only starts the
+  cleanup in the background and is never refused (a lane is cheap).
+  Queued agents that start after another finishes, follow-up messages and
+  the main chat aren't new starts and aren't checked.
+- **Thresholds.** Two lines per volume, each the smaller of a percentage
+  of the volume and a size: warn below 15% or 30 GB, act below 8% or
+  15 GB, by default. The smaller one, so a 2 TB volume isn't called low
+  with 300 GB free and a 100 GB one isn't left to fill to 15 GB. A part set
+  to 0 is left out; both 0 turns that level off. They're per machine, in
+  `~/.pons/disk-guard.toml`, and the owner's: `pons disk-guard set`
+  (refused from the main chat and agent runs, like `pons lane-cleanup`;
+  the MCP tool `pons_disk_guard_set` is owner-only). Acting can't start
+  above warning on any volume: while both levels are on, each part the
+  warning has needs an action part of the same kind no larger than it
+  (`act_gb` > `warn_gb` is refused, and so is `act_percent` 0 with
+  `warn_percent` set: 15 GB would be above 15% of a 50 GB volume). A
+  hand-edited file isn't checked, so the action line is also capped at the
+  warning line when it's worked out.
+- **Below the warning line.** A `disk_space` notification once per streak
+  (until it's back above), saying how much finished lanes' build output
+  would free (stage 1's dry run over every finished lane on that volume),
+  and a banner in the desktop app with the same and "Clean now". Nothing is
+  deleted.
+- **Below the action line.** Finished lanes whose lanes folder is on that
+  volume are cleaned, oldest landing first, across repos, after any
+  leftover trash, re-measuring after each lane and stopping once free space
+  is back above the warning line. Only landed lanes are candidates, and
+  stage 1 still refuses, under the lane's lock, any lane with unlanded
+  work, conflicts, an agent running or queued, chat follow-ups or a
+  preview. Repos with automatic cleanup off (`pons lane-cleanup off`) are
+  left alone, their leftover trash included (the setting is read again
+  under the cleanup lock before each lane and each trash folder); what
+  their finished lanes hold is reported apart
+  (`reclaimable_by_hand`). Lanes stage 1 already cleaned at their change
+  are walked again (a build after landing keeps the change). The owner is
+  told what was freed. One cleaning check runs at a time on a machine (a
+  file lock in `~/.pons/locks/`; another waits up to two minutes, then
+  only looks).
+- **Not enough.** If free space is still below the action line after
+  that, the owner is told once ("agent starts are paused"), and agent
+  starts are refused with a message saying how much is free, what cleanup
+  freed in the last 10 minutes on that volume (and which lanes it left
+  alone, and why) and what to do: free some space, or `pons disk-guard override`
+  (the owner's; an hour by default, `--minutes N`, `--end`). The app's
+  banner has "Start agents anyway (1 hour)"; dismissing the banner lasts
+  until space recovers or the level changes. Between the two lines, starts
+  go ahead with a warning in the run's `warnings`.
+- **Reading it.** `pons disk-guard show` / `pons_disk_guard` (open to
+  agents: it changes nothing but the remembered reclaimable figures)
+  reports each volume's places, size, free space, lines, level and what
+  finished lanes would free (worked out again when older than 10 minutes,
+  on volumes below the warning line or with `--reclaimable`), the last
+  cleanup, and whether starts are refused or overridden. `pons disk-guard
+  clean` / `pons_disk_guard_clean` cleans now on every volume below the
+  warning line, the same way.
+- **State and notifications.** `~/.pons/disk-guard.json` keeps each
+  volume's last level, the remembered reclaimable figures, the last
+  cleanup and an inbox of the guard's notifications (the last 20), which
+  the app's and `ponsd`'s notification watchers turn into `disk_space`
+  notifications, as red-trunk alerts are. Phone pushes carry the title
+  (sizes) only.
+- **Tests** never read the real disk: `PONS_DISK_FAKE` names a JSON file of
+  fake volumes (path prefix, size, free space, and paths whose bytes count
+  against it, so deleting build output frees space), read on every
+  measurement, with a scratch `PONS_HOME`. The test kit gives every test
+  command a roomy one unless the test sets its own, and `pons-api`'s unit
+  tests never measure. Only debug builds read it, so in a shipped build a
+  run can't fake room to get past a refusal.
+
 ## Scale targets
 
 The benchmark repo is the Linux kernel (about 90k files, about 1.3M commits).
@@ -4816,6 +4903,7 @@ app:
 | `chat_approval` | the main chat or a lane agent asks to allow a tool or has a question (phone pushes only); once more, everywhere, 5 minutes before it expires unanswered (L119) |
 | `trunk_red` | CI failed on the remote trunk after a merge, seen here or sent by the paired host (see [Red trunk](#red-trunk-after-a-merge-166)) |
 | `lanes_overlap` | two open lanes start changing the same lines, so whichever lands second will conflict (see [Landing conflicts](#landing-conflicts-197)); reported once per pair, for the lane whose change caused it |
+| `disk_space` | free space on a volume holding lanes or a main checkout went below the disk guard's warning line (once per streak, with what finished lanes would free), the guard cleaned finished lanes' build output, or it couldn't free enough and agent starts are paused (see [Disk guard](#disk-guard)); not about a repo |
 
 **Derived by polling, not pushed.** Agents, checks and queue runs live in
 other processes, so there is no single place that sees these events happen.
@@ -5936,3 +6024,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-09 | Build output cleanup (stage 1 of lane storage): delete a finished lane's build output rather than share it between lanes or skip cloning it, because builds rewrite most of it anyway and lanes stay after landing. What counts is a per-repo list of `<folder>/<entry>` rules naming only what a tool itself creates inside its folder (`target/debug`, never `target/`), after the owner lost notes kept in `target/` to a whole-folder cleanup; generic output folders like `dist` aren't in the default because their contents can't be told apart. Only git-ignored entries without tracked files ever go, so a wrong list can cost a rebuild, never source or someone's notes beside the build. Folders are renamed out of the lane before deletion so an interruption leaves trash, not a half-deleted `node_modules`. Agents running or queued, chat follow-ups and previews make a lane busy; `ponsd` sweeps for lanes that were busy when they landed. Private notes get their own ignored folder in each lane, archived under `~/.pons/private/` on removal, rather than relying on agents to avoid build folders. |
 | 2026-12-09 | Build output cleanup's safety boundary: every path (dry run, by hand, automatic) goes through one planner, and the last check (a fresh snapshot, agents, previews, the lane folder and each entry's identity) runs under a per-lane file lock that agent, queue, follow-up and preview starts also take, shared, while they mark the lane busy, rather than a second unsynchronized check. Cleanup only moves entries out with checked, no-follow renames (directory-relative on Unix) and never deletes in place: a failed rename is reported and left. Candidate trees holding a repository, Pons's folders or a mount stay whole. Automatic cleanup became internal, so a request can't mix dry run and automatic mode, and a landing only queues it. |
 | 2026-12-09 | Build output cleanup, after the second review: the cleanup lock became the lane's lock (the only per-lane lock there was), held shared by every engine operation that changes a lane (land, unland, sync, undo, removal, lane snapshots) as well as agent, queue, follow-up and preview starts, rather than a second lock or more checks: a check can't stop a writer that never looks. Snapshots wait instead of failing, since every status read snapshots. Under the lock the last snapshot comes after the last scan of the build output, and each entry's tree is inspected again there. Deleting uses held folder handles from `/` (`openat`, `fstatat`, `unlinkat`, device and inode checked on the way) instead of a path-based `remove_dir_all` after a separate inspection; it stops at protected names rather than inspecting first, since the entries were inspected in the lane moments before and only build output can go before the stop. So the report can say what deleting kept, `pons lane clean` deletes before it answers, on its own thread in `ponsd`. Protected names are compared with Unicode case folding, not just ASCII, because APFS treats `ſ` as `s`. Windows has no `openat`: cleanup is refused there for now rather than kept on a by-path check. |
+| 2026-12-09 | Disk guard (stage 2 of lane storage): one per machine, over every volume holding lanes or main checkouts, rather than per repo, since repos share disks. Each line is the smaller of a percentage and a size, so neither big nor small volumes get silly thresholds. Cleaning below the action line goes through stage 1's per-lane cleanup only (oldest landing first, stopping once above the warning line), so the guard adds no deletion path and inherits its locks and refusals; repos with automatic cleanup off are left alone and reported apart. When cleanup can't free enough, agent starts (not lane creation, queued continuations or follow-ups) are refused until the owner's time-limited override, kept in the settings file so only the owner can set it. Notifications go through an inbox the existing watchers read, like red-trunk alerts. Tests use a fake free-space file (`PONS_DISK_FAKE`), never the real disk. |

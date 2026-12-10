@@ -532,6 +532,13 @@ enum Command {
         #[command(subcommand)]
         command: Option<MachinesCommand>,
     },
+    /// The disk guard: free space on the volumes holding lanes and main
+    /// checkouts. Below the warning line (default 15% or 30 GB, whichever
+    /// is smaller) it tells you; below the action line (8% or 15 GB) it
+    /// cleans finished lanes' build output, oldest first, and refuses new
+    /// agents if that isn't enough. Changing it is the owner's.
+    #[command(subcommand)]
+    DiskGuard(DiskGuardCommand),
     /// Notifications (agent finished, checks failed, lane ready, approval
     /// needed, landed, queue failed): which kinds are on. The app and ponsd's
     /// /v1/events follow these settings (~/.pons/notify.toml).
@@ -730,12 +737,57 @@ enum GithubAppCommand {
 }
 
 #[derive(Subcommand)]
+enum DiskGuardCommand {
+    /// Free space on each volume, the thresholds, what finished lanes'
+    /// build output would free, and whether agent starts are refused.
+    Show {
+        /// Work out what's reclaimable now even where free space is fine.
+        #[arg(long)]
+        reclaimable: bool,
+    },
+    /// Clean finished lanes' build output now on every volume below the
+    /// warning line, oldest first, until it's back above it.
+    Clean,
+    /// Change the thresholds or switch the guard on or off (the owner's).
+    /// A percentage or size of 0 is left out; both 0 turns that level off.
+    Set {
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+        /// Warn below this percentage of the volume free.
+        #[arg(long)]
+        warn_percent: Option<f64>,
+        /// Warn below this many GB free.
+        #[arg(long)]
+        warn_gb: Option<f64>,
+        /// Clean finished lanes below this percentage free.
+        #[arg(long)]
+        act_percent: Option<f64>,
+        /// Clean finished lanes below this many GB free.
+        #[arg(long)]
+        act_gb: Option<f64>,
+        /// Back to the default thresholds, and on.
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Let agents start even though free space is below the action line,
+    /// for a while (the owner's).
+    Override {
+        /// How long, in minutes.
+        #[arg(long, default_value_t = pons_api::disk_guard::DEFAULT_OVERRIDE_MINUTES, conflicts_with = "end")]
+        minutes: u64,
+        /// End the override now.
+        #[arg(long)]
+        end: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum NotifyCommand {
     /// Every notification kind and whether it's on.
     List,
     /// Switch a kind on or off: agent_finished, checks_failed, lane_ready,
     /// approval_needed, landed, queue_failed, task_status, chat_reply,
-    /// chat_approval, trunk_red or lanes_overlap.
+    /// chat_approval, trunk_red, lanes_overlap or disk_space.
     Set {
         kind: String,
         #[arg(value_enum)]
@@ -3910,6 +3962,43 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::DiskGuard(cmd) => {
+            let report = match cmd {
+                DiskGuardCommand::Show { reclaimable } => {
+                    pons_api::disk_guard::show(reclaimable).await
+                }
+                DiskGuardCommand::Clean => pons_api::disk_guard::clean_now().await,
+                DiskGuardCommand::Set {
+                    state,
+                    warn_percent,
+                    warn_gb,
+                    act_percent,
+                    act_gb,
+                    reset,
+                } => {
+                    pons_api::disk_guard::set(pons_api::disk_guard::GuardChange {
+                        enabled: state.map(|v| matches!(v, OnOff::On)),
+                        warn_percent,
+                        warn_gb,
+                        act_percent,
+                        act_gb,
+                        reset,
+                        ..Default::default()
+                    })
+                    .await
+                }
+                DiskGuardCommand::Override { minutes, end } => {
+                    pons_api::disk_guard::set(pons_api::disk_guard::GuardChange {
+                        allow_starts_minutes: (!end).then_some(minutes),
+                        end_override: end,
+                        ..Default::default()
+                    })
+                    .await
+                }
+            }
+            .map_err(|e| anyhow!(e))?;
+            out.print(&report, || render_disk_guard(&report))
+        }
         Command::Notify(NotifyCommand::List) => {
             let kinds = pons_api::notify_list().map_err(|e| anyhow!(e))?;
             out.print(&kinds, || render_notify(&kinds))
@@ -3936,6 +4025,65 @@ async fn run(cli: Cli) -> Result<()> {
             })
         }
     }
+}
+
+fn render_disk_guard(r: &pons_api::disk_guard::DiskGuardReport) -> String {
+    use pons_api::lane_clean::human_bytes;
+    let s = &r.settings;
+    let part = |percent: f64, gb: f64| match (percent > 0.0, gb > 0.0) {
+        (true, true) => format!("{percent}% or {gb} GB, whichever is smaller"),
+        (true, false) => format!("{percent}%"),
+        (false, true) => format!("{gb} GB"),
+        (false, false) => "off".to_owned(),
+    };
+    let mut lines = vec![format!(
+        "disk guard: {}; warn below {}, clean finished lanes below {}",
+        if s.enabled { "on" } else { "off" },
+        part(s.warn_percent, s.warn_gb),
+        part(s.act_percent, s.act_gb)
+    )];
+    for v in &r.volumes {
+        let mut line = format!(
+            "{}: {} free of {} ({})",
+            v.places
+                .iter()
+                .map(|p| p.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            human_bytes(v.free),
+            human_bytes(v.total),
+            v.level.as_str()
+        );
+        if let Some(bytes) = v.reclaimable {
+            line.push_str(&format!(
+                "; finished lanes' build output: {} in {} lane(s)",
+                human_bytes(bytes),
+                v.reclaimable_lanes
+            ));
+        }
+        if v.reclaimable_by_hand > 0 {
+            line.push_str(&format!(
+                ", {} more where automatic cleanup is off",
+                human_bytes(v.reclaimable_by_hand)
+            ));
+        }
+        lines.push(line);
+    }
+    for c in &r.cleanups {
+        lines.push(c.message.clone());
+    }
+    if r.cleanups.is_empty()
+        && let Some(c) = &r.last_cleanup
+    {
+        lines.push(format!("last cleanup: {}", c.message));
+    }
+    if let Some(m) = &r.message {
+        lines.push(m.clone());
+    }
+    for e in &r.errors {
+        lines.push(format!("couldn't measure: {e}"));
+    }
+    lines.join("\n")
 }
 
 fn render_trunk_status(s: &pons_api::TrunkStatus) -> String {
@@ -8601,6 +8749,10 @@ mod tests {
             ("github-app webhook", ""),
             ("github-app trust", ""),
             ("github-app untrust", ""),
+            ("disk-guard show", "pons_disk_guard"),
+            ("disk-guard clean", "pons_disk_guard_clean"),
+            ("disk-guard set", "pons_disk_guard_set"),
+            ("disk-guard override", "pons_disk_guard_set"),
             ("notify list", "pons_notify_list"),
             ("notify set", "pons_notify_set"),
             ("notify test", "pons_notify_test"),

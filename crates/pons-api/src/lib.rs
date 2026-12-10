@@ -24,6 +24,7 @@ pub mod cloud;
 mod cost;
 pub mod devices;
 pub mod devices_ssh;
+pub mod disk_guard;
 pub mod door;
 pub mod exit;
 mod fix;
@@ -1573,6 +1574,9 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
                         .map_err(|e: pons_core::ParseError| e.0)?,
                 )
             };
+            // Low on space: the disk guard starts cleaning finished lanes in
+            // the background (the lane is made either way).
+            disk_guard::before_lane_new(repo.root());
             let view = repo
                 .lane_new_scoped(&name, &intent, Provenance { actor, thread }, scope)
                 .await

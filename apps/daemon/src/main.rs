@@ -324,6 +324,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     tokio::spawn(exit::watch(daemon.clone()));
     tokio::spawn(poll_devices());
     tokio::spawn(sweep_finished_lanes());
+    tokio::spawn(guard_disk());
     tokio::spawn(peers::find());
     tokio::spawn(elsewhere::follow());
     tokio::spawn(github::poll());
@@ -444,6 +445,38 @@ async fn sweep_finished_lanes() {
                 }
                 Err(e) => log(&format!("lane clean: {}: {e}", root.display())),
             }
+        }
+    }
+}
+
+/// The disk guard (lane storage, stage 2): check free space on the volumes
+/// holding lanes and main checkouts every 5 minutes (or
+/// `$PONS_DISK_GUARD_INTERVAL_MS`), off the repo threads. Below the warning
+/// line it tells the owner; below the action line it cleans finished lanes'
+/// build output, oldest first (see `pons_api::disk_guard`). Agent starts
+/// and new lanes check on their own too.
+async fn guard_disk() {
+    let every = std::env::var("PONS_DISK_GUARD_INTERVAL_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(5 * 60));
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is right away: a disk that filled while ponsd was
+    // down is noticed at once.
+    loop {
+        tick.tick().await;
+        match pons_api::disk_guard::check().await {
+            Ok(report) => {
+                for c in &report.cleanups {
+                    log(&format!("disk guard: volume {}: {}", c.volume, c.message));
+                }
+                for e in &report.errors {
+                    log(&format!("disk guard: {e}"));
+                }
+            }
+            Err(e) => log(&format!("disk guard: {e}")),
         }
     }
 }

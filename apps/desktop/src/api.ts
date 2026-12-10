@@ -921,7 +921,57 @@ export type NotifyKind =
   | "chat_reply"
   | "chat_approval"
   | "trunk_red"
-  | "lanes_overlap";
+  | "lanes_overlap"
+  | "disk_space";
+
+/** `pons disk-guard`: free space on the volumes holding lanes and main
+ * checkouts (lane storage, stage 2). Sizes in bytes. */
+export type DiskLevel = "ok" | "warn" | "act";
+export interface DiskGuardVolume {
+  volume: string;
+  places: { path: string; kind: "lanes" | "repo_lanes" | "main_checkout"; repo?: string }[];
+  total: number;
+  free: number;
+  warn_below: number | null;
+  act_below: number | null;
+  level: DiskLevel;
+  /** What finished lanes' build output would free (null: not measured yet). */
+  reclaimable: number | null;
+  reclaimable_lanes: number;
+  /** In projects with automatic cleanup off. */
+  reclaimable_by_hand: number;
+  reclaimable_at?: number;
+}
+export interface DiskGuardCleanup {
+  at: number;
+  volume: string;
+  free_before: number;
+  free_after: number;
+  freed: number;
+  lanes: { repo: string; lane: string; bytes: number }[];
+  skipped?: { repo: string; lane: string; bytes: number; reason?: string }[];
+  enough: boolean;
+  message: string;
+}
+export interface DiskGuardReport {
+  settings: {
+    enabled: boolean;
+    warn_percent: number;
+    warn_gb: number;
+    act_percent: number;
+    act_gb: number;
+    starts_allowed_until?: number;
+  };
+  level: DiskLevel;
+  volumes: DiskGuardVolume[];
+  starts_refused: boolean;
+  starts_overridden: boolean;
+  message?: string;
+  last_cleanup?: DiskGuardCleanup;
+  cleanups?: DiskGuardCleanup[];
+  errors?: string[];
+  checked_at: number;
+}
 
 /** What a machine reported about itself (#134); its automatic labels come from this. */
 export interface DeviceInfo {
@@ -1681,6 +1731,13 @@ function onMachineOf(repo: string | undefined): Record<string, unknown> {
 }
 
 export const api = {
+  /** MCP tool pons_disk_guard (this machine). */
+  diskGuard: (reclaimable = false) => call<DiskGuardReport>("disk_guard_status", { reclaimable }),
+  /** MCP tool pons_disk_guard_clean: clean finished lanes where space is low. */
+  diskGuardClean: () => call<DiskGuardReport>("disk_guard_clean"),
+  /** MCP tool pons_disk_guard_set (the owner's): here, the override. */
+  diskGuardOverride: (minutes: number | null) =>
+    call<DiskGuardReport>("disk_guard_override", { minutes }),
   notifyList: () => call<NotifyKindSetting[]>("notify_list"),
   notifySet: (kind: NotifyKind, enabled: boolean) => call<NotifyKindSetting[]>("notify_set", { kind, enabled }),
   notifyTest: (kind?: NotifyKind) => call<void>("notify_test", { kind: kind ?? null }),

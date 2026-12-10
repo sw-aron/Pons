@@ -55,10 +55,15 @@ pub enum NotifyKind {
     /// Two open lanes now change the same lines, so whichever lands second
     /// will conflict (#197).
     LanesOverlap,
+    /// Free space is low on a volume holding lanes, the disk guard cleaned
+    /// finished lanes' build output, or it couldn't free enough and agent
+    /// starts are paused (lane storage, stage 2). From the guard's inbox
+    /// (`pons_api::disk_guard`), not about a repo.
+    DiskSpace,
 }
 
 impl NotifyKind {
-    pub const ALL: [NotifyKind; 11] = [
+    pub const ALL: [NotifyKind; 12] = [
         NotifyKind::AgentFinished,
         NotifyKind::ChecksFailed,
         NotifyKind::LaneReady,
@@ -70,6 +75,7 @@ impl NotifyKind {
         NotifyKind::ChatApproval,
         NotifyKind::TrunkRed,
         NotifyKind::LanesOverlap,
+        NotifyKind::DiskSpace,
     ];
 
     /// The kinds the notification watchers find (and that can wake a main
@@ -101,6 +107,7 @@ impl NotifyKind {
             NotifyKind::ChatApproval => "chat_approval",
             NotifyKind::TrunkRed => "trunk_red",
             NotifyKind::LanesOverlap => "lanes_overlap",
+            NotifyKind::DiskSpace => "disk_space",
         }
     }
 
@@ -125,6 +132,9 @@ impl NotifyKind {
             }
             NotifyKind::LanesOverlap => {
                 "Two lanes change the same lines (whichever lands second will conflict)"
+            }
+            NotifyKind::DiskSpace => {
+                "Free space is low, Pons cleaned finished lanes' build output, or agent starts are paused"
             }
         }
     }
@@ -671,6 +681,10 @@ pub fn sample(kind: NotifyKind) -> Notification {
         NotifyKind::LanesOverlap => (
             "fix-login and auth-refresh change the same lines",
             "src/login.rs:40-52. Whichever lands second will conflict: coordinate, or land one and sync the other.",
+        ),
+        NotifyKind::DiskSpace => (
+            "Disk space is low: 22 GB free",
+            "Finished lanes' build output would free 41 GB. Open Pons to clean it.",
         ),
     };
     Notification {

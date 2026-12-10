@@ -396,10 +396,20 @@ pub fn push_text(n: &Notification) -> PushMessage {
             n.title.clone(),
             "Whichever lands second will conflict. Open Pons to see where.".to_owned(),
         ),
+        // The guard's title is sizes only; its body can name commands.
+        NotifyKind::DiskSpace => (n.title.clone(), "Open Pons to see what can go.".to_owned()),
     };
     PushMessage {
         kind: n.kind,
-        title: clip(&format!("{}: {title}", n.repo_name), MAX_TITLE),
+        // Not about a repo (the disk guard): no repo name in front.
+        title: clip(
+            &if n.repo_name.is_empty() {
+                title
+            } else {
+                format!("{}: {title}", n.repo_name)
+            },
+            MAX_TITLE,
+        ),
         body: clip(&body, MAX_BODY),
         repo: n.repo.clone(),
         repo_name: n.repo_name.clone(),
