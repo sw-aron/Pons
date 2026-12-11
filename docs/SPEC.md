@@ -3840,8 +3840,30 @@ alone.
 `security` (service `pons`, account = the name; the value goes in on stdin,
 hex encoded, so it is never in a process's arguments) or the Secret Service
 through `secret-tool` on Linux (libsecret; a clear error when it's missing),
-or Credential Manager on Windows (generic credentials `pons/<name>~<hash>`, at
-most 2560 bytes each; a longer value is refused).
+or Credential Manager on Windows (generic credentials `pons/<name>~<hash>`).
+A value is at most 64 KB; a longer one is refused before the keychain is
+touched.
+
+*Long values (L145).* A keychain item holds only so much: on macOS about
+1,990 bytes (`security -i` reads lines of up to 4095 bytes and the value goes
+in hex encoded), on Windows 2560 bytes; Linux's Secret Service has no such
+limit. A value that fits is one item under its name, as it always was. A
+longer one (an RSA-3072/4096 PEM key) is kept in numbered parts: the item
+under its name (the head) holds a manifest, `pons-split:1 slot=<a|b>
+parts=<N> bytes=<len> sha256=<hash of the value>`, and the parts are
+`<name>#a1` … `<name>#aN` (or `#b…`). A write puts the new parts in the slot
+the head doesn't name, switches the head with one item write, then removes
+the other slot's parts, so a write that stops anywhere leaves the old value
+or the new one whole, never a mix; leftovers are removed by the next write or
+delete of that name. Parts are written upward and removed downward, so the
+ones present are always contiguous from 1. A read joins the parts and checks
+the length and hash, so parts lost or changed by anything else read as
+damaged (an error), never as a value. A delete (remove, a card's delete, a
+rotation's cleanup) removes both slots' parts first and the head last, so as
+long as anything is left the secret doesn't look deleted. A value that itself
+starts with `pons-split:` is always split. No error holds a value, a part or
+the hash. The file backend (tests) holds 2000 bytes per item, so tests split
+where macOS does.
 No new dependencies on macOS or Linux. `~/.pons/secrets.toml` (`$PONS_HOME`) holds only
 metadata, one `[[secret]]` per name: `name`, `description`, scope (`global`,
 or `repos` = repo roots), `created_at`, `rotated_at`, `version` and `grants`.
@@ -3954,12 +3976,9 @@ text, so it couldn't be redacted). A one-line value loses the line breaks a
 paste brings at its end; one of several lines (a PEM key) is kept exactly,
 its last line break too (OpenSSH keys need it). A value that looks like a key
 or certificate but lost its line breaks (all on one line) or has no `-----END`
-line is refused, in the app and on the host. In the macOS keychain a value is
-at most about 1,990 bytes: `security -i`, which takes it hex encoded on stdin so it
-never appears in a process's arguments, reads lines of up to 4095 bytes, so a
-longer one is refused before anything is sent (RSA keys of 3072 bits or more
-don't fit; ed25519, ECDSA and RSA-2048 do). Windows Credential Manager holds
-2560 bytes. Open requests also wait in [General](#general-chat-l112) (L119's
+line is refused, in the app and on the host. A value longer than one keychain
+item holds (about 1,990 bytes on macOS, 2560 on Windows, so RSA keys of 3072
+bits or more) is kept in parts (see *Long values* under Store). Open requests also wait in [General](#general-chat-l112) (L119's
 list), filled in from there with the same card. The owner picks the scope (General: this
 chat; a main chat: this chat or the project; a lane: this lane or the
 project) and how long it lasts (one use, 1 hour, 24 hours (default), until
@@ -6987,3 +7006,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-10 | Stopping one of a chat's commands (L136 part 2b, #247): the owner sees what the chat runs (background tasks and the running turn's open tool calls, with elapsed time) by the composer and stops one without stopping the turn. Decision 22: Claude Code does the stopping, through its `stop_task` control request on the live process's input, and Pons never finds or signals the command's processes. A first version fell back to signalling the task's process group when Claude Code didn't act; two reviews showed a process can't be tied to a task safely from outside (command-line matching can pick another task's shell, and cleanup owed after TERM was lost when the process record went), so it was dropped. A probe against Claude Code 2.1.337 showed `stop_task` works idle and mid-turn (the turn carries on; an idle process isn't woken) but answers success for unknown ids, so Pons checks ids itself and shows "Stopping…" until the task's end arrives, giving the stop up with a notice if Claude Code refuses or the task still runs after 20 s. Only background tasks get Stop: foreground Bash calls move to the background after 30 s. Owner-only like `!` commands (remote `shell`); the stop is recorded as a notice, the task's end says `stopped` so failure alerts skip it, and the chat is told not to rerun it. The header's "Background tasks · Stop" row became these rows; stopping all of them (`chat_stop --background`) stays, shown when two or more run (or when the client may not stop one: a write token that isn't the owner's). |
 | 2026-12-10 | Failure alerts (#244): one detector over `ChatEntry` transcripts serves both sources, because the main chat's live turn and a lane agent's chat are written by the same stream-json parser. The main chat is read from the `chat` `entry` events `ponsd` already sees. Agents are read by `ponsd` bringing their chat up to date on each notification poll, since nothing else reads an agent's chat while it runs. False positives were the main worry, so failure text counts only in shell output, only as a capitalized `FAILED` or a few rollback and deploy phrases, and never from commands that read or search. Pons's own tools and `<tool_use_error>` hiccups don't count. The rate limit is per receiving watcher with trailing alerts, so a chat that keeps failing is heard from without flooding, and a watcher of many projects or lanes isn't flooded either (a per-source limit gave every new lane a fresh allowance). A background command's failure arrives as a `task_notification`, often after its turn, so the parser records a backgrounded task's end as a `task_end` entry that counts in or out of a turn, and a turn Claude Code starts by itself is recorded as a turn (L136 part 2b). Risky patterns bypass it; generic words such as `service` or `release` are left out because every match bypasses the limit. Settings belong to the watcher and store only the difference from the defaults, so new default patterns reach everyone. The limiter lives in memory: a `ponsd` restart costs at most one extra alert per watcher. |
 | 2026-12-11 | Secret requests in General (L119 + L120): open requests wait in General's list with the approvals, because an owner who watches from General otherwise never sees a lane agent's request. Through the same `general_waiting` read (a `secret_requests` field) and the asking project's own fill and decline, so there's still one record and one way to answer. `pons_general_status` gains `open_secret_requests` per repo, since a repo's chat status has only its main chat's. The card's field became a masked textarea after finding a password input drops a pasted key's line breaks; multi-line values are kept exactly (trailing line break included) and checked for lost line breaks on the host as well. The macOS keychain's limit comes from `security -i`'s 4095-byte lines: a longer value used to be split, stored cut short and echoed partly (hex) in the error. It's now refused before anything is sent, rather than passing the value in arguments or switching to the Security framework, which would change which app the keychain trusts for every existing secret. Lifting the limit (splitting values over several items, or the framework) is left for a decision. |
+| 2026-12-11 | Long keychain values (L145, owner decision 23: split): a value longer than one item holds is kept in numbered parts under the same service, with a manifest in the item under its name, rather than the Security framework (which would change which app the keychain trusts). Parts alternate between two slots (`#a…`, `#b…`) so a write never touches the parts the head names, and the head switch is one item write: a write that stops anywhere reads as the old or the new value, never a mix, and leftovers are bounded and removed by the next write or delete. The manifest carries the value's length and SHA-256 (in the keychain beside the parts, never in an error), so anything else that loses or changes a part reads as damaged instead of a wrong value. Splitting is done once, below every caller (secrets, card-saved secrets, raw items), for every backend with its own item size (macOS from the line limit, Windows 2560, the test file backend 2000); values that fit stay one item, so existing secrets are unchanged. A cap of 64 KB refuses absurd sizes. The GitHub App's private key keeps its own older chunking (`pons-parts:`), which still reads. |
