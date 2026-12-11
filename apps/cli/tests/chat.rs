@@ -368,6 +368,37 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     assert!(!deny.contains(&json!("Bash")), "Bash asks a person");
     assert!(deny.contains(&json!("mcp__pons__pons_chat_send")));
     assert!(deny.contains(&json!("mcp__pons__pons_chat_answer")));
+    // Long Bash commands go to the background (#247): the hook command, run
+    // as Claude Code runs it, moves a polling loop and leaves `ls` alone.
+    let hook = &settings["hooks"]["PreToolUse"][0];
+    assert_eq!(hook["matcher"], "Bash");
+    let hook_command = hook["hooks"][0]["command"].as_str().unwrap();
+    let run_hook = |command: &str| {
+        let mut child = Command::new("sh")
+            .args(["-c", hook_command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run the hook");
+        let input = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": command}});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{hook_command}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let moved: Value =
+        serde_json::from_str(&run_hook("until curl -sf localhost; do sleep 5; done")).unwrap();
+    assert_eq!(
+        moved["hookSpecificOutput"]["updatedInput"]["run_in_background"],
+        true
+    );
+    assert_eq!(run_hook("ls"), "");
 
     let status = env.json(&["chat", "status"]);
     assert_eq!(status["session_id"], session.as_str());

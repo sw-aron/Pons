@@ -1426,6 +1426,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         .stderr(err);
     pons_platform::run_env::clear(&mut command);
     approvals::claude_env(&mut command);
+    super::bash_hook::env(&mut command);
     agents::guard_api_billing(&mut command);
     crate::agent_guard::check_command(&command, &super::claude_program())?;
     let child = process::spawn_detached(&mut command)

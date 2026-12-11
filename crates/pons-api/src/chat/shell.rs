@@ -331,7 +331,7 @@ pub fn needs_password(command: &str) -> bool {
 }
 
 /// `NAME=value`: an environment assignment before a command.
-fn is_assignment(word: &str) -> bool {
+pub(crate) fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })

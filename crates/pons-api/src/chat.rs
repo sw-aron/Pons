@@ -60,6 +60,7 @@ pub use pons_core::agent_settings::ApprovalMode;
 
 pub mod approvals;
 pub mod attachments;
+pub mod bash_hook;
 pub mod decisions;
 pub mod events;
 pub mod general;
@@ -2269,7 +2270,10 @@ pub(crate) fn claude_settings(
             // answers it in the chat whatever the mode (#157).
             "ask": ask,
             "additionalDirectories": edit_dirs,
-        }
+        },
+        // Long Bash commands go to the background, so the chat keeps taking
+        // messages while they run (#247).
+        "hooks": bash_hook::settings(),
     }))
 }
 
@@ -2431,6 +2435,7 @@ fn spawn_turn(
         .stderr(err);
     pons_platform::run_env::clear(&mut command);
     approvals::claude_env(&mut command);
+    bash_hook::env(&mut command);
     agents::guard_api_billing(&mut command);
     crate::agent_guard::check_command(&command, &claude_program())?;
     let child = process::spawn_detached(&mut command)
@@ -3533,6 +3538,8 @@ warning: something on stderr
         assert!(deny.contains(&json!("mcp__pons__pons_chat_send")));
         assert!(deny.contains(&json!("mcp__pons__pons_chat_answer")));
         assert_eq!(s["permissions"]["defaultMode"], "default");
+        // Long Bash commands go to the background (#247).
+        assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], "Bash");
         // Lanes inside the repo: don't deny edits to the repo (it would
         // cover the lanes too).
         let s = claude_settings(

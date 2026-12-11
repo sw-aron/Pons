@@ -1978,6 +1978,17 @@ enum ChatCommand {
     /// by `pons chat send` when ponsd isn't running).
     #[command(hide = true)]
     Worker,
+    /// Claude Code hooks for the chat's own process (internal).
+    #[command(hide = true, subcommand)]
+    Hook(ChatHookCommand),
+}
+
+#[derive(Subcommand)]
+enum ChatHookCommand {
+    /// PreToolUse hook for Bash (#247): reads the call on stdin and moves
+    /// waits and long commands to the background, so the chat keeps taking
+    /// messages. Prints nothing for other calls; never fails.
+    Bash,
 }
 
 #[derive(Subcommand)]
@@ -2489,6 +2500,16 @@ fn run_main() {
     {
         let code = pons_platform::process::supervise(exit, stdin.as_deref(), shell.as_deref(), run);
         std::process::exit(code);
+    }
+    // Runs before every Bash call in a chat: no runtime, nothing that can
+    // fail (a hook's error could block the call).
+    if let Command::Chat(ChatArgs {
+        command: ChatCommand::Hook(ChatHookCommand::Bash),
+        ..
+    }) = &cli.command
+    {
+        pons_api::chat::bash_hook::run_stdio();
+        return;
     }
     let json = cli.json;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -8254,6 +8275,10 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             })
         }
         ChatCommand::Decision(command) => decision(command, cwd, out).await,
+        ChatCommand::Hook(ChatHookCommand::Bash) => {
+            pons_api::chat::bash_hook::run_stdio();
+            Ok(())
+        }
         ChatCommand::Worker => {
             let root = match pons_api::chat::general::resolve(cwd) {
                 Some(general) => general,
@@ -9328,6 +9353,8 @@ mod tests {
             ("chat decision dismiss", "pons_decision_dismiss"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
+            // Internal: the chat's PreToolUse hook for Bash (#247).
+            ("chat hook bash", ""),
             ("preview start", "pons_preview_start"),
             ("preview list", "pons_previews"),
             ("preview status", "pons_preview_status"),
