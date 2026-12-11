@@ -33,6 +33,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 pub const FAKE_CLAUDE: &str = include_str!("fixtures/fake_claude.sh");
 
 struct Env {
+    /// Stops whatever still runs from the temp dir (#249); before `_tmp`, so
+    /// it runs first.
+    _reaper: pons_testkit::Reaper,
     _tmp: tempfile::TempDir,
     root: PathBuf,
     socket: PathBuf,
@@ -81,6 +84,7 @@ impl Env {
         git(&root, &["add", "."]);
         git(&root, &["commit", "--quiet", "-m", "initial"]);
         let env = Env {
+            _reaper: pons_testkit::Reaper::new(tmp.path()),
             socket: tmp.path().join("no-daemon.sock"),
             home: tmp.path().join("home"),
             path: format!("{}:{}", bin.display(), pons_testkit::base_path()),
@@ -477,6 +481,43 @@ fn an_idle_live_process_exits_and_the_next_message_resumes() {
         .find(|e| e["kind"] == "turn_start" && e["turn"] == 2)
         .unwrap();
     assert_eq!(start["resumed"], true);
+}
+
+/// A live process whose chat is deleted with its home (a test's temp dir)
+/// doesn't live on forever holding its FIFO (#249): its wrapper notices the
+/// FIFO is gone and stops its process group.
+#[test]
+fn a_live_process_goes_when_its_home_is_deleted() {
+    let env = Env::new();
+    let out = env
+        .command()
+        .args(["chat", "send", "hello", "--wait"])
+        .env("PONS_CHAT_IDLE_SECS", "600")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(env.json(&["chat", "status"])["live"], true);
+    let tmp = env._tmp.path().to_path_buf();
+    assert!(
+        !pons_testkit::leftovers(&tmp).is_empty(),
+        "the live process runs from the temp dir"
+    );
+    // Gone without anyone stopping the process (Env's own cleanup then finds
+    // nothing to stop).
+    std::fs::remove_dir_all(&tmp).unwrap();
+    let mut left = Vec::new();
+    for _ in 0..80 {
+        left = pons_testkit::leftovers(&tmp);
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(left.is_empty(), "still running: {left:#?}");
 }
 
 #[test]

@@ -1406,12 +1406,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
     let mut command = Command::new("sh");
     command
         .arg("-c")
-        // fd 3 holds the FIFO open, so claude never sees end of input when a
-        // runner goes away; claude itself doesn't get fd 3 or the wrapper's
-        // variables.
-        .arg(
-            "pons_fifo=\"$PONS_CHAT_FIFO\"; pons_exit=\"$PONS_AGENT_EXIT\"; unset PONS_CHAT_FIFO PONS_AGENT_EXIT; exec 3<>\"$pons_fifo\"; \"$@\" < \"$pons_fifo\" 3<&-; echo $? > \"$pons_exit.tmp\" && mv \"$pons_exit.tmp\" \"$pons_exit\"",
-        )
+        .arg(WRAPPER)
         .arg("sh")
         .args(&run)
         .current_dir(root)
@@ -1452,6 +1447,24 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
     });
     Ok(Started { child, _fifo: hold })
 }
+
+/// The `sh` script that runs a live process. fd 3 holds the FIFO open, so
+/// claude never sees end of input when a runner goes away; claude itself
+/// doesn't get fd 3 or the wrapper's variables. Holding it open also means
+/// nothing would ever end the process once no runner comes back, so a
+/// watcher stops the wrapper's process group (claude, a sandbox's `pons
+/// door`, background tasks) once the FIFO is gone: the chat or its home was
+/// deleted, e.g. a test's temp dir (#249); it checks every 2 s. The wrapper leads its own group
+/// (`spawn_detached`), so `kill 0` reaches only the process's own. Once
+/// claude has ended the wrapper's stderr goes, so the shell's notice that the
+/// watcher was stopped doesn't end up in the log.
+const WRAPPER: &str = concat!(
+    "pons_fifo=\"$PONS_CHAT_FIFO\"; pons_exit=\"$PONS_AGENT_EXIT\"; unset PONS_CHAT_FIFO PONS_AGENT_EXIT; ",
+    "exec 3<>\"$pons_fifo\"; ",
+    "(while [ -p \"$pons_fifo\" ]; do sleep 2; done; kill -TERM 0) 3<&- </dev/null >/dev/null 2>&1 & pons_watch=$!; ",
+    "\"$@\" < \"$pons_fifo\" 3<&-; pons_status=$?; exec 2>/dev/null; kill \"$pons_watch\"; ",
+    "echo $pons_status > \"$pons_exit.tmp\" && mv \"$pons_exit.tmp\" \"$pons_exit\"",
+);
 
 /// A live process this runner started.
 struct Started {

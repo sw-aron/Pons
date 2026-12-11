@@ -55,6 +55,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"nu
 "#;
 
 struct Env {
+    /// Stops what still runs from the temp dir (#249), before it goes.
+    _reaper: pons_testkit::Reaper,
     _tmp: tempfile::TempDir,
     root: PathBuf,
     socket: PathBuf,
@@ -88,6 +90,7 @@ impl Env {
             path: format!("{}:{}", bin.display(), pons_testkit::base_path()),
             root,
             out,
+            _reaper: pons_testkit::Reaper::new(tmp.path()),
             _tmp: tmp,
         };
         env.ok(&["init", "--lanes-dir", "../lanes"]);

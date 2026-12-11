@@ -465,6 +465,8 @@ fn command_line(pid: u32) -> String {
 // ---------- the world: two repos, a home, a keychain file ----------
 
 struct Env {
+    /// Stops what still runs from the temp dir (#249), before it goes.
+    _reaper: pons_testkit::Reaper,
     _tmp: tempfile::TempDir,
     base: PathBuf,
     root: PathBuf,
@@ -497,6 +499,7 @@ impl Env {
             git(repo, &["commit", "--quiet", "-m", "initial"]);
         }
         let env = Self {
+            _reaper: pons_testkit::Reaper::new(tmp.path()),
             _tmp: tmp,
             base,
             root,

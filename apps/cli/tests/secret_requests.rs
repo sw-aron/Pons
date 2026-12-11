@@ -37,6 +37,8 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 struct Env {
+    /// Stops what still runs from the temp dir (#249), before it goes.
+    _reaper: pons_testkit::Reaper,
     tmp: tempfile::TempDir,
     root: PathBuf,
     path: String,
@@ -64,6 +66,7 @@ impl Env {
         let env = Env {
             path: format!("{}:{}", bin.display(), pons_testkit::base_path()),
             root,
+            _reaper: pons_testkit::Reaper::new(tmp.path()),
             tmp,
         };
         env.ok(&["init", "--lanes-dir", "../lanes"], &[]);

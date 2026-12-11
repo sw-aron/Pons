@@ -3218,7 +3218,12 @@ Stdin is a FIFO, `live/<n>.in`, that the `sh` wrapper holds open (`exec
 runner reattaches to it (state in `chat.json` `live`: n, pid, session, model,
 the lines read, the cost seen, the batches written and not yet taken in).
 Output goes to `turns/p<n>.log` and the exit code to `live/<n>.exit`, as with
-per-turn runs.
+per-turn runs. Because the wrapper holds the FIFO open, nothing would ever end
+a process whose runner never comes back, so the wrapper checks every 2 s that
+the FIFO is still there and, once it's gone (the chat or its home was deleted,
+e.g. a test's temp dir), stops its process group (#249). Tests also hold a
+`pons_testkit::Reaper`, which kills the process groups still running from
+their temp dir when the test ends.
 - **Turn boundaries.** Claude Code echoes a user line (`isReplay`) when it
   takes it in. A replay with no turn running starts a Pons turn
   (`turn_start`); a replay during a turn joins it (`turn_input`): the model

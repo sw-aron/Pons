@@ -23,6 +23,9 @@
 //!
 //! [`isolate_process`] does the same to the test process's own environment,
 //! for the one-test-per-file tests that call `pons-api` in process.
+//!
+//! [`Reaper`] stops what a test left running from its temp dir (live chats,
+//! agents, `pons door`) when it's dropped (#249).
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -287,6 +290,136 @@ pub unsafe fn isolate_process() {
     }
 }
 
+/// Kills, when dropped, the process groups of processes still running from a
+/// test's temp dir (#249): live chat and agent wrappers, the fake `claude`
+/// under them, a sandboxed run's `pons door`. Pons starts those in their own
+/// process groups so they outlive the runner, which also lets them outlive
+/// the test. Hold one in the struct that owns the temp dir, declared before
+/// the `TempDir` so it runs first. The test process's own group is never
+/// touched. A no-op on Windows.
+pub struct Reaper {
+    dir: PathBuf,
+}
+
+impl Reaper {
+    pub fn new(dir: impl AsRef<Path>) -> Self {
+        Self {
+            dir: dir.as_ref().to_path_buf(),
+        }
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        reap(&self.dir);
+    }
+}
+
+/// A process still running from a test's temp dir.
+#[derive(Debug, Clone)]
+pub struct Leftover {
+    pub pid: u32,
+    pub pgid: u32,
+    pub command: String,
+}
+
+/// The spellings of `dir` a command line may use (`/var/...` and
+/// `/private/var/...` on macOS).
+fn spellings(dir: &Path) -> Vec<String> {
+    let mut all = vec![dir.to_string_lossy().into_owned()];
+    let canonical = canonical(dir).to_string_lossy().into_owned();
+    if !all.contains(&canonical) {
+        all.push(canonical);
+    }
+    if let Some(rest) = all[0].strip_prefix("/private") {
+        all.push(rest.to_owned());
+    }
+    all.retain(|s| s.len() > 1);
+    all
+}
+
+/// Whether `command` names `dir` (or something under it), not just a path
+/// that starts with the same characters.
+fn mentions(command: &str, dirs: &[String]) -> bool {
+    dirs.iter().any(|dir| {
+        command.match_indices(dir.as_str()).any(|(at, _)| {
+            command[at + dir.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c == '/' || c.is_whitespace() || c == '"' || c == '\'')
+        })
+    })
+}
+
+/// Processes, other than this test process and its own group, whose command
+/// line names `dir` or something under it.
+#[cfg(unix)]
+pub fn leftovers(dir: &Path) -> Vec<Leftover> {
+    let dirs = spellings(dir);
+    let Ok(out) = Command::new("ps")
+        .args(["-axww", "-o", "pid=,pgid=,command="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let me = std::process::id();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let all: Vec<Leftover> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim_start().splitn(2, char::is_whitespace);
+            let pid = parts.next()?.parse().ok()?;
+            let rest = parts.next()?.trim_start();
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let pgid = parts.next()?.parse().ok()?;
+            let command = parts.next().unwrap_or("").trim_start().to_owned();
+            Some(Leftover { pid, pgid, command })
+        })
+        .collect();
+    let my_group = all.iter().find(|p| p.pid == me).map(|p| p.pgid);
+    all.into_iter()
+        .filter(|p| p.pid != me && Some(p.pgid) != my_group && p.pgid > 1)
+        .filter(|p| mentions(&p.command, &dirs))
+        .collect()
+}
+
+#[cfg(not(unix))]
+pub fn leftovers(_dir: &Path) -> Vec<Leftover> {
+    Vec::new()
+}
+
+/// Kill the process groups of [`leftovers`] from `dir`: `TERM`, then `KILL`
+/// for any still there after two seconds.
+#[cfg(unix)]
+pub fn reap(dir: &Path) {
+    let signal = |name: &str, found: &[Leftover]| {
+        let mut groups: Vec<u32> = found.iter().map(|p| p.pgid).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        for group in groups {
+            let _ = Command::new("kill")
+                .args([name, "--", &format!("-{group}")])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    };
+    let found = leftovers(dir);
+    if found.is_empty() {
+        return;
+    }
+    signal("-TERM", &found);
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if leftovers(dir).is_empty() {
+            return;
+        }
+    }
+    signal("-KILL", &leftovers(dir));
+}
+
+#[cfg(not(unix))]
+pub fn reap(_dir: &Path) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +457,45 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stderr).contains("tried to run codex"));
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "codex exec\n");
         let _ = std::fs::remove_file(log);
+    }
+
+    #[test]
+    fn a_dir_is_named_only_as_itself_or_a_parent() {
+        let dirs = vec!["/tmp/.tmpAbc".to_owned()];
+        assert!(mentions("/bin/sh /tmp/.tmpAbc/bin/claude -p", &dirs));
+        assert!(mentions("pons door --socket /tmp/.tmpAbc", &dirs));
+        assert!(!mentions("/bin/sh /tmp/.tmpAbcd/bin/claude", &dirs));
+        assert!(!mentions("/bin/sh /other/bin/claude", &dirs));
+    }
+
+    /// A process started in its own group from the temp dir goes, with the
+    /// rest of its group.
+    #[cfg(unix)]
+    #[test]
+    fn a_reaper_stops_what_runs_from_its_dir() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = base().join(format!("reaper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("forever.sh");
+        install(&script, "#!/bin/sh\nsleep 600 &\nwait\n", 0o755);
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("\"$0\"; :")
+            .arg(&script)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        for _ in 0..50 {
+            if !leftovers(&dir).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!leftovers(&dir).is_empty(), "the script runs");
+        drop(Reaper::new(&dir));
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        assert!(!child.wait().unwrap().success(), "its group was killed");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
