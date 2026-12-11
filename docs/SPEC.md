@@ -697,6 +697,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Open the main chat (its session, created if none; the agent waits for the first message) | `pons chat open [--limit N]` | `pons_chat_open` (`limit`) |
 | Main chat state, stop, new session | `pons chat status\|stop [--clear-queue] [--background]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`, `background`), `pons_chat_reset` |
 | Take back a queued chat message (#183) | `pons chat unsend <id> [--actor]` | `pons_chat_unsend` (`id`, `actor`) |
+| Stop one of the chat's background commands, not the turn (owner only, L136 part 2b) | `pons chat task stop <id>` | `pons_chat_task_stop` (`id`, `actor`) |
 | Read back a chat message's stored attachment (#199) | `pons chat attachment <message> [index] [--full] [--max N] [--out <file>]` | `pons_chat_attachment` (`message`, `index`, `full`, `max`) |
 | The general chat, not tied to a repo (L112) | `pons chat --general <subcommand>` | every `pons_chat_*` tool with `repo: "@general"` |
 | Every repo chat's state, agents and the watches (L112); on General's computer, the owner's other computers' projects too (L117) | `pons general status` | `pons_general_status` (ponsd's `general_machines` adds `machines`) |
@@ -1085,7 +1086,7 @@ is an action (`Request::action`), and each action needs a role:
 | `viewer` | `read`: anything with `is_write() == false` (lanes, status, review, log, why, files, cost, issues, reading settings), the read ops, `/v1/events`, `/v1/whoami` |
 | `contributor` | also `write` (create, describe, remove, sync, snapshot and scope lanes; undo; notes; issue new/edit/comment; stopping lane previews) and `agent-start` (start/stop agents), but only Claude Code in a scoped lane (`agent_start` op with `scope`), whose permission rules confine its edits and give it no shell |
 | `maintainer` | also `land` (land, `test`/`land_tested`, check steps, the landing queue, starting lane previews), `publish` (fetch, push, adopt, PR publishing, issue-sync apply) and any agent |
-| `owner` | also `approve` (protected paths), `settings` (authority, lane clones, init, a repo's git account), `secrets` (including managing git accounts: `account_default`, `account_remove`), `tokens` and `shell` (`!` commands in a chat, #147) |
+| `owner` | also `approve` (protected paths), `settings` (authority, lane clones, init, a repo's git account), `secrets` (including managing git accounts: `account_default`, `account_remove`), `tokens` and `shell` (`!` commands in a chat, #147, and stopping one of a chat's commands, L136 part 2b) |
 
 Principals: a device token by name (`phone`; `token:<name>` also works), a
 Cloudflare Access identity (`email:alice@example.com`, the lowercased
@@ -2328,7 +2329,10 @@ entries, status}` (#128: creates the chat's storage and current session if
 missing; never starts the agent); `chat_status` → `ChatStatus {repo,
 running, turn, turn_started_at, queued, queue, session_id, model, turns,
 cost_usd, total_tokens, last_seq, session, session_lanes, ending,
-context_tokens, context_limit, effort, agent_started}`; `chat_stop {clear_queue?}` and
+context_tokens, context_limit, effort, agent_started, background_tasks,
+foreground_tasks}`; `chat_task_stop {id, by?}` → `{task, already}` (see
+[Stopping one command](#live-turns-and-approvals-68));
+`chat_stop {clear_queue?}` and
 `chat_reset` → `ChatStatus`; `chat_unsend {id, by?}` → `{id, message, status}`
 (#183: takes back a queued message, see below); `chat_attachment {message,
 index?, full?, max?}` → `{message, index, name, mime, stored_mime, size,
@@ -2548,7 +2552,8 @@ else 200k. After a turn that leaves the context at 70% or more, a `notice`
 auto-compaction stays the safety net.
 
 **Remote permissions.** `chat_log`/`chat_open`/`chat_status`/`chat_sessions`/`chat_show`/
-`chat_briefing`/`chat_attachment` (#199) are `read`. `chat_send`, `chat_stop`, `chat_unsend`, `chat_reset` and
+`chat_briefing`/`chat_attachment` (#199) are `read`. `chat_task_stop` is
+`shell` (the owner's, like `!` commands). `chat_send`, `chat_stop`, `chat_unsend`, `chat_reset` and
 `chat_end` are `agent-start`, and `chat_send`/`chat_reset`/`chat_end`
 additionally need what an unscoped agent needs (maintainer), since the chat
 starts any agent and lands. `chat_delete` is `land` (maintainer). The chat
@@ -3248,7 +3253,14 @@ their temp dir when the test ends.
   `task_updated` (`patch.status`) / `task_notification` (`status`) ending one.
   Running ones are in the chat status (`background_tasks`: `id`,
   `description`, `task_type`, `command` (the shell command, when the
-  stream showed the call that started it), `started_at`). A backgrounded
+  stream showed the call that started it), `started_at`, `tool_use_id`
+  (the call that started it), `stopping` (the owner asked to stop it)).
+  Foreground tasks (`task_started` without `is_backgrounded`: a Bash call
+  in its first 30 s, a subagent) are `foreground_tasks`, same shape; one
+  leaves when its call's result comes, moves to `background_tasks` when it
+  goes to the background (a `task_updated` patch, or the result saying so),
+  and the list empties when the turn ends. While any task runs the status
+  has `host_now`, so apps count elapsed time on the chat's clock. A backgrounded
   command ending (its `task_notification`) is a `task_end` transcript entry
   (`task_id`, `tool_use_id`, `command`, `status`: `completed`, `failed`,
   `killed` or `stopped`, `exit_code` when Claude Code says, `text`: its
@@ -3275,6 +3287,41 @@ their temp dir when the test ends.
   command still running after 30 s to the background, without stopping it.
   Both prompts tell the chat to background waits itself and read the output
   file to check on them.
+- **Stopping one command** (L136 part 2b, #247; decision 22). The apps
+  show what the chat runs, one row per command by the composer: the running
+  turn's tool calls that have no result yet (from the transcript, so a long
+  call of any tool shows) and the background tasks, each with its elapsed
+  time, and on a background task, Stop. `chat_task_stop {id}` (`pons chat
+  task stop`, `pons_chat_task_stop`) stops one background task, by its task
+  id or its call's `tool_use_id`, without stopping the turn. Claude Code
+  does the stopping: Pons writes its `stop_task` control request
+  (`{"subtype": "stop_task", "task_id"}`, request id
+  `pons-task-stop-<id>-<ms>`) to the live process's FIFO, and Claude Code
+  ends the command, reports `task_updated` (`killed`) then
+  `task_notification` (`stopped`), and answers `success`; a turn that runs
+  carries on and is told at its next step; an idle process stays idle.
+  Pons never looks for or signals the command's processes itself (an
+  earlier version did, as a fallback; matching processes to tasks could not
+  be made safe, so it was dropped). Claude Code answers `success` even for
+  an id it doesn't know, so Pons checks the id against the tasks it saw
+  start: an unknown or finished id is refused, and so is a task in the
+  turn's foreground (a Bash call moves to the background after 30 s, and
+  stopping the turn stops a shorter one; its row shows without Stop). If the
+  request can't be written, `chat_task_stop` fails and nothing is recorded.
+  Otherwise the stop is recorded on the live process (`stopping`, and the
+  task's `stopping` in the status, so the row reads "Stopping…" until the
+  task's end comes); a notice says who stopped what ("aron stopped the
+  background command: …"); the task's `task_end` gets `status: stopped` (if
+  it said otherwise) and " (stopped by human:…)" on its text, so failure
+  alerts (#244) don't count it; and the chat is told with the next message
+  (its context) not to run it again. Asking again while it's stopping sends
+  nothing (`already: true`). If Claude Code answers with an error, or the
+  task still runs 20 s later, the stop is given up with a notice ("Couldn't
+  stop …: …. It's still running.") and the row offers Stop again. Only a
+  person may: `chat_task_stop` refuses `agent:` actors, `pons chat task
+  stop` refuses inside runs, `pons_chat_task_stop` is in `OWNER_ONLY`, and
+  remotely it is the `shell` action (owner). The chat stops its own tasks
+  with Claude Code's TaskStop.
 - **Turns Claude Code starts by itself** (L136 part 2b, the part failure
   alerts need). A background command that ends while the process is idle
   makes Claude Code start a turn on its own. When an `assistant` line
@@ -6906,4 +6953,5 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-10 | Paths that differ only by case on a case-insensitive file system (L132) are **frozen**: computed from trunk's tracked paths alone (names equal after Unicode full case folding, and everything under them), never changed by a snapshot or a landing, with edits on disk under them reported by `lane new`/`pons status` and refused at landing unless the owner passes `--drop-frozen-edits`. This replaced inferring which changes inside a colliding group were real (keeping a "deleted" path when its twin held its place on disk, proven by device and inode, and remapping added paths to tracked spellings): four review rounds each found a finer case where the inference silently lost or kept a change (a rename inside a colliding folder, `I` beside dotless `ı`, a file turned into a folder under a colliding parent). Freezing can't lose a change silently, since whatever it doesn't record it reports and landing refuses. The cost: colliding paths can only be edited on a case-sensitive file system, and names folding equates but a file system keeps apart (`I`/`ı` on APFS) are frozen too. |
 | 2026-12-10 | Decision provenance (L138): every close of a decision records its client (`closed_via`), and answering and dismissing need a named person and a person's client, with no default to the local user. ponsd derives what it can rather than trusting the claim: the remote token (phone, peer or other, with device and id) over `/v1/rpc`, and the socket peer's pid and program from the OS locally, where the client's name for itself is otherwise only its word. Chosen over a per-client secret for the desktop, which a same-user process could read anyway (L130); the OS-reported program adds an audit observation when available, but does not authenticate a human action or distinguish a person using the CLI from an agent using it. The in-run refusal moved into `pons-api`'s `dispatch`/`run_local` so every pons-api client gets it. |
 | 2026-12-10 | Long Bash commands in the chats (#247, L136 part 2a): a probe against Claude Code 2.1.337 in live stream-json mode showed background Bash works (the turn goes on, and a finished command wakes an idle process with a turn of its own), a PreToolUse hook's `updatedInput` can set `run_in_background` without bypassing permissions, and `CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS` moves a long foreground command to the background instead of stopping it. So the chats get both: the hook (`pons chat hook bash`, pure matching on the command, no external script) for obvious waits up front, and the 30 s auto-background net for the rest, rather than a hard cap (`BASH_MAX_TIMEOUT_MS`) that would kill builds. Lane agents keep Claude Code's defaults for now. |
+| 2026-12-10 | Stopping one of a chat's commands (L136 part 2b, #247): the owner sees what the chat runs (background tasks and the running turn's open tool calls, with elapsed time) by the composer and stops one without stopping the turn. Decision 22: Claude Code does the stopping, through its `stop_task` control request on the live process's input, and Pons never finds or signals the command's processes. A first version fell back to signalling the task's process group when Claude Code didn't act; two reviews showed a process can't be tied to a task safely from outside (command-line matching can pick another task's shell, and cleanup owed after TERM was lost when the process record went), so it was dropped. A probe against Claude Code 2.1.337 showed `stop_task` works idle and mid-turn (the turn carries on; an idle process isn't woken) but answers success for unknown ids, so Pons checks ids itself and shows "Stopping…" until the task's end arrives, giving the stop up with a notice if Claude Code refuses or the task still runs after 20 s. Only background tasks get Stop: foreground Bash calls move to the background after 30 s. Owner-only like `!` commands (remote `shell`); the stop is recorded as a notice, the task's end says `stopped` so failure alerts skip it, and the chat is told not to rerun it. The header's "Background tasks · Stop" row became these rows; stopping all of them (`chat_stop --background`) stays, shown when two or more run (or when the client may not stop one: a write token that isn't the owner's). |
 | 2026-12-10 | Failure alerts (#244): one detector over `ChatEntry` transcripts serves both sources, because the main chat's live turn and a lane agent's chat are written by the same stream-json parser. The main chat is read from the `chat` `entry` events `ponsd` already sees. Agents are read by `ponsd` bringing their chat up to date on each notification poll, since nothing else reads an agent's chat while it runs. False positives were the main worry, so failure text counts only in shell output, only as a capitalized `FAILED` or a few rollback and deploy phrases, and never from commands that read or search. Pons's own tools and `<tool_use_error>` hiccups don't count. The rate limit is per receiving watcher with trailing alerts, so a chat that keeps failing is heard from without flooding, and a watcher of many projects or lanes isn't flooded either (a per-source limit gave every new lane a fresh allowance). A background command's failure arrives as a `task_notification`, often after its turn, so the parser records a backgrounded task's end as a `task_end` entry that counts in or out of a turn, and a turn Claude Code starts by itself is recorded as a turn (L136 part 2b). Risky patterns bypass it; generic words such as `service` or `release` are left out because every match bypasses the limit. Settings belong to the watcher and store only the difference from the defaults, so new default patterns reach everyone. The limiter lives in memory: a `ponsd` restart costs at most one extra alert per watcher. |

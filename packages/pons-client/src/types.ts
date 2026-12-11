@@ -378,6 +378,16 @@ export interface ChatBackgroundTask {
   command?: string;
   /** Unix milliseconds. */
   started_at: number;
+  /** The tool call that started it (L136 part 2b): matches the transcript's `tool_call`. */
+  tool_use_id?: string;
+  /** The owner asked to stop it and it hasn't ended yet. */
+  stopping?: boolean;
+}
+/** What `chatTaskStop` stopped (L136 part 2b). */
+export interface ChatTaskStopped {
+  task: ChatBackgroundTask;
+  /** A stop was already asked for; nothing new was done. */
+  already: boolean;
 }
 /** The general chat's reserved id (L112): a main chat not tied to a repo
  * (its workspace is ~/.pons/general on the host). Pass it wherever the chat
@@ -498,6 +508,10 @@ export interface ChatStatus {
   live?: boolean;
   /** The live process's running background tasks (#163). */
   background_tasks?: ChatBackgroundTask[];
+  /** What the running turn runs in the foreground (L136 part 2b), each with its call's `tool_use_id`. */
+  foreground_tasks?: ChatBackgroundTask[];
+  /** The host's time when it answered (with approvals and running tasks). */
+  host_now?: number;
   approvals?: ChatApproval[];
   /** Session number (#69). */
   session?: number;

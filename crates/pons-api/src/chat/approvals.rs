@@ -875,6 +875,8 @@ pub const OWNER_ONLY: &[&str] = &[
     // `!` commands are the person's own (#147).
     "pons_chat_run",
     "pons_chat_run_stop",
+    // So is stopping one of the chat's commands (L136 part 2b).
+    "pons_chat_task_stop",
     // Reverting trunk is the owner's decision (#166).
     "pons_trunk_revert",
     // Only a person answers or dismisses a decision (L116).
@@ -1053,6 +1055,9 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
         "pons_chat_answer" | "pons_chat_reply" => "a person answers approvals",
         "pons_chat_mode" => "the owner chooses the approval mode",
         "pons_chat_run" | "pons_chat_run_stop" => "! commands are a person's",
+        "pons_chat_task_stop" => {
+            "the owner stops the chat's commands from the app; stop your own background tasks with TaskStop"
+        }
         "pons_decision_answer" => "a person answers decisions",
         "pons_decision_dismiss" => "a person dismisses decisions",
         "pons_secret_fill" | "pons_secret_decline" | "pons_secret_delete" => {

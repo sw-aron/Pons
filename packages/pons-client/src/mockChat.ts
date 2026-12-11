@@ -51,6 +51,7 @@ type Extras = Pick<
   | "chatRun"
   | "chatRunStop"
   | "chatRunOutput"
+  | "chatTaskStop"
   | "chatMode"
   | "generalUnwatch"
   | "decisionAnswer"
@@ -288,6 +289,7 @@ export function createMockChats(ctx: Ctx): Extras {
       context_limit: 200_000,
       live: true,
       background_tasks: c.background.map((t) => ({ ...t })),
+      host_now: Date.now(),
       approvals: c.approvals.filter((a) => a.status === "pending").map((a) => ({ ...a })),
       session: c.session,
       session_turns: c.turn,
@@ -668,6 +670,18 @@ export function createMockChats(ctx: Ctx): Extras {
       await delay(120);
       endShell(repo, id, true);
       return { ...shellOf(repo, id).command };
+    },
+    async chatTaskStop(repo, id) {
+      await delay(120);
+      const c = chat(repo);
+      const task = c.background.find((t) => t.id === id || t.tool_use_id === id);
+      if (!task) throw new Error(`no background command ${id} in this chat`);
+      if (task.stopping) return { task: { ...task }, already: true };
+      task.stopping = true;
+      add(c, { kind: "notice", text: `phone stopped the background command: ${task.command ?? task.description}` });
+      // Claude Code ends it a moment later.
+      setTimeout(() => { c.background = c.background.filter((t) => t !== task); }, 1500);
+      return { task: { ...task }, already: false };
     },
     async chatRunOutput(repo, id) {
       await delay(80);

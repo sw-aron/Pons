@@ -87,7 +87,10 @@ exit code, and alerting the notification too would duplicate it.
 
 The detector counts a `task_end` with `status: failed` (or a non-zero exit
 code) whether or not a turn is running. `killed` and `stopped` mean someone
-stopped it (the owner's `chat_stop --background`, a close), not a failure.
+stopped it (the owner's `chat_stop --background` or `chat_task_stop`, a
+close), not a failure. A task the owner stopped with `chat_task_stop` has
+its `task_end` set to `stopped` whatever Claude Code said (SPEC › Live
+turns › Stopping one command).
 
 Turns Claude Code starts by itself (L136 part 2b) are recorded now too:
 when an `assistant` line arrives with no turn running and no batch taken

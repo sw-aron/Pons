@@ -554,6 +554,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         background: bool,
     },
+    /// Stop one of the chat's background commands (L136 part 2b, #247), by
+    /// Claude Code's task id or the `tool_use` id of the call that started
+    /// it: Claude Code is asked to stop it (`stop_task`, decision 22). The
+    /// turn keeps going. Only a person may (`by`, default the local user);
+    /// refused for agent actors.
+    ChatTaskStop {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
     /// Take back a queued main-chat message (#183) before any turn takes it
     /// in: it leaves the queue and a `message_unsent` entry hides it. Refused
     /// for a message the running turn already has. `by` is who unsends it
@@ -898,6 +908,7 @@ impl Request {
                 | Request::ChatOpen { .. }
                 | Request::ChatStatus
                 | Request::ChatStop { .. }
+                | Request::ChatTaskStop { .. }
                 | Request::ChatUnsend { .. }
                 | Request::ChatAttachment { .. }
                 | Request::ChatReset
@@ -1089,6 +1100,12 @@ pub fn execute_chat(
             // old runner went away).
             let _ = ensure_runner(root);
             json(&status)
+        }
+        Request::ChatTaskStop { id, by } => {
+            let stopped = chat::tasks::stop(root, &id, by.as_deref())?;
+            // The runner sees the task end (or gives the stop up).
+            let _ = ensure_runner(root);
+            json(&stopped)
         }
         Request::ChatUnsend { id, by } => json(&chat::unsend(root, id, by.as_deref())?),
         Request::ChatAttachment {
@@ -1529,7 +1546,11 @@ impl Request {
             // Cancelling stops that from happening: the same.
             Request::ExitQueue { .. } | Request::ExitCancel => Action::Land,
             // `!` commands run anything as the host's user (#147).
-            Request::ChatRun { .. } | Request::ChatRunStop { .. } => Action::Shell,
+            // So is stopping one of the chat's commands: the owner's, like
+            // `!` commands (L136 part 2b).
+            Request::ChatRun { .. } | Request::ChatRunStop { .. } | Request::ChatTaskStop { .. } => {
+                Action::Shell
+            }
             // Secret requests (L120): filling one in, declining and deleting
             // are the owner's (`secrets`). Asking comes only from runs on the
             // host (ponsd refuses it over remote); it's a chat write.
@@ -1733,6 +1754,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatOpen { .. }
         | Request::ChatStatus
         | Request::ChatStop { .. }
+        | Request::ChatTaskStop { .. }
         | Request::ChatUnsend { .. }
         | Request::ChatAttachment { .. }
         | Request::ChatReset

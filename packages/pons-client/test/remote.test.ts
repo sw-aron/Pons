@@ -94,6 +94,8 @@ test("! commands are chat requests with an optional lane", async () => {
   assert.deepEqual(JSON.parse(String(calls[1].init.body)).params, { id: 9, lane: "fix-auth" });
   await c.chatRunOutput("/r", 9);
   assert.equal(JSON.parse(String(calls[2].init.body)).method, "chat_run_output");
+  await c.chatTaskStop("/r", "bgtask1");
+  assert.deepEqual(JSON.parse(String(calls[3].init.body)), { id: 4, repo: "/r", method: "chat_task_stop", params: { id: "bgtask1", by: "human:phone" } });
 });
 
 test("whoami reads the plain reply; errors carry the status", async () => {

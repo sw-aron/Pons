@@ -24,6 +24,7 @@ import { ApprovalCard, QuestionCard, type AnswerEntry } from "./ApprovalCards";
 import { useWaiting } from "../waiting";
 import { WaitingList } from "./WaitingList";
 import { SecretRequestCard, type SecretActions } from "./SecretCards";
+import { RunningRows } from "./RunningRows";
 
 const HISTORY = 200;
 const WAIT_MS = 25000;
@@ -57,6 +58,10 @@ export interface ChatSource<S extends ChatStatus = ChatStatus> {
   attachment?: (message: number, index: number) => Promise<ChatAttachmentData>;
   /** Answer the chat's secret requests (L120): fill in, decline, delete. */
   secrets?: SecretActions;
+  /** Stop one of the chat's running commands (L136 part 2b; the main chat only). */
+  taskStop?: (id: string) => Promise<unknown>;
+  /** Stop all its background tasks (asks first; the main chat only). */
+  stopAllTasks?: () => Promise<unknown>;
 }
 
 export interface ChatPanelProps<S extends ChatStatus> {
@@ -276,6 +281,10 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           <ErrorBox error={error ?? (connError && !away ? `Can't reach the chat: ${connError}` : null)} />
           <AwayLine machine={machine} tail="Your draft stays here." />
           {away && whileAway}
+          {!away && (
+            <RunningRows status={status} entries={entries} setError={setError}
+              onStop={locked ? undefined : source.taskStop} onStopAll={locked ? undefined : source.stopAllTasks} />
+          )}
           {locked ? (
             <div className="chat-notice">{locked}</div>
           ) : (

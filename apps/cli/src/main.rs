@@ -1709,6 +1709,17 @@ struct ChatArgs {
 }
 
 #[derive(Subcommand)]
+enum ChatTaskCommand {
+    /// Stop one background command, by its task id (`pons chat status`) or
+    /// the id of the tool call that started it. Claude Code stops it and the
+    /// turn keeps going. Only you can: refused inside the chat and agents.
+    Stop {
+        /// The task id (or tool call id).
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum DecisionCommand {
     /// Answer it: the answer goes to the chat as your message. Only you can:
     /// refused inside the chat and agents.
@@ -1991,6 +2002,10 @@ enum ChatCommand {
     /// Answer a decision, dismiss it, or (for the chat) record one.
     #[command(subcommand)]
     Decision(DecisionCommand),
+    /// The chat's running commands (background tasks, the turn's foreground
+    /// call; listed by `pons chat status`).
+    #[command(subcommand)]
+    Task(ChatTaskCommand),
     /// Run queued turns until the queue is empty (started in the background
     /// by `pons chat send` when ponsd isn't running).
     #[command(hide = true)]
@@ -8320,6 +8335,26 @@ risky commands always ({}).",
             })
         }
         ChatCommand::Decision(command) => decision(command, cwd, out).await,
+        ChatCommand::Task(ChatTaskCommand::Stop { id }) => {
+            pons_api::chat::approvals::refuse_owner_only_in_runs("stopping the chat's commands")
+                .map_err(|e| anyhow!(e))?;
+            // An agent's shell ($PONS_ACTOR) is refused: it's a person's.
+            let by = std::env::var("PONS_ACTOR")
+                .ok()
+                .filter(|a| !a.trim().is_empty())
+                .map(Ok)
+                .unwrap_or_else(|| actor_or_user(None))?;
+            let stopped: pons_api::chat::tasks::StoppedTask =
+                call(cwd, Request::ChatTaskStop { id, by: Some(by) }).await?;
+            out.print(&stopped, || {
+                let what = pons_api::chat::tasks::label(&stopped.task);
+                if stopped.already {
+                    format!("Already stopping {}: {what}", stopped.task.id)
+                } else {
+                    format!("Stopping {}: {what}", stopped.task.id)
+                }
+            })
+        }
         ChatCommand::Hook(ChatHookCommand::Bash) => {
             pons_api::chat::bash_hook::run_stdio();
             Ok(())
@@ -8794,24 +8829,47 @@ async fn chat_run(
     }
 }
 
-/// `pons chat status` lines for the chat's running background tasks.
+/// `pons chat status` lines for the chat's running commands: background
+/// tasks, each with its id for `pons chat task stop`, and the turn's
+/// foreground ones.
 fn background_lines(status: &pons_api::ChatStatus) -> String {
-    if status.background_tasks.is_empty() {
-        return String::new();
+    let mut out = String::new();
+    let now = status.host_now.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64)
+    });
+    let line = |t: &pons_api::chat::live::BackgroundTask| {
+        let what = pons_api::chat::tasks::short_label(t, 100);
+        let secs = ((now - t.started_at) / 1000).max(0);
+        let state = if t.stopping { "stopping" } else { "running" };
+        format!("\n    {} {what} ({state}, {})", t.id, short_duration(secs))
+    };
+    if !status.background_tasks.is_empty() {
+        out.push_str(&format!(
+            "\n  background ({}; stop one with `pons chat task stop <id>`, all with `pons chat stop --background`):",
+            status.background_tasks.len()
+        ));
+        for t in &status.background_tasks {
+            out.push_str(&line(t));
+        }
     }
-    let mut out = format!(
-        "\n  background ({}, stop with `pons chat stop --background`):",
-        status.background_tasks.len()
-    );
-    for t in &status.background_tasks {
-        let what = if t.description.trim().is_empty() {
-            t.id.as_str()
-        } else {
-            t.description.trim()
-        };
-        out.push_str(&format!("\n    {what} (running)"));
+    if !status.foreground_tasks.is_empty() {
+        out.push_str("\n  running now (in the turn; stop the turn with `pons chat stop`):");
+        for t in &status.foreground_tasks {
+            out.push_str(&line(t));
+        }
     }
     out
+}
+
+/// "45s", "3m 05s", "1h 02m".
+fn short_duration(secs: i64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m {:02}s", s / 60, s % 60),
+        s => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+    }
 }
 
 /// "42k of 200k tokens (21%)".
@@ -9396,6 +9454,7 @@ mod tests {
             ("chat decision mark", "pons_decision_mark"),
             ("chat decision answer", "pons_decision_answer"),
             ("chat decision dismiss", "pons_decision_dismiss"),
+            ("chat task stop", "pons_chat_task_stop"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
             // Internal: the chat's PreToolUse hook for Bash (#247).

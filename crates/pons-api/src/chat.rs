@@ -68,6 +68,7 @@ pub mod general;
 pub mod live;
 pub mod secrets;
 pub mod shell;
+pub mod tasks;
 pub mod waiting;
 
 /// The orchestrator system prompt, appended to Claude Code's own.
@@ -541,11 +542,19 @@ pub struct ChatStatus {
     /// `stop` with `background` stops them on purpose.
     #[serde(default)]
     pub background_tasks: Vec<live::BackgroundTask>,
+    /// Tasks running in the foreground of the current turn (L136 part 2b): a
+    /// Bash call in its first 30 s (after that it moves to the background), a
+    /// subagent. Each has its call's `tool_use_id`, to match the transcript's
+    /// open `tool_call`. `chat_task_stop` stops one of these or a background
+    /// task.
+    #[serde(default)]
+    pub foreground_tasks: Vec<live::BackgroundTask>,
     /// Approvals waiting for a person's answer.
     #[serde(default)]
     pub approvals: Vec<approvals::Approval>,
-    /// This machine's time (unix milliseconds), with `approvals`: they expire
-    /// by it, and whoever shows them may have another (L117).
+    /// This machine's time (unix milliseconds), with `approvals` (they expire
+    /// by it, and whoever shows them may have another, L117) and running
+    /// tasks (the apps tick their elapsed time by it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_now: Option<i64>,
     /// Whether the agent has run in the current session (#128): false for a
@@ -878,6 +887,23 @@ fn update<T>(
 
 fn status_of(state: &ChatState) -> ChatStatus {
     let approvals = approvals::pending(state);
+    // Running tasks, marked when the owner asked to stop them.
+    let tasks = |pick: fn(&live::LiveProcess) -> &Vec<live::BackgroundTask>| {
+        let Some(p) = state.live.as_ref().filter(|p| p.closing.is_none()) else {
+            return Vec::new();
+        };
+        pick(p)
+            .iter()
+            .map(|t| live::BackgroundTask {
+                stopping: p.stopping.iter().any(|s| s.id == t.id),
+                ..t.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let background_tasks = tasks(|p| &p.tasks);
+    let foreground_tasks = tasks(|p| &p.foreground);
+    let tick =
+        !approvals.is_empty() || !background_tasks.is_empty() || !foreground_tasks.is_empty();
     ChatStatus {
         repo: state.repo.clone(),
         running: state.running.is_some(),
@@ -898,13 +924,9 @@ fn status_of(state: &ChatState) -> ChatStatus {
         context_tokens: state.context_tokens,
         context_limit: context_limit(state),
         live: state.live.is_some(),
-        background_tasks: state
-            .live
-            .as_ref()
-            .filter(|p| p.closing.is_none())
-            .map(|p| p.tasks.clone())
-            .unwrap_or_default(),
-        host_now: (!approvals.is_empty()).then(now_ms),
+        background_tasks,
+        foreground_tasks,
+        host_now: tick.then(now_ms),
         approvals,
         agent_started: state.session_started || state.running.is_some(),
         exit: crate::exit::status(Path::new(&state.repo)),
@@ -2820,6 +2842,16 @@ impl StreamParser {
             .get(id)
             .map(|t| t.command.clone())
             .filter(|c| !c.is_empty())
+    }
+
+    /// The `tool_use` id that started task `id`, when known.
+    pub(crate) fn task_tool_use(&self, id: &str) -> Option<String> {
+        self.tasks.get(id).and_then(|t| t.tool_use_id.clone())
+    }
+
+    /// Whether task `id` went to the background.
+    pub(crate) fn task_backgrounded(&self, id: &str) -> bool {
+        self.tasks.get(id).is_some_and(|t| t.backgrounded)
     }
 
     /// Track a `system` task event; a backgrounded task ending comes back

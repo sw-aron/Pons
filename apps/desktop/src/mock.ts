@@ -1544,7 +1544,7 @@ const chatMock = {
   /** The live process's background tasks (#163). */
   background: [
     { id: "b1", description: "Start Metro from the main checkout", task_type: "local_bash", started_at: Date.now() - 6 * 60_000 },
-  ],
+  ] as { id: string; description: string; task_type: string; started_at: number; stopping?: boolean }[],
   queue: [] as { id: number; text: string; from: string; source: string; at: number; attachments?: { name: string; mime: string; path: string; size: number }[] }[],
   running: null as null | { turn: number; started_at: number; timer: number | null },
   turns: 0,
@@ -1582,6 +1582,7 @@ function chatStatusMock(repo: string) {
     context_tokens: chatMock.turns ? 38_000 + chatMock.turns * 3000 : null,
     context_limit: 200_000,
     background_tasks: chatMock.background.map((t) => ({ ...t })),
+    host_now: Date.now(),
     agent_started: chatMock.turns > 0 || !!chatMock.running,
     exit: exitMock[REPO] ?? null,
     shells: [...shellMock.keys()].filter((id) => !shellMock.get(id)!.done).map(shellCommandMock),
@@ -1857,6 +1858,16 @@ async function mockChat(method: string, p: Record<string, unknown>, repo: string
       const [message] = chatMock.queue.splice(i, 1);
       chatPush({ kind: "message_unsent", id, by: "human:you" });
       return { id, message, status: chatStatusMock(repo) };
+    }
+    case "chat_task_stop": {
+      const task = chatMock.background.find((t) => t.id === p.id);
+      if (!task) throw `no background command ${p.id} in this chat`;
+      if (task.stopping) return { task, already: true };
+      task.stopping = true;
+      chatPush({ kind: "notice", text: `you stopped the background command: ${task.description}` });
+      // Claude Code ends it a moment later.
+      setTimeout(() => { chatMock.background = chatMock.background.filter((t) => t !== task); }, 1500);
+      return { task, already: false };
     }
     case "chat_stop": {
       const r = chatMock.running;

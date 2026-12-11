@@ -187,6 +187,7 @@ fn agent_workflow_over_mcp() {
             "pons_chat_show",
             "pons_chat_status",
             "pons_chat_stop",
+            "pons_chat_task_stop",
             "pons_chat_unsend",
             "pons_checkpoints",
             "pons_cli_install",

@@ -1156,6 +1156,7 @@ impl Remote {
             | Request::ChatDecisionWithdraw { by, .. }
             | Request::ChatDecisionMark { by, .. }
             | Request::ChatUnsend { by, .. }
+            | Request::ChatTaskStop { by, .. }
             // Secret requests (L120): filling in, declining and deleting are
             // a person's (`secrets`, checked above), so a peer's General is
             // refused by `chat::secrets` with nothing stored. Asking is

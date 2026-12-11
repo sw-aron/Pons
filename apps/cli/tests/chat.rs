@@ -1688,6 +1688,150 @@ fn a_finished_background_task_leaves_the_status_and_a_quiet_idle_exit() {
     );
 }
 
+/// L136 part 2b: the owner stops one background task without stopping the
+/// turn or the process. Claude Code (the fake) stops it and reports it
+/// killed; the transcript says who stopped it, and the chat hears it with
+/// the next message. Agents can't, through the CLI or MCP.
+#[test]
+fn the_owner_stops_one_background_task_and_the_chat_carries_on() {
+    let env = Env::new();
+    env.ok(&["chat", "send", "start BGTASK", "--wait"]);
+    assert!(bgtask_running(&env));
+    let text = env.ok(&["chat", "status"]);
+    assert!(text.contains("bgtask1 Start Metro"), "{text}");
+    assert!(text.contains("pons chat task stop <id>"), "{text}");
+
+    // Not an agent, nor the chat's or an agent's MCP server.
+    let out = env
+        .command()
+        .args(["chat", "task", "stop", "bgtask1"])
+        .env("PONS_ACTOR", "agent:claude@x")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let root_text = env.root.to_string_lossy().into_owned();
+    let out = env
+        .command()
+        .args(["chat", "task", "stop", "bgtask1"])
+        .env("PONS_CHAT", &root_text)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("owner's"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for vars in [
+        vec![("PONS_CHAT", root_text.as_str())],
+        vec![
+            ("PONS_LANE", "some-lane"),
+            ("PONS_AGENT_REPO", root_text.as_str()),
+        ],
+    ] {
+        let (mut child, mut mcp) = start_mcp(&env, &vars);
+        let (is_error, text) = mcp.call_tool("pons_chat_task_stop", json!({ "id": "bgtask1" }));
+        assert!(is_error, "{text}");
+        child.kill().unwrap();
+    }
+    assert!(bgtask_running(&env), "nothing stopped it yet");
+    let err = env.run(&["chat", "task", "stop", "nope"]);
+    assert!(
+        String::from_utf8_lossy(&err.stderr).contains("running: bgtask1"),
+        "{}",
+        String::from_utf8_lossy(&err.stderr)
+    );
+
+    let stopped = env.json(&["chat", "task", "stop", "bgtask1"]);
+    assert_eq!(stopped["task"]["id"], "bgtask1", "{stopped}");
+    assert_eq!(stopped["already"], false);
+    let status = env.wait_until("the task to end", |s| s["background_tasks"] == json!([]));
+    assert_eq!(status["live"], true, "the process stays up");
+    for _ in 0..50 {
+        if !bgtask_running(&env) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!bgtask_running(&env));
+    let stdin = std::fs::read_to_string(env.out.join("stdin-0.jsonl")).unwrap();
+    assert!(
+        stdin.contains(r#""request":{"subtype":"stop_task","task_id":"bgtask1"}"#),
+        "{stdin}"
+    );
+    let entries = env.entries();
+    let notices = notices(&env);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n
+                .ends_with(" stopped the background command: Start Metro from the main checkout")),
+        "{notices:?}"
+    );
+    let end = entries
+        .iter()
+        .find(|e| e["kind"] == "task_end")
+        .expect("the task's end");
+    assert_eq!(end["status"], "stopped");
+    assert!(
+        end["text"].as_str().unwrap().contains("(stopped by human:"),
+        "{end}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["kind"] == "turn_end" && e["stopped"] == true),
+        "no turn was stopped"
+    );
+    // The chat hears it with the next message, once.
+    env.ok(&["chat", "send", "what now?", "--wait"]);
+    let prompt = env.prompt(1);
+    assert!(
+        prompt.contains("stopped your background command") && prompt.contains("bgtask1"),
+        "{prompt}"
+    );
+    env.ok(&["chat", "send", "and now?", "--wait"]);
+    assert!(!env.prompt(2).contains("stopped your background command"));
+}
+
+/// When Claude Code refuses `stop_task`, the stop is given up with a
+/// notice saying why, and the task runs on, shown as running again (Stop,
+/// not Stopping…). Pons signals nothing itself (decision 22).
+#[test]
+fn a_refused_task_stop_is_given_up_and_says_so() {
+    let env = Env::new();
+    env.ok(&["chat", "send", "start BGTASK", "--wait"]);
+    std::fs::write(env.out.join("refuse-stop"), "").unwrap();
+    env.ok(&["chat", "task", "stop", "bgtask1"]);
+    for _ in 0..100 {
+        if notices(&env).iter().any(|n| n.starts_with("Couldn't stop")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let notices = notices(&env);
+    let refused = notices
+        .iter()
+        .find(|n| n.starts_with("Couldn't stop"))
+        .unwrap_or_else(|| panic!("{notices:?}"));
+    assert!(
+        refused.contains("stop_task is not supported in this context"),
+        "{refused}"
+    );
+    let status = env.json(&["chat", "status"]);
+    let tasks = status["background_tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{status}");
+    assert_eq!(tasks[0]["id"], "bgtask1");
+    assert!(tasks[0].get("stopping").is_none(), "{status}");
+    assert!(bgtask_running(&env), "nothing else stopped it");
+    let stdin = std::fs::read_to_string(env.out.join("stdin-0.jsonl")).unwrap();
+    assert_eq!(
+        stdin.matches(r#""subtype":"stop_task""#).count(),
+        1,
+        "{stdin}"
+    );
+}
+
 #[test]
 fn stop_background_stops_the_tasks_with_its_own_notice() {
     let env = Env::new();

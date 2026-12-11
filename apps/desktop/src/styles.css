@@ -1053,3 +1053,15 @@ button.attachment-chip:hover { color: var(--text); border-color: var(--text-3, v
 .storage-lanes td { vertical-align: middle; }
 .storage-actions { white-space: nowrap; text-align: right; }
 .storage-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; border-top: 1px solid var(--border); }
+
+/* What the chat is running, by the composer (#247, L136 part 2b). */
+.chat-running { display: flex; flex-direction: column; gap: 2px; margin: 0 0 6px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.chat-running-row { display: flex; align-items: center; gap: 8px; min-width: 0; height: 24px; }
+.chat-running-row.end { justify-content: flex-end; }
+.chat-running-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--acc); animation: chat-running-pulse 1.6s ease-in-out infinite; }
+.chat-running-dot.stopping { background: var(--text-3); animation: none; }
+@keyframes chat-running-pulse { 50% { opacity: 0.35; } }
+.chat-running-where { flex: none; width: 72px; }
+.chat-running-text { min-width: 0; font-size: 12px; }
+.chat-running-time { flex: none; font-variant-numeric: tabular-nums; min-width: 52px; text-align: right; }
+.chat-running-nostop { flex: none; width: 30px; }

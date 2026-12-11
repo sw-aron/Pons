@@ -1291,6 +1291,10 @@ export interface ChatBackgroundTask {
   command?: string;
   /** Unix milliseconds. */
   started_at: number;
+  /** The tool call that started it (L136 part 2b): matches the transcript's `tool_call`. */
+  tool_use_id?: string;
+  /** The owner asked to stop it and it hasn't ended yet. */
+  stopping?: boolean;
 }
 /** The general chat's reserved id (L112): a main chat not tied to a repo,
  * working in ~/.pons/general. Sent wherever a repo path goes. */
@@ -1408,6 +1412,8 @@ export interface ChatStatus {
   live?: boolean;
   /** The live process's running background tasks (#163). */
   background_tasks?: ChatBackgroundTask[];
+  /** What the running turn runs in the foreground (L136 part 2b), each with its call's `tool_use_id`. */
+  foreground_tasks?: ChatBackgroundTask[];
   /** Approvals waiting for a person. */
   approvals?: ChatApproval[];
   /** As ProjectWaiting's. */
@@ -2173,6 +2179,10 @@ export const api = {
     request<ShellCommand>(repo, "chat_run_stop", { id, ...(lane ? { lane } : {}) }),
   chatRunOutput: (repo: string, id: number, lane: string | null = null) =>
     request<ShellOutput>(repo, "chat_run_output", { id, ...(lane ? { lane } : {}) }),
+  /** Stop one of the chat's background commands (L136 part 2b) by task id (or its call's id): Claude Code is asked
+   * to stop it, and it shows `stopping` until it ends. The turn keeps going. Only on the person's click. */
+  chatTaskStop: (repo: string, id: string) =>
+    request<{ task: ChatBackgroundTask; already: boolean }>(repo, "chat_task_stop", { id }),
   /** Open the person's terminal app in `dir` with `command` typed and run (desktop only). */
   openInTerminal: (repo: string, dir: string, command: string, app: TerminalApp) =>
     callHere<void>(repo, "open_in_terminal", { dir, command, app }),

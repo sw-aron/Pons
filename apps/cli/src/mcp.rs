@@ -263,6 +263,16 @@ pub struct ChatEventsArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatTaskStopArgs {
+    /// The task's id (pons_chat_status background_tasks), or the tool_use id of the call that started it.
+    pub id: String,
+    /// Who is stopping it: kind:name, a person. Defaults to $PONS_ACTOR, else the local user.
+    pub actor: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatStopArgs {
     /// true also drops queued messages (otherwise they run next).
     pub clear_queue: Option<bool>,
@@ -3938,9 +3948,10 @@ opens the general chat (status.general is true)."
     #[tool(
         description = "Whether the main chat is running a turn, what's queued, its session (number, Claude Code session, lanes it \
 created, whether it's ending), context use (context_tokens of context_limit) and cost_usd, the estimated API-equivalent cost so \
-far (not a charge on a subscription), and background_tasks: the live process's running background tasks (e.g. a dev server it \
-started; they stop when the process idles out or closes). The general chat may pass a project on another computer by its \
-reference from pons_general_status."
+far (not a charge on a subscription), background_tasks: the live process's running background tasks (e.g. a dev server it \
+started; they stop when the process idles out or closes), and foreground_tasks: what the running turn runs in the foreground \
+(each with its tool_use_id). The general chat may pass a project on another computer by its reference from \
+pons_general_status."
     )]
     async fn pons_chat_status(
         &self,
@@ -3970,6 +3981,25 @@ reference from pons_general_status."
             },
         )
         .await
+    }
+
+    #[tool(
+        description = "Stop ONE of the chat's background commands by its task id from pons_chat_status background_tasks \
+(or the tool_use id of its call), without stopping the turn: Claude Code is asked to stop it, and the task shows stopping \
+until it ends. The transcript notes who stopped it and the chat is told not to rerun it. Only for apps acting for a human; \
+refused for the main chat and agents."
+    )]
+    async fn pons_chat_task_stop(
+        &self,
+        Parameters(args): Parameters<ChatTaskStopArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        // The server's own identity wins (an agent harness sets it).
+        let by = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty())
+            .or(args.actor);
+        self.run(args.repo, Request::ChatTaskStop { id: args.id, by })
+            .await
     }
 
     #[tool(
