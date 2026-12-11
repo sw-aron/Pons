@@ -321,7 +321,7 @@ pub fn needs_password(command: &str) -> bool {
         .replace("&&", "\n")
         .replace("||", "\n");
     parts
-        .split(|c: char| matches!(c, '\n' | ';' | '|' | '&' | '(' | ')' | '{' | '}' | '`'))
+        .split(['\n', ';', '|', '&', '(', ')', '{', '}', '`'])
         .any(|part| {
             let word = part
                 .split_whitespace()

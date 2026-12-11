@@ -524,6 +524,9 @@ async fn poll_devices() {
 }
 
 async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
+    // Which process is on the other end, as the OS says (L138): recorded
+    // with the requests that say which client sent them.
+    let peer = pons_platform::local::peer_pid(&stream);
     let (read, mut write) = pons_platform::local::split(stream);
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
@@ -531,8 +534,9 @@ async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
             continue;
         }
         let reply = match serde_json::from_str::<Envelope>(&line) {
-            Ok(envelope) => {
+            Ok(mut envelope) => {
                 let id = envelope.id;
+                envelope.request.arrived_locally(peer);
                 // MCP connections' servers (L127): ponsd calls them, with
                 // their tokens, for runs on this machine; only from here.
                 // General reaching another machine (L117): the same.

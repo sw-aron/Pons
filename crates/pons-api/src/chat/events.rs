@@ -393,6 +393,7 @@ pub fn deliver(root: &Path, events: &[Notification]) -> Result<Option<ChatSent>,
             attachments: Vec::new(),
             event: Some(kinds.into_iter().collect::<Vec<_>>().join(",")),
             general_relay: false,
+            via: None,
         },
     )?;
     Ok(Some(sent))

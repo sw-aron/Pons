@@ -44,6 +44,15 @@ pub fn pid_alive(pid: u32) -> bool {
     imp::pid_alive(pid)
 }
 
+/// The program a running process was started from, as the OS reports it.
+/// `None` once it has ended, or where the OS won't say.
+pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    imp::exe_of(pid)
+}
+
 /// Ask the background command whose wrapper is `pid` to end: SIGTERM to its
 /// process group, which it may take a while over. On Windows, end it as
 /// [`kill`] does.

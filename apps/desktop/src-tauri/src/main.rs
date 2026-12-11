@@ -31,10 +31,28 @@ fn json<T: serde::Serialize>(value: T) -> Reply {
 async fn pons(repo: String, request: Value) -> Reply {
     let request: Request =
         serde_json::from_value(request).map_err(|e| format!("bad request: {e}"))?;
+    let request = from_this_app(request);
     notifications::record_request(&repo, &request);
     let reply = pons_api::dispatch(Path::new(&repo), request.clone()).await;
     notifications::record_request(&repo, &request);
     reply
+}
+
+/// Requests that record which client sent them (a decision's answer or
+/// dismissal, L138) say it's this app, and a person's answer is the human
+/// using it: ponsd assumes neither.
+fn from_this_app(request: Request) -> Request {
+    let mut request = request.sent_by(pons_api::via::ClientKind::Desktop);
+    match &mut request {
+        Request::ChatDecisionAnswer {
+            answer: pons_api::chat::decisions::DecisionAnswer { by, .. },
+        }
+        | Request::ChatDecisionDismiss { by, .. } => {
+            by.get_or_insert_with(whoami);
+        }
+        _ => {}
+    }
+    request
 }
 
 #[tauri::command]
@@ -1233,6 +1251,37 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decision_clicks_name_the_app_and_person_without_relabeling_agents() {
+        use pons_api::chat::decisions::DecisionAnswer;
+        use pons_api::via::{ClientKind, Via};
+        for given in [None, Some("agent:main-chat".to_owned())] {
+            let expected = given.clone().unwrap_or_else(whoami);
+            for request in [
+                Request::ChatDecisionAnswer {
+                    answer: DecisionAnswer {
+                        id: 1,
+                        by: given.clone(),
+                        ..Default::default()
+                    },
+                },
+                Request::ChatDecisionDismiss {
+                    id: 1,
+                    by: given.clone(),
+                    via: None,
+                },
+            ] {
+                let (by, via) = match from_this_app(request) {
+                    Request::ChatDecisionAnswer { answer } => (answer.by, answer.via),
+                    Request::ChatDecisionDismiss { by, via, .. } => (by, via),
+                    _ => unreachable!(),
+                };
+                assert_eq!(by.as_deref(), Some(expected.as_str()));
+                assert_eq!(via, Some(Via::said(ClientKind::Desktop)));
+            }
+        }
+    }
 
     #[test]
     fn add_for_me_runs_only_known_commands() {

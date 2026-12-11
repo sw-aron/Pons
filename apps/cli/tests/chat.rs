@@ -2541,6 +2541,8 @@ fn decisions_wait_for_a_person() {
     // A person's answer runs as their message, once.
     let sent = env.json(&["chat", "decision", "answer", "1", "2"]);
     assert_eq!(sent["decision"]["answer"], "No");
+    assert_eq!(sent["decision"]["closed_via"]["client"], "cli");
+    assert!(sent["decision"]["closed_via"]["pid"].is_u64());
     let again = env.run(&["chat", "decision", "answer", "1", "Yes"]);
     assert!(String::from_utf8_lossy(&again.stderr).contains("already answered: No"));
     env.wait_until("the answer's turn", |s| {
@@ -2551,6 +2553,7 @@ fn decisions_wait_for_a_person() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(said[0]["seq"], sent["id"]);
     assert_eq!(said[0]["text"], "Decision 1: Pay for X?\nMy answer: No");
+    assert_eq!(said[0]["via"], sent["decision"]["closed_via"]);
     assert!(said[0]["from"].as_str().unwrap().starts_with("human:"));
     assert!(env.prompt(0).contains("My answer: No"), "{}", env.prompt(0));
 

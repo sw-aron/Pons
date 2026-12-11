@@ -47,6 +47,29 @@ pub fn pid_alive(pid: u32) -> bool {
         .unwrap_or(true)
 }
 
+pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    // SAFETY: opening a process by pid; the handle is owned below.
+    let process = own(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }).ok()?;
+    let mut buf = vec![0u16; 32_768];
+    let mut len = buf.len() as u32;
+    // SAFETY: a live handle and a buffer of the size given.
+    check(unsafe {
+        QueryFullProcessImageNameW(
+            raw(&process),
+            PROCESS_NAME_WIN32,
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    })
+    .ok()?;
+    buf.truncate(len as usize);
+    Some(std::ffi::OsString::from_wide(&buf).into())
+}
+
 /// A background tree's job. `Global\`, so it can be stopped from another of
 /// the user's sessions (say, over SSH).
 fn job_name(pid: u32) -> Vec<u16> {

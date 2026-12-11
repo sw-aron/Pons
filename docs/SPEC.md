@@ -3473,8 +3473,8 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
 - **What's stored.** In the chat's `chat.json` (`decisions`), so they outlive
   sessions: `{id, question, context?, options: [{label, description?}] (2-4),
   recommended?, reason?, state (open, answered, dismissed, withdrawn),
-  answer?, message?, note?, asked_by?, closed_by?, after, created_at,
-  closed_at?}`. `id` counts up per chat; `message` is the `seq` of the
+  answer?, message?, note?, asked_by?, closed_by?, closed_via?, after,
+  created_at, closed_at?}`. `id` counts up per chat; `message` is the `seq` of the
   person's message with the answer, `after` the chat's last `seq` when it was
   recorded. At most 30 open; the 50 latest closed are kept. The question,
   labels and reasons are cut to one line (so they can't pose as more of the
@@ -3482,10 +3482,11 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   question that's already open is refused.
 - **Requests.** `chat_decisions {all?}` → `[Decision]`; `chat_decision_add
   {decisions, by?}` (all or none), `chat_decision_withdraw {ids, reason?,
-  by?}` → `[Decision]`; `chat_decision_mark {id, answer, message?, by?}`,
-  `chat_decision_dismiss {id, by?}` → `Decision`; `chat_decision_answer {id,
-  option? | text?, by?}` → `{decision, id, queued, status}`. `option` is a
-  label or its number. Each write emits a `chat` `status` event.
+  by?, via?}` → `[Decision]`; `chat_decision_mark {id, answer, message?, by?,
+  via?}`, `chat_decision_dismiss {id, by, via}` → `Decision`;
+  `chat_decision_answer {id, option? | text?, by, via}` → `{decision, id,
+  queued, status}`. `option` is a label or its number. Each write emits a
+  `chat` `status` event.
 - **Answering sends a message.** The person's answer goes to the chat as
   their ordinary message, through the normal queue (a running turn is fine):
   `Decision 3: Pay for X?` / `My answer: Yes`. It's queued in the same update
@@ -3509,6 +3510,45 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   (`repo` is ignored); lane agents may do none of it. Over remote,
   `chat_decisions` is `read` and the rest need what `chat_send` needs; the
   person is the principal, and a `by` naming an agent stays an agent.
+- **Who and from where (L138).** Answering and dismissing need `by` naming
+  a person: nothing defaults to the local user, so a local process that
+  leaves it out isn't the owner. They also need `via`, the client:
+  `{client, checked?, said?, device?, token?, pid?, program?}`
+  (`crates/pons-api/src/via.rs`), where `client` is `desktop`, `phone`,
+  `cli`, `mcp`, `remote` (another remote-access token), `peer` (another of
+  the owner's machines) or `local` (didn't say), and `local` is refused.
+  ponsd fills in what it can tell itself and doesn't take the client's word
+  for it: over `/v1/rpc` the token decides (`phone` for one made by "Pair a
+  phone", `peer` for a peer token, else `remote`; with its device name and
+  id, `checked: true`), and a claim is kept only as `said`. On the local
+  socket the client names itself (the desktop's backend says `desktop` and
+  fills in `by` as the person using it; `pons` says `cli` and the local
+  user; `pons mcp` says `mcp` and needs `actor`), and ponsd adds the
+  process on the other end as the OS reports it (`pid`, `program`: the
+  peer's credentials on macOS and Linux, the pipe's client on Windows). A
+  local claim to be `phone`, `remote` or `peer` becomes `local`. Run
+  in-process (no ponsd), the process is the client itself. Every close
+  records it as `closed_via` (mark and withdraw too, for the record),
+  an answer's transcript `user` entry carries it as `via`, and `pons chat
+  decisions --all` / `pons chat log` show it (`by human:aron via phone
+  "iPhone" (token 1a2b)`). Inside a chat or an agent (`PONS_CHAT`,
+  `PONS_LANE` or an agent `PONS_ACTOR`), `pons-api`'s `dispatch` and
+  `run_local` refuse answering and dismissing before anything is sent,
+  whatever actor the request names. This covers those entry points in the
+  CLI, `pons mcp` and the desktop backend while their run environment is
+  intact; it is a client-side guard, not daemon authentication of a person.
+  **The limit:** the local socket is the owner's. An unsandboxed agent with
+  control of its environment is still a same-user process, so this change
+  does not prevent it from answering or dismissing as a person (L130).
+  The CLI and MCP may be run by either an agent or a person; their program
+  paths do not distinguish the two. `pid` and `program` are best-effort OS
+  observations, never taken from the request, but may be unavailable, and
+  the executable is looked up by pid when the request arrives. They identify
+  neither a human gesture nor the run that caused it. Likewise, remote
+  `checked: true` authenticates the token's provenance, not a human gesture
+  or the physical device currently using that bearer token. Preventing
+  agent impersonation requires a trusted run/client boundary (L130);
+  requiring `by` and `via` alone does not provide one.
 - **Never an approval.** An answer is only a message: it doesn't approve
   protected paths, waive secrets or answer a permission request. Everything
   the agent wrote renders as plain text.
@@ -6733,3 +6773,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-10 | MCP connections (L127), step 2: OAuth sign-in is done by `ponsd`, which alone holds the tokens, with the start-then-poll shape the app's page will use (start returns the URL, a status request follows it). The client is registered dynamically per sign-in as a public client (the loopback port changes each time, and many servers don't allow any port), with PKCE S256 and `resource` required; servers without dynamic registration are told to use a static token as a Pons secret rather than Pons keeping pre-registered client ids. Tokens, the client and the endpoints share one keychain item and the store keeps only status fields, so the store can't redirect a token; refresh is lazy (when a call needs the token, a minute early, or on a 401) and serialized so rotating refresh tokens aren't spent twice; a refused refresh marks the connection expired rather than deleting the tokens, so removal can still revoke them. |
 | 2026-12-10 | MCP connections (L127), step 3: the app's page lives in Shared assets beside Secrets rather than in Settings, since connections, like secrets, are machine-level things agents use, and Settings holds the app's own preferences. "Unreachable" comes from a check `ponsd` makes on request (listing the server's tools and returning only a count or a fixed reason), run once when the page lists a ready connection and on **Check**, rather than a status kept in the store, so the store stays status fields of sign-in only and nothing polls remote servers in the background. Remove doubles as sign-out: a separate sign-out would need `ponsd` to forget a live connection's tokens, which step 2's removal binding refuses by design. The phone gets no list (listing isn't a remote request; adding one and a screen was more than this step). |
 | 2026-12-10 | Paths that differ only by case on a case-insensitive file system (L132) are **frozen**: computed from trunk's tracked paths alone (names equal after Unicode full case folding, and everything under them), never changed by a snapshot or a landing, with edits on disk under them reported by `lane new`/`pons status` and refused at landing unless the owner passes `--drop-frozen-edits`. This replaced inferring which changes inside a colliding group were real (keeping a "deleted" path when its twin held its place on disk, proven by device and inode, and remapping added paths to tracked spellings): four review rounds each found a finer case where the inference silently lost or kept a change (a rename inside a colliding folder, `I` beside dotless `ı`, a file turned into a folder under a colliding parent). Freezing can't lose a change silently, since whatever it doesn't record it reports and landing refuses. The cost: colliding paths can only be edited on a case-sensitive file system, and names folding equates but a file system keeps apart (`I`/`ı` on APFS) are frozen too. |
+| 2026-12-10 | Decision provenance (L138): every close of a decision records its client (`closed_via`), and answering and dismissing need a named person and a person's client, with no default to the local user. ponsd derives what it can rather than trusting the claim: the remote token (phone, peer or other, with device and id) over `/v1/rpc`, and the socket peer's pid and program from the OS locally, where the client's name for itself is otherwise only its word. Chosen over a per-client secret for the desktop, which a same-user process could read anyway (L130); the OS-reported program adds an audit observation when available, but does not authenticate a human action or distinguish a person using the CLI from an agent using it. The in-run refusal moved into `pons-api`'s `dispatch`/`run_local` so every pons-api client gets it. |

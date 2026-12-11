@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::{Listener, ReadHalf, Stream, WriteHalf, connect, split};
+pub use unix::{Listener, ReadHalf, Stream, WriteHalf, connect, peer_pid, split};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Listener, ReadHalf, Stream, WriteHalf, connect, split};
+pub use windows::{Listener, ReadHalf, Stream, WriteHalf, connect, peer_pid, split};
 
 /// Where `ponsd` listens unless told otherwise: `ponsd.sock` in `pons_dir`
 /// (`~/.pons`), or on Windows the pipe `\\.\pipe\pons-<the user's SID>`.
@@ -90,6 +90,23 @@ mod tests {
                 got.unwrap();
                 assert_eq!(reply, format!("{big}!\n"));
             }
+        });
+    }
+
+    #[test]
+    fn the_listener_sees_which_process_connected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let address = tmp.path().join("ponsd.sock");
+        block_on(async {
+            let mut listener = Listener::bind(&address).await.unwrap();
+            let (accepted, _client) = tokio::join!(listener.accept(), connect(&address));
+            let pid = peer_pid(&accepted.unwrap());
+            assert_eq!(pid, Some(std::process::id()));
+            let exe = crate::process::exe_of(pid.unwrap()).unwrap();
+            assert_eq!(
+                exe.canonicalize().unwrap(),
+                std::env::current_exe().unwrap().canonicalize().unwrap()
+            );
         });
     }
 

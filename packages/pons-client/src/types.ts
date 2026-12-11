@@ -408,6 +408,18 @@ export interface Decision {
   /** Unix milliseconds. */
   created_at: number;
   closed_at?: number;
+  /** Who answered, dismissed or withdrew it, and from which client (L138). */
+  closed_by?: string;
+  closed_via?: {
+    client: "desktop" | "phone" | "cli" | "mcp" | "remote" | "peer" | "local";
+    /** ponsd worked `client` out itself (a remote token), not the client's word. */
+    checked?: boolean;
+    said?: string;
+    device?: string;
+    token?: string;
+    pid?: number;
+    program?: string;
+  };
 }
 
 /** An agent's request for a secret (L120) and, once saved, the secret's record. Never a value.

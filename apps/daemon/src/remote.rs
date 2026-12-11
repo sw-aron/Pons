@@ -488,6 +488,30 @@ impl Caller {
         }
     }
 
+    /// Which client this is (L138), from its token alone: a phone ("Pair a
+    /// phone"), another of the owner's machines, or another token. What the
+    /// request claims is kept only as `said`.
+    fn set_via(&self, field: &mut Option<pons_api::via::Via>) {
+        use pons_api::via::{ClientKind, Via};
+        let client = if self.token.is_peer() {
+            ClientKind::Peer
+        } else if self.token.purpose.as_deref() == Some(pons_core::remote::PURPOSE_PHONE) {
+            ClientKind::Phone
+        } else {
+            ClientKind::Remote
+        };
+        let said = field.as_ref().map(|v| v.client).filter(|c| *c != client);
+        *field = Some(Via {
+            client,
+            checked: true,
+            said,
+            device: Some(self.token.name.clone()),
+            token: Some(self.token.id.clone()),
+            pid: None,
+            program: None,
+        });
+    }
+
     /// [`Caller::actor`] for a request's optional actor field.
     fn set_actor(&self, field: &mut Option<String>) -> Result<(), String> {
         *field = Some(self.actor(field.as_deref())?);
@@ -1156,6 +1180,10 @@ impl Remote {
         };
         if let Err(why) = converted {
             return error(StatusCode::BAD_REQUEST, &why);
+        }
+        // Which client closes a decision: the token's, never the claim.
+        if let Some(via) = envelope.request.via_mut() {
+            caller.set_via(via);
         }
         let id = envelope.id;
         let mut result = crate::handle(&self.daemon, envelope).await;
@@ -2609,6 +2637,57 @@ fn events_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_provenance_comes_from_the_authenticated_token() {
+        use pons_api::via::{ClientKind, Via};
+        for (purpose, expected) in [
+            (Some(pons_core::remote::PURPOSE_PHONE), ClientKind::Phone),
+            (Some(pons_core::remote::PURPOSE_PEER), ClientKind::Peer),
+            (None, ClientKind::Remote),
+        ] {
+            let caller = Caller {
+                token: TokenRecord {
+                    id: "device-id".into(),
+                    name: "paired device".into(),
+                    scope: pons_core::remote::Scope::Write,
+                    hash: String::new(),
+                    created_at: 0,
+                    purpose: purpose.map(str::to_owned),
+                    node: Some("node-id".into()),
+                },
+                principal: Principal::Token("paired device".into()),
+            };
+            for supplied in [
+                None,
+                Some(Via {
+                    client: ClientKind::Desktop,
+                    checked: true,
+                    said: Some(ClientKind::Phone),
+                    device: Some("supplied device".into()),
+                    token: Some("supplied token".into()),
+                    pid: Some(42),
+                    program: Some("supplied program".into()),
+                }),
+            ] {
+                let said = supplied.as_ref().map(|v| v.client);
+                let mut recorded = supplied;
+                caller.set_via(&mut recorded);
+                assert_eq!(
+                    recorded,
+                    Some(Via {
+                        client: expected,
+                        checked: true,
+                        said,
+                        device: Some("paired device".into()),
+                        token: Some("device-id".into()),
+                        pid: None,
+                        program: None,
+                    })
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_claimed_agent_is_never_made_the_owner() {

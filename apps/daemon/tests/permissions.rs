@@ -598,11 +598,21 @@ async fn remote_permissions_by_role_repo_scope_and_email() {
             None,
             general,
             "chat_decision_dismiss",
-            json!({ "id": 1, "by": "human:spoofed" }),
+            json!({ "id": 1, "by": "human:spoofed", "via": { "client": "desktop", "pid": 1 } }),
         )
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["result"]["closed_by"], "human:maint", "{body}");
+    // Which client (L138) is the token's, whatever the request claims.
+    let via = &body["result"]["closed_via"];
+    assert_eq!(via["client"], "remote", "{body}");
+    assert_eq!(via["checked"], true, "{body}");
+    assert_eq!(via["said"], "desktop", "{body}");
+    assert_eq!(via["device"], "maint", "{body}");
+    assert!(
+        via["token"].is_string() && via.get("pid").is_none(),
+        "{body}"
+    );
 
     // A change set spanning both repos can't be used to land in `other`.
     let member = |repo: &Path, name: &str| pons_core::sets::SetMember {

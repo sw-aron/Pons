@@ -56,6 +56,20 @@ pub enum Stream {
     Server(NamedPipeServer),
 }
 
+/// The process on the other end of an accepted connection, as the OS says
+/// (not as the client says). `None` for a client's end of the pipe.
+pub fn peer_pid(stream: &Stream) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    let Stream::Server(server) = stream else {
+        return None;
+    };
+    let mut pid = 0u32;
+    // SAFETY: a live pipe handle and a place for the pid.
+    let ok = unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut pid) };
+    (ok != 0 && pid != 0).then_some(pid)
+}
+
 pub type ReadHalf = tokio::io::ReadHalf<Stream>;
 pub type WriteHalf = tokio::io::WriteHalf<Stream>;
 

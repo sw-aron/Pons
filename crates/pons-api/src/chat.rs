@@ -334,6 +334,10 @@ pub enum ChatEntryKind {
         /// Files sent with it (#104), stored in the chat's directory.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<ChatAttachment>,
+        /// Which client sent it, where Pons records that (L138): a
+        /// decision's answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<crate::via::Via>,
     },
     /// A Pons event that wakes the chat (#65).
     Event { text: String, source: String },
@@ -675,6 +679,10 @@ pub struct ChatSendOptions {
     /// ponsd's `/v1/rpc` sets it, for that machine; never read from a request.
     #[serde(skip)]
     pub general_relay: bool,
+    /// Which client sent it, for its transcript entry (L138). Only Pons
+    /// sets it (a decision's answer); never read from a request.
+    #[serde(skip)]
+    pub via: Option<crate::via::Via>,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -1067,6 +1075,7 @@ fn send_in(
                 text: text.to_owned(),
                 from: from.to_owned(),
                 attachments: files.clone(),
+                via: options.via.clone(),
             },
             "user",
         ),
@@ -2883,8 +2892,12 @@ pub fn render_entry(entry: &ChatEntry) -> String {
             text,
             from,
             attachments,
+            via,
         } => {
-            let mut line = format!("[{from}] {text}");
+            let mut line = match via {
+                Some(via) => format!("[{from} via {}] {text}", via.describe()),
+                None => format!("[{from}] {text}"),
+            };
             for a in attachments {
                 line.push_str(&format!("\n  📎 {} ({})", a.name, a.path));
             }
@@ -3450,6 +3463,7 @@ warning: something on stderr
                 text: "hi".into(),
                 from: "human:me".into(),
                 attachments: Vec::new(),
+                via: None,
             },
         };
         let text = serde_json::to_string(&entry).unwrap();

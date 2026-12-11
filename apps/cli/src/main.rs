@@ -8514,6 +8514,13 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
     let by = std::env::var("PONS_ACTOR")
         .ok()
         .filter(|a| !a.trim().is_empty());
+    // A person in their own terminal (runs were refused above), named:
+    // ponsd doesn't assume who answers (L138).
+    let person = || {
+        by.clone()
+            .or_else(|| Some(pons_core::Actor::human(pons_platform::user_name()).to_string()))
+    };
+    let cli = || Some(pons_api::via::Via::said(pons_api::via::ClientKind::Cli));
     match command {
         DecisionCommand::Answer {
             id,
@@ -8527,7 +8534,8 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
                         id,
                         option,
                         text: message,
-                        by,
+                        by: person(),
+                        via: cli(),
                     },
                 },
             )
@@ -8541,7 +8549,15 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
             })
         }
         DecisionCommand::Dismiss { id } => {
-            let d: Decision = call(cwd, Request::ChatDecisionDismiss { id, by }).await?;
+            let d: Decision = call(
+                cwd,
+                Request::ChatDecisionDismiss {
+                    id,
+                    by: person(),
+                    via: cli(),
+                },
+            )
+            .await?;
             out.print(&d, || format!("Dismissed decision {id}."))
         }
         DecisionCommand::Add {
@@ -8587,8 +8603,16 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
             })
         }
         DecisionCommand::Withdraw { ids, reason } => {
-            let done: Vec<Decision> =
-                call(cwd, Request::ChatDecisionWithdraw { ids, reason, by }).await?;
+            let done: Vec<Decision> = call(
+                cwd,
+                Request::ChatDecisionWithdraw {
+                    ids,
+                    reason,
+                    by,
+                    via: cli(),
+                },
+            )
+            .await?;
             out.print(&done, || match done.len() {
                 1 => "Withdrew 1 decision.".to_owned(),
                 n => format!("Withdrew {n} decisions."),
@@ -8606,6 +8630,7 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
                     answer,
                     message,
                     by,
+                    via: cli(),
                 },
             )
             .await?;

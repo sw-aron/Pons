@@ -602,3 +602,98 @@ async fn auto_snapshots_use_watched_paths() {
         .unwrap();
     assert_eq!(status["files"].as_array().unwrap().len(), 2, "{status}");
 }
+
+/// L138: over the local socket, closing a decision needs a person named and
+/// a person's client, and ponsd records the process on the other end as the
+/// OS reports it, whatever the client says about itself.
+#[tokio::test]
+async fn decisions_record_the_local_process_that_closed_them() {
+    use pons_api::chat::decisions::{DecisionAnswer, DecisionOption, NewDecision};
+    use pons_api::via::{ClientKind, Via};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fixture(tmp.path()).await;
+    let socket = tmp.path().join("ponsd.sock");
+    let daemon = Daemon::start(&socket).await;
+    let mut client = daemon.client().await;
+    let option = |label: &str| DecisionOption {
+        label: label.into(),
+        description: None,
+    };
+    let ask = |question: &str| NewDecision {
+        question: question.into(),
+        options: vec![option("Yes"), option("No")],
+        ..Default::default()
+    };
+    client
+        .call(
+            &root,
+            Request::ChatDecisionAdd {
+                decisions: vec![ask("Pay?"), ask("Rename?")],
+                by: Some("agent:main-chat".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let answer = |by: Option<&str>, via: Option<Via>| Request::ChatDecisionAnswer {
+        answer: DecisionAnswer {
+            id: 1,
+            option: Some("Yes".into()),
+            by: by.map(str::to_owned),
+            via,
+            ..Default::default()
+        },
+    };
+    let phone = Via {
+        device: Some("iPhone".into()),
+        token: Some("t".into()),
+        checked: true,
+        ..Via::said(ClientKind::Phone)
+    };
+    for (request, why) in [
+        // No silent owner default.
+        (answer(None, Some(Via::said(ClientKind::Cli))), "say who"),
+        // A program that doesn't say what it is.
+        (answer(Some("human:me"), None), "unnamed program"),
+        // Nor can it pass for a phone: only remote access says that.
+        (answer(Some("human:me"), Some(phone)), "unnamed program"),
+        (
+            Request::ChatDecisionDismiss {
+                id: 1,
+                by: None,
+                via: Some(Via::said(ClientKind::Desktop)),
+            },
+            "say who",
+        ),
+    ] {
+        let err = client.call(&root, request).await.unwrap_err();
+        assert!(err.contains(why), "{err}");
+    }
+
+    let dismissed = client
+        .call(
+            &root,
+            Request::ChatDecisionDismiss {
+                id: 2,
+                by: Some("human:me".into()),
+                via: Some(Via::said(ClientKind::Desktop)),
+            },
+        )
+        .await
+        .unwrap();
+    let via = &dismissed["closed_via"];
+    assert_eq!(via["client"], "desktop", "{dismissed}");
+    assert_eq!(via["pid"], std::process::id(), "{dismissed}");
+    let program = std::path::Path::new(via["program"].as_str().unwrap());
+    assert_eq!(
+        program.canonicalize().unwrap(),
+        std::env::current_exe().unwrap().canonicalize().unwrap()
+    );
+    assert!(via.get("checked").is_none(), "the client's own word: {via}");
+    let all = client
+        .call(&root, Request::ChatDecisions { all: true })
+        .await
+        .unwrap();
+    assert_eq!(all[0]["state"], "open", "{all}");
+    assert_eq!(all[1]["closed_via"], *via, "{all}");
+}

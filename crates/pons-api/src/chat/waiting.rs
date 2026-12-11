@@ -434,11 +434,13 @@ mod tests {
         );
         let untouched = approvals::list(&root, true);
         let me = Some("human:me");
+        let app = Some(crate::via::Via::said(crate::via::ClientKind::Desktop));
         let choose = |id: u64| DecisionAnswer {
             id,
             option: Some("Yes".into()),
             text: None,
             by: Some("human:me".into()),
+            via: Some(crate::via::Via::said(crate::via::ClientKind::Desktop)),
         };
         // A message from the person to point a mark at.
         let sent = crate::chat::send(
@@ -455,9 +457,9 @@ mod tests {
         assert!(decisions::briefing(&root).is_empty());
         for id in [a.id, q.id] {
             assert!(decisions::answer(&root, &choose(id)).is_err());
-            assert!(decisions::dismiss(&root, id, me).is_err());
-            assert!(decisions::mark(&root, id, "Yes", Some(sent.id), None).is_err());
-            assert!(decisions::withdraw(&root, &[id], None, None).is_err());
+            assert!(decisions::dismiss(&root, id, me, app.as_ref()).is_err());
+            assert!(decisions::mark(&root, id, "Yes", Some(sent.id), None, None).is_err());
+            assert!(decisions::withdraw(&root, &[id], None, None, None).is_err());
         }
         assert_eq!(approvals::list(&root, true), untouched);
 
@@ -475,8 +477,8 @@ mod tests {
             decisions::add(&root, &[new("Pay?"), new("Rename?"), new("Later?")], None).unwrap();
         assert_eq!((added[0].id, added[1].id), (a.id, q.id));
         decisions::answer(&root, &choose(a.id)).unwrap();
-        decisions::dismiss(&root, q.id, me).unwrap();
-        decisions::withdraw(&root, &[added[2].id], None, None).unwrap();
+        decisions::dismiss(&root, q.id, me, app.as_ref()).unwrap();
+        decisions::withdraw(&root, &[added[2].id], None, None, None).unwrap();
         assert_eq!(approvals::list(&root, true), untouched);
         assert_eq!(collect(vec![entry(&root)])[0].approvals.len(), 2);
 

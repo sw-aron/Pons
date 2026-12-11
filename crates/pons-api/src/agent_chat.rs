@@ -419,6 +419,7 @@ pub(crate) fn queue_note(
                 text: text.to_owned(),
                 from: from.to_owned(),
                 attachments: Vec::new(),
+                via: None,
             },
         );
         if takes_messages {
@@ -552,6 +553,7 @@ fn record_start(run: &AgentRun, text: &str, fresh: bool, from: Option<&str>) -> 
                 text: text.trim().to_owned(),
                 from: from.map(str::to_owned).unwrap_or_else(default_sender),
                 attachments: Vec::new(),
+                via: None,
             },
         );
         let n = c.state.turns.len() as u64 + 1;
@@ -1031,6 +1033,7 @@ pub async fn agent_send(
                 text: text.to_owned(),
                 from: from.clone(),
                 attachments: files.clone(),
+                via: None,
             },
         );
         c.state.queue.push(QueuedMessage {

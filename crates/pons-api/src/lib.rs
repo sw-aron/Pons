@@ -53,6 +53,7 @@ pub mod storage;
 mod tasks;
 mod titles;
 pub mod trunk;
+pub mod via;
 
 use std::path::{Path, PathBuf};
 
@@ -695,6 +696,10 @@ pub enum Request {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        /// Which client sends it (L138; see [`via`]). ponsd fills in what it
+        /// can tell itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<via::Via>,
     },
     /// Record that a person answered a decision in the chat, in `message`
     /// (default: their latest). Sends nothing.
@@ -705,18 +710,24 @@ pub enum Request {
         message: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<via::Via>,
     },
     /// Answer a decision as a person: it closes and the answer is sent to the
-    /// chat as that person's message, at once. Refused for agent actors.
+    /// chat as that person's message, at once. Needs `by` (a person) and a
+    /// person's client in `via`; refused for agent actors and inside runs.
     ChatDecisionAnswer {
         #[serde(flatten)]
         answer: chat::decisions::DecisionAnswer,
     },
-    /// Close a decision unanswered, as a person. Refused for agent actors.
+    /// Close a decision unanswered, as a person. Needs what
+    /// `ChatDecisionAnswer` needs.
     ChatDecisionDismiss {
         id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<via::Via>,
     },
     /// Ask the owner for a secret (L120, see `chat::secrets`): a card in the
     /// chat (the main chat, General, or `lane`'s agent chat). Only runs on
@@ -1030,6 +1041,7 @@ pub fn execute_chat(
                     attachments,
                     event: None,
                     general_relay,
+                    via: None,
                 },
             )?;
             ensure_runner(root)?;
@@ -1124,32 +1136,43 @@ pub fn execute_chat(
         Request::ChatDecisionAdd { decisions, by } => {
             json(&chat::decisions::add(root, &decisions, by.as_deref())?)
         }
-        Request::ChatDecisionWithdraw { ids, reason, by } => json(&chat::decisions::withdraw(
+        Request::ChatDecisionWithdraw {
+            ids,
+            reason,
+            by,
+            via,
+        } => json(&chat::decisions::withdraw(
             root,
             &ids,
             reason.as_deref(),
             by.as_deref(),
+            via,
         )?),
         Request::ChatDecisionMark {
             id,
             answer,
             message,
             by,
+            via,
         } => json(&chat::decisions::mark(
             root,
             id,
             &answer,
             message,
             by.as_deref(),
+            via,
         )?),
         Request::ChatDecisionAnswer { answer } => {
             let sent = chat::decisions::answer(root, &answer)?;
             ensure_runner(root)?;
             json(&sent)
         }
-        Request::ChatDecisionDismiss { id, by } => {
-            json(&chat::decisions::dismiss(root, id, by.as_deref())?)
-        }
+        Request::ChatDecisionDismiss { id, by, via } => json(&chat::decisions::dismiss(
+            root,
+            id,
+            by.as_deref(),
+            via.as_ref(),
+        )?),
         Request::ChatSecretAsk {
             name,
             reason,
@@ -1355,6 +1378,56 @@ impl Request {
 }
 
 impl Request {
+    /// Where a request records which client sent it (L138), if it does: the
+    /// ones that close a decision.
+    pub fn via_mut(&mut self) -> Option<&mut Option<via::Via>> {
+        match self {
+            Request::ChatDecisionAnswer {
+                answer: chat::decisions::DecisionAnswer { via, .. },
+            }
+            | Request::ChatDecisionDismiss { via, .. }
+            | Request::ChatDecisionMark { via, .. }
+            | Request::ChatDecisionWithdraw { via, .. } => Some(via),
+            _ => None,
+        }
+    }
+
+    /// Name the client sending this (`desktop`, `cli`, `mcp`), for requests
+    /// that record it. Only a claim: ponsd adds what it can tell itself.
+    pub fn sent_by(mut self, client: via::ClientKind) -> Self {
+        if let Some(via) = self.via_mut() {
+            *via = Some(via::Via::said(client));
+        }
+        self
+    }
+
+    /// The request came over this computer's socket (or runs in-process)
+    /// from process `pid`: see [`via::Via::local`].
+    pub fn arrived_locally(&mut self, pid: Option<u32>) {
+        if let Some(via) = self.via_mut() {
+            *via = Some(via::Via::local(via.as_ref(), pid));
+        }
+    }
+
+    /// Refuse answering or dismissing from a process whose environment
+    /// identifies a run (`PONS_CHAT`, `PONS_LANE` or an agent `PONS_ACTOR`),
+    /// before anything is sent, whatever actor the request names. This is
+    /// a client guard for an intact run environment, not authentication of
+    /// a person against a same-user process that controls its environment.
+    fn refuse_in_runs(&self) -> Result<(), String> {
+        if matches!(
+            self,
+            Request::ChatDecisionAnswer { .. } | Request::ChatDecisionDismiss { .. }
+        ) && chat::approvals::in_run()
+        {
+            return Err(
+                "only a person can answer or dismiss a decision, not the chat or an agent (this runs inside one: PONS_CHAT, PONS_LANE or an agent PONS_ACTOR is set)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// What kind of action this is, for remote permissions (see
     /// `pons_core::permissions`): reads; lane work (contributor); landing,
     /// checks, the queue and talking to the git remote (maintainer);
@@ -2754,6 +2827,7 @@ impl Client {
 /// async servers like the MCP handler call this freely.
 pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
     pons_core::peers::refuse_remote_repo(repo)?;
+    request.refuse_in_runs()?;
     let mode = DaemonMode::from_env();
     if mode != DaemonMode::Off && !matches!(request, Request::Init { .. }) {
         match Client::connect(&socket_path()).await {
@@ -2771,8 +2845,11 @@ pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
 }
 
 /// Run a request in-process on a dedicated thread.
-pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String> {
+pub async fn run_local(repo: PathBuf, mut request: Request) -> Result<Value, String> {
     pons_core::peers::refuse_remote_repo(&repo)?;
+    request.refuse_in_runs()?;
+    // No ponsd between: the client is this process.
+    request.arrived_locally(Some(std::process::id()));
     let handle = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

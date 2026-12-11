@@ -330,7 +330,7 @@ pub struct DecisionAnswerArgs {
     pub option: Option<String>,
     /// Or the person's own words.
     pub text: Option<String>,
-    /// Who answers: human:<name>. Defaults to $PONS_ACTOR, else the local user.
+    /// Who answers: human:<name>. Required unless $PONS_ACTOR names a person; never assumed.
     pub actor: Option<String>,
     /// Path inside the repo, or "@general".
     pub repo: Option<String>,
@@ -340,7 +340,7 @@ pub struct DecisionAnswerArgs {
 pub struct DecisionDismissArgs {
     /// The decision's id.
     pub id: u64,
-    /// Who dismisses it: human:<name>. Defaults to $PONS_ACTOR, else the local user.
+    /// Who dismisses it: human:<name>. Required unless $PONS_ACTOR names a person; never assumed.
     pub actor: Option<String>,
     /// Path inside the repo, or "@general".
     pub repo: Option<String>,
@@ -4135,6 +4135,11 @@ open lanes with owners and handoff notes, running agents, the landing queue, ope
         }
     }
 
+    /// Which client closes a decision (L138): this MCP server.
+    fn via() -> Option<pons_api::via::Via> {
+        Some(pons_api::via::Via::said(pons_api::via::ClientKind::Mcp))
+    }
+
     /// Who this server acts as, if its environment says.
     fn env_actor() -> Option<String> {
         std::env::var("PONS_ACTOR")
@@ -4224,6 +4229,7 @@ instead, use pons_decision_mark."
                 ids: args.ids,
                 reason: args.reason,
                 by: Self::env_actor(),
+                via: Self::via(),
             },
         )
         .await
@@ -4248,6 +4254,7 @@ actually said: it needs a message from a person sent after the decision was reco
                 answer: args.answer,
                 message: args.message,
                 by: Self::env_actor(),
+                via: Self::via(),
             },
         )
         .await
@@ -4269,7 +4276,9 @@ answer are sent to the chat as that person's message. Only for apps acting on a 
                     option: args.option,
                     text: args.text,
                     // The server's own identity wins (an agent harness sets it).
+                    // Nothing else is assumed (L138).
                     by: Self::env_actor().or(args.actor),
+                    via: Self::via(),
                 },
             },
         )
@@ -4289,6 +4298,7 @@ a human's click; refused for chats and agents."
             Request::ChatDecisionDismiss {
                 id: args.id,
                 by: Self::env_actor().or(args.actor),
+                via: Self::via(),
             },
         )
         .await
