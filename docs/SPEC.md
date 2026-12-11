@@ -2897,8 +2897,16 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   says "N waiting". The same list (`WaitingList`) heads the
   [Decisions](#decisions-l116) page; by the composer, General's own open
   decisions stay under its "Decisions · N".
+  - *Secret requests too.* Open [secret requests](#secret-requests-l120) from
+    any project's main chat or lane agents, and General's own, wait in the same
+    list after the approvals, oldest first: the asking chat's own card (masked
+    field, scope, how long it lasts, Save securely, Decline), filled in or
+    declined with the ordinary `chat_secret_fill`/`chat_secret_decline` to the
+    project in `repo`, so the card clears in both places. They count in "N
+    waiting". General's own open cards are by its composer while they wait and
+    back in its transcript once answered, like its approvals.
   - *One source.* `general_waiting` (repo `@general`, `chat/waiting.rs`) →
-    `[{repo, name, approvals: [Approval], host_now?, error?}]`, every registered project
+    `[{repo, name, approvals: [Approval], secret_requests?: [SecretRequest], host_now?, error?}]`, every registered project
     from its `chat.json`, then General as `@general`; the app asks every 2 s for all of them. A project
     that can't be read has an `error` and the others still show. `repo` is
     an opaque reference. For the owner's app: on this machine, or on another
@@ -3939,8 +3947,20 @@ the sandbox's connection included, and remotely they need the `secrets` role;
 a peer machine's General stays an agent. A typed chat message never counts as
 an answer. The card's field is masked, autofill, autocorrect and password
 managers are off, and it's cleared before the request goes and when the card
-goes away. The value must be 8 bytes to 16 KB (shorter would match ordinary
-text, so it couldn't be redacted). The owner picks the scope (General: this
+goes away. The field is a masked textarea, not a password input, which would
+drop the line breaks of a pasted key: Enter saves, Shift+Enter adds a line.
+The value must be 8 bytes to 16 KB (shorter would match ordinary
+text, so it couldn't be redacted). A one-line value loses the line breaks a
+paste brings at its end; one of several lines (a PEM key) is kept exactly,
+its last line break too (OpenSSH keys need it). A value that looks like a key
+or certificate but lost its line breaks (all on one line) or has no `-----END`
+line is refused, in the app and on the host. In the macOS keychain a value is
+at most about 1,990 bytes: `security -i`, which takes it hex encoded on stdin so it
+never appears in a process's arguments, reads lines of up to 4095 bytes, so a
+longer one is refused before anything is sent (RSA keys of 3072 bits or more
+don't fit; ed25519, ECDSA and RSA-2048 do). Windows Credential Manager holds
+2560 bytes. Open requests also wait in [General](#general-chat-l112) (L119's
+list), filled in from there with the same card. The owner picks the scope (General: this
 chat; a main chat: this chat or the project; a lane: this lane or the
 project) and how long it lasts (one use, 1 hour, 24 hours (default), until
 deleted; one use also ends after 24 hours). Saving stores the value under a
@@ -3954,7 +3974,11 @@ through their queue; other lane agents see it in `pons_secret_requests`).
 **Using.** Only by name, in one command: `pons_secret_run secrets=[NAME]` or
 `pons secret run --secret NAME -- cmd`. The secret is injected as `NAME` into
 that command, output is always captured and the value replaced with
-`[secret:NAME]`, and the use is counted (one use deletes it). A run gets the
+`[secret:NAME]` (a value of several lines line by line too, except PEM
+complete `-----BEGIN …-----`/`-----END …-----` boundary lines; other lines
+starting with hyphens are still secret). Every nonempty line of a multi-line
+value is hidden, including short final PEM lines; this can also hide matching
+ordinary text. The use is counted (one use deletes it). A run gets the
 narrowest matching secret: its chat's, then its lane's, then the project's.
 Inside the sandbox Pons's home is read-only, so the CLI form can't count a
 use there; use `pons_secret_run`, which goes through the run's connection and
@@ -6611,7 +6635,8 @@ be reported as an unset home or overwritten by a new automatic choice.
 - *Links and Run here.* What General's agent names is on its machine, so links
   open there, and Run here says where it runs.
 - *What waits* (`waiting.ts`): `general_waiting` from every connected machine,
-  with the ordinary `chat_answer` to the one that asked. This one's every 2 s,
+  with the ordinary `chat_answer` (a secret request: `chat_secret_fill` or
+  `chat_secret_decline`) to the one that asked. This one's every 2 s,
   another's 3 s after its chats' events and otherwise every 30 s. A machine that's
   away or has an older Pons isn't in it.
   A failed read alone uses the 30 s retry interval, not the event interval.
@@ -6961,3 +6986,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-10 | Long Bash commands in the chats (#247, L136 part 2a): a probe against Claude Code 2.1.337 in live stream-json mode showed background Bash works (the turn goes on, and a finished command wakes an idle process with a turn of its own), a PreToolUse hook's `updatedInput` can set `run_in_background` without bypassing permissions, and `CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS` moves a long foreground command to the background instead of stopping it. So the chats get both: the hook (`pons chat hook bash`, pure matching on the command, no external script) for obvious waits up front, and the 30 s auto-background net for the rest, rather than a hard cap (`BASH_MAX_TIMEOUT_MS`) that would kill builds. Lane agents keep Claude Code's defaults for now. |
 | 2026-12-10 | Stopping one of a chat's commands (L136 part 2b, #247): the owner sees what the chat runs (background tasks and the running turn's open tool calls, with elapsed time) by the composer and stops one without stopping the turn. Decision 22: Claude Code does the stopping, through its `stop_task` control request on the live process's input, and Pons never finds or signals the command's processes. A first version fell back to signalling the task's process group when Claude Code didn't act; two reviews showed a process can't be tied to a task safely from outside (command-line matching can pick another task's shell, and cleanup owed after TERM was lost when the process record went), so it was dropped. A probe against Claude Code 2.1.337 showed `stop_task` works idle and mid-turn (the turn carries on; an idle process isn't woken) but answers success for unknown ids, so Pons checks ids itself and shows "Stopping…" until the task's end arrives, giving the stop up with a notice if Claude Code refuses or the task still runs after 20 s. Only background tasks get Stop: foreground Bash calls move to the background after 30 s. Owner-only like `!` commands (remote `shell`); the stop is recorded as a notice, the task's end says `stopped` so failure alerts skip it, and the chat is told not to rerun it. The header's "Background tasks · Stop" row became these rows; stopping all of them (`chat_stop --background`) stays, shown when two or more run (or when the client may not stop one: a write token that isn't the owner's). |
 | 2026-12-10 | Failure alerts (#244): one detector over `ChatEntry` transcripts serves both sources, because the main chat's live turn and a lane agent's chat are written by the same stream-json parser. The main chat is read from the `chat` `entry` events `ponsd` already sees. Agents are read by `ponsd` bringing their chat up to date on each notification poll, since nothing else reads an agent's chat while it runs. False positives were the main worry, so failure text counts only in shell output, only as a capitalized `FAILED` or a few rollback and deploy phrases, and never from commands that read or search. Pons's own tools and `<tool_use_error>` hiccups don't count. The rate limit is per receiving watcher with trailing alerts, so a chat that keeps failing is heard from without flooding, and a watcher of many projects or lanes isn't flooded either (a per-source limit gave every new lane a fresh allowance). A background command's failure arrives as a `task_notification`, often after its turn, so the parser records a backgrounded task's end as a `task_end` entry that counts in or out of a turn, and a turn Claude Code starts by itself is recorded as a turn (L136 part 2b). Risky patterns bypass it; generic words such as `service` or `release` are left out because every match bypasses the limit. Settings belong to the watcher and store only the difference from the defaults, so new default patterns reach everyone. The limiter lives in memory: a `ponsd` restart costs at most one extra alert per watcher. |
+| 2026-12-11 | Secret requests in General (L119 + L120): open requests wait in General's list with the approvals, because an owner who watches from General otherwise never sees a lane agent's request. Through the same `general_waiting` read (a `secret_requests` field) and the asking project's own fill and decline, so there's still one record and one way to answer. `pons_general_status` gains `open_secret_requests` per repo, since a repo's chat status has only its main chat's. The card's field became a masked textarea after finding a password input drops a pasted key's line breaks; multi-line values are kept exactly (trailing line break included) and checked for lost line breaks on the host as well. The macOS keychain's limit comes from `security -i`'s 4095-byte lines: a longer value used to be split, stored cut short and echoed partly (hex) in the error. It's now refused before anything is sent, rather than passing the value in arguments or switching to the Security framework, which would change which app the keychain trusts for every existing secret. Lifting the limit (splitting values over several items, or the framework) is left for a decision. |

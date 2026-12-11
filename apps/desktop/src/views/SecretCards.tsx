@@ -9,6 +9,10 @@
 // is never in a draft, the log, an error or the transcript. The card's state
 // comes from the chat's status (`secret_requests`), never from the value.
 //
+// The field is a masked textarea, not a password input: an input drops the
+// line breaks of what's pasted into it, which breaks a PEM key without a
+// word. Enter saves; Shift+Enter starts a new line.
+//
 // What the card promises is SECRET_FORM_NOTE: kept out of the chat and the
 // model's conversation; not a sandbox (a command given it gets the value).
 
@@ -57,6 +61,7 @@ function SecretForm({ request, chat, actions, onDone }: {
   request: SecretRequest;
   chat: { lane: string | null; general: boolean };
   actions: SecretActions;
+  /** Saved or declined: the record as it is now. */
   onDone: (r: SecretRequest) => void;
 }) {
   const ids = useId();
@@ -65,13 +70,14 @@ function SecretForm({ request, chat, actions, onDone }: {
   const [lasts, setLasts] = useState<SecretLasts>(DEFAULT_SECRET_LASTS);
   const [busy, setBusy] = useState<"save" | "decline" | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const field = useRef<HTMLInputElement>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
   // Gone with the card: nothing of it stays in the page.
   useEffect(() => {
     const el = field.current;
     return () => { if (el) el.value = ""; };
   }, []);
   const tooShort = secretValueProblem(value);
+  const lines = value.replace(/[\r\n]+$/, "").split("\n").length;
   const scopes = secretScopes(chat);
   const save = async () => {
     if (busy) return;
@@ -110,12 +116,15 @@ function SecretForm({ request, chat, actions, onDone }: {
     <div className="secret-form">
       <label className="secret-field">
         <span className="faint small-text">Secret</span>
-        <input ref={field} className="secret-input" type="password" value={value} disabled={!!busy}
+        <textarea ref={field} className="secret-input" value={value} disabled={!!busy} rows={Math.min(lines, 4)} wrap="off"
           name={`pons-secret-${request.id}`} autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
           data-1p-ignore="" data-lpignore="true" data-form-type="other" placeholder="Paste it here"
           aria-invalid={!!tooShort} onChange={(e) => setValue(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void save(); } }} />
+          // Like a password field: what's in it can't be copied out.
+          onCopy={(e) => e.preventDefault()} onCut={(e) => e.preventDefault()}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void save(); } }} />
       </label>
+      {lines > 1 && <div className="faint small-text">{lines} lines (a key file keeps its line breaks)</div>}
       {scopes.length > 1 && (
         <div className="secret-choices small-text" role="radiogroup" aria-label="Who may use it">
           <span className="faint">Who may use it</span>
@@ -150,12 +159,14 @@ function SecretForm({ request, chat, actions, onDone }: {
 }
 
 /** An agent's request for a secret: open until the owner saves or declines it, or it expires. */
-export function SecretRequestCard({ entry: e, request, chat, actions }: {
+export function SecretRequestCard({ entry: e, request, chat, actions, onAnswered }: {
   entry: SecretRequestEntry;
   /** Its record from the chat's status; missing once it's old and closed. */
   request: SecretRequest | undefined;
   chat: { lane: string | null; general: boolean };
   actions: SecretActions | null;
+  /** Saved or declined from this card (General's list takes it away). */
+  onAnswered?: (r: SecretRequest) => void;
 }) {
   useCountdown();
   const [mine, setMine] = useState<SecretRequest | null>(null);
@@ -189,7 +200,8 @@ export function SecretRequestCard({ entry: e, request, chat, actions }: {
       <div className="selectable">
         <span className="mono"><Said>{e.name}</Said></span>: <Said>{e.reason}</Said>
       </div>
-      {open && r && actions && <SecretForm request={r} chat={chat} actions={actions} onDone={setMine} />}
+      {open && r && actions && <SecretForm request={r} chat={chat} actions={actions}
+        onDone={(done) => { setMine(done); onAnswered?.(done); }} />}
       {open && !actions && <div className="faint small-text">Only the owner can fill it in, from the Pons app.</div>}
       {!open && outcome && (
         <div className="chat-approval-actions small-text">

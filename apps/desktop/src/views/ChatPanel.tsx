@@ -363,8 +363,10 @@ function Transcript(props: {
   // The approvals still waiting, with when they expire.
   const asking = useMemo(() => new Map((status?.approvals ?? []).map((a) => [a.id, a])), [status?.approvals]);
   // General's own are by its composer while they wait (L119), not here too.
-  const everywhere = useWaiting().items;
-  const byComposer = new Set(isGeneral(repo) ? everywhere.filter((i) => i.repo === repo).map((i) => i.approval.id) : []);
+  const everywhere = useWaiting();
+  const byComposer = new Set(isGeneral(repo) ? everywhere.items.filter((i) => i.repo === repo).map((i) => i.approval.id) : []);
+  // So are its open secret requests (L120).
+  const secretsByComposer = new Set(isGeneral(repo) ? everywhere.secrets.filter((s) => s.repo === repo).map((s) => s.request.id) : []);
   // How each approval was answered (an answer entry follows every request).
   const answers = useMemo(() => {
     const map = new Map<number, AnswerEntry>();
@@ -479,6 +481,7 @@ function Transcript(props: {
       continue;
     }
     if (e.kind === "secret_request") {
+      if (secretsByComposer.has(e.id)) continue;
       rows.push(<SecretRequestCard key={e.seq} entry={e} request={status?.secret_requests?.find((r) => r.id === e.id)}
         chat={{ lane: (status as { lane?: string } | null)?.lane ?? null, general: !!status?.general }}
         actions={source.secrets ?? null} />);

@@ -475,20 +475,45 @@ impl Injection {
         )
     }
 
-    /// Whether `text` contains a value; returns the secret's name.
+    /// Whether `text` contains a value (or a line of one, see
+    /// [`needles`]); returns the secret's name.
     pub fn find_in(&self, text: &str) -> Option<&str> {
         self.vars
             .iter()
-            .filter(|v| v.value.len() >= MIN_REDACT_LEN)
-            .find(|v| text.contains(&v.value))
+            .find(|v| needles(&v.value).any(|n| text.contains(n)))
             .map(|v| v.name.as_str())
     }
 }
 
+/// What gives a value away in some text: the value itself and, for one of
+/// several lines (a PEM key), each of its lines too (without a `\r`), since
+/// a command may print only some of them. The value must be at least
+/// [`MIN_REDACT_LEN`] bytes; its nonempty lines may be shorter (a PEM's
+/// final body line often is). A PEM block's `-----BEGIN …-----`/
+/// `-----END …-----` lines say nothing secret and are left.
+fn needles(value: &str) -> impl Iterator<Item = &str> {
+    let redact = value.len() >= MIN_REDACT_LEN;
+    let lines = (redact && value.contains('\n')).then(|| {
+        value.lines().map(|l| l.trim_end_matches('\r')).filter(|l| {
+            let line = l.trim();
+            !l.is_empty()
+                && !((line.starts_with("-----BEGIN ") || line.starts_with("-----END "))
+                    && line.ends_with("-----"))
+        })
+    });
+    redact
+        .then_some(value)
+        .into_iter()
+        .chain(lines.into_iter().flatten())
+}
+
 /// Replace each value (at least [`MIN_REDACT_LEN`] bytes) with `[secret:NAME]`,
-/// longest first so a value containing another is replaced whole.
+/// longest first so a value containing another is replaced whole. A value
+/// of several lines is also replaced line by line ([`needles`]).
 pub fn redact_with<'a>(text: &str, values: impl Iterator<Item = (&'a str, &'a str)>) -> String {
-    let mut pairs: Vec<(&str, &str)> = values.filter(|(_, v)| v.len() >= MIN_REDACT_LEN).collect();
+    let mut pairs: Vec<(&str, &str)> = values
+        .flat_map(|(name, value)| needles(value).map(move |n| (name, n)))
+        .collect();
     if pairs.is_empty() {
         return text.to_owned();
     }
@@ -554,10 +579,7 @@ impl Backend {
             Backend::MacKeychain => {
                 // The value goes in on stdin, hex encoded, so it is never in
                 // any process's arguments.
-                let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
-                let line = format!(
-                    "add-generic-password -U -s {SERVICE} -a {name} -l pons:{name} -X {hex}\n"
-                );
+                let line = mac_add_line(name, value)?;
                 let out = run_with_stdin("security", &["-i"], &line)?;
                 if !out.status.success() || !out.stderr.is_empty() {
                     return Err(format!(
@@ -683,6 +705,27 @@ impl Backend {
             }
         }
     }
+}
+
+/// The longest command line `security -i` reads, in bytes, without its line
+/// break. A longer one is cut there and the rest run as another command,
+/// which stores part of a value and echoes the rest in an error.
+const MAC_LINE_MAX: usize = 4095;
+
+/// The `security -i` command that stores `value` as `name`, or why it
+/// can't (too long for one line). The error never holds the value.
+fn mac_add_line(name: &str, value: &str) -> Result<String, String> {
+    let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+    let line = format!("add-generic-password -U -s {SERVICE} -a {name} -l pons:{name} -X {hex}");
+    if line.len() > MAC_LINE_MAX {
+        let room = (MAC_LINE_MAX - (line.len() - hex.len())) / 2;
+        return Err(format!(
+            "storing {name} in the keychain failed: the value is {} bytes, and Pons can store at most {room} \
+             in the macOS keychain (nothing was stored)",
+            value.len()
+        ));
+    }
+    Ok(line + "\n")
 }
 
 // The file backend (tests only) fails on purpose while one of these files is
@@ -842,9 +885,17 @@ impl SecretValue {
         Self(value.into())
     }
 
-    /// The value with trailing line breaks taken off (a paste often has one).
+    /// The value as it's kept: a one-line value without the line breaks a
+    /// paste often brings at its end; a value of several lines (a PEM key)
+    /// exactly as given, since some (OpenSSH private keys) need their last
+    /// line break.
     fn trimmed(&self) -> &str {
-        self.0.trim_end_matches(['\n', '\r'])
+        let one_line = self.0.trim_end_matches(['\n', '\r']);
+        if one_line.contains('\n') {
+            &self.0
+        } else {
+            one_line
+        }
     }
 
     /// Why this value can't be saved from a card, or `None`. Never quotes it.
@@ -867,8 +918,33 @@ impl SecretValue {
         if v.contains('\0') {
             return Some("the value contains a NUL character".into());
         }
-        None
+        pem_problem(v)
     }
+}
+
+/// Why a value that looks like a PEM block (a private key, a certificate)
+/// can't be right: its line breaks were lost on the way (a one-line field
+/// drops them), or only part of it came (a terminal read one line). Never
+/// quotes it.
+fn pem_problem(v: &str) -> Option<String> {
+    if !v.contains("-----BEGIN ") {
+        return None;
+    }
+    if !v.contains('\n') {
+        return Some(
+            "that looks like a key or certificate whose line breaks were lost (it's all on one line); \
+             paste it into the card's field as it is, or pipe the file to `pons secret fill` (… < key.pem)"
+                .into(),
+        );
+    }
+    if !v.contains("-----END ") {
+        return Some(
+            "that looks like only the start of a key or certificate (no -----END line); \
+             paste all of it, or pipe the file to `pons secret fill` (… < key.pem)"
+                .into(),
+        );
+    }
+    None
 }
 
 impl std::fmt::Debug for SecretValue {
@@ -1127,6 +1203,165 @@ mod tests {
             !clean.contains(&hex) && !clean.contains("SYNTHETIC"),
             "{clean}"
         );
+    }
+
+    /// A synthetic PEM-shaped value (not a key), `lines` body lines long.
+    fn fake_pem(lines: usize) -> String {
+        let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        for i in 0..lines {
+            pem.push_str(&format!("SYNTHETICbody{i:04}{}\n", "A".repeat(50)));
+        }
+        pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+        pem
+    }
+
+    /// A value of several lines is kept exactly, its last line break too
+    /// (OpenSSH keys need it); a one-line value loses the ones a paste
+    /// brings. Keys whose line breaks were lost, or only begun, are refused.
+    #[test]
+    fn multi_line_values_are_kept_exactly() {
+        let pem = fake_pem(6);
+        let value = SecretValue::new(pem.clone());
+        assert_eq!(value.problem(), None);
+        assert_eq!(value.trimmed(), pem, "kept as given");
+        let crlf = SecretValue::new(pem.replace('\n', "\r\n"));
+        assert_eq!(crlf.trimmed(), pem.replace('\n', "\r\n"));
+        assert_eq!(
+            SecretValue::new("sk_test_SYNTHETIC_0123\r\n").trimmed(),
+            "sk_test_SYNTHETIC_0123"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let account = pasted_account(9).unwrap();
+        let backend = Backend::File(tmp.path().to_owned());
+        backend.store(&account, value.trimmed()).unwrap();
+        assert_eq!(backend.fetch(&account).unwrap().as_deref(), Some(&*pem));
+
+        // A one-line field joins the lines; a terminal reads only the first.
+        for (mangled, says) in [
+            (pem.replace('\n', ""), "line breaks were lost"),
+            (pem.replace('\n', " "), "line breaks were lost"),
+            (
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETICbody".to_owned(),
+                "only the start",
+            ),
+        ] {
+            let why = SecretValue::new(mangled).problem().unwrap();
+            assert!(why.contains(says) && !why.contains("SYNTHETIC"), "{why}");
+        }
+        // The size limit counts the whole value.
+        let big = SecretValue::new(fake_pem(PASTED_MAX_LEN / 60));
+        assert!(big.problem().unwrap().contains("16 KB"));
+    }
+
+    /// `security -i` cuts a line at 4095 bytes and runs the rest as another
+    /// command, echoing it: a value that long isn't sent at all, and the
+    /// error says so without any of it.
+    #[test]
+    fn mac_keychain_lines_fit_or_nothing_is_sent() {
+        let account = "pasted:12-0123456789abcdef";
+        let fits = fake_pem(25);
+        let line = mac_add_line(account, &fits).unwrap();
+        assert!(line.len() <= MAC_LINE_MAX + 1 && line.ends_with('\n'));
+        assert!(line.contains(" -X 2d2d2d2d2d424547494e20"), "hex encoded");
+        assert!(!line.contains("SYNTHETIC"));
+
+        let rsa4096_sized = fake_pem(50);
+        assert!(rsa4096_sized.len() > 3000);
+        let err = mac_add_line(account, &rsa4096_sized).unwrap_err();
+        let hex: String = rsa4096_sized.bytes().map(|b| format!("{b:02x}")).collect();
+        assert!(err.contains("nothing was stored"), "{err}");
+        assert!(
+            !err.contains("SYNTHETIC")
+                && !err.contains(&hex[..64])
+                && !err.contains(&hex[4000..4064]),
+            "{err}"
+        );
+        // The limit it states is the real one.
+        let room: usize = err
+            .split("at most ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(mac_add_line(account, &"x".repeat(room)).is_ok());
+        assert!(mac_add_line(account, &"x".repeat(room + 1)).is_err());
+    }
+
+    /// A command that prints only some lines of a multi-line secret has
+    /// them scrubbed too, and a diff line holding one is found.
+    #[test]
+    fn multi_line_values_are_scrubbed_line_by_line() {
+        let pem = fake_pem(3);
+        let body: Vec<&str> = pem.lines().filter(|l| l.starts_with("SYNTH")).collect();
+        let whole = redact_with(
+            &format!("cat: {pem}done"),
+            [("SSH_KEY", pem.as_str())].into_iter(),
+        );
+        assert_eq!(whole, "cat: [secret:SSH_KEY]done");
+        let some = format!("debug: {}\r\ndebug: {}\n", body[0], body[2]);
+        let out = redact_with(&some, [("SSH_KEY", pem.as_str())].into_iter());
+        assert_eq!(out, "debug: [secret:SSH_KEY]\r\ndebug: [secret:SSH_KEY]\n");
+        // The armor lines say nothing secret.
+        let armor = "-----BEGIN OPENSSH PRIVATE KEY-----";
+        assert_eq!(
+            redact_with(armor, [("SSH_KEY", pem.as_str())].into_iter()),
+            armor
+        );
+        let injection = Injection {
+            vars: vec![Injected {
+                name: "SSH_KEY".into(),
+                version: 1,
+                value: pem.clone(),
+            }],
+            missing: Vec::new(),
+        };
+        assert_eq!(injection.find_in(body[1]), Some("SSH_KEY"));
+        assert_eq!(injection.find_in(armor), None);
+        assert_eq!(injection.redact(body[1]), "[secret:SSH_KEY]");
+    }
+
+    #[test]
+    fn only_pem_boundaries_are_exempt_from_line_redaction() {
+        let value = "-----SYNTHETIC-secret-line\nsecond-SYNTHETIC-line\n";
+        let line = value.lines().next().unwrap();
+        assert_eq!(
+            redact_with(line, [("KEY", value)].into_iter()),
+            "[secret:KEY]"
+        );
+        let injection = Injection {
+            vars: vec![Injected {
+                name: "KEY".into(),
+                version: 1,
+                value: value.into(),
+            }],
+            missing: Vec::new(),
+        };
+        assert_eq!(injection.find_in(line), Some("KEY"));
+    }
+
+    #[test]
+    fn short_lines_of_a_multiline_secret_are_also_hidden() {
+        for value in [
+            "-----BEGIN PRIVATE KEY-----\nSYNTHETIClongbody\nYQ==\n-----END PRIVATE KEY-----\n",
+            "abcd\nefgh\n",
+        ] {
+            let injection = Injection {
+                vars: vec![Injected {
+                    name: "KEY".into(),
+                    version: 1,
+                    value: value.into(),
+                }],
+                missing: Vec::new(),
+            };
+            for line in value.lines().filter(|line| !line.starts_with("-----")) {
+                assert_eq!(injection.redact(line), "[secret:KEY]");
+                assert_eq!(injection.find_in(line), Some("KEY"));
+            }
+        }
+        // A value shorter than the existing minimum is still ignored.
+        assert_eq!(redact_with("ab", [("SHORT", "ab")].into_iter()), "ab");
     }
 
     #[test]

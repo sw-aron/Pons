@@ -2,11 +2,14 @@
 //! and questions of every registered repo's main chat and lane agents, and
 //! the general chat's own, for the cards in the app's General chat and on its
 //! Decisions page. They aren't decisions (`super::decisions`): those block
-//! nothing, and neither list holds or closes the other's.
+//! nothing, and neither list holds or closes the other's. Open secret
+//! requests (L120) wait there too, from the same chats: their names and
+//! reasons, never a value.
 //!
-//! This only reads. An answer is the ordinary `Request::ChatAnswer`, sent to
-//! the repo that asked: there is no second way to approve and no copy of an
-//! approval's state. Nothing here reaches the general chat's agent: it isn't
+//! This only reads. An answer is the ordinary `Request::ChatAnswer` (a
+//! secret: `Request::ChatSecretFill` or `ChatSecretDecline`), sent to the
+//! repo that asked: there is no second way to approve or fill one in and no
+//! copy of their state. Nothing here reaches the general chat's agent: it isn't
 //! an MCP tool or a CLI command, and nothing is added to a transcript, a
 //! queue or a briefing. Approval ids count up per chat, so clients tell
 //! approvals apart by repo, lane, id and `created_at`.
@@ -17,6 +20,7 @@ use pons_core::notify::Notification;
 use serde::{Deserialize, Serialize};
 
 use super::approvals::{self, Approval};
+use super::secrets::{self, SecretRequest};
 use super::{ChatState, chat_dir, general, now_ms};
 
 /// The owner is told once when an unanswered approval has this long left.
@@ -30,7 +34,12 @@ pub struct ProjectWaiting {
     pub name: String,
     /// Its chat's and lane agents' pending approvals, oldest first.
     pub approvals: Vec<Approval>,
-    /// This machine's time (unix milliseconds), with `approvals`: they expire
+    /// Its chat's and lane agents' open secret requests (L120), oldest
+    /// first: filled in or declined against `repo`, as from their cards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_requests: Vec<SecretRequest>,
+    /// This machine's time (unix milliseconds), with `approvals` and
+    /// `secret_requests`: they expire
     /// by it, and the app may be on another machine (L117).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_now: Option<i64>,
@@ -63,17 +72,21 @@ fn pending(root: &Path) -> Result<Vec<Approval>, String> {
     Ok(approvals::pending(&state))
 }
 
-/// What waits in the chat at `root`, listed as `repo`.
-fn project(root: &Path, repo: String, name: String) -> ProjectWaiting {
+/// What waits in the chat at `root`, listed as `repo`; `secrets`: every
+/// open secret request on this computer, of which its own are taken.
+fn project(root: &Path, repo: String, name: String, secrets: &[SecretRequest]) -> ProjectWaiting {
     let (approvals, error) = match pending(root) {
         Ok(approvals) => (approvals, None),
         Err(e) => (Vec::new(), Some(e)),
     };
+    let secret_requests: Vec<SecretRequest> =
+        secrets.iter().filter(|r| r.is_for(root)).cloned().collect();
     ProjectWaiting {
         repo,
         name,
-        host_now: (!approvals.is_empty()).then(now_ms),
+        host_now: (!approvals.is_empty() || !secret_requests.is_empty()).then(now_ms),
         approvals,
+        secret_requests,
         error,
     }
 }
@@ -81,9 +94,10 @@ fn project(root: &Path, repo: String, name: String) -> ProjectWaiting {
 /// What waits in each of `repos` (registered path and name). One that can't
 /// be read says why and leaves the others alone.
 fn collect(repos: Vec<(String, String)>) -> Vec<ProjectWaiting> {
+    let secrets = secrets::open_all();
     repos
         .into_iter()
-        .map(|(repo, name)| project(&PathBuf::from(&repo), repo, name))
+        .map(|(repo, name)| project(&PathBuf::from(&repo), repo, name, &secrets))
         .collect()
 }
 
@@ -113,6 +127,7 @@ fn general_waiting() -> Option<ProjectWaiting> {
         &workspace,
         general::GENERAL_ID.into(),
         "General".into(),
+        &secrets::open_all(),
     ))
 }
 
@@ -559,6 +574,180 @@ mod tests {
         let before = decisions::list(&root, true);
         approvals::answer(&root, &yes(a.id)).unwrap();
         assert_eq!(decisions::list(&root, true), before);
+    }
+
+    /// A secret request (L120) waits for the owner like an approval does:
+    /// the main chat's and its lane agents' are listed with the project, so
+    /// General can show the card and fill it in against that project.
+    #[test]
+    fn open_secret_requests_wait_in_general_too() {
+        use crate::chat::secrets;
+        let (a, b) = (repo("waiting-secret-a"), repo("waiting-secret-b"));
+        // A real lane chat: otherwise the first fill tidies away the lane
+        // request and the test never exercises answering it.
+        let lane_dir = crate::agent_chat::agent_chat_dir(&a, "deploy");
+        std::fs::create_dir_all(&lane_dir).unwrap();
+        std::fs::write(
+            lane_dir.join("chat.json"),
+            serde_json::to_vec(&crate::agent_chat::AgentChatState {
+                repo: a.to_string_lossy().into_owned(),
+                lane: "deploy".into(),
+                agent: "codex".into(),
+                created_at: now_ms(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let ask_secret = |root: &Path, lane: Option<&str>, name: &str| {
+            secrets::ask(
+                &crate::chat::shell::Target::new(root, lane),
+                name,
+                "for a test",
+                None,
+                Some("agent:test"),
+            )
+            .unwrap()
+            .request
+        };
+        let main = ask_secret(&a, None, "STRIPE_KEY");
+        let lane = ask_secret(&a, Some("deploy"), "DEPLOY_KEY");
+        let listed = |found: &[ProjectWaiting], i: usize| -> Vec<u64> {
+            let v = serde_json::to_value(&found[i]).unwrap();
+            v["secret_requests"]
+                .as_array()
+                .map(|l| l.iter().map(|r| r["id"].as_u64().unwrap()).collect())
+                .unwrap_or_default()
+        };
+        let found = collect(vec![entry(&a), entry(&b)]);
+        assert_eq!(listed(&found, 0), vec![main.id, lane.id], "both chats'");
+        assert!(listed(&found, 1).is_empty(), "only its own project's");
+        let v = serde_json::to_value(&found[0]).unwrap();
+        assert_eq!(v["secret_requests"][1]["lane"], "deploy");
+        assert_eq!(v["secret_requests"][1]["name"], "DEPLOY_KEY");
+        assert!(v.get("host_now").is_some(), "they expire by its clock");
+        assert!(!v.to_string().contains("pasted:"), "no keychain accounts");
+
+        // Filled in from General: against the project it lists, as its own
+        // card does. It's gone from General and saved in the main chat's
+        // status, and the value is in the keychain only.
+        let value = "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETIC0123456789abcdef\nSYNTHETICfedcba9876543210\n-----END OPENSSH PRIVATE KEY-----\n";
+        let saved = secrets::fill(
+            Path::new(&found[0].repo),
+            main.id,
+            &pons_core::broker::SecretValue::new(value),
+            None,
+            None,
+            Some("human:me"),
+        )
+        .unwrap();
+        assert_eq!(saved.request.status, secrets::RequestStatus::Saved);
+        let found = collect(vec![entry(&a), entry(&b)]);
+        assert!(!listed(&found, 0).contains(&main.id), "cleared in General");
+        assert_eq!(listed(&found, 0), vec![lane.id], "lane still waits");
+        let in_chat = crate::chat::status(&a).secret_requests;
+        let card = in_chat.iter().find(|r| r.id == main.id).unwrap();
+        assert_eq!(
+            card.status,
+            secrets::RequestStatus::Saved,
+            "and on its card"
+        );
+        let caller = secrets::Caller::Chat(a.clone());
+        let taken = secrets::take(&caller, &["STRIPE_KEY".to_owned()]).unwrap();
+        let mut command = std::process::Command::new("true");
+        taken.injection.apply(&mut command);
+        let given = command
+            .get_envs()
+            .find(|(k, _)| *k == "STRIPE_KEY")
+            .and_then(|(_, v)| v)
+            .unwrap();
+        assert_eq!(given, value, "line breaks and all");
+        let text = serde_json::to_string(&(&found, &in_chat, &saved)).unwrap();
+        assert!(!text.contains("SYNTHETIC"), "{text}");
+        assert!(
+            !std::fs::read_to_string(chat_dir(&a).join("chat.json"))
+                .unwrap_or_default()
+                .contains("SYNTHETIC")
+        );
+
+        // Another project's id isn't General's to fill in there.
+        let e = secrets::decline(&b, lane.id, Some("human:me")).unwrap_err();
+        assert!(e.contains("no secret request"), "{e}");
+
+        // Filling the lane's card uses that lane's scope and clears both
+        // views too, without turning the value into a chat message.
+        let saved_lane = secrets::fill(
+            Path::new(&found[0].repo),
+            lane.id,
+            &pons_core::broker::SecretValue::new(value),
+            None,
+            None,
+            Some("human:me"),
+        )
+        .unwrap();
+        assert_eq!(saved_lane.request.scope, secrets::SecretScope::Lane);
+        assert!(collect(vec![entry(&a)])[0].secret_requests.is_empty());
+        assert_eq!(
+            secrets::for_chat(&a, Some("deploy"))[0].status,
+            secrets::RequestStatus::Saved
+        );
+        let taken = secrets::take(
+            &secrets::Caller::Lane(a.clone(), "deploy".into()),
+            &["DEPLOY_KEY".into()],
+        )
+        .unwrap();
+        let mut command = std::process::Command::new("true");
+        taken.injection.apply(&mut command);
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(k, _)| *k == "DEPLOY_KEY")
+                .unwrap()
+                .1,
+            Some(std::ffi::OsStr::new(value))
+        );
+
+        // Decline from General and from the original chat both remove the
+        // waiting row. A duplicate answer can't overwrite the first one.
+        for chat_lane in [None, Some("deploy")] {
+            let request = ask_secret(&a, chat_lane, "DECLINED_KEY");
+            let found = collect(vec![entry(&a)]);
+            assert_eq!(listed(&found, 0), vec![request.id]);
+            let declined =
+                secrets::decline(Path::new(&found[0].repo), request.id, Some("human:me")).unwrap();
+            assert_eq!(declined.request.status, secrets::RequestStatus::Declined);
+            assert!(collect(vec![entry(&a)])[0].secret_requests.is_empty());
+            assert!(
+                secrets::for_chat(&a, chat_lane)
+                    .iter()
+                    .any(|r| r.id == request.id && r.status == secrets::RequestStatus::Declined)
+            );
+            assert!(
+                secrets::fill(
+                    &a,
+                    request.id,
+                    &pons_core::broker::SecretValue::new(value),
+                    None,
+                    None,
+                    Some("human:me")
+                )
+                .unwrap_err()
+                .contains("declined")
+            );
+        }
+        for dir in [chat_dir(&a), lane_dir] {
+            for file in std::fs::read_dir(dir).unwrap().flatten() {
+                if file.file_type().unwrap().is_file() {
+                    let contents = std::fs::read(file.path()).unwrap();
+                    assert!(!String::from_utf8_lossy(&contents).contains("SYNTHETIC"));
+                }
+            }
+        }
+        let store = std::fs::read_to_string(temp_home().join("secret-requests.json")).unwrap();
+        assert!(
+            !store.contains("SYNTHETIC"),
+            "only keychain state has the value"
+        );
     }
 
     #[test]

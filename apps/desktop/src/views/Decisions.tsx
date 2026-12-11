@@ -14,7 +14,7 @@ import { useGeneral } from "../generalHome";
 import { DecisionIcon, FoldIcon } from "../icons";
 import { isGeneral } from "../machineRoute";
 import { Empty, ErrorBox } from "../ui";
-import { justMoved, moved, useWaiting } from "../waiting";
+import { justMoved, moved, useWaiting, waitingCount } from "../waiting";
 import { decisionsCount } from "../waitingRules";
 import { TopBar } from "./LaneView";
 import { generalRoute, WaitingList } from "./WaitingList";
@@ -137,7 +137,7 @@ export interface DecisionChat {
 
 /** The sidebar's Decisions row: there only when something is open or waits. */
 export function DecisionsRow({ open, active, go }: { open: number; active: boolean; go: Go }) {
-  const waiting = useWaiting().items.length;
+  const waiting = waitingCount(useWaiting());
   const count = decisionsCount(waiting, open);
   if (!count) return null;
   return (
@@ -174,10 +174,10 @@ export function DecisionsPage({ chats, byChat, onDone, go }: {
       <div className="content">
         <div className="page decisions-page">
           <WaitingList go={go} page />
-          {waiting.items.length > 0 && open.length > 0 && (
+          {waitingCount(waiting) > 0 && open.length > 0 && (
             <div className="decisions-rest small-text muted"><b>Decisions</b> · nothing waits for these</div>
           )}
-          {!open.length && !waiting.items.length && (
+          {!open.length && !waitingCount(waiting) && (
             <Empty title="Nothing to decide">
               <p>Approvals and questions from your chats and agents show up here.</p>
             </Empty>

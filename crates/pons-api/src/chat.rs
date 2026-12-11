@@ -3808,6 +3808,15 @@ warning: something on stderr
             let dir = tempfile::tempdir().unwrap();
             // SAFETY: set once, before any test reads it.
             unsafe { std::env::set_var("PONS_HOME", dir.path()) };
+            // Secrets saved from cards (L120) go to a fake keychain in it,
+            // never the real one.
+            // SAFETY: as above.
+            unsafe {
+                std::env::set_var(
+                    "PONS_SECRET_BACKEND",
+                    format!("file:{}", dir.path().join("keychain").display()),
+                )
+            };
             dir
         })
         .path()

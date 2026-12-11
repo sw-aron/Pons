@@ -1,13 +1,14 @@
 // What waits for the owner in every project (L119), on this computer and the
 // others that are connected (L117): one poll of each computer for all of its
 // projects, shared by the General chat, the Decisions page and the sidebar.
+// Approvals and questions, and secret requests (L120) since they wait too.
 
 import { useSyncExternalStore } from "react";
 import { api, machineStore, machineUp, onEvent, type Machine, type MachineEvent, type ProjectWaiting, type RepoEntry } from "./api";
 import { msLeft, ticks } from "./hostClock";
 import { parseRepo } from "./machineRoute";
 import { repoLabels } from "./ui";
-import { waitingItems, type WaitingItem } from "./waitingRules";
+import { waitingItems, waitingSecrets, type WaitingItem, type WaitingSecret } from "./waitingRules";
 
 const POLL_MS = 2000;
 // Asking another computer costs a check of it: soon after something happens
@@ -16,10 +17,16 @@ const EVENT_MS = 3000;
 const REMOTE_MS = 30_000;
 
 export interface Waiting {
+  /** Approvals and questions. */
   items: WaitingItem[];
+  /** Secret requests (L120), filled in on the asking chat's card. */
+  secrets: WaitingSecret[];
   /** Projects that couldn't be read. */
   failed: ProjectWaiting[];
 }
+
+/** How many things wait, of every kind. */
+export const waitingCount = (w: Waiting): number => w.items.length + w.secrets.length;
 
 /** One computer's. */
 interface Source {
@@ -42,7 +49,7 @@ const sourceOf = (id: string): Source => {
   return s;
 };
 
-let shown: Waiting = { items: [], failed: [] };
+let shown: Waiting = { items: [], secrets: [], failed: [] };
 // Answered here, until a poll no longer has them.
 const answered = new Set<string>();
 const listeners = new Set<() => void>();
@@ -56,7 +63,11 @@ function show() {
   const lists = [sourceOf("").projects, ...others().map((m) => sourceOf(m.id).projects.map((p) => ({ ...p, machine: m.name })))];
   const projects = lists.flat();
   const labels = new Map(lists.flatMap((list) => [...repoLabels(list.map((p) => ({ path: p.repo, name: p.name }) as RepoEntry))]));
-  shown = { items: waitingItems(projects, labels, answered), failed: projects.filter((p) => p.error) };
+  shown = {
+    items: waitingItems(projects, labels, answered),
+    secrets: waitingSecrets(projects, labels, answered),
+    failed: projects.filter((p) => p.error),
+  };
   listeners.forEach((l) => l());
 }
 
@@ -78,7 +89,7 @@ async function reload(id: string): Promise<void> {
   s.last = text;
   s.projects = next;
   const all = [...sources.values()].flatMap((x) => x.projects);
-  const present = new Set(waitingItems(all, new Map(), new Set()).map((i) => i.key));
+  const present = new Set([...waitingItems(all, new Map(), new Set()), ...waitingSecrets(all, new Map(), new Set())].map((i) => i.key));
   for (const key of answered) if (!present.has(key)) answered.delete(key);
   show();
 }
@@ -106,7 +117,8 @@ export const justMoved = () => performance.now() - movedAt < SETTLE_MS;
 const poll = () => {
   // Expire locally even while the daemon is unreachable. Slow polls must
   // not accumulate another full-project read every two seconds.
-  if (shown.items.some((i) => msLeft(i.repo, i.approval.expires_at) <= 0)) show();
+  if (shown.items.some((i) => msLeft(i.repo, i.approval.expires_at) <= 0)
+    || shown.secrets.some((s) => s.request.expires_at != null && msLeft(s.repo, s.request.expires_at) <= 0)) show();
   if (document.hidden) return;
   if (!sourceOf("").inFlight) void reload("");
   for (const { id } of others()) {
@@ -127,7 +139,7 @@ const machineEvent = ({ machine, event }: MachineEvent) => {
   if (event?.type !== "chat") return;
   // A turn's ordinary entries change nothing here.
   const entry = event.entry as { kind?: string } | undefined;
-  if (event.event !== "entry" || entry?.kind?.startsWith("approval")) sourceOf(machine).news = true;
+  if (event.event !== "entry" || entry?.kind?.startsWith("approval") || entry?.kind === "secret_request") sourceOf(machine).news = true;
 };
 
 function subscribe(listener: () => void) {

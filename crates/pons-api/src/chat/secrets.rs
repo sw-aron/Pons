@@ -1333,6 +1333,30 @@ pub fn open_in(root: &Path, lane: Option<&str>) -> Vec<SecretRequest> {
         .collect()
 }
 
+/// Every open request on this computer, in every chat (lanes' too), oldest
+/// first: what waits for the owner in General ([`super::waiting`]). Only
+/// reads; one expired by time is left out, as [`tidy`] will close it.
+pub fn open_all() -> Vec<SecretRequest> {
+    let Ok(store) = read_store() else {
+        return Vec::new();
+    };
+    let now = now_ms();
+    store
+        .requests
+        .iter()
+        .filter(|r| r.status == RequestStatus::Open && !r.expires_at.is_some_and(|at| at <= now))
+        .map(SecretRequest::shown)
+        .collect()
+}
+
+impl SecretRequest {
+    /// Whether it was asked in a chat of the project at `root` (its main
+    /// chat or a lane's agent), or in General when `root` is its workspace.
+    pub fn is_for(&self, root: &Path) -> bool {
+        same_path(&self.repo, root)
+    }
+}
+
 /// One request by id (to find which chat it's in). Only reads.
 pub fn find(id: u64) -> Option<SecretRequest> {
     read_store()

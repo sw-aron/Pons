@@ -31,14 +31,25 @@ function utf8Bytes(text: string): number {
   return n;
 }
 
+/** The value as the host keeps it: one line without the line breaks a paste brings; several lines (a PEM key) as given. */
+function kept(value: string): string {
+  const oneLine = value.replace(/[\r\n]+$/, "");
+  return oneLine.includes("\n") ? value : oneLine;
+}
+
 /** Why `value` can't be saved, or null when it can (empty: null, the form waits for it). The host checks the same. */
 export function secretValueProblem(value: string): string | null {
-  const v = value.replace(/[\r\n]+$/, "");
+  const v = kept(value);
   if (!v) return null;
   if (utf8Bytes(v) < SECRET_MIN_BYTES) {
     return `At least ${SECRET_MIN_BYTES} characters: a value that short would match ordinary text, so Pons couldn't hide it in a command's output.`;
   }
   if (utf8Bytes(v) > 16 * 1024) return "That's longer than 16 KB.";
+  // A key or certificate that lost its line breaks on the way (a one-line field), or came only in part.
+  if (v.includes("-----BEGIN ")) {
+    if (!v.includes("\n")) return "That looks like a key or certificate whose line breaks were lost (it's all on one line). Paste it again as it is.";
+    if (!v.includes("-----END ")) return "That looks like only the start of a key or certificate (no -----END line). Paste all of it.";
+  }
   return null;
 }
 

@@ -1272,6 +1272,8 @@ export interface ProjectWaiting {
   repo: string;
   name: string;
   approvals: ChatApproval[];
+  /** Its chats' open secret requests (L120): the main chat's and its lane agents' (General: its own). Never a value. */
+  secret_requests?: SecretRequest[];
   /** The time (unix milliseconds) on the computer it's on, by which they expire (hostClock.ts). */
   host_now?: number;
   /** Why they couldn't be read. */
