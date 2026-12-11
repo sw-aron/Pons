@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useState } from "react";
 import { api, errorText, type ChatStatus, type Decision } from "../api";
 import type { Go } from "../App";
-import { chatRead, decisionClosed, NO_DECISIONS, type ChatDecisionsState, type DecisionsByChat } from "../decisionRules";
+import { chatRead, decisionClosed, newestDecision, NO_DECISIONS, type ChatDecisionsState, type DecisionsByChat } from "../decisionRules";
 import { useGeneral } from "../generalHome";
 import { DecisionIcon, FoldIcon } from "../icons";
 import { isGeneral } from "../machineRoute";
@@ -77,15 +77,17 @@ function DecisionItem({ repo, decision: d, onDone }: { repo: string; decision: D
   );
 }
 
-/** By the composer: "Decisions · N", which opens the chat's open ones. */
+/** By the composer: "Decisions · N" and, while closed, the newest question.
+ * It opens the chat's open ones. */
 export function ChatDecisions({ repo, decisions, onDone }: { repo: string; decisions: Decision[]; onDone: OnDone }) {
   const [open, setOpen] = useState(false);
   const id = useId();
-  const none = decisions.length === 0;
+  const latest = newestDecision(decisions);
+  const none = !latest;
   useEffect(() => { if (none) setOpen(false); }, [none]);
   // The General chat's waiting approvals are above this: it moves them.
   useLayoutEffect(moved, [decisions.map((d) => d.id).join()]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (none) return null;
+  if (!latest) return null;
   return (
     <div className="decisions" onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>
       {open && (
@@ -96,7 +98,8 @@ export function ChatDecisions({ repo, decisions, onDone }: { repo: string; decis
       <button type="button" className="decisions-toggle small-text" aria-expanded={open} aria-controls={id}
         title="Questions the chat left for you; answer when you like" onClick={() => setOpen(!open)}>
         <FoldIcon folded={!open} size={12} />
-        Decisions · {decisions.length}
+        <span className="decisions-count">Decisions · {decisions.length}</span>
+        {!open && <span className="decisions-preview">— {latest.question}</span>}
       </button>
     </div>
   );

@@ -846,8 +846,10 @@ details.stderr[open] > summary::before { content: "▾ "; }
 
 /* Decisions (L116): a line by the composer that opens them above it, and their page. */
 .decisions { margin-bottom: 6px; }
-.decisions-toggle { display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px; border: 0; border-radius: 6px; background: none; color: var(--acc-text); font-weight: 600; }
-.decisions-toggle:hover { background: var(--bg-hover); }
+.decisions-toggle { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 8px; border: 1px solid var(--acc-border); border-radius: 8px; background: var(--acc-soft); color: var(--acc-text); font-weight: 600; }
+.decisions-toggle:hover { border-color: var(--acc); }
+.decisions-count { flex: none; }
+.decisions-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; color: var(--text); }
 .decisions-panel { max-height: clamp(110px, calc(100vh - 420px), 420px); overflow-y: auto; margin-bottom: 4px; padding: 0 12px; border: 1px solid var(--border-strong); border-radius: 10px; }
 .decision { display: flex; flex-direction: column; gap: 4px; padding: 10px 0; line-height: 1.5; overflow-wrap: anywhere; }
 .decision + .decision { border-top: 1px solid var(--border-strong); }

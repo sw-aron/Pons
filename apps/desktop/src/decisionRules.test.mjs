@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { chatRead, decisionClosed, NO_DECISIONS, openCount } from './decisionRules.ts';
+import * as phone from '../../mobile/lib/decisionRules.ts';
+import * as desktop from './decisionRules.ts';
 import { generalOf, generals } from './generalHomeRules.ts';
 import { GENERAL, machineRepo, routeCommand } from './machineRoute.ts';
+
+const { chatRead, decisionClosed, NO_DECISIONS, openCount } = desktop;
 
 const machine = (id, o = {}) => ({ id, name: id, this: false, online: true, state: 'connected', os: 'macos', one_general: true, general_home: false, ...o });
 const book = machine('nBook', { this: true });
@@ -80,3 +83,52 @@ test("a late answer doesn't bring back what was decided", () => {
   all = chatRead(all, there(mini), read(ask(1, { question: 'again', created_at: 2000 })));
   assert.deepEqual(questions(all)[there(mini)], []);
 });
+
+// The phone has its own copy of these (L138).
+for (const [app, rules] of [['desktop', desktop], ['phone', phone]]) {
+  const { CLOSED_PANEL, newestDecision, panelRead, stillSend, tapAllowed, TAP_GUARD_MS, UNDO_MS } = rules;
+  const opened = (...decisions) => ({ ...panelRead(CLOSED_PANEL, decisions), open: true });
+
+  test(`${app}: the panel starts closed and stays open while nothing is new`, () => {
+    const first = panelRead(CLOSED_PANEL, [ask(1), ask(2)]);
+    assert.equal(first.open, false);
+    const open = opened(ask(1), ask(2));
+    // Read again: the same object, so a render doesn't set state forever.
+    assert.equal(panelRead(open, [ask(1), ask(2)]), open);
+    assert.equal(panelRead(CLOSED_PANEL, []), CLOSED_PANEL);
+    // One was answered: the rest stay up.
+    assert.equal(panelRead(open, [ask(2)]).open, true);
+  });
+
+  test(`${app}: the panel closes when none are left or a new one arrives`, () => {
+    const none = panelRead(opened(ask(1)), []);
+    assert.equal(none.open, false);
+    assert.equal(panelRead(none, [ask(2)]).open, false);
+    assert.equal(panelRead(opened(ask(1)), [ask(1), ask(2)]).open, false);
+    assert.equal(panelRead(opened(ask(1), ask(2)), [ask(2), ask(3)]).open, false);
+    // A chat that started over counts from 1 again.
+    assert.equal(panelRead(opened(ask(1)), [ask(1, { created_at: 2000 })]).open, false);
+  });
+
+  test(`${app}: the toggle previews the newest question`, () => {
+    assert.equal(newestDecision([]), undefined);
+    const list = [ask(2, { created_at: 3000 }), ask(3, { created_at: 2000 })];
+    assert.equal(newestDecision(list).id, 2);
+    assert.equal(newestDecision([ask(4), ask(5)]).id, 5);
+    assert.deepEqual(list.map((d) => d.id), [2, 3]);
+  });
+
+  test(`${app}: a tap right after the panel changes is ignored`, () => {
+    assert.equal(TAP_GUARD_MS, 600);
+    assert.equal(tapAllowed(10_000, 10_000), false);
+    assert.equal(tapAllowed(10_000, 10_000 + TAP_GUARD_MS - 1), false);
+    assert.equal(tapAllowed(10_000, 10_000 + TAP_GUARD_MS), true);
+  });
+
+  test(`${app}: an answer goes after the undo window, not long after`, () => {
+    assert.equal(UNDO_MS, 4000);
+    assert.equal(stillSend(10_000, 10_000 + UNDO_MS), true);
+    // The app was suspended and the timer fired on resume.
+    assert.equal(stillSend(10_000, 10_000 + 60_000), false);
+  });
+}

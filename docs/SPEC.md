@@ -3516,6 +3516,10 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   with the person, still ask in the reply, mark what's answered there,
   withdraw what's stale, and keep `AskUserQuestion` for when they can't go
   on. A fresh session's briefing lists the open ones.
+- **Hard to miss (L138).** On desktop and phone the toggle is marked in the
+  accent colour and, while closed, previews the newest question on one line
+  ("Decisions · 2 — Pay for X?"). The panel stays closed until opened, and
+  nothing is preselected or answered by itself.
 - **Desktop.** "Decisions · N" above the composer, at any scroll position and
   only when some are open, opens a compact panel: each question with its
   context, the options as buttons (the recommended one first and marked, with
@@ -3539,7 +3543,12 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   withdrawn, and `pons_decisions` and `pons_decision_*` don't see, answer or
   close it, even where its id is also a decision's.
 - **Phone.** The same panel above the composer in the chat screen, for
-  devices that may send. There's no page across projects.
+  devices that may send. There's no page across projects. Because one stray
+  tap there would answer (L138): the panel closes when none are left and when
+  a new one arrives; taps on it are ignored for 600 ms after it appears or
+  changes, and after returning to the app; and an option, "Something else" or
+  Dismiss shows "Sending… Undo" ("Dismissing…") for 4 s before the request is
+  made. Leaving the chat or the app in that time sends nothing.
 
 ### Pons events wake the chat (#65)
 
