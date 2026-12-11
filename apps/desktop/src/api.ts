@@ -1388,11 +1388,93 @@ export interface SecretFillInput {
   lasts?: "once" | "hour" | "day" | "until_deleted";
 }
 
+/** A CLI the owner's MCP servers belong to (L143). */
+export type ConnectorClient = "claude" | "codex";
+
+/** An MCP server Claude Code or Codex has (L143), with its status. Never a token, header, env value or argument. */
+export interface Connector {
+  name: string;
+  client: ConnectorClient;
+  /** `user`, `local` (one project), `project` (a repo's .mcp.json) or `other` (a claude.ai connector, a plugin's). */
+  scope: string;
+  project?: string | null;
+  transport: string;
+  /** Without credentials, query or fragment. */
+  url?: string | null;
+  command?: string | null;
+  enabled: boolean;
+  status: "connected" | "needs_sign_in" | "error" | "disabled" | "unknown";
+  status_text: string;
+  checked_at?: number | null;
+  can_sign_in: boolean;
+  can_remove: boolean;
+}
+
+/** A sign-in ponsd runs with the CLI's own `mcp login`. Fixed words only: nothing the CLI printed. */
+export interface ConnectorSignIn {
+  id: number;
+  client: ConnectorClient;
+  name: string;
+  scope: string;
+  project?: string | null;
+  state: "running" | "signed_in" | "failed" | "cancelled" | "timed_out";
+  started_at: number;
+  finished_at?: number | null;
+  error?: string | null;
+  request?: number | null;
+  by: string;
+}
+
+export interface ConnectorList {
+  connectors: Connector[];
+  clients: { client: ConnectorClient; label: string; installed: boolean }[];
+  checked_at?: number | null;
+  sign_ins: ConnectorSignIn[];
+  errors?: string[];
+}
+
+export interface ConnectorChanged {
+  name: string;
+  results: { client: ConnectorClient; ok: boolean; error?: string | null }[];
+  list: ConnectorList;
+}
+
+/** Which server a request or card means: a CLI's, in a scope (and project, for local and project scope). */
+export interface ConnectorServerRef {
+  client: ConnectorClient;
+  scope: string;
+  project?: string | null;
+}
+
+/** A server to act on: its CLI, and its scope and project when known (ponsd refuses a name that means more than one). */
+export type ConnectorTarget = { client: ConnectorClient; scope?: string | null; project?: string | null };
+
+/** An agent's request that the owner sign in to an MCP server (L143): a card in the chat. */
+export interface ConnectorRequest {
+  id: number;
+  name: string;
+  clients: ConnectorClient[];
+  /** The server each client means (older requests have none). */
+  servers?: ConnectorServerRef[];
+  reason: string;
+  repo: string;
+  lane?: string | null;
+  status: "open" | "signed_in" | "declined" | "expired";
+  asked_by: string;
+  created_at: number;
+  expires_at: number;
+  closed_at?: number | null;
+  closed_by?: string | null;
+  attempts?: { client: ConnectorClient; state: ConnectorSignIn["state"]; error?: string | null; at: number }[];
+}
+
 export interface ChatStatus {
   /** The repo root, or the general chat's workspace. */
   repo: string;
   /** Secrets the chat (or the lane's agent) asked for (L120): open, saved and the latest closed. */
   secret_requests?: SecretRequest[];
+  /** MCP servers the chat (or the lane's agent) asked the owner to sign in to (L143). */
+  connector_requests?: ConnectorRequest[];
   /** The general chat (L112), not a repo's. */
   general?: boolean;
   /** The general chat's watches (L112): projects whose events it gets. */
@@ -1637,6 +1719,8 @@ export type ChatEntry = ChatEntryBase & (
   }
   /** An agent asks the owner for a secret (L120): a card; its state is in `status.secret_requests`. */
   | { kind: "secret_request"; id: number; name: string; reason: string; scope: "chat" | "lane" | "project"; asked_by: string }
+  /** An agent asks the owner to sign in to an MCP server (L143): a card; its state is in `status.connector_requests`. */
+  | { kind: "connector_sign_in"; id: number; name: string; clients: ConnectorClient[]; servers?: ConnectorServerRef[]; reason: string; asked_by: string }
 );
 export interface ChatLog {
   entries: ChatEntry[];
@@ -2000,6 +2084,28 @@ export const api = {
   /** Human-only: call only from a click, after a confirmation. */
   secretGrant: (name: string, to: string) => call<SecretInfo>("secret_grant", { name, to, confirm_human: true }),
   secretRevoke: (name: string, from: string) => call<SecretInfo>("secret_revoke", { name, from }),
+  /** Connectors (L143): the MCP servers Claude Code and Codex use. `refresh` checks them now (a few seconds). */
+  connectors: (refresh = false) => call<ConnectorList>("connector_list", { refresh }),
+  connectorAdd: (name: string, url: string, clients: ConnectorClient[]) =>
+    call<ConnectorChanged>("connector_add", { name, url, clients }),
+  /** `scope` and `project` say which server when a CLI has the name in more than one. */
+  connectorRemove: (name: string, client: ConnectorClient | null, scope: string | null, project: string | null) =>
+    call<ConnectorChanged>("connector_remove", { name, client, scope, project }),
+  /** Human-only: call only from a click. ponsd runs the CLI's own sign-in, which opens the browser. `server` names the row's scope and project. */
+  connectorSignIn: (name: string, server: ConnectorTarget, request: number | null = null) =>
+    call<ConnectorSignIn>("connector_sign_in", {
+      name, client: server.client, scope: server.scope ?? null, project: server.project ?? null, request, confirmHuman: true,
+    }),
+  /** Human-only: call only from a click. */
+  connectorSignInCancel: (name: string, server: ConnectorServerRef) =>
+    call<ConnectorSignIn>("connector_sign_in_cancel", {
+      name, client: server.client, scope: server.scope, project: server.project ?? null, confirmHuman: true,
+    }),
+  /** Human-only: call only from a click, after a confirmation. */
+  connectorSignOut: (name: string, server: ConnectorServerRef) =>
+    call<ConnectorChanged>("connector_sign_out", {
+      name, client: server.client, scope: server.scope, project: server.project ?? null, confirmHuman: true,
+    }),
   /** MCP connections (L127). `repo` decides `in_scope`. */
   mcpConnections: (repo: string | null = null) => call<McpConnection[]>("mcp_connection_list", { repo }),
   mcpConnectionAdd: (name: string, url: string, auth: string) => call<McpConnection>("mcp_connection_add", { name, url, auth }),
@@ -2176,6 +2282,8 @@ export const api = {
     request<SecretAnswered>(repo, "chat_secret_fill", { ...fill }),
   chatSecretDecline: (repo: string, id: number) => request<SecretAnswered>(repo, "chat_secret_decline", { id }),
   chatSecretDelete: (repo: string, id: number) => request<SecretAnswered>(repo, "chat_secret_delete", { id }),
+  /** Dismiss a connector sign-in card (L143). Only on the owner's own computer. */
+  chatConnectorDecline: (repo: string, id: number) => request<ConnectorRequest>(repo, "chat_connector_decline", { id }),
   chatApprovals: (repo: string, all = false) =>
     request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
   /** What waits for the owner in every project (L119), here or on another machine. Read only. */

@@ -1126,6 +1126,50 @@ pub struct McpConnectionAddArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConnectorsArgs {
+    /// Check every server's status now with the CLIs' own `mcp list` (a few seconds). Default:
+    /// the status last checked.
+    pub refresh: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConnectorAddArgs {
+    /// The server's name: letters, digits, '_' and '-'.
+    pub name: String,
+    /// The server's https:// address (Streamable HTTP).
+    pub url: String,
+    /// "claude" and/or "codex" (default: every installed one).
+    pub clients: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConnectorRemoveArgs {
+    pub name: String,
+    /// "claude" or "codex" (default: every CLI that has it in user or local scope).
+    pub client: Option<String>,
+    /// "user" or "local", when a CLI has the name in more than one (pons_connectors lists each).
+    pub scope: Option<String>,
+    /// For a Claude Code server of one project (local scope): that project's path.
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConnectorSigninArgs {
+    /// The server's name, as pons_connectors lists it.
+    pub name: String,
+    /// Why you need it, in one line: the owner reads it on the card.
+    pub reason: String,
+    /// "claude" and/or "codex" (default: every CLI that has the server).
+    pub clients: Option<Vec<String>>,
+    /// Ask in this lane's agent chat (default: the chat or lane this run is in).
+    pub lane: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+    /// Who asks; a run is always itself.
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct McpConnectionNameArg {
     pub name: String,
 }
@@ -3195,6 +3239,79 @@ This is the way to use a secret; no tool returns a value."
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Self::reply(result)
+    }
+
+    #[tool(
+        description = "Read-only: the MCP servers the owner's Claude Code and Codex use (their own configs: \
+~/.claude.json, a repo's .mcp.json, ~/.codex/config.toml): name, client (claude or codex), scope (user, local, project, or \
+other for claude.ai connectors), transport, url (no credentials or query), and status (connected, needs_sign_in, error, \
+disabled, unknown = not checked). refresh=true checks them now with the CLIs' `mcp list`. Also sign_ins ponsd is running. \
+Never returns tokens, headers or env values. To get a server signed in, ask the owner with pons_connector_signin."
+    )]
+    async fn pons_connectors(
+        &self,
+        Parameters(args): Parameters<ConnectorsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::connectors::list(args.refresh.unwrap_or(false)).await)
+    }
+
+    #[tool(
+        description = "Add an HTTP MCP server by URL to the owner's Claude Code and/or Codex user config (`claude mcp add \
+--transport http -s user`, `codex mcp add --url`). It changes the owner's settings: a chat or agent asks the owner first. If \
+it needs a sign-in, ask the owner with pons_connector_signin afterwards."
+    )]
+    async fn pons_connector_add(
+        &self,
+        Parameters(args): Parameters<ConnectorAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            pons_api::connectors::add(&args.name, &args.url, args.clients.unwrap_or_default())
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Remove an MCP server from the owner's Claude Code and/or Codex config (user or local scope). It \
+changes the owner's settings: a chat or agent asks the owner first."
+    )]
+    async fn pons_connector_remove(
+        &self,
+        Parameters(args): Parameters<ConnectorRemoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            pons_api::connectors::remove(&args.name, args.client, args.scope, args.project).await,
+        )
+    }
+
+    #[tool(
+        description = "Ask the owner to sign in to an MCP server Claude Code or Codex has (one pons_connectors lists as \
+needs_sign_in): a card shows in your chat, in the app, with a Sign in button. Nothing opens until the owner clicks it; the \
+CLI then signs in in their browser and keeps the tokens itself, and you never see a URL, code or token. Don't ask the owner \
+to run `claude` or /mcp themselves, or to paste anything in the chat. You get a message when the sign-in finishes or they \
+dismiss the card (nothing waits)."
+    )]
+    async fn pons_connector_signin(
+        &self,
+        Parameters(args): Parameters<ConnectorSigninArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let cwd = self.repo(args.repo);
+        let (root, lane) = match pons_api::chat::secrets::ask_target(&cwd, args.lane) {
+            Ok(target) => target,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
+        let by = pons_api::chat::approvals::run_actor().or(args.actor);
+        let asked = dispatch(
+            &root,
+            Request::ChatConnectorAsk {
+                name: args.name,
+                clients: args.clients.unwrap_or_default(),
+                reason: args.reason,
+                lane,
+                by,
+            },
+        )
+        .await;
+        Self::reply(asked)
     }
 
     #[tool(

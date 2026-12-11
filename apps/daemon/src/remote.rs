@@ -1009,6 +1009,17 @@ impl Remote {
                 pons_api::mcp_connections::NOT_OVER_REMOTE,
             );
         }
+        // Connectors (L143) are the owner's Claude Code and Codex on the
+        // host: their sign-in opens the host's browser. So are the cards
+        // that ask for one, which only runs on the host raise.
+        if envelope.request.is_connector()
+            || matches!(
+                envelope.request,
+                Request::ChatConnectorAsk { .. } | Request::ChatConnectorDecline { .. }
+            )
+        {
+            return error(StatusCode::FORBIDDEN, pons_api::connectors::NOT_OVER_REMOTE);
+        }
         // Approval requests come from runs on this machine (`pons mcp`).
         if matches!(envelope.request, Request::ChatApprovalRequest { .. }) {
             return error(

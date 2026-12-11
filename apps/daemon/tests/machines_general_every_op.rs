@@ -35,7 +35,7 @@ const PEER_GENERAL: &str = "agent:general-chat@opus";
 
 /// Every remote request that records who acts (`/v1/rpc` methods, then
 /// `/v1/op` names), each tried below with [`PEER_GENERAL`].
-const TRIED: [&str; 26] = [
+const TRIED: [&str; 31] = [
     "lane_new",
     "approve",
     "note",
@@ -58,6 +58,11 @@ const TRIED: [&str; 26] = [
     "chat_secret_fill",
     "chat_secret_decline",
     "chat_secret_delete",
+    "connector_sign_in",
+    "connector_sign_in_cancel",
+    "connector_sign_out",
+    "chat_connector_ask",
+    "chat_connector_decline",
     "general_watch",
     "general_send",
     "op:task_new",
@@ -512,6 +517,59 @@ async fn a_peers_general_is_never_the_owner() {
             "only the owner",
         );
     }
+    // Connectors (L143): the owner's Claude Code and Codex on the host. No
+    // sign-in, cancel, sign-out or sign-in card over remote access, whoever
+    // asks.
+    refused(
+        "connector_sign_in",
+        peer(
+            &project,
+            "connector_sign_in",
+            json!({"name": "linear", "client": "claude", "by": PEER_GENERAL}),
+        )
+        .await,
+        "not over remote access",
+    );
+    refused(
+        "connector_sign_in_cancel",
+        peer(
+            &project,
+            "connector_sign_in_cancel",
+            json!({"name": "linear", "client": "claude", "by": PEER_GENERAL}),
+        )
+        .await,
+        "not over remote access",
+    );
+    refused(
+        "connector_sign_out",
+        peer(
+            &project,
+            "connector_sign_out",
+            json!({"name": "linear", "client": "claude", "by": PEER_GENERAL}),
+        )
+        .await,
+        "not over remote access",
+    );
+    refused(
+        "chat_connector_ask",
+        peer(
+            &project,
+            "chat_connector_ask",
+            json!({"name": "linear", "reason": "x", "by": PEER_GENERAL}),
+        )
+        .await,
+        "not over remote access",
+    );
+    refused(
+        "chat_connector_decline",
+        peer(
+            &project,
+            "chat_connector_decline",
+            json!({"id": 1, "by": PEER_GENERAL}),
+        )
+        .await,
+        "not over remote access",
+    );
     let marker = base.join("ran-by-general");
     refused(
         "chat_run",

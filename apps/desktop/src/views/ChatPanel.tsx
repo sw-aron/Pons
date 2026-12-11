@@ -25,6 +25,7 @@ import { ApprovalCard, QuestionCard, type AnswerEntry } from "./ApprovalCards";
 import { useWaiting } from "../waiting";
 import { WaitingList } from "./WaitingList";
 import { SecretRequestCard, type SecretActions } from "./SecretCards";
+import { ConnectorSignInCard } from "./ConnectorCards";
 import { RunningRows } from "./RunningRows";
 
 const HISTORY = 200;
@@ -503,6 +504,12 @@ function Transcript(props: {
       rows.push(<SecretRequestCard key={e.seq} entry={e} request={status?.secret_requests?.find((r) => r.id === e.id)}
         chat={{ lane: (status as { lane?: string } | null)?.lane ?? null, general: !!status?.general }}
         actions={source.secrets ?? null} />);
+      continue;
+    }
+    if (e.kind === "connector_sign_in") {
+      rows.push(<ConnectorSignInCard key={e.seq} repo={repo} entry={e}
+        request={status?.connector_requests?.find((r) => r.id === e.id)}
+        lane={(status as { lane?: string } | null)?.lane ?? null} />);
       continue;
     }
     if (e.kind === "stderr") {

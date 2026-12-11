@@ -47,7 +47,8 @@ fn from_this_app(request: Request) -> Request {
         Request::ChatDecisionAnswer {
             answer: pons_api::chat::decisions::DecisionAnswer { by, .. },
         }
-        | Request::ChatDecisionDismiss { by, .. } => {
+        | Request::ChatDecisionDismiss { by, .. }
+        | Request::ChatConnectorDecline { by, .. } => {
             by.get_or_insert_with(whoami);
         }
         _ => {}
@@ -327,6 +328,107 @@ async fn secret_grant(name: String, to: String, confirm_human: bool) -> Reply {
 #[tauri::command]
 async fn secret_revoke(name: String, from: String) -> Reply {
     blocking(move || pons_api::secret_revoke(&name, &from)).await
+}
+
+// ---------- connectors (L143): the CLIs' MCP servers, never a token ----------
+//
+// The same pons-api calls `pons connector` makes, as the owner (the app is
+// never a chat's or agent's run). Signing in is done by ponsd, which runs
+// the CLI's own `mcp login`; nothing the CLI prints comes back.
+
+/// Both CLIs' servers with their status; `refresh` checks them now.
+#[tauri::command]
+async fn connector_list(refresh: bool) -> Reply {
+    json(pons_api::connectors::list(refresh).await?)
+}
+
+/// Add an HTTP server by URL to the CLIs' user config.
+#[tauri::command]
+async fn connector_add(name: String, url: String, clients: Vec<String>) -> Reply {
+    json(pons_api::connectors::add(&name, &url, clients).await?)
+}
+
+/// Remove a server from a CLI's config (or every CLI's): the row's scope
+/// and project say which.
+#[tauri::command]
+async fn connector_remove(
+    name: String,
+    client: Option<String>,
+    scope: Option<String>,
+    project: Option<String>,
+) -> Reply {
+    json(pons_api::connectors::remove(&name, client, scope, project).await?)
+}
+
+fn connector_target(
+    name: String,
+    client: String,
+    scope: Option<String>,
+    project: Option<String>,
+) -> pons_api::connectors::Target {
+    pons_api::connectors::Target {
+        name,
+        client,
+        scope,
+        project,
+    }
+}
+
+/// Start the CLI's sign-in in ponsd (it opens the browser). A person's
+/// click only: the Connectors page or a chat's card (`request`), naming the
+/// server's scope and project.
+#[tauri::command]
+async fn connector_sign_in(
+    name: String,
+    client: String,
+    scope: Option<String>,
+    project: Option<String>,
+    request: Option<u64>,
+    confirm_human: bool,
+) -> Reply {
+    if !confirm_human {
+        return Err(
+            "signing in to a connector needs confirm_human, set on a person's click".into(),
+        );
+    }
+    let target = connector_target(name, client, scope, project);
+    json(pons_api::connectors::sign_in(target, request, &whoami()).await?)
+}
+
+/// Stop a sign-in that's waiting for the browser. A person's click only.
+#[tauri::command]
+async fn connector_sign_in_cancel(
+    name: String,
+    client: String,
+    scope: Option<String>,
+    project: Option<String>,
+    confirm_human: bool,
+) -> Reply {
+    if !confirm_human {
+        return Err(
+            "cancelling a connector sign-in needs confirm_human, set on a person's click".into(),
+        );
+    }
+    let target = connector_target(name, client, scope, project);
+    json(pons_api::connectors::cancel(target, &whoami()).await?)
+}
+
+/// Sign out: the CLI deletes its sign-in. A person's click only.
+#[tauri::command]
+async fn connector_sign_out(
+    name: String,
+    client: String,
+    scope: Option<String>,
+    project: Option<String>,
+    confirm_human: bool,
+) -> Reply {
+    if !confirm_human {
+        return Err(
+            "signing out of a connector needs confirm_human, set on a person's click".into(),
+        );
+    }
+    let target = connector_target(name, client, scope, project);
+    json(pons_api::connectors::sign_out(target, &whoami()).await?)
 }
 
 // ---------- MCP connections (L127): the owner's, never a token ----------
@@ -1153,6 +1255,12 @@ fn main() {
             secret_remove,
             secret_grant,
             secret_revoke,
+            connector_list,
+            connector_add,
+            connector_remove,
+            connector_sign_in,
+            connector_sign_in_cancel,
+            connector_sign_out,
             mcp_connection_list,
             mcp_connection_add,
             mcp_connection_remove,

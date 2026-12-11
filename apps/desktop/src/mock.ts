@@ -3,7 +3,7 @@
 
 import type { AgentSetup } from "./generalSetupRules";
 import type {
-  PairedDevice,
+  PairedDevice, Connector, ConnectorClient, ConnectorList, ConnectorSignIn,
   AgentRun, AgentRunRecord, Asset, CheckpointList, CostGroup, CostReport, Issue, IssueEdit, Landing, LaneView,
   AgentOptions, AgentSettings, ApprovalMode, Decision, GitAccount, McpConnection, GithubApp, GithubAppStatus, NotifyKindSetting, PublishStatus, QueueEntry, RemoteAccessStatus, RemoteListener, RemoteStatus, Review, RunTotals, SecretInfo, SecretRequest, TailscaleState, TaskView, UpdateInfo, WhyOutcome,
 } from "./api";
@@ -487,6 +487,94 @@ const mcpConnections: McpConnection[] = [
     created_at: now - 86400 * 9, in_scope: null, status: "ready", status_text: "connected" },
 ];
 const mcpSignIns = new Map<string, { started: number }>();
+
+// Connectors (L143): the CLIs' servers. A sign-in "finishes in the browser" after 3 s.
+const mockConnectors: Connector[] = [
+  { name: "foundation", client: "claude", scope: "user", transport: "http", url: "https://foundation.example/mcp", enabled: true,
+    status: "connected", status_text: "Connected", checked_at: Date.now(), can_sign_in: true, can_remove: true },
+  { name: "github", client: "claude", scope: "user", transport: "http", url: "https://api.githubcopilot.com/mcp/", enabled: true,
+    status: "needs_sign_in", status_text: "Needs sign-in", checked_at: Date.now(), can_sign_in: true, can_remove: true },
+  { name: "github", client: "codex", scope: "user", transport: "http", url: "https://api.githubcopilot.com/mcp/", enabled: true,
+    status: "needs_sign_in", status_text: "Needs sign-in", checked_at: Date.now(), can_sign_in: true, can_remove: true },
+  { name: "slack", client: "codex", scope: "user", transport: "http", url: "https://mcp.slack.example/mcp", enabled: true,
+    status: "connected", status_text: "Connected", checked_at: Date.now(), can_sign_in: true, can_remove: true },
+  { name: "claude.ai Figma", client: "claude", scope: "other", transport: "unknown", enabled: true,
+    status: "connected", status_text: "Connected", checked_at: Date.now(), can_sign_in: true, can_remove: false },
+];
+const mockConnectorSignIns: ConnectorSignIn[] = [];
+
+function mockConnectorList(): ConnectorList {
+  for (const s of mockConnectorSignIns) {
+    if (s.state === "running" && Date.now() - s.started_at > 3000) {
+      s.state = "signed_in";
+      s.finished_at = Date.now();
+      const c = mockConnectors.find((x) => x.name === s.name && x.client === s.client && x.scope === s.scope
+        && (x.project ?? null) === (s.project ?? null));
+      if (c) { c.status = "connected"; c.status_text = "Connected"; }
+    }
+  }
+  return {
+    connectors: mockConnectors.map((c) => ({ ...c })),
+    clients: [{ client: "claude", label: "Claude Code", installed: true }, { client: "codex", label: "Codex", installed: true }],
+    checked_at: Date.now(),
+    sign_ins: [...mockConnectorSignIns].reverse().map((s) => ({ ...s })),
+  };
+}
+
+function mockConnectorCommand(command: string, args: Record<string, unknown>): unknown {
+  const name = String(args.name ?? "");
+  const client = String(args.client ?? "claude") as ConnectorClient;
+  const scope = (args.scope as string | null) ?? null;
+  const project = (args.project as string | null) ?? null;
+  // Like ponsd: the row's scope and project, and a name meaning more than one server is refused.
+  const one = () => {
+    const found = mockConnectors.filter((x) => x.name === name && x.client === client && (!scope || x.scope === scope)
+      && (!project || x.project === project));
+    if (found.length !== 1) throw found.length ? `${name} means ${found.length} servers: say which with its scope` : `no MCP server named ${name}`;
+    return found[0];
+  };
+  switch (command) {
+    case "connector_list":
+      return mockConnectorList();
+    case "connector_add": {
+      const clients = (args.clients as ConnectorClient[]) ?? ["claude", "codex"];
+      for (const c of clients) {
+        mockConnectors.push({ name, client: c, scope: "user", transport: "http", url: String(args.url), enabled: true,
+          status: "needs_sign_in", status_text: "Needs sign-in", checked_at: Date.now(), can_sign_in: true, can_remove: true });
+      }
+      return { name, results: clients.map((c) => ({ client: c, ok: true })), list: mockConnectorList() };
+    }
+    case "connector_remove": {
+      const gone = mockConnectors.filter((c) => c.name === name && (!args.client || c.client === args.client)
+        && (!scope || c.scope === scope) && (!project || c.project === project));
+      for (const c of gone) mockConnectors.splice(mockConnectors.indexOf(c), 1);
+      return { name, results: gone.map((c) => ({ client: c.client, ok: true })), list: mockConnectorList() };
+    }
+    case "connector_sign_in": {
+      const c = one();
+      const s: ConnectorSignIn = { id: mockConnectorSignIns.length + 1, client, name, scope: c.scope, project: c.project ?? null,
+        state: "running", started_at: Date.now(), request: (args.request as number) ?? null, by: "human:you" };
+      mockConnectorSignIns.push(s);
+      return s;
+    }
+    case "connector_sign_in_cancel": {
+      const s = [...mockConnectorSignIns].reverse().find((x) => x.state === "running" && x.name === name && x.client === client
+        && (!scope || x.scope === scope) && (!project || x.project === project));
+      if (!s) throw `no sign-in to ${name} to cancel`;
+      s.state = "cancelled";
+      s.finished_at = Date.now();
+      s.error = "cancelled";
+      return s;
+    }
+    case "connector_sign_out": {
+      const c = one();
+      c.status = "needs_sign_in";
+      c.status_text = "Needs sign-in";
+      return { name, results: [{ client, ok: true }], list: mockConnectorList() };
+    }
+  }
+  return null;
+}
 
 function mockMcpConnections(command: string, args: Record<string, unknown>): unknown {
   const name = String(args.name ?? "");
@@ -1063,6 +1151,13 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
     case "agent_start":
       return { ...agents[0], lane: args.lane, task: args.task, agent: args.agent ?? "claude", effort: args.effort ?? null, running: true,
         sandboxed: mockAgentSettings.sandbox && !args.withoutSandbox, without_sandbox: !!(mockAgentSettings.sandbox && args.withoutSandbox) };
+    case "connector_list":
+    case "connector_add":
+    case "connector_remove":
+    case "connector_sign_in":
+    case "connector_sign_in_cancel":
+    case "connector_sign_out":
+      return mockConnectorCommand(command, args);
     case "mcp_connection_list":
     case "mcp_connection_add":
     case "mcp_connection_remove":

@@ -185,6 +185,9 @@ pub struct AgentChatStatus {
     /// latest closed ones. Names and reasons, never values.
     #[serde(default)]
     pub secret_requests: Vec<chat::secrets::SecretRequest>,
+    /// Connector sign-ins its agent asked for (L143).
+    #[serde(default)]
+    pub connector_requests: Vec<chat::connector_requests::ConnectorRequest>,
 }
 
 /// `pons agent chat-log`.
@@ -901,6 +904,10 @@ fn status_of(state: &AgentChatState) -> AgentChatStatus {
         agent_queue_paused: queue.paused,
         shells: chat::shell::running(&dir_for(&state.repo, &state.lane)),
         secret_requests: chat::secrets::for_chat(Path::new(&state.repo), Some(&state.lane)),
+        connector_requests: chat::connector_requests::for_chat(
+            Path::new(&state.repo),
+            Some(&state.lane),
+        ),
     }
 }
 

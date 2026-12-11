@@ -61,6 +61,7 @@ pub use pons_core::agent_settings::ApprovalMode;
 pub mod approvals;
 pub mod attachments;
 pub mod bash_hook;
+pub mod connector_requests;
 pub mod decisions;
 pub mod events;
 pub mod failures;
@@ -481,6 +482,20 @@ pub enum ChatEntryKind {
         scope: secrets::SecretScope,
         asked_by: String,
     },
+    /// An agent asks the owner to sign in to an MCP server (L143, see
+    /// [`connector_requests`]); `id` is the request's. The apps show it as
+    /// a card with a Sign in button; its state is in the chat's status
+    /// (`connector_requests`). Never a URL, code or token.
+    ConnectorSignIn {
+        id: u64,
+        name: String,
+        clients: Vec<pons_core::connectors::Client>,
+        /// Which server each client means (scope and project).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        servers: Vec<crate::connectors::ServerRef>,
+        reason: String,
+        asked_by: String,
+    },
     /// A command ended.
     ShellEnd {
         id: u64,
@@ -602,6 +617,10 @@ pub struct ChatStatus {
     /// closed ones. Names and reasons, never values.
     #[serde(default)]
     pub secret_requests: Vec<secrets::SecretRequest>,
+    /// Connector sign-ins the chat asked for (L143): open, and the latest
+    /// closed ones. Server names and reasons only.
+    #[serde(default)]
+    pub connector_requests: Vec<connector_requests::ConnectorRequest>,
     /// Whether the chat's process (the live one, or the running turn's)
     /// runs in the sandbox (Settings › Agents).
     #[serde(default)]
@@ -955,6 +974,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         decisions: decisions::open(state),
         decisions_rev: state.decisions_rev,
         secret_requests: secrets::for_chat(Path::new(&state.repo), None),
+        connector_requests: connector_requests::for_chat(Path::new(&state.repo), None),
         sandboxed: match &state.live {
             Some(p) => p.sandboxed,
             None => state.running.as_ref().is_some_and(|t| t.sandboxed),
@@ -3182,6 +3202,11 @@ pub fn render_entry(entry: &ChatEntry) -> String {
         ChatEntryKind::SecretRequest {
             id, name, reason, ..
         } => format!("— secret request #{id}: {name} ({reason}); the owner answers on its card"),
+        ChatEntryKind::ConnectorSignIn {
+            id, name, reason, ..
+        } => format!(
+            "— connector sign-in request #{id}: {name} ({reason}); the owner signs in from its card"
+        ),
         ChatEntryKind::Notice { text } => format!("— {text}"),
         ChatEntryKind::MessageUnsent { id, by } => match by {
             Some(by) => format!("— message {id} unsent by {by}"),

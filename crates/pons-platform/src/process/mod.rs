@@ -156,6 +156,11 @@ impl Tree {
         self.child.try_wait()
     }
 
+    /// The command itself, e.g. to take its piped output.
+    pub fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
     /// Ask it to end (SIGTERM); on Windows, end it.
     pub fn terminate(&mut self) -> io::Result<()> {
         self.inner.terminate(&self.child)

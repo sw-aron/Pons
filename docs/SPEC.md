@@ -730,6 +730,10 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Which repos may use an MCP connection (owner only) | `pons mcp-connection grant\|revoke <name> [--repo <path>\|--all]` | `pons_mcp_connection_grant` (`confirm_human`), `pons_mcp_connection_revoke` |
 | Sign in to an OAuth MCP connection (owner only; ponsd) | `pons mcp-connection sign-in <name> [--no-browser] [--no-wait]` | `pons_mcp_connection_sign_in` (`confirm_human`, `open`) |
 | An MCP connection's status (connected, expired, never signed in; a sign-in under way; with `--check`, whether its server answers: owner only) | `pons mcp-connection status <name> [--check]` | `pons_mcp_connection_status` (`check`) |
+| Connectors: the CLIs' MCP servers and status (L143; never tokens) | `pons connector list [--refresh]` | `pons_connectors` (`refresh`) |
+| Add / remove a CLI's MCP server (the owner's config: a run asks first) | `pons connector add <name> <url> [--client claude\|codex]…`, `pons connector rm <name> [--client] [--scope] [--project]` | `pons_connector_add`, `pons_connector_remove` |
+| Ask the owner to sign in to a connector (a card in the chat) | `pons connector ask <name> --reason <why> [--client]… [--lane L]` | `pons_connector_signin` |
+| Sign in / cancel / sign out of a connector (owner only; ponsd runs the CLI) | `pons connector sign-in <name> [--client] [--scope] [--project] [--request <id>] [--no-wait]`, `pons connector cancel <name> --client C [--scope] [--project]`, `pons connector sign-out <name> --client C [--scope] [--project]`, `pons connector decline <id>` | none: the owner's, on the host (agents ask with `pons_connector_signin`) |
 | Git accounts (never tokens) | `pons account list`, `pons account show` (this repo's) | `pons_account_list`, `pons_account_show` |
 | Add a git account | `pons account add [<id>] [--name] [--email] [--login] [--host] [--ssh-key] [--label] [--token-stdin\|--token-env VAR]`, `pons account import-gh [<user>] [--list]`, `pons account login [--client-id [--save-client-id]]` | `pons_account_add` (`token_from_env` only), `pons_account_import_gh`, `pons_account_gh_logins`, `pons_account_login_start` + `pons_account_login_poll` |
 | Remove / default git account | `pons account rm <id>`, `pons account default [<id>\|--clear]` | `pons_account_remove`, `pons_account_default` |
@@ -4445,6 +4449,148 @@ never gets a token. Same-user programs outside the sandbox can read the
 keychain or edit `~/.pons` with a shell; the deny rules stop file tools, and
 the sandbox stops writes.
 
+## Connectors (L143)
+
+The owner's Claude Code and Codex use MCP servers of their own (Foundation,
+GitHub, Slack, Figma). Connecting one used to mean a terminal: `claude`,
+`/mcp`, Authenticate. Connectors does it from Pons. It is a different thing
+from MCP connections (L127): there Pons is the MCP client and holds the
+tokens; here **the CLIs are, and Pons only drives their own commands**.
+
+**Never a token.** Pons never reads, writes or stores an MCP token. Claude
+Code keeps its tokens in the login keychain item `Claude Code-credentials`
+(one JSON blob that also holds the claude.ai login; on Linux
+`~/.claude/.credentials.json`), Codex in its keyring or credentials file.
+Pons never opens either: writing the blob itself could wipe the owner's
+claude.ai login, and its format is internal.
+
+**What's listed.** From the CLIs' own configs (`pons_core::connectors`):
+Claude Code's `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`), user
+scope under `mcpServers`, local scope under `projects[<path>].mcpServers`,
+project scope from each registered repo's `.mcp.json`; Codex's
+`~/.codex/config.toml` (`$CODEX_HOME/config.toml`) `[mcp_servers.*]`. Only a
+server's name, scope, transport, URL (scheme, host, port and path: no user,
+password, query or fragment) and a stdio command's file name are read out;
+never headers, env, args or anything else in those files. A server only
+`claude mcp list` knows (a claude.ai connector such as `claude.ai Figma`, a
+plugin's) is listed with scope `other`. Status comes from `claude mcp list`
+(it connects to each server, a few seconds; `✔ Connected`, `! Needs
+authentication`, `✗ Failed`) and `codex mcp list --json` (`auth_status`:
+`not_logged_in` is needs sign-in; Codex doesn't contact servers, so
+"connected" there means signed in or no sign-in needed), cached in
+`~/.pons/connectors-status.json` (names and statuses only) and refreshed on
+request (`refresh`, the page's Check now). Statuses: `connected`,
+`needs_sign_in`, `error`, `disabled`, `unknown` (not checked). Claude Code's
+local and project servers are checked in their project folder (up to 8).
+
+**What Pons runs.** The CLIs, found like agents are (`$PONS_CLAUDE`, PATH
+plus the usual install folders ponsd adds), outside any sandbox, with
+standard input closed, `PONS_*` and `CLAUDECODE` cleared, and their output
+piped into memory, never inherited or written anywhere:
+
+| Action | Claude Code | Codex |
+|---|---|---|
+| status | `claude mcp list` | `codex mcp list --json` |
+| sign in | `claude mcp login NAME` | `codex mcp login NAME` |
+| sign out | `claude mcp logout NAME` | `codex mcp logout NAME` |
+| add by URL | `claude mcp add --transport http --scope user NAME URL` | `codex mcp add NAME --url URL` |
+| remove | `claude mcp remove --scope SCOPE NAME` | `codex mcp remove NAME` |
+
+Names Pons adds are letters, digits, `_` and `-` (up to 64, never starting
+with `-`); other actions take only names the CLIs list. URLs are `https://`,
+or `http://` to `localhost`, `127.0.0.1` or `[::1]`, with no user or
+password. A local-scope server's commands run in its project folder.
+
+**Which server.** A name alone needn't identify a server: Claude Code can
+have one name in user scope, in a project's `.mcp.json` and in local scope
+for that project. Remove, sign in, cancel and sign out name the server by
+client, `scope` and (local and project scope) `project` (`--scope` and
+`--project` in the CLI); the desktop sends the clicked row's, and a chat card
+the one it names. `ponsd` refuses a request that matches more than one
+server, listing where each is, rather than pick one. Since `claude mcp
+login|logout NAME` take a name only, and in a folder Claude Code means its
+local server first, then the project's, then the user's, signing in to or
+out of a server another one of that name hides there is refused too (the
+user's runs in the home folder).
+
+**Signing in runs in `ponsd`** (`Request::ConnectorSignIn`), so it outlives
+the app and is never inside a chat or agent: the CLI opens the owner's
+browser and takes the loopback callback itself (no `--no-browser`). One
+sign-in per server and CLI at a time (asking again returns the running
+one), up to 10 minutes (`PONS_CONNECTOR_SIGNIN_TIMEOUT_SECS`), cancellable
+(`ConnectorSignInCancel`). However the CLI ends, signed in included, its
+whole process group (Windows: job) is ended before the end is recorded, so
+nothing it started outlives it (on macOS the browser opens through `open`,
+outside the group), and the threads reading its output are joined: its
+pipes are read without blocking, so a pipe something outside the group
+still holds can't keep a reader waiting. Short commands are ended the
+same way. Without `ponsd` it's
+refused. **The sign-in child's output is never kept**: it has the
+authorization URL, codes and maybe tokens, so it is read into memory only to
+tell how the sign-in ended, in fixed words (the CLI doesn't have that
+server, it doesn't sign in with OAuth, declined or cancelled in the browser,
+timed out, the callback port was in use, couldn't be reached, or "didn't
+finish"), then dropped: not logged, not in an event, reply or chat. Errors
+from the other commands also use fixed words and an exit status: no output
+excerpt is safe, since credentials need not have a recognizable shape.
+When a sign-in ends, `ponsd` checks that server's status again,
+answers its card (below), then records the end and emits a `connector`
+event (`event: sign_in`, the sign-in's fixed fields), in that order, so
+whoever sees it ended sees the new status.
+
+**Who may do what.** Listing is a read (`pons_connectors`, any chat or
+agent). Adding and removing change the owner's CLI config: from the desktop
+freely; a chat's or agent's `pons_connector_add`/`pons_connector_remove`
+asks the owner first in every mode (`ASK_OWNER`, the settings permission),
+and `pons connector add|rm` is refused inside runs. Signing in, signing out
+and cancelling are the owner's. Like decision answers (L138), each names the
+person (`by: human:<name>`): `ponsd` refuses one without it (a missing actor
+is never taken for the owner) or with an agent's. Clients refuse them inside
+runs (`PONS_CHAT`, `PONS_LANE` or an agent `PONS_ACTOR`, the check secret
+fills and decision answers make) and for agent actors before anything is
+sent; the desktop names the signed-in user and sends them only on a click
+(`confirmHuman`), and `pons connector` names `$PONS_ACTOR` or the user in
+the terminal. A same-user program can still claim to be a person: that
+boundary is L130's. All of it is refused over remote access (the browser
+that opens is the host's).
+
+**Agents ask; the owner signs in** (`chat::connector_requests`, like secret
+requests). `pons_connector_signin` (CLI: `pons connector ask NAME --reason
+…`) names a server one of the CLIs has (and optionally which CLIs) and why;
+it starts nothing and opens no browser. The chat (a main chat, General or
+a lane's agent chat) gets a `connector_sign_in` entry, shown as a card, and
+the request is kept in `~/.pons/connector-requests.json` (name, CLIs,
+reason, chat, status, the sign-ins made for it; open for 24 hours, 10 open
+per chat, asking again for the same server returns the open one). The
+card's Sign in (per CLI) starts the sign-in with the request's id, checked
+open and for that server and CLI. The request and card name, per CLI, the
+server it means in the chat's project when asked (`servers`: client, scope,
+project; local first, then the project's, then the user's), and signing in to
+another server by that name doesn't answer it; Dismiss declines it (`ChatConnectorDecline`,
+a person only). Each finished sign-in is recorded on the request and the
+chat is told in fixed words (a Pons event `connector` in a main chat or
+General, which `ponsd` wakes; a message in a lane chat); a failed one leaves
+the card open. The request closes as signed in once every CLI it names is.
+It grants the chat nothing: the sign-in is the owner's CLIs'. A card for a
+chat on another computer says to sign in there.
+
+**The app.** Shared assets › Connectors: servers grouped by name, scope,
+project and address (different addresses never share a row), with their place
+(your config, one project, a project's `.mcp.json`, claude.ai or a plugin)
+and address, and a line per CLI with its status and Sign in / Sign in again
+/ Sign out / Cancel; Remove (user and local scope) and Add by URL (name
+suggested from the host, both installed CLIs by default). The page polls
+every 2 s while a sign-in waits for the browser; open chat cards also poll
+so returning to a chat finds a sign-in already running. The page checks
+statuses once by itself when they were never checked. The phone doesn't show the cards
+yet.
+
+What this doesn't do: it trusts what the CLIs print about status; the
+Claude Code session already running when a sign-in finishes may need its
+MCP servers reconnected; and Pons's own chats run Claude Code with
+`--strict-mcp-config`, so they get these servers' tools only through what
+their own config gives them.
+
 ## Git accounts (#97)
 
 Several GitHub identities at once, one per repo, without touching the
@@ -7072,3 +7218,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-11 | Secret requests in General (L119 + L120): open requests wait in General's list with the approvals, because an owner who watches from General otherwise never sees a lane agent's request. Through the same `general_waiting` read (a `secret_requests` field) and the asking project's own fill and decline, so there's still one record and one way to answer. `pons_general_status` gains `open_secret_requests` per repo, since a repo's chat status has only its main chat's. The card's field became a masked textarea after finding a password input drops a pasted key's line breaks; multi-line values are kept exactly (trailing line break included) and checked for lost line breaks on the host as well. The macOS keychain's limit comes from `security -i`'s 4095-byte lines: a longer value used to be split, stored cut short and echoed partly (hex) in the error. It's now refused before anything is sent, rather than passing the value in arguments or switching to the Security framework, which would change which app the keychain trusts for every existing secret. Lifting the limit (splitting values over several items, or the framework) is left for a decision. |
 | 2026-12-11 | Long keychain values (L145, owner decision 23: split): a value longer than one item holds is kept in numbered parts under the same service, with a manifest in the item under its name, rather than the Security framework (which would change which app the keychain trusts). Parts alternate between two slots (`#a…`, `#b…`) so a write never touches the parts the head names, and the head switch is one item write: a write that stops anywhere reads as the old or the new value, never a mix, and leftovers are bounded and removed by the next write or delete. The manifest carries the value's length and SHA-256 (in the keychain beside the parts, never in an error), so anything else that loses or changes a part reads as damaged instead of a wrong value. Splitting is done once, below every caller (secrets, card-saved secrets, raw items), for every backend with its own item size (macOS from the line limit, Windows 2560, the test file backend 2000); values that fit stay one item, so existing secrets are unchanged. A cap of 64 KB refuses absurd sizes. The GitHub App's private key keeps its own older chunking (`pons-parts:`), which still reads. |
 | 2026-12-11 | Decisions in sync across surfaces (decision-sync, owner report): the decisions stay in each chat's `chat.json` only, and the fix is that every reader hears about every change, rather than a second store or a client-side merge. The chat card's long poll wakes on a change to the open decisions as well as on entries, ponsd emits a status event after any chat request that changed them (not only the five decision requests: unsend and a cleared queue reopen), and every read, event and reply carries the chat's `decisions_rev`, so each surface ignores anything older than what it shows. Timing (forgetting a local close once a read agreed, comparing at the start of each wait) was tried first and failed review: an answer unsent before any read saw it closed stayed hidden, an overtaken phone poll brought back a dismissed decision, and a change between two long polls waited 25 s. A per-chat revision written in the same update as the change orders all three without clocks or cursors (a dismissal doesn't move the transcript's `seq`). An answer the owner gives in the general chat to a project's decision was impossible to record (General's mark went to General's own decision with the same id). Now General marks it in the project with evidence from its own transcript, and the project's chat is told by a Pons event in the same update, so the project's agent learns the answer without an agent's message ever counting as the owner's. Unwatched projects take only an option's label this way, since General talks to them otherwise only with the owner's yes. |
+| 2026-12-11 | Connectors (L143): Pons signs in to the CLIs' MCP servers by running each CLI's own commands (`claude mcp login`, `logout`, `list`, `add`, `remove` and the same for `codex mcp`) as child processes, rather than doing OAuth itself and writing their token stores. Claude Code keeps MCP tokens in the same keychain blob as the claude.ai login, in an undocumented format, so writing it could sign the owner out; driving the CLIs leaves every token where the CLI reads it and Pons never sees one. Sign-in runs in `ponsd` (it outlives the app and is never inside a run), only on a person's click (the Connectors page, or the card an agent's `pons_connector_signin` raises; agents never start it), and the child's output is reduced to fixed words and dropped, since it carries the authorization URL and codes. |
