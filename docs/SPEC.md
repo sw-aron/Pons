@@ -2911,7 +2911,13 @@ turns resume alongside registered repo chats, even though it isn't in the regist
     chat's status: they expire by it ([One General](#one-general)).
   - *One way to answer.* A click sends the ordinary `chat_answer` to the
     project in `repo`: no second approval path and no copied state, so
-    whichever place answers first settles both. Cards are told apart by
+    whichever place answers first settles both. Allow once saves no rule;
+    Always allow saves the same tool rule as the project's own card, in
+    that project's chat session or agent lane: never in General (unless
+    General's own chat asked) and never globally.
+    On the phone, a transcript answer takes precedence over a pending status
+    snapshot, clearing the card's actions even before status refreshes.
+    Cards are told apart by
     project, requester, lane, id and `created_at` (ids repeat between
     projects), and the answer carries `asked_at`, so a late or second click
     gets "already answered" or "expired" and never reaches another approval.

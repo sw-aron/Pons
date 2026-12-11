@@ -253,6 +253,79 @@ mod tests {
     }
 
     #[test]
+    fn both_choices_from_general_keep_the_project_cards_rule_scope() {
+        temp_home();
+        let _general = crate::chat::tests::general_lock();
+        let ws = general::ensure().unwrap();
+        let general_before = read_state(&chat_dir(&ws), &ws);
+        for lane in [None, Some("worker")] {
+            for always in [false, true] {
+                let tag = format!("waiting-choice-{}-{always}", lane.unwrap_or("chat"));
+                let a = repo(&format!("{tag}-a"));
+                let b = repo(&format!("{tag}-b"));
+                let wanted = ask(&a, "tool", lane);
+                let other = ask(&b, "tool", lane);
+                assert_eq!(wanted.id, other.id);
+                let found = collect(vec![entry(&a), entry(&b)]);
+                let shown = &found[0].approvals[0];
+                approvals::answer(
+                    Path::new(&found[0].repo),
+                    &ApprovalAnswer {
+                        always,
+                        asked_at: Some(shown.created_at),
+                        ..yes(shown.id)
+                    },
+                )
+                .unwrap();
+                assert!(approvals::list(&a, false).is_empty());
+                assert!(collect(vec![entry(&a)])[0].approvals.is_empty());
+                assert_eq!(
+                    approvals::get(&b, other.id).unwrap().status,
+                    ApprovalStatus::Pending
+                );
+                assert!(approvals::always_allowed(&b, lane).is_empty());
+                let saved = approvals::always_allowed(&a, lane);
+                assert_eq!(
+                    saved,
+                    if always {
+                        vec!["Bash".to_owned()]
+                    } else {
+                        vec![]
+                    }
+                );
+                let other_scope = if lane.is_some() { None } else { Some("worker") };
+                assert!(approvals::always_allowed(&a, other_scope).is_empty());
+                assert!(approvals::always_allowed(&a, Some("another-worker")).is_empty());
+
+                // Preserve the project card's existing tool-wide semantics:
+                // Always is not a command or prefix rule; Once saves nothing.
+                let requester = match lane {
+                    Some(lane) => approvals::Requester::Agent {
+                        lane: lane.into(),
+                        lane_path: a.join(lane),
+                        scope: vec![],
+                    },
+                    None => approvals::Requester::Chat {
+                        lanes_dir: a.join("lanes"),
+                    },
+                };
+                let next = approvals::decide(
+                    &a,
+                    &requester,
+                    "Bash",
+                    &json!({ "command": "npm run build" }),
+                    &saved,
+                );
+                assert_eq!(matches!(next, approvals::Decision::Allow), always);
+            }
+        }
+        let general_after = read_state(&chat_dir(&ws), &ws);
+        assert_eq!(general_before.always_allow, general_after.always_allow);
+        assert_eq!(general_before.lane_always, general_after.lane_always);
+        assert_eq!(general_before.approvals, general_after.approvals);
+    }
+
+    #[test]
     fn a_broken_or_missing_project_leaves_the_others() {
         let (ok, broken) = (repo("waiting-ok"), repo("waiting-broken"));
         ask(&ok, "tool", None);
