@@ -1595,6 +1595,16 @@ blocker; other lanes as last snapshotted), and the notification kind
 `lanes_overlap` reports a pair when it starts overlapping, which reaches the
 desktop, the phone and the main chat like any other event.
 
+Overlap warnings keep binary and large files in the result but omit their
+line ranges: if trunk or either lane's version is over 1 MiB, contains a NUL
+in its first 8 KiB, or is not UTF-8, only the path is reported. Other files
+use a line-only diff with the same ranges as before, without word-level
+refinement (#248). A process-wide LRU remembers at most 512 pair results,
+including empty results, keyed by repository root, trunk commit and both
+lane commits. Changing any of those commits recomputes the pair; lane names
+come from the current lanes. Per-repository cache counters have their own
+512-repository LRU and reset on eviction or process restart.
+
 ## Change sets (multi-repo changes, M6)
 
 One intent often spans repos (an API change and its client). A **change

@@ -55,7 +55,8 @@ pub use checks::{
     run_command_check,
 };
 pub use conflicts::{
-    ConflictContext, ConflictFile, ConflictHunk, LaneOverlap, LineRange, OverlapFile, TrunkChange,
+    ConflictContext, ConflictFile, ConflictHunk, LaneOverlap, LineRange, OverlapCacheStats,
+    OverlapFile, TrunkChange,
 };
 pub use error::{Error, Result};
 pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};
