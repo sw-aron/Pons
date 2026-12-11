@@ -506,6 +506,7 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
                         since: None,
                         limit: None,
                         wait_ms: None,
+                        decisions_rev: None,
                     },
                 )
                 .await
