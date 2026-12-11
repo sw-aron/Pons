@@ -1059,6 +1059,21 @@ impl Remote {
             Ok(d) => d,
             Err(response) => return response,
         };
+        // An answer given in the general chat is marked where that chat is:
+        // its evidence is this computer's General transcript, which a caller
+        // over remote access doesn't speak for (decision-sync).
+        if matches!(
+            envelope.request,
+            Request::ChatDecisionMark {
+                in_general: true,
+                ..
+            }
+        ) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "an answer given in the general chat is marked by the general chat on its own computer, not over remote access",
+            );
+        }
         // The main chat starts any agent and lands, so talking to it (or
         // resetting or ending it) needs what starting an unscoped agent
         // needs (maintainer). Choosing which events wake it is the same: they

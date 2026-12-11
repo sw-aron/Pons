@@ -84,10 +84,101 @@ test("a late answer doesn't bring back what was decided", () => {
   assert.deepEqual(questions(all)[there(mini)], []);
 });
 
+// decision-sync: answered on the Decisions page, then the answer is taken back
+// (unsent, or the queue cleared) and the chat opens the decision again. Its
+// card shows it; the page and the sidebar's count must too.
+test('a decision answered here that opens again shows again', () => {
+  let all = look(NO_DECISIONS, [book, mini], null, answers);
+  const [d] = answers[there(mini)];
+  all = decisionClosed(all, there(mini), d);
+  assert.deepEqual(questions(all)[there(mini)], []);
+  // The chat has it closed ...
+  all = chatRead(all, there(mini), read());
+  // ... then open again: the same id, asked at the same moment.
+  all = chatRead(all, there(mini), read(d));
+  assert.deepEqual(questions(all)[there(mini)], ['mini']);
+  assert.equal(openCount(all.byChat), 2);
+  // Answered here again, it goes until the chat says otherwise.
+  all = decisionClosed(all, there(mini), d);
+  all = chatRead(all, there(mini), read(d));
+  assert.deepEqual(questions(all)[there(mini)], []);
+  // A read that failed says nothing about it.
+  all = chatRead(all, there(mini), { decisions: [], error: 'offline' });
+  all = chatRead(all, there(mini), read(d));
+  assert.deepEqual(questions(all)[there(mini)], []);
+});
+
 // The phone has its own copy of these (L138).
+test('closing another decision does not acknowledge a server read', () => {
+  const a = ask(1), b = ask(2);
+  let all = chatRead(NO_DECISIONS, 'project', read(a, b));
+  all = decisionClosed(all, 'project', a);
+  all = decisionClosed(all, 'project', b);
+  all = chatRead(all, 'project', read(a, b));
+  assert.deepEqual(questions(all).project, [], 'a late read must not restore either answer');
+});
+
+// Reads, events and replies carry the chat's decisions_rev (decision-sync).
+const readAt = (rev, ...decisions) => ({ decisions, error: null, rev });
+
+test('an answer reopened before any closed read is visible again', () => {
+  const d = ask(1);
+  let all = chatRead(NO_DECISIONS, 'project', readAt(1, d));
+  // The answer's reply gives the decision the revision it closed at.
+  all = decisionClosed(all, 'project', { ...d, rev: 2 });
+  // A read from before the answer, still in flight: hidden.
+  all = chatRead(all, 'project', readAt(1, d));
+  assert.deepEqual(questions(all).project, []);
+  // The owner unsends before the sidebar's next read. No read saw it closed.
+  // These are successful reads after the unsend, not an old in-flight read.
+  for (let i = 0; i < 3; i++) all = chatRead(all, 'project', readAt(3, d));
+  assert.deepEqual(questions(all).project, ['1?']);
+  // And a read older than that, arriving late, doesn't undo it.
+  all = chatRead(all, 'project', readAt(2));
+  assert.deepEqual(questions(all).project, ['1?']);
+});
+
+test('with revisions, a late read never undoes a newer one', () => {
+  const a = ask(1), b = ask(2);
+  let all = chatRead(NO_DECISIONS, 'project', readAt(5, a, b));
+  // Dismissed elsewhere: the event's read is newer.
+  all = chatRead(all, 'project', readAt(6, b));
+  all = chatRead(all, 'project', readAt(5, a, b));
+  assert.deepEqual(questions(all).project, ['2?']);
+  // A failed read keeps what's shown and says why.
+  all = chatRead(all, 'project', { decisions: [], error: 'offline', rev: 4 });
+  assert.deepEqual([questions(all).project, all.byChat.project.error], [['2?'], 'offline']);
+  // Closed here after a read already that new: nothing to guard.
+  all = chatRead(all, 'project', readAt(8));
+  all = decisionClosed(all, 'project', { ...b, rev: 7 });
+  assert.equal(all.closed.size, 0);
+  // Closed here, then another closed elsewhere before the reply's read: the
+  // read at the reply's revision or later decides, and keeps it hidden.
+  const c = ask(3);
+  all = chatRead(all, 'project', readAt(9, c, a));
+  all = decisionClosed(all, 'project', { ...c, rev: 10 });
+  all = chatRead(all, 'project', readAt(9, c, a));
+  assert.deepEqual(questions(all).project, ['1?']);
+  all = chatRead(all, 'project', readAt(11));
+  assert.deepEqual([questions(all).project, all.closed.size], [[], 0]);
+});
+
 for (const [app, rules] of [['desktop', desktop], ['phone', phone]]) {
   const { CLOSED_PANEL, newestDecision, panelRead, stillSend, tapAllowed, TAP_GUARD_MS, UNDO_MS } = rules;
   const opened = (...decisions) => ({ ...panelRead(CLOSED_PANEL, decisions), open: true });
+
+  test(`${app}: a status with older decisions keeps the ones shown`, () => {
+    const { statusRead } = rules;
+    const shown = { running: false, decisions: [], decisions_rev: 6 };
+    const late = { running: true, decisions: [ask(1)], decisions_rev: 5 };
+    assert.deepEqual(statusRead(shown, late), { running: true, decisions: [], decisions_rev: 6 });
+    assert.equal(statusRead(shown, { ...late, decisions_rev: 6 }).decisions.length, 1);
+    assert.equal(statusRead(null, late), late);
+    // A host without revisions: as before, the latest wins.
+    const old = { running: true, decisions: [ask(1)] };
+    assert.equal(statusRead(shown, old), old);
+    assert.equal(statusRead({ decisions: [] }, late), late);
+  });
 
   test(`${app}: the panel starts closed and stays open while nothing is new`, () => {
     const first = panelRead(CLOSED_PANEL, [ask(1), ask(2)]);

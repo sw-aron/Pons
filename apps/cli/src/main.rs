@@ -7892,6 +7892,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     since,
                     limit: Some(limit),
                     wait_ms: None,
+                    decisions_rev: None,
                 },
             )
             .await?;
@@ -8736,6 +8737,7 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
                     message,
                     by,
                     via: cli(),
+                    in_general: false,
                 },
             )
             .await?;
@@ -8965,6 +8967,7 @@ async fn follow_chat(
                 since: Some(since),
                 limit: None,
                 wait_ms: Some(pons_api::CHAT_MAX_WAIT_MS),
+                decisions_rev: None,
             },
         )
         .await?;

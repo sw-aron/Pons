@@ -109,6 +109,10 @@ message has scrolled away. Still ask in your reply as usual.
   secrets or anything Pons asks them to allow.
 - These are for what you ask yourself; they land in this chat whatever `repo`
   says. A project's own open decisions show in `pons_general_status`.
+- When the person answers one of a project's decisions here, mark it with
+  `pons_decision_mark` and `repo=<project>`, only with what they said (an
+  option's label for a project you don't watch). It closes in the project
+  and its chat is told the answer, so don't also send it there.
 
 ## Secrets from the person
 

@@ -420,8 +420,13 @@ export interface Decision {
   /** Unix milliseconds. */
   created_at: number;
   closed_at?: number;
+  /** The chat's `decisions_rev` when this one last changed: an answer's or
+   * dismissal's reply says which reads already include it (decision-sync). */
+  rev?: number;
   /** Who answered, dismissed or withdrew it, and from which client (L138). */
   closed_by?: string;
+  /** Answered in the general chat (decision-sync): the person's message there. */
+  answered_in?: { chat: string; message: number; from: string };
   closed_via?: {
     client: "desktop" | "phone" | "cli" | "mcp" | "remote" | "peer" | "local";
     /** ponsd worked `client` out itself (a remote token), not the client's word. */
@@ -492,6 +497,10 @@ export interface ChatStatus {
   watches?: GeneralWatch[];
   /** Decisions waiting for the owner (L116), oldest first. */
   decisions?: Decision[];
+  /** Goes up with every change to the chat's decisions (decision-sync): show
+   * decisions only from a status at least as new as the one shown. Absent from
+   * hosts older than it. */
+  decisions_rev?: number;
   running: boolean;
   turn: number | null;
   turn_started_at: number | null;

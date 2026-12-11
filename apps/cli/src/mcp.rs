@@ -338,8 +338,10 @@ pub struct DecisionMarkArgs {
     /// What the person answered: the option's label, or their own words.
     pub answer: String,
     /// The person's message that answers it (its seq in pons_chat_log). Defaults to their latest one.
+    /// In the general chat, for a project's decision: the message in the general chat.
     pub message: Option<u64>,
-    /// Path inside the repo, or "@general". Inside a Pons chat it's always that chat.
+    /// Path inside the repo, or "@general". Inside a Pons chat it's always that chat, except that the
+    /// general chat names a project here to mark that project's decision, answered in the general chat.
     pub repo: Option<String>,
 }
 
@@ -3924,6 +3926,7 @@ repo through Pons); every pons_chat_* tool takes it."
             since: args.since,
             limit: args.limit,
             wait_ms: args.wait_ms,
+            decisions_rev: None,
         };
         if let Some(elsewhere) = self.read_elsewhere(&args.repo, &request).await {
             return elsewhere;
@@ -4293,15 +4296,25 @@ instead, use pons_decision_mark."
 
     #[tool(
         description = "Record that the owner answered a decision in the chat (L116), e.g. \"A for the first\". Only what they \
-actually said: it needs a message from a person sent after the decision was recorded. Sends nothing."
+actually said: it needs a message from a person sent after the decision was recorded. Sends nothing. In the general chat, \
+repo=<project> marks that project's decision (from pons_general_status) that the owner answered in the general chat: it \
+closes there and the project's chat is told the answer."
     )]
     async fn pons_decision_mark(
         &self,
         Parameters(args): Parameters<DecisionMarkArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let repo = match Self::decision_chat("pons_decision_mark", args.repo) {
-            Ok(repo) => repo,
+        let in_general = match Self::project_from_general(args.repo.as_deref()) {
+            Ok(project) => project,
             Err(refused) => return Ok(refused),
+        };
+        let from_general = in_general.is_some();
+        let repo = match in_general {
+            Some(project) => Some(project),
+            None => match Self::decision_chat("pons_decision_mark", args.repo) {
+                Ok(repo) => repo,
+                Err(refused) => return Ok(refused),
+            },
         };
         self.run(
             repo,
@@ -4311,9 +4324,38 @@ actually said: it needs a message from a person sent after the decision was reco
                 message: args.message,
                 by: Self::env_actor(),
                 via: Self::via(),
+                in_general: from_general,
             },
         )
         .await
+    }
+
+    /// The project whose decision the general chat marks (decision-sync):
+    /// Some when this server is the general chat's and `repo` names a
+    /// project on this computer. A project on another computer is refused:
+    /// what the owner said in General is on this one.
+    fn project_from_general(repo: Option<&str>) -> Result<Option<String>, CallToolResult> {
+        use pons_api::chat::approvals::RunContext;
+        use pons_api::chat::general;
+        let Some(Some(RunContext::Chat { root })) =
+            repo.map(|_| RunContext::from_env(Path::new(".")))
+        else {
+            return Ok(None);
+        };
+        let repo = repo.unwrap_or_default().trim();
+        if !general::is_general(&root)
+            || repo.is_empty()
+            || general::resolve(Path::new(repo)).is_some()
+        {
+            return Ok(None);
+        }
+        if elsewhere::is_reference(repo) {
+            return Err(CallToolResult::error(vec![ContentBlock::text(
+                "pons_decision_mark marks a project's decision from the general chat only for projects on this computer; \
+for one on another computer, tell its chat with pons_general_send",
+            )]));
+        }
+        Ok(Some(repo.to_owned()))
     }
 
     #[tool(

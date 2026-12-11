@@ -74,6 +74,7 @@ async fn chat_entries(client: &mut Client, root: &Path) -> Vec<Value> {
                 since: None,
                 limit: Some(10_000),
                 wait_ms: None,
+                decisions_rev: None,
             },
         )
         .await

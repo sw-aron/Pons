@@ -298,6 +298,10 @@ pub struct ChatState {
     /// The last decision id given out.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_decision: u64,
+    /// Goes up whenever `decisions` change, however they change (see
+    /// [`update`]): the order of what clients read (decision-sync).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub decisions_rev: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -588,6 +592,12 @@ pub struct ChatStatus {
     /// for them: they're questions the chat left to answer when convenient.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<decisions::Decision>,
+    /// The decisions' revision (decision-sync): goes up with every change
+    /// to them. A client keeps the highest it has shown and ignores reads,
+    /// events and answers with a lower one; `ChatLog`'s wait returns as
+    /// soon as it differs from the one sent. Only compare within one chat.
+    #[serde(default)]
+    pub decisions_rev: u64,
     /// Secrets the chat asked for (L120): open, saved, and the latest
     /// closed ones. Names and reasons, never values.
     #[serde(default)]
@@ -766,6 +776,9 @@ pub(crate) struct Chat {
     /// Entries already appended to the transcript during this update (by
     /// [`Chat::flush`]); still returned to the caller.
     written: Vec<ChatEntry>,
+    /// The decisions' revision if this update changes them (see
+    /// [`decisions::revise`]).
+    next_decisions_rev: u64,
 }
 
 impl shell::Entries for Chat {
@@ -867,13 +880,17 @@ fn update<T>(
     lock.lock().map_err(|e| format!("locking chat: {e}"))?;
     let mut state = read_state(&dir, root);
     recover_unflushed(&dir, &mut state)?;
+    let decisions_then = state.decisions.clone();
+    let next_decisions_rev = decisions::next_rev(&state);
     let mut chat = Chat {
         state,
         dir: dir.clone(),
         new: Vec::new(),
         written: Vec::new(),
+        next_decisions_rev,
     };
     let out = f(&mut chat)?;
+    decisions::revise(&mut chat.state, &decisions_then, next_decisions_rev);
     // State first (an atomic rename, carrying the entries), then the
     // transcript: a crash in between is repaired by the next update.
     chat.state.unflushed = chat.new.clone();
@@ -936,6 +953,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         general: general::is_general(Path::new(&state.repo)),
         watches: state.watches.clone(),
         decisions: decisions::open(state),
+        decisions_rev: state.decisions_rev,
         secret_requests: secrets::for_chat(Path::new(&state.repo), None),
         sandboxed: match &state.live {
             Some(p) => p.sandboxed,
@@ -1046,7 +1064,7 @@ pub fn open(root: &Path, limit: Option<usize>) -> Result<ChatOpened, String> {
         }
         Ok(())
     })?;
-    let log = log(root, None, limit, None);
+    let log = log(root, None, limit, None, None);
     Ok(ChatOpened {
         created,
         entries: log.entries,
@@ -1834,16 +1852,24 @@ fn archived_since(dir: &Path, since: u64) -> Vec<ChatEntry> {
 /// Transcript entries after `since` (a `seq`), or the last `limit` entries
 /// of the current session. With `since`, entries of sessions that ended
 /// after it come first. With `wait`, waits up to that long for an entry
-/// after `since` to arrive.
+/// after `since` to arrive, or for the decisions' revision to differ from
+/// `decisions_rev` (the one the client shows; without it, from the one
+/// when the wait began).
 pub fn log(
     root: &Path,
     since: Option<u64>,
     limit: Option<usize>,
     wait: Option<Duration>,
+    decisions_rev: Option<u64>,
 ) -> ChatLog {
     let dir = chat_dir(root);
     let deadline = wait.map(|w| std::time::Instant::now() + w);
     let target = shell::Target::Main(root.to_owned());
+    // A change to the decisions adds no entry (a dismissal, a withdrawal)
+    // but the chat's card must show it at once, like the Decisions page and
+    // the phone (decision-sync). The client says which revision it shows,
+    // so a change between two of its polls returns the next one at once.
+    let mut decisions_then = decisions_rev;
     loop {
         shell::try_catch_up(&target);
         let mut entries = read_entries(&dir);
@@ -1860,11 +1886,19 @@ pub fn log(
             entries.drain(..entries.len() - limit);
         }
         let waiting = deadline.is_some_and(|d| std::time::Instant::now() < d);
-        if !entries.is_empty() || !waiting {
+        let decisions_now = waiting.then(|| read_state(&dir, root).decisions_rev);
+        let decided = match (decisions_then, decisions_now) {
+            (Some(then), Some(now)) => then != now,
+            _ => false,
+        };
+        if !entries.is_empty() || !waiting || decided {
             return ChatLog {
                 entries,
                 status: status(root),
             };
+        }
+        if decisions_then.is_none() {
+            decisions_then = decisions_now;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -3894,7 +3928,7 @@ warning: something on stderr
         assert_eq!(unsent.message.text, "second");
         let ids: Vec<u64> = unsent.status.queue.iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![third.id], "only the unsent message left");
-        let entries = log(&root, None, None, None).entries;
+        let entries = log(&root, None, None, None, None).entries;
         assert!(entries.iter().any(|e| e.entry
             == ChatEntryKind::MessageUnsent {
                 id: second.id,
@@ -4059,7 +4093,7 @@ warning: something on stderr
         // SAFETY: only this test in the crate reads PONS_CLAUDE.
         unsafe { std::env::set_var("PONS_CLAUDE", "/nonexistent/claude") };
         drain(&root, &|v| emitted.lock().unwrap().push(v)).unwrap();
-        let entries = log(&root, None, None, None).entries;
+        let entries = log(&root, None, None, None, None).entries;
         let ends: Vec<&ChatEntryKind> = entries
             .iter()
             .map(|e| &e.entry)
@@ -4089,14 +4123,14 @@ warning: something on stderr
         )
         .unwrap();
         assert_eq!(stop(&root, true, false).unwrap().queued, 0);
-        let last = log(&root, None, Some(1), None).entries;
+        let last = log(&root, None, Some(1), None, None).entries;
         assert!(
             matches!(&last[0].entry, ChatEntryKind::Notice { text } if text.contains("dropped 1"))
         );
         let reset = reset(&root).unwrap();
         assert!(reset.session_id.is_none());
         assert_eq!(
-            log(&root, None, None, None).entries.len(),
+            log(&root, None, None, None, None).entries.len(),
             1,
             "fresh transcript"
         );
@@ -4460,7 +4494,7 @@ warning: something on stderr
         .map(|v| v.to_string())
         .join("\n");
         let notices = |root: &Path| {
-            log(root, None, None, None)
+            log(root, None, None, None, None)
                 .entries
                 .into_iter()
                 .filter(|e| matches!(&e.entry, ChatEntryKind::Notice { text } if text.contains("context is")))

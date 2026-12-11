@@ -525,7 +525,9 @@ pub enum Request {
     },
     /// The main chat's transcript: entries after `since` (a `seq`), else the
     /// last `limit` (default 200). `wait_ms` (at most 30000) waits for an
-    /// entry after `since` to arrive, for live views.
+    /// entry after `since` to arrive, for live views, or for the decisions
+    /// to change: from `decisions_rev` (the `ChatStatus.decisions_rev` the
+    /// client shows) if given, so a change between two polls returns at once.
     ChatLog {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since: Option<u64>,
@@ -533,6 +535,8 @@ pub enum Request {
         limit: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decisions_rev: Option<u64>,
     },
     /// Open the main chat (#128): create its storage and current session if
     /// they don't exist yet and return the session's last `limit` entries
@@ -736,6 +740,12 @@ pub enum Request {
         by: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         via: Option<via::Via>,
+        /// The person answered this project's decision in the general chat
+        /// (decision-sync): `message` is theirs there, and the project's chat
+        /// is told the answer (see `chat::decisions::mark_in_general`).
+        /// Refused over remote access.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_general: bool,
     },
     /// Answer a decision as a person: it closes and the answer is sent to the
     /// chat as that person's message, at once. Needs `by` (a person) and a
@@ -1076,10 +1086,11 @@ pub fn execute_chat(
             since,
             limit,
             wait_ms,
+            decisions_rev,
         } => {
             let _ = ensure_runner(root);
             let wait = wait_ms.map(|ms| std::time::Duration::from_millis(ms.min(CHAT_MAX_WAIT_MS)));
-            json(&chat::log(root, since, limit, wait))
+            json(&chat::log(root, since, limit, wait, decisions_rev))
         }
         Request::ChatOpen { limit } => {
             let opened = chat::open(root, limit)?;
@@ -1195,6 +1206,7 @@ pub fn execute_chat(
             message,
             by,
             via,
+            in_general: false,
         } => json(&chat::decisions::mark(
             root,
             id,
@@ -1203,6 +1215,20 @@ pub fn execute_chat(
             by.as_deref(),
             via,
         )?),
+        Request::ChatDecisionMark {
+            id,
+            answer,
+            message,
+            by,
+            via,
+            in_general: true,
+        } => {
+            let marked =
+                chat::decisions::mark_in_general(root, id, &answer, message, by.as_deref(), via)?;
+            // The project's chat was told: a turn answers it.
+            ensure_runner(root)?;
+            json(&marked)
+        }
         Request::ChatDecisionAnswer { answer } => {
             let sent = chat::decisions::answer(root, &answer)?;
             ensure_runner(root)?;

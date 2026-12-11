@@ -199,7 +199,7 @@ export default function MainChat() {
                   await chat.refresh();
                 }}
                 dismiss={async (id) => {
-                  await client.decisionDismiss(repo, id);
+                  chat.closeDecision(await client.decisionDismiss(repo, id));
                   await chat.refresh();
                 }}
               />

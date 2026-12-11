@@ -11,6 +11,7 @@ import {
   type AttachmentInput, type ChatAttachmentData, type ChatStatus, type SendExtras, type ShellOutput,
 } from "../api";
 import type { Go } from "../App";
+import { closeDecisionStatus, readDecisionStatus, type DecisionStatus } from "../decisionRules";
 import { isGeneral, isRemote } from "../machineRoute";
 import { AwayLine, useRepoMachine } from "../machines";
 import { Markdown, type CodeActions } from "../markdown";
@@ -36,7 +37,8 @@ type ResultEntry = Extract<ChatEntry, { kind: "tool_result" }>;
 
 /** Where a chat panel's transcript comes from and goes to. */
 export interface ChatSource<S extends ChatStatus = ChatStatus> {
-  log: (opts: { since?: number; limit?: number; waitMs?: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
+  /** `decisionsRev`: the decisions' revision shown (decision-sync), so a wait returns once they change. */
+  log: (opts: { since?: number; limit?: number; waitMs?: number; decisionsRev?: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
   /** The first load, when opening also makes the session (the main chat's `chat_open`, #128). */
   open?: (opts: { limit: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
   send: (text: string, extras: SendExtras) => Promise<{ status: S }>;
@@ -110,7 +112,21 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   }, [agentOptions, kind]);
   const keeps = isRemote(repo) && isGeneral(repo);
   const [entries, setEntries] = useState<ChatEntry[]>(() => (keeps && lastSeen.get(repo)?.entries) || []);
-  const [status, setStatus] = useState<S | null>(() => ((keeps && lastSeen.get(repo)?.status) || null) as S | null);
+  const [decisionStatus, setShown] = useState<DecisionStatus<S>>(() => ({
+    status: ((keeps && lastSeen.get(repo)?.status) || null) as S | null,
+    closed: new Map(),
+  }));
+  const { status } = decisionStatus;
+  // The decisions' revision shown (decision-sync): the long poll sends it, and
+  // a status with older decisions (a reply that was overtaken) keeps them.
+  const decisionsRev = useRef<number | undefined>(status?.decisions_rev);
+  const setStatus = (next: S) => {
+    if (next.decisions_rev !== undefined) {
+      decisionsRev.current = Math.max(decisionsRev.current ?? 0, next.decisions_rev);
+    }
+    setShown((s) => readDecisionStatus(s, next));
+  };
+  useEffect(() => { if (status?.decisions_rev !== undefined) decisionsRev.current = status.decisions_rev; }, [status]);
   useEffect(() => { if (keeps && status) lastSeen.set(repo, { entries, status }); }, [keeps, repo, entries, status]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -165,7 +181,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
       }
       while (!cancelled) {
         try {
-          const next = await sourceRef.current.log({ since: lastSeq.current, waitMs: WAIT_MS });
+          const next = await sourceRef.current.log({ since: lastSeq.current, waitMs: WAIT_MS, decisionsRev: decisionsRev.current });
           if (cancelled) return;
           add(next.entries);
           setStatus(next.status);
@@ -275,8 +291,10 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           {isGeneral(repo) && <WaitingList go={go} chat={repo} />}
           {kind === "main" && (
             <ChatDecisions key={repo} repo={repo} decisions={status?.decisions ?? []}
-              onDone={(done, next) => setStatus((s) => (next as S | null)
-                ?? (s && { ...s, decisions: s.decisions?.filter((d) => d.id !== done.id) }))} />
+              onDone={(done, next) => {
+                if (next) setStatus(next as S);
+                else setShown((s) => closeDecisionStatus(s, done));
+              }} />
           )}
           <ErrorBox error={error ?? (connError && !away ? `Can't reach the chat: ${connError}` : null)} />
           <AwayLine machine={machine} tail="Your draft stays here." />

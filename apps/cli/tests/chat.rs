@@ -2801,6 +2801,62 @@ fn decisions_wait_for_a_person() {
     assert!(has("allow", "pons_decision_add") && has("allow", "pons_decision_mark"));
 }
 
+/// decision-sync: the owner answers a project's decision in the general chat.
+/// General marks it in the project, not one of its own with the same id, and
+/// the project's chat is told.
+#[test]
+fn general_marks_a_projects_decision_the_owner_answered_there() {
+    let env = Env::new();
+    let root = env.root.to_string_lossy().into_owned();
+    env.ok(&[
+        "chat",
+        "decision",
+        "add",
+        "Pay for X?",
+        "-o",
+        "Yes",
+        "-o",
+        "No",
+    ]);
+    let general = env.json(&["chat", "--general", "status"])["repo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &general)]);
+    // General's own decision 1.
+    let (is_error, text) = mcp.call_tool(
+        "pons_decision_add",
+        json!({ "decisions": [{ "question": "Rename Y?", "options": [{ "label": "Yes" }, { "label": "No" }] }] }),
+    );
+    assert!(!is_error, "{text}");
+    env.ok(&["chat", "send", "--general", "Yes, pay for X", "--wait"]);
+    let (is_error, text) = mcp.call_tool(
+        "pons_decision_mark",
+        json!({ "repo": root, "id": 1, "answer": "Yes" }),
+    );
+    assert!(!is_error, "{text}");
+    child.kill().unwrap();
+
+    let own = env.json(&["chat", "--general", "decisions"]);
+    assert_eq!(
+        own[0]["question"], "Rename Y?",
+        "General's own stays open: {own}"
+    );
+    assert_eq!(env.json(&["chat", "decisions"]), json!([]));
+    let all = env.json(&["chat", "decisions", "--all"]);
+    assert_eq!(all[0]["answer"], "Yes", "{all}");
+    assert_eq!(all[0]["answered_in"]["chat"], "@general", "{all}");
+    assert_eq!(all[0]["closed_via"]["client"], "mcp", "{all}");
+    let told = env.entries().into_iter().any(|e| {
+        e["kind"] == "event"
+            && e["text"]
+                .as_str()
+                .unwrap()
+                .contains("Answered in the general chat")
+    });
+    assert!(told, "the project's chat is told");
+}
+
 /// Call `tool` while the owner answers approval `id` with `answer`, after
 /// `before` has run.
 fn call_and_answer(

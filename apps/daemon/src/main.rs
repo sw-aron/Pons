@@ -168,6 +168,11 @@ impl Daemon {
                 | Request::ChatSecretDecline { .. }
                 | Request::ChatSecretDelete { .. }
         ) || matches!(&request, Request::ChatSecretAsk { lane: None, .. });
+        // And anything else that changes the open decisions: taking back an
+        // answer (unsend, a cleared queue) opens its decision again. The
+        // phone follows a chat by these events (decision-sync).
+        let decisions_before =
+            (!decision_event && request.is_write()).then(|| pons_api::chat::decisions::rev(&root));
         let repo = root.clone();
         // The chat whose `!` commands this request may start or move.
         let shell_target = pons_api::chat::shell::Target::new(
@@ -196,7 +201,9 @@ impl Daemon {
                 "approval": approval,
             }));
         }
-        if decision_event && result.is_ok() {
+        let decisions_changed =
+            decisions_before.is_some_and(|before| before != pons_api::chat::decisions::rev(&repo));
+        if (decision_event || decisions_changed) && result.is_ok() {
             events::emit(serde_json::json!({
                 "type": "chat",
                 "event": "status",

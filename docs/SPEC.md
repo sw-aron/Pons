@@ -2322,9 +2322,10 @@ event. Like agent runs they're copied into `agent_runs` lazily (`log`,
 running totals.
 
 **API.** Requests (socket, `/v1/rpc`, in-process): `chat_send {text, from?,
-model?, effort?, attachments?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?}` →
+model?, effort?, attachments?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?, decisions_rev?}` →
 `{entries, status}` (`wait_ms` ≤ 30000 long-polls for an entry after `since`,
-so clients follow without a stream); `chat_open {limit?}` → `{created,
+so clients follow without a stream, or for the decisions' revision to differ
+from `decisions_rev`, see [Decisions](#decisions-l116)); `chat_open {limit?}` → `{created,
 entries, status}` (#128: creates the chat's storage and current session if
 missing; never starts the agent); `chat_status` → `ChatStatus {repo,
 running, turn, turn_started_at, queued, queue, session_id, model, turns,
@@ -3573,8 +3574,8 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
 - **What's stored.** In the chat's `chat.json` (`decisions`), so they outlive
   sessions: `{id, question, context?, options: [{label, description?}] (2-4),
   recommended?, reason?, state (open, answered, dismissed, withdrawn),
-  answer?, message?, note?, asked_by?, closed_by?, closed_via?, after,
-  created_at, closed_at?}`. `id` counts up per chat; `message` is the `seq` of the
+  answer?, message?, note?, asked_by?, closed_by?, closed_via?, answered_in?,
+  after, created_at, closed_at?, rev?}`. `id` counts up per chat; `message` is the `seq` of the
   person's message with the answer, `after` the chat's last `seq` when it was
   recorded. At most 30 open; the 50 latest closed are kept. The question,
   labels and reasons are cut to one line (so they can't pose as more of the
@@ -3586,7 +3587,8 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   via?}`, `chat_decision_dismiss {id, by, via}` → `Decision`;
   `chat_decision_answer {id, option? | text?, by, via}` → `{decision, id,
   queued, status}`. `option` is a label or its number. Each write emits a
-  `chat` `status` event.
+  `chat` `status` event, and so does any other chat request that changes the
+  open decisions (an answer taken back opens its decision again).
 - **Answering sends a message.** The person's answer goes to the chat as
   their ordinary message, through the normal queue (a running turn is fine):
   `Decision 3: Pay for X?` / `My answer: Yes`. It's queued in the same update
@@ -3602,12 +3604,30 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   if `--actor`/`actor` claims a person or the actor environment is missing.
   This includes General sending into a repo chat, so an agent's message
   cannot become evidence of an owner's answer.
+- **Answered in the general chat** (decision-sync). General sees the
+  projects' open decisions (`pons_general_status`), so the owner answers
+  them there too. General marks such an answer with `pons_decision_mark
+  repo=<project>` (`chat_decision_mark {..., in_general: true}`, sent to the
+  project): the evidence is a person's message in General's transcript
+  (current session) that General has read, sent at or after the decision was
+  recorded (`message` is its seq there; default the latest). The decision
+  records it as `answered_in: {chat: "@general", message, from}` (`message`
+  stays empty, since it's not the project's), and in the same update the
+  project's chat gets a Pons event, `Decision 3: Pay for X?` / `Answered in
+  the general chat by human:aron: Yes`, which starts a turn like an answer
+  does. A project General doesn't watch gets only one of the decision's
+  options this way, never other words: General otherwise talks to it only
+  with the owner's yes. Only this computer's projects (the evidence is in
+  this computer's General); refused for `@machine:` references and over
+  `/v1/rpc`. Everything else in General's decision tools stays in General's
+  own list.
 - **Only a person answers or dismisses.** A `by` that isn't `human:` is
   refused; `pons_decision_answer` and `pons_decision_dismiss` are in the
   self-tool denies, refused by the policy in every mode (even if "always
   allowed"), and refused by `pons mcp` and the CLI inside chats and agents.
   The chat may add, withdraw and mark without asking, only in its own chat
-  (`repo` is ignored); lane agents may do none of it. Over remote,
+  (`repo` is ignored, except General's mark naming a project, above); lane
+  agents may do none of it. Over remote,
   `chat_decisions` is `read` and the rest need what `chat_send` needs; the
   person is the principal, and a `by` naming an agent stays an agent.
 - **Who and from where (L138).** Answering and dismissing need `by` naming
@@ -3677,6 +3697,50 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   "3" when it's only decisions, "2 of 5 waiting" in the accent colour when
   two block work, "2 waiting" when all do. Nothing is added to the transcript
   but the sent message.
+- **One state everywhere** (decision-sync). The decisions live only in the
+  chat's `chat.json`; every surface shows the latest read of it and is told
+  when it changes. Reads, events and replies race, so they're ordered by a
+  revision, not by when they arrive:
+  - **The revision.** `chat.json`'s `decisions_rev` goes up in the same
+    update as any change to the decisions, however it's made (recorded,
+    answered, dismissed, withdrawn, marked, opened again by unsend or a
+    cleared queue, pruned): `chat::update` compares them before and after.
+    It is one more than before and never below the clock in milliseconds,
+    so a chat deleted and made again doesn't count from 1 under a client
+    that remembers the old one. It is only compared within one chat.
+    Every `ChatStatus` (reads, `chat_log`, `status` events, answer replies)
+    has it as `decisions_rev`, and each decision changed carries it as
+    `rev`, so `chat_decision_answer`'s `decision` and
+    `chat_decision_dismiss`'s reply say the revision of the close.
+  - **Clients ignore older.** Each surface keeps the highest revision it
+    shows for a chat and takes decisions only from a status at least that
+    new; an older one (an overtaken poll, a late event or reply) keeps the
+    decisions shown and brings the rest (`statusRead`, in the desktop's and
+    the phone's `decisionRules.ts`). The phone's chat hook does this for
+    polls, events and its own replies; the desktop's chat card for its long
+    poll and replies. A status without `decisions_rev` (an older host) is
+    taken as before.
+    A dismissal reply hides only that decision until a full read reaches
+    its `rev`; it never advances the list's revision or the long-poll
+    cursor. Thus other closes in an intermediate full read still apply.
+    The phone also applies the dismissal reply immediately and queues a
+    refresh requested during a poll to run as soon as that poll finishes.
+  - **The chat card** follows the chat's `chat_log` long poll, which sends
+    `decisions_rev` (the one shown) and returns as soon as the chat's
+    differs, even when the change came between two polls (remote views wait
+    1 s between them). Without it, the wait compares with the revision when
+    it began. ponsd emits a `status` event after any chat request that
+    changed the revision.
+  - **The Decisions page and the sidebar count** read each chat through its
+    sidebar row (events, and a 5 s poll), ignoring a read older than the one
+    shown. One answered or dismissed on the page is hidden until a read at
+    the reply's `rev` or later, which already includes the close and so
+    decides: one that opened again meanwhile (answered, then unsent before
+    any read saw it closed) shows. With an older host (no revisions), it is
+    hidden until a read no longer has it. Closing another decision locally
+    is not a server acknowledgement of earlier closes. "Recently decided"
+    reads again while unfolded whenever the open ones or the listed chats
+    change; only the current history request may update that list.
 - **Approvals aren't decisions (L119).** They only share the page. An
   approval or waiting question is never stored as a decision: it's answered
   with its own card through `chat_answer`, can't be dismissed, marked or
@@ -7007,3 +7071,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-10 | Failure alerts (#244): one detector over `ChatEntry` transcripts serves both sources, because the main chat's live turn and a lane agent's chat are written by the same stream-json parser. The main chat is read from the `chat` `entry` events `ponsd` already sees. Agents are read by `ponsd` bringing their chat up to date on each notification poll, since nothing else reads an agent's chat while it runs. False positives were the main worry, so failure text counts only in shell output, only as a capitalized `FAILED` or a few rollback and deploy phrases, and never from commands that read or search. Pons's own tools and `<tool_use_error>` hiccups don't count. The rate limit is per receiving watcher with trailing alerts, so a chat that keeps failing is heard from without flooding, and a watcher of many projects or lanes isn't flooded either (a per-source limit gave every new lane a fresh allowance). A background command's failure arrives as a `task_notification`, often after its turn, so the parser records a backgrounded task's end as a `task_end` entry that counts in or out of a turn, and a turn Claude Code starts by itself is recorded as a turn (L136 part 2b). Risky patterns bypass it; generic words such as `service` or `release` are left out because every match bypasses the limit. Settings belong to the watcher and store only the difference from the defaults, so new default patterns reach everyone. The limiter lives in memory: a `ponsd` restart costs at most one extra alert per watcher. |
 | 2026-12-11 | Secret requests in General (L119 + L120): open requests wait in General's list with the approvals, because an owner who watches from General otherwise never sees a lane agent's request. Through the same `general_waiting` read (a `secret_requests` field) and the asking project's own fill and decline, so there's still one record and one way to answer. `pons_general_status` gains `open_secret_requests` per repo, since a repo's chat status has only its main chat's. The card's field became a masked textarea after finding a password input drops a pasted key's line breaks; multi-line values are kept exactly (trailing line break included) and checked for lost line breaks on the host as well. The macOS keychain's limit comes from `security -i`'s 4095-byte lines: a longer value used to be split, stored cut short and echoed partly (hex) in the error. It's now refused before anything is sent, rather than passing the value in arguments or switching to the Security framework, which would change which app the keychain trusts for every existing secret. Lifting the limit (splitting values over several items, or the framework) is left for a decision. |
 | 2026-12-11 | Long keychain values (L145, owner decision 23: split): a value longer than one item holds is kept in numbered parts under the same service, with a manifest in the item under its name, rather than the Security framework (which would change which app the keychain trusts). Parts alternate between two slots (`#a…`, `#b…`) so a write never touches the parts the head names, and the head switch is one item write: a write that stops anywhere reads as the old or the new value, never a mix, and leftovers are bounded and removed by the next write or delete. The manifest carries the value's length and SHA-256 (in the keychain beside the parts, never in an error), so anything else that loses or changes a part reads as damaged instead of a wrong value. Splitting is done once, below every caller (secrets, card-saved secrets, raw items), for every backend with its own item size (macOS from the line limit, Windows 2560, the test file backend 2000); values that fit stay one item, so existing secrets are unchanged. A cap of 64 KB refuses absurd sizes. The GitHub App's private key keeps its own older chunking (`pons-parts:`), which still reads. |
+| 2026-12-11 | Decisions in sync across surfaces (decision-sync, owner report): the decisions stay in each chat's `chat.json` only, and the fix is that every reader hears about every change, rather than a second store or a client-side merge. The chat card's long poll wakes on a change to the open decisions as well as on entries, ponsd emits a status event after any chat request that changed them (not only the five decision requests: unsend and a cleared queue reopen), and every read, event and reply carries the chat's `decisions_rev`, so each surface ignores anything older than what it shows. Timing (forgetting a local close once a read agreed, comparing at the start of each wait) was tried first and failed review: an answer unsent before any read saw it closed stayed hidden, an overtaken phone poll brought back a dismissed decision, and a change between two long polls waited 25 s. A per-chat revision written in the same update as the change orders all three without clocks or cursors (a dismissal doesn't move the transcript's `seq`). An answer the owner gives in the general chat to a project's decision was impossible to record (General's mark went to General's own decision with the same id). Now General marks it in the project with evidence from its own transcript, and the project's chat is told by a Pons event in the same update, so the project's agent learns the answer without an agent's message ever counting as the owner's. Unwatched projects take only an option's label this way, since General talks to them otherwise only with the owner's yes. |

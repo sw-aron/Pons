@@ -141,6 +141,7 @@ async fn wait_for_entry(
                     since: None,
                     limit: Some(1000),
                     wait_ms: None,
+                    decisions_rev: None,
                 },
             )
             .await
@@ -320,6 +321,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
                 since: None,
                 limit: None,
                 wait_ms: None,
+                decisions_rev: None,
             },
         )
         .await
@@ -374,6 +376,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
                 since: None,
                 limit: None,
                 wait_ms: None,
+                decisions_rev: None,
             },
         )
         .await
