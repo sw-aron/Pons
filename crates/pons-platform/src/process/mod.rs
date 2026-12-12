@@ -146,10 +146,42 @@ pub struct Tree {
     inner: imp::Tree,
 }
 
+/// The nonblocking output of a private terminal. Keeping it alive also
+/// keeps the child's input open; callers cannot write responses to it.
+pub struct PtyOutput(std::fs::File);
+
+impl io::Read for PtyOutput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
 impl Tree {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         let (child, inner) = imp::Tree::spawn(command)?;
         Ok(Self { child, inner })
+    }
+
+    /// Start with a private controlling terminal on all three standard
+    /// streams. The returned master is nonblocking; keep it open until the
+    /// tree ends, drain it privately, and never forward its contents.
+    /// The child leads its own session/process group, so `kill` still ends
+    /// its descendants. This consumes the command (including slave handles).
+    /// Not supported on Windows yet; never silently fall back to pipes.
+    pub fn spawn_pty(command: Command) -> io::Result<(Self, PtyOutput)> {
+        #[cfg(unix)]
+        {
+            let (child, inner, master) = unix::spawn_pty(command)?;
+            Ok((Self { child, inner }, PtyOutput(master)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = command;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "connector terminal sign-in isn't supported on this platform",
+            ))
+        }
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -224,6 +256,43 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_terminal_is_controlling_and_closes_with_the_child() {
+        use std::io::Read;
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "test -t 0 && test -t 1 && test -t 2 && test -r /dev/tty && printf private-output >/dev/tty",
+        ]);
+        let (mut tree, mut output) = Tree::spawn_pty(command).unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 64];
+        let mut read = || match output.read(&mut chunk) {
+            Ok(0) => true,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                false
+            }
+            // Linux reports the last slave closing as EIO, macOS as EOF.
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            Err(e) => panic!("terminal read: {e}"),
+        };
+        wait_for("terminal child", || {
+            // Drain while it runs, as the connector does: on macOS the
+            // last slave close can wait for queued output to be read.
+            read();
+            tree.try_wait().unwrap().is_some_and(|s| {
+                assert!(s.success());
+                true
+            })
+        });
+        tree.kill().unwrap();
+        wait_for("terminal closure", read);
+        assert_eq!(bytes, b"private-output");
     }
 
     /// A shell that starts a child and waits for it: the child writes its

@@ -318,6 +318,13 @@ impl Pipe for std::process::ChildStderr {
     }
 }
 
+impl Pipe for pons_platform::process::PtyOutput {
+    fn set_nonblocking(&self) -> bool {
+        // The platform helper makes this nonblocking before spawning.
+        true
+    }
+}
+
 fn drain(pipe: Option<impl Pipe>) -> Drained {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -334,6 +341,11 @@ fn drain(pipe: Option<impl Pipe>) -> Drained {
                         let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
                         let room = OUTPUT_CAP.saturating_sub(out.len());
                         out.extend_from_slice(&chunk[..n.min(room)]);
+                        // A writer outside the group could keep producing
+                        // bytes forever. Stopping must also bound that case.
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1059,9 +1071,23 @@ pub fn sign_in_start(
         &["mcp", "login", name],
         project.as_deref().map(Path::new),
     )?;
-    let mut tree = pons_platform::process::Tree::spawn(&mut cmd)
-        .map_err(|e| format!("couldn't start {}: {e}", client.label()))?;
-    let mut stdout = drain(tree.child_mut().stdout.take());
+    // Claude Code refuses login unless stdin is a terminal. The private
+    // PTY stays open but unanswered; only the CLI handles the browser and
+    // callback. Codex's browser login works with pipes (0.159).
+    let (mut tree, terminal) = if client == Client::Claude {
+        let (tree, output) = pons_platform::process::Tree::spawn_pty(cmd)
+            .map_err(|_| "Claude Code couldn't start sign-in (terminal unavailable)".to_owned())?;
+        (tree, Some(output))
+    } else {
+        let tree = pons_platform::process::Tree::spawn(&mut cmd)
+            .map_err(|_| "Codex couldn't start sign-in".to_owned())?;
+        (tree, None)
+    };
+    let mut stdout = if let Some(terminal) = terminal {
+        drain(Some(terminal))
+    } else {
+        drain(tree.child_mut().stdout.take())
+    };
     let mut stderr = drain(tree.child_mut().stderr.take());
     reg.last_id += 1;
     let info = SignIn {
@@ -1121,6 +1147,8 @@ pub fn sign_in_start(
             Ended::Exited(false) => (
                 SignInState::Failed,
                 Some(
+                    // Unrecognised: it may have failed before or after the
+                    // browser step, so claim neither.
                     core::login_failure(&output)
                         .unwrap_or("the CLI's sign-in didn't finish")
                         .to_owned(),

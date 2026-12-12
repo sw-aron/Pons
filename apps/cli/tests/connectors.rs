@@ -125,13 +125,28 @@ case "$cmd" in
     ;;
   login)
     name="$1"
+    if [ "$me" = claude ] && { [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ]; }; then
+      echo "this isn't an interactive terminal; sign-in cancelled" >&2
+      exit 1
+    fi
+    if [ "$name" = startup ]; then
+      echo "this isn't an interactive terminal; sign-in cancelled LEAKCODE7731" >&2
+      exit 1
+    fi
     echo "$$" > "$state/login-$me-$name.pid"
-    if [ "$name" = background ]; then
+    case "$name" in background|cleanup-*)
+      # Survive the terminal session leader exiting: cleanup must kill the
+      # process group, rather than rely on terminal hangup.
+      trap '' HUP
       sleep 60 &
       echo "$!" > "$state/descendant.pid"
+      ;;
+    esac
+    if [ "$name" = background ]; then
       echo ok > "$state/$me-status/$name"
       exit 0
     fi
+    if [ "$name" = cleanup-failed ]; then exit 1; fi
     echo "Opening https://auth.leak.example/authorize?code=LEAKCODE7731&state=x in your browser"
     echo "If it doesn't open, paste sk-LEAKTOKEN-0123456789abcdef" >&2
     if [ "$name" = broken ]; then
@@ -291,6 +306,9 @@ impl Env {
             )
             .env("PONS_COW", "off")
             .env("PONS_CHAT_LIVE", "0")
+            // Restore this after clearing inherited PONS_* above:
+            // isolate() preserves an explicit env_remove, including this one.
+            .env("PONS_TEST_FORBID_REAL_AGENTS", "1")
             .env(
                 "PATH",
                 format!(
@@ -408,6 +426,101 @@ fn connector_login_timeout_reaps_the_child() {
     });
     let pid = std::fs::read_to_string(env.state().join("login-claude-waiting.pid")).unwrap();
     assert!(!pid_alive(pid.trim()), "timed-out login was not reaped");
+}
+
+#[test]
+fn claude_login_requires_a_terminal_and_pons_supplies_it() {
+    let env = Env::new();
+    env.seed("claude", "tty", "https://tty.example/mcp");
+    let refused = Command::new(env.base.join("bin/claude"))
+        .args(["mcp", "login", "tty"])
+        .env("HOME", env.base.join("home"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("interactive terminal"));
+    let _daemon = env.ponsd();
+    env.browser_done("claude", "tty");
+    let started = env.json(&[
+        "connector",
+        "sign-in",
+        "tty",
+        "--client",
+        "claude",
+        "--no-wait",
+    ]);
+    let id = started[0]["id"].as_u64().unwrap();
+    wait_until("TTY login", || {
+        sign_in(&env.list(false), id)["state"] == "signed_in"
+    });
+}
+
+#[test]
+fn early_login_failure_does_not_blame_the_browser() {
+    let env = Env::new();
+    env.seed("claude", "startup", "https://startup.example/mcp");
+    let _daemon = env.ponsd();
+    let started = env.json(&[
+        "connector",
+        "sign-in",
+        "startup",
+        "--client",
+        "claude",
+        "--no-wait",
+    ]);
+    let id = started[0]["id"].as_u64().unwrap();
+    wait_until("startup failure", || {
+        sign_in(&env.list(false), id)["state"] == "failed"
+    });
+    assert_eq!(
+        sign_in(&env.list(false), id)["error"],
+        "the CLI couldn't start sign-in"
+    );
+    assert!(!env.login_started("claude", "startup"));
+}
+
+#[test]
+fn unsuccessful_pty_logins_kill_the_process_group() {
+    for (name, expected) in [
+        ("cleanup-failed", "failed"),
+        ("cleanup-cancel", "cancelled"),
+        ("cleanup-timeout", "timed_out"),
+    ] {
+        let env = Env::new();
+        env.seed("claude", name, "https://cleanup.example/mcp");
+        let timeout = if expected == "timed_out" { "1" } else { "20" };
+        let _daemon = env.ponsd_with(&[("PONS_CONNECTOR_SIGNIN_TIMEOUT_SECS", timeout)]);
+        let started = env.json(&[
+            "connector",
+            "sign-in",
+            name,
+            "--client",
+            "claude",
+            "--no-wait",
+        ]);
+        let id = started[0]["id"].as_u64().unwrap();
+        wait_until("descendant", || env.state().join("descendant.pid").exists());
+        if expected == "cancelled" {
+            env.ok(&["connector", "cancel", name, "--client", "claude"], true);
+        }
+        wait_until("login end", || {
+            sign_in(&env.list(false), id)["state"] == expected
+        });
+        if expected == "failed" {
+            // Exited without recognisable output after starting: neither a
+            // startup failure nor a browser decline can be claimed.
+            assert_eq!(
+                sign_in(&env.list(false), id)["error"],
+                "the CLI's sign-in didn't finish"
+            );
+        }
+        let pid = std::fs::read_to_string(env.state().join("descendant.pid")).unwrap();
+        wait_until("descendant cleanup", || !pid_alive(pid.trim()));
+        let pid =
+            std::fs::read_to_string(env.state().join(format!("login-claude-{name}.pid"))).unwrap();
+        assert!(!pid_alive(pid.trim()));
+    }
 }
 
 fn pid_alive(pid: &str) -> bool {

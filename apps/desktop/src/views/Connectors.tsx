@@ -258,8 +258,10 @@ function AddConnector({ clients, onDone }: { clients: ConnectorClient[]; onDone:
         </button>
       </div>
       <div className="faint small-text">
-        Added to your user config (<span className="mono">claude mcp add -s user</span>, <span className="mono">codex mcp add</span>)
-        as a Streamable HTTP server. If it signs in with OAuth, click Sign in afterwards.
+        Added to your user config as a Streamable HTTP server.
+        {chosen.includes("codex")
+          ? " Adding to Codex may open your browser to sign in immediately. Add waits up to 30 seconds; if sign-in is still needed, use Check now, then Sign in on the saved server."
+          : " If it needs a sign-in, click Sign in afterwards."}
       </div>
       {problem && (url || named) && <div className="small-text muted">{problem}</div>}
       <ErrorBox error={action.error} />

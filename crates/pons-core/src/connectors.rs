@@ -466,7 +466,10 @@ pub fn parse_codex_list(text: &str) -> Option<Vec<CodexListed>> {
 /// kept, logged or passed on. `None` when nothing in it is recognised.
 pub fn login_failure(text: &str) -> Option<&'static str> {
     let t = text.to_ascii_lowercase();
-    if t.contains("not found") || t.contains("no mcp server") || t.contains("does not exist") {
+    if t.contains("interactive terminal") || t.contains("permission denied") {
+        Some("the CLI couldn't start sign-in")
+    } else if t.contains("not found") || t.contains("no mcp server") || t.contains("does not exist")
+    {
         Some("the CLI doesn't have a server by that name")
     } else if t.contains("does not support oauth")
         || t.contains("doesn't support oauth")
@@ -475,8 +478,10 @@ pub fn login_failure(text: &str) -> Option<&'static str> {
         || t.contains("stdio")
     {
         Some("this server doesn't sign in with OAuth")
-    } else if t.contains("denied") || t.contains("access_denied") || t.contains("cancel") {
-        Some("the sign-in was declined or cancelled in the browser")
+    } else if t.contains("access_denied") {
+        // Output isn't proof a browser opened. In particular, CLI startup
+        // errors and URLs can contain "denied" or "cancel" too.
+        Some("the CLI couldn't complete sign-in")
     } else if t.contains("timed out") || t.contains("timeout") {
         Some("the browser sign-in timed out")
     } else if t.contains("address already in use") || t.contains("eaddrinuse") {
@@ -619,6 +624,17 @@ mod tests {
 
     #[test]
     fn login_failures_are_fixed_words() {
+        for startup in [
+            "Couldn't complete authentication: this isn't an interactive terminal. cancel access_denied",
+            "Permission denied",
+        ] {
+            assert_eq!(
+                login_failure(startup),
+                Some("the CLI couldn't start sign-in")
+            );
+        }
+        assert_eq!(login_failure("startup cancelled"), None);
+        assert_eq!(login_failure("request denied"), None);
         assert_eq!(
             login_failure("Error: MCP server \"x\" not found"),
             Some("the CLI doesn't have a server by that name")

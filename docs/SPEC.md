@@ -4485,8 +4485,16 @@ local and project servers are checked in their project folder (up to 8).
 
 **What Pons runs.** The CLIs, found like agents are (`$PONS_CLAUDE`, PATH
 plus the usual install folders ponsd adds), outside any sandbox, with
-standard input closed, `PONS_*` and `CLAUDECODE` cleared, and their output
-piped into memory, never inherited or written anywhere:
+`PONS_*` and `CLAUDECODE` cleared. Claude Code sign-in runs on a private
+pseudo-terminal created by `ponsd` through `pons-platform` (`openpty`, no
+`script` wrapper): stdin stays open but unanswered, stdout and stderr go
+to the terminal, and its nonblocking master is drained privately. The
+child leads its own session and process group with that controlling terminal.
+Claude Code 2.1.341 refuses login with closed stdin and pipes. Codex 0.159
+browser login was verified with pipes by the 0.2.20 pre-release check and
+keeps them. Other commands also keep stdin closed and output piped. No
+output is inherited or written anywhere. Claude terminal sign-in is
+explicitly unsupported on Windows until a native terminal helper is added.
 
 | Action | Claude Code | Codex |
 |---|---|---|
@@ -4495,6 +4503,16 @@ piped into memory, never inherited or written anywhere:
 | sign out | `claude mcp logout NAME` | `codex mcp logout NAME` |
 | add by URL | `claude mcp add --transport http --scope user NAME URL` | `codex mcp add NAME --url URL` |
 | remove | `claude mcp remove --scope SCOPE NAME` | `codex mcp remove NAME` |
+
+**Codex Add can sign in too.** Codex 0.159's `mcp add --url` starts browser
+OAuth itself when offered by the server, even with stdin closed. Its CLI
+help offers no skip-login flag. Pons keeps this CLI behavior and the Add
+form warns when Codex is selected: it may open a browser immediately and
+waits up to 30 seconds. If that expires, the config may already be saved;
+Check now, then Sign in on the saved server continues through the cancellable
+sign-in flow. Add's output stays private just like other commands. This is
+an exception to the separate Sign in click; an agent's Add still requires
+owner approval.
 
 Names Pons adds are letters, digits, `_` and `-` (up to 64, never starting
 with `-`); other actions take only names the CLIs list. URLs are `https://`,
@@ -4522,16 +4540,18 @@ one), up to 10 minutes (`PONS_CONNECTOR_SIGNIN_TIMEOUT_SECS`), cancellable
 whole process group (Windows: job) is ended before the end is recorded, so
 nothing it started outlives it (on macOS the browser opens through `open`,
 outside the group), and the threads reading its output are joined: its
-pipes are read without blocking, so a pipe something outside the group
-still holds can't keep a reader waiting. Short commands are ended the
-same way. Without `ponsd` it's
-refused. **The sign-in child's output is never kept**: it has the
+pipes and terminal are read without blocking, so a stream something outside
+the group still holds (or keeps writing to) can't keep a reader waiting.
+The parent's slave handles close immediately after spawn. Short commands
+are ended the same way. Without `ponsd` it's refused. **The sign-in child's output is never kept**: it has the
 authorization URL, codes and maybe tokens, so it is read into memory only to
 tell how the sign-in ended, in fixed words (the CLI doesn't have that
-server, it doesn't sign in with OAuth, declined or cancelled in the browser,
-timed out, the callback port was in use, couldn't be reached, or "didn't
-finish"), then dropped: not logged, not in an event, reply or chat. Errors
-from the other commands also use fixed words and an exit status: no output
+server, it doesn't sign in with OAuth, couldn't complete sign-in,
+timed out, the callback port was in use, couldn't be reached, couldn't
+start sign-in, or, when nothing is recognised, "didn't finish"), then dropped: not logged, not in an event, reply or chat.
+A terminal/startup failure never claims the owner declined in the browser;
+generic "denied" and "cancel" substrings aren't evidence of a browser step.
+Errors from the other commands also use fixed words and an exit status: no output
 excerpt is safe, since credentials need not have a recognizable shape.
 When a sign-in ends, `ponsd` checks that server's status again,
 answers its card (below), then records the end and emits a `connector`
@@ -7219,3 +7239,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-11 | Long keychain values (L145, owner decision 23: split): a value longer than one item holds is kept in numbered parts under the same service, with a manifest in the item under its name, rather than the Security framework (which would change which app the keychain trusts). Parts alternate between two slots (`#a…`, `#b…`) so a write never touches the parts the head names, and the head switch is one item write: a write that stops anywhere reads as the old or the new value, never a mix, and leftovers are bounded and removed by the next write or delete. The manifest carries the value's length and SHA-256 (in the keychain beside the parts, never in an error), so anything else that loses or changes a part reads as damaged instead of a wrong value. Splitting is done once, below every caller (secrets, card-saved secrets, raw items), for every backend with its own item size (macOS from the line limit, Windows 2560, the test file backend 2000); values that fit stay one item, so existing secrets are unchanged. A cap of 64 KB refuses absurd sizes. The GitHub App's private key keeps its own older chunking (`pons-parts:`), which still reads. |
 | 2026-12-11 | Decisions in sync across surfaces (decision-sync, owner report): the decisions stay in each chat's `chat.json` only, and the fix is that every reader hears about every change, rather than a second store or a client-side merge. The chat card's long poll wakes on a change to the open decisions as well as on entries, ponsd emits a status event after any chat request that changed them (not only the five decision requests: unsend and a cleared queue reopen), and every read, event and reply carries the chat's `decisions_rev`, so each surface ignores anything older than what it shows. Timing (forgetting a local close once a read agreed, comparing at the start of each wait) was tried first and failed review: an answer unsent before any read saw it closed stayed hidden, an overtaken phone poll brought back a dismissed decision, and a change between two long polls waited 25 s. A per-chat revision written in the same update as the change orders all three without clocks or cursors (a dismissal doesn't move the transcript's `seq`). An answer the owner gives in the general chat to a project's decision was impossible to record (General's mark went to General's own decision with the same id). Now General marks it in the project with evidence from its own transcript, and the project's chat is told by a Pons event in the same update, so the project's agent learns the answer without an agent's message ever counting as the owner's. Unwatched projects take only an option's label this way, since General talks to them otherwise only with the owner's yes. |
 | 2026-12-11 | Connectors (L143): Pons signs in to the CLIs' MCP servers by running each CLI's own commands (`claude mcp login`, `logout`, `list`, `add`, `remove` and the same for `codex mcp`) as child processes, rather than doing OAuth itself and writing their token stores. Claude Code keeps MCP tokens in the same keychain blob as the claude.ai login, in an undocumented format, so writing it could sign the owner out; driving the CLIs leaves every token where the CLI reads it and Pons never sees one. Sign-in runs in `ponsd` (it outlives the app and is never inside a run), only on a person's click (the Connectors page, or the card an agent's `pons_connector_signin` raises; agents never start it), and the child's output is reduced to fixed words and dropped, since it carries the authorization URL and codes. |
+| 2026-12-11 | Connectors terminal sign-in (L143, #253 release blocker): Claude Code 2.1.341 requires a terminal even for its browser callback flow. `ponsd` now creates a private controlling PTY through `pons-platform`, keeps stdin open without answering prompts, drains and drops output, and kills the entire process group on every outcome. Codex 0.159 login was verified with pipes in the release check and keeps them. Startup errors no longer blame a browser decline. Codex Add can start OAuth on its own; no skip-login option is advertised, so the Add form and MCP tool explain that behavior and the existing 30-second limit. |

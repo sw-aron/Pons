@@ -3257,8 +3257,9 @@ Never returns tokens, headers or env values. To get a server signed in, ask the 
 
     #[tool(
         description = "Add an HTTP MCP server by URL to the owner's Claude Code and/or Codex user config (`claude mcp add \
---transport http -s user`, `codex mcp add --url`). It changes the owner's settings: a chat or agent asks the owner first. If \
-it needs a sign-in, ask the owner with pons_connector_signin afterwards."
+--transport http -s user`, `codex mcp add --url`). It changes the owner's settings: a chat or agent asks the owner first. \
+Codex may open the browser and sign in immediately during Add (30-second limit). If sign-in is still needed, ask the \
+owner with pons_connector_signin afterwards."
     )]
     async fn pons_connector_add(
         &self,
