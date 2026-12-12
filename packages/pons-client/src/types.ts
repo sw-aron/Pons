@@ -374,8 +374,20 @@ export interface ChatBackgroundTask {
   description: string;
   /** Claude Code's task type: `local_bash`, `local_agent`, ... */
   task_type: string;
+  /** The shell command, when Pons saw the call that started it. */
+  command?: string;
   /** Unix milliseconds. */
   started_at: number;
+  /** The tool call that started it (L136 part 2b): matches the transcript's `tool_call`. */
+  tool_use_id?: string;
+  /** The owner asked to stop it and it hasn't ended yet. */
+  stopping?: boolean;
+}
+/** What `chatTaskStop` stopped (L136 part 2b). */
+export interface ChatTaskStopped {
+  task: ChatBackgroundTask;
+  /** A stop was already asked for; nothing new was done. */
+  already: boolean;
 }
 /** The general chat's reserved id (L112): a main chat not tied to a repo
  * (its workspace is ~/.pons/general on the host). Pass it wherever the chat
@@ -408,6 +420,23 @@ export interface Decision {
   /** Unix milliseconds. */
   created_at: number;
   closed_at?: number;
+  /** The chat's `decisions_rev` when this one last changed: an answer's or
+   * dismissal's reply says which reads already include it (decision-sync). */
+  rev?: number;
+  /** Who answered, dismissed or withdrew it, and from which client (L138). */
+  closed_by?: string;
+  /** Answered in the general chat (decision-sync): the person's message there. */
+  answered_in?: { chat: string; message: number; from: string };
+  closed_via?: {
+    client: "desktop" | "phone" | "cli" | "mcp" | "remote" | "peer" | "local";
+    /** ponsd worked `client` out itself (a remote token), not the client's word. */
+    checked?: boolean;
+    said?: string;
+    device?: string;
+    token?: string;
+    pid?: number;
+    program?: string;
+  };
 }
 
 /** An agent's request for a secret (L120) and, once saved, the secret's record. Never a value.
@@ -468,6 +497,10 @@ export interface ChatStatus {
   watches?: GeneralWatch[];
   /** Decisions waiting for the owner (L116), oldest first. */
   decisions?: Decision[];
+  /** Goes up with every change to the chat's decisions (decision-sync): show
+   * decisions only from a status at least as new as the one shown. Absent from
+   * hosts older than it. */
+  decisions_rev?: number;
   running: boolean;
   turn: number | null;
   turn_started_at: number | null;
@@ -484,6 +517,10 @@ export interface ChatStatus {
   live?: boolean;
   /** The live process's running background tasks (#163). */
   background_tasks?: ChatBackgroundTask[];
+  /** What the running turn runs in the foreground (L136 part 2b), each with its call's `tool_use_id`. */
+  foreground_tasks?: ChatBackgroundTask[];
+  /** The host's time when it answered (with approvals and running tasks). */
+  host_now?: number;
   approvals?: ChatApproval[];
   /** Session number (#69). */
   session?: number;

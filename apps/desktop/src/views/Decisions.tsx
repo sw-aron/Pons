@@ -9,17 +9,18 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useState } from "react";
 import { api, errorText, type ChatStatus, type Decision } from "../api";
 import type { Go } from "../App";
-import { chatRead, decisionClosed, NO_DECISIONS, type ChatDecisionsState, type DecisionsByChat } from "../decisionRules";
+import { chatRead, decisionClosed, decisionKey, newestDecision, NO_DECISIONS, type ChatDecisionsState, type DecisionsByChat } from "../decisionRules";
 import { useGeneral } from "../generalHome";
 import { DecisionIcon, FoldIcon } from "../icons";
 import { isGeneral } from "../machineRoute";
 import { Empty, ErrorBox } from "../ui";
-import { justMoved, moved, useWaiting } from "../waiting";
+import { justMoved, moved, useWaiting, waitingCount } from "../waiting";
 import { decisionsCount } from "../waitingRules";
 import { TopBar } from "./LaneView";
 import { generalRoute, WaitingList } from "./WaitingList";
 
-/** Told after a decision is answered or dismissed (`status`: answered). */
+/** Told after a decision is answered or dismissed: the decision as the reply
+ * gave it (with its `rev`), and the chat's status when answered. */
 type OnDone = (decision: Decision, status: ChatStatus | null) => void;
 
 // When the last one left the list. The next one moves up under the pointer, so
@@ -30,22 +31,23 @@ function DecisionItem({ repo, decision: d, onDone }: { repo: string; decision: D
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [other, setOther] = useState("");
-  const act = async (f: () => Promise<ChatStatus | null>) => {
+  const act = async (f: () => Promise<{ decision: Decision; status: ChatStatus | null }>) => {
     if (Date.now() - lastDone < 500 || justMoved()) return;
     setBusy(true);
     setError(null);
     try {
-      const status = await f();
+      const { decision, status } = await f();
       lastDone = Date.now();
-      onDone(d, status);
+      // An older host's reply may lack what's needed to key it.
+      onDone({ ...d, ...decision, id: d.id, created_at: d.created_at }, status);
     } catch (err) {
       setError(errorText(err));
       setBusy(false);
     }
   };
   const answer = (choice: { option: string } | { text: string }) =>
-    void act(async () => (await api.decisionAnswer(repo, d.id, choice)).status);
-  const dismiss = () => void act(async () => { await api.decisionDismiss(repo, d.id); return null; });
+    void act(() => api.decisionAnswer(repo, d.id, choice));
+  const dismiss = () => void act(async () => ({ decision: await api.decisionDismiss(repo, d.id), status: null }));
   // The recommended one first.
   const options = [...d.options].sort((a, b) => Number(b.label === d.recommended) - Number(a.label === d.recommended));
   return (
@@ -77,15 +79,17 @@ function DecisionItem({ repo, decision: d, onDone }: { repo: string; decision: D
   );
 }
 
-/** By the composer: "Decisions · N", which opens the chat's open ones. */
+/** By the composer: "Decisions · N" and, while closed, the newest question.
+ * It opens the chat's open ones. */
 export function ChatDecisions({ repo, decisions, onDone }: { repo: string; decisions: Decision[]; onDone: OnDone }) {
   const [open, setOpen] = useState(false);
   const id = useId();
-  const none = decisions.length === 0;
+  const latest = newestDecision(decisions);
+  const none = !latest;
   useEffect(() => { if (none) setOpen(false); }, [none]);
   // The General chat's waiting approvals are above this: it moves them.
   useLayoutEffect(moved, [decisions.map((d) => d.id).join()]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (none) return null;
+  if (!latest) return null;
   return (
     <div className="decisions" onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>
       {open && (
@@ -96,7 +100,8 @@ export function ChatDecisions({ repo, decisions, onDone }: { repo: string; decis
       <button type="button" className="decisions-toggle small-text" aria-expanded={open} aria-controls={id}
         title="Questions the chat left for you; answer when you like" onClick={() => setOpen(!open)}>
         <FoldIcon folded={!open} size={12} />
-        Decisions · {decisions.length}
+        <span className="decisions-count">Decisions · {decisions.length}</span>
+        {!open && <span className="decisions-preview">— {latest.question}</span>}
       </button>
     </div>
   );
@@ -121,7 +126,7 @@ export function useReportDecisions(
   report: (repo: string, state: ChatDecisionsState | null) => void,
 ) {
   useEffect(() => {
-    report(repo, { decisions: chat.data?.decisions ?? [], error: chat.error });
+    report(repo, { decisions: chat.data?.decisions ?? [], error: chat.error, rev: chat.data?.decisions_rev });
   }, [repo, chat.data, chat.error, report]);
   useEffect(() => () => report(repo, null), [repo, report]);
 }
@@ -134,7 +139,7 @@ export interface DecisionChat {
 
 /** The sidebar's Decisions row: there only when something is open or waits. */
 export function DecisionsRow({ open, active, go }: { open: number; active: boolean; go: Go }) {
-  const waiting = useWaiting().items.length;
+  const waiting = waitingCount(useWaiting());
   const count = decisionsCount(waiting, open);
   if (!count) return null;
   return (
@@ -171,10 +176,10 @@ export function DecisionsPage({ chats, byChat, onDone, go }: {
       <div className="content">
         <div className="page decisions-page">
           <WaitingList go={go} page />
-          {waiting.items.length > 0 && open.length > 0 && (
+          {waitingCount(waiting) > 0 && open.length > 0 && (
             <div className="decisions-rest small-text muted"><b>Decisions</b> · nothing waits for these</div>
           )}
-          {!open.length && !waiting.items.length && (
+          {!open.length && !waitingCount(waiting) && (
             <Empty title="Nothing to decide">
               <p>Approvals and questions from your chats and agents show up here.</p>
             </Empty>
@@ -195,25 +200,35 @@ export function DecisionsPage({ chats, byChat, onDone, go }: {
               Couldn't check {failed.map((c) => c.name).join(", ")}
             </div>
           )}
-          <Recent chats={chats} />
+          <Recent chats={chats} changed={chats.map((c) => (byChat[c.repo]?.decisions ?? []).map((d) => `${c.repo}/${decisionKey(d)}`).join()).join("|")} />
         </div>
       </div>
     </>
   );
 }
 
-/** The latest closed ones, folded until asked for. */
-function Recent({ chats }: { chats: DecisionChat[] }) {
+/** The latest closed ones, folded until asked for. While unfolded, read
+ * again whenever the open ones change (`changed`), wherever they were decided. */
+function Recent({ chats, changed }: { chats: DecisionChat[]; changed: string }) {
   const [rows, setRows] = useState<(Decision & { repo: string; chat: string })[] | null>(null);
-  const load = async () => {
-    const lists = await Promise.all(chats.map(async (c) => {
-      const all = await api.decisions(c.repo, true).catch(() => []);
-      return all.filter((d) => d.state !== "open").map((d) => ({ ...d, repo: c.repo, chat: c.name }));
-    }));
-    setRows(lists.flat().sort((a, b) => (b.closed_at ?? 0) - (a.closed_at ?? 0)).slice(0, 20));
-  };
+  const [unfolded, setUnfolded] = useState(false);
+  const sources = JSON.stringify(chats);
+  useEffect(() => {
+    if (!unfolded) return;
+    let cancelled = false;
+    const load = async () => {
+      const current: DecisionChat[] = JSON.parse(sources);
+      const lists = await Promise.all(current.map(async (c) => {
+        const all = await api.decisions(c.repo, true).catch(() => []);
+        return all.filter((d) => d.state !== "open").map((d) => ({ ...d, repo: c.repo, chat: c.name }));
+      }));
+      if (!cancelled) setRows(lists.flat().sort((a, b) => (b.closed_at ?? 0) - (a.closed_at ?? 0)).slice(0, 20));
+    };
+    void load();
+    return () => { cancelled = true; };
+  }, [unfolded, changed, sources]);
   return (
-    <details className="decisions-recent" onToggle={(e) => { if (e.currentTarget.open) void load(); }}>
+    <details className="decisions-recent" onToggle={(e) => setUnfolded(e.currentTarget.open)}>
       <summary className="faint small-text">Recently decided</summary>
       {rows?.length === 0 && <div className="faint small-text">Nothing yet.</div>}
       {rows?.map((d) => (

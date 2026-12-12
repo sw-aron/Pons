@@ -777,6 +777,9 @@ pub const PONS_READ_TOOLS: &[&str] = &[
     // MCP connections (L127): names, URLs and access, never tokens.
     "pons_mcp_connection_list",
     "pons_mcp_connection_status",
+    // Connectors (L143): the CLIs' MCP servers and their status, never
+    // tokens. A refresh runs their `mcp list`, in ponsd.
+    "pons_connectors",
     "pons_tasks",
     "pons_task_status",
     // Red trunk (#166). A check may raise an alert, which only tells people.
@@ -833,6 +836,9 @@ pub const PONS_LANE_TOOLS: &[&str] = &[
     // Asking for a secret (L120) only puts a card in the run's own chat;
     // filling it in is the owner's (pons_secret_fill, below).
     "pons_secret_ask",
+    // Asking the owner to sign in to an MCP server (L143) only puts a card
+    // in the run's own chat; the owner's click starts the sign-in.
+    "pons_connector_signin",
 ];
 
 /// Pons MCP tools the main chat (not agents) may use without asking: its
@@ -875,6 +881,8 @@ pub const OWNER_ONLY: &[&str] = &[
     // `!` commands are the person's own (#147).
     "pons_chat_run",
     "pons_chat_run_stop",
+    // So is stopping one of the chat's commands (L136 part 2b).
+    "pons_chat_task_stop",
     // Reverting trunk is the owner's decision (#166).
     "pons_trunk_revert",
     // Only a person answers or dismisses a decision (L116).
@@ -926,6 +934,9 @@ pub const ASK_OWNER: &[&str] = &[
     // An MCP connection may point a secret at a server (L127).
     "pons_mcp_connection_add",
     "pons_mcp_connection_remove",
+    // The owner's Claude Code and Codex MCP servers (L143).
+    "pons_connector_add",
+    "pons_connector_remove",
     "pons_account_add",
     "pons_account_import_gh",
     "pons_account_login_start",
@@ -1053,6 +1064,9 @@ pub fn owner_only_refusal(tool: &str, input: &Value) -> Option<String> {
         "pons_chat_answer" | "pons_chat_reply" => "a person answers approvals",
         "pons_chat_mode" => "the owner chooses the approval mode",
         "pons_chat_run" | "pons_chat_run_stop" => "! commands are a person's",
+        "pons_chat_task_stop" => {
+            "the owner stops the chat's commands from the app; stop your own background tasks with TaskStop"
+        }
         "pons_decision_answer" => "a person answers decisions",
         "pons_decision_dismiss" => "a person dismisses decisions",
         "pons_secret_fill" | "pons_secret_decline" | "pons_secret_delete" => {

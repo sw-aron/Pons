@@ -9,6 +9,14 @@
 //! their chats or agents ask the owner something or a queued exit ends
 //! ([`observe`]), go into one batch for it; so does a repo chat's answer to
 //! a message the general chat sent.
+//!
+//! Failure alerts (#244, `pons_api::chat::failures`): a command failing
+//! inside a watched project's main chat turn ([`observe`] sees its entries)
+//! goes into the general chat's batch; one failing in a running lane agent
+//! ([`Batcher::follow_agents`], each poll) goes into its project chat's
+//! batch beside that repo's notifications. Both are rate-limited per
+//! receiving watcher (one budget for all the chats it watches); trailing
+//! alerts for held-back failures go out on later polls.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +24,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use pons_api::chat::events;
+use pons_api::chat::failures::{self, Alerts, Delivery};
 use pons_api::chat::general::{self, WatchEvent};
 use pons_core::notify::Notification;
 
@@ -30,6 +39,18 @@ struct Batch {
     since: Instant,
     /// Each event with the start of the poll window that saw it.
     events: Vec<(Notification, i64)>,
+    /// Failure alerts from the repo's agents, as lines.
+    alerts: Vec<String>,
+}
+
+impl Batch {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            events: Vec::new(),
+            alerts: Vec::new(),
+        }
+    }
 }
 
 pub struct Batcher {
@@ -37,16 +58,39 @@ pub struct Batcher {
     pending: HashMap<PathBuf, Batch>,
     /// The general chat's batch: when it started, and its events.
     general: Option<(Instant, Vec<WatchEvent>)>,
+    /// Failure alerts from running lane agents (#244).
+    agents: Alerts,
 }
 
 /// Watch events seen in `/v1/events` since the watcher last looked.
 static OBSERVED: Mutex<Vec<WatchEvent>> = Mutex::new(Vec::new());
 
+/// Failure alerts from main chats' turns (#244), fed by [`observe`]. Agents
+/// have their own ([`Batcher::follow_agents`]): the sources never overlap,
+/// and following agents reads logs that this lock shouldn't wait on.
+static MAIN_FAILURES: Mutex<Option<Alerts>> = Mutex::new(None);
+
+fn main_failures<T>(f: impl FnOnce(&mut Alerts) -> T) -> T {
+    let mut alerts = MAIN_FAILURES.lock().expect("failure alerts poisoned");
+    f(alerts.get_or_insert_with(|| Alerts::new(now_ms())))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Look at a daemon event for the general chat (a watched repo's approval
-/// request or exit, a repo chat answering it).
+/// request or exit, a repo chat answering it, a command failing in its
+/// turn).
 pub fn observe(event: &serde_json::Value) {
     if !matches!(event["type"].as_str(), Some("chat" | "exit")) {
         return;
+    }
+    if let Some(Delivery::General(e)) = main_failures(|a| a.observe_event(event, now_ms())) {
+        OBSERVED.lock().expect("observed events poisoned").push(e);
     }
     if let Some(e) = general::daemon_event(event) {
         OBSERVED.lock().expect("observed events poisoned").push(e);
@@ -83,6 +127,7 @@ impl Batcher {
             window,
             pending: HashMap::new(),
             general: None,
+            agents: Alerts::new(now_ms()),
         }
     }
 
@@ -98,10 +143,46 @@ impl Batcher {
 
     /// Take one poll's notifications. `window_start` is when the previous
     /// poll started (unix ms).
-    /// Take the watch events [`observe`] collected.
+    /// Take the watch events [`observe`] collected, and trailing failure
+    /// alerts that are due.
     pub fn take_observed(&mut self) {
+        let now = now_ms();
+        let trailing = main_failures(|a| a.due(now));
+        self.route(trailing);
+        let due = self.agents.due(now);
+        self.route(due);
         let taken = std::mem::take(&mut *OBSERVED.lock().expect("observed events poisoned"));
         self.add_general(taken);
+    }
+
+    /// Follow the running lane agents of `repos` (repos whose chat wants
+    /// events) for failure alerts.
+    pub fn follow_agents(&mut self, repos: &[PathBuf]) {
+        if repos.is_empty() {
+            return;
+        }
+        let found = self.agents.follow_agents(repos, now_ms());
+        self.route(found);
+    }
+
+    fn route(&mut self, deliveries: Vec<Delivery>) {
+        for d in deliveries {
+            match d {
+                Delivery::General(e) => self.add_general(vec![e]),
+                Delivery::Project { root, text } => {
+                    log(&format!(
+                        "chat: a {} alert for {}",
+                        failures::KIND,
+                        root.display()
+                    ));
+                    self.pending
+                        .entry(root)
+                        .or_insert_with(Batch::new)
+                        .alerts
+                        .push(text);
+                }
+            }
+        }
     }
 
     fn add_general(&mut self, events: Vec<WatchEvent>) {
@@ -134,10 +215,7 @@ impl Batcher {
             }
             self.pending
                 .entry(root.clone())
-                .or_insert_with(|| Batch {
-                    since: Instant::now(),
-                    events: Vec::new(),
-                })
+                .or_insert_with(Batch::new)
                 .events
                 .extend(selected.into_iter().map(|n| (n, window_start)));
         }
@@ -194,14 +272,14 @@ impl Batcher {
                 })
                 .map(|(n, _)| n)
                 .collect();
-            if events.is_empty() {
+            if events.is_empty() && batch.alerts.is_empty() {
                 continue;
             }
-            match events::deliver(&root, &events) {
+            match events::deliver(&root, &events, &batch.alerts) {
                 Ok(Some(sent)) => {
                     log(&format!(
                         "chat: {} event(s) woke {} (message {})",
-                        events.len(),
+                        events.len() + batch.alerts.len(),
                         root.display(),
                         sent.id
                     ));

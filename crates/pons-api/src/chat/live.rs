@@ -89,11 +89,22 @@ pub struct BackgroundTask {
     /// What it runs, as Claude Code describes it.
     #[serde(default)]
     pub description: String,
+    /// The shell command, when Pons saw the call that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// Claude Code's task type (`local_bash`, `local_agent`, ...).
     #[serde(default)]
     pub task_type: String,
     /// When Pons first saw it, unix milliseconds.
     pub started_at: i64,
+    /// The `tool_use` that started it, when known (L136 part 2b: the apps
+    /// match a running tool call to its task by it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    /// The owner asked to stop it ([`super::tasks::stop`]) and it hasn't
+    /// ended yet. Only set in the chat status.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopping: bool,
 }
 
 /// The chat's live process.
@@ -140,6 +151,13 @@ pub struct LiveProcess {
     /// Its running background tasks (#163).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<BackgroundTask>,
+    /// Tasks running in the foreground of the current turn (a Bash call
+    /// still in its first 30 s, a subagent), L136 part 2b.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreground: Vec<BackgroundTask>,
+    /// The owner's requests to stop one task ([`super::tasks::stop`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopping: Vec<super::tasks::TaskStop>,
     /// Whether it runs in the sandbox (Settings › Agents).
     #[serde(default)]
     pub sandboxed: bool,
@@ -194,21 +212,39 @@ fn silence(d: Duration) -> String {
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
-/// Track background tasks from a `system` stream line. Returns whether the
-/// set changed.
-fn track_tasks(p: &mut LiveProcess, event: &Value) -> bool {
+/// Track background (and foreground) tasks from a `system` stream line
+/// (`parser` has seen it already, so it knows the commands). Returns whether
+/// either set changed.
+fn track_tasks(p: &mut LiveProcess, event: &Value, parser: &StreamParser) -> bool {
     if event.get("type").and_then(Value::as_str) != Some("system") {
         return false;
     }
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-    let before = p.tasks.clone();
+    let before = (p.tasks.clone(), p.foreground.clone());
     let id = text(event, "task_id");
+    let task = |id: String, description: String, task_type: String| BackgroundTask {
+        command: parser.task_command(&id),
+        tool_use_id: parser.task_tool_use(&id),
+        started_at: now_ms(),
+        description,
+        task_type,
+        stopping: false,
+        id,
+    };
     match event.get("subtype").and_then(Value::as_str).unwrap_or("") {
         "background_tasks_changed" => {
             let Some(tasks) = event.get("tasks").and_then(Value::as_array) else {
                 return false;
             };
             let now = now_ms();
+            let known = |id: &str| {
+                before
+                    .0
+                    .iter()
+                    .chain(&before.1)
+                    .find(|b| b.id == id)
+                    .cloned()
+            };
             p.tasks = tasks
                 .iter()
                 .filter_map(|t| {
@@ -216,27 +252,41 @@ fn track_tasks(p: &mut LiveProcess, event: &Value) -> bool {
                     if id.is_empty() {
                         return None;
                     }
-                    let started_at = before
-                        .iter()
-                        .find(|b| b.id == id)
-                        .map_or(now, |b| b.started_at);
+                    let seen = known(&id);
                     Some(BackgroundTask {
                         description: text(t, "description"),
                         task_type: text(t, "task_type"),
-                        started_at,
+                        command: seen
+                            .as_ref()
+                            .and_then(|b| b.command.clone())
+                            .or_else(|| parser.task_command(&id)),
+                        tool_use_id: seen
+                            .as_ref()
+                            .and_then(|b| b.tool_use_id.clone())
+                            .or_else(|| parser.task_tool_use(&id)),
+                        started_at: seen.map_or(now, |b| b.started_at),
+                        stopping: false,
                         id,
                     })
                 })
                 .collect();
+            let tasks = p.tasks.clone();
+            p.foreground.retain(|f| !tasks.iter().any(|t| t.id == f.id));
         }
-        "task_started" if event["is_backgrounded"] == true && !id.is_empty() => {
-            if !p.tasks.iter().any(|t| t.id == id) {
-                p.tasks.push(BackgroundTask {
-                    description: text(event, "description"),
-                    task_type: text(event, "task_type"),
-                    started_at: now_ms(),
-                    id,
-                });
+        "task_started" if !id.is_empty() => {
+            let backgrounded = event["is_backgrounded"] == true;
+            let new = task(
+                id.clone(),
+                text(event, "description"),
+                text(event, "task_type"),
+            );
+            let list = if backgrounded {
+                &mut p.tasks
+            } else {
+                &mut p.foreground
+            };
+            if !list.iter().any(|t| t.id == id) {
+                list.push(new);
             }
         }
         "task_updated" | "task_notification" if !id.is_empty() => {
@@ -248,11 +298,72 @@ fn track_tasks(p: &mut LiveProcess, event: &Value) -> bool {
                 .unwrap_or("");
             if !status.is_empty() && !matches!(status, "running" | "pending") {
                 p.tasks.retain(|t| t.id != id);
+                p.foreground.retain(|t| t.id != id);
+            } else if event["patch"]["is_backgrounded"] == true {
+                to_background(p, &id);
             }
         }
         _ => return false,
     }
-    p.tasks != before
+    (p.tasks.clone(), p.foreground.clone()) != before
+}
+
+/// Move foreground task `id` to the background tasks.
+fn to_background(p: &mut LiveProcess, id: &str) {
+    if let Some(i) = p.foreground.iter().position(|t| t.id == id) {
+        let task = p.foreground.remove(i);
+        if !p.tasks.iter().any(|t| t.id == id) {
+            p.tasks.push(task);
+        }
+    }
+}
+
+/// A foreground task whose call got its result has ended, or went to the
+/// background (the result says so). Returns whether anything changed.
+fn results_end_foreground(
+    p: &mut LiveProcess,
+    kinds: &[ChatEntryKind],
+    parser: &StreamParser,
+) -> bool {
+    let mut changed = false;
+    for kind in kinds {
+        let ChatEntryKind::ToolResult { id: call, .. } = kind else {
+            continue;
+        };
+        let ended: Vec<String> = p
+            .foreground
+            .iter()
+            .filter(|t| t.tool_use_id.as_deref() == Some(call.as_str()))
+            .map(|t| t.id.clone())
+            .collect();
+        for id in ended {
+            changed = true;
+            if parser.task_backgrounded(&id) {
+                to_background(p, &id);
+            } else {
+                p.foreground.retain(|t| t.id != id);
+            }
+        }
+    }
+    changed
+}
+
+/// Give tasks the shell command (and call) that started them once the
+/// parser knows it (a result saying the command went to the background can
+/// come after the task did). Returns whether any changed.
+fn fill_commands(p: &mut LiveProcess, parser: &StreamParser) -> bool {
+    let mut changed = false;
+    for task in p.tasks.iter_mut().chain(p.foreground.iter_mut()) {
+        if task.command.is_none() {
+            task.command = parser.task_command(&task.id);
+            changed |= task.command.is_some();
+        }
+        if task.tool_use_id.is_none() {
+            task.tool_use_id = parser.task_tool_use(&task.id);
+            changed |= task.tool_use_id.is_some();
+        }
+    }
+    changed
 }
 
 fn started_in_ask() -> ApprovalMode {
@@ -303,7 +414,7 @@ fn live_dir(dir: &Path) -> PathBuf {
     dir.join("live")
 }
 
-fn fifo_path(dir: &Path, n: u64) -> PathBuf {
+pub(super) fn fifo_path(dir: &Path, n: u64) -> PathBuf {
     live_dir(dir).join(format!("{n}.in"))
 }
 
@@ -517,6 +628,30 @@ pub(crate) fn interrupt(dir: &Path, p: &LiveProcess) -> Result<(), String> {
         "type": "control_request",
         "request_id": format!("pons-stop-{}", now_ms()),
         "request": { "subtype": "interrupt" },
+    });
+    write_line(
+        dir,
+        p.n,
+        &line.to_string(),
+        Patience::Total(INTERRUPT_WRITE),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Ask the live process to stop one task (Claude Code's `stop_task`
+/// control request, L136 part 2b, decision 22): it ends the command and
+/// reports it `killed`, and the turn (if any) carries on. Waits only
+/// briefly, like [`interrupt`].
+pub(crate) fn stop_task(
+    dir: &Path,
+    p: &LiveProcess,
+    task_id: &str,
+    request_id: &str,
+) -> Result<(), String> {
+    let line = json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "stop_task", "task_id": task_id },
     });
     write_line(
         dir,
@@ -751,6 +886,10 @@ fn timers(root: &Path, state: &ChatState) -> Result<(), String> {
         && p.sent
             .iter()
             .any(|b| b.sent_at > 0 && now - b.sent_at >= TAKE_IN_TIMEOUT.as_millis() as i64);
+    // The owner's stops (L136 part 2b) Claude Code didn't carry out.
+    if !p.stopping.is_empty() {
+        super::tasks::overdue(root, p)?;
+    }
     if close_late {
         return kill(p);
     }
@@ -829,7 +968,7 @@ fn line_in(
         }
         None => {}
     }
-    let kinds = t.parser.line(line);
+    let mut kinds = t.parser.line(line);
     let live_turn = chat
         .state
         .running
@@ -895,6 +1034,8 @@ fn line_in(
             }
             p.turns += 1;
             p.idle_since = now_ms();
+            // Nothing runs in the foreground of a turn that ended.
+            p.foreground.clear();
         }
         t.end_turn();
         return Ok(true);
@@ -902,10 +1043,29 @@ fn line_in(
     if replaying {
         return Ok(false);
     }
+    // Claude Code started a turn by itself (L136 part 2b; a background
+    // command ended while no turn ran, #247): the model speaks with no
+    // batch taken in. Record it as a turn, so its entries carry a turn
+    // number, its `result` ends it and its cost is counted.
+    let wakes = live_turn.is_none()
+        && kind == Some("assistant")
+        && event
+            .as_ref()
+            .is_some_and(|e| e.get("parent_tool_use_id").is_none_or(Value::is_null));
+    let woke = wakes.then(|| self_started(chat, t, line, no)).flatten();
+    let live_turn = woke.clone().or(live_turn);
+    let woke = woke.is_some();
     // Background tasks coming and going change the status, not the idle
     // timer: a finished task doesn't keep the process up longer.
     let tasks_changed = match (&event, chat.state.live.as_mut().filter(|p| p.n == t.n)) {
-        (Some(event), Some(p)) => track_tasks(p, event),
+        (Some(event), Some(p)) => {
+            let changed = track_tasks(p, event, &t.parser);
+            let ended = results_end_foreground(p, &kinds, &t.parser);
+            // The owner's stops (L136 part 2b): Claude Code refusing one,
+            // and the task's end saying who stopped it.
+            super::tasks::line_in(p, event, &mut kinds);
+            fill_commands(p, &t.parser) || changed || ended
+        }
         _ => false,
     };
     // The running turn's step ended (L103): messages held for it go now,
@@ -921,7 +1081,57 @@ fn line_in(
     for k in kinds {
         chat.push(turn, Some(no), k);
     }
-    Ok(tasks_changed || released)
+    Ok(tasks_changed || released || woke)
+}
+
+/// The `task` of a turn Claude Code started by itself (for the cost record).
+pub(crate) const WAKE_TASK: &str = "Claude Code started a turn by itself (a background task ended)";
+
+/// Start a turn Claude Code began by itself at log line `no` (no messages
+/// taken in). `None` when the process isn't the chat's anymore, or hasn't
+/// taken in a message yet: only a working live process (it echoes what it
+/// takes in, before answering) starts turns by itself, and only after a
+/// turn of its own started a background command.
+fn self_started(chat: &mut Chat, t: &mut Tail, line: &str, no: u64) -> Option<RunningTurn> {
+    let p = chat
+        .state
+        .live
+        .as_ref()
+        .filter(|p| p.n == t.n && p.consumed)?
+        .clone();
+    chat.state.turns += 1;
+    let n = chat.state.turns;
+    let resumed = p.resumed || p.turns > 0;
+    let turn = RunningTurn {
+        turn: n,
+        pid: p.pid,
+        started_at: now_ms(),
+        messages: Vec::new(),
+        session_id: p.session_id.clone(),
+        resumed,
+        model: p.model.clone(),
+        effort: p.effort.clone(),
+        stop_requested: false,
+        spawn_error: None,
+        task: WAKE_TASK.to_owned(),
+        live: Some(p.n),
+        first_line: no,
+        stop_at: None,
+        sandboxed: false,
+    };
+    chat.push(
+        Some(n),
+        Some(no),
+        ChatEntryKind::TurnStart {
+            messages: Vec::new(),
+            session_id: p.session_id.clone(),
+            resumed,
+            model: p.model.clone(),
+        },
+    );
+    chat.state.running = Some(turn.clone());
+    t.turn_raw = format!("{line}\n");
+    Some(turn)
 }
 
 /// Whether a stream entry marks the end of one of the turn's steps: the
@@ -1406,12 +1616,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
     let mut command = Command::new("sh");
     command
         .arg("-c")
-        // fd 3 holds the FIFO open, so claude never sees end of input when a
-        // runner goes away; claude itself doesn't get fd 3 or the wrapper's
-        // variables.
-        .arg(
-            "pons_fifo=\"$PONS_CHAT_FIFO\"; pons_exit=\"$PONS_AGENT_EXIT\"; unset PONS_CHAT_FIFO PONS_AGENT_EXIT; exec 3<>\"$pons_fifo\"; \"$@\" < \"$pons_fifo\" 3<&-; echo $? > \"$pons_exit.tmp\" && mv \"$pons_exit.tmp\" \"$pons_exit\"",
-        )
+        .arg(WRAPPER)
         .arg("sh")
         .args(&run)
         .current_dir(root)
@@ -1426,6 +1631,7 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         .stderr(err);
     pons_platform::run_env::clear(&mut command);
     approvals::claude_env(&mut command);
+    super::bash_hook::env(&mut command);
     agents::guard_api_billing(&mut command);
     crate::agent_guard::check_command(&command, &super::claude_program())?;
     let child = process::spawn_detached(&mut command)
@@ -1447,10 +1653,30 @@ fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         turns: 0,
         closing: None,
         tasks: Vec::new(),
+        foreground: Vec::new(),
+        stopping: Vec::new(),
         sandboxed: sandboxed.is_some(),
     });
     Ok(Started { child, _fifo: hold })
 }
+
+/// The `sh` script that runs a live process. fd 3 holds the FIFO open, so
+/// claude never sees end of input when a runner goes away; claude itself
+/// doesn't get fd 3 or the wrapper's variables. Holding it open also means
+/// nothing would ever end the process once no runner comes back, so a
+/// watcher stops the wrapper's process group (claude, a sandbox's `pons
+/// door`, background tasks) once the FIFO is gone: the chat or its home was
+/// deleted, e.g. a test's temp dir (#249); it checks every 2 s. The wrapper leads its own group
+/// (`spawn_detached`), so `kill 0` reaches only the process's own. Once
+/// claude has ended the wrapper's stderr goes, so the shell's notice that the
+/// watcher was stopped doesn't end up in the log.
+const WRAPPER: &str = concat!(
+    "pons_fifo=\"$PONS_CHAT_FIFO\"; pons_exit=\"$PONS_AGENT_EXIT\"; unset PONS_CHAT_FIFO PONS_AGENT_EXIT; ",
+    "exec 3<>\"$pons_fifo\"; ",
+    "(while [ -p \"$pons_fifo\" ]; do sleep 2; done; kill -TERM 0) 3<&- </dev/null >/dev/null 2>&1 & pons_watch=$!; ",
+    "\"$@\" < \"$pons_fifo\" 3<&-; pons_status=$?; exec 2>/dev/null; kill \"$pons_watch\"; ",
+    "echo $pons_status > \"$pons_exit.tmp\" && mv \"$pons_exit.tmp\" \"$pons_exit\"",
+);
 
 /// A live process this runner started.
 struct Started {
@@ -1961,6 +2187,8 @@ mod tests {
             turns: 0,
             closing: None,
             tasks: Vec::new(),
+            foreground: Vec::new(),
+            stopping: Vec::new(),
             sandboxed: false,
         }
     }
@@ -1970,29 +2198,321 @@ mod tests {
         // Shapes from a real `claude -p --output-format stream-json` log.
         let mut p = process();
         let started = serde_json::json!({"type":"system","subtype":"task_started","task_id":"b1","run_id":"r","tool_use_id":"t","description":"Restart Metro","is_backgrounded":true,"task_type":"local_bash"});
-        assert!(track_tasks(&mut p, &started));
-        assert!(!track_tasks(&mut p, &started), "seen already");
+        assert!(track_tasks(&mut p, &started, &StreamParser::default()));
+        assert!(
+            !track_tasks(&mut p, &started, &StreamParser::default()),
+            "seen already"
+        );
         let changed = serde_json::json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r","task_type":"local_bash","description":"Restart Metro"},{"task_id":"b2","task_type":"local_bash","description":"Watch tests"}]});
         let first_seen = p.tasks[0].started_at;
-        assert!(track_tasks(&mut p, &changed));
+        assert!(track_tasks(&mut p, &changed, &StreamParser::default()));
         assert_eq!(p.tasks.len(), 2);
         assert_eq!(
             p.tasks[0].started_at, first_seen,
             "keeps when it was first seen"
         );
         let running = serde_json::json!({"type":"system","subtype":"task_updated","task_id":"b2","patch":{"status":"running"}});
-        assert!(!track_tasks(&mut p, &running));
+        assert!(!track_tasks(&mut p, &running, &StreamParser::default()));
         let killed = serde_json::json!({"type":"system","subtype":"task_updated","task_id":"b2","patch":{"status":"killed","end_time":1}});
-        assert!(track_tasks(&mut p, &killed));
+        assert!(track_tasks(&mut p, &killed, &StreamParser::default()));
         let stopped = serde_json::json!({"type":"system","subtype":"task_notification","task_id":"b1","status":"stopped","summary":"Restart Metro"});
-        assert!(track_tasks(&mut p, &stopped));
+        assert!(track_tasks(&mut p, &stopped, &StreamParser::default()));
         assert!(p.tasks.is_empty());
         let foreground = serde_json::json!({"type":"system","subtype":"task_started","task_id":"a1","is_backgrounded":false});
-        assert!(!track_tasks(&mut p, &foreground));
+        assert!(track_tasks(&mut p, &foreground, &StreamParser::default()));
+        assert!(
+            p.tasks.is_empty(),
+            "a foreground task isn't a background one"
+        );
+        assert_eq!(p.foreground.len(), 1);
+        let moved = serde_json::json!({"type":"system","subtype":"task_updated","task_id":"a1","patch":{"is_backgrounded":true}});
+        assert!(track_tasks(&mut p, &moved, &StreamParser::default()));
+        assert!(p.foreground.is_empty());
+        assert_eq!(p.tasks[0].id, "a1", "moved to the background");
         assert!(!track_tasks(
             &mut p,
-            &serde_json::json!({"type":"assistant","task_id":"x"})
+            &serde_json::json!({"type":"assistant","task_id":"x"}),
+            &StreamParser::default()
         ));
+    }
+
+    /// L136 part 2b: a background command ends while no turn runs and
+    /// Claude Code starts a turn by itself. The task's end is recorded (with
+    /// its command), the self-started turn gets a number, a start, an end
+    /// and its own cost, and the status lists the background task with its
+    /// command while it runs.
+    #[test]
+    fn a_turn_claude_code_starts_by_itself_is_recorded() {
+        let root = super::super::tests::temp_home().join("self-started-turn");
+        let dir = chat_dir(&root);
+        update(&root, |chat| {
+            chat.state.turns = 1;
+            chat.state.running = Some(live_turn());
+            chat.state.live = Some(LiveProcess {
+                consumed: true,
+                ..process()
+            });
+            Ok(())
+        })
+        .unwrap();
+        let mut t = Tail::new(1);
+        let mut feed = |line: Value| {
+            let no = t.line_no;
+            t.line_no += 1;
+            update(&root, |chat| {
+                line_in(chat, &mut t, &line.to_string(), no, false)
+            })
+            .unwrap();
+        };
+        feed(
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"./deploy.sh prod","run_in_background":true}}]}}),
+        );
+        feed(
+            json!({"type":"system","subtype":"task_started","task_id":"bgx","tool_use_id":"c1","description":"Deploy","is_backgrounded":true,"task_type":"local_bash"}),
+        );
+        let tasks = super::super::status(&root).background_tasks;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].command.as_deref(), Some("./deploy.sh prod"));
+        assert_eq!(tasks[0].description, "Deploy");
+        feed(
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"Command running in background with ID: bgx. Output is being written to: /tmp/bgx.output"}]}}),
+        );
+        feed(json!({"type":"result","subtype":"success","total_cost_usd":1.0,"result":"started"}));
+        assert!(read_state(&dir, &root).running.is_none());
+
+        // Idle: the task fails, then Claude Code wakes itself.
+        feed(
+            json!({"type":"system","subtype":"task_updated","task_id":"bgx","patch":{"status":"failed","end_time":1}}),
+        );
+        feed(
+            json!({"type":"system","subtype":"task_notification","task_id":"bgx","tool_use_id":"c1","status":"failed","summary":"Background command \"Deploy\" failed with exit code 3"}),
+        );
+        feed(json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
+        feed(json!({"type":"system","subtype":"init","session_id":"s"}));
+        assert!(
+            read_state(&dir, &root).running.is_none(),
+            "init alone isn't a turn"
+        );
+        assert!(super::super::status(&root).background_tasks.is_empty());
+        feed(
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"The deploy failed."}]}}),
+        );
+        let state = read_state(&dir, &root);
+        let running = state.running.as_ref().expect("a self-started turn");
+        assert_eq!((running.turn, running.task.as_str()), (2, WAKE_TASK));
+        assert!(running.messages.is_empty());
+        feed(
+            json!({"type":"result","subtype":"success","total_cost_usd":1.5,"result":"The deploy failed."}),
+        );
+        let state = read_state(&dir, &root);
+        assert!(state.running.is_none());
+        assert_eq!(state.live.as_ref().unwrap().turns, 2);
+
+        let entries = super::super::read_entries(&dir);
+        let task_end = entries
+            .iter()
+            .find(|e| matches!(e.entry, ChatEntryKind::TaskEnd { .. }))
+            .expect("the task's end");
+        assert_eq!(task_end.turn, None, "it ended while no turn ran");
+        let ChatEntryKind::TaskEnd {
+            command,
+            status,
+            exit_code,
+            ..
+        } = &task_end.entry
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (command.as_str(), status.as_str(), *exit_code),
+            ("./deploy.sh prod", "failed", Some(3))
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| matches!(e.entry, ChatEntryKind::TaskEnd { .. }))
+                .count(),
+            1
+        );
+        let turn2: Vec<&ChatEntryKind> = entries
+            .iter()
+            .filter(|e| e.turn == Some(2))
+            .map(|e| &e.entry)
+            .collect();
+        assert!(
+            matches!(turn2.first(), Some(ChatEntryKind::TurnStart { messages, .. }) if messages.is_empty()),
+            "{turn2:?}"
+        );
+        assert!(
+            turn2
+                .iter()
+                .any(|e| matches!(e, ChatEntryKind::Assistant { .. }))
+        );
+        let Some(ChatEntryKind::TurnEnd { usage, error, .. }) = turn2.last() else {
+            panic!("the turn ends: {turn2:?}");
+        };
+        assert_eq!(*error, None);
+        assert_eq!(usage.cost_usd, Some(0.5), "its own cost, not the process's");
+        let records = std::fs::read_to_string(dir.join("turns.jsonl")).unwrap();
+        let last: Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
+        assert_eq!(last["task"], WAKE_TASK);
+    }
+
+    /// L136 part 2b: a foreground Bash call is a task while it runs (with
+    /// its call's id, for the apps), leaves when its result comes, and
+    /// moves to the background when the result says it went there. The
+    /// owner's stop goes to Claude Code as a `stop_task` control request.
+    #[test]
+    fn foreground_tasks_follow_the_stream_and_stop_by_request() {
+        let root = super::super::tests::temp_home().join("foreground-tasks");
+        let dir = chat_dir(&root);
+        update(&root, |chat| {
+            chat.state.turns = 1;
+            chat.state.running = Some(live_turn());
+            chat.state.live = Some(LiveProcess {
+                consumed: true,
+                ..process()
+            });
+            Ok(())
+        })
+        .unwrap();
+        let mut t = Tail::new(1);
+        let mut feed = |line: Value| {
+            let no = t.line_no;
+            t.line_no += 1;
+            update(&root, |chat| {
+                line_in(chat, &mut t, &line.to_string(), no, false)
+            })
+            .unwrap()
+            .0
+        };
+        feed(
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"cargo build"}}]}}),
+        );
+        assert!(feed(
+            json!({"type":"system","subtype":"task_started","task_id":"f1","tool_use_id":"c1","description":"Build","is_backgrounded":false,"task_type":"local_bash"})
+        ));
+        let status = super::super::status(&root);
+        assert!(status.background_tasks.is_empty());
+        let fg = &status.foreground_tasks;
+        assert_eq!(fg.len(), 1);
+        assert_eq!(
+            (
+                fg[0].id.as_str(),
+                fg[0].tool_use_id.as_deref(),
+                fg[0].command.as_deref()
+            ),
+            ("f1", Some("c1"), Some("cargo build"))
+        );
+        assert!(feed(
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"Finished"}]}})
+        ));
+        assert!(super::super::status(&root).foreground_tasks.is_empty());
+
+        // A second call goes to the background after 30 s.
+        feed(
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"c2","name":"Bash","input":{"command":"./poll.sh"}}]}}),
+        );
+        feed(
+            json!({"type":"system","subtype":"task_started","task_id":"f2","tool_use_id":"c2","is_backgrounded":false,"task_type":"local_bash"}),
+        );
+        feed(
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c2","content":"Command was moved to the background (ID: f2). Output is being written to: /tmp/f2.output"}]}}),
+        );
+        let status = super::super::status(&root);
+        assert!(status.foreground_tasks.is_empty());
+        assert_eq!(status.background_tasks[0].id, "f2");
+        assert_eq!(
+            status.background_tasks[0].command.as_deref(),
+            Some("./poll.sh")
+        );
+
+        // The stop request, read from the FIFO as Claude Code would.
+        std::fs::create_dir_all(live_dir(&dir)).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(fifo_path(&dir, 1))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fifo_path(&dir, 1))
+            .unwrap();
+        let stopped = super::super::tasks::stop(&root, "f2", Some("human:aron")).unwrap();
+        assert!(!stopped.already);
+        let mut buf = [0u8; 4096];
+        let n = reader.read(&mut buf).unwrap();
+        let line: Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(line["type"], "control_request");
+        assert_eq!(
+            line["request"],
+            json!({"subtype": "stop_task", "task_id": "f2"})
+        );
+        let p = read_state(&dir, &root).live.unwrap();
+        assert_eq!(p.stopping[0].request, line["request_id"].as_str().unwrap());
+        // Claude Code reports it killed: the task's end says so, it's gone.
+        feed(
+            json!({"type":"system","subtype":"task_notification","task_id":"f2","tool_use_id":"c2","status":"killed","summary":"Background command \"./poll.sh\" was stopped"}),
+        );
+        let entries = super::super::read_entries(&dir);
+        let end = entries
+            .iter()
+            .find_map(|e| match &e.entry {
+                ChatEntryKind::TaskEnd { status, text, .. } => Some((status.clone(), text.clone())),
+                _ => None,
+            })
+            .expect("the task's end");
+        assert_eq!(end.0, "killed");
+        assert!(end.1.ends_with("(stopped by human:aron)"), "{}", end.1);
+        assert!(read_state(&dir, &root).live.unwrap().stopping.is_empty());
+        assert!(super::super::status(&root).background_tasks.is_empty());
+        // A turn's end clears what's left in the foreground.
+        update(&root, |chat| {
+            chat.state
+                .live
+                .as_mut()
+                .unwrap()
+                .foreground
+                .push(BackgroundTask {
+                    id: "f3".into(),
+                    description: String::new(),
+                    command: None,
+                    task_type: "local_agent".into(),
+                    started_at: 0,
+                    tool_use_id: None,
+                    stopping: false,
+                });
+            Ok(())
+        })
+        .unwrap();
+        feed(json!({"type":"result","subtype":"success","total_cost_usd":0.1}));
+        assert!(read_state(&dir, &root).live.unwrap().foreground.is_empty());
+    }
+
+    /// A process that never took a message in (one that can't do live
+    /// turns prints its answer without echoing the batch) doesn't start
+    /// turns by itself; the fallback handles it.
+    #[test]
+    fn only_a_working_live_process_starts_turns_by_itself() {
+        let root = super::super::tests::temp_home().join("no-self-start");
+        let dir = chat_dir(&root);
+        update(&root, |chat| {
+            chat.state.live = Some(process());
+            Ok(())
+        })
+        .unwrap();
+        let mut t = Tail::new(1);
+        let line = json!({"type":"assistant","message":{"content":[{"type":"text","text":"noted"}]},"parent_tool_use_id":null});
+        update(&root, |chat| {
+            line_in(chat, &mut t, &line.to_string(), 0, false)
+        })
+        .unwrap();
+        let state = read_state(&dir, &root);
+        assert!(state.running.is_none());
+        assert_eq!(state.turns, 0);
     }
 
     #[test]
@@ -2002,9 +2522,12 @@ mod tests {
         assert_eq!(tasks_stopped_notice(&p), None, "no tasks: quiet");
         p.tasks.push(BackgroundTask {
             id: "b1".into(),
+            command: None,
             description: "Restart Metro from the main checkout".into(),
             task_type: "local_bash".into(),
             started_at: 0,
+            tool_use_id: None,
+            stopping: false,
         });
         let idle = tasks_stopped_notice(&p).unwrap();
         assert!(

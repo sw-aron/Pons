@@ -13,7 +13,10 @@
 # in after a tool result, before the next model call.
 # Live, a prompt with BGTASK starts a background task (a `sleep` in the
 # process group, its pid in bgtask.pid) and reports it like Claude Code's
-# background Bash; BGDONE finishes it.
+# background Bash; BGDONE finishes it. A `stop_task` control request stops
+# it and reports it stopped, like Claude Code 2.1.337 does (task_updated
+# killed, task_notification stopped, then success), or
+# (with $FAKE_OUT/refuse-stop present) is refused with an error response.
 n=0
 while ! mkdir "$FAKE_OUT/claim-args-$n" 2>/dev/null; do n=$((n+1)); done
 for a; do echo "$a"; done > "$FAKE_OUT/args-$n.tmp"
@@ -128,6 +131,18 @@ while IFS= read -r line; do
   # A stuck process: stops reading its input (once per $FAKE_OUT/stall).
   if [ -e "$FAKE_OUT/stall" ]; then rm -f "$FAKE_OUT/stall"; sleep 600; fi
   case "$line" in
+    *'"subtype":"stop_task"'*)
+      rid=$(printf '%s\n' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      if [ -e "$FAKE_OUT/refuse-stop" ]; then
+        echo '{"type":"control_response","response":{"subtype":"error","request_id":"'"$rid"'","error":"stop_task is not supported in this context"}}'
+      else
+        kill "$(cat "$FAKE_OUT/bgtask.pid")" 2>/dev/null
+        bg_event task_updated ',"patch":{"status":"killed","end_time":1}'
+        bg_event task_notification ',"status":"stopped","output_file":"","summary":"Background command \"Start Metro from the main checkout\" was stopped"'
+        bg_tasks ''
+        echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$rid"'","response":{}}}'
+      fi
+      ;;
     *'"control_request"'*)
       rid=$(printf '%s\n' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$rid"'"}}'

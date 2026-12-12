@@ -18,6 +18,23 @@ test("values too short to hide in output are refused before they're sent", () =>
   assert.ok(!(secretValueProblem("1234567") ?? "").includes("1234567"), "the message never quotes the value");
 });
 
+test("a key keeps its line breaks, and one that lost them is refused before it's sent", () => {
+  // Synthetic, PEM-shaped; not a key.
+  const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETIC0123456789abcdef\n-----END OPENSSH PRIVATE KEY-----\n";
+  assert.equal(secretValueProblem(pem), null);
+  assert.equal(secretValueProblem(pem.replace(/\n/g, "\r\n")), null);
+  for (const [mangled, says] of [
+    [pem.replace(/\n/g, ""), /line breaks were lost/],
+    [pem.replace(/\n/g, " "), /line breaks were lost/],
+    ["-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETIC0123456789abcdef\n", /only the start/],
+  ] as const) {
+    const why = secretValueProblem(mangled) ?? "";
+    assert.match(why, says);
+    assert.ok(!why.includes("SYNTHETIC"), "the message never quotes the value");
+  }
+  assert.match(secretValueProblem(pem.repeat(300)) ?? "", /16 KB/);
+});
+
 test("each chat offers the scopes it can give", () => {
   assert.deepEqual(secretScopes({ lane: null, general: true }).map((s) => s.key), ["chat"]);
   assert.deepEqual(secretScopes({ lane: null, general: false }).map((s) => s.key), ["chat", "project"]);

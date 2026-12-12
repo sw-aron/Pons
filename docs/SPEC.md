@@ -697,6 +697,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Open the main chat (its session, created if none; the agent waits for the first message) | `pons chat open [--limit N]` | `pons_chat_open` (`limit`) |
 | Main chat state, stop, new session | `pons chat status\|stop [--clear-queue] [--background]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`, `background`), `pons_chat_reset` |
 | Take back a queued chat message (#183) | `pons chat unsend <id> [--actor]` | `pons_chat_unsend` (`id`, `actor`) |
+| Stop one of the chat's background commands, not the turn (owner only, L136 part 2b) | `pons chat task stop <id>` | `pons_chat_task_stop` (`id`, `actor`) |
 | Read back a chat message's stored attachment (#199) | `pons chat attachment <message> [index] [--full] [--max N] [--out <file>]` | `pons_chat_attachment` (`message`, `index`, `full`, `max`) |
 | The general chat, not tied to a repo (L112) | `pons chat --general <subcommand>` | every `pons_chat_*` tool with `repo: "@general"` |
 | Every repo chat's state, agents and the watches (L112); on General's computer, the owner's other computers' projects too (L117) | `pons general status` | `pons_general_status` (ponsd's `general_machines` adds `machines`) |
@@ -729,6 +730,10 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Which repos may use an MCP connection (owner only) | `pons mcp-connection grant\|revoke <name> [--repo <path>\|--all]` | `pons_mcp_connection_grant` (`confirm_human`), `pons_mcp_connection_revoke` |
 | Sign in to an OAuth MCP connection (owner only; ponsd) | `pons mcp-connection sign-in <name> [--no-browser] [--no-wait]` | `pons_mcp_connection_sign_in` (`confirm_human`, `open`) |
 | An MCP connection's status (connected, expired, never signed in; a sign-in under way; with `--check`, whether its server answers: owner only) | `pons mcp-connection status <name> [--check]` | `pons_mcp_connection_status` (`check`) |
+| Connectors: the CLIs' MCP servers and status (L143; never tokens) | `pons connector list [--refresh]` | `pons_connectors` (`refresh`) |
+| Add / remove a CLI's MCP server (the owner's config: a run asks first) | `pons connector add <name> <url> [--client claude\|codex]…`, `pons connector rm <name> [--client] [--scope] [--project]` | `pons_connector_add`, `pons_connector_remove` |
+| Ask the owner to sign in to a connector (a card in the chat) | `pons connector ask <name> --reason <why> [--client]… [--lane L]` | `pons_connector_signin` |
+| Sign in / cancel / sign out of a connector (owner only; ponsd runs the CLI) | `pons connector sign-in <name> [--client] [--scope] [--project] [--request <id>] [--no-wait]`, `pons connector cancel <name> --client C [--scope] [--project]`, `pons connector sign-out <name> --client C [--scope] [--project]`, `pons connector decline <id>` | none: the owner's, on the host (agents ask with `pons_connector_signin`) |
 | Git accounts (never tokens) | `pons account list`, `pons account show` (this repo's) | `pons_account_list`, `pons_account_show` |
 | Add a git account | `pons account add [<id>] [--name] [--email] [--login] [--host] [--ssh-key] [--label] [--token-stdin\|--token-env VAR]`, `pons account import-gh [<user>] [--list]`, `pons account login [--client-id [--save-client-id]]` | `pons_account_add` (`token_from_env` only), `pons_account_import_gh`, `pons_account_gh_logins`, `pons_account_login_start` + `pons_account_login_poll` |
 | Remove / default git account | `pons account rm <id>`, `pons account default [<id>\|--clear]` | `pons_account_remove`, `pons_account_default` |
@@ -1085,7 +1090,7 @@ is an action (`Request::action`), and each action needs a role:
 | `viewer` | `read`: anything with `is_write() == false` (lanes, status, review, log, why, files, cost, issues, reading settings), the read ops, `/v1/events`, `/v1/whoami` |
 | `contributor` | also `write` (create, describe, remove, sync, snapshot and scope lanes; undo; notes; issue new/edit/comment; stopping lane previews) and `agent-start` (start/stop agents), but only Claude Code in a scoped lane (`agent_start` op with `scope`), whose permission rules confine its edits and give it no shell |
 | `maintainer` | also `land` (land, `test`/`land_tested`, check steps, the landing queue, starting lane previews), `publish` (fetch, push, adopt, PR publishing, issue-sync apply) and any agent |
-| `owner` | also `approve` (protected paths), `settings` (authority, lane clones, init, a repo's git account), `secrets` (including managing git accounts: `account_default`, `account_remove`), `tokens` and `shell` (`!` commands in a chat, #147) |
+| `owner` | also `approve` (protected paths), `settings` (authority, lane clones, init, a repo's git account), `secrets` (including managing git accounts: `account_default`, `account_remove`), `tokens` and `shell` (`!` commands in a chat, #147, and stopping one of a chat's commands, L136 part 2b) |
 
 Principals: a device token by name (`phone`; `token:<name>` also works), a
 Cloudflare Access identity (`email:alice@example.com`, the lowercased
@@ -1594,6 +1599,16 @@ globs. `pons review` shows the lane's overlaps (`overlaps`, a warning, not a
 blocker; other lanes as last snapshotted), and the notification kind
 `lanes_overlap` reports a pair when it starts overlapping, which reaches the
 desktop, the phone and the main chat like any other event.
+
+Overlap warnings keep binary and large files in the result but omit their
+line ranges: if trunk or either lane's version is over 1 MiB, contains a NUL
+in its first 8 KiB, or is not UTF-8, only the path is reported. Other files
+use a line-only diff with the same ranges as before, without word-level
+refinement (#248). A process-wide LRU remembers at most 512 pair results,
+including empty results, keyed by repository root, trunk commit and both
+lane commits. Changing any of those commits recomputes the pair; lane names
+come from the current lanes. Per-repository cache counters have their own
+512-repository LRU and reset on eviction or process restart.
 
 ## Change sets (multi-repo changes, M6)
 
@@ -2311,14 +2326,18 @@ event. Like agent runs they're copied into `agent_runs` lazily (`log`,
 running totals.
 
 **API.** Requests (socket, `/v1/rpc`, in-process): `chat_send {text, from?,
-model?, effort?, attachments?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?}` →
+model?, effort?, attachments?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?, decisions_rev?}` →
 `{entries, status}` (`wait_ms` ≤ 30000 long-polls for an entry after `since`,
-so clients follow without a stream); `chat_open {limit?}` → `{created,
+so clients follow without a stream, or for the decisions' revision to differ
+from `decisions_rev`, see [Decisions](#decisions-l116)); `chat_open {limit?}` → `{created,
 entries, status}` (#128: creates the chat's storage and current session if
 missing; never starts the agent); `chat_status` → `ChatStatus {repo,
 running, turn, turn_started_at, queued, queue, session_id, model, turns,
 cost_usd, total_tokens, last_seq, session, session_lanes, ending,
-context_tokens, context_limit, effort, agent_started}`; `chat_stop {clear_queue?}` and
+context_tokens, context_limit, effort, agent_started, background_tasks,
+foreground_tasks}`; `chat_task_stop {id, by?}` → `{task, already}` (see
+[Stopping one command](#live-turns-and-approvals-68));
+`chat_stop {clear_queue?}` and
 `chat_reset` → `ChatStatus`; `chat_unsend {id, by?}` → `{id, message, status}`
 (#183: takes back a queued message, see below); `chat_attachment {message,
 index?, full?, max?}` → `{message, index, name, mime, stored_mime, size,
@@ -2538,7 +2557,8 @@ else 200k. After a turn that leaves the context at 70% or more, a `notice`
 auto-compaction stays the safety net.
 
 **Remote permissions.** `chat_log`/`chat_open`/`chat_status`/`chat_sessions`/`chat_show`/
-`chat_briefing`/`chat_attachment` (#199) are `read`. `chat_send`, `chat_stop`, `chat_unsend`, `chat_reset` and
+`chat_briefing`/`chat_attachment` (#199) are `read`. `chat_task_stop` is
+`shell` (the owner's, like `!` commands). `chat_send`, `chat_stop`, `chat_unsend`, `chat_reset` and
 `chat_end` are `agent-start`, and `chat_send`/`chat_reset`/`chat_end`
 additionally need what an unscoped agent needs (maintainer), since the chat
 starts any agent and lands. `chat_delete` is `land` (maintainer). The chat
@@ -2739,7 +2759,9 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   (protected paths), `landed`, `queue_failed` (not `lane_ready` or
   `task_status`, which the repo chat handles); its chat's and agents'
   approval and question requests (`/v1/events` `approval_request`, named as
-  the owner's to answer); and its queued exit reaching `done` or `failed`.
+  the owner's to answer); its queued exit reaching `done` or `failed`; and
+  commands failing inside its main chat's running turn (`command_failed`,
+  see [Failure alerts](#pons-events-wake-the-chat-65)).
   The `event` message lists them per repo and repeats the involved watches'
   instructions. Events aren't attributed (the general chat acting in a repo
   can hear the result), unlike a repo chat's own.
@@ -2880,8 +2902,16 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   says "N waiting". The same list (`WaitingList`) heads the
   [Decisions](#decisions-l116) page; by the composer, General's own open
   decisions stay under its "Decisions · N".
+  - *Secret requests too.* Open [secret requests](#secret-requests-l120) from
+    any project's main chat or lane agents, and General's own, wait in the same
+    list after the approvals, oldest first: the asking chat's own card (masked
+    field, scope, how long it lasts, Save securely, Decline), filled in or
+    declined with the ordinary `chat_secret_fill`/`chat_secret_decline` to the
+    project in `repo`, so the card clears in both places. They count in "N
+    waiting". General's own open cards are by its composer while they wait and
+    back in its transcript once answered, like its approvals.
   - *One source.* `general_waiting` (repo `@general`, `chat/waiting.rs`) →
-    `[{repo, name, approvals: [Approval], host_now?, error?}]`, every registered project
+    `[{repo, name, approvals: [Approval], secret_requests?: [SecretRequest], host_now?, error?}]`, every registered project
     from its `chat.json`, then General as `@general`; the app asks every 2 s for all of them. A project
     that can't be read has an `error` and the others still show. `repo` is
     an opaque reference. For the owner's app: on this machine, or on another
@@ -2894,7 +2924,13 @@ turns resume alongside registered repo chats, even though it isn't in the regist
     chat's status: they expire by it ([One General](#one-general)).
   - *One way to answer.* A click sends the ordinary `chat_answer` to the
     project in `repo`: no second approval path and no copied state, so
-    whichever place answers first settles both. Cards are told apart by
+    whichever place answers first settles both. Allow once saves no rule;
+    Always allow saves the same tool rule as the project's own card, in
+    that project's chat session or agent lane: never in General (unless
+    General's own chat asked) and never globally.
+    On the phone, a transcript answer takes precedence over a pending status
+    snapshot, clearing the card's actions even before status refreshes.
+    Cards are told apart by
     project, requester, lane, id and `created_at` (ids repeat between
     projects), and the answer carries `asked_at`, so a late or second click
     gets "already answered" or "expired" and never reaches another approval.
@@ -3208,7 +3244,12 @@ Stdin is a FIFO, `live/<n>.in`, that the `sh` wrapper holds open (`exec
 runner reattaches to it (state in `chat.json` `live`: n, pid, session, model,
 the lines read, the cost seen, the batches written and not yet taken in).
 Output goes to `turns/p<n>.log` and the exit code to `live/<n>.exit`, as with
-per-turn runs.
+per-turn runs. Because the wrapper holds the FIFO open, nothing would ever end
+a process whose runner never comes back, so the wrapper checks every 2 s that
+the FIFO is still there and, once it's gone (the chat or its home was deleted,
+e.g. a test's temp dir), stops its process group (#249). Tests also hold a
+`pons_testkit::Reaper`, which kills the process groups still running from
+their temp dir when the test ends.
 - **Turn boundaries.** Claude Code echoes a user line (`isReplay`) when it
   takes it in. A replay with no turn running starts a Pons turn
   (`turn_start`); a replay during a turn joins it (`turn_input`): the model
@@ -3230,13 +3271,87 @@ per-turn runs.
   the running set), `task_started` (`is_backgrounded: true`), and
   `task_updated` (`patch.status`) / `task_notification` (`status`) ending one.
   Running ones are in the chat status (`background_tasks`: `id`,
-  `description`, `task_type`, `started_at`). They don't hold off idle exit
+  `description`, `task_type`, `command` (the shell command, when the
+  stream showed the call that started it), `started_at`, `tool_use_id`
+  (the call that started it), `stopping` (the owner asked to stop it)).
+  Foreground tasks (`task_started` without `is_backgrounded`: a Bash call
+  in its first 30 s, a subagent) are `foreground_tasks`, same shape; one
+  leaves when its call's result comes, moves to `background_tasks` when it
+  goes to the background (a `task_updated` patch, or the result saying so),
+  and the list empties when the turn ends. While any task runs the status
+  has `host_now`, so apps count elapsed time on the chat's clock. A backgrounded
+  command ending (its `task_notification`) is a `task_end` transcript entry
+  (`task_id`, `tool_use_id`, `command`, `status`: `completed`, `failed`,
+  `killed` or `stopped`, `exit_code` when Claude Code says, `text`: its
+  summary), once per task. Foreground tasks don't get one: their tool result
+  says how they ended. They don't hold off idle exit
   (that is why its default is long), but an idle exit that stops one adds a
   notice ("15 minutes of silence: shutting down the chat's background
   services (…). Your next message picks up the same conversation."), and so
   does any other close that stops one (archive, model change, a stuck or
   crashed process, a restart because it stopped reading its input), except the owner's explicit `chat_stop --background`,
   which closes the process to stop them.
+- **Long commands go to the background** (#247, L136 part 2a). Claude Code
+  reads new input only between steps, so a foreground Bash command (a
+  polling loop, a build) holds the person's messages until it ends. The
+  chats (main and general, not lane agents) get a PreToolUse hook in their
+  `--settings` that runs `pons chat hook bash`: it sets `run_in_background`
+  on a call with a timeout over 30 s, a `while`/`until` loop that sleeps or
+  polls (`curl`, `dig`, `gh`, ...), a `for` loop that sleeps, `sleep` of
+  30 s or more, `watch`, `tail -f`, `gh run watch` or `--watch`, and leaves
+  everything else alone. It answers with `updatedInput` only, no permission
+  decision, so approvals still apply (checked against Claude Code 2.1.337).
+  As a net, the process gets `CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS=30000`
+  (unless Pons's own environment sets it): Claude Code moves a foreground
+  command still running after 30 s to the background, without stopping it.
+  Both prompts tell the chat to background waits itself and read the output
+  file to check on them.
+- **Stopping one command** (L136 part 2b, #247; decision 22). The apps
+  show what the chat runs, one row per command by the composer: the running
+  turn's tool calls that have no result yet (from the transcript, so a long
+  call of any tool shows) and the background tasks, each with its elapsed
+  time, and on a background task, Stop. `chat_task_stop {id}` (`pons chat
+  task stop`, `pons_chat_task_stop`) stops one background task, by its task
+  id or its call's `tool_use_id`, without stopping the turn. Claude Code
+  does the stopping: Pons writes its `stop_task` control request
+  (`{"subtype": "stop_task", "task_id"}`, request id
+  `pons-task-stop-<id>-<ms>`) to the live process's FIFO, and Claude Code
+  ends the command, reports `task_updated` (`killed`) then
+  `task_notification` (`stopped`), and answers `success`; a turn that runs
+  carries on and is told at its next step; an idle process stays idle.
+  Pons never looks for or signals the command's processes itself (an
+  earlier version did, as a fallback; matching processes to tasks could not
+  be made safe, so it was dropped). Claude Code answers `success` even for
+  an id it doesn't know, so Pons checks the id against the tasks it saw
+  start: an unknown or finished id is refused, and so is a task in the
+  turn's foreground (a Bash call moves to the background after 30 s, and
+  stopping the turn stops a shorter one; its row shows without Stop). If the
+  request can't be written, `chat_task_stop` fails and nothing is recorded.
+  Otherwise the stop is recorded on the live process (`stopping`, and the
+  task's `stopping` in the status, so the row reads "Stopping…" until the
+  task's end comes); a notice says who stopped what ("aron stopped the
+  background command: …"); the task's `task_end` gets `status: stopped` (if
+  it said otherwise) and " (stopped by human:…)" on its text, so failure
+  alerts (#244) don't count it; and the chat is told with the next message
+  (its context) not to run it again. Asking again while it's stopping sends
+  nothing (`already: true`). If Claude Code answers with an error, or the
+  task still runs 20 s later, the stop is given up with a notice ("Couldn't
+  stop …: …. It's still running.") and the row offers Stop again. Only a
+  person may: `chat_task_stop` refuses `agent:` actors, `pons chat task
+  stop` refuses inside runs, `pons_chat_task_stop` is in `OWNER_ONLY`, and
+  remotely it is the `shell` action (owner). The chat stops its own tasks
+  with Claude Code's TaskStop.
+- **Turns Claude Code starts by itself** (L136 part 2b, the part failure
+  alerts need). A background command that ends while the process is idle
+  makes Claude Code start a turn on its own. When an `assistant` line
+  (not a subagent's) arrives with no turn running and no batch taken in,
+  from a process that has taken in a message before (one that can't do
+  live turns never echoes one), the runner starts a turn: a new turn number, a `turn_start` with no
+  messages, entries carrying that turn, and Claude Code's `result` ends it
+  with a `turn_end` and a cost record (task "Claude Code started a turn by
+  itself (a background task ended)", cost the difference from the previous
+  result). Messages sent meanwhile join it at its next step, as in any
+  turn. The `task_end` entry before it has no turn.
 - **Stop.** `chat_stop` writes a stream-json `control_request` `interrupt`;
   the turn ends with `stopped: true` and the process stays up. If the turn
   hasn't ended after 5 s the process group is killed. `--clear-queue` also
@@ -3463,8 +3578,8 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
 - **What's stored.** In the chat's `chat.json` (`decisions`), so they outlive
   sessions: `{id, question, context?, options: [{label, description?}] (2-4),
   recommended?, reason?, state (open, answered, dismissed, withdrawn),
-  answer?, message?, note?, asked_by?, closed_by?, after, created_at,
-  closed_at?}`. `id` counts up per chat; `message` is the `seq` of the
+  answer?, message?, note?, asked_by?, closed_by?, closed_via?, answered_in?,
+  after, created_at, closed_at?, rev?}`. `id` counts up per chat; `message` is the `seq` of the
   person's message with the answer, `after` the chat's last `seq` when it was
   recorded. At most 30 open; the 50 latest closed are kept. The question,
   labels and reasons are cut to one line (so they can't pose as more of the
@@ -3472,10 +3587,12 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   question that's already open is refused.
 - **Requests.** `chat_decisions {all?}` → `[Decision]`; `chat_decision_add
   {decisions, by?}` (all or none), `chat_decision_withdraw {ids, reason?,
-  by?}` → `[Decision]`; `chat_decision_mark {id, answer, message?, by?}`,
-  `chat_decision_dismiss {id, by?}` → `Decision`; `chat_decision_answer {id,
-  option? | text?, by?}` → `{decision, id, queued, status}`. `option` is a
-  label or its number. Each write emits a `chat` `status` event.
+  by?, via?}` → `[Decision]`; `chat_decision_mark {id, answer, message?, by?,
+  via?}`, `chat_decision_dismiss {id, by, via}` → `Decision`;
+  `chat_decision_answer {id, option? | text?, by, via}` → `{decision, id,
+  queued, status}`. `option` is a label or its number. Each write emits a
+  `chat` `status` event, and so does any other chat request that changes the
+  open decisions (an answer taken back opens its decision again).
 - **Answering sends a message.** The person's answer goes to the chat as
   their ordinary message, through the normal queue (a running turn is fine):
   `Decision 3: Pay for X?` / `My answer: Yes`. It's queued in the same update
@@ -3491,14 +3608,71 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   if `--actor`/`actor` claims a person or the actor environment is missing.
   This includes General sending into a repo chat, so an agent's message
   cannot become evidence of an owner's answer.
+- **Answered in the general chat** (decision-sync). General sees the
+  projects' open decisions (`pons_general_status`), so the owner answers
+  them there too. General marks such an answer with `pons_decision_mark
+  repo=<project>` (`chat_decision_mark {..., in_general: true}`, sent to the
+  project): the evidence is a person's message in General's transcript
+  (current session) that General has read, sent at or after the decision was
+  recorded (`message` is its seq there; default the latest). The decision
+  records it as `answered_in: {chat: "@general", message, from}` (`message`
+  stays empty, since it's not the project's), and in the same update the
+  project's chat gets a Pons event, `Decision 3: Pay for X?` / `Answered in
+  the general chat by human:aron: Yes`, which starts a turn like an answer
+  does. A project General doesn't watch gets only one of the decision's
+  options this way, never other words: General otherwise talks to it only
+  with the owner's yes. Only this computer's projects (the evidence is in
+  this computer's General); refused for `@machine:` references and over
+  `/v1/rpc`. Everything else in General's decision tools stays in General's
+  own list.
 - **Only a person answers or dismisses.** A `by` that isn't `human:` is
   refused; `pons_decision_answer` and `pons_decision_dismiss` are in the
   self-tool denies, refused by the policy in every mode (even if "always
   allowed"), and refused by `pons mcp` and the CLI inside chats and agents.
   The chat may add, withdraw and mark without asking, only in its own chat
-  (`repo` is ignored); lane agents may do none of it. Over remote,
+  (`repo` is ignored, except General's mark naming a project, above); lane
+  agents may do none of it. Over remote,
   `chat_decisions` is `read` and the rest need what `chat_send` needs; the
   person is the principal, and a `by` naming an agent stays an agent.
+- **Who and from where (L138).** Answering and dismissing need `by` naming
+  a person: nothing defaults to the local user, so a local process that
+  leaves it out isn't the owner. They also need `via`, the client:
+  `{client, checked?, said?, device?, token?, pid?, program?}`
+  (`crates/pons-api/src/via.rs`), where `client` is `desktop`, `phone`,
+  `cli`, `mcp`, `remote` (another remote-access token), `peer` (another of
+  the owner's machines) or `local` (didn't say), and `local` is refused.
+  ponsd fills in what it can tell itself and doesn't take the client's word
+  for it: over `/v1/rpc` the token decides (`phone` for one made by "Pair a
+  phone", `peer` for a peer token, else `remote`; with its device name and
+  id, `checked: true`), and a claim is kept only as `said`. On the local
+  socket the client names itself (the desktop's backend says `desktop` and
+  fills in `by` as the person using it; `pons` says `cli` and the local
+  user; `pons mcp` says `mcp` and needs `actor`), and ponsd adds the
+  process on the other end as the OS reports it (`pid`, `program`: the
+  peer's credentials on macOS and Linux, the pipe's client on Windows). A
+  local claim to be `phone`, `remote` or `peer` becomes `local`. Run
+  in-process (no ponsd), the process is the client itself. Every close
+  records it as `closed_via` (mark and withdraw too, for the record),
+  an answer's transcript `user` entry carries it as `via`, and `pons chat
+  decisions --all` / `pons chat log` show it (`by human:aron via phone
+  "iPhone" (token 1a2b)`). Inside a chat or an agent (`PONS_CHAT`,
+  `PONS_LANE` or an agent `PONS_ACTOR`), `pons-api`'s `dispatch` and
+  `run_local` refuse answering and dismissing before anything is sent,
+  whatever actor the request names. This covers those entry points in the
+  CLI, `pons mcp` and the desktop backend while their run environment is
+  intact; it is a client-side guard, not daemon authentication of a person.
+  **The limit:** the local socket is the owner's. An unsandboxed agent with
+  control of its environment is still a same-user process, so this change
+  does not prevent it from answering or dismissing as a person (L130).
+  The CLI and MCP may be run by either an agent or a person; their program
+  paths do not distinguish the two. `pid` and `program` are best-effort OS
+  observations, never taken from the request, but may be unavailable, and
+  the executable is looked up by pid when the request arrives. They identify
+  neither a human gesture nor the run that caused it. Likewise, remote
+  `checked: true` authenticates the token's provenance, not a human gesture
+  or the physical device currently using that bearer token. Preventing
+  agent impersonation requires a trusted run/client boundary (L130);
+  requiring `by` and `via` alone does not provide one.
 - **Never an approval.** An answer is only a message: it doesn't approve
   protected paths, waive secrets or answer a permission request. Everything
   the agent wrote renders as plain text.
@@ -3506,6 +3680,10 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   with the person, still ask in the reply, mark what's answered there,
   withdraw what's stale, and keep `AskUserQuestion` for when they can't go
   on. A fresh session's briefing lists the open ones.
+- **Hard to miss (L138).** On desktop and phone the toggle is marked in the
+  accent colour and, while closed, previews the newest question on one line
+  ("Decisions · 2 — Pay for X?"). The panel stays closed until opened, and
+  nothing is preselected or answered by itself.
 - **Desktop.** "Decisions · N" above the composer, at any scroll position and
   only when some are open, opens a compact panel: each question with its
   context, the options as buttons (the recommended one first and marked, with
@@ -3523,13 +3701,62 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   "3" when it's only decisions, "2 of 5 waiting" in the accent colour when
   two block work, "2 waiting" when all do. Nothing is added to the transcript
   but the sent message.
+- **One state everywhere** (decision-sync). The decisions live only in the
+  chat's `chat.json`; every surface shows the latest read of it and is told
+  when it changes. Reads, events and replies race, so they're ordered by a
+  revision, not by when they arrive:
+  - **The revision.** `chat.json`'s `decisions_rev` goes up in the same
+    update as any change to the decisions, however it's made (recorded,
+    answered, dismissed, withdrawn, marked, opened again by unsend or a
+    cleared queue, pruned): `chat::update` compares them before and after.
+    It is one more than before and never below the clock in milliseconds,
+    so a chat deleted and made again doesn't count from 1 under a client
+    that remembers the old one. It is only compared within one chat.
+    Every `ChatStatus` (reads, `chat_log`, `status` events, answer replies)
+    has it as `decisions_rev`, and each decision changed carries it as
+    `rev`, so `chat_decision_answer`'s `decision` and
+    `chat_decision_dismiss`'s reply say the revision of the close.
+  - **Clients ignore older.** Each surface keeps the highest revision it
+    shows for a chat and takes decisions only from a status at least that
+    new; an older one (an overtaken poll, a late event or reply) keeps the
+    decisions shown and brings the rest (`statusRead`, in the desktop's and
+    the phone's `decisionRules.ts`). The phone's chat hook does this for
+    polls, events and its own replies; the desktop's chat card for its long
+    poll and replies. A status without `decisions_rev` (an older host) is
+    taken as before.
+    A dismissal reply hides only that decision until a full read reaches
+    its `rev`; it never advances the list's revision or the long-poll
+    cursor. Thus other closes in an intermediate full read still apply.
+    The phone also applies the dismissal reply immediately and queues a
+    refresh requested during a poll to run as soon as that poll finishes.
+  - **The chat card** follows the chat's `chat_log` long poll, which sends
+    `decisions_rev` (the one shown) and returns as soon as the chat's
+    differs, even when the change came between two polls (remote views wait
+    1 s between them). Without it, the wait compares with the revision when
+    it began. ponsd emits a `status` event after any chat request that
+    changed the revision.
+  - **The Decisions page and the sidebar count** read each chat through its
+    sidebar row (events, and a 5 s poll), ignoring a read older than the one
+    shown. One answered or dismissed on the page is hidden until a read at
+    the reply's `rev` or later, which already includes the close and so
+    decides: one that opened again meanwhile (answered, then unsent before
+    any read saw it closed) shows. With an older host (no revisions), it is
+    hidden until a read no longer has it. Closing another decision locally
+    is not a server acknowledgement of earlier closes. "Recently decided"
+    reads again while unfolded whenever the open ones or the listed chats
+    change; only the current history request may update that list.
 - **Approvals aren't decisions (L119).** They only share the page. An
   approval or waiting question is never stored as a decision: it's answered
   with its own card through `chat_answer`, can't be dismissed, marked or
   withdrawn, and `pons_decisions` and `pons_decision_*` don't see, answer or
   close it, even where its id is also a decision's.
 - **Phone.** The same panel above the composer in the chat screen, for
-  devices that may send. There's no page across projects.
+  devices that may send. There's no page across projects. Because one stray
+  tap there would answer (L138): the panel closes when none are left and when
+  a new one arrives; taps on it are ignored for 600 ms after it appears or
+  changes, and after returning to the app; and an option, "Something else" or
+  Dismiss shows "Sending… Undo" ("Dismissing…") for 4 s before the request is
+  made. Leaving the chat or the app in that time sends nothing.
 
 ### Pons events wake the chat (#65)
 
@@ -3578,6 +3805,98 @@ way CI results wake an agent.
   (`PONS_CHAT_EVENT_CHAIN`), events are dropped and one `notice` says so,
   until someone writes to the chat.
 
+**Failure alerts** (#244; why it's shaped this way:
+`docs/design/turn-failure-alerts.md`). A command that fails inside a watched
+chat's *running* turn alerts the watcher right away, without waiting for the
+turn to end. The event kind is `command_failed`.
+
+- **Sources and watchers.** A project's main chat is watched by the general
+  chat, while a watch includes the project. `ponsd` looks at the main chat's
+  transcript entries as the live turn emits them (`chat` `entry` events; the
+  per-turn fallback emits them the same way; a reattaching runner's replay
+  isn't looked at). A Pons-started lane agent is watched by its project's
+  main chat, while that chat wants events (used, master switch on, no
+  finishing or pausing queued exit). On each notification poll `ponsd`
+  brings each running agent's chat up to date (`agent_chat::new_entries`,
+  the same ingest a look does, already redacted with the run's secrets). A
+  run is followed from its start, but not from before `ponsd` started; a
+  run that started and ended between two polls is read too, and a finished
+  run's final log is read once. The cursor is per agent chat: a fresh chat
+  in the lane (its seqs start again) is read from the new run's start.
+  Only entries with a `turn` count, plus `task_end` entries (a background
+  command often ends after its turn). A person's `!` command, notices,
+  approval cards and the general chat's own turns don't count. Agents whose
+  logs aren't Claude stream-json (codex) don't alert.
+- **What counts** (`chat::failures::classify`, pairing each `tool_result`
+  with its `tool_call`): a shell tool's error result starting with `Exit
+  code N` (or `Error: Exit code N`), or one that timed out; an error result
+  from an MCP tool other than Pons's own (Pons's report what matters as Pons
+  events already); and in a shell tool's *successful* result, a line with a
+  capitalized `FAILED` that isn't a zero count (`0 FAILED`, `FAILED: 0`), or
+  `rolled back`, `rolling back`, `deploy failed` or `deployment failed` in
+  any case. A command that went to the background (#247: `run_in_background`,
+  the Bash hook, the 30 s net or a timeout) counts by its `task_end`:
+  `status: failed` (or a non-zero exit code), with the command from its
+  call. Its first result only says it went to the background, so it never
+  counts twice; `killed` and `stopped` (someone stopped it) don't count.
+  Not counted: `<tool_use_error>`, denials, rejections and
+  interruptions; the built-in file tools; failure text the command itself
+  contains (`grep FAILED`); and failure text from a command that reads or
+  searches (`grep`, `rg`, `cat`, `head`, `tail`, `sed`, `awk`, `jq`, `find`,
+  `ls`, `diff`, `journalctl`, `git log|show|diff|blame|grep|reflog`, any
+  `log`/`--log*`/`logs` word).
+- **Rate limit**, per receiving watcher (the general chat; a project's main
+  chat), one budget for all the chats it watches, in `ponsd`'s memory. The
+  first failure goes at once. After that, at most one per window (the
+  watcher's `every_secs`, 300 s by default), however many projects or lanes
+  failed. Failures inside the window are held and counted, and the next one
+  sent says "N more held back since the last alert". When the window passes
+  with failures held, the latest goes out as a trailing alert on a later
+  poll, and that alert starts the watcher's next window.
+- **Risky commands** always go through, past the window. Such an alert
+  carries the held count and starts a new window. Patterns are matched
+  against the words of the shell command, or of the tool's name: runs of
+  letters and digits, case-insensitive. A pattern's words must appear next
+  to each other, and a trailing `*` matches a prefix (`Start-Session` is
+  stored as `start session`). Defaults: `deploy*`, `rollout`, `ssh`, `scp`,
+  `mosh`, `ssm`, `start session`, `kubectl`, `helm`, `terraform apply`,
+  `terraform destroy`, `pulumi up`, `systemctl`, `launchctl`, `prod`,
+  `production`.
+- **The alert** is one line: the source, "a command failed" or "a risky
+  command failed", the `tool_result`'s seq, the command (160 characters at
+  most), how it failed (`exited N`, `returned an error`, `exited 0 but
+  printed "<signal>"`, `exited N in the background`, `failed in the
+  background`), an excerpt (lines that mention an error, else the
+  first lines; 300 characters at most), the held count, and the call that
+  reads it in place (`pons_chat_log repo=<root> since=<seq-1>`, or
+  `pons_agent_chat_log repo=<root> lane=<lane> since=<seq-1>`). Command and
+  excerpt are redacted before lines are selected, joined or clipped: values
+  of the secrets in the repo's scope become `[secret:NAME]`, and known key
+  formats (the land-time
+  scanner's) become `[secret:<kind>]`. Private-key blocks are withheld in
+  full. If scoped secret lookup fails, the command and excerpt are withheld
+  while the failure and log pointer still alert.
+- **Delivery.** A main chat's alert is a `WatchEvent` in the general chat's
+  batch (dropped if the watch ended or either alert switch was turned off
+  meanwhile). An agent's goes into its project chat's batch beside that
+  repo's notifications, in the same
+  message (`source` gains `command_failed`). The event-chain backstop
+  applies to both.
+- **Settings** belong to the watcher, in its `events.json` (`failures`, only
+  what differs from the defaults: `{"enabled", "every_secs", "risky_add",
+  "risky_remove"}`). The general chat has its own, under its chat dir. The
+  master switch turns failure alerts off too. `chat_events` takes
+  `failures` (bool), `failure_every_secs` (at most 86400), `risky_add` and
+  `risky_remove`. Removing a pattern that isn't in effect is refused. The
+  result gains `failures {enabled, every_secs, risky, risky_add,
+  risky_remove}`, with `risky` the list in effect. CLI `pons chat events
+  [--general] [--failures on|off] [--failure-every SECS] [--risky-add
+  PATTERN]... [--risky-remove PATTERN]...`; MCP `pons_chat_events` (`repo:
+  "@general"` for the general chat). A chat may read them but not change
+  them.
+- **Not covered yet.** Watched projects on another machine (L117). Desktop
+  and phone notifications for these alerts.
+
 ## Secrets broker (M6)
 
 Agents get references to secrets; Pons injects the real values only into the
@@ -3589,8 +3908,30 @@ alone.
 `security` (service `pons`, account = the name; the value goes in on stdin,
 hex encoded, so it is never in a process's arguments) or the Secret Service
 through `secret-tool` on Linux (libsecret; a clear error when it's missing),
-or Credential Manager on Windows (generic credentials `pons/<name>~<hash>`, at
-most 2560 bytes each; a longer value is refused).
+or Credential Manager on Windows (generic credentials `pons/<name>~<hash>`).
+A value is at most 64 KB; a longer one is refused before the keychain is
+touched.
+
+*Long values (L145).* A keychain item holds only so much: on macOS about
+1,990 bytes (`security -i` reads lines of up to 4095 bytes and the value goes
+in hex encoded), on Windows 2560 bytes; Linux's Secret Service has no such
+limit. A value that fits is one item under its name, as it always was. A
+longer one (an RSA-3072/4096 PEM key) is kept in numbered parts: the item
+under its name (the head) holds a manifest, `pons-split:1 slot=<a|b>
+parts=<N> bytes=<len> sha256=<hash of the value>`, and the parts are
+`<name>#a1` … `<name>#aN` (or `#b…`). A write puts the new parts in the slot
+the head doesn't name, switches the head with one item write, then removes
+the other slot's parts, so a write that stops anywhere leaves the old value
+or the new one whole, never a mix; leftovers are removed by the next write or
+delete of that name. Parts are written upward and removed downward, so the
+ones present are always contiguous from 1. A read joins the parts and checks
+the length and hash, so parts lost or changed by anything else read as
+damaged (an error), never as a value. A delete (remove, a card's delete, a
+rotation's cleanup) removes both slots' parts first and the head last, so as
+long as anything is left the secret doesn't look deleted. A value that itself
+starts with `pons-split:` is always split. No error holds a value, a part or
+the hash. The file backend (tests) holds 2000 bytes per item, so tests split
+where macOS does.
 No new dependencies on macOS or Linux. `~/.pons/secrets.toml` (`$PONS_HOME`) holds only
 metadata, one `[[secret]]` per name: `name`, `description`, scope (`global`,
 or `repos` = repo roots), `created_at`, `rotated_at`, `version` and `grants`.
@@ -3696,8 +4037,17 @@ the sandbox's connection included, and remotely they need the `secrets` role;
 a peer machine's General stays an agent. A typed chat message never counts as
 an answer. The card's field is masked, autofill, autocorrect and password
 managers are off, and it's cleared before the request goes and when the card
-goes away. The value must be 8 bytes to 16 KB (shorter would match ordinary
-text, so it couldn't be redacted). The owner picks the scope (General: this
+goes away. The field is a masked textarea, not a password input, which would
+drop the line breaks of a pasted key: Enter saves, Shift+Enter adds a line.
+The value must be 8 bytes to 16 KB (shorter would match ordinary
+text, so it couldn't be redacted). A one-line value loses the line breaks a
+paste brings at its end; one of several lines (a PEM key) is kept exactly,
+its last line break too (OpenSSH keys need it). A value that looks like a key
+or certificate but lost its line breaks (all on one line) or has no `-----END`
+line is refused, in the app and on the host. A value longer than one keychain
+item holds (about 1,990 bytes on macOS, 2560 on Windows, so RSA keys of 3072
+bits or more) is kept in parts (see *Long values* under Store). Open requests also wait in [General](#general-chat-l112) (L119's
+list), filled in from there with the same card. The owner picks the scope (General: this
 chat; a main chat: this chat or the project; a lane: this lane or the
 project) and how long it lasts (one use, 1 hour, 24 hours (default), until
 deleted; one use also ends after 24 hours). Saving stores the value under a
@@ -3711,7 +4061,11 @@ through their queue; other lane agents see it in `pons_secret_requests`).
 **Using.** Only by name, in one command: `pons_secret_run secrets=[NAME]` or
 `pons secret run --secret NAME -- cmd`. The secret is injected as `NAME` into
 that command, output is always captured and the value replaced with
-`[secret:NAME]`, and the use is counted (one use deletes it). A run gets the
+`[secret:NAME]` (a value of several lines line by line too, except PEM
+complete `-----BEGIN …-----`/`-----END …-----` boundary lines; other lines
+starting with hyphens are still secret). Every nonempty line of a multi-line
+value is hidden, including short final PEM lines; this can also hide matching
+ordinary text. The use is counted (one use deletes it). A run gets the
 narrowest matching secret: its chat's, then its lane's, then the project's.
 Inside the sandbox Pons's home is read-only, so the CLI form can't count a
 use there; use `pons_secret_run`, which goes through the run's connection and
@@ -4094,6 +4448,168 @@ can name another repo and use that repo's connections' tools, but still
 never gets a token. Same-user programs outside the sandbox can read the
 keychain or edit `~/.pons` with a shell; the deny rules stop file tools, and
 the sandbox stops writes.
+
+## Connectors (L143)
+
+The owner's Claude Code and Codex use MCP servers of their own (Foundation,
+GitHub, Slack, Figma). Connecting one used to mean a terminal: `claude`,
+`/mcp`, Authenticate. Connectors does it from Pons. It is a different thing
+from MCP connections (L127): there Pons is the MCP client and holds the
+tokens; here **the CLIs are, and Pons only drives their own commands**.
+
+**Never a token.** Pons never reads, writes or stores an MCP token. Claude
+Code keeps its tokens in the login keychain item `Claude Code-credentials`
+(one JSON blob that also holds the claude.ai login; on Linux
+`~/.claude/.credentials.json`), Codex in its keyring or credentials file.
+Pons never opens either: writing the blob itself could wipe the owner's
+claude.ai login, and its format is internal.
+
+**What's listed.** From the CLIs' own configs (`pons_core::connectors`):
+Claude Code's `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`), user
+scope under `mcpServers`, local scope under `projects[<path>].mcpServers`,
+project scope from each registered repo's `.mcp.json`; Codex's
+`~/.codex/config.toml` (`$CODEX_HOME/config.toml`) `[mcp_servers.*]`. Only a
+server's name, scope, transport, URL (scheme, host, port and path: no user,
+password, query or fragment) and a stdio command's file name are read out;
+never headers, env, args or anything else in those files. A server only
+`claude mcp list` knows (a claude.ai connector such as `claude.ai Figma`, a
+plugin's) is listed with scope `other`. Status comes from `claude mcp list`
+(it connects to each server, a few seconds; `✔ Connected`, `! Needs
+authentication`, `✗ Failed`) and `codex mcp list --json` (`auth_status`:
+`not_logged_in` is needs sign-in; Codex doesn't contact servers, so
+"connected" there means signed in or no sign-in needed), cached in
+`~/.pons/connectors-status.json` (names and statuses only) and refreshed on
+request (`refresh`, the page's Check now). Statuses: `connected`,
+`needs_sign_in`, `error`, `disabled`, `unknown` (not checked). Claude Code's
+local and project servers are checked in their project folder (up to 8).
+
+**What Pons runs.** The CLIs, found like agents are (`$PONS_CLAUDE`, PATH
+plus the usual install folders ponsd adds), outside any sandbox, with
+`PONS_*` and `CLAUDECODE` cleared. Claude Code sign-in runs on a private
+pseudo-terminal created by `ponsd` through `pons-platform` (`openpty`, no
+`script` wrapper): stdin stays open but unanswered, stdout and stderr go
+to the terminal, and its nonblocking master is drained privately. The
+child leads its own session and process group with that controlling terminal.
+Claude Code 2.1.341 refuses login with closed stdin and pipes. Codex 0.159
+browser login was verified with pipes by the 0.2.20 pre-release check and
+keeps them. Other commands also keep stdin closed and output piped. No
+output is inherited or written anywhere. Claude terminal sign-in is
+explicitly unsupported on Windows until a native terminal helper is added.
+
+| Action | Claude Code | Codex |
+|---|---|---|
+| status | `claude mcp list` | `codex mcp list --json` |
+| sign in | `claude mcp login NAME` | `codex mcp login NAME` |
+| sign out | `claude mcp logout NAME` | `codex mcp logout NAME` |
+| add by URL | `claude mcp add --transport http --scope user NAME URL` | `codex mcp add NAME --url URL` |
+| remove | `claude mcp remove --scope SCOPE NAME` | `codex mcp remove NAME` |
+
+**Codex Add can sign in too.** Codex 0.159's `mcp add --url` starts browser
+OAuth itself when offered by the server, even with stdin closed. Its CLI
+help offers no skip-login flag. Pons keeps this CLI behavior and the Add
+form warns when Codex is selected: it may open a browser immediately and
+waits up to 30 seconds. If that expires, the config may already be saved;
+Check now, then Sign in on the saved server continues through the cancellable
+sign-in flow. Add's output stays private just like other commands. This is
+an exception to the separate Sign in click; an agent's Add still requires
+owner approval.
+
+Names Pons adds are letters, digits, `_` and `-` (up to 64, never starting
+with `-`); other actions take only names the CLIs list. URLs are `https://`,
+or `http://` to `localhost`, `127.0.0.1` or `[::1]`, with no user or
+password. A local-scope server's commands run in its project folder.
+
+**Which server.** A name alone needn't identify a server: Claude Code can
+have one name in user scope, in a project's `.mcp.json` and in local scope
+for that project. Remove, sign in, cancel and sign out name the server by
+client, `scope` and (local and project scope) `project` (`--scope` and
+`--project` in the CLI); the desktop sends the clicked row's, and a chat card
+the one it names. `ponsd` refuses a request that matches more than one
+server, listing where each is, rather than pick one. Since `claude mcp
+login|logout NAME` take a name only, and in a folder Claude Code means its
+local server first, then the project's, then the user's, signing in to or
+out of a server another one of that name hides there is refused too (the
+user's runs in the home folder).
+
+**Signing in runs in `ponsd`** (`Request::ConnectorSignIn`), so it outlives
+the app and is never inside a chat or agent: the CLI opens the owner's
+browser and takes the loopback callback itself (no `--no-browser`). One
+sign-in per server and CLI at a time (asking again returns the running
+one), up to 10 minutes (`PONS_CONNECTOR_SIGNIN_TIMEOUT_SECS`), cancellable
+(`ConnectorSignInCancel`). However the CLI ends, signed in included, its
+whole process group (Windows: job) is ended before the end is recorded, so
+nothing it started outlives it (on macOS the browser opens through `open`,
+outside the group), and the threads reading its output are joined: its
+pipes and terminal are read without blocking, so a stream something outside
+the group still holds (or keeps writing to) can't keep a reader waiting.
+The parent's slave handles close immediately after spawn. Short commands
+are ended the same way. Without `ponsd` it's refused. **The sign-in child's output is never kept**: it has the
+authorization URL, codes and maybe tokens, so it is read into memory only to
+tell how the sign-in ended, in fixed words (the CLI doesn't have that
+server, it doesn't sign in with OAuth, couldn't complete sign-in,
+timed out, the callback port was in use, couldn't be reached, couldn't
+start sign-in, or, when nothing is recognised, "didn't finish"), then dropped: not logged, not in an event, reply or chat.
+A terminal/startup failure never claims the owner declined in the browser;
+generic "denied" and "cancel" substrings aren't evidence of a browser step.
+Errors from the other commands also use fixed words and an exit status: no output
+excerpt is safe, since credentials need not have a recognizable shape.
+When a sign-in ends, `ponsd` checks that server's status again,
+answers its card (below), then records the end and emits a `connector`
+event (`event: sign_in`, the sign-in's fixed fields), in that order, so
+whoever sees it ended sees the new status.
+
+**Who may do what.** Listing is a read (`pons_connectors`, any chat or
+agent). Adding and removing change the owner's CLI config: from the desktop
+freely; a chat's or agent's `pons_connector_add`/`pons_connector_remove`
+asks the owner first in every mode (`ASK_OWNER`, the settings permission),
+and `pons connector add|rm` is refused inside runs. Signing in, signing out
+and cancelling are the owner's. Like decision answers (L138), each names the
+person (`by: human:<name>`): `ponsd` refuses one without it (a missing actor
+is never taken for the owner) or with an agent's. Clients refuse them inside
+runs (`PONS_CHAT`, `PONS_LANE` or an agent `PONS_ACTOR`, the check secret
+fills and decision answers make) and for agent actors before anything is
+sent; the desktop names the signed-in user and sends them only on a click
+(`confirmHuman`), and `pons connector` names `$PONS_ACTOR` or the user in
+the terminal. A same-user program can still claim to be a person: that
+boundary is L130's. All of it is refused over remote access (the browser
+that opens is the host's).
+
+**Agents ask; the owner signs in** (`chat::connector_requests`, like secret
+requests). `pons_connector_signin` (CLI: `pons connector ask NAME --reason
+…`) names a server one of the CLIs has (and optionally which CLIs) and why;
+it starts nothing and opens no browser. The chat (a main chat, General or
+a lane's agent chat) gets a `connector_sign_in` entry, shown as a card, and
+the request is kept in `~/.pons/connector-requests.json` (name, CLIs,
+reason, chat, status, the sign-ins made for it; open for 24 hours, 10 open
+per chat, asking again for the same server returns the open one). The
+card's Sign in (per CLI) starts the sign-in with the request's id, checked
+open and for that server and CLI. The request and card name, per CLI, the
+server it means in the chat's project when asked (`servers`: client, scope,
+project; local first, then the project's, then the user's), and signing in to
+another server by that name doesn't answer it; Dismiss declines it (`ChatConnectorDecline`,
+a person only). Each finished sign-in is recorded on the request and the
+chat is told in fixed words (a Pons event `connector` in a main chat or
+General, which `ponsd` wakes; a message in a lane chat); a failed one leaves
+the card open. The request closes as signed in once every CLI it names is.
+It grants the chat nothing: the sign-in is the owner's CLIs'. A card for a
+chat on another computer says to sign in there.
+
+**The app.** Shared assets › Connectors: servers grouped by name, scope,
+project and address (different addresses never share a row), with their place
+(your config, one project, a project's `.mcp.json`, claude.ai or a plugin)
+and address, and a line per CLI with its status and Sign in / Sign in again
+/ Sign out / Cancel; Remove (user and local scope) and Add by URL (name
+suggested from the host, both installed CLIs by default). The page polls
+every 2 s while a sign-in waits for the browser; open chat cards also poll
+so returning to a chat finds a sign-in already running. The page checks
+statuses once by itself when they were never checked. The phone doesn't show the cards
+yet.
+
+What this doesn't do: it trusts what the CLIs print about status; the
+Claude Code session already running when a sign-in finishes may need its
+MCP servers reconnected; and Pons's own chats run Claude Code with
+`--strict-mcp-config`, so they get these servers' tools only through what
+their own config gives them.
 
 ## Git accounts (#97)
 
@@ -6368,7 +6884,8 @@ be reported as an unset home or overwritten by a new automatic choice.
 - *Links and Run here.* What General's agent names is on its machine, so links
   open there, and Run here says where it runs.
 - *What waits* (`waiting.ts`): `general_waiting` from every connected machine,
-  with the ordinary `chat_answer` to the one that asked. This one's every 2 s,
+  with the ordinary `chat_answer` (a secret request: `chat_secret_fill` or
+  `chat_secret_decline`) to the one that asked. This one's every 2 s,
   another's 3 s after its chats' events and otherwise every 30 s. A machine that's
   away or has an older Pons isn't in it.
   A failed read alone uses the 30 s retry interval, not the event interval.
@@ -6714,3 +7231,12 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-10 | MCP connections (L127), step 2: OAuth sign-in is done by `ponsd`, which alone holds the tokens, with the start-then-poll shape the app's page will use (start returns the URL, a status request follows it). The client is registered dynamically per sign-in as a public client (the loopback port changes each time, and many servers don't allow any port), with PKCE S256 and `resource` required; servers without dynamic registration are told to use a static token as a Pons secret rather than Pons keeping pre-registered client ids. Tokens, the client and the endpoints share one keychain item and the store keeps only status fields, so the store can't redirect a token; refresh is lazy (when a call needs the token, a minute early, or on a 401) and serialized so rotating refresh tokens aren't spent twice; a refused refresh marks the connection expired rather than deleting the tokens, so removal can still revoke them. |
 | 2026-12-10 | MCP connections (L127), step 3: the app's page lives in Shared assets beside Secrets rather than in Settings, since connections, like secrets, are machine-level things agents use, and Settings holds the app's own preferences. "Unreachable" comes from a check `ponsd` makes on request (listing the server's tools and returning only a count or a fixed reason), run once when the page lists a ready connection and on **Check**, rather than a status kept in the store, so the store stays status fields of sign-in only and nothing polls remote servers in the background. Remove doubles as sign-out: a separate sign-out would need `ponsd` to forget a live connection's tokens, which step 2's removal binding refuses by design. The phone gets no list (listing isn't a remote request; adding one and a screen was more than this step). |
 | 2026-12-10 | Paths that differ only by case on a case-insensitive file system (L132) are **frozen**: computed from trunk's tracked paths alone (names equal after Unicode full case folding, and everything under them), never changed by a snapshot or a landing, with edits on disk under them reported by `lane new`/`pons status` and refused at landing unless the owner passes `--drop-frozen-edits`. This replaced inferring which changes inside a colliding group were real (keeping a "deleted" path when its twin held its place on disk, proven by device and inode, and remapping added paths to tracked spellings): four review rounds each found a finer case where the inference silently lost or kept a change (a rename inside a colliding folder, `I` beside dotless `ı`, a file turned into a folder under a colliding parent). Freezing can't lose a change silently, since whatever it doesn't record it reports and landing refuses. The cost: colliding paths can only be edited on a case-sensitive file system, and names folding equates but a file system keeps apart (`I`/`ı` on APFS) are frozen too. |
+| 2026-12-10 | Decision provenance (L138): every close of a decision records its client (`closed_via`), and answering and dismissing need a named person and a person's client, with no default to the local user. ponsd derives what it can rather than trusting the claim: the remote token (phone, peer or other, with device and id) over `/v1/rpc`, and the socket peer's pid and program from the OS locally, where the client's name for itself is otherwise only its word. Chosen over a per-client secret for the desktop, which a same-user process could read anyway (L130); the OS-reported program adds an audit observation when available, but does not authenticate a human action or distinguish a person using the CLI from an agent using it. The in-run refusal moved into `pons-api`'s `dispatch`/`run_local` so every pons-api client gets it. |
+| 2026-12-10 | Long Bash commands in the chats (#247, L136 part 2a): a probe against Claude Code 2.1.337 in live stream-json mode showed background Bash works (the turn goes on, and a finished command wakes an idle process with a turn of its own), a PreToolUse hook's `updatedInput` can set `run_in_background` without bypassing permissions, and `CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS` moves a long foreground command to the background instead of stopping it. So the chats get both: the hook (`pons chat hook bash`, pure matching on the command, no external script) for obvious waits up front, and the 30 s auto-background net for the rest, rather than a hard cap (`BASH_MAX_TIMEOUT_MS`) that would kill builds. Lane agents keep Claude Code's defaults for now. |
+| 2026-12-10 | Stopping one of a chat's commands (L136 part 2b, #247): the owner sees what the chat runs (background tasks and the running turn's open tool calls, with elapsed time) by the composer and stops one without stopping the turn. Decision 22: Claude Code does the stopping, through its `stop_task` control request on the live process's input, and Pons never finds or signals the command's processes. A first version fell back to signalling the task's process group when Claude Code didn't act; two reviews showed a process can't be tied to a task safely from outside (command-line matching can pick another task's shell, and cleanup owed after TERM was lost when the process record went), so it was dropped. A probe against Claude Code 2.1.337 showed `stop_task` works idle and mid-turn (the turn carries on; an idle process isn't woken) but answers success for unknown ids, so Pons checks ids itself and shows "Stopping…" until the task's end arrives, giving the stop up with a notice if Claude Code refuses or the task still runs after 20 s. Only background tasks get Stop: foreground Bash calls move to the background after 30 s. Owner-only like `!` commands (remote `shell`); the stop is recorded as a notice, the task's end says `stopped` so failure alerts skip it, and the chat is told not to rerun it. The header's "Background tasks · Stop" row became these rows; stopping all of them (`chat_stop --background`) stays, shown when two or more run (or when the client may not stop one: a write token that isn't the owner's). |
+| 2026-12-10 | Failure alerts (#244): one detector over `ChatEntry` transcripts serves both sources, because the main chat's live turn and a lane agent's chat are written by the same stream-json parser. The main chat is read from the `chat` `entry` events `ponsd` already sees. Agents are read by `ponsd` bringing their chat up to date on each notification poll, since nothing else reads an agent's chat while it runs. False positives were the main worry, so failure text counts only in shell output, only as a capitalized `FAILED` or a few rollback and deploy phrases, and never from commands that read or search. Pons's own tools and `<tool_use_error>` hiccups don't count. The rate limit is per receiving watcher with trailing alerts, so a chat that keeps failing is heard from without flooding, and a watcher of many projects or lanes isn't flooded either (a per-source limit gave every new lane a fresh allowance). A background command's failure arrives as a `task_notification`, often after its turn, so the parser records a backgrounded task's end as a `task_end` entry that counts in or out of a turn, and a turn Claude Code starts by itself is recorded as a turn (L136 part 2b). Risky patterns bypass it; generic words such as `service` or `release` are left out because every match bypasses the limit. Settings belong to the watcher and store only the difference from the defaults, so new default patterns reach everyone. The limiter lives in memory: a `ponsd` restart costs at most one extra alert per watcher. |
+| 2026-12-11 | Secret requests in General (L119 + L120): open requests wait in General's list with the approvals, because an owner who watches from General otherwise never sees a lane agent's request. Through the same `general_waiting` read (a `secret_requests` field) and the asking project's own fill and decline, so there's still one record and one way to answer. `pons_general_status` gains `open_secret_requests` per repo, since a repo's chat status has only its main chat's. The card's field became a masked textarea after finding a password input drops a pasted key's line breaks; multi-line values are kept exactly (trailing line break included) and checked for lost line breaks on the host as well. The macOS keychain's limit comes from `security -i`'s 4095-byte lines: a longer value used to be split, stored cut short and echoed partly (hex) in the error. It's now refused before anything is sent, rather than passing the value in arguments or switching to the Security framework, which would change which app the keychain trusts for every existing secret. Lifting the limit (splitting values over several items, or the framework) is left for a decision. |
+| 2026-12-11 | Long keychain values (L145, owner decision 23: split): a value longer than one item holds is kept in numbered parts under the same service, with a manifest in the item under its name, rather than the Security framework (which would change which app the keychain trusts). Parts alternate between two slots (`#a…`, `#b…`) so a write never touches the parts the head names, and the head switch is one item write: a write that stops anywhere reads as the old or the new value, never a mix, and leftovers are bounded and removed by the next write or delete. The manifest carries the value's length and SHA-256 (in the keychain beside the parts, never in an error), so anything else that loses or changes a part reads as damaged instead of a wrong value. Splitting is done once, below every caller (secrets, card-saved secrets, raw items), for every backend with its own item size (macOS from the line limit, Windows 2560, the test file backend 2000); values that fit stay one item, so existing secrets are unchanged. A cap of 64 KB refuses absurd sizes. The GitHub App's private key keeps its own older chunking (`pons-parts:`), which still reads. |
+| 2026-12-11 | Decisions in sync across surfaces (decision-sync, owner report): the decisions stay in each chat's `chat.json` only, and the fix is that every reader hears about every change, rather than a second store or a client-side merge. The chat card's long poll wakes on a change to the open decisions as well as on entries, ponsd emits a status event after any chat request that changed them (not only the five decision requests: unsend and a cleared queue reopen), and every read, event and reply carries the chat's `decisions_rev`, so each surface ignores anything older than what it shows. Timing (forgetting a local close once a read agreed, comparing at the start of each wait) was tried first and failed review: an answer unsent before any read saw it closed stayed hidden, an overtaken phone poll brought back a dismissed decision, and a change between two long polls waited 25 s. A per-chat revision written in the same update as the change orders all three without clocks or cursors (a dismissal doesn't move the transcript's `seq`). An answer the owner gives in the general chat to a project's decision was impossible to record (General's mark went to General's own decision with the same id). Now General marks it in the project with evidence from its own transcript, and the project's chat is told by a Pons event in the same update, so the project's agent learns the answer without an agent's message ever counting as the owner's. Unwatched projects take only an option's label this way, since General talks to them otherwise only with the owner's yes. |
+| 2026-12-11 | Connectors (L143): Pons signs in to the CLIs' MCP servers by running each CLI's own commands (`claude mcp login`, `logout`, `list`, `add`, `remove` and the same for `codex mcp`) as child processes, rather than doing OAuth itself and writing their token stores. Claude Code keeps MCP tokens in the same keychain blob as the claude.ai login, in an undocumented format, so writing it could sign the owner out; driving the CLIs leaves every token where the CLI reads it and Pons never sees one. Sign-in runs in `ponsd` (it outlives the app and is never inside a run), only on a person's click (the Connectors page, or the card an agent's `pons_connector_signin` raises; agents never start it), and the child's output is reduced to fixed words and dropped, since it carries the authorization URL and codes. |
+| 2026-12-11 | Connectors terminal sign-in (L143, #253 release blocker): Claude Code 2.1.341 requires a terminal even for its browser callback flow. `ponsd` now creates a private controlling PTY through `pons-platform`, keeps stdin open without answering prompts, drains and drops output, and kills the entire process group on every outcome. Codex 0.159 login was verified with pipes in the release check and keeps them. Startup errors no longer blame a browser decline. Codex Add can start OAuth on its own; no skip-login option is advertised, so the Add form and MCP tool explain that behavior and the existing 30-second limit. |

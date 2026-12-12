@@ -11,6 +11,7 @@ import {
   type AttachmentInput, type ChatAttachmentData, type ChatStatus, type SendExtras, type ShellOutput,
 } from "../api";
 import type { Go } from "../App";
+import { closeDecisionStatus, readDecisionStatus, type DecisionStatus } from "../decisionRules";
 import { isGeneral, isRemote } from "../machineRoute";
 import { AwayLine, useRepoMachine } from "../machines";
 import { Markdown, type CodeActions } from "../markdown";
@@ -24,6 +25,8 @@ import { ApprovalCard, QuestionCard, type AnswerEntry } from "./ApprovalCards";
 import { useWaiting } from "../waiting";
 import { WaitingList } from "./WaitingList";
 import { SecretRequestCard, type SecretActions } from "./SecretCards";
+import { ConnectorSignInCard } from "./ConnectorCards";
+import { RunningRows } from "./RunningRows";
 
 const HISTORY = 200;
 const WAIT_MS = 25000;
@@ -35,7 +38,8 @@ type ResultEntry = Extract<ChatEntry, { kind: "tool_result" }>;
 
 /** Where a chat panel's transcript comes from and goes to. */
 export interface ChatSource<S extends ChatStatus = ChatStatus> {
-  log: (opts: { since?: number; limit?: number; waitMs?: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
+  /** `decisionsRev`: the decisions' revision shown (decision-sync), so a wait returns once they change. */
+  log: (opts: { since?: number; limit?: number; waitMs?: number; decisionsRev?: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
   /** The first load, when opening also makes the session (the main chat's `chat_open`, #128). */
   open?: (opts: { limit: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
   send: (text: string, extras: SendExtras) => Promise<{ status: S }>;
@@ -57,6 +61,10 @@ export interface ChatSource<S extends ChatStatus = ChatStatus> {
   attachment?: (message: number, index: number) => Promise<ChatAttachmentData>;
   /** Answer the chat's secret requests (L120): fill in, decline, delete. */
   secrets?: SecretActions;
+  /** Stop one of the chat's running commands (L136 part 2b; the main chat only). */
+  taskStop?: (id: string) => Promise<unknown>;
+  /** Stop all its background tasks (asks first; the main chat only). */
+  stopAllTasks?: () => Promise<unknown>;
 }
 
 export interface ChatPanelProps<S extends ChatStatus> {
@@ -105,7 +113,21 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   }, [agentOptions, kind]);
   const keeps = isRemote(repo) && isGeneral(repo);
   const [entries, setEntries] = useState<ChatEntry[]>(() => (keeps && lastSeen.get(repo)?.entries) || []);
-  const [status, setStatus] = useState<S | null>(() => ((keeps && lastSeen.get(repo)?.status) || null) as S | null);
+  const [decisionStatus, setShown] = useState<DecisionStatus<S>>(() => ({
+    status: ((keeps && lastSeen.get(repo)?.status) || null) as S | null,
+    closed: new Map(),
+  }));
+  const { status } = decisionStatus;
+  // The decisions' revision shown (decision-sync): the long poll sends it, and
+  // a status with older decisions (a reply that was overtaken) keeps them.
+  const decisionsRev = useRef<number | undefined>(status?.decisions_rev);
+  const setStatus = (next: S) => {
+    if (next.decisions_rev !== undefined) {
+      decisionsRev.current = Math.max(decisionsRev.current ?? 0, next.decisions_rev);
+    }
+    setShown((s) => readDecisionStatus(s, next));
+  };
+  useEffect(() => { if (status?.decisions_rev !== undefined) decisionsRev.current = status.decisions_rev; }, [status]);
   useEffect(() => { if (keeps && status) lastSeen.set(repo, { entries, status }); }, [keeps, repo, entries, status]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -160,7 +182,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
       }
       while (!cancelled) {
         try {
-          const next = await sourceRef.current.log({ since: lastSeq.current, waitMs: WAIT_MS });
+          const next = await sourceRef.current.log({ since: lastSeq.current, waitMs: WAIT_MS, decisionsRev: decisionsRev.current });
           if (cancelled) return;
           add(next.entries);
           setStatus(next.status);
@@ -270,12 +292,18 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           {isGeneral(repo) && <WaitingList go={go} chat={repo} />}
           {kind === "main" && (
             <ChatDecisions key={repo} repo={repo} decisions={status?.decisions ?? []}
-              onDone={(done, next) => setStatus((s) => (next as S | null)
-                ?? (s && { ...s, decisions: s.decisions?.filter((d) => d.id !== done.id) }))} />
+              onDone={(done, next) => {
+                if (next) setStatus(next as S);
+                else setShown((s) => closeDecisionStatus(s, done));
+              }} />
           )}
           <ErrorBox error={error ?? (connError && !away ? `Can't reach the chat: ${connError}` : null)} />
           <AwayLine machine={machine} tail="Your draft stays here." />
           {away && whileAway}
+          {!away && (
+            <RunningRows status={status} entries={entries} setError={setError}
+              onStop={locked ? undefined : source.taskStop} onStopAll={locked ? undefined : source.stopAllTasks} />
+          )}
           {locked ? (
             <div className="chat-notice">{locked}</div>
           ) : (
@@ -354,8 +382,10 @@ function Transcript(props: {
   // The approvals still waiting, with when they expire.
   const asking = useMemo(() => new Map((status?.approvals ?? []).map((a) => [a.id, a])), [status?.approvals]);
   // General's own are by its composer while they wait (L119), not here too.
-  const everywhere = useWaiting().items;
-  const byComposer = new Set(isGeneral(repo) ? everywhere.filter((i) => i.repo === repo).map((i) => i.approval.id) : []);
+  const everywhere = useWaiting();
+  const byComposer = new Set(isGeneral(repo) ? everywhere.items.filter((i) => i.repo === repo).map((i) => i.approval.id) : []);
+  // So are its open secret requests (L120).
+  const secretsByComposer = new Set(isGeneral(repo) ? everywhere.secrets.filter((s) => s.repo === repo).map((s) => s.request.id) : []);
   // How each approval was answered (an answer entry follows every request).
   const answers = useMemo(() => {
     const map = new Map<number, AnswerEntry>();
@@ -470,9 +500,16 @@ function Transcript(props: {
       continue;
     }
     if (e.kind === "secret_request") {
+      if (secretsByComposer.has(e.id)) continue;
       rows.push(<SecretRequestCard key={e.seq} entry={e} request={status?.secret_requests?.find((r) => r.id === e.id)}
         chat={{ lane: (status as { lane?: string } | null)?.lane ?? null, general: !!status?.general }}
         actions={source.secrets ?? null} />);
+      continue;
+    }
+    if (e.kind === "connector_sign_in") {
+      rows.push(<ConnectorSignInCard key={e.seq} repo={repo} entry={e}
+        request={status?.connector_requests?.find((r) => r.id === e.id)}
+        lane={(status as { lane?: string } | null)?.lane ?? null} />);
       continue;
     }
     if (e.kind === "stderr") {

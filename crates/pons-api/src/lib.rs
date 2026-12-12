@@ -21,6 +21,7 @@ mod ask;
 pub mod chat;
 pub mod cli_tools;
 pub mod cloud;
+pub mod connectors;
 mod cost;
 pub mod devices;
 pub mod devices_ssh;
@@ -53,6 +54,7 @@ pub mod storage;
 mod tasks;
 mod titles;
 pub mod trunk;
+pub mod via;
 
 use std::path::{Path, PathBuf};
 
@@ -524,7 +526,9 @@ pub enum Request {
     },
     /// The main chat's transcript: entries after `since` (a `seq`), else the
     /// last `limit` (default 200). `wait_ms` (at most 30000) waits for an
-    /// entry after `since` to arrive, for live views.
+    /// entry after `since` to arrive, for live views, or for the decisions
+    /// to change: from `decisions_rev` (the `ChatStatus.decisions_rev` the
+    /// client shows) if given, so a change between two polls returns at once.
     ChatLog {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since: Option<u64>,
@@ -532,6 +536,8 @@ pub enum Request {
         limit: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decisions_rev: Option<u64>,
     },
     /// Open the main chat (#128): create its storage and current session if
     /// they don't exist yet and return the session's last `limit` entries
@@ -552,6 +558,16 @@ pub enum Request {
         clear_queue: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         background: bool,
+    },
+    /// Stop one of the chat's background commands (L136 part 2b, #247), by
+    /// Claude Code's task id or the `tool_use` id of the call that started
+    /// it: Claude Code is asked to stop it (`stop_task`, decision 22). The
+    /// turn keeps going. Only a person may (`by`, default the local user);
+    /// refused for agent actors.
+    ChatTaskStop {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
     },
     /// Take back a queued main-chat message (#183) before any turn takes it
     /// in: it leaves the queue and a `message_unsent` entry hides it. Refused
@@ -581,7 +597,9 @@ pub enum Request {
     ChatReset,
     /// Which Pons events wake the main chat (see `chat::events`): with no
     /// fields, the settings; `on` sets the master switch, `enable` and
-    /// `disable` switch notification kinds (`all` for every kind).
+    /// `disable` switch notification kinds (`all` for every kind). The
+    /// `failure*` and `risky_*` fields change the failure alerts this chat
+    /// gets as a watcher (#244, see `chat::failures`).
     ChatEvents {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
@@ -589,6 +607,18 @@ pub enum Request {
         enable: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         disable: Vec<String>,
+        /// The failure alerts' switch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failures: Option<bool>,
+        /// At most one failure alert per source chat per this many seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_every_secs: Option<u64>,
+        /// Risky command patterns to add (their failures always alert).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        risky_add: Vec<String>,
+        /// Risky command patterns to take out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        risky_remove: Vec<String>,
     },
     /// End the main chat's session: a settle turn lands what's ready, removes
     /// empty lanes, leaves handoff notes and writes a session summary; then
@@ -695,6 +725,10 @@ pub enum Request {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        /// Which client sends it (L138; see [`via`]). ponsd fills in what it
+        /// can tell itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<via::Via>,
     },
     /// Record that a person answered a decision in the chat, in `message`
     /// (default: their latest). Sends nothing.
@@ -705,18 +739,30 @@ pub enum Request {
         message: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<via::Via>,
+        /// The person answered this project's decision in the general chat
+        /// (decision-sync): `message` is theirs there, and the project's chat
+        /// is told the answer (see `chat::decisions::mark_in_general`).
+        /// Refused over remote access.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_general: bool,
     },
     /// Answer a decision as a person: it closes and the answer is sent to the
-    /// chat as that person's message, at once. Refused for agent actors.
+    /// chat as that person's message, at once. Needs `by` (a person) and a
+    /// person's client in `via`; refused for agent actors and inside runs.
     ChatDecisionAnswer {
         #[serde(flatten)]
         answer: chat::decisions::DecisionAnswer,
     },
-    /// Close a decision unanswered, as a person. Refused for agent actors.
+    /// Close a decision unanswered, as a person. Needs what
+    /// `ChatDecisionAnswer` needs.
     ChatDecisionDismiss {
         id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<via::Via>,
     },
     /// Ask the owner for a secret (L120, see `chat::secrets`): a card in the
     /// chat (the main chat, General, or `lane`'s agent chat). Only runs on
@@ -852,6 +898,97 @@ pub enum Request {
     /// page, `pons mcp-connection status --check`). ponsd's socket only,
     /// like [`Request::McpConnectionTools`].
     McpConnectionCheck { name: String },
+    /// The MCP servers the owner's Claude Code and Codex have (L143, see
+    /// [`connectors`]), with their status; `refresh` checks them now with
+    /// the CLIs' `mcp list`. Names, scopes and addresses only.
+    Connectors {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refresh: bool,
+    },
+    /// Add an HTTP MCP server by URL to the CLIs' user config (`clients`:
+    /// `claude`, `codex`; default every installed one). The owner's
+    /// settings: a run's `pons_connector_add` asks the owner first.
+    ConnectorAdd {
+        name: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clients: Vec<String>,
+    },
+    /// Remove a server from a CLI's config (default: every CLI that has it
+    /// in user or local scope). `scope` and `project` say which server when
+    /// a CLI has more than one by that name; an ambiguous name is refused.
+    ConnectorRemove {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Start the CLI's own sign-in for a server, in ponsd: the CLI opens
+    /// the browser and stores the tokens itself. Only a person starts it
+    /// (`request`: the chat card it answers). ponsd's socket only. The
+    /// server is `client`'s `name` in `scope` (and `project`, for local and
+    /// project scope); a name that matches more than one is refused.
+    ConnectorSignIn {
+        name: String,
+        client: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<u64>,
+        /// The person, `human:<name>`. Required: Pons doesn't assume a
+        /// caller that leaves it out is the owner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Stop a sign-in ponsd is running. A person's, like signing in.
+    ConnectorSignInCancel {
+        name: String,
+        client: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        /// The person, `human:<name>`. Required.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Sign out of a server: the CLI deletes its sign-in. A person's, like
+    /// signing in.
+    ConnectorSignOut {
+        name: String,
+        client: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        /// The person, `human:<name>`. Required.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Ask the owner to sign in to an MCP server (L143): a card in the chat
+    /// (the main chat, General, or `lane`'s agent chat). Starts nothing.
+    /// Only runs on this computer ask: refused over remote.
+    ChatConnectorAsk {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clients: Vec<String>,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Dismiss a connector sign-in request, as a person.
+    ChatConnectorDecline {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
 }
 
 /// The longest a [`Request::ChatLog`] waits.
@@ -873,6 +1010,7 @@ impl Request {
                 | Request::ChatOpen { .. }
                 | Request::ChatStatus
                 | Request::ChatStop { .. }
+                | Request::ChatTaskStop { .. }
                 | Request::ChatUnsend { .. }
                 | Request::ChatAttachment { .. }
                 | Request::ChatReset
@@ -902,6 +1040,8 @@ impl Request {
                 | Request::ChatSecretFill { .. }
                 | Request::ChatSecretDecline { .. }
                 | Request::ChatSecretDelete { .. }
+                | Request::ChatConnectorAsk { .. }
+                | Request::ChatConnectorDecline { .. }
                 | Request::GeneralStatus
                 | Request::GeneralWaiting
                 | Request::GeneralWatches
@@ -910,6 +1050,20 @@ impl Request {
                 | Request::GeneralSend { .. }
                 | Request::GeneralMachines
                 | Request::GeneralRemote { .. }
+        )
+    }
+
+    /// Whether this is about the owner's Claude Code and Codex MCP servers
+    /// (L143): no repo, and never over remote access.
+    pub fn is_connector(&self) -> bool {
+        matches!(
+            self,
+            Request::Connectors { .. }
+                | Request::ConnectorAdd { .. }
+                | Request::ConnectorRemove { .. }
+                | Request::ConnectorSignIn { .. }
+                | Request::ConnectorSignInCancel { .. }
+                | Request::ConnectorSignOut { .. }
         )
     }
 
@@ -979,6 +1133,7 @@ fn general_chat_request(root: &Path, request: &Request) -> Option<Result<Value, 
         | Request::ChatRunStop { lane, .. }
         | Request::ChatRunOutput { lane, .. }
         | Request::ChatSecretAsk { lane, .. }
+        | Request::ChatConnectorAsk { lane, .. }
         | Request::ChatSecrets { lane, .. } => lane.as_deref(),
         _ => None,
     };
@@ -1030,6 +1185,7 @@ pub fn execute_chat(
                     attachments,
                     event: None,
                     general_relay,
+                    via: None,
                 },
             )?;
             ensure_runner(root)?;
@@ -1039,10 +1195,11 @@ pub fn execute_chat(
             since,
             limit,
             wait_ms,
+            decisions_rev,
         } => {
             let _ = ensure_runner(root);
             let wait = wait_ms.map(|ms| std::time::Duration::from_millis(ms.min(CHAT_MAX_WAIT_MS)));
-            json(&chat::log(root, since, limit, wait))
+            json(&chat::log(root, since, limit, wait, decisions_rev))
         }
         Request::ChatOpen { limit } => {
             let opened = chat::open(root, limit)?;
@@ -1064,6 +1221,12 @@ pub fn execute_chat(
             let _ = ensure_runner(root);
             json(&status)
         }
+        Request::ChatTaskStop { id, by } => {
+            let stopped = chat::tasks::stop(root, &id, by.as_deref())?;
+            // The runner sees the task end (or gives the stop up).
+            let _ = ensure_runner(root);
+            json(&stopped)
+        }
         Request::ChatUnsend { id, by } => json(&chat::unsend(root, id, by.as_deref())?),
         Request::ChatAttachment {
             message,
@@ -1076,11 +1239,21 @@ pub fn execute_chat(
             on,
             enable,
             disable,
+            failures,
+            failure_every_secs,
+            risky_add,
+            risky_remove,
         } => {
-            if on.is_none() && enable.is_empty() && disable.is_empty() {
+            let failures = chat::failures::FailureChange {
+                on: failures,
+                every_secs: failure_every_secs,
+                risky_add,
+                risky_remove,
+            };
+            if on.is_none() && enable.is_empty() && disable.is_empty() && failures.is_empty() {
                 json(&chat::events::settings(root))
             } else {
-                json(&chat::events::set(root, on, &enable, &disable)?)
+                json(&chat::events::set(root, on, &enable, &disable, &failures)?)
             }
         }
         Request::ChatEnd => {
@@ -1124,32 +1297,58 @@ pub fn execute_chat(
         Request::ChatDecisionAdd { decisions, by } => {
             json(&chat::decisions::add(root, &decisions, by.as_deref())?)
         }
-        Request::ChatDecisionWithdraw { ids, reason, by } => json(&chat::decisions::withdraw(
+        Request::ChatDecisionWithdraw {
+            ids,
+            reason,
+            by,
+            via,
+        } => json(&chat::decisions::withdraw(
             root,
             &ids,
             reason.as_deref(),
             by.as_deref(),
+            via,
         )?),
         Request::ChatDecisionMark {
             id,
             answer,
             message,
             by,
+            via,
+            in_general: false,
         } => json(&chat::decisions::mark(
             root,
             id,
             &answer,
             message,
             by.as_deref(),
+            via,
         )?),
+        Request::ChatDecisionMark {
+            id,
+            answer,
+            message,
+            by,
+            via,
+            in_general: true,
+        } => {
+            let marked =
+                chat::decisions::mark_in_general(root, id, &answer, message, by.as_deref(), via)?;
+            // The project's chat was told: a turn answers it.
+            ensure_runner(root)?;
+            json(&marked)
+        }
         Request::ChatDecisionAnswer { answer } => {
             let sent = chat::decisions::answer(root, &answer)?;
             ensure_runner(root)?;
             json(&sent)
         }
-        Request::ChatDecisionDismiss { id, by } => {
-            json(&chat::decisions::dismiss(root, id, by.as_deref())?)
-        }
+        Request::ChatDecisionDismiss { id, by, via } => json(&chat::decisions::dismiss(
+            root,
+            id,
+            by.as_deref(),
+            via.as_ref(),
+        )?),
         Request::ChatSecretAsk {
             name,
             reason,
@@ -1208,6 +1407,26 @@ pub fn execute_chat(
         }
         Request::ChatSecretDelete { id, by } => {
             json(&chat::secrets::delete(root, id, by.as_deref())?)
+        }
+        Request::ChatConnectorAsk {
+            name,
+            clients,
+            reason,
+            lane,
+            by,
+        } => json(&chat::connector_requests::ask(
+            &chat::shell::Target::new(root, lane.as_deref()),
+            &name,
+            &clients,
+            &reason,
+            by.as_deref(),
+        )?),
+        Request::ChatConnectorDecline { id, by } => {
+            let declined = chat::connector_requests::decline(root, id, by.as_deref())?;
+            if declined.lane.is_none() {
+                ensure_runner(root)?;
+            }
+            json(&declined)
         }
         Request::GeneralStatus => json(&chat::general::overview(root)?),
         Request::GeneralWaiting => {
@@ -1268,9 +1487,19 @@ impl Request {
             on,
             enable,
             disable,
+            failures,
+            failure_every_secs,
+            risky_add,
+            risky_remove,
         } = self
         {
-            return on.is_some() || !enable.is_empty() || !disable.is_empty();
+            return on.is_some()
+                || !enable.is_empty()
+                || !disable.is_empty()
+                || failures.is_some()
+                || failure_every_secs.is_some()
+                || !risky_add.is_empty()
+                || !risky_remove.is_empty();
         }
         !matches!(
             self,
@@ -1345,6 +1574,7 @@ impl Request {
                 | Request::ChatRunOutput { .. }
                 | Request::ChatDecisions { .. }
                 | Request::ChatSecrets { .. }
+                | Request::Connectors { .. }
                 | Request::GeneralStatus
                 | Request::GeneralWaiting
                 | Request::GeneralWatches
@@ -1355,6 +1585,71 @@ impl Request {
 }
 
 impl Request {
+    /// Where a request records which client sent it (L138), if it does: the
+    /// ones that close a decision.
+    pub fn via_mut(&mut self) -> Option<&mut Option<via::Via>> {
+        match self {
+            Request::ChatDecisionAnswer {
+                answer: chat::decisions::DecisionAnswer { via, .. },
+            }
+            | Request::ChatDecisionDismiss { via, .. }
+            | Request::ChatDecisionMark { via, .. }
+            | Request::ChatDecisionWithdraw { via, .. } => Some(via),
+            _ => None,
+        }
+    }
+
+    /// Name the client sending this (`desktop`, `cli`, `mcp`), for requests
+    /// that record it. Only a claim: ponsd adds what it can tell itself.
+    pub fn sent_by(mut self, client: via::ClientKind) -> Self {
+        if let Some(via) = self.via_mut() {
+            *via = Some(via::Via::said(client));
+        }
+        self
+    }
+
+    /// The request came over this computer's socket (or runs in-process)
+    /// from process `pid`: see [`via::Via::local`].
+    pub fn arrived_locally(&mut self, pid: Option<u32>) {
+        if let Some(via) = self.via_mut() {
+            *via = Some(via::Via::local(via.as_ref(), pid));
+        }
+    }
+
+    /// Refuse answering or dismissing from a process whose environment
+    /// identifies a run (`PONS_CHAT`, `PONS_LANE` or an agent `PONS_ACTOR`),
+    /// before anything is sent, whatever actor the request names. This is
+    /// a client guard for an intact run environment, not authentication of
+    /// a person against a same-user process that controls its environment.
+    fn refuse_in_runs(&self) -> Result<(), String> {
+        if matches!(
+            self,
+            Request::ChatDecisionAnswer { .. } | Request::ChatDecisionDismiss { .. }
+        ) && chat::approvals::in_run()
+        {
+            return Err(
+                "only a person can answer or dismiss a decision, not the chat or an agent (this runs inside one: PONS_CHAT, PONS_LANE or an agent PONS_ACTOR is set)"
+                    .into(),
+            );
+        }
+        // Connectors (L143): signing in opens the owner's browser and signing
+        // out deletes their sign-in; a run asks with pons_connector_signin.
+        if matches!(
+            self,
+            Request::ConnectorSignIn { .. }
+                | Request::ConnectorSignInCancel { .. }
+                | Request::ConnectorSignOut { .. }
+                | Request::ChatConnectorDecline { .. }
+        ) && chat::approvals::in_run()
+        {
+            return Err(
+                "only a person signs in to, cancels, signs out of or dismisses a connector sign-in, not the chat or an agent (this runs inside one: PONS_CHAT, PONS_LANE or an agent PONS_ACTOR is set); ask the owner with pons_connector_signin"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// What kind of action this is, for remote permissions (see
     /// `pons_core::permissions`): reads; lane work (contributor); landing,
     /// checks, the queue and talking to the git remote (maintainer);
@@ -1422,7 +1717,11 @@ impl Request {
             // Cancelling stops that from happening: the same.
             Request::ExitQueue { .. } | Request::ExitCancel => Action::Land,
             // `!` commands run anything as the host's user (#147).
-            Request::ChatRun { .. } | Request::ChatRunStop { .. } => Action::Shell,
+            // So is stopping one of the chat's commands: the owner's, like
+            // `!` commands (L136 part 2b).
+            Request::ChatRun { .. } | Request::ChatRunStop { .. } | Request::ChatTaskStop { .. } => {
+                Action::Shell
+            }
             // Secret requests (L120): filling one in, declining and deleting
             // are the owner's (`secrets`). Asking comes only from runs on the
             // host (ponsd refuses it over remote); it's a chat write.
@@ -1430,6 +1729,15 @@ impl Request {
             | Request::ChatSecretDecline { .. }
             | Request::ChatSecretDelete { .. } => Action::Secrets,
             Request::ChatSecretAsk { .. } => Action::Write,
+            // Connectors (L143): the owner's Claude Code and Codex settings
+            // and sign-ins (ponsd refuses them over remote anyway).
+            Request::ConnectorAdd { .. }
+            | Request::ConnectorRemove { .. }
+            | Request::ConnectorSignIn { .. }
+            | Request::ConnectorSignInCancel { .. }
+            | Request::ConnectorSignOut { .. }
+            | Request::ChatConnectorDecline { .. } => Action::Settings,
+            Request::ChatConnectorAsk { .. } => Action::Write,
             _ => Action::Write,
         }
     }
@@ -1620,12 +1928,20 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::McpConnectionSignInStatus { .. }
         | Request::McpConnectionForget { .. }
         | Request::McpConnectionCheck { .. } => Err(mcp_connections::NEEDS_PONSD.into()),
+        // ponsd's socket takes these first too (L143).
+        request @ (Request::Connectors { .. }
+        | Request::ConnectorAdd { .. }
+        | Request::ConnectorRemove { .. }
+        | Request::ConnectorSignIn { .. }
+        | Request::ConnectorSignInCancel { .. }
+        | Request::ConnectorSignOut { .. }) => connectors::serve(request, false),
         Request::Version => json(version_info()),
         request @ (Request::ChatSend { .. }
         | Request::ChatLog { .. }
         | Request::ChatOpen { .. }
         | Request::ChatStatus
         | Request::ChatStop { .. }
+        | Request::ChatTaskStop { .. }
         | Request::ChatUnsend { .. }
         | Request::ChatAttachment { .. }
         | Request::ChatReset
@@ -1655,6 +1971,8 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatSecretFill { .. }
         | Request::ChatSecretDecline { .. }
         | Request::ChatSecretDelete { .. }
+        | Request::ChatConnectorAsk { .. }
+        | Request::ChatConnectorDecline { .. }
         | Request::GeneralStatus
         | Request::GeneralWaiting
         | Request::GeneralWatches
@@ -2754,6 +3072,7 @@ impl Client {
 /// async servers like the MCP handler call this freely.
 pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
     pons_core::peers::refuse_remote_repo(repo)?;
+    request.refuse_in_runs()?;
     let mode = DaemonMode::from_env();
     if mode != DaemonMode::Off && !matches!(request, Request::Init { .. }) {
         match Client::connect(&socket_path()).await {
@@ -2771,8 +3090,11 @@ pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
 }
 
 /// Run a request in-process on a dedicated thread.
-pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String> {
+pub async fn run_local(repo: PathBuf, mut request: Request) -> Result<Value, String> {
     pons_core::peers::refuse_remote_repo(&repo)?;
+    request.refuse_in_runs()?;
+    // No ponsd between: the client is this process.
+    request.arrived_locally(Some(std::process::id()));
     let handle = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2787,6 +3109,8 @@ pub async fn run_local(repo: PathBuf, request: Request) -> Result<Value, String>
                 ref r if r.is_mcp_connection() => {
                     return Err(mcp_connections::NEEDS_PONSD.into());
                 }
+                // No repo, and signing in needs ponsd (L143).
+                ref r if r.is_connector() => return connectors::serve(request, false),
                 _ => {}
             }
             if let Some(root) = general_chat_root(&repo, &request)? {

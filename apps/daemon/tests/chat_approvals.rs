@@ -358,6 +358,7 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
                 since: None,
                 limit: None,
                 wait_ms: None,
+                decisions_rev: None,
             },
         )
         .await
@@ -429,5 +430,109 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
     assert_eq!(body["result"]["always"], false);
     assert_eq!(body["result"]["answers"]["Which database?"], "SQLite");
     assert_eq!(body["result"]["answered_by"], "human:laptop");
+    // The General card uses the collected project route and the same answer
+    // request as the project card. Both choices settle every reader, and
+    // only Always stores a rule, in the requesting chat/lane of that repo.
+    // The canonical workspace, as the daemon keys General's chat: `dir()`
+    // under a symlinked temp dir (macOS /var) would read an empty state.
+    let general_root = pons_api::chat::general::ensure().unwrap();
+    let general_rules = pons_api::chat::approvals::always_allowed(&general_root, None);
+    for lane in [None, Some("worker")] {
+        for always in [false, true] {
+            let mut ask = request("tool", "WebFetch", "fetch project documentation");
+            ask.input = json!({ "url": "https://example.com/docs" });
+            ask.requester = if lane.is_some() { "agent" } else { "chat" }.into();
+            ask.lane = lane.map(str::to_owned);
+            let pending = client
+                .call(&root, Request::ChatApprovalRequest { request: ask })
+                .await
+                .unwrap();
+            let collected = client.call(general, Request::GeneralWaiting).await.unwrap();
+            let project = collected
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["repo"] == root.to_string_lossy().as_ref())
+                .unwrap();
+            assert_eq!(project["approvals"], json!([pending]));
+            let route = Path::new(project["repo"].as_str().unwrap());
+            let answer = serde_json::from_value(json!({
+                "method": "chat_answer",
+                "params": { "id": pending["id"], "allow": true, "always": always,
+                    "asked_at": pending["created_at"], "by": "human:owner" }
+            }))
+            .unwrap();
+            let settled = client.call(route, answer).await.unwrap();
+            assert_eq!(settled["status"], "allowed");
+            assert_eq!(settled["always"], always);
+
+            // These read the file afresh, as a later prompt does. The chat
+            // and the lane must not acquire each other's rules.
+            assert_eq!(
+                pons_api::chat::approvals::always_allowed(&root, lane)
+                    .contains(&"WebFetch".to_owned()),
+                always
+            );
+            assert!(
+                pons_api::chat::approvals::always_allowed(&root, Some("other-worker")).is_empty()
+            );
+            assert_eq!(
+                pons_api::chat::approvals::always_allowed(&general_root, None),
+                general_rules
+            );
+            if lane.is_some() {
+                assert!(pons_api::chat::approvals::always_allowed(&general_root, lane).is_empty());
+            }
+            if lane.is_none() {
+                assert!(
+                    pons_api::chat::approvals::always_allowed(&root, Some("worker")).is_empty()
+                );
+            }
+
+            // General, the project transcript/status, and the phone's RPC
+            // lists agree. The answered transcript remains as history.
+            let collected = client.call(general, Request::GeneralWaiting).await.unwrap();
+            assert!(
+                collected
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p["approvals"].as_array().unwrap().is_empty())
+            );
+            let log = client
+                .call(
+                    &root,
+                    Request::ChatLog {
+                        since: None,
+                        limit: None,
+                        wait_ms: None,
+                        decisions_rev: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(log["status"]["approvals"].as_array().unwrap().is_empty());
+            assert!(log["entries"].as_array().unwrap().iter().any(|e| e["kind"]
+                == "approval_answer"
+                && e["id"] == pending["id"]
+                && e["status"] == "allowed"
+                && e["always"] == always));
+            for method in ["chat_approvals", "chat_status"] {
+                let params = if method == "chat_status" {
+                    Value::Null
+                } else {
+                    json!({})
+                };
+                let (status, body) = rpc(&addr, &owner.token, &root, method, params).await;
+                assert_eq!(status, 200, "{body}");
+                let list = if method == "chat_status" {
+                    &body["result"]["approvals"]
+                } else {
+                    &body["result"]
+                };
+                assert!(list.as_array().unwrap().is_empty(), "{body}");
+            }
+        }
+    }
     let _ = daemon.kill().await;
 }

@@ -10,16 +10,19 @@
 //!   the file since the lane's base ([`PonsRepo::conflict_context`]).
 //! - **Early warnings.** Which open lanes edit the same lines, found by
 //!   merging their changes in memory before either lands
-//!   ([`PonsRepo::overlaps`]).
+//!   ([`PonsRepo::overlaps`]). Each lane pair's answer is cached by the
+//!   commits involved, and binary or big files aren't line-diffed, since
+//!   reviews ask for overlaps every few seconds (#248).
 
-use std::collections::BTreeSet;
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use futures::StreamExt;
-use jj_lib::backend::{CopyId, FileId, TreeValue};
+use jj_lib::backend::{CommitId, CopyId, FileId, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::conflicts::{extract_as_single_hunk, try_materialize_file_conflict_value};
+use jj_lib::diff::{ContentDiff, DiffHunkKind};
 use jj_lib::diff_presentation::LineCompareMode;
 use jj_lib::diff_presentation::unified::{DiffLineType, unified_diff_hunks};
 use jj_lib::files::{self, MergeOptions, MergeResult};
@@ -46,6 +49,13 @@ const TRUNK_WALK_LIMIT: usize = 200;
 /// Cap on each diff and each conflicted region's text in a
 /// [`ConflictContext`]; the rest is cut with a marker.
 const TEXT_LIMIT: usize = 8 * 1024;
+/// Files bigger than this (on any side) aren't line-diffed for overlap
+/// ranges: the overlap names the file without lines.
+const OVERLAP_DIFF_LIMIT: usize = 1024 * 1024;
+/// How much of a file is searched for a NUL byte to call it binary.
+const BINARY_SNIFF: usize = 8 * 1024;
+/// How many lane pairs' overlaps are remembered (by the commits involved).
+const OVERLAP_CACHE_SIZE: usize = 512;
 
 /// Two open lanes that change the same lines: landing one makes the other
 /// conflict. Found by [`PonsRepo::overlaps`].
@@ -61,7 +71,7 @@ pub struct OverlapFile {
     pub path: String,
     /// Where both lanes change lines, as line ranges in trunk's version of
     /// the file (1-based, inclusive). Empty when the clash isn't about lines
-    /// (e.g. one lane deletes the file).
+    /// (e.g. one lane deletes the file), or for binary or big files.
     pub lines: Vec<LineRange>,
 }
 
@@ -323,15 +333,112 @@ fn unified(path: &str, before: &[u8], after: &[u8]) -> String {
 }
 
 /// The line ranges (0-based, half-open, in `base`) that `after` changes.
+/// A plain line diff: unlike a displayed diff, nothing here needs the
+/// word-level detail inside changed lines.
 fn changed_ranges(base: &[u8], after: &[u8]) -> Vec<(usize, usize)> {
-    unified_diff_hunks(
-        Diff::new(base.into(), after.into()),
-        0,
-        LineCompareMode::Exact,
-    )
-    .into_iter()
-    .map(|h| (h.left_line_range.start, h.left_line_range.end))
-    .collect()
+    let mut out = Vec::new();
+    let mut line = 0;
+    for hunk in ContentDiff::by_line([base, after]).hunks() {
+        let left: &[u8] = hunk.contents[0].as_ref();
+        let lines = left.split_inclusive(|b| *b == b'\n').count();
+        if hunk.kind == DiffHunkKind::Different {
+            out.push((line, line + lines));
+        }
+        line += lines;
+    }
+    out
+}
+
+/// Whether a file's text is worth line-diffing for overlap ranges: not too
+/// big, no NUL byte near the start, valid UTF-8.
+fn line_diffable(text: &[u8]) -> bool {
+    text.len() <= OVERLAP_DIFF_LIMIT
+        && !text[..text.len().min(BINARY_SNIFF)].contains(&0)
+        && std::str::from_utf8(text).is_ok()
+}
+
+/// How the overlap cache has done for one repo (see
+/// [`PonsRepo::overlap_cache_stats`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlapCacheStats {
+    /// Lane pairs answered from the cache.
+    pub hits: u64,
+    /// Lane pairs worked out (and then cached).
+    pub misses: u64,
+    /// Files line-diffed while working pairs out.
+    pub line_diffs: u64,
+}
+
+/// One lane pair: the repo, trunk's commit, and each lane's commit (in
+/// name order). Everything a pair's overlap depends on is in these.
+type PairKey = (PathBuf, CommitId, CommitId, CommitId);
+
+/// A bounded, least-recently-used map from lane pairs to their overlapping
+/// files, shared by every open repo in the process (the CLI opens a repo
+/// per request; the daemon keeps them open).
+#[derive(Default)]
+struct OverlapCache {
+    entries: HashMap<PairKey, (Vec<OverlapFile>, u64)>,
+    clock: u64,
+    stats: HashMap<PathBuf, (OverlapCacheStats, u64)>,
+}
+
+impl OverlapCache {
+    fn stats_mut(&mut self, root: &Path) -> &mut OverlapCacheStats {
+        // Repositories come and go too: diagnostics must not grow forever
+        // after their pair entries have been evicted.
+        if self.stats.len() >= OVERLAP_CACHE_SIZE
+            && !self.stats.contains_key(root)
+            && let Some(oldest) = self
+                .stats
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(root, _)| root.clone())
+        {
+            self.stats.remove(&oldest);
+        }
+        let (stats, used) = self.stats.entry(root.to_owned()).or_default();
+        *used = self.clock;
+        stats
+    }
+
+    fn get(&mut self, key: &PairKey) -> Option<Vec<OverlapFile>> {
+        self.clock += 1;
+        let clock = self.clock;
+        let found = self.entries.get_mut(key).map(|(files, used)| {
+            *used = clock;
+            files.clone()
+        });
+        let stats = self.stats_mut(&key.0);
+        if found.is_some() {
+            stats.hits += 1;
+        } else {
+            stats.misses += 1;
+        }
+        found
+    }
+
+    fn put(&mut self, key: PairKey, files: Vec<OverlapFile>) {
+        self.clock += 1;
+        if self.entries.len() >= OVERLAP_CACHE_SIZE
+            && !self.entries.contains_key(&key)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (files, self.clock));
+    }
+}
+
+static OVERLAP_CACHE: LazyLock<Mutex<OverlapCache>> = LazyLock::new(Mutex::default);
+
+fn overlap_cache() -> std::sync::MutexGuard<'static, OverlapCache> {
+    // The cache holds no invariants a panic could break.
+    OVERLAP_CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Where two sides' changes to `base` touch or overlap, as 1-based inclusive
@@ -366,6 +473,8 @@ pub(crate) fn overlapping_lines(base: &[u8], a: &[u8], b: &[u8]) -> Vec<LineRang
 /// One open lane's change, moved onto trunk in memory.
 struct LaneSide {
     name: String,
+    /// The lane's working-copy commit.
+    commit: CommitId,
     tree: MergedTree,
     changed: BTreeSet<RepoPathBuf>,
 }
@@ -487,6 +596,7 @@ impl PonsRepo {
             };
             sides.push(LaneSide {
                 name: record.name,
+                commit: wc_id,
                 tree,
                 changed,
             });
@@ -504,41 +614,23 @@ impl PonsRepo {
                 if shared.is_empty() {
                     continue;
                 }
-                let merged = MergedTree::merge(Merge::from_vec(vec![
-                    (a.tree.clone(), a.name.clone()),
-                    (trunk_tree.clone(), "trunk".to_owned()),
-                    (b.tree.clone(), b.name.clone()),
-                ]))
-                .await
-                .ctx("merging lanes")?;
-                let mut files = Vec::new();
-                for path in shared {
-                    let value = merged.path_value(path).await.ctx("reading merge")?;
-                    if value.is_resolved() {
-                        continue;
+                let key = (
+                    self.root.clone(),
+                    trunk.id().clone(),
+                    a.commit.clone(),
+                    b.commit.clone(),
+                );
+                let cached = overlap_cache().get(&key);
+                let files = match cached {
+                    Some(files) => files,
+                    None => {
+                        let files = self
+                            .pair_overlap(&store, &trunk_tree, a, b, &shared)
+                            .await?;
+                        overlap_cache().put(key, files.clone());
+                        files
                     }
-                    let a_value = a.tree.path_value(path).await.ctx("reading lane")?;
-                    let b_value = b.tree.path_value(path).await.ctx("reading lane")?;
-                    // A lane that conflicts with trunk by itself is its own
-                    // problem (sync shows it), not an overlap.
-                    if !a_value.is_resolved() || !b_value.is_resolved() {
-                        continue;
-                    }
-                    let base_value = trunk_tree.path_value(path).await.ctx("reading trunk")?;
-                    let lines = match (file_id(&base_value), file_id(&a_value), file_id(&b_value)) {
-                        (Ok(base), Ok(Some(a_id)), Ok(Some(b_id))) => {
-                            let base = file_text(&store, path, base.as_ref()).await?;
-                            let a_text = file_text(&store, path, Some(&a_id)).await?;
-                            let b_text = file_text(&store, path, Some(&b_id)).await?;
-                            overlapping_lines(&base, &a_text, &b_text)
-                        }
-                        _ => Vec::new(),
-                    };
-                    files.push(OverlapFile {
-                        path: path.as_internal_file_string().to_owned(),
-                        lines,
-                    });
-                }
+                };
                 if !files.is_empty() {
                     out.push(LaneOverlap {
                         lanes: vec![a.name.clone(), b.name.clone()],
@@ -548,6 +640,72 @@ impl PonsRepo {
             }
         }
         Ok(out)
+    }
+
+    /// The files two lanes both change that wouldn't merge, each with the
+    /// lines where they clash (none for binary or big files, or when it isn't
+    /// about lines).
+    async fn pair_overlap(
+        &self,
+        store: &Arc<Store>,
+        trunk_tree: &MergedTree,
+        a: &LaneSide,
+        b: &LaneSide,
+        shared: &[&RepoPathBuf],
+    ) -> Result<Vec<OverlapFile>> {
+        let merged = MergedTree::merge(Merge::from_vec(vec![
+            (a.tree.clone(), a.name.clone()),
+            (trunk_tree.clone(), "trunk".to_owned()),
+            (b.tree.clone(), b.name.clone()),
+        ]))
+        .await
+        .ctx("merging lanes")?;
+        let mut files = Vec::new();
+        for &path in shared {
+            let value = merged.path_value(path).await.ctx("reading merge")?;
+            if value.is_resolved() {
+                continue;
+            }
+            let a_value = a.tree.path_value(path).await.ctx("reading lane")?;
+            let b_value = b.tree.path_value(path).await.ctx("reading lane")?;
+            // A lane that conflicts with trunk by itself is its own
+            // problem (sync shows it), not an overlap.
+            if !a_value.is_resolved() || !b_value.is_resolved() {
+                continue;
+            }
+            let base_value = trunk_tree.path_value(path).await.ctx("reading trunk")?;
+            let lines = match (file_id(&base_value), file_id(&a_value), file_id(&b_value)) {
+                (Ok(base), Ok(Some(a_id)), Ok(Some(b_id))) => {
+                    let base = file_text(store, path, base.as_ref()).await?;
+                    let a_text = file_text(store, path, Some(&a_id)).await?;
+                    let b_text = file_text(store, path, Some(&b_id)).await?;
+                    if [&base, &a_text, &b_text].iter().all(|t| line_diffable(t)) {
+                        overlap_cache().stats_mut(&self.root).line_diffs += 1;
+                        overlapping_lines(&base, &a_text, &b_text)
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            };
+            files.push(OverlapFile {
+                path: path.as_internal_file_string().to_owned(),
+                lines,
+            });
+        }
+        Ok(files)
+    }
+
+    /// How the in-memory overlap cache has done for this repo: pairs answered
+    /// from it, pairs worked out, and files line-diffed along the way.
+    /// Counters reset on process restart or eviction from the diagnostics'
+    /// own LRU (at most 512 repositories).
+    pub fn overlap_cache_stats(&self) -> OverlapCacheStats {
+        overlap_cache()
+            .stats
+            .get(&self.root)
+            .map(|(stats, _)| *stats)
+            .unwrap_or_default()
     }
 
     /// What a person or a fixer agent needs to resolve a conflicted lane:
@@ -733,6 +891,117 @@ mod tests {
             ),
             vec![LineRange { start: 9, end: 9 }]
         );
+    }
+
+    #[test]
+    fn changed_line_ranges() {
+        let base = b"1\n2\n3\n4\n";
+        // Replaced line 2 (0-based 1).
+        assert_eq!(changed_ranges(base, b"1\nX\n3\n4\n"), vec![(1, 2)]);
+        // Inserted before line 3: an empty range there.
+        assert_eq!(changed_ranges(base, b"1\n2\nnew\n3\n4\n"), vec![(2, 2)]);
+        // Deleted lines 1-2, and changed a last line with no newline.
+        assert_eq!(changed_ranges(base, b"3\n4"), vec![(0, 2), (3, 4)]);
+        // From and to nothing.
+        assert_eq!(changed_ranges(b"", b"a\nb\n"), vec![(0, 0)]);
+        assert_eq!(changed_ranges(base, b""), vec![(0, 4)]);
+        assert!(changed_ranges(base, base).is_empty());
+    }
+
+    #[test]
+    fn line_ranges_match_the_previous_unified_diff() {
+        // Repeated/blank lines, CRLF, words shared inside changed lines,
+        // Unicode and missing final newlines exercise the old refinement.
+        let mut texts = vec![String::new()];
+        for _ in 0..3 {
+            let previous = texts.clone();
+            for prefix in previous {
+                for line in ["\n", "a\n", "a b\n", "a c\r\n", "é\n"] {
+                    texts.push(format!("{prefix}{line}"));
+                }
+            }
+        }
+        texts.sort();
+        texts.dedup();
+        texts.extend(texts.clone().into_iter().map(|mut text| {
+            text.pop();
+            text
+        }));
+        for base in &texts {
+            for after in &texts {
+                let previous: Vec<_> = unified_diff_hunks(
+                    Diff::new(base.as_bytes().into(), after.as_bytes().into()),
+                    0,
+                    LineCompareMode::Exact,
+                )
+                .into_iter()
+                .map(|h| (h.left_line_range.start, h.left_line_range.end))
+                .collect();
+                assert_eq!(
+                    changed_ranges(base.as_bytes(), after.as_bytes()),
+                    previous,
+                    "base={base:?}, after={after:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn binary_and_big_files_are_not_line_diffed() {
+        assert!(line_diffable(b"plain text\n"));
+        assert!(line_diffable("caf\u{e9}\n".as_bytes()));
+        assert!(!line_diffable(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"));
+        // Latin-1, not UTF-8.
+        assert!(!line_diffable(b"caf\xe9\n"));
+        let big = "x\n".repeat(OVERLAP_DIFF_LIMIT / 2 + 1);
+        assert!(!line_diffable(big.as_bytes()));
+    }
+
+    #[test]
+    fn cache_forgets_the_least_recently_used_pair() {
+        let key = |n: usize| {
+            let id = CommitId::new(n.to_le_bytes().to_vec());
+            (PathBuf::from("/repo"), id.clone(), id.clone(), id)
+        };
+        let mut cache = OverlapCache::default();
+        for n in 0..OVERLAP_CACHE_SIZE {
+            cache.put(key(n), Vec::new());
+        }
+        // Use pair 0, then add one more: pair 1 is now the oldest and goes.
+        assert!(cache.get(&key(0)).is_some());
+        cache.put(key(OVERLAP_CACHE_SIZE), Vec::new());
+        assert_eq!(cache.entries.len(), OVERLAP_CACHE_SIZE);
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_none());
+        assert!(cache.get(&key(OVERLAP_CACHE_SIZE)).is_some());
+        let stats = cache.stats[&PathBuf::from("/repo")].0;
+        assert_eq!((stats.hits, stats.misses), (3, 1));
+    }
+
+    #[test]
+    fn cache_statistics_are_bounded_too() {
+        let key = |n| {
+            let id = CommitId::new(vec![1]);
+            (
+                PathBuf::from(format!("/repo-{n}")),
+                id.clone(),
+                id.clone(),
+                id,
+            )
+        };
+        let mut cache = OverlapCache::default();
+        for n in 0..OVERLAP_CACHE_SIZE {
+            assert!(cache.get(&key(n)).is_none());
+            cache.put(key(n), Vec::new());
+        }
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(OVERLAP_CACHE_SIZE)).is_none());
+        cache.put(key(OVERLAP_CACHE_SIZE), Vec::new());
+        assert_eq!(cache.entries.len(), OVERLAP_CACHE_SIZE);
+        assert_eq!(cache.stats.len(), OVERLAP_CACHE_SIZE);
+        assert!(cache.stats.contains_key(&key(0).0));
+        assert!(!cache.stats.contains_key(&key(1).0));
+        assert!(cache.stats.contains_key(&key(OVERLAP_CACHE_SIZE).0));
     }
 
     #[test]

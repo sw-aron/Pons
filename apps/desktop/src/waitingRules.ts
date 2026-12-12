@@ -1,8 +1,8 @@
-// What waits for the owner across projects (L119): which approvals the
-// General chat shows, and how their text is put on a card. Pure, so
-// `node --test src/waitingRules.test.mjs` covers it.
+// What waits for the owner across projects (L119): which approvals and
+// secret requests (L120) the General chat shows, and how their text is put
+// on a card. Pure, so `node --test src/waitingRules.test.mjs` covers it.
 
-import type { ChatApproval, ChatEntry, ProjectWaiting } from "./api";
+import type { ChatApproval, ChatEntry, ProjectWaiting, SecretRequest } from "./api";
 import { msLeft } from "./hostClock.ts";
 import { isRemote, machineRepo } from "./machineRoute.ts";
 
@@ -26,9 +26,29 @@ export interface WaitingItem {
   approval: ChatApproval;
 }
 
+/** A secret request (L120) in General: the card of the chat or lane agent that asked, filled in against its project. */
+export interface WaitingSecret {
+  /** Tells requests apart: ids count up per computer, so they repeat between computers. */
+  key: string;
+  /** Where its answer goes, as it came; only ever compared and sent back. */
+  repo: string;
+  project: string;
+  /** The computer it's on, when that isn't this one. */
+  machine: string | null;
+  request: SecretRequest;
+}
+
 const isApproval = (a: Partial<ChatApproval> | null): a is ChatApproval => !!a
   && [a.id, a.created_at, a.expires_at].every((n) => typeof n === "number")
   && [a.category, a.tool, a.summary, a.requester, a.status].every((t) => typeof t === "string");
+
+const SCOPES = ["chat", "lane", "project"];
+const isSecretRequest = (r: Partial<SecretRequest> | null): r is SecretRequest => !!r
+  && [r.id, r.created_at].every((n) => typeof n === "number")
+  && [r.name, r.reason, r.asked_by, r.status].every((t) => typeof t === "string")
+  && SCOPES.includes(r.scope as string)
+  && (r.lane == null || typeof r.lane === "string")
+  && (r.expires_at == null || typeof r.expires_at === "number");
 
 /** What another machine says waits there, as this computer's app names its projects. */
 export function machineWaiting(machine: string, reply: unknown): ProjectWaiting[] {
@@ -36,8 +56,10 @@ export function machineWaiting(machine: string, reply: unknown): ProjectWaiting[
     // A project there has a path there.
     if (!p || typeof p.repo !== "string" || !p.repo || isRemote(p.repo)) return [];
     if (typeof p.name !== "string" || !Array.isArray(p.approvals)) return [];
+    const secrets = Array.isArray(p.secret_requests) ? p.secret_requests.filter(isSecretRequest) : [];
     return [{
       repo: machineRepo(machine, p.repo), name: p.name, approvals: p.approvals.filter(isApproval),
+      ...(secrets.length ? { secret_requests: secrets } : {}),
       ...(typeof p.error === "string" ? { error: p.error } : {}),
     }];
   });
@@ -45,6 +67,21 @@ export function machineWaiting(machine: string, reply: unknown): ProjectWaiting[
 
 export function waitingKey(repo: string, a: ChatApproval): string {
   return JSON.stringify([repo, a.requester, a.lane ?? null, a.id, a.created_at]);
+}
+
+export function secretKey(repo: string, r: SecretRequest): string {
+  return JSON.stringify([repo, "secret", r.lane ?? null, r.id, r.created_at]);
+}
+
+/** Every open secret request, oldest first, without those just answered here. `left`: how long one has. */
+export function waitingSecrets(projects: ProjectWaiting[], labels: Map<string, string>, answered: ReadonlySet<string>, left = msLeft): WaitingSecret[] {
+  return projects
+    .flatMap((p) => (p.secret_requests ?? []).map((request) => ({
+      key: secretKey(p.repo, request), repo: p.repo, project: labels.get(p.repo) ?? p.name, machine: p.machine ?? null, request,
+    })))
+    .filter((s) => s.request.status === "open" && (s.request.expires_at == null || left(s.repo, s.request.expires_at) > 0)
+      && !answered.has(s.key))
+    .sort((a, b) => a.request.created_at - b.request.created_at || (a.key < b.key ? -1 : 1));
 }
 
 /** Every pending one, soonest to expire first, without those just answered here. `left`: how long one has. */

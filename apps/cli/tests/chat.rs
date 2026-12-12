@@ -33,6 +33,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 pub const FAKE_CLAUDE: &str = include_str!("fixtures/fake_claude.sh");
 
 struct Env {
+    /// Stops whatever still runs from the temp dir (#249); before `_tmp`, so
+    /// it runs first.
+    _reaper: pons_testkit::Reaper,
     _tmp: tempfile::TempDir,
     root: PathBuf,
     socket: PathBuf,
@@ -81,6 +84,7 @@ impl Env {
         git(&root, &["add", "."]);
         git(&root, &["commit", "--quiet", "-m", "initial"]);
         let env = Env {
+            _reaper: pons_testkit::Reaper::new(tmp.path()),
             socket: tmp.path().join("no-daemon.sock"),
             home: tmp.path().join("home"),
             path: format!("{}:{}", bin.display(), pons_testkit::base_path()),
@@ -368,6 +372,37 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     assert!(!deny.contains(&json!("Bash")), "Bash asks a person");
     assert!(deny.contains(&json!("mcp__pons__pons_chat_send")));
     assert!(deny.contains(&json!("mcp__pons__pons_chat_answer")));
+    // Long Bash commands go to the background (#247): the hook command, run
+    // as Claude Code runs it, moves a polling loop and leaves `ls` alone.
+    let hook = &settings["hooks"]["PreToolUse"][0];
+    assert_eq!(hook["matcher"], "Bash");
+    let hook_command = hook["hooks"][0]["command"].as_str().unwrap();
+    let run_hook = |command: &str| {
+        let mut child = Command::new("sh")
+            .args(["-c", hook_command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run the hook");
+        let input = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": command}});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{hook_command}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let moved: Value =
+        serde_json::from_str(&run_hook("until curl -sf localhost; do sleep 5; done")).unwrap();
+    assert_eq!(
+        moved["hookSpecificOutput"]["updatedInput"]["run_in_background"],
+        true
+    );
+    assert_eq!(run_hook("ls"), "");
 
     let status = env.json(&["chat", "status"]);
     assert_eq!(status["session_id"], session.as_str());
@@ -446,6 +481,43 @@ fn an_idle_live_process_exits_and_the_next_message_resumes() {
         .find(|e| e["kind"] == "turn_start" && e["turn"] == 2)
         .unwrap();
     assert_eq!(start["resumed"], true);
+}
+
+/// A live process whose chat is deleted with its home (a test's temp dir)
+/// doesn't live on forever holding its FIFO (#249): its wrapper notices the
+/// FIFO is gone and stops its process group.
+#[test]
+fn a_live_process_goes_when_its_home_is_deleted() {
+    let env = Env::new();
+    let out = env
+        .command()
+        .args(["chat", "send", "hello", "--wait"])
+        .env("PONS_CHAT_IDLE_SECS", "600")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(env.json(&["chat", "status"])["live"], true);
+    let tmp = env._tmp.path().to_path_buf();
+    assert!(
+        !pons_testkit::leftovers(&tmp).is_empty(),
+        "the live process runs from the temp dir"
+    );
+    // Gone without anyone stopping the process (Env's own cleanup then finds
+    // nothing to stop).
+    std::fs::remove_dir_all(&tmp).unwrap();
+    let mut left = Vec::new();
+    for _ in 0..80 {
+        left = pons_testkit::leftovers(&tmp);
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(left.is_empty(), "still running: {left:#?}");
 }
 
 #[test]
@@ -1616,6 +1688,150 @@ fn a_finished_background_task_leaves_the_status_and_a_quiet_idle_exit() {
     );
 }
 
+/// L136 part 2b: the owner stops one background task without stopping the
+/// turn or the process. Claude Code (the fake) stops it and reports it
+/// killed; the transcript says who stopped it, and the chat hears it with
+/// the next message. Agents can't, through the CLI or MCP.
+#[test]
+fn the_owner_stops_one_background_task_and_the_chat_carries_on() {
+    let env = Env::new();
+    env.ok(&["chat", "send", "start BGTASK", "--wait"]);
+    assert!(bgtask_running(&env));
+    let text = env.ok(&["chat", "status"]);
+    assert!(text.contains("bgtask1 Start Metro"), "{text}");
+    assert!(text.contains("pons chat task stop <id>"), "{text}");
+
+    // Not an agent, nor the chat's or an agent's MCP server.
+    let out = env
+        .command()
+        .args(["chat", "task", "stop", "bgtask1"])
+        .env("PONS_ACTOR", "agent:claude@x")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let root_text = env.root.to_string_lossy().into_owned();
+    let out = env
+        .command()
+        .args(["chat", "task", "stop", "bgtask1"])
+        .env("PONS_CHAT", &root_text)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("owner's"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for vars in [
+        vec![("PONS_CHAT", root_text.as_str())],
+        vec![
+            ("PONS_LANE", "some-lane"),
+            ("PONS_AGENT_REPO", root_text.as_str()),
+        ],
+    ] {
+        let (mut child, mut mcp) = start_mcp(&env, &vars);
+        let (is_error, text) = mcp.call_tool("pons_chat_task_stop", json!({ "id": "bgtask1" }));
+        assert!(is_error, "{text}");
+        child.kill().unwrap();
+    }
+    assert!(bgtask_running(&env), "nothing stopped it yet");
+    let err = env.run(&["chat", "task", "stop", "nope"]);
+    assert!(
+        String::from_utf8_lossy(&err.stderr).contains("running: bgtask1"),
+        "{}",
+        String::from_utf8_lossy(&err.stderr)
+    );
+
+    let stopped = env.json(&["chat", "task", "stop", "bgtask1"]);
+    assert_eq!(stopped["task"]["id"], "bgtask1", "{stopped}");
+    assert_eq!(stopped["already"], false);
+    let status = env.wait_until("the task to end", |s| s["background_tasks"] == json!([]));
+    assert_eq!(status["live"], true, "the process stays up");
+    for _ in 0..50 {
+        if !bgtask_running(&env) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!bgtask_running(&env));
+    let stdin = std::fs::read_to_string(env.out.join("stdin-0.jsonl")).unwrap();
+    assert!(
+        stdin.contains(r#""request":{"subtype":"stop_task","task_id":"bgtask1"}"#),
+        "{stdin}"
+    );
+    let entries = env.entries();
+    let notices = notices(&env);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n
+                .ends_with(" stopped the background command: Start Metro from the main checkout")),
+        "{notices:?}"
+    );
+    let end = entries
+        .iter()
+        .find(|e| e["kind"] == "task_end")
+        .expect("the task's end");
+    assert_eq!(end["status"], "stopped");
+    assert!(
+        end["text"].as_str().unwrap().contains("(stopped by human:"),
+        "{end}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["kind"] == "turn_end" && e["stopped"] == true),
+        "no turn was stopped"
+    );
+    // The chat hears it with the next message, once.
+    env.ok(&["chat", "send", "what now?", "--wait"]);
+    let prompt = env.prompt(1);
+    assert!(
+        prompt.contains("stopped your background command") && prompt.contains("bgtask1"),
+        "{prompt}"
+    );
+    env.ok(&["chat", "send", "and now?", "--wait"]);
+    assert!(!env.prompt(2).contains("stopped your background command"));
+}
+
+/// When Claude Code refuses `stop_task`, the stop is given up with a
+/// notice saying why, and the task runs on, shown as running again (Stop,
+/// not Stopping…). Pons signals nothing itself (decision 22).
+#[test]
+fn a_refused_task_stop_is_given_up_and_says_so() {
+    let env = Env::new();
+    env.ok(&["chat", "send", "start BGTASK", "--wait"]);
+    std::fs::write(env.out.join("refuse-stop"), "").unwrap();
+    env.ok(&["chat", "task", "stop", "bgtask1"]);
+    for _ in 0..100 {
+        if notices(&env).iter().any(|n| n.starts_with("Couldn't stop")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let notices = notices(&env);
+    let refused = notices
+        .iter()
+        .find(|n| n.starts_with("Couldn't stop"))
+        .unwrap_or_else(|| panic!("{notices:?}"));
+    assert!(
+        refused.contains("stop_task is not supported in this context"),
+        "{refused}"
+    );
+    let status = env.json(&["chat", "status"]);
+    let tasks = status["background_tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{status}");
+    assert_eq!(tasks[0]["id"], "bgtask1");
+    assert!(tasks[0].get("stopping").is_none(), "{status}");
+    assert!(bgtask_running(&env), "nothing else stopped it");
+    let stdin = std::fs::read_to_string(env.out.join("stdin-0.jsonl")).unwrap();
+    assert_eq!(
+        stdin.matches(r#""subtype":"stop_task""#).count(),
+        1,
+        "{stdin}"
+    );
+}
+
 #[test]
 fn stop_background_stops_the_tasks_with_its_own_notice() {
     let env = Env::new();
@@ -2541,6 +2757,8 @@ fn decisions_wait_for_a_person() {
     // A person's answer runs as their message, once.
     let sent = env.json(&["chat", "decision", "answer", "1", "2"]);
     assert_eq!(sent["decision"]["answer"], "No");
+    assert_eq!(sent["decision"]["closed_via"]["client"], "cli");
+    assert!(sent["decision"]["closed_via"]["pid"].is_u64());
     let again = env.run(&["chat", "decision", "answer", "1", "Yes"]);
     assert!(String::from_utf8_lossy(&again.stderr).contains("already answered: No"));
     env.wait_until("the answer's turn", |s| {
@@ -2551,6 +2769,7 @@ fn decisions_wait_for_a_person() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(said[0]["seq"], sent["id"]);
     assert_eq!(said[0]["text"], "Decision 1: Pay for X?\nMy answer: No");
+    assert_eq!(said[0]["via"], sent["decision"]["closed_via"]);
     assert!(said[0]["from"].as_str().unwrap().starts_with("human:"));
     assert!(env.prompt(0).contains("My answer: No"), "{}", env.prompt(0));
 
@@ -2580,6 +2799,62 @@ fn decisions_wait_for_a_person() {
     };
     assert!(has("deny", "pons_decision_answer") && has("deny", "pons_decision_dismiss"));
     assert!(has("allow", "pons_decision_add") && has("allow", "pons_decision_mark"));
+}
+
+/// decision-sync: the owner answers a project's decision in the general chat.
+/// General marks it in the project, not one of its own with the same id, and
+/// the project's chat is told.
+#[test]
+fn general_marks_a_projects_decision_the_owner_answered_there() {
+    let env = Env::new();
+    let root = env.root.to_string_lossy().into_owned();
+    env.ok(&[
+        "chat",
+        "decision",
+        "add",
+        "Pay for X?",
+        "-o",
+        "Yes",
+        "-o",
+        "No",
+    ]);
+    let general = env.json(&["chat", "--general", "status"])["repo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &general)]);
+    // General's own decision 1.
+    let (is_error, text) = mcp.call_tool(
+        "pons_decision_add",
+        json!({ "decisions": [{ "question": "Rename Y?", "options": [{ "label": "Yes" }, { "label": "No" }] }] }),
+    );
+    assert!(!is_error, "{text}");
+    env.ok(&["chat", "send", "--general", "Yes, pay for X", "--wait"]);
+    let (is_error, text) = mcp.call_tool(
+        "pons_decision_mark",
+        json!({ "repo": root, "id": 1, "answer": "Yes" }),
+    );
+    assert!(!is_error, "{text}");
+    child.kill().unwrap();
+
+    let own = env.json(&["chat", "--general", "decisions"]);
+    assert_eq!(
+        own[0]["question"], "Rename Y?",
+        "General's own stays open: {own}"
+    );
+    assert_eq!(env.json(&["chat", "decisions"]), json!([]));
+    let all = env.json(&["chat", "decisions", "--all"]);
+    assert_eq!(all[0]["answer"], "Yes", "{all}");
+    assert_eq!(all[0]["answered_in"]["chat"], "@general", "{all}");
+    assert_eq!(all[0]["closed_via"]["client"], "mcp", "{all}");
+    let told = env.entries().into_iter().any(|e| {
+        e["kind"] == "event"
+            && e["text"]
+                .as_str()
+                .unwrap()
+                .contains("Answered in the general chat")
+    });
+    assert!(told, "the project's chat is told");
 }
 
 /// Call `tool` while the owner answers approval `id` with `answer`, after

@@ -22,6 +22,7 @@ import type {
   ExitState,
   ShellCommand,
   ShellOutput,
+  ChatTaskStopped,
   HandoffNote,
   Issue,
   IssueEdit,
@@ -147,6 +148,12 @@ export interface PonsClient {
   chatRunStop(repo: string, id: number, lane?: string | null): Promise<ShellCommand>;
   /** A command's output (the last 1 MB) and state. */
   chatRunOutput(repo: string, id: number, lane?: string | null): Promise<ShellOutput>;
+  /**
+   * Stop one of the chat's background commands (L136 part 2b) by its task id (or its call's `tool_use_id`): Claude
+   * Code is asked to stop it, and the task shows `stopping` until it ends. The turn keeps going. Needs an admin token
+   * (owner), like `!`.
+   */
+  chatTaskStop(repo: string, id: string): Promise<ChatTaskStopped>;
   /** The owner's choice of approval mode (#144); "default" follows the agent settings. Needs owner. */
   chatMode(repo: string, mode: ApprovalMode | "default"): Promise<ChatStatus>;
   /** Answer a decision (L116) with an option or in your own words: sent to the chat as your message. */

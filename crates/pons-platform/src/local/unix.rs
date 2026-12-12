@@ -12,6 +12,13 @@ pub fn split(stream: Stream) -> (ReadHalf, WriteHalf) {
     stream.into_split()
 }
 
+/// The process on the other end of an accepted connection, as the OS says
+/// (not as the client says). `None` where the OS doesn't tell.
+pub fn peer_pid(stream: &Stream) -> Option<u32> {
+    let pid = stream.peer_cred().ok()?.pid()?;
+    u32::try_from(pid).ok().filter(|pid| *pid != 0)
+}
+
 pub async fn connect(address: &Path) -> io::Result<Stream> {
     UnixStream::connect(address).await
 }

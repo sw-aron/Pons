@@ -16,6 +16,17 @@
 //! - A person can [`dismiss`] one; an agent can [`withdraw`] one that no
 //!   longer applies. Only a person answers or dismisses.
 //!
+//! **Who and from where** (L138). Answering and dismissing need a person
+//! named in `by` (nothing defaults to the owner) and a person's client in
+//! `via`: the desktop app, a phone, `pons` in a terminal, or an MCP server
+//! outside the chats and agents. An unnamed program on this computer is
+//! refused. [`crate::Request`] also refuses a process whose environment
+//! identifies a chat or agent before sending; this does not authenticate
+//! a person against a same-user process that controls its environment.
+//! Every close records its client
+//! ([`Decision::closed_via`], see [`crate::via`]), and an answer's message
+//! carries it in the transcript too.
+//!
 //! Unlike `AskUserQuestion` ([`super::approvals`]) nothing waits for a
 //! decision, and an answer is only a message: it never answers a permission
 //! request, approves protected paths or waives secrets.
@@ -27,6 +38,8 @@ use std::path::Path;
 
 use pons_core::{Actor, ActorKind};
 use serde::{Deserialize, Serialize};
+
+use crate::via::{ClientKind, Via};
 
 use super::{
     Chat, ChatEntryKind, ChatSendOptions, ChatSent, ChatState, agents, chat_dir, now_ms,
@@ -114,6 +127,14 @@ pub struct Decision {
     /// Who answered, dismissed or withdrew it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_by: Option<String>,
+    /// Which client closed it (L138): the desktop, a phone (with its
+    /// device), the CLI, an MCP server or a remote token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_via: Option<Via>,
+    /// Answered in another chat: the general chat, where the person said it
+    /// ([`mark_in_general`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_in: Option<AnsweredIn>,
     /// The chat's last entry when it was recorded: messages after it can be
     /// its answer.
     #[serde(default)]
@@ -122,6 +143,57 @@ pub struct Decision {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<i64>,
+    /// The chat's `decisions_rev` when this decision last changed: what an
+    /// answer or dismissal returns, so the client that made it can tell an
+    /// older read from a newer one (decision-sync).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rev: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The revision an update gives the decisions if it changes them: one up,
+/// and never below the clock in milliseconds, so a chat deleted and started
+/// again doesn't count from 1 under a client that remembers the old one.
+pub(crate) fn next_rev(state: &ChatState) -> u64 {
+    (state.decisions_rev + 1).max(u64::try_from(now_ms()).unwrap_or(0))
+}
+
+/// After an update: if it changed the decisions (any way: recorded, closed,
+/// opened again, dropped), the chat's revision becomes `rev` and the
+/// decisions that changed carry it.
+pub(crate) fn revise(state: &mut ChatState, then: &[Decision], rev: u64) {
+    if state.decisions.as_slice() == then {
+        return;
+    }
+    state.decisions_rev = rev;
+    for d in &mut state.decisions {
+        if !then.contains(d) {
+            d.rev = rev;
+        }
+    }
+}
+
+/// A decision this update changed, as the caller gets it back: with the
+/// revision [`revise`] gives it when the update is saved.
+fn changed(chat: &Chat, d: &Decision) -> Decision {
+    Decision {
+        rev: chat.next_decisions_rev,
+        ..d.clone()
+    }
+}
+
+/// Where a person answered a decision that isn't that chat's own.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AnsweredIn {
+    /// The chat: `@general`.
+    pub chat: String,
+    /// Their message there (its `user` entry's `seq`).
+    pub message: u64,
+    /// Who said it, `human:<name>`.
+    pub from: String,
 }
 
 /// A person's answer: one of the options, or their own words.
@@ -134,9 +206,13 @@ pub struct DecisionAnswer {
     /// Something else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Who answers, `human:<name>`; defaults to the local user. Agents can't.
+    /// Who answers, `human:<name>`: required, never assumed. Agents can't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// Which client sends it (see [`crate::via`]): required, and must be a
+    /// person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
 }
 
 /// The answered decision and the message that was sent.
@@ -233,17 +309,31 @@ fn same(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-/// `by`, else the local user; refused unless it's a person.
-fn person(by: Option<&str>, what: &str) -> Result<String, String> {
-    let by = match by {
-        Some(by) => by.to_owned(),
-        None => Actor::human(pons_platform::user_name()).to_string(),
+/// Who answers or dismisses (`what`), and from which client: a person,
+/// named (nothing is assumed: a local process that leaves `by` out isn't the
+/// owner), using a person's client.
+fn person(by: Option<&str>, via: Option<&Via>, what: &str) -> Result<(String, Via), String> {
+    let Some(by) = by.map(str::trim).filter(|b| !b.is_empty()) else {
+        return Err(format!(
+            "say who is to {what} the decision (by: human:<name>); Pons doesn't assume it's the owner"
+        ));
     };
     let actor: Actor = by.parse().map_err(|e: pons_core::ParseError| e.0)?;
     if actor.kind != ActorKind::Human {
         return Err(format!("only a person can {what} a decision, not {by}"));
     }
-    Ok(by)
+    let Some(via) = via else {
+        return Err(format!(
+            "say which app is to {what} the decision (via); only a person's app can: the desktop, the phone or `pons` in their terminal"
+        ));
+    };
+    if via.client == ClientKind::Local {
+        return Err(format!(
+            "only a person's app can {what} a decision (the desktop, the phone or `pons` in their terminal), not an unnamed program on this computer: {}",
+            via.describe()
+        ));
+    }
+    Ok((by.to_owned(), via.clone()))
 }
 
 /// The open decision `id`, to change.
@@ -263,9 +353,10 @@ fn open_mut(state: &mut ChatState, id: u64) -> Result<&mut Decision, String> {
 }
 
 impl Decision {
-    fn close(&mut self, state: DecisionState, by: Option<String>) {
+    fn close(&mut self, state: DecisionState, by: Option<String>, via: Option<Via>) {
         self.state = state;
         self.closed_by = by;
+        self.closed_via = via;
         self.closed_at = Some(now_ms());
     }
 }
@@ -294,6 +385,11 @@ pub(crate) fn open(state: &ChatState) -> Vec<Decision> {
         .filter(|d| d.state == DecisionState::Open)
         .cloned()
         .collect()
+}
+
+/// The chat's decisions revision (`ChatStatus.decisions_rev`).
+pub fn rev(root: &Path) -> u64 {
+    read_state(&chat_dir(root), root).decisions_rev
 }
 
 /// The chat's open decisions, oldest first; with `all`, the latest closed
@@ -340,12 +436,15 @@ pub fn add(root: &Path, new: &[NewDecision], by: Option<&str>) -> Result<Vec<Dec
                 note: None,
                 asked_by: by.map(str::to_owned),
                 closed_by: None,
+                closed_via: None,
+                answered_in: None,
                 after: chat.state.last_seq,
                 created_at: now_ms(),
                 closed_at: None,
+                rev: 0,
             };
             chat.state.decisions.push(decision.clone());
-            added.push(decision);
+            added.push(changed(chat, &decision));
         }
         Ok(added)
     })?;
@@ -358,6 +457,7 @@ pub fn withdraw(
     ids: &[u64],
     reason: Option<&str>,
     by: Option<&str>,
+    via: Option<Via>,
 ) -> Result<Vec<Decision>, String> {
     if ids.is_empty() {
         return Err("say which decisions (ids)".into());
@@ -368,8 +468,9 @@ pub fn withdraw(
         for id in ids {
             let d = open_mut(&mut chat.state, *id)?;
             d.note = reason.clone();
-            d.close(DecisionState::Withdrawn, by.map(str::to_owned));
-            done.push(d.clone());
+            d.close(DecisionState::Withdrawn, by.map(str::to_owned), via.clone());
+            let d = d.clone();
+            done.push(changed(chat, &d));
         }
         prune(&mut chat.state);
         Ok(done)
@@ -381,7 +482,7 @@ pub fn withdraw(
 /// go to the chat as that person's message (queued like any other). A caller
 /// must then start the chat's runner.
 pub fn answer(root: &Path, answer: &DecisionAnswer) -> Result<DecisionSent, String> {
-    let by = person(answer.by.as_deref(), "answer")?;
+    let (by, via) = person(answer.by.as_deref(), answer.via.as_ref(), "answer")?;
     let text = answer.text.as_deref().map(str::trim).unwrap_or_default();
     let ((decision, id, queued), _) = update(root, |chat| {
         let d = open_mut(&mut chat.state, answer.id)?;
@@ -397,6 +498,7 @@ pub fn answer(root: &Path, answer: &DecisionAnswer) -> Result<DecisionSent, Stri
             &ChatSendOptions {
                 text: message,
                 from: Some(by.clone()),
+                via: Some(via.clone()),
                 ..Default::default()
             },
             &by,
@@ -405,10 +507,10 @@ pub fn answer(root: &Path, answer: &DecisionAnswer) -> Result<DecisionSent, Stri
         let d = open_mut(&mut chat.state, answer.id)?;
         d.answer = Some(choice);
         d.message = Some(id);
-        d.close(DecisionState::Answered, Some(by.clone()));
+        d.close(DecisionState::Answered, Some(by.clone()), Some(via.clone()));
         let d = d.clone();
         prune(&mut chat.state);
-        Ok((d, id, queued))
+        Ok((changed(chat, &d), id, queued))
     })?;
     Ok(DecisionSent {
         decision,
@@ -443,14 +545,23 @@ fn pick(d: &Decision, given: &str) -> Result<String, String> {
 }
 
 /// Close a decision without answering it, as a person.
-pub fn dismiss(root: &Path, id: u64, by: Option<&str>) -> Result<Decision, String> {
-    let by = person(by, "dismiss")?;
+pub fn dismiss(
+    root: &Path,
+    id: u64,
+    by: Option<&str>,
+    via: Option<&Via>,
+) -> Result<Decision, String> {
+    let (by, via) = person(by, via, "dismiss")?;
     let (decision, _) = update(root, |chat| {
         let d = open_mut(&mut chat.state, id)?;
-        d.close(DecisionState::Dismissed, Some(by.clone()));
+        d.close(
+            DecisionState::Dismissed,
+            Some(by.clone()),
+            Some(via.clone()),
+        );
         let d = d.clone();
         prune(&mut chat.state);
-        Ok(d)
+        Ok(changed(chat, &d))
     })?;
     Ok(decision)
 }
@@ -464,6 +575,7 @@ pub fn mark(
     answer: &str,
     message: Option<u64>,
     by: Option<&str>,
+    via: Option<Via>,
 ) -> Result<Decision, String> {
     let answer = answer.trim();
     if answer.is_empty() {
@@ -489,12 +601,139 @@ pub fn mark(
         // Their choice as the option says it, when it names one.
         d.answer = Some(pick(d, answer).unwrap_or_else(|_| answer.to_owned()));
         d.message = Some(message);
-        d.close(DecisionState::Answered, by.map(str::to_owned));
+        d.close(DecisionState::Answered, by.map(str::to_owned), via.clone());
         let d = d.clone();
         prune(&mut chat.state);
-        Ok(d)
+        Ok(changed(chat, &d))
     })?;
     Ok(decision)
+}
+
+/// Record that a person answered a project's decision in the general chat
+/// (decision-sync): General sees the projects' open decisions, so the owner
+/// answers them there too, and nothing in the project could record it (an
+/// agent's message is never evidence of a person's answer). `message` is
+/// the person's message in General (default: their latest one General has
+/// read), sent at or after the decision was recorded. In the same update the
+/// project's chat is told the answer as a Pons event, which starts a turn
+/// as an answer does. A project General doesn't watch takes only one of the
+/// options this way, never other words: General talks to it otherwise only
+/// with the owner's yes ([`super::general::check_message`]).
+pub fn mark_in_general(
+    root: &Path,
+    id: u64,
+    answer: &str,
+    message: Option<u64>,
+    by: Option<&str>,
+    via: Option<Via>,
+) -> Result<Decision, String> {
+    use super::general;
+    if general::is_general(root) {
+        return mark(root, id, answer, message, by, via);
+    }
+    let answer = one_line("the answer", answer, DETAIL_MAX)?;
+    if answer.is_empty() {
+        return Err("say what the person answered".into());
+    }
+    // Canonical, as General's chat is keyed.
+    let general_root = general::ensure()?;
+    let watched = general::is_watched(&root.to_string_lossy());
+    let (decision, _) = update(root, |chat| {
+        let d = open_mut(&mut chat.state, id)?;
+        let said = said_in_general(&general_root, d.created_at);
+        let (seq, from) = match message {
+            Some(m) => said.into_iter().find(|(seq, _)| *seq == m).ok_or_else(|| {
+                format!(
+                    "message {m} isn't a person's message in the general chat sent after decision {id} was recorded"
+                )
+            })?,
+            None => said.into_iter().next_back().ok_or_else(|| {
+                format!(
+                    "no person has written in the general chat since decision {id} was recorded, so it isn't answered"
+                )
+            })?,
+        };
+        let choice = match pick(d, &answer) {
+            Ok(label) => label,
+            Err(_) if watched => answer.clone(),
+            Err(why) => {
+                return Err(format!(
+                    "the general chat doesn't watch this project, so it marks only one of the decision's options here ({why}); for other words, tell the project's chat with pons_general_send"
+                ));
+            }
+        };
+        let text = format!(
+            "Decision {id}: {}\nAnswered in the general chat by {from}: {choice}",
+            d.ask.question
+        );
+        send_in(
+            chat,
+            &ChatSendOptions {
+                text,
+                event: Some(DECISION_EVENT.into()),
+                ..Default::default()
+            },
+            super::events::EVENT_SENDER,
+            Vec::new(),
+        )?;
+        let d = open_mut(&mut chat.state, id)?;
+        d.answer = Some(choice);
+        d.answered_in = Some(AnsweredIn {
+            chat: general::GENERAL_ID.to_owned(),
+            message: seq,
+            from,
+        });
+        d.close(DecisionState::Answered, by.map(str::to_owned), via.clone());
+        let d = d.clone();
+        prune(&mut chat.state);
+        Ok(changed(chat, &d))
+    })?;
+    Ok(decision)
+}
+
+/// The Pons event's source when a project's chat is told an answer given in
+/// the general chat.
+pub const DECISION_EVENT: &str = "decision_answered";
+
+/// People's messages in the general chat's current session that it has read,
+/// sent at or after `since` (unix ms), oldest first: `(seq, from)`.
+fn said_in_general(general: &Path, since: i64) -> Vec<(u64, String)> {
+    let dir = chat_dir(general);
+    let state = read_state(&dir, general);
+    people(&read_entries(&dir), &state, |e| e.ts >= since)
+}
+
+/// People's messages among `entries` for which `keep` holds, that the chat
+/// has read (not unsent, not still queued), oldest first: `(seq, from)`.
+fn people(
+    entries: &[super::ChatEntry],
+    state: &ChatState,
+    keep: impl Fn(&super::ChatEntry) -> bool,
+) -> Vec<(u64, String)> {
+    let unsent: HashSet<u64> = entries
+        .iter()
+        .filter_map(|e| match e.entry {
+            ChatEntryKind::MessageUnsent { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    let mut said: Vec<(u64, String)> = entries
+        .iter()
+        .filter(|e| keep(e) && !unsent.contains(&e.seq))
+        .filter(|e| !state.queue.iter().any(|m| m.id == e.seq))
+        .filter_map(|e| match &e.entry {
+            ChatEntryKind::User { from, .. }
+                if from
+                    .parse::<Actor>()
+                    .is_ok_and(|a| a.kind == ActorKind::Human) =>
+            {
+                Some((e.seq, from.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    said.sort_unstable();
+    said
 }
 
 /// People's messages after entry `after` that the chat has read, oldest first.
@@ -506,27 +745,10 @@ fn said_since(chat: &Chat, after: u64) -> Vec<u64> {
         archived.append(&mut entries);
         entries = archived;
     }
-    let unsent: HashSet<u64> = entries
-        .iter()
-        .filter_map(|e| match e.entry {
-            ChatEntryKind::MessageUnsent { id, .. } => Some(id),
-            _ => None,
-        })
-        .collect();
-    let mut seqs: Vec<u64> = entries
-        .iter()
-        .filter(|e| e.seq > after && !unsent.contains(&e.seq))
-        .filter(|e| match &e.entry {
-            ChatEntryKind::User { from, .. } => from
-                .parse::<Actor>()
-                .is_ok_and(|a| a.kind == ActorKind::Human),
-            _ => false,
-        })
-        .map(|e| e.seq)
-        .filter(|seq| !chat.state.queue.iter().any(|m| m.id == *seq))
-        .collect();
-    seqs.sort_unstable();
-    seqs
+    people(&entries, &chat.state, |e| e.seq > after)
+        .into_iter()
+        .map(|(seq, _)| seq)
+        .collect()
 }
 
 /// `messages` were taken back before the chat read them: the decisions they
@@ -538,6 +760,7 @@ pub(crate) fn reopen(state: &mut ChatState, messages: &[u64]) {
             d.answer = None;
             d.message = None;
             d.closed_by = None;
+            d.closed_via = None;
             d.closed_at = None;
         }
     }
@@ -584,6 +807,12 @@ pub fn render(d: &Decision) -> String {
         (_, Some(answer)) => out.push_str(&format!("\n    {}: {answer}", d.state.as_str())),
         (_, None) => out.push_str(&format!("\n    {}", d.state.as_str())),
     }
+    match (&d.closed_by, &d.closed_via) {
+        (Some(by), Some(via)) => out.push_str(&format!("\n    by {by} via {}", via.describe())),
+        (Some(by), None) => out.push_str(&format!("\n    by {by}")),
+        (None, Some(via)) => out.push_str(&format!("\n    via {}", via.describe())),
+        (None, None) => {}
+    }
     if d.state == DecisionState::Open {
         for line in d.ask.context.iter().flat_map(|c| c.lines()) {
             out.push_str(&format!("\n    {line}"));
@@ -628,11 +857,17 @@ mod tests {
         }
     }
 
+    /// The desktop app's.
+    fn app() -> Option<Via> {
+        Some(Via::said(ClientKind::Desktop))
+    }
+
     fn pick_by(id: u64, option: &str, by: &str) -> DecisionAnswer {
         DecisionAnswer {
             id,
             option: Some(option.into()),
             by: Some(by.into()),
+            via: app(),
             ..Default::default()
         }
     }
@@ -708,7 +943,7 @@ mod tests {
             "pons",
         ] {
             assert!(answer(&root, &pick_by(1, "Yes", by)).is_err(), "{by}");
-            assert!(dismiss(&root, 1, Some(by)).is_err(), "{by}");
+            assert!(dismiss(&root, 1, Some(by), app().as_ref()).is_err(), "{by}");
         }
         assert_eq!(list(&root, false).len(), 1);
         assert!(said(&root).is_empty(), "nothing was sent");
@@ -727,6 +962,94 @@ mod tests {
             )]
         );
         assert_eq!(status(&root).queue.len(), 1);
+    }
+
+    /// L138: nothing answers as the owner by default, an unnamed program
+    /// can't answer, and every close says which client closed it.
+    #[test]
+    fn answers_need_a_named_person_and_their_app_and_record_it() {
+        let root = root("decisions-via");
+        add(&root, &[ask("Pay?"), ask("Rename?"), ask("Drop?")], None).unwrap();
+        let unnamed = Via::local(None, Some(std::process::id()));
+        for (by, via, why) in [
+            (None, app(), "say who"),
+            (Some(" "), app(), "say who"),
+            (Some("human:me"), None, "say which app"),
+            (Some("human:me"), Some(unnamed.clone()), "unnamed program"),
+            (Some("agent:x"), app(), "only a person"),
+        ] {
+            let choice = DecisionAnswer {
+                id: 1,
+                option: Some("Yes".into()),
+                by: by.map(str::to_owned),
+                via: via.clone(),
+                ..Default::default()
+            };
+            let err = answer(&root, &choice).unwrap_err();
+            assert!(err.contains(why), "{by:?} {via:?}: {err}");
+            let err = dismiss(&root, 2, by, via.as_ref()).unwrap_err();
+            assert!(err.contains(why), "{by:?} {via:?}: {err}");
+        }
+        assert_eq!(list(&root, false).len(), 3, "nothing closed");
+        assert!(said(&root).is_empty(), "nothing sent");
+
+        // A phone, as ponsd's remote handler records it.
+        let phone = Via {
+            client: ClientKind::Phone,
+            checked: true,
+            said: None,
+            device: Some("iPhone".into()),
+            token: Some("ab12".into()),
+            pid: None,
+            program: None,
+        };
+        let choice = DecisionAnswer {
+            via: Some(phone.clone()),
+            ..pick_by(1, "Yes", "human:me")
+        };
+        let sent = answer(&root, &choice).unwrap();
+        assert_eq!(sent.decision.closed_via.as_ref(), Some(&phone));
+        let entries = read_entries(&chat_dir(&root));
+        let message = entries.iter().find(|e| e.seq == sent.sent.id).unwrap();
+        assert!(
+            matches!(&message.entry, ChatEntryKind::User { via: Some(v), .. } if *v == phone),
+            "{message:?}"
+        );
+        let shown = render(&sent.decision);
+        assert!(
+            shown.contains("by human:me via phone \"iPhone\" (token ab12)"),
+            "{shown}"
+        );
+        assert!(
+            crate::chat::render_entry(message).contains("via phone \"iPhone\""),
+            "{message:?}"
+        );
+
+        let cli = Via::local(Some(&Via::said(ClientKind::Cli)), None);
+        let d = dismiss(&root, 2, Some("human:me"), Some(&cli)).unwrap();
+        assert_eq!(d.closed_via, Some(cli));
+        let mcp = Via::said(ClientKind::Mcp);
+        let d = withdraw(
+            &root,
+            &[3],
+            None,
+            Some("agent:main-chat"),
+            Some(mcp.clone()),
+        )
+        .unwrap();
+        assert_eq!(d[0].closed_via, Some(mcp));
+        // It's kept, and read back.
+        let all = list(&root, true);
+        assert_eq!(
+            all[0].closed_via.as_ref().unwrap().client,
+            ClientKind::Phone
+        );
+        assert_eq!(all[1].closed_via.as_ref().unwrap().client, ClientKind::Cli);
+
+        // Taking the answer back forgets where it came from.
+        crate::chat::unsend(&root, sent.sent.id, Some("human:me")).unwrap();
+        let reopened = &list(&root, false)[0];
+        assert_eq!((reopened.id, &reopened.closed_via), (1, &None));
     }
 
     #[test]
@@ -753,8 +1076,57 @@ mod tests {
         assert_eq!(status(&root).queue.len(), 1);
         let err = answer(&root, &pick_by(1, "Yes", "human:me")).unwrap_err();
         assert!(err.contains("already answered"), "{err}");
-        assert!(dismiss(&root, 1, Some("human:me")).is_err());
-        assert!(withdraw(&root, &[1], None, None).is_err());
+        assert!(dismiss(&root, 1, Some("human:me"), app().as_ref()).is_err());
+        assert!(withdraw(&root, &[1], None, None, None).is_err());
+    }
+
+    /// decision-sync: the decisions' revision orders every read, event and
+    /// answer. Each change (however it's made) raises it; what an answer or
+    /// dismissal returns carries the revision a later read is compared to,
+    /// and a read taken before it has a lower one.
+    #[test]
+    fn every_change_to_the_decisions_raises_their_revision() {
+        let root = root("decisions-rev");
+        crate::chat::open(&root, None).unwrap();
+        let mut last = status(&root).decisions_rev;
+        let mut raised = |what: &str| {
+            let now = status(&root).decisions_rev;
+            assert!(now > last, "{what}: {now} after {last}");
+            last = now;
+            now
+        };
+        let added = add(&root, &[ask("Pay for X?"), ask("Rename Y?")], None).unwrap();
+        assert_eq!(added[0].rev, raised("recorded"));
+        let before = status(&root);
+        let sent = answer(&root, &pick_by(1, "Yes", "human:me")).unwrap();
+        let rev = raised("answered");
+        assert_eq!(sent.decision.rev, rev);
+        assert_eq!(sent.sent.status.decisions_rev, rev);
+        assert!(
+            before.decisions_rev < sent.decision.rev,
+            "the older read is older"
+        );
+        // Taken back: open again, at a higher revision than the answer's.
+        crate::chat::unsend(&root, sent.sent.id, Some("human:me")).unwrap();
+        let reopened = raised("reopened");
+        let d = list(&root, false).into_iter().find(|d| d.id == 1).unwrap();
+        assert_eq!((d.state, d.rev), (DecisionState::Open, reopened));
+        // Unchanged decisions keep theirs.
+        assert_eq!(list(&root, false)[1].rev, added[1].rev);
+        let gone = dismiss(&root, 2, Some("human:me"), app().as_ref()).unwrap();
+        assert_eq!(gone.rev, raised("dismissed"));
+        withdraw(&root, &[1], None, Some("agent:main-chat"), None).unwrap();
+        raised("withdrawn");
+        // A write that leaves them alone doesn't.
+        crate::chat::send(
+            &root,
+            &crate::chat::ChatSendOptions {
+                text: "hello".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(status(&root).decisions_rev, last);
     }
 
     #[test]
@@ -769,9 +1141,9 @@ mod tests {
         crate::chat::stop(&root, true, false).unwrap();
         assert_eq!(ids(&root), [1, 2], "the dropped queue's too");
         assert_eq!(list(&root, false)[0].answer, None);
-        assert!(mark(&root, 2, "Yes", None, Some("agent:main-chat")).is_err());
+        assert!(mark(&root, 2, "Yes", None, Some("agent:main-chat"), None).is_err());
         crate::chat::reset(&root).unwrap();
-        assert!(mark(&root, 2, "Yes", None, Some("agent:main-chat")).is_err());
+        assert!(mark(&root, 2, "Yes", None, Some("agent:main-chat"), None).is_err());
         answer(&root, &pick_by(1, "No", "human:me")).unwrap();
     }
 
@@ -806,13 +1178,13 @@ mod tests {
         assert_eq!(state.running.unwrap().turn, 1);
         assert_eq!(state.queue.len(), 1);
         assert!(state.queue[0].next_step);
-        withdraw(&root, &[2], None, Some("agent:main-chat")).unwrap();
+        withdraw(&root, &[2], None, Some("agent:main-chat"), None).unwrap();
         assert!(
             answer(&root, &pick_by(2, "Yes", "human:me"))
                 .unwrap_err()
                 .contains("withdrawn")
         );
-        assert!(mark(&root, 2, "Yes", None, None).is_err());
+        assert!(mark(&root, 2, "Yes", None, None, None).is_err());
         assert_eq!(said(&root).len(), 1);
     }
 
@@ -842,7 +1214,7 @@ mod tests {
     fn open_ones_survive_a_new_session() {
         let root = root("decisions-sessions");
         add(&root, &[ask("Pay for X?"), ask("Rename Y?")], None).unwrap();
-        dismiss(&root, 2, Some("human:me")).unwrap();
+        dismiss(&root, 2, Some("human:me"), app().as_ref()).unwrap();
         crate::chat::reset(&root).unwrap();
         let open = status(&root).decisions;
         assert_eq!(open.len(), 1);
@@ -855,7 +1227,7 @@ mod tests {
         assert!(!text.contains("Rename Y?"), "{text}");
         // One asked in an earlier session can be answered in this one.
         let m = say(&root, "yes to X", "human:me");
-        let d = mark(&root, 1, "yes", None, Some("agent:main-chat")).unwrap();
+        let d = mark(&root, 1, "yes", None, Some("agent:main-chat"), None).unwrap();
         assert_eq!((d.answer.as_deref(), d.message), (Some("Yes"), Some(m)));
         assert_eq!(briefing(&root), "");
         assert_eq!(add(&root, &[ask("Again?")], None).unwrap()[0].id, 3);
@@ -867,11 +1239,17 @@ mod tests {
         let early = say(&root, "hello", "human:me");
         add(&root, &[ask("Pay for X?"), ask("Rename Y?")], None).unwrap();
         let agent = Some("agent:main-chat");
-        assert!(mark(&root, 1, "Yes", None, agent).is_err(), "nobody wrote");
-        assert!(mark(&root, 1, "Yes", Some(early), agent).is_err());
+        assert!(
+            mark(&root, 1, "Yes", None, agent, None).is_err(),
+            "nobody wrote"
+        );
+        assert!(mark(&root, 1, "Yes", Some(early), agent, None).is_err());
         let other = say(&root, "[From the general chat] yes", "agent:general-chat");
-        assert!(mark(&root, 1, "Yes", None, agent).is_err(), "an agent");
-        assert!(mark(&root, 1, "Yes", Some(other), agent).is_err());
+        assert!(
+            mark(&root, 1, "Yes", None, agent, None).is_err(),
+            "an agent"
+        );
+        assert!(mark(&root, 1, "Yes", Some(other), agent, None).is_err());
         // Sent, but the chat hasn't read it yet.
         let options = ChatSendOptions {
             text: "A for the first".into(),
@@ -879,19 +1257,19 @@ mod tests {
             ..Default::default()
         };
         let queued = crate::chat::send(&root, &options).unwrap().id;
-        assert!(mark(&root, 1, "Yes", Some(queued), agent).is_err());
+        assert!(mark(&root, 1, "Yes", Some(queued), agent, None).is_err());
         update(&root, |c| {
             c.state.queue.clear();
             Ok(())
         })
         .unwrap();
         let before = said(&root).len();
-        let d = mark(&root, 1, "Yes", Some(queued), agent).unwrap();
+        let d = mark(&root, 1, "Yes", Some(queued), agent, None).unwrap();
         assert_eq!(d.state, DecisionState::Answered);
         assert_eq!(d.message, Some(queued));
         assert_eq!(said(&root).len(), before, "marking sends nothing");
         assert!(status(&root).queue.is_empty());
-        let d = withdraw(&root, &[2], Some("we dropped Y"), agent).unwrap();
+        let d = withdraw(&root, &[2], Some("we dropped Y"), agent, None).unwrap();
         assert_eq!(d[0].state, DecisionState::Withdrawn);
         assert!(list(&root, false).is_empty());
         assert_eq!(list(&root, true).len(), 2);
@@ -925,5 +1303,191 @@ mod tests {
             assert!(matches!(says(&agent, tool), Verdict::Deny(_)), "{tool}");
         }
         assert_eq!(says(&chat, "pons_decisions"), Verdict::Allow);
+    }
+
+    /// decision-sync: the chat's own card follows its transcript with a long
+    /// poll (`chat_log` with `wait_ms`). A decision recorded, dismissed or
+    /// withdrawn adds nothing to the transcript, and must still wake it, or
+    /// the card stays as it was for up to the poll's wait.
+    #[test]
+    fn a_waiting_log_wakes_when_the_open_decisions_change() {
+        use std::time::{Duration, Instant};
+        let root = root("decisions-log-wakes");
+        crate::chat::open(&root, None).unwrap();
+        let changes: [(&str, &dyn Fn()); 3] = [
+            ("recorded", &|| {
+                add(&root, &[ask("Pay for X?"), ask("Rename Y?")], None).unwrap();
+            }),
+            ("dismissed", &|| {
+                dismiss(&root, 1, Some("human:me"), app().as_ref()).unwrap();
+            }),
+            ("withdrawn", &|| {
+                withdraw(&root, &[2], None, Some("agent:main-chat"), None).unwrap();
+            }),
+        ];
+        for (what, change) in changes {
+            let before = status(&root);
+            let started = Instant::now();
+            let log = std::thread::scope(|s| {
+                let waiting = s.spawn(|| {
+                    crate::chat::log(
+                        &root,
+                        Some(before.last_seq),
+                        None,
+                        Some(Duration::from_secs(8)),
+                        None,
+                    )
+                });
+                std::thread::sleep(Duration::from_millis(300));
+                change();
+                waiting.join().unwrap()
+            });
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "{what}: the poll waited {:?}",
+                started.elapsed()
+            );
+            assert_ne!(log.status.decisions, before.decisions, "{what}");
+            assert_eq!(log.status.decisions, status(&root).decisions, "{what}");
+            assert!(log.status.decisions_rev > before.decisions_rev, "{what}");
+        }
+        // Nothing changed: it waits as before, with or without the revision.
+        for rev in [None, Some(status(&root).decisions_rev)] {
+            let started = Instant::now();
+            let last = status(&root).last_seq;
+            crate::chat::log(
+                &root,
+                Some(last),
+                None,
+                Some(Duration::from_millis(500)),
+                rev,
+            );
+            assert!(started.elapsed() >= Duration::from_millis(500), "{rev:?}");
+        }
+    }
+
+    /// A client spends time between requests (remote desktop waits 1 s).
+    /// A decision-only change in that gap must not wait for another change.
+    #[test]
+    fn a_decision_changed_between_log_polls_is_delivered_promptly() {
+        use std::time::{Duration, Instant};
+        let root = root("decisions-between-polls");
+        crate::chat::open(&root, None).unwrap();
+        add(&root, &[ask("Pay for X?")], None).unwrap();
+        let before = crate::chat::log(&root, None, None, None, None);
+        dismiss(&root, 1, Some("human:me"), app().as_ref()).unwrap();
+        let started = Instant::now();
+        // The client sends the revision it shows (what `before` said).
+        let next = crate::chat::log(
+            &root,
+            Some(before.status.last_seq),
+            None,
+            Some(Duration::from_secs(3)),
+            Some(before.status.decisions_rev),
+        );
+        assert!(next.status.decisions.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a decision changed between polls waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// decision-sync: a project's decision the person answers in the general
+    /// chat. General marks it in the project (never one of its own with the
+    /// same id), only with what a person said in General after it was asked,
+    /// and the project's chat is told the answer.
+    #[test]
+    fn general_marks_a_projects_decision_answered_there() {
+        let project = root("decisions-in-general");
+        let general = crate::chat::general::ensure().unwrap();
+        let mcp = || Some(Via::said(ClientKind::Mcp));
+        let by = Some("agent:general-chat");
+        // Said in General before the decision was asked: not its answer.
+        let early = say(&general, "yes to whatever comes next", "human:me");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        add(&project, &[ask("Pay for X?"), ask("Rename Y?")], None).unwrap();
+        // General has decisions of its own, with the same ids.
+        let own = add(&general, &[ask("decision-sync: General's own?")], None).unwrap();
+        let err = mark_in_general(&project, 1, "Yes", Some(early), by, mcp()).unwrap_err();
+        assert!(err.contains("isn't a person's message"), "{err}");
+        let agent = say(&general, "the agent says yes", "agent:general-chat");
+        let err = mark_in_general(&project, 1, "Yes", Some(agent), by, mcp()).unwrap_err();
+        assert!(err.contains("isn't a person's message"), "{err}");
+        assert_eq!(list(&project, false).len(), 2, "nothing changed");
+
+        let yes = say(&general, "Yes, pay for X", "human:me");
+        let d = mark_in_general(&project, 1, "yes", Some(yes), by, mcp()).unwrap();
+        assert_eq!(d.state, DecisionState::Answered);
+        assert_eq!(d.answer.as_deref(), Some("Yes"));
+        assert_eq!(d.message, None, "not a message in the project's chat");
+        assert_eq!(
+            d.answered_in,
+            Some(AnsweredIn {
+                chat: crate::chat::general::GENERAL_ID.to_owned(),
+                message: yes,
+                from: "human:me".to_owned(),
+            })
+        );
+        assert_eq!(d.closed_via, mcp());
+        let open: Vec<u64> = list(&project, false).iter().map(|d| d.id).collect();
+        assert_eq!(open, [2]);
+        assert!(
+            list(&general, false).iter().any(|d| d.id == own[0].id),
+            "General's own stays open"
+        );
+        // The project's chat is told, as a Pons event that starts a turn.
+        let told: Vec<String> = read_entries(&chat_dir(&project))
+            .into_iter()
+            .filter_map(|e| match e.entry {
+                ChatEntryKind::Event { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            told,
+            ["Decision 1: Pay for X?\nAnswered in the general chat by human:me: Yes"]
+        );
+        assert_eq!(status(&project).queue.len(), 1);
+        assert!(said(&project).is_empty(), "no person's message");
+        // Once.
+        let err = mark_in_general(&project, 1, "No", Some(yes), by, mcp()).unwrap_err();
+        assert!(err.contains("already answered"), "{err}");
+        // A project General doesn't watch: only one of the options, never
+        // other words, since General doesn't otherwise talk to it unasked.
+        let err = mark_in_general(&project, 2, "Call it Z", Some(yes), by, mcp()).unwrap_err();
+        assert!(err.contains("watch"), "{err}");
+        mark_in_general(&project, 2, "2", Some(yes), by, mcp()).unwrap();
+        assert!(list(&project, false).is_empty());
+
+        // General marking and an app click race through the same lock:
+        // exactly one answer and one delivery, whichever wins.
+        add(&project, &[ask("Race?")], None).unwrap();
+        let evidence = say(&general, "Yes to Race", "human:me");
+        let before_queue = status(&project).queue.len();
+        let barrier = std::sync::Barrier::new(8);
+        let winners: usize = std::thread::scope(|s| {
+            let attempts: Vec<_> = (0..8)
+                .map(|i| {
+                    let project = &project;
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        barrier.wait();
+                        if i % 2 == 0 {
+                            mark_in_general(project, 3, "Yes", Some(evidence), by, mcp()).is_ok()
+                        } else {
+                            answer(project, &pick_by(3, "No", "human:me")).is_ok()
+                        }
+                    })
+                })
+                .collect();
+            attempts
+                .into_iter()
+                .map(|a| usize::from(a.join().unwrap()))
+                .sum()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(status(&project).queue.len(), before_queue + 1);
+        assert!(list(&project, false).is_empty());
     }
 }

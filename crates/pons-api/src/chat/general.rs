@@ -508,6 +508,13 @@ pub fn is_watched(name_or_path: &str) -> bool {
         .any(|w| w.repos.iter().any(|r| r.path == repo.path))
 }
 
+/// The general chat's workspace and current session, if a watch includes
+/// the repo at `root` (failure alerts, #244).
+pub(crate) fn watching_session(root: &str) -> Option<(PathBuf, u64)> {
+    let (general, state) = state()?;
+    (!watching(&state, root).is_empty()).then(|| (general, state.session_number()))
+}
+
 /// The watches that include the repo at `root` (or a reference).
 fn watching(state: &super::ChatState, root: &str) -> Vec<Watch> {
     let root = key(root);
@@ -786,6 +793,11 @@ pub struct RepoOverview {
     pub running_agents: Vec<agents::AgentRun>,
     /// A message from the general chat its chat hasn't answered yet.
     pub awaiting_reply: Option<u64>,
+    /// Secret requests (L120) waiting for the owner in any of its chats,
+    /// its lane agents' too (`chat` has only the main chat's): names and
+    /// reasons, never values. The owner fills them in from the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_secret_requests: Vec<super::secrets::SecretRequest>,
 }
 
 /// `pons general status`: every registered repo's chat and agents, and the
@@ -856,6 +868,7 @@ pub fn overview(root: &Path) -> Result<Overview, String> {
     require_general(root)?;
     let state = read_state(&chat_dir(root), root);
     let running = agents::running_runs();
+    let secrets = super::secrets::open_all();
     let repos = repos()
         .into_iter()
         .map(|(r, path, _)| {
@@ -871,6 +884,11 @@ pub fn overview(root: &Path) -> Result<Overview, String> {
                     .cloned()
                     .collect(),
                 awaiting_reply: state.awaiting.get(&key).copied(),
+                open_secret_requests: secrets
+                    .iter()
+                    .filter(|s| s.is_for(&path))
+                    .cloned()
+                    .collect(),
                 path: key,
             }
         })
@@ -1091,8 +1109,12 @@ pub fn deliver(events: &[WatchEvent]) -> Result<Option<(PathBuf, ChatSent)>, Str
     let Some((root, state)) = state() else {
         return Ok(None);
     };
+    let settings = super::events::settings(&root);
     let events: Vec<&WatchEvent> = events
         .iter()
+        .filter(|e| {
+            e.kind != super::failures::KIND || (settings.enabled && settings.failures.enabled)
+        })
         .filter(|e| e.session == state.session_number())
         .filter(|e| e.kind == "chat_reply" || !watching(&state, &e.repo).is_empty())
         .collect();

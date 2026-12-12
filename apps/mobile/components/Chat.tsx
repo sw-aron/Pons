@@ -171,7 +171,9 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
       case "approval_request": {
         const live = pending.find((p) => p.id === e.id);
         const answer = answers.get(e.id);
-        const approval: ChatApproval = live ?? {
+        // Transcript answers can arrive before the next status refresh.
+        // An old pending snapshot must not keep a settled card actionable.
+        const approval: ChatApproval = live && !answer ? live : {
           id: e.id,
           category: e.category,
           tool: e.tool,

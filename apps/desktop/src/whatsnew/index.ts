@@ -22,6 +22,28 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.20",
+    date: "2026-12-11",
+    items: [
+      {
+        title: "Connectors: sign in to MCP servers without Terminal",
+        text: "Shared assets › Connectors lists the MCP servers your Claude Code and Codex use, shows which need signing in, and signs you in, out or removes them with a click. You can also add one by URL. Pons runs the CLIs' own sign-in, so tokens stay where they keep them and Pons never sees one. When an agent needs a server signed in, you get a card, not a message.",
+      },
+      {
+        title: "Secret requests show in General",
+        text: "When a project's chat or agent asks for a key or token, the card now also waits above General's message box, and filling it there clears it everywhere. Private keys keep their line breaks, and long ones like RSA-4096 keys now fit in the keychain.",
+      },
+      {
+        title: "Decisions stay in step everywhere",
+        text: "Answer or dismiss a decision on its card, in General, on the Decisions page or on your phone, and every other place updates within moments. Answering a project's decision in General's chat now closes the right one.",
+      },
+      {
+        title: "See and stop what a chat is running",
+        text: "Long shell commands no longer block a chat: they move to the background, show as Running rows with their time, and each can be stopped on its own. If a command fails mid-turn, the chat watching it hears about it right away.",
+      },
+    ],
+  },
+  {
     version: "0.2.19",
     date: "2026-12-10",
     items: [

@@ -1272,6 +1272,8 @@ export interface ProjectWaiting {
   repo: string;
   name: string;
   approvals: ChatApproval[];
+  /** Its chats' open secret requests (L120): the main chat's and its lane agents' (General: its own). Never a value. */
+  secret_requests?: SecretRequest[];
   /** The time (unix milliseconds) on the computer it's on, by which they expire (hostClock.ts). */
   host_now?: number;
   /** Why they couldn't be read. */
@@ -1287,8 +1289,14 @@ export interface ChatBackgroundTask {
   description: string;
   /** Claude Code's task type: `local_bash`, `local_agent`, ... */
   task_type: string;
+  /** The shell command, when Pons saw the call that started it. */
+  command?: string;
   /** Unix milliseconds. */
   started_at: number;
+  /** The tool call that started it (L136 part 2b): matches the transcript's `tool_call`. */
+  tool_use_id?: string;
+  /** The owner asked to stop it and it hasn't ended yet. */
+  stopping?: boolean;
 }
 /** The general chat's reserved id (L112): a main chat not tied to a repo,
  * working in ~/.pons/general. Sent wherever a repo path goes. */
@@ -1324,6 +1332,23 @@ export interface Decision {
   /** Unix milliseconds. */
   created_at: number;
   closed_at?: number;
+  /** The chat's `decisions_rev` when this one last changed: an answer's or
+   * dismissal's reply says which reads already include it (decision-sync). */
+  rev?: number;
+  /** Who answered, dismissed or withdrew it, and from which client (L138). */
+  closed_by?: string;
+  /** Answered in the general chat (decision-sync): the person's message there. */
+  answered_in?: { chat: string; message: number; from: string };
+  closed_via?: {
+    client: "desktop" | "phone" | "cli" | "mcp" | "remote" | "peer" | "local";
+    /** ponsd worked `client` out itself (a remote token), not the client's word. */
+    checked?: boolean;
+    said?: string;
+    device?: string;
+    token?: string;
+    pid?: number;
+    program?: string;
+  };
 }
 
 /** An agent's request for a secret (L120) and, once saved, the secret's record. Never a value.
@@ -1363,17 +1388,103 @@ export interface SecretFillInput {
   lasts?: "once" | "hour" | "day" | "until_deleted";
 }
 
+/** A CLI the owner's MCP servers belong to (L143). */
+export type ConnectorClient = "claude" | "codex";
+
+/** An MCP server Claude Code or Codex has (L143), with its status. Never a token, header, env value or argument. */
+export interface Connector {
+  name: string;
+  client: ConnectorClient;
+  /** `user`, `local` (one project), `project` (a repo's .mcp.json) or `other` (a claude.ai connector, a plugin's). */
+  scope: string;
+  project?: string | null;
+  transport: string;
+  /** Without credentials, query or fragment. */
+  url?: string | null;
+  command?: string | null;
+  enabled: boolean;
+  status: "connected" | "needs_sign_in" | "error" | "disabled" | "unknown";
+  status_text: string;
+  checked_at?: number | null;
+  can_sign_in: boolean;
+  can_remove: boolean;
+}
+
+/** A sign-in ponsd runs with the CLI's own `mcp login`. Fixed words only: nothing the CLI printed. */
+export interface ConnectorSignIn {
+  id: number;
+  client: ConnectorClient;
+  name: string;
+  scope: string;
+  project?: string | null;
+  state: "running" | "signed_in" | "failed" | "cancelled" | "timed_out";
+  started_at: number;
+  finished_at?: number | null;
+  error?: string | null;
+  request?: number | null;
+  by: string;
+}
+
+export interface ConnectorList {
+  connectors: Connector[];
+  clients: { client: ConnectorClient; label: string; installed: boolean }[];
+  checked_at?: number | null;
+  sign_ins: ConnectorSignIn[];
+  errors?: string[];
+}
+
+export interface ConnectorChanged {
+  name: string;
+  results: { client: ConnectorClient; ok: boolean; error?: string | null }[];
+  list: ConnectorList;
+}
+
+/** Which server a request or card means: a CLI's, in a scope (and project, for local and project scope). */
+export interface ConnectorServerRef {
+  client: ConnectorClient;
+  scope: string;
+  project?: string | null;
+}
+
+/** A server to act on: its CLI, and its scope and project when known (ponsd refuses a name that means more than one). */
+export type ConnectorTarget = { client: ConnectorClient; scope?: string | null; project?: string | null };
+
+/** An agent's request that the owner sign in to an MCP server (L143): a card in the chat. */
+export interface ConnectorRequest {
+  id: number;
+  name: string;
+  clients: ConnectorClient[];
+  /** The server each client means (older requests have none). */
+  servers?: ConnectorServerRef[];
+  reason: string;
+  repo: string;
+  lane?: string | null;
+  status: "open" | "signed_in" | "declined" | "expired";
+  asked_by: string;
+  created_at: number;
+  expires_at: number;
+  closed_at?: number | null;
+  closed_by?: string | null;
+  attempts?: { client: ConnectorClient; state: ConnectorSignIn["state"]; error?: string | null; at: number }[];
+}
+
 export interface ChatStatus {
   /** The repo root, or the general chat's workspace. */
   repo: string;
   /** Secrets the chat (or the lane's agent) asked for (L120): open, saved and the latest closed. */
   secret_requests?: SecretRequest[];
+  /** MCP servers the chat (or the lane's agent) asked the owner to sign in to (L143). */
+  connector_requests?: ConnectorRequest[];
   /** The general chat (L112), not a repo's. */
   general?: boolean;
   /** The general chat's watches (L112): projects whose events it gets. */
   watches?: GeneralWatch[];
   /** Decisions waiting for the owner (L116), oldest first. */
   decisions?: Decision[];
+  /** Goes up with every change to the chat's decisions (decision-sync): show
+   * decisions only from a status at least as new as the one shown. Absent from
+   * hosts older than it. */
+  decisions_rev?: number;
   running: boolean;
   turn: number | null;
   /** Unix milliseconds. */
@@ -1394,6 +1505,8 @@ export interface ChatStatus {
   live?: boolean;
   /** The live process's running background tasks (#163). */
   background_tasks?: ChatBackgroundTask[];
+  /** What the running turn runs in the foreground (L136 part 2b), each with its call's `tool_use_id`. */
+  foreground_tasks?: ChatBackgroundTask[];
   /** Approvals waiting for a person. */
   approvals?: ChatApproval[];
   /** As ProjectWaiting's. */
@@ -1606,6 +1719,8 @@ export type ChatEntry = ChatEntryBase & (
   }
   /** An agent asks the owner for a secret (L120): a card; its state is in `status.secret_requests`. */
   | { kind: "secret_request"; id: number; name: string; reason: string; scope: "chat" | "lane" | "project"; asked_by: string }
+  /** An agent asks the owner to sign in to an MCP server (L143): a card; its state is in `status.connector_requests`. */
+  | { kind: "connector_sign_in"; id: number; name: string; clients: ConnectorClient[]; servers?: ConnectorServerRef[]; reason: string; asked_by: string }
 );
 export interface ChatLog {
   entries: ChatEntry[];
@@ -1969,6 +2084,28 @@ export const api = {
   /** Human-only: call only from a click, after a confirmation. */
   secretGrant: (name: string, to: string) => call<SecretInfo>("secret_grant", { name, to, confirm_human: true }),
   secretRevoke: (name: string, from: string) => call<SecretInfo>("secret_revoke", { name, from }),
+  /** Connectors (L143): the MCP servers Claude Code and Codex use. `refresh` checks them now (a few seconds). */
+  connectors: (refresh = false) => call<ConnectorList>("connector_list", { refresh }),
+  connectorAdd: (name: string, url: string, clients: ConnectorClient[]) =>
+    call<ConnectorChanged>("connector_add", { name, url, clients }),
+  /** `scope` and `project` say which server when a CLI has the name in more than one. */
+  connectorRemove: (name: string, client: ConnectorClient | null, scope: string | null, project: string | null) =>
+    call<ConnectorChanged>("connector_remove", { name, client, scope, project }),
+  /** Human-only: call only from a click. ponsd runs the CLI's own sign-in, which opens the browser. `server` names the row's scope and project. */
+  connectorSignIn: (name: string, server: ConnectorTarget, request: number | null = null) =>
+    call<ConnectorSignIn>("connector_sign_in", {
+      name, client: server.client, scope: server.scope ?? null, project: server.project ?? null, request, confirmHuman: true,
+    }),
+  /** Human-only: call only from a click. */
+  connectorSignInCancel: (name: string, server: ConnectorServerRef) =>
+    call<ConnectorSignIn>("connector_sign_in_cancel", {
+      name, client: server.client, scope: server.scope, project: server.project ?? null, confirmHuman: true,
+    }),
+  /** Human-only: call only from a click, after a confirmation. */
+  connectorSignOut: (name: string, server: ConnectorServerRef) =>
+    call<ConnectorChanged>("connector_sign_out", {
+      name, client: server.client, scope: server.scope, project: server.project ?? null, confirmHuman: true,
+    }),
   /** MCP connections (L127). `repo` decides `in_scope`. */
   mcpConnections: (repo: string | null = null) => call<McpConnection[]>("mcp_connection_list", { repo }),
   mcpConnectionAdd: (name: string, url: string, auth: string) => call<McpConnection>("mcp_connection_add", { name, url, auth }),
@@ -2082,11 +2219,14 @@ export const api = {
     }),
 
   // The repo's main chat. Each is also an MCP tool (pons_chat_*).
-  chatLog: (repo: string, opts: { since?: number; limit?: number; waitMs?: number } = {}) =>
+  /** `decisionsRev`: the decisions' revision shown, so a wait returns as soon
+   * as they change, even between two polls (decision-sync). */
+  chatLog: (repo: string, opts: { since?: number; limit?: number; waitMs?: number; decisionsRev?: number } = {}) =>
     request<ChatLog>(repo, "chat_log", {
       ...(opts.since !== undefined ? { since: opts.since } : {}),
       ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
       ...(opts.waitMs !== undefined ? { wait_ms: opts.waitMs } : {}),
+      ...(opts.decisionsRev !== undefined ? { decisions_rev: opts.decisionsRev } : {}),
     }),
   /** Opens the chat's session (creating it if needed) without starting the agent (#128). */
   chatOpen: async (repo: string, opts: { limit?: number } = {}): Promise<ChatOpened> => {
@@ -2142,6 +2282,8 @@ export const api = {
     request<SecretAnswered>(repo, "chat_secret_fill", { ...fill }),
   chatSecretDecline: (repo: string, id: number) => request<SecretAnswered>(repo, "chat_secret_decline", { id }),
   chatSecretDelete: (repo: string, id: number) => request<SecretAnswered>(repo, "chat_secret_delete", { id }),
+  /** Dismiss a connector sign-in card (L143). Only on the owner's own computer. */
+  chatConnectorDecline: (repo: string, id: number) => request<ConnectorRequest>(repo, "chat_connector_decline", { id }),
   chatApprovals: (repo: string, all = false) =>
     request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
   /** What waits for the owner in every project (L119), here or on another machine. Read only. */
@@ -2159,6 +2301,10 @@ export const api = {
     request<ShellCommand>(repo, "chat_run_stop", { id, ...(lane ? { lane } : {}) }),
   chatRunOutput: (repo: string, id: number, lane: string | null = null) =>
     request<ShellOutput>(repo, "chat_run_output", { id, ...(lane ? { lane } : {}) }),
+  /** Stop one of the chat's background commands (L136 part 2b) by task id (or its call's id): Claude Code is asked
+   * to stop it, and it shows `stopping` until it ends. The turn keeps going. Only on the person's click. */
+  chatTaskStop: (repo: string, id: string) =>
+    request<{ task: ChatBackgroundTask; already: boolean }>(repo, "chat_task_stop", { id }),
   /** Open the person's terminal app in `dir` with `command` typed and run (desktop only). */
   openInTerminal: (repo: string, dir: string, command: string, app: TerminalApp) =>
     callHere<void>(repo, "open_in_terminal", { dir, command, app }),

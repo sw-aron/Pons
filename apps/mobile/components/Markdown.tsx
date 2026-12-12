@@ -64,6 +64,23 @@ export function commandOf(text: string): string {
   return lines.join("\n").trim();
 }
 
+// Blocks that ask for a password get no Run here (L135/#246): it has no
+// terminal to read one from. Same rule as apps/desktop/src/passwordRules.ts.
+const PASSWORD_COMMANDS = new Set(["sudo", "su", "doas", "passwd"]);
+const PREFIXES = new Set(["exec", "time", "command", "nohup", "env", "then", "do", "else", "!"]);
+
+/** Whether any command in `command` needs a password. */
+export function needsPassword(command: string): boolean {
+  for (const part of command.split(/\n|&&|\|\||[;|&(){}`]|\$\(/)) {
+    const words = part.trim().split(/\s+/).filter(Boolean);
+    let i = 0;
+    while (i < words.length && (/^\w+=/.test(words[i]) || PREFIXES.has(words[i]))) i++;
+    const word = words[i];
+    if (word && PASSWORD_COMMANDS.has(word.replace(/^.*\//, ""))) return true;
+  }
+  return false;
+}
+
 async function copy(text: string): Promise<boolean> {
   try {
     // expo-clipboard is native: builds made before #147 don't have it, so
@@ -87,6 +104,7 @@ function CodeBlock({ lang, code, actions }: { lang: string; code: string; action
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const shell = isShellBlock(lang, code);
+  const runnable = shell && !needsPassword(commandOf(code));
   const flash = (text: string) => {
     setNote(text);
     setTimeout(() => setNote(null), 2000);
@@ -115,7 +133,7 @@ function CodeBlock({ lang, code, actions }: { lang: string; code: string; action
         <Pressable accessibilityRole="button" hitSlop={6} onPress={() => void copy(shell ? commandOf(code) : code).then((ok) => ok && flash("Copied"))}>
           <Text style={[s.codeAction, { color: t.accText }]}>Copy</Text>
         </Pressable>
-        {shell && actions?.run && (
+        {runnable && actions?.run && (
           <Pressable accessibilityRole="button" hitSlop={6} disabled={busy} onPress={() => void run()} style={{ opacity: busy ? 0.45 : 1 }}>
             <Text style={[s.codeAction, { color: t.accText }]}>Run here</Text>
           </Pressable>

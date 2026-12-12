@@ -3,8 +3,8 @@
 //! remote request that records who acts is tried with a peer General's
 //! identity: what General may do is recorded as General's, and what only a
 //! person does (approve, answer an approval or a decision, run a `!`
-//! command, change the approval mode, queue an exit, unsend another's
-//! message) is refused with nothing changed. The owner's own controls still
+//! command, stop one of the chat's commands, change the approval mode,
+//! queue an exit, unsend another's message) is refused with nothing changed. The owner's own controls still
 //! go from the desktop app on the machine (its socket), from a phone's token
 //! and from another of their machines. Two `ponsd` on a made-up tailnet;
 //! agents are fakes.
@@ -35,7 +35,7 @@ const PEER_GENERAL: &str = "agent:general-chat@opus";
 
 /// Every remote request that records who acts (`/v1/rpc` methods, then
 /// `/v1/op` names), each tried below with [`PEER_GENERAL`].
-const TRIED: [&str; 25] = [
+const TRIED: [&str; 31] = [
     "lane_new",
     "approve",
     "note",
@@ -47,6 +47,7 @@ const TRIED: [&str; 25] = [
     "chat_approval_request",
     "exit_queue",
     "chat_run",
+    "chat_task_stop",
     "chat_mode",
     "chat_decision_add",
     "chat_decision_withdraw",
@@ -57,6 +58,11 @@ const TRIED: [&str; 25] = [
     "chat_secret_fill",
     "chat_secret_decline",
     "chat_secret_delete",
+    "connector_sign_in",
+    "connector_sign_in_cancel",
+    "connector_sign_out",
+    "chat_connector_ask",
+    "chat_connector_decline",
     "general_watch",
     "general_send",
     "op:task_new",
@@ -359,6 +365,15 @@ async fn a_peers_general_is_never_the_owner() {
         json!({"text": "the owner's first message"}),
     )
     .await;
+    // A command running in the background of the chat (the fake's BGTASK),
+    // for `chat_task_stop` to leave alone.
+    ok(
+        &mini,
+        &project,
+        "chat_send",
+        json!({"text": "start BGTASK"}),
+    )
+    .await;
     let lane = ok(
         &mini,
         &project,
@@ -417,6 +432,20 @@ async fn a_peers_general_is_never_the_owner() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let bgtask_runs = |status: &Value| {
+        status["background_tasks"].as_array().is_some_and(|t| {
+            t.iter()
+                .any(|t| t["id"] == "bgtask1" && t["stopping"] != true)
+        })
+    };
+    let status = ok(&mini, &project, "chat_status", Value::Null).await;
+    assert!(bgtask_runs(&status), "{status}");
+    let bgtask_pid: u32 = std::fs::read_to_string(mini.dir.join("fake-out").join("bgtask.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pons_platform::process::pid_alive(bgtask_pid));
     let before = chat_state(&mini, &project).await;
     let approval_before = approval_of(&mini, &project, "work").await;
     assert!(approval_before.is_null(), "{approval_before}");
@@ -488,6 +517,59 @@ async fn a_peers_general_is_never_the_owner() {
             "only the owner",
         );
     }
+    // Connectors (L143): the owner's Claude Code and Codex on the host. No
+    // sign-in, cancel, sign-out or sign-in card over remote access, whoever
+    // asks.
+    refused(
+        "connector_sign_in",
+        peer(
+            &project,
+            "connector_sign_in",
+            json!({"name": "linear", "client": "claude", "by": PEER_GENERAL}),
+        )
+        .await,
+        "not over remote access",
+    );
+    refused(
+        "connector_sign_in_cancel",
+        peer(
+            &project,
+            "connector_sign_in_cancel",
+            json!({"name": "linear", "client": "claude", "by": PEER_GENERAL}),
+        )
+        .await,
+        "not over remote access",
+    );
+    refused(
+        "connector_sign_out",
+        peer(
+            &project,
+            "connector_sign_out",
+            json!({"name": "linear", "client": "claude", "by": PEER_GENERAL}),
+        )
+        .await,
+        "not over remote access",
+    );
+    refused(
+        "chat_connector_ask",
+        peer(
+            &project,
+            "chat_connector_ask",
+            json!({"name": "linear", "reason": "x", "by": PEER_GENERAL}),
+        )
+        .await,
+        "not over remote access",
+    );
+    refused(
+        "chat_connector_decline",
+        peer(
+            &project,
+            "chat_connector_decline",
+            json!({"id": 1, "by": PEER_GENERAL}),
+        )
+        .await,
+        "not over remote access",
+    );
     let marker = base.join("ran-by-general");
     refused(
         "chat_run",
@@ -498,6 +580,16 @@ async fn a_peers_general_is_never_the_owner() {
         )
         .await,
         "only a person runs ! commands",
+    );
+    refused(
+        "chat_task_stop",
+        peer(
+            &project,
+            "chat_task_stop",
+            json!({"id": "bgtask1", "by": PEER_GENERAL}),
+        )
+        .await,
+        "only a person stops the chat's commands",
     );
     refused(
         "chat_mode",
@@ -573,6 +665,13 @@ async fn a_peers_general_is_never_the_owner() {
     assert_eq!(chat_state(&mini, &project).await, before);
     assert!(approval_of(&mini, &project, "work").await.is_null());
     assert!(!marker.exists(), "General's ! command ran");
+    // The command General tried to stop runs on, with no stop pending.
+    let status = ok(&mini, &project, "chat_status", Value::Null).await;
+    assert!(bgtask_runs(&status), "{status}");
+    assert!(
+        pons_platform::process::pid_alive(bgtask_pid),
+        "General stopped the chat's command"
+    );
     let log = ok(&mini, &project, "chat_log", json!({"limit": 1000})).await;
     assert!(!log.to_string().contains("unwatched"), "{log}");
 

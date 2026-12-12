@@ -247,6 +247,27 @@ pub struct ChatEventsArgs {
     pub enable: Option<Vec<String>>,
     /// Kinds to switch off (same names, or all).
     pub disable: Option<Vec<String>>,
+    /// Failure alerts' switch: a command failing inside a watched chat's running turn (the general chat's watched
+    /// projects, this chat's agents) sends an event right away.
+    pub failures: Option<bool>,
+    /// At most one failure alert to this chat per this many seconds, whichever chat it watches failed (default 300);
+    /// risky commands always alert.
+    pub failure_every_secs: Option<u64>,
+    /// Risky command patterns to add: words in order, a trailing * for a prefix (e.g. "deploy*", "terraform apply").
+    pub risky_add: Option<Vec<String>>,
+    /// Risky command patterns to take out.
+    pub risky_remove: Option<Vec<String>>,
+    /// Path inside the repo or one of its lanes, or "@general" for the general chat. Defaults to the directory the
+    /// server started in.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChatTaskStopArgs {
+    /// The task's id (pons_chat_status background_tasks), or the tool_use id of the call that started it.
+    pub id: String,
+    /// Who is stopping it: kind:name, a person. Defaults to $PONS_ACTOR, else the local user.
+    pub actor: Option<String>,
     /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
     pub repo: Option<String>,
 }
@@ -317,8 +338,10 @@ pub struct DecisionMarkArgs {
     /// What the person answered: the option's label, or their own words.
     pub answer: String,
     /// The person's message that answers it (its seq in pons_chat_log). Defaults to their latest one.
+    /// In the general chat, for a project's decision: the message in the general chat.
     pub message: Option<u64>,
-    /// Path inside the repo, or "@general". Inside a Pons chat it's always that chat.
+    /// Path inside the repo, or "@general". Inside a Pons chat it's always that chat, except that the
+    /// general chat names a project here to mark that project's decision, answered in the general chat.
     pub repo: Option<String>,
 }
 
@@ -330,7 +353,7 @@ pub struct DecisionAnswerArgs {
     pub option: Option<String>,
     /// Or the person's own words.
     pub text: Option<String>,
-    /// Who answers: human:<name>. Defaults to $PONS_ACTOR, else the local user.
+    /// Who answers: human:<name>. Required unless $PONS_ACTOR names a person; never assumed.
     pub actor: Option<String>,
     /// Path inside the repo, or "@general".
     pub repo: Option<String>,
@@ -340,7 +363,7 @@ pub struct DecisionAnswerArgs {
 pub struct DecisionDismissArgs {
     /// The decision's id.
     pub id: u64,
-    /// Who dismisses it: human:<name>. Defaults to $PONS_ACTOR, else the local user.
+    /// Who dismisses it: human:<name>. Required unless $PONS_ACTOR names a person; never assumed.
     pub actor: Option<String>,
     /// Path inside the repo, or "@general".
     pub repo: Option<String>,
@@ -1100,6 +1123,50 @@ pub struct McpConnectionAddArgs {
     pub auth: String,
     /// Only "http" (Streamable HTTP) for now.
     pub transport: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConnectorsArgs {
+    /// Check every server's status now with the CLIs' own `mcp list` (a few seconds). Default:
+    /// the status last checked.
+    pub refresh: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConnectorAddArgs {
+    /// The server's name: letters, digits, '_' and '-'.
+    pub name: String,
+    /// The server's https:// address (Streamable HTTP).
+    pub url: String,
+    /// "claude" and/or "codex" (default: every installed one).
+    pub clients: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConnectorRemoveArgs {
+    pub name: String,
+    /// "claude" or "codex" (default: every CLI that has it in user or local scope).
+    pub client: Option<String>,
+    /// "user" or "local", when a CLI has the name in more than one (pons_connectors lists each).
+    pub scope: Option<String>,
+    /// For a Claude Code server of one project (local scope): that project's path.
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConnectorSigninArgs {
+    /// The server's name, as pons_connectors lists it.
+    pub name: String,
+    /// Why you need it, in one line: the owner reads it on the card.
+    pub reason: String,
+    /// "claude" and/or "codex" (default: every CLI that has the server).
+    pub clients: Option<Vec<String>>,
+    /// Ask in this lane's agent chat (default: the chat or lane this run is in).
+    pub lane: Option<String>,
+    /// Path inside the repo or one of its lanes. Defaults to the directory the server started in.
+    pub repo: Option<String>,
+    /// Who asks; a run is always itself.
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3175,6 +3242,80 @@ This is the way to use a secret; no tool returns a value."
     }
 
     #[tool(
+        description = "Read-only: the MCP servers the owner's Claude Code and Codex use (their own configs: \
+~/.claude.json, a repo's .mcp.json, ~/.codex/config.toml): name, client (claude or codex), scope (user, local, project, or \
+other for claude.ai connectors), transport, url (no credentials or query), and status (connected, needs_sign_in, error, \
+disabled, unknown = not checked). refresh=true checks them now with the CLIs' `mcp list`. Also sign_ins ponsd is running. \
+Never returns tokens, headers or env values. To get a server signed in, ask the owner with pons_connector_signin."
+    )]
+    async fn pons_connectors(
+        &self,
+        Parameters(args): Parameters<ConnectorsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(pons_api::connectors::list(args.refresh.unwrap_or(false)).await)
+    }
+
+    #[tool(
+        description = "Add an HTTP MCP server by URL to the owner's Claude Code and/or Codex user config (`claude mcp add \
+--transport http -s user`, `codex mcp add --url`). It changes the owner's settings: a chat or agent asks the owner first. \
+Codex may open the browser and sign in immediately during Add (30-second limit). If sign-in is still needed, ask the \
+owner with pons_connector_signin afterwards."
+    )]
+    async fn pons_connector_add(
+        &self,
+        Parameters(args): Parameters<ConnectorAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            pons_api::connectors::add(&args.name, &args.url, args.clients.unwrap_or_default())
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Remove an MCP server from the owner's Claude Code and/or Codex config (user or local scope). It \
+changes the owner's settings: a chat or agent asks the owner first."
+    )]
+    async fn pons_connector_remove(
+        &self,
+        Parameters(args): Parameters<ConnectorRemoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            pons_api::connectors::remove(&args.name, args.client, args.scope, args.project).await,
+        )
+    }
+
+    #[tool(
+        description = "Ask the owner to sign in to an MCP server Claude Code or Codex has (one pons_connectors lists as \
+needs_sign_in): a card shows in your chat, in the app, with a Sign in button. Nothing opens until the owner clicks it; the \
+CLI then signs in in their browser and keeps the tokens itself, and you never see a URL, code or token. Don't ask the owner \
+to run `claude` or /mcp themselves, or to paste anything in the chat. You get a message when the sign-in finishes or they \
+dismiss the card (nothing waits)."
+    )]
+    async fn pons_connector_signin(
+        &self,
+        Parameters(args): Parameters<ConnectorSigninArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let cwd = self.repo(args.repo);
+        let (root, lane) = match pons_api::chat::secrets::ask_target(&cwd, args.lane) {
+            Ok(target) => target,
+            Err(e) => return Self::reply::<()>(Err(e)),
+        };
+        let by = pons_api::chat::approvals::run_actor().or(args.actor);
+        let asked = dispatch(
+            &root,
+            Request::ChatConnectorAsk {
+                name: args.name,
+                clients: args.clients.unwrap_or_default(),
+                reason: args.reason,
+                lane,
+                by,
+            },
+        )
+        .await;
+        Self::reply(asked)
+    }
+
+    #[tool(
         description = "Ask the owner for a secret you need (an API key, a token, a password): a card shows in your chat, \
 in the app and on the phone, with a masked field only the owner can fill in. The value goes into the keychain, never into \
 the chat, its history or your context. Don't ask the owner to paste or type a secret in the chat; ask with this. You get a \
@@ -3903,6 +4044,7 @@ repo through Pons); every pons_chat_* tool takes it."
             since: args.since,
             limit: args.limit,
             wait_ms: args.wait_ms,
+            decisions_rev: None,
         };
         if let Some(elsewhere) = self.read_elsewhere(&args.repo, &request).await {
             return elsewhere;
@@ -3927,9 +4069,10 @@ opens the general chat (status.general is true)."
     #[tool(
         description = "Whether the main chat is running a turn, what's queued, its session (number, Claude Code session, lanes it \
 created, whether it's ending), context use (context_tokens of context_limit) and cost_usd, the estimated API-equivalent cost so \
-far (not a charge on a subscription), and background_tasks: the live process's running background tasks (e.g. a dev server it \
-started; they stop when the process idles out or closes). The general chat may pass a project on another computer by its \
-reference from pons_general_status."
+far (not a charge on a subscription), background_tasks: the live process's running background tasks (e.g. a dev server it \
+started; they stop when the process idles out or closes), and foreground_tasks: what the running turn runs in the foreground \
+(each with its tool_use_id). The general chat may pass a project on another computer by its reference from \
+pons_general_status."
     )]
     async fn pons_chat_status(
         &self,
@@ -3959,6 +4102,25 @@ reference from pons_general_status."
             },
         )
         .await
+    }
+
+    #[tool(
+        description = "Stop ONE of the chat's background commands by its task id from pons_chat_status background_tasks \
+(or the tool_use id of its call), without stopping the turn: Claude Code is asked to stop it, and the task shows stopping \
+until it ends. The transcript notes who stopped it and the chat is told not to rerun it. Only for apps acting for a human; \
+refused for the main chat and agents."
+    )]
+    async fn pons_chat_task_stop(
+        &self,
+        Parameters(args): Parameters<ChatTaskStopArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        // The server's own identity wins (an agent harness sets it).
+        let by = std::env::var("PONS_ACTOR")
+            .ok()
+            .filter(|a| !a.trim().is_empty())
+            .or(args.actor);
+        self.run(args.repo, Request::ChatTaskStop { id: args.id, by })
+            .await
     }
 
     #[tool(
@@ -4037,7 +4199,10 @@ width/height; images also come as an image block (and `data` is left out of the 
     #[tool(
         description = "Which Pons events wake the repo's main chat (each starts a turn, batched): agent finished, checks \
 failed, lane ready, approval needed, landed, queue failed. With no arguments, the settings; `on` is the master switch, \
-`enable`/`disable` switch kinds. Events the chat caused itself never wake it."
+`enable`/`disable` switch kinds. Events the chat caused itself never wake it. Also the failure alerts this chat gets as a \
+watcher (a command failing mid-turn in a watched project's chat, for repo \"@general\", or in one of this repo's agents): \
+`failures` is their switch, `failure_every_secs` the rate limit (one budget for all the chats it watches), `risky_add`/`risky_remove` the patterns \
+whose failures always alert."
     )]
     async fn pons_chat_events(
         &self,
@@ -4045,7 +4210,15 @@ failed, lane ready, approval needed, landed, queue failed. With no arguments, th
     ) -> Result<CallToolResult, McpError> {
         let enable = args.enable.unwrap_or_default();
         let disable = args.disable.unwrap_or_default();
-        let change = args.on.is_some() || !enable.is_empty() || !disable.is_empty();
+        let risky_add = args.risky_add.unwrap_or_default();
+        let risky_remove = args.risky_remove.unwrap_or_default();
+        let change = args.on.is_some()
+            || !enable.is_empty()
+            || !disable.is_empty()
+            || args.failures.is_some()
+            || args.failure_every_secs.is_some()
+            || !risky_add.is_empty()
+            || !risky_remove.is_empty();
         if change && let Some(refused) = Self::refuse_in_chat("changing pons_chat_events") {
             return Ok(refused);
         }
@@ -4055,6 +4228,10 @@ failed, lane ready, approval needed, landed, queue failed. With no arguments, th
                 on: args.on,
                 enable,
                 disable,
+                failures: args.failures,
+                failure_every_secs: args.failure_every_secs,
+                risky_add,
+                risky_remove,
             },
         )
         .await
@@ -4133,6 +4310,11 @@ open lanes with owners and handoff notes, running agents, the landing queue, ope
             )])),
             None => Ok(repo),
         }
+    }
+
+    /// Which client closes a decision (L138): this MCP server.
+    fn via() -> Option<pons_api::via::Via> {
+        Some(pons_api::via::Via::said(pons_api::via::ClientKind::Mcp))
     }
 
     /// Who this server acts as, if its environment says.
@@ -4224,6 +4406,7 @@ instead, use pons_decision_mark."
                 ids: args.ids,
                 reason: args.reason,
                 by: Self::env_actor(),
+                via: Self::via(),
             },
         )
         .await
@@ -4231,15 +4414,25 @@ instead, use pons_decision_mark."
 
     #[tool(
         description = "Record that the owner answered a decision in the chat (L116), e.g. \"A for the first\". Only what they \
-actually said: it needs a message from a person sent after the decision was recorded. Sends nothing."
+actually said: it needs a message from a person sent after the decision was recorded. Sends nothing. In the general chat, \
+repo=<project> marks that project's decision (from pons_general_status) that the owner answered in the general chat: it \
+closes there and the project's chat is told the answer."
     )]
     async fn pons_decision_mark(
         &self,
         Parameters(args): Parameters<DecisionMarkArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let repo = match Self::decision_chat("pons_decision_mark", args.repo) {
-            Ok(repo) => repo,
+        let in_general = match Self::project_from_general(args.repo.as_deref()) {
+            Ok(project) => project,
             Err(refused) => return Ok(refused),
+        };
+        let from_general = in_general.is_some();
+        let repo = match in_general {
+            Some(project) => Some(project),
+            None => match Self::decision_chat("pons_decision_mark", args.repo) {
+                Ok(repo) => repo,
+                Err(refused) => return Ok(refused),
+            },
         };
         self.run(
             repo,
@@ -4248,9 +4441,39 @@ actually said: it needs a message from a person sent after the decision was reco
                 answer: args.answer,
                 message: args.message,
                 by: Self::env_actor(),
+                via: Self::via(),
+                in_general: from_general,
             },
         )
         .await
+    }
+
+    /// The project whose decision the general chat marks (decision-sync):
+    /// Some when this server is the general chat's and `repo` names a
+    /// project on this computer. A project on another computer is refused:
+    /// what the owner said in General is on this one.
+    fn project_from_general(repo: Option<&str>) -> Result<Option<String>, CallToolResult> {
+        use pons_api::chat::approvals::RunContext;
+        use pons_api::chat::general;
+        let Some(Some(RunContext::Chat { root })) =
+            repo.map(|_| RunContext::from_env(Path::new(".")))
+        else {
+            return Ok(None);
+        };
+        let repo = repo.unwrap_or_default().trim();
+        if !general::is_general(&root)
+            || repo.is_empty()
+            || general::resolve(Path::new(repo)).is_some()
+        {
+            return Ok(None);
+        }
+        if elsewhere::is_reference(repo) {
+            return Err(CallToolResult::error(vec![ContentBlock::text(
+                "pons_decision_mark marks a project's decision from the general chat only for projects on this computer; \
+for one on another computer, tell its chat with pons_general_send",
+            )]));
+        }
+        Ok(Some(repo.to_owned()))
     }
 
     #[tool(
@@ -4269,7 +4492,9 @@ answer are sent to the chat as that person's message. Only for apps acting on a 
                     option: args.option,
                     text: args.text,
                     // The server's own identity wins (an agent harness sets it).
+                    // Nothing else is assumed (L138).
                     by: Self::env_actor().or(args.actor),
+                    via: Self::via(),
                 },
             },
         )
@@ -4289,6 +4514,7 @@ a human's click; refused for chats and agents."
             Request::ChatDecisionDismiss {
                 id: args.id,
                 by: Self::env_actor().or(args.actor),
+                via: Self::via(),
             },
         )
         .await
@@ -4345,7 +4571,7 @@ a human's click; refused for chats and agents."
     }
 
     #[tool(
-        description = "The general chat's view across projects (L112): every registered repo with its main chat's state (running, queue, pending approvals and questions for the owner, queued exit, session lanes), its running agents, whether a watch includes it and any message from the general chat it hasn't answered; plus the watches. For the general chat on the computer it lives on, also `machines`: the owner's other computers (L117), each with its projects in the same shape, where `path` is the reference (@machine:<id>:<path there>) to pass as `repo` to pons_general_send, pons_general_watch, pons_chat_log and pons_chat_status; a computer that can't be asked has `error` (offline, kept out) and its last known projects."
+        description = "The general chat's view across projects (L112): every registered repo with its main chat's state (running, queue, pending approvals and questions for the owner, queued exit, session lanes), its running agents, its open secret requests from any of its chats, lane agents' included (open_secret_requests: names and reasons, never values; the owner fills them in from the app), whether a watch includes it and any message from the general chat it hasn't answered; plus the watches. For the general chat on the computer it lives on, also `machines`: the owner's other computers (L117), each with its projects in the same shape, where `path` is the reference (@machine:<id>:<path there>) to pass as `repo` to pons_general_send, pons_general_watch, pons_chat_log and pons_chat_status; a computer that can't be asked has `error` (offline, kept out) and its last known projects."
     )]
     async fn pons_general_status(&self) -> Result<CallToolResult, McpError> {
         let general = self.repo(Self::general_repo());

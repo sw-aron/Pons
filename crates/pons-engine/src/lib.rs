@@ -55,7 +55,8 @@ pub use checks::{
     run_command_check,
 };
 pub use conflicts::{
-    ConflictContext, ConflictFile, ConflictHunk, LaneOverlap, LineRange, OverlapFile, TrunkChange,
+    ConflictContext, ConflictFile, ConflictHunk, LaneOverlap, LineRange, OverlapCacheStats,
+    OverlapFile, TrunkChange,
 };
 pub use error::{Error, Result};
 pub use inspect::{FileList, FileStat, Review, WhyHunk, WhyOutcome};
@@ -69,6 +70,6 @@ pub use repo::{
 };
 pub use save::{LanePush, wip_branch};
 pub use scope::{LaneRules, LaneVersion};
-pub use secrets::{ScanOutcome, SecretFinding, glob_match};
+pub use secrets::{ScanOutcome, SecretFinding, detect as detect_secret, glob_match};
 pub use undo::{Checkpoint, CheckpointList, UndoOutcome};
 pub use unland::UnlandOutcome;

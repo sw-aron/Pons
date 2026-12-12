@@ -60,12 +60,16 @@ pub use pons_core::agent_settings::ApprovalMode;
 
 pub mod approvals;
 pub mod attachments;
+pub mod bash_hook;
+pub mod connector_requests;
 pub mod decisions;
 pub mod events;
+pub mod failures;
 pub mod general;
 pub mod live;
 pub mod secrets;
 pub mod shell;
+pub mod tasks;
 pub mod waiting;
 
 /// The orchestrator system prompt, appended to Claude Code's own.
@@ -295,6 +299,10 @@ pub struct ChatState {
     /// The last decision id given out.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_decision: u64,
+    /// Goes up whenever `decisions` change, however they change (see
+    /// [`update`]): the order of what clients read (decision-sync).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub decisions_rev: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -334,6 +342,10 @@ pub enum ChatEntryKind {
         /// Files sent with it (#104), stored in the chat's directory.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<ChatAttachment>,
+        /// Which client sent it, where Pons records that (L138): a
+        /// decision's answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<crate::via::Via>,
     },
     /// A Pons event that wakes the chat (#65).
     Event { text: String, source: String },
@@ -364,6 +376,27 @@ pub enum ChatEntryKind {
     },
     /// A line that wasn't a stream-json event (Claude Code's stderr).
     Stderr { text: String },
+    /// A command the chat ran in the background (#247: `run_in_background`,
+    /// the Bash hook, or moved there after its timeout) ended, from Claude
+    /// Code's `task_notification`. It may come after the turn that started
+    /// it, before the turn Claude Code starts by itself to look at it.
+    TaskEnd {
+        /// Claude Code's task id.
+        task_id: String,
+        /// The `tool_use` that started it, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_use_id: Option<String>,
+        /// The shell command (its description when the call wasn't seen).
+        command: String,
+        /// `completed`, `failed`, `killed` or `stopped`.
+        status: String,
+        /// The exit code, when Claude Code says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        /// Claude Code's summary (`Background command "…" failed with exit
+        /// code 1`).
+        text: String,
+    },
     TurnEnd {
         exit_code: Option<i32>,
         stopped: bool,
@@ -449,6 +482,20 @@ pub enum ChatEntryKind {
         scope: secrets::SecretScope,
         asked_by: String,
     },
+    /// An agent asks the owner to sign in to an MCP server (L143, see
+    /// [`connector_requests`]); `id` is the request's. The apps show it as
+    /// a card with a Sign in button; its state is in the chat's status
+    /// (`connector_requests`). Never a URL, code or token.
+    ConnectorSignIn {
+        id: u64,
+        name: String,
+        clients: Vec<pons_core::connectors::Client>,
+        /// Which server each client means (scope and project).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        servers: Vec<crate::connectors::ServerRef>,
+        reason: String,
+        asked_by: String,
+    },
     /// A command ended.
     ShellEnd {
         id: u64,
@@ -514,11 +561,19 @@ pub struct ChatStatus {
     /// `stop` with `background` stops them on purpose.
     #[serde(default)]
     pub background_tasks: Vec<live::BackgroundTask>,
+    /// Tasks running in the foreground of the current turn (L136 part 2b): a
+    /// Bash call in its first 30 s (after that it moves to the background), a
+    /// subagent. Each has its call's `tool_use_id`, to match the transcript's
+    /// open `tool_call`. `chat_task_stop` stops one of these or a background
+    /// task.
+    #[serde(default)]
+    pub foreground_tasks: Vec<live::BackgroundTask>,
     /// Approvals waiting for a person's answer.
     #[serde(default)]
     pub approvals: Vec<approvals::Approval>,
-    /// This machine's time (unix milliseconds), with `approvals`: they expire
-    /// by it, and whoever shows them may have another (L117).
+    /// This machine's time (unix milliseconds), with `approvals` (they expire
+    /// by it, and whoever shows them may have another, L117) and running
+    /// tasks (the apps tick their elapsed time by it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_now: Option<i64>,
     /// Whether the agent has run in the current session (#128): false for a
@@ -552,10 +607,20 @@ pub struct ChatStatus {
     /// for them: they're questions the chat left to answer when convenient.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<decisions::Decision>,
+    /// The decisions' revision (decision-sync): goes up with every change
+    /// to them. A client keeps the highest it has shown and ignores reads,
+    /// events and answers with a lower one; `ChatLog`'s wait returns as
+    /// soon as it differs from the one sent. Only compare within one chat.
+    #[serde(default)]
+    pub decisions_rev: u64,
     /// Secrets the chat asked for (L120): open, saved, and the latest
     /// closed ones. Names and reasons, never values.
     #[serde(default)]
     pub secret_requests: Vec<secrets::SecretRequest>,
+    /// Connector sign-ins the chat asked for (L143): open, and the latest
+    /// closed ones. Server names and reasons only.
+    #[serde(default)]
+    pub connector_requests: Vec<connector_requests::ConnectorRequest>,
     /// Whether the chat's process (the live one, or the running turn's)
     /// runs in the sandbox (Settings › Agents).
     #[serde(default)]
@@ -675,6 +740,10 @@ pub struct ChatSendOptions {
     /// ponsd's `/v1/rpc` sets it, for that machine; never read from a request.
     #[serde(skip)]
     pub general_relay: bool,
+    /// Which client sent it, for its transcript entry (L138). Only Pons
+    /// sets it (a decision's answer); never read from a request.
+    #[serde(skip)]
+    pub via: Option<crate::via::Via>,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -726,6 +795,9 @@ pub(crate) struct Chat {
     /// Entries already appended to the transcript during this update (by
     /// [`Chat::flush`]); still returned to the caller.
     written: Vec<ChatEntry>,
+    /// The decisions' revision if this update changes them (see
+    /// [`decisions::revise`]).
+    next_decisions_rev: u64,
 }
 
 impl shell::Entries for Chat {
@@ -827,13 +899,17 @@ fn update<T>(
     lock.lock().map_err(|e| format!("locking chat: {e}"))?;
     let mut state = read_state(&dir, root);
     recover_unflushed(&dir, &mut state)?;
+    let decisions_then = state.decisions.clone();
+    let next_decisions_rev = decisions::next_rev(&state);
     let mut chat = Chat {
         state,
         dir: dir.clone(),
         new: Vec::new(),
         written: Vec::new(),
+        next_decisions_rev,
     };
     let out = f(&mut chat)?;
+    decisions::revise(&mut chat.state, &decisions_then, next_decisions_rev);
     // State first (an atomic rename, carrying the entries), then the
     // transcript: a crash in between is repaired by the next update.
     chat.state.unflushed = chat.new.clone();
@@ -847,6 +923,23 @@ fn update<T>(
 
 fn status_of(state: &ChatState) -> ChatStatus {
     let approvals = approvals::pending(state);
+    // Running tasks, marked when the owner asked to stop them.
+    let tasks = |pick: fn(&live::LiveProcess) -> &Vec<live::BackgroundTask>| {
+        let Some(p) = state.live.as_ref().filter(|p| p.closing.is_none()) else {
+            return Vec::new();
+        };
+        pick(p)
+            .iter()
+            .map(|t| live::BackgroundTask {
+                stopping: p.stopping.iter().any(|s| s.id == t.id),
+                ..t.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let background_tasks = tasks(|p| &p.tasks);
+    let foreground_tasks = tasks(|p| &p.foreground);
+    let tick =
+        !approvals.is_empty() || !background_tasks.is_empty() || !foreground_tasks.is_empty();
     ChatStatus {
         repo: state.repo.clone(),
         running: state.running.is_some(),
@@ -867,13 +960,9 @@ fn status_of(state: &ChatState) -> ChatStatus {
         context_tokens: state.context_tokens,
         context_limit: context_limit(state),
         live: state.live.is_some(),
-        background_tasks: state
-            .live
-            .as_ref()
-            .filter(|p| p.closing.is_none())
-            .map(|p| p.tasks.clone())
-            .unwrap_or_default(),
-        host_now: (!approvals.is_empty()).then(now_ms),
+        background_tasks,
+        foreground_tasks,
+        host_now: tick.then(now_ms),
         approvals,
         agent_started: state.session_started || state.running.is_some(),
         exit: crate::exit::status(Path::new(&state.repo)),
@@ -883,7 +972,9 @@ fn status_of(state: &ChatState) -> ChatStatus {
         general: general::is_general(Path::new(&state.repo)),
         watches: state.watches.clone(),
         decisions: decisions::open(state),
+        decisions_rev: state.decisions_rev,
         secret_requests: secrets::for_chat(Path::new(&state.repo), None),
+        connector_requests: connector_requests::for_chat(Path::new(&state.repo), None),
         sandboxed: match &state.live {
             Some(p) => p.sandboxed,
             None => state.running.as_ref().is_some_and(|t| t.sandboxed),
@@ -993,7 +1084,7 @@ pub fn open(root: &Path, limit: Option<usize>) -> Result<ChatOpened, String> {
         }
         Ok(())
     })?;
-    let log = log(root, None, limit, None);
+    let log = log(root, None, limit, None, None);
     Ok(ChatOpened {
         created,
         entries: log.entries,
@@ -1067,6 +1158,7 @@ fn send_in(
                 text: text.to_owned(),
                 from: from.to_owned(),
                 attachments: files.clone(),
+                via: options.via.clone(),
             },
             "user",
         ),
@@ -1780,16 +1872,24 @@ fn archived_since(dir: &Path, since: u64) -> Vec<ChatEntry> {
 /// Transcript entries after `since` (a `seq`), or the last `limit` entries
 /// of the current session. With `since`, entries of sessions that ended
 /// after it come first. With `wait`, waits up to that long for an entry
-/// after `since` to arrive.
+/// after `since` to arrive, or for the decisions' revision to differ from
+/// `decisions_rev` (the one the client shows; without it, from the one
+/// when the wait began).
 pub fn log(
     root: &Path,
     since: Option<u64>,
     limit: Option<usize>,
     wait: Option<Duration>,
+    decisions_rev: Option<u64>,
 ) -> ChatLog {
     let dir = chat_dir(root);
     let deadline = wait.map(|w| std::time::Instant::now() + w);
     let target = shell::Target::Main(root.to_owned());
+    // A change to the decisions adds no entry (a dismissal, a withdrawal)
+    // but the chat's card must show it at once, like the Decisions page and
+    // the phone (decision-sync). The client says which revision it shows,
+    // so a change between two of its polls returns the next one at once.
+    let mut decisions_then = decisions_rev;
     loop {
         shell::try_catch_up(&target);
         let mut entries = read_entries(&dir);
@@ -1806,11 +1906,19 @@ pub fn log(
             entries.drain(..entries.len() - limit);
         }
         let waiting = deadline.is_some_and(|d| std::time::Instant::now() < d);
-        if !entries.is_empty() || !waiting {
+        let decisions_now = waiting.then(|| read_state(&dir, root).decisions_rev);
+        let decided = match (decisions_then, decisions_now) {
+            (Some(then), Some(now)) => then != now,
+            _ => false,
+        };
+        if !entries.is_empty() || !waiting || decided {
             return ChatLog {
                 entries,
                 status: status(root),
             };
+        }
+        if decisions_then.is_none() {
+            decisions_then = decisions_now;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -2260,7 +2368,10 @@ pub(crate) fn claude_settings(
             // answers it in the chat whatever the mode (#157).
             "ask": ask,
             "additionalDirectories": edit_dirs,
-        }
+        },
+        // Long Bash commands go to the background, so the chat keeps taking
+        // messages while they run (#247).
+        "hooks": bash_hook::settings(),
     }))
 }
 
@@ -2422,6 +2533,7 @@ fn spawn_turn(
         .stderr(err);
     pons_platform::run_env::clear(&mut command);
     approvals::claude_env(&mut command);
+    bash_hook::env(&mut command);
     agents::guard_api_billing(&mut command);
     crate::agent_guard::check_command(&command, &claude_program())?;
     let child = process::spawn_detached(&mut command)
@@ -2736,6 +2848,136 @@ pub(crate) struct StreamParser {
     pub context_tokens: Option<u64>,
     /// The model's context window, from the result's `modelUsage`.
     pub context_window: Option<u64>,
+    /// tool_use id -> shell command, for Bash calls.
+    commands: HashMap<String, String>,
+    /// Background tasks by Claude Code's task id (#247): those that went to
+    /// the background get a `TaskEnd` entry when they end.
+    tasks: HashMap<String, StreamTask>,
+}
+
+/// A task Claude Code reported (`task_started`), or a command whose result
+/// said it went to the background.
+#[derive(Debug, Default, Clone)]
+struct StreamTask {
+    tool_use_id: Option<String>,
+    /// The shell command, else Claude Code's description.
+    command: String,
+    backgrounded: bool,
+    ended: bool,
+}
+
+/// The task id in a Bash result saying the command went to the background:
+/// `Command running in background with ID: X.` or `... was moved to the
+/// background (ID: X).`
+fn backgrounded_task(text: &str) -> Option<String> {
+    let head = text.get(..text.len().min(400)).unwrap_or(text);
+    let rest = head
+        .split_once("background with ID: ")
+        .or_else(|| head.split_once("background (ID: "))?
+        .1;
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// `... failed with exit code N` / `(exit code N)` in a task summary.
+fn summary_exit_code(summary: &str) -> Option<i32> {
+    let rest = summary.rsplit_once("exit code ")?.1;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+impl StreamParser {
+    /// The shell command (else description) of background task `id`.
+    pub(crate) fn task_command(&self, id: &str) -> Option<String> {
+        self.tasks
+            .get(id)
+            .map(|t| t.command.clone())
+            .filter(|c| !c.is_empty())
+    }
+
+    /// The `tool_use` id that started task `id`, when known.
+    pub(crate) fn task_tool_use(&self, id: &str) -> Option<String> {
+        self.tasks.get(id).and_then(|t| t.tool_use_id.clone())
+    }
+
+    /// Whether task `id` went to the background.
+    pub(crate) fn task_backgrounded(&self, id: &str) -> bool {
+        self.tasks.get(id).is_some_and(|t| t.backgrounded)
+    }
+
+    /// Track a `system` task event; a backgrounded task ending comes back
+    /// as a `TaskEnd` entry (once).
+    fn task_event(&mut self, event: &Value) -> Option<ChatEntryKind> {
+        let str_at = |k: &str| {
+            event
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let id = str_at("task_id");
+        if id.is_empty() {
+            return None;
+        }
+        let tool_use_id = Some(str_at("tool_use_id")).filter(|t| !t.is_empty());
+        let command_of = |tool: &Option<String>, commands: &HashMap<String, String>| {
+            tool.as_ref().and_then(|t| commands.get(t)).cloned()
+        };
+        match event.get("subtype").and_then(Value::as_str).unwrap_or("") {
+            "task_started" => {
+                let command = command_of(&tool_use_id, &self.commands)
+                    .unwrap_or_else(|| str_at("description"));
+                let task = self.tasks.entry(id).or_default();
+                task.tool_use_id = task.tool_use_id.take().or(tool_use_id);
+                if task.command.is_empty() {
+                    task.command = command;
+                }
+                task.backgrounded |= event["is_backgrounded"] == true;
+                None
+            }
+            "task_updated" => {
+                if event["patch"]["is_backgrounded"] == true {
+                    self.tasks.entry(id).or_default().backgrounded = true;
+                }
+                None
+            }
+            "task_notification" => {
+                let status = str_at("status");
+                if matches!(status.as_str(), "" | "running" | "pending") {
+                    return None;
+                }
+                let task = self.tasks.get_mut(&id)?;
+                if !task.backgrounded || task.ended {
+                    return None;
+                }
+                task.ended = true;
+                let tool_use_id = task.tool_use_id.clone().or(tool_use_id);
+                let command = match &task.command {
+                    c if !c.is_empty() => c.clone(),
+                    _ => command_of(&tool_use_id, &self.commands).unwrap_or_default(),
+                };
+                let summary = str_at("summary");
+                let text = if summary.trim().is_empty() {
+                    format!("Background command {status}")
+                } else {
+                    summary.clone()
+                };
+                let (text, _) = truncate(&text, RESULT_MAX);
+                Some(ChatEntryKind::TaskEnd {
+                    task_id: id,
+                    tool_use_id,
+                    command,
+                    exit_code: summary_exit_code(&summary),
+                    status,
+                    text,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 fn truncate(text: &str, max: usize) -> (String, bool) {
@@ -2778,6 +3020,7 @@ impl StreamParser {
                     self.model = Some(m);
                 }
             }
+            Some("system") => out.extend(self.task_event(&event)),
             Some("assistant") => {
                 let usage = &event["message"]["usage"];
                 if usage.is_object() {
@@ -2802,6 +3045,12 @@ impl StreamParser {
                             let id = str_at(item, "id").unwrap_or_default();
                             let name = str_at(item, "name").unwrap_or_else(|| "tool".into());
                             self.tools.insert(id.clone(), name.clone());
+                            if name == "Bash"
+                                && let Some(command) =
+                                    item["input"].get("command").and_then(Value::as_str)
+                            {
+                                self.commands.insert(id.clone(), command.to_owned());
+                            }
                             let lane_key = match name.strip_prefix("mcp__pons__") {
                                 Some("pons_lane_new") => Some("name"),
                                 Some("pons_agent_start") => Some("lane"),
@@ -2849,6 +3098,15 @@ impl StreamParser {
                         Value::Null => String::new(),
                         other => other.to_string(),
                     };
+                    if !is_error && let Some(task) = backgrounded_task(&text) {
+                        let command = self.commands.get(&id).cloned().unwrap_or_default();
+                        let entry = self.tasks.entry(task).or_default();
+                        entry.backgrounded = true;
+                        entry.tool_use_id.get_or_insert_with(|| id.clone());
+                        if entry.command.is_empty() || !command.is_empty() {
+                            entry.command = command;
+                        }
+                    }
                     let (text, truncated) = truncate(&text, RESULT_MAX);
                     out.push(ChatEntryKind::ToolResult {
                         name: self.tools.get(&id).cloned(),
@@ -2883,8 +3141,12 @@ pub fn render_entry(entry: &ChatEntry) -> String {
             text,
             from,
             attachments,
+            via,
         } => {
-            let mut line = format!("[{from}] {text}");
+            let mut line = match via {
+                Some(via) => format!("[{from} via {}] {text}", via.describe()),
+                None => format!("[{from}] {text}"),
+            };
             for a in attachments {
                 line.push_str(&format!("\n  📎 {} ({})", a.name, a.path));
             }
@@ -2908,6 +3170,7 @@ pub fn render_entry(entry: &ChatEntry) -> String {
             }
         }
         ChatEntryKind::Stderr { text } => format!("  stderr: {text}"),
+        ChatEntryKind::TaskEnd { text, .. } => format!("  {text}"),
         ChatEntryKind::TurnEnd {
             exit_code,
             stopped,
@@ -2939,6 +3202,11 @@ pub fn render_entry(entry: &ChatEntry) -> String {
         ChatEntryKind::SecretRequest {
             id, name, reason, ..
         } => format!("— secret request #{id}: {name} ({reason}); the owner answers on its card"),
+        ChatEntryKind::ConnectorSignIn {
+            id, name, reason, ..
+        } => format!(
+            "— connector sign-in request #{id}: {name} ({reason}); the owner signs in from its card"
+        ),
         ChatEntryKind::Notice { text } => format!("— {text}"),
         ChatEntryKind::MessageUnsent { id, by } => match by {
             Some(by) => format!("— message {id} unsent by {by}"),
@@ -3450,6 +3718,7 @@ warning: something on stderr
                 text: "hi".into(),
                 from: "human:me".into(),
                 attachments: Vec::new(),
+                via: None,
             },
         };
         let text = serde_json::to_string(&entry).unwrap();
@@ -3519,6 +3788,8 @@ warning: something on stderr
         assert!(deny.contains(&json!("mcp__pons__pons_chat_send")));
         assert!(deny.contains(&json!("mcp__pons__pons_chat_answer")));
         assert_eq!(s["permissions"]["defaultMode"], "default");
+        // Long Bash commands go to the background (#247).
+        assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], "Bash");
         // Lanes inside the repo: don't deny edits to the repo (it would
         // cover the lanes too).
         let s = claude_settings(
@@ -3596,6 +3867,15 @@ warning: something on stderr
             let dir = tempfile::tempdir().unwrap();
             // SAFETY: set once, before any test reads it.
             unsafe { std::env::set_var("PONS_HOME", dir.path()) };
+            // Secrets saved from cards (L120) go to a fake keychain in it,
+            // never the real one.
+            // SAFETY: as above.
+            unsafe {
+                std::env::set_var(
+                    "PONS_SECRET_BACKEND",
+                    format!("file:{}", dir.path().join("keychain").display()),
+                )
+            };
             dir
         })
         .path()
@@ -3673,7 +3953,7 @@ warning: something on stderr
         assert_eq!(unsent.message.text, "second");
         let ids: Vec<u64> = unsent.status.queue.iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![third.id], "only the unsent message left");
-        let entries = log(&root, None, None, None).entries;
+        let entries = log(&root, None, None, None, None).entries;
         assert!(entries.iter().any(|e| e.entry
             == ChatEntryKind::MessageUnsent {
                 id: second.id,
@@ -3838,7 +4118,7 @@ warning: something on stderr
         // SAFETY: only this test in the crate reads PONS_CLAUDE.
         unsafe { std::env::set_var("PONS_CLAUDE", "/nonexistent/claude") };
         drain(&root, &|v| emitted.lock().unwrap().push(v)).unwrap();
-        let entries = log(&root, None, None, None).entries;
+        let entries = log(&root, None, None, None, None).entries;
         let ends: Vec<&ChatEntryKind> = entries
             .iter()
             .map(|e| &e.entry)
@@ -3868,14 +4148,14 @@ warning: something on stderr
         )
         .unwrap();
         assert_eq!(stop(&root, true, false).unwrap().queued, 0);
-        let last = log(&root, None, Some(1), None).entries;
+        let last = log(&root, None, Some(1), None, None).entries;
         assert!(
             matches!(&last[0].entry, ChatEntryKind::Notice { text } if text.contains("dropped 1"))
         );
         let reset = reset(&root).unwrap();
         assert!(reset.session_id.is_none());
         assert_eq!(
-            log(&root, None, None, None).entries.len(),
+            log(&root, None, None, None, None).entries.len(),
             1,
             "fresh transcript"
         );
@@ -4239,7 +4519,7 @@ warning: something on stderr
         .map(|v| v.to_string())
         .join("\n");
         let notices = |root: &Path| {
-            log(root, None, None, None)
+            log(root, None, None, None, None)
                 .entries
                 .into_iter()
                 .filter(|e| matches!(&e.entry, ChatEntryKind::Notice { text } if text.contains("context is")))

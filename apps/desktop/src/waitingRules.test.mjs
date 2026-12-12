@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { approvalDetail, decisionsCount, literal, machineWaiting, matchesApproval, timeLeft, waitingItems as itemsAt } from './waitingRules.ts';
+import { approvalDetail, decisionsCount, literal, machineWaiting, matchesApproval, timeLeft, waitingItems as itemsAt, waitingSecrets as secretsAt } from './waitingRules.ts';
 
 const waitingItems = (projects, labels, answered) => itemsAt(projects, labels, answered, (_repo, at) => at);
+const waitingSecrets = (projects, labels, answered) => secretsAt(projects, labels, answered, (_repo, at) => at);
 
 const approval = (id, more = {}) => ({
   id, category: 'tool', tool: 'Bash', input: {}, summary: '', requester: 'chat', lane: null,
@@ -118,4 +119,41 @@ test('stale transcript rows cannot borrow a new request timestamp, and expired l
   assert.equal(matchesApproval(e, { ...a, input: { command: 'another command' } }), false);
   assert.equal(matchesApproval(e, { ...a, status: 'allowed' }), false);
   assert.deepEqual(itemsAt([{ repo: '/a', name: 'a', approvals: [a] }], new Map(), new Set(), () => 0), []);
+});
+
+const secret = (id, more = {}) => ({
+  id, name: 'STRIPE_KEY', reason: 'deploy', repo: '/a', lane: null, scope: 'chat', status: 'open', asked_by: 'agent:main-chat',
+  created_at: 1000, expires_at: 2000, ...more,
+});
+
+test('secret requests wait in General too, from main chats and lanes, each its own', () => {
+  const projects = [
+    { repo: '/a', name: 'a', approvals: [approval(1)], secret_requests: [secret(1), secret(2, { lane: 'deploy', scope: 'lane', created_at: 900 })] },
+    { repo: '/b', name: 'b', approvals: [], secret_requests: [secret(1)] },
+    { repo: '@general', name: 'General', approvals: [] },
+    { repo: '/c', name: 'c', approvals: [], secret_requests: [secret(3, { status: 'saved' }), secret(4, { expires_at: 0 })] },
+  ];
+  const list = waitingSecrets(projects, new Map([['/b', 'b · work']]), new Set());
+  assert.deepEqual(list.map((s) => [s.repo, s.request.id]), [['/a', 2], ['/a', 1], ['/b', 1]], 'open ones, oldest first');
+  assert.equal(new Set(list.map((s) => s.key)).size, 3, 'the same id in two projects is two requests');
+  assert.equal(list[2].project, 'b · work');
+  assert.equal(list[0].request.lane, 'deploy');
+  // Kept apart from approvals: the same id there is another thing.
+  assert.ok(!waitingItems(projects, new Map(), new Set()).some((i) => list.some((s) => s.key === i.key)));
+  // Answering one here hides only that one.
+  assert.deepEqual(waitingSecrets(projects, new Map(), new Set([list[1].key])).map((s) => s.key), [list[0].key, list[2].key]);
+  // One with no expiry stays until it's answered.
+  assert.equal(waitingSecrets([{ repo: '/a', name: 'a', approvals: [], secret_requests: [secret(5, { expires_at: null })] }], new Map(), new Set()).length, 1);
+});
+
+test('secret requests from another computer are checked like its approvals', () => {
+  const there = machineWaiting('nMini', [{
+    repo: '/a', name: 'a', approvals: [],
+    secret_requests: [secret(1), null, {}, secret('2'), secret(3, { scope: 'everyone' }), secret(4, { name: 7 }), secret(5, { lane: 3 }), secret(6, { lane: 'x', scope: 'lane' })],
+  }, { repo: '/b', name: 'b', approvals: [], secret_requests: 'nope' }]);
+  assert.deepEqual(there[0].secret_requests.map((r) => r.id), [1, 6]);
+  assert.equal(there[0].repo, '@machine:nMini:/a');
+  assert.equal(there[1].secret_requests, undefined);
+  const list = waitingSecrets(there.map((p) => ({ ...p, machine: 'Mac mini' })), new Map(), new Set());
+  assert.deepEqual(list.map((s) => [s.repo, s.machine]), [['@machine:nMini:/a', 'Mac mini'], ['@machine:nMini:/a', 'Mac mini']]);
 });

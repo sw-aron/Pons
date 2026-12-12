@@ -95,8 +95,11 @@ impl World {
 
     /// What every process here needs, with nothing that says whose it is.
     fn env(&self, command: &mut Command) {
+        // Keep the forbid-real-agents guard: removing it reads as an explicit
+        // opt-out to `isolate`, which then leaves it unset (the opt-out test
+        // below removes it on purpose, after this).
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("PONS_") {
+            if key.to_string_lossy().starts_with("PONS_") && key != pons_testkit::FORBID_ENV {
                 command.env_remove(key);
             }
         }

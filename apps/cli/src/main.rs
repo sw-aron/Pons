@@ -522,6 +522,12 @@ enum Command {
     /// and agents call the tools through Pons. Granting a repo is yours alone.
     #[command(subcommand)]
     McpConnection(McpConnectionCommand),
+    /// Connectors: the MCP servers your Claude Code and Codex use (their own
+    /// configs), with Connected / Needs sign-in status. Sign in runs the
+    /// CLI's own `mcp login` (it opens your browser and keeps the tokens
+    /// where it reads them); Pons never sees a token.
+    #[command(subcommand)]
+    Connector(ConnectorCommand),
     /// Git accounts, one per repo: who commits, pushes, fetches and opens
     /// pull requests. Non-secret fields in ~/.pons/accounts.toml, tokens in
     /// the OS keychain; nothing prints a token, and nothing touches your
@@ -1709,6 +1715,17 @@ struct ChatArgs {
 }
 
 #[derive(Subcommand)]
+enum ChatTaskCommand {
+    /// Stop one background command, by its task id (`pons chat status`) or
+    /// the id of the tool call that started it. Claude Code stops it and the
+    /// turn keeps going. Only you can: refused inside the chat and agents.
+    Stop {
+        /// The task id (or tool call id).
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum DecisionCommand {
     /// Answer it: the answer goes to the chat as your message. Only you can:
     /// refused inside the chat and agents.
@@ -1852,7 +1869,8 @@ enum ChatCommand {
     /// archived). `pons chat end` settles lanes and writes a summary first.
     Reset,
     /// Which Pons events (agent finished, checks failed, lane ready, approval
-    /// needed, landed, queue failed) wake the chat. No flags: show them.
+    /// needed, landed, queue failed) wake the chat, and the failure alerts it
+    /// gets as a watcher (#244). No flags: show them.
     Events {
         /// Turn events on for this repo's chat (the master switch).
         #[arg(long, conflicts_with = "off")]
@@ -1866,6 +1884,22 @@ enum ChatCommand {
         /// Switch a kind off (repeatable; `all` for every kind).
         #[arg(long, value_name = "KIND")]
         disable: Vec<String>,
+        /// Failure alerts: a command failing inside a watched chat's running
+        /// turn (the general chat's watched projects, this chat's agents).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        failures: Option<bool>,
+        /// At most one failure alert to this chat per this many seconds,
+        /// whichever chat it watches failed (default 300); risky commands
+        /// always alert.
+        #[arg(long, value_name = "SECS")]
+        failure_every: Option<u64>,
+        /// Add a risky command pattern (repeatable): words in order, a
+        /// trailing * for a prefix, e.g. "deploy*" or "terraform apply".
+        #[arg(long, value_name = "PATTERN")]
+        risky_add: Vec<String>,
+        /// Take a risky command pattern out (repeatable).
+        #[arg(long, value_name = "PATTERN")]
+        risky_remove: Vec<String>,
     },
     /// End the session: a final turn lands what's ready, removes empty lanes,
     /// leaves handoff notes and writes a summary; then the transcript is
@@ -1974,10 +2008,25 @@ enum ChatCommand {
     /// Answer a decision, dismiss it, or (for the chat) record one.
     #[command(subcommand)]
     Decision(DecisionCommand),
+    /// The chat's running commands (background tasks, the turn's foreground
+    /// call; listed by `pons chat status`).
+    #[command(subcommand)]
+    Task(ChatTaskCommand),
     /// Run queued turns until the queue is empty (started in the background
     /// by `pons chat send` when ponsd isn't running).
     #[command(hide = true)]
     Worker,
+    /// Claude Code hooks for the chat's own process (internal).
+    #[command(hide = true, subcommand)]
+    Hook(ChatHookCommand),
+}
+
+#[derive(Subcommand)]
+enum ChatHookCommand {
+    /// PreToolUse hook for Bash (#247): reads the call on stdin and moves
+    /// waits and long commands to the background, so the chat keeps taking
+    /// messages. Prints nothing for other calls; never fails.
+    Bash,
 }
 
 #[derive(Subcommand)]
@@ -2218,6 +2267,102 @@ enum SecretCommand {
     /// Delete the secret saved from request ID (the owner's): no command gets
     /// it any more and it leaves the keychain.
     Delete { id: u64 },
+}
+
+#[derive(Subcommand)]
+enum ConnectorCommand {
+    /// List the servers both CLIs have: client, scope, transport, address
+    /// and status. Never tokens, headers or env values.
+    List {
+        /// Check every server's status now (`claude mcp list`, `codex mcp
+        /// list`; a few seconds).
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Add an HTTP MCP server by URL to your user config (both CLIs, or
+    /// --client). Yours only: refused inside chats and agents, which ask
+    /// with pons_connector_add.
+    Add {
+        /// Letters, digits, '_' and '-'.
+        name: String,
+        /// The server's https:// address.
+        url: String,
+        /// claude or codex (repeat for both; default: every installed one).
+        #[arg(long = "client")]
+        clients: Vec<String>,
+    },
+    /// Remove a server from the CLIs' config (user or local scope). Yours
+    /// only, like add.
+    Rm {
+        name: String,
+        /// claude or codex (default: every CLI that has it).
+        #[arg(long)]
+        client: Option<String>,
+        /// user or local, when a CLI has the name in more than one.
+        #[arg(long)]
+        scope: Option<String>,
+        /// For a Claude Code server of one project (local scope).
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Sign in to a server in your browser: ponsd runs the CLI's own `mcp
+    /// login`. People only.
+    SignIn {
+        name: String,
+        /// claude or codex (default: every CLI that has it, one after the
+        /// other).
+        #[arg(long)]
+        client: Option<String>,
+        /// user, local, project or other, when a CLI has the name in more
+        /// than one (`pons connector list` shows each).
+        #[arg(long)]
+        scope: Option<String>,
+        /// The project of a local or project server.
+        #[arg(long)]
+        project: Option<String>,
+        /// Answer this chat card (a request from pons_connector_signin).
+        #[arg(long)]
+        request: Option<u64>,
+        /// Start it and return: follow it with `pons connector list`.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Stop a sign-in that's waiting for the browser.
+    Cancel {
+        name: String,
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Sign out of a server: the CLI deletes its stored sign-in. People
+    /// only.
+    SignOut {
+        name: String,
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Ask the owner to sign in (what a chat or agent does): a card in the
+    /// chat; nothing starts until the owner clicks Sign in.
+    Ask {
+        name: String,
+        /// Why it's needed, in one line: the owner reads it on the card.
+        #[arg(long)]
+        reason: String,
+        #[arg(long = "client")]
+        clients: Vec<String>,
+        /// Ask in this lane's agent chat.
+        #[arg(long)]
+        lane: Option<String>,
+    },
+    /// Dismiss a sign-in card (the owner's).
+    Decline { id: u64 },
 }
 
 #[derive(Subcommand)]
@@ -2489,6 +2634,16 @@ fn run_main() {
     {
         let code = pons_platform::process::supervise(exit, stdin.as_deref(), shell.as_deref(), run);
         std::process::exit(code);
+    }
+    // Runs before every Bash call in a chat: no runtime, nothing that can
+    // fail (a hook's error could block the call).
+    if let Command::Chat(ChatArgs {
+        command: ChatCommand::Hook(ChatHookCommand::Bash),
+        ..
+    }) = &cli.command
+    {
+        pons_api::chat::bash_hook::run_stdio();
+        return;
     }
     let json = cli.json;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -3873,6 +4028,7 @@ async fn run(cli: Cli) -> Result<()> {
             cmd => run_secret(&cwd, &out, cmd),
         },
         Command::McpConnection(cmd) => run_mcp_connection(&cwd, &out, cmd).await,
+        Command::Connector(cmd) => run_connector(&cwd, &out, cmd).await,
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
         Command::GithubApp(cmd) => run_github_app(&cwd, &out, cmd).await,
         Command::Mcp { door: None } => mcp::serve(cwd).await,
@@ -5093,6 +5249,307 @@ fn render_mcp_connection_status(s: &pons_api::mcp_connections::ConnectionStatus)
     }
     text.push_str(&format!("\n  access: {}", conn.access_label()));
     text
+}
+
+fn render_connector_list(list: &pons_api::connectors::ConnectorList) -> String {
+    let mut lines = Vec::new();
+    for c in &list.clients {
+        if !c.installed {
+            lines.push(format!("({} isn't installed)", c.label));
+        }
+    }
+    if list.connectors.is_empty() {
+        lines.push(
+            "No MCP servers in Claude Code's or Codex's config. Add one with `pons connector add NAME URL`.".into(),
+        );
+    }
+    for c in &list.connectors {
+        let s = &c.server;
+        let place = match (&s.project, s.scope.as_str()) {
+            (Some(p), scope) => format!("{scope}: {p}"),
+            (None, scope) => scope.to_owned(),
+        };
+        let target = s
+            .url
+            .clone()
+            .or_else(|| s.command.clone())
+            .unwrap_or_default();
+        lines.push(format!(
+            "{:<24} {:<6} {:<8} {:<14} {}  ({place})",
+            s.name,
+            s.client.as_str(),
+            s.transport,
+            c.status_text,
+            target
+        ));
+    }
+    for s in list
+        .sign_ins
+        .iter()
+        .filter(|s| s.state == pons_api::connectors::SignInState::Running)
+    {
+        lines.push(format!(
+            "signing in: {} ({}), waiting for the browser",
+            s.name,
+            s.client.label()
+        ));
+    }
+    for e in &list.errors {
+        lines.push(format!("! {e}"));
+    }
+    if list.checked_at.is_none() {
+        lines.push("Status not checked yet: `pons connector list --refresh`.".into());
+    }
+    lines.join("\n")
+}
+
+fn render_connector_changed(what: &str, changed: &pons_api::connectors::Changed) -> String {
+    changed
+        .results
+        .iter()
+        .map(|r| match &r.error {
+            None => format!("{what} {} ({})", changed.name, r.client.label()),
+            Some(e) => format!("! {e}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn run_connector(cwd: &Path, out: &Output, cmd: ConnectorCommand) -> Result<()> {
+    use pons_api::connectors::{self as conn, SignInState};
+    let actor = std::env::var("PONS_ACTOR")
+        .ok()
+        .filter(|a| !a.trim().is_empty());
+    // Signing in, cancelling and signing out name the person (ponsd doesn't
+    // assume one): $PONS_ACTOR, else you in your terminal. Runs, and agent
+    // actors, are refused before anything is sent.
+    let person = actor
+        .clone()
+        .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string());
+    let settings_from_run = |what: &str| -> Result<()> {
+        if pons_api::chat::approvals::in_run() {
+            return Err(anyhow!(
+                "{what} changes the owner's Claude Code and Codex config: from a chat or agent use the {} tool, which asks the owner first",
+                if what.starts_with("adding") {
+                    "pons_connector_add"
+                } else {
+                    "pons_connector_remove"
+                }
+            ));
+        }
+        Ok(())
+    };
+    match cmd {
+        ConnectorCommand::List { refresh } => {
+            if refresh {
+                eprintln!("Checking servers with the CLIs (a few seconds)…");
+            }
+            let list = conn::list(refresh).await.map_err(|e| anyhow!(e))?;
+            out.print(&list, || render_connector_list(&list))
+        }
+        ConnectorCommand::Add { name, url, clients } => {
+            settings_from_run("adding an MCP server")?;
+            let changed = conn::add(&name, &url, clients)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&changed, || render_connector_changed("Added", &changed))
+        }
+        ConnectorCommand::Rm {
+            name,
+            client,
+            scope,
+            project,
+        } => {
+            settings_from_run("removing an MCP server")?;
+            let changed = conn::remove(&name, client, scope, project)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&changed, || render_connector_changed("Removed", &changed))
+        }
+        ConnectorCommand::SignIn {
+            name,
+            client,
+            scope,
+            project,
+            request,
+            no_wait,
+        } => {
+            // A chat card names its server for each client.
+            let card = request.and_then(pons_api::chat::connector_requests::find);
+            let clients: Vec<String> = match client {
+                Some(c) => vec![c],
+                None => conn::list(false)
+                    .await
+                    .map_err(|e| anyhow!(e))?
+                    .connectors
+                    .iter()
+                    .filter(|c| c.server.name == name && c.can_sign_in)
+                    .filter(|c| scope.is_none() || Some(&c.server.scope) == scope.as_ref())
+                    .filter(|c| project.is_none() || c.server.project == project)
+                    .map(|c| c.server.client.as_str().to_owned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            };
+            if clients.is_empty() {
+                return Err(anyhow!(
+                    "neither Claude Code nor Codex has an MCP server named {name:?} that signs in in the browser"
+                ));
+            }
+            let mut finished = Vec::new();
+            for client in clients {
+                let on_card = card.as_ref().and_then(|r| {
+                    r.servers
+                        .iter()
+                        .find(|s| s.client.as_str() == client)
+                        .cloned()
+                });
+                let target = match on_card {
+                    Some(s) if scope.is_none() && project.is_none() => conn::Target {
+                        name: name.clone(),
+                        client: client.clone(),
+                        scope: Some(s.scope),
+                        project: s.project,
+                    },
+                    _ => conn::Target {
+                        name: name.clone(),
+                        client: client.clone(),
+                        scope: scope.clone(),
+                        project: project.clone(),
+                    },
+                };
+                let started = conn::sign_in(target, request, &person)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                if no_wait {
+                    finished.push(started);
+                    continue;
+                }
+                eprintln!(
+                    "Signing in to {name} for {}: finish in your browser…",
+                    started.client.label()
+                );
+                let done = loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let list = conn::list(false).await.map_err(|e| anyhow!(e))?;
+                    match list.sign_ins.into_iter().find(|s| s.id == started.id) {
+                        Some(s) if s.state == SignInState::Running => continue,
+                        Some(s) => break s,
+                        None => {
+                            return Err(anyhow!("ponsd lost track of the sign-in; start again"));
+                        }
+                    }
+                };
+                finished.push(done);
+            }
+            out.print(&finished, || {
+                finished
+                    .iter()
+                    .map(|s| match s.state {
+                        SignInState::Running => {
+                            format!(
+                                "Signing in to {} ({}): see `pons connector list`",
+                                s.name,
+                                s.client.label()
+                            )
+                        }
+                        SignInState::SignedIn => {
+                            format!("Signed in to {} ({})", s.name, s.client.label())
+                        }
+                        _ => format!(
+                            "! Signing in to {} ({}) didn't work: {}",
+                            s.name,
+                            s.client.label(),
+                            s.error.as_deref().unwrap_or("it didn't finish")
+                        ),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        ConnectorCommand::Cancel {
+            name,
+            client,
+            scope,
+            project,
+        } => {
+            let target = conn::Target {
+                name,
+                client,
+                scope,
+                project,
+            };
+            let s = conn::cancel(target, &person)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&s, || {
+                format!(
+                    "Cancelling the sign-in to {} ({})",
+                    s.name,
+                    s.client.label()
+                )
+            })
+        }
+        ConnectorCommand::SignOut {
+            name,
+            client,
+            scope,
+            project,
+        } => {
+            let target = conn::Target {
+                name,
+                client,
+                scope,
+                project,
+            };
+            let changed = conn::sign_out(target, &person)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&changed, || {
+                render_connector_changed("Signed out of", &changed)
+            })
+        }
+        ConnectorCommand::Ask {
+            name,
+            reason,
+            clients,
+            lane,
+        } => {
+            let (root, lane) =
+                pons_api::chat::secrets::ask_target(cwd, lane).map_err(|e| anyhow!(e))?;
+            let by = pons_api::chat::approvals::run_actor().or(actor);
+            let asked = dispatch(
+                &root,
+                Request::ChatConnectorAsk {
+                    name,
+                    clients,
+                    reason,
+                    lane,
+                    by,
+                },
+            )
+            .await
+            .map_err(|e| anyhow!(e))?;
+            out.print(&asked, || {
+                asked["next"]
+                    .as_str()
+                    .unwrap_or("Asked the owner.")
+                    .to_owned()
+            })
+        }
+        ConnectorCommand::Decline { id } => {
+            if pons_api::chat::approvals::in_run() {
+                return Err(anyhow!("only the owner dismisses a sign-in card"));
+            }
+            let root = pons_api::chat::connector_requests::find(id)
+                .map(|r| PathBuf::from(r.repo))
+                .ok_or_else(|| anyhow!("no connector sign-in request #{id}"))?;
+            let declined = dispatch(&root, Request::ChatConnectorDecline { id, by: actor })
+                .await
+                .map_err(|e| anyhow!(e))?;
+            out.print(&declined, || format!("Dismissed sign-in request #{id}"))
+        }
+    }
 }
 
 async fn run_mcp_connection(cwd: &Path, out: &Output, cmd: McpConnectionCommand) -> Result<()> {
@@ -7764,6 +8221,15 @@ fn preview_state(p: &pons_api::Preview) -> String {
     }
 }
 
+/// `on`/`off` (or `true`/`false`) for a switch flag.
+fn parse_on_off(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => Ok(true),
+        "off" | "false" | "no" => Ok(false),
+        other => Err(format!("{other:?}: use on or off")),
+    }
+}
+
 async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<()> {
     match command {
         ChatCommand::Send {
@@ -7830,6 +8296,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     since,
                     limit: Some(limit),
                     wait_ms: None,
+                    decisions_rev: None,
                 },
             )
             .await?;
@@ -7963,6 +8430,10 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             off,
             enable,
             disable,
+            failures,
+            failure_every,
+            risky_add,
+            risky_remove,
         } => {
             let on = match (on, off) {
                 (true, _) => Some(true),
@@ -7975,6 +8446,10 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     on,
                     enable,
                     disable,
+                    failures,
+                    failure_every_secs: failure_every,
+                    risky_add,
+                    risky_remove,
                 },
             )
             .await?;
@@ -7994,6 +8469,17 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                         k.kind.as_str(),
                         k.description
                     ));
+                }
+                let f = &settings.failures;
+                if f.enabled {
+                    text.push_str(&format!(
+                        "\nFailure alerts are on: at most one every {}s (all watched chats together), \
+risky commands always ({}).",
+                        f.every_secs,
+                        f.risky.join(", ")
+                    ));
+                } else {
+                    text.push_str("\nFailure alerts are off.");
                 }
                 text
             })
@@ -8254,6 +8740,30 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             })
         }
         ChatCommand::Decision(command) => decision(command, cwd, out).await,
+        ChatCommand::Task(ChatTaskCommand::Stop { id }) => {
+            pons_api::chat::approvals::refuse_owner_only_in_runs("stopping the chat's commands")
+                .map_err(|e| anyhow!(e))?;
+            // An agent's shell ($PONS_ACTOR) is refused: it's a person's.
+            let by = std::env::var("PONS_ACTOR")
+                .ok()
+                .filter(|a| !a.trim().is_empty())
+                .map(Ok)
+                .unwrap_or_else(|| actor_or_user(None))?;
+            let stopped: pons_api::chat::tasks::StoppedTask =
+                call(cwd, Request::ChatTaskStop { id, by: Some(by) }).await?;
+            out.print(&stopped, || {
+                let what = pons_api::chat::tasks::label(&stopped.task);
+                if stopped.already {
+                    format!("Already stopping {}: {what}", stopped.task.id)
+                } else {
+                    format!("Stopping {}: {what}", stopped.task.id)
+                }
+            })
+        }
+        ChatCommand::Hook(ChatHookCommand::Bash) => {
+            pons_api::chat::bash_hook::run_stdio();
+            Ok(())
+        }
         ChatCommand::Worker => {
             let root = match pons_api::chat::general::resolve(cwd) {
                 Some(general) => general,
@@ -8514,6 +9024,13 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
     let by = std::env::var("PONS_ACTOR")
         .ok()
         .filter(|a| !a.trim().is_empty());
+    // A person in their own terminal (runs were refused above), named:
+    // ponsd doesn't assume who answers (L138).
+    let person = || {
+        by.clone()
+            .or_else(|| Some(pons_core::Actor::human(pons_platform::user_name()).to_string()))
+    };
+    let cli = || Some(pons_api::via::Via::said(pons_api::via::ClientKind::Cli));
     match command {
         DecisionCommand::Answer {
             id,
@@ -8527,7 +9044,8 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
                         id,
                         option,
                         text: message,
-                        by,
+                        by: person(),
+                        via: cli(),
                     },
                 },
             )
@@ -8541,7 +9059,15 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
             })
         }
         DecisionCommand::Dismiss { id } => {
-            let d: Decision = call(cwd, Request::ChatDecisionDismiss { id, by }).await?;
+            let d: Decision = call(
+                cwd,
+                Request::ChatDecisionDismiss {
+                    id,
+                    by: person(),
+                    via: cli(),
+                },
+            )
+            .await?;
             out.print(&d, || format!("Dismissed decision {id}."))
         }
         DecisionCommand::Add {
@@ -8587,8 +9113,16 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
             })
         }
         DecisionCommand::Withdraw { ids, reason } => {
-            let done: Vec<Decision> =
-                call(cwd, Request::ChatDecisionWithdraw { ids, reason, by }).await?;
+            let done: Vec<Decision> = call(
+                cwd,
+                Request::ChatDecisionWithdraw {
+                    ids,
+                    reason,
+                    by,
+                    via: cli(),
+                },
+            )
+            .await?;
             out.print(&done, || match done.len() {
                 1 => "Withdrew 1 decision.".to_owned(),
                 n => format!("Withdrew {n} decisions."),
@@ -8606,6 +9140,8 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
                     answer,
                     message,
                     by,
+                    via: cli(),
+                    in_general: false,
                 },
             )
             .await?;
@@ -8699,24 +9235,47 @@ async fn chat_run(
     }
 }
 
-/// `pons chat status` lines for the chat's running background tasks.
+/// `pons chat status` lines for the chat's running commands: background
+/// tasks, each with its id for `pons chat task stop`, and the turn's
+/// foreground ones.
 fn background_lines(status: &pons_api::ChatStatus) -> String {
-    if status.background_tasks.is_empty() {
-        return String::new();
+    let mut out = String::new();
+    let now = status.host_now.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64)
+    });
+    let line = |t: &pons_api::chat::live::BackgroundTask| {
+        let what = pons_api::chat::tasks::short_label(t, 100);
+        let secs = ((now - t.started_at) / 1000).max(0);
+        let state = if t.stopping { "stopping" } else { "running" };
+        format!("\n    {} {what} ({state}, {})", t.id, short_duration(secs))
+    };
+    if !status.background_tasks.is_empty() {
+        out.push_str(&format!(
+            "\n  background ({}; stop one with `pons chat task stop <id>`, all with `pons chat stop --background`):",
+            status.background_tasks.len()
+        ));
+        for t in &status.background_tasks {
+            out.push_str(&line(t));
+        }
     }
-    let mut out = format!(
-        "\n  background ({}, stop with `pons chat stop --background`):",
-        status.background_tasks.len()
-    );
-    for t in &status.background_tasks {
-        let what = if t.description.trim().is_empty() {
-            t.id.as_str()
-        } else {
-            t.description.trim()
-        };
-        out.push_str(&format!("\n    {what} (running)"));
+    if !status.foreground_tasks.is_empty() {
+        out.push_str("\n  running now (in the turn; stop the turn with `pons chat stop`):");
+        for t in &status.foreground_tasks {
+            out.push_str(&line(t));
+        }
     }
     out
+}
+
+/// "45s", "3m 05s", "1h 02m".
+fn short_duration(secs: i64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m {:02}s", s / 60, s % 60),
+        s => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+    }
 }
 
 /// "42k of 200k tokens (21%)".
@@ -8812,6 +9371,7 @@ async fn follow_chat(
                 since: Some(since),
                 limit: None,
                 wait_ms: Some(pons_api::CHAT_MAX_WAIT_MS),
+                decisions_rev: None,
             },
         )
         .await?;
@@ -9301,8 +9861,11 @@ mod tests {
             ("chat decision mark", "pons_decision_mark"),
             ("chat decision answer", "pons_decision_answer"),
             ("chat decision dismiss", "pons_decision_dismiss"),
+            ("chat task stop", "pons_chat_task_stop"),
             // Internal: the background runner `pons chat send` starts.
             ("chat worker", ""),
+            // Internal: the chat's PreToolUse hook for Bash (#247).
+            ("chat hook bash", ""),
             ("preview start", "pons_preview_start"),
             ("preview list", "pons_previews"),
             ("preview status", "pons_preview_status"),
@@ -9359,6 +9922,18 @@ mod tests {
             ("mcp-connection revoke", "pons_mcp_connection_revoke"),
             ("mcp-connection sign-in", "pons_mcp_connection_sign_in"),
             ("mcp-connection status", "pons_mcp_connection_status"),
+            ("connector list", "pons_connectors"),
+            ("connector add", "pons_connector_add"),
+            ("connector rm", "pons_connector_remove"),
+            ("connector ask", "pons_connector_signin"),
+            // Owner only, on the host: signing in and out opens the owner's
+            // browser or deletes their sign-in (an agent asks with
+            // pons_connector_signin, whose card the owner answers), and
+            // dismissing a card is the owner's answer.
+            ("connector sign-in", ""),
+            ("connector cancel", ""),
+            ("connector sign-out", ""),
+            ("connector decline", ""),
             ("cli status", "pons_cli_status"),
             ("cli install", "pons_cli_install"),
             ("cli uninstall", "pons_cli_uninstall"),

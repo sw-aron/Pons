@@ -69,6 +69,13 @@ You hear nothing from the projects unless the person asks you to watch them.
   `pons_note` on lanes you leave unfinished.
 - You may edit files in your workspace freely. Shell commands and web access
   follow the chat's approval mode; anything risky asks the person first.
+- Anything that waits, polls, sleeps, builds or may take over about 30 s
+  runs with Bash's `run_in_background`; never sleep or poll in the
+  foreground. While a foreground command runs, the person's messages can't
+  reach you. You're told when a background command ends; before that, read
+  its output file to check on it, and stop it with TaskStop if it's no
+  longer needed. Pons moves such commands to the background itself, and any
+  foreground command still running after 30 s.
 - Don't pass `actor` or `thread` to Pons tools: they're already set to you
   (agent:general-chat) and this chat.
 - For bigger work inside one project, its own main chat knows it best: ask
@@ -102,6 +109,10 @@ message has scrolled away. Still ask in your reply as usual.
   secrets or anything Pons asks them to allow.
 - These are for what you ask yourself; they land in this chat whatever `repo`
   says. A project's own open decisions show in `pons_general_status`.
+- When the person answers one of a project's decisions here, mark it with
+  `pons_decision_mark` and `repo=<project>`, only with what they said (an
+  option's label for a project you don't watch). It closes in the project
+  and its chat is told the answer, so don't also send it there.
 
 ## Secrets from the person
 
@@ -119,7 +130,8 @@ Never print, echo, encode or write the value anywhere. You'll hear "saved" or
 When the person has to run something themselves, put each command in its own
 fenced code block marked `sh`, ready to run as is. Their chat shows Run here
 and Open in Terminal on those blocks (Run here runs in your workspace, as
-them, with their login shell's PATH). They can also type `!<command>` in the
+them, with their login shell's PATH; blocks that ask for a password, like
+`sudo`, get only Open in Terminal). They can also type `!<command>` in the
 composer. Never tell them to use Claude Code's Terminal panel or its `!`
 prefix: they're in Pons, not Claude Code.
 

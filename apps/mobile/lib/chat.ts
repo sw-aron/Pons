@@ -1,9 +1,10 @@
 // Following a chat transcript: the first page, then only what's new, from
 // `/v1/events` (main chat) and a since-cursor poll (both chats; the poll is
 // slower while the stream is up).
-import { errorText, GENERAL_CHAT, type ChatEntry, type ChatStatus } from "@pons/client";
+import { errorText, GENERAL_CHAT, type ChatEntry, type ChatStatus, type Decision } from "@pons/client";
 import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { closeDecisionStatus, readDecisionStatus, type DecisionStatus } from "./decisionRules";
 import { useSession } from "./session";
 
 export interface Followed<S extends ChatStatus> {
@@ -13,6 +14,7 @@ export interface Followed<S extends ChatStatus> {
   loading: boolean;
   refresh(): Promise<void>;
   setStatus(s: S): void;
+  closeDecision(d: Decision): void;
 }
 
 /** Merge new entries in by seq (ignoring ones already seen). */
@@ -32,16 +34,26 @@ export function useFollowChat<S extends ChatStatus>(
 ): Followed<S> {
   const { subscribe, events, client } = useSession();
   const [entries, setEntries] = useState<ChatEntry[]>([]);
-  const [status, setStatus] = useState<S | null>(null);
+  const [decisionStatus, setShown] = useState<DecisionStatus<S>>({ status: null, closed: new Map() });
+  const { status } = decisionStatus;
+  // Polls, events and replies to what's done here race; decisions come only
+  // from a status at least as new as the one shown (`decisions_rev`,
+  // decision-sync), so an overtaken poll can't bring back a dismissed one.
+  const setStatus = useCallback((next: S) => setShown((shown) => readDecisionStatus(shown, next)), []);
+  const closeDecision = useCallback((done: Decision) => setShown((shown) => closeDecisionStatus(shown, done)), []);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const lastSeq = useRef<number | undefined>(undefined);
   const loadRef = useRef(load);
   loadRef.current = load;
   const busy = useRef(false);
+  const queued = useRef<boolean | null>(null);
 
   const fetchNew = useCallback(async (full = false) => {
-    if (busy.current) return;
+    if (busy.current) {
+      queued.current = full || queued.current === true;
+      return;
+    }
     busy.current = true;
     try {
       const since = full ? undefined : lastSeq.current;
@@ -58,12 +70,17 @@ export function useFollowChat<S extends ChatStatus>(
     } finally {
       busy.current = false;
       setLoading(false);
+      if (queued.current !== null) {
+        const full = queued.current;
+        queued.current = null;
+        void fetchNew(full);
+      }
     }
-  }, []);
+  }, [setStatus]);
 
   useEffect(() => {
     setEntries([]);
-    setStatus(null);
+    setShown({ status: null, closed: new Map() });
     setLoading(true);
     lastSeq.current = undefined;
     void fetchNew(true);
@@ -98,7 +115,7 @@ export function useFollowChat<S extends ChatStatus>(
         void fetchNew();
       }
     });
-  }, [eventRepo, subscribe, fetchNew]);
+  }, [eventRepo, subscribe, fetchNew, setStatus]);
 
-  return { entries, status, error, loading, refresh: () => fetchNew(), setStatus };
+  return { entries, status, error, loading, refresh: () => fetchNew(), setStatus, closeDecision };
 }

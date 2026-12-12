@@ -100,6 +100,7 @@ async fn entries(client: &mut Client, root: &Path) -> Vec<Value> {
                 since: None,
                 limit: Some(10_000),
                 wait_ms: None,
+                decisions_rev: None,
             },
         )
         .await
@@ -352,6 +353,10 @@ async fn pons_events_wake_the_main_chat() {
                 on: None,
                 enable: vec!["all".into()],
                 disable: vec![],
+                failures: None,
+                failure_every_secs: None,
+                risky_add: vec![],
+                risky_remove: vec![],
             },
         )
         .await

@@ -302,6 +302,41 @@ pub fn login_shell() -> PathBuf {
     PathBuf::from("/bin/sh")
 }
 
+/// Why [`run`] refuses a command that reads a password (L135/#246).
+pub const NEEDS_PASSWORD: &str = "it asks for a password, which needs a terminal: \
+     use Open in Terminal (or run it in your own terminal)";
+
+/// Whether any command in `command` (one per line, or joined by `&&`, `||`,
+/// `;`, `|`, `(`) reads a password from the terminal: `sudo`, `su`, `doas`
+/// or `passwd`. A `!` command has no terminal, so those fail with "a
+/// terminal is required to read the password". The desktop and phone hide
+/// Run here on the same blocks (`passwordRules.ts`, mobile `Markdown.tsx`).
+pub fn needs_password(command: &str) -> bool {
+    const PASSWORD: [&str; 4] = ["sudo", "su", "doas", "passwd"];
+    const PREFIXES: [&str; 9] = [
+        "exec", "time", "command", "nohup", "env", "then", "do", "else", "!",
+    ];
+    let parts = command
+        .replace("$(", "\n")
+        .replace("&&", "\n")
+        .replace("||", "\n");
+    parts
+        .split(['\n', ';', '|', '&', '(', ')', '{', '}', '`'])
+        .any(|part| {
+            let word = part
+                .split_whitespace()
+                .find(|w| !(PREFIXES.contains(w) || is_assignment(w)));
+            word.is_some_and(|w| PASSWORD.contains(&w.rsplit('/').next().unwrap_or(w)))
+        })
+}
+
+/// `NAME=value`: an environment assignment before a command.
+pub(crate) fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 /// Run `command` as `by` (a person; default the local user) in the chat's
 /// directory. Returns at once; the command keeps running in the background.
 pub fn run(target: &Target, command: &str, by: Option<&str>) -> Result<ShellCommand, String> {
@@ -315,6 +350,9 @@ pub fn run(target: &Target, command: &str, by: Option<&str>) -> Result<ShellComm
         .map(str::to_owned)
         .unwrap_or_else(local_user);
     check_person(&by)?;
+    if needs_password(command) {
+        return Err(NEEDS_PASSWORD.into());
+    }
     let cwd = target.cwd()?;
     let (cmd, _) = target.update(|chat, dir| {
         let id = chat.next_seq();
@@ -895,6 +933,41 @@ mod tests {
         assert_eq!(complete_utf8(&s[..1]), 0);
         assert_eq!(complete_utf8(s), 2);
         assert_eq!(complete_utf8(b"abc"), 3);
+    }
+
+    #[test]
+    fn commands_that_read_a_password_are_refused() {
+        for c in [
+            "sudo port install foo",
+            "/usr/bin/sudo ls",
+            "FOO=1 sudo make install",
+            "brew update && sudo softwareupdate -i -a",
+            "cd /tmp; sudo rm -rf x",
+            "echo hi | sudo tee /etc/hosts",
+            "npm ci\nsudo npm i -g pons",
+            "su - admin",
+            "doas reboot",
+            "passwd",
+            "time sudo du -sh /",
+            "if true; then sudo ls; fi",
+            "echo $(sudo cat /etc/sudoers)",
+        ] {
+            assert!(needs_password(c), "{c}");
+        }
+        for c in [
+            "npm test",
+            "grep sudo /etc/sudoers.d/x",
+            "echo \"use sudo later\"",
+            "brew install sudo-prompt",
+            "git log --author=su",
+            "",
+        ] {
+            assert!(!needs_password(c), "{c}");
+        }
+        let root = crate::chat::tests::temp_home().join("repo-shell-sudo");
+        std::fs::create_dir_all(&root).unwrap();
+        let err = run(&Target::new(&root, None), "sudo true", Some("human:me")).unwrap_err();
+        assert_eq!(err, NEEDS_PASSWORD);
     }
 
     #[test]

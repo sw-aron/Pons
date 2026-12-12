@@ -10,6 +10,7 @@ pub mod assets;
 pub mod broker;
 pub mod cloud;
 pub mod config;
+pub mod connectors;
 pub mod devices;
 pub mod disk_guard;
 pub mod general_home;

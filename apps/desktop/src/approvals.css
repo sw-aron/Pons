@@ -33,6 +33,8 @@
 .secret-form { display: flex; flex-direction: column; gap: 6px; }
 .secret-field { display: flex; flex-direction: column; gap: 2px; }
 .secret-input { padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: inherit; font: inherit; }
+/* A textarea, so a pasted key keeps its line breaks; masked like a password field. */
+textarea.secret-input { -webkit-text-security: disc; text-security: disc; resize: none; overflow: hidden; white-space: pre; min-height: 0; line-height: 1.4; }
 .secret-input:focus { outline: none; border-color: var(--acc); }
 .secret-reveal { align-self: flex-start; }
 .secret-choices { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }

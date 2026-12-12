@@ -488,6 +488,30 @@ impl Caller {
         }
     }
 
+    /// Which client this is (L138), from its token alone: a phone ("Pair a
+    /// phone"), another of the owner's machines, or another token. What the
+    /// request claims is kept only as `said`.
+    fn set_via(&self, field: &mut Option<pons_api::via::Via>) {
+        use pons_api::via::{ClientKind, Via};
+        let client = if self.token.is_peer() {
+            ClientKind::Peer
+        } else if self.token.purpose.as_deref() == Some(pons_core::remote::PURPOSE_PHONE) {
+            ClientKind::Phone
+        } else {
+            ClientKind::Remote
+        };
+        let said = field.as_ref().map(|v| v.client).filter(|c| *c != client);
+        *field = Some(Via {
+            client,
+            checked: true,
+            said,
+            device: Some(self.token.name.clone()),
+            token: Some(self.token.id.clone()),
+            pid: None,
+            program: None,
+        });
+    }
+
     /// [`Caller::actor`] for a request's optional actor field.
     fn set_actor(&self, field: &mut Option<String>) -> Result<(), String> {
         *field = Some(self.actor(field.as_deref())?);
@@ -985,6 +1009,17 @@ impl Remote {
                 pons_api::mcp_connections::NOT_OVER_REMOTE,
             );
         }
+        // Connectors (L143) are the owner's Claude Code and Codex on the
+        // host: their sign-in opens the host's browser. So are the cards
+        // that ask for one, which only runs on the host raise.
+        if envelope.request.is_connector()
+            || matches!(
+                envelope.request,
+                Request::ChatConnectorAsk { .. } | Request::ChatConnectorDecline { .. }
+            )
+        {
+            return error(StatusCode::FORBIDDEN, pons_api::connectors::NOT_OVER_REMOTE);
+        }
         // Approval requests come from runs on this machine (`pons mcp`).
         if matches!(envelope.request, Request::ChatApprovalRequest { .. }) {
             return error(
@@ -1035,6 +1070,21 @@ impl Remote {
             Ok(d) => d,
             Err(response) => return response,
         };
+        // An answer given in the general chat is marked where that chat is:
+        // its evidence is this computer's General transcript, which a caller
+        // over remote access doesn't speak for (decision-sync).
+        if matches!(
+            envelope.request,
+            Request::ChatDecisionMark {
+                in_general: true,
+                ..
+            }
+        ) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "an answer given in the general chat is marked by the general chat on its own computer, not over remote access",
+            );
+        }
         // The main chat starts any agent and lands, so talking to it (or
         // resetting or ending it) needs what starting an unscoped agent
         // needs (maintainer). Choosing which events wake it is the same: they
@@ -1132,6 +1182,7 @@ impl Remote {
             | Request::ChatDecisionWithdraw { by, .. }
             | Request::ChatDecisionMark { by, .. }
             | Request::ChatUnsend { by, .. }
+            | Request::ChatTaskStop { by, .. }
             // Secret requests (L120): filling in, declining and deleting are
             // a person's (`secrets`, checked above), so a peer's General is
             // refused by `chat::secrets` with nothing stored. Asking is
@@ -1156,6 +1207,10 @@ impl Remote {
         };
         if let Err(why) = converted {
             return error(StatusCode::BAD_REQUEST, &why);
+        }
+        // Which client closes a decision: the token's, never the claim.
+        if let Some(via) = envelope.request.via_mut() {
+            caller.set_via(via);
         }
         let id = envelope.id;
         let mut result = crate::handle(&self.daemon, envelope).await;
@@ -2609,6 +2664,57 @@ fn events_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_provenance_comes_from_the_authenticated_token() {
+        use pons_api::via::{ClientKind, Via};
+        for (purpose, expected) in [
+            (Some(pons_core::remote::PURPOSE_PHONE), ClientKind::Phone),
+            (Some(pons_core::remote::PURPOSE_PEER), ClientKind::Peer),
+            (None, ClientKind::Remote),
+        ] {
+            let caller = Caller {
+                token: TokenRecord {
+                    id: "device-id".into(),
+                    name: "paired device".into(),
+                    scope: pons_core::remote::Scope::Write,
+                    hash: String::new(),
+                    created_at: 0,
+                    purpose: purpose.map(str::to_owned),
+                    node: Some("node-id".into()),
+                },
+                principal: Principal::Token("paired device".into()),
+            };
+            for supplied in [
+                None,
+                Some(Via {
+                    client: ClientKind::Desktop,
+                    checked: true,
+                    said: Some(ClientKind::Phone),
+                    device: Some("supplied device".into()),
+                    token: Some("supplied token".into()),
+                    pid: Some(42),
+                    program: Some("supplied program".into()),
+                }),
+            ] {
+                let said = supplied.as_ref().map(|v| v.client);
+                let mut recorded = supplied;
+                caller.set_via(&mut recorded);
+                assert_eq!(
+                    recorded,
+                    Some(Via {
+                        client: expected,
+                        checked: true,
+                        said,
+                        device: Some("paired device".into()),
+                        token: Some("device-id".into()),
+                        pid: None,
+                        program: None,
+                    })
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_claimed_agent_is_never_made_the_owner() {

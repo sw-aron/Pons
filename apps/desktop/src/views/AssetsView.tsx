@@ -2,7 +2,8 @@
 // key list across your config and your repos, so you can see what each
 // project has and what's duplicated. Sharing them comes in milestone 6.
 // Machines (#134) live here too: the owner's computers and where checks run.
-// So do secrets and MCP connections (L127), the machine-level things agents use.
+// So do secrets and MCP connections (L127), the machine-level things agents use,
+// and connectors (L143): Claude Code's and Codex's own MCP servers and sign-ins.
 
 import { useEffect, useMemo, useState } from "react";
 import { api, type Asset, type AssetKind } from "../api";
@@ -10,6 +11,7 @@ import { Empty, ErrorBox, Spinner, usePoll } from "../ui";
 import { TopBar } from "./LaneView";
 import { SecretsSection } from "./Secrets";
 import { MCP_CONNECTIONS_ID, McpConnectionsSection } from "./McpConnections";
+import { CONNECTORS_ID, ConnectorsSection } from "./Connectors";
 import { MachinesSection, YourMachines } from "./Machines";
 
 const KINDS: { kind: AssetKind | "all"; label: string }[] = [
@@ -21,7 +23,7 @@ const KINDS: { kind: AssetKind | "all"; label: string }[] = [
   { kind: "env_keys", label: "Env keys" },
 ];
 
-export type AssetsSection = "machines" | "mcp-connections";
+export type AssetsSection = "machines" | "mcp-connections" | "connectors";
 
 export function AssetsView({ section, at }: { section?: AssetsSection; at?: number } = {}) {
   const assets = usePoll(() => api.assets(), [], 0);
@@ -51,6 +53,7 @@ export function AssetsView({ section, at }: { section?: AssetsSection; at?: numb
   useEffect(() => {
     if (section === "machines") document.getElementById("assets-machines")?.scrollIntoView({ block: "start" });
     if (section === "mcp-connections") document.getElementById(MCP_CONNECTIONS_ID)?.scrollIntoView({ block: "start" });
+    if (section === "connectors") document.getElementById(CONNECTORS_ID)?.scrollIntoView({ block: "start" });
   }, [section, at]);
 
   const groups = useMemo(() => {
@@ -74,6 +77,7 @@ export function AssetsView({ section, at }: { section?: AssetsSection; at?: numb
             only names. Sharing these between projects is coming next.
           </p>
           <SecretsSection />
+          <ConnectorsSection />
           <McpConnectionsSection />
           <YourMachines />
           <MachinesSection />

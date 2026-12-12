@@ -14,6 +14,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ChatView } from "../components/Chat";
 import { secretActions } from "../components/Secrets";
 import { Decisions } from "../components/Decisions";
+import { Running } from "../components/Running";
 import { active as exitActive, ask as askExit, ExitRow } from "../components/Exit";
 import { headerAction } from "../components/ui";
 import { choose, confirm } from "../lib/confirm";
@@ -94,7 +95,6 @@ export default function MainChat() {
     }
   };
 
-  const background = st?.background_tasks ?? [];
   const stopBackground = async () => {
     if (await confirm("Stop background tasks?", "This closes the chat's Claude Code process (a running turn stops too). Your next message picks up the same conversation.", "Stop")) {
       chat.setStatus(await client.chatStop(repo, false, true));
@@ -179,19 +179,33 @@ export default function MainChat() {
           await chat.refresh();
         }}
         secrets={canAdmin(me, demo) ? secretActions(client, repo, chat.refresh) : undefined}
-        aboveComposer={canWrite(me, demo) ? (
-          <Decisions
-            decisions={st?.decisions ?? []}
-            answer={async (id, choice) => {
-              chat.setStatus((await client.decisionAnswer(repo, id, choice)).status);
-              await chat.refresh();
-            }}
-            dismiss={async (id) => {
-              await client.decisionDismiss(repo, id);
-              await chat.refresh();
-            }}
-          />
-        ) : null}
+        aboveComposer={
+          <>
+            {/* What it runs now, each with Stop (#247): stopping one is the owner's, like `!`. */}
+            <Running
+              status={st}
+              entries={chat.entries}
+              onStop={owner ? async (id) => {
+                await client.chatTaskStop(repo, id);
+                await chat.refresh();
+              } : undefined}
+              onStopAll={canWrite(me, demo) ? stopBackground : undefined}
+            />
+            {canWrite(me, demo) && (
+              <Decisions
+                decisions={st?.decisions ?? []}
+                answer={async (id, choice) => {
+                  chat.setStatus((await client.decisionAnswer(repo, id, choice)).status);
+                  await chat.refresh();
+                }}
+                dismiss={async (id) => {
+                  chat.closeDecision(await client.decisionDismiss(repo, id));
+                  await chat.refresh();
+                }}
+              />
+            )}
+          </>
+        }
         initialText={draft}
         autoFocus
         empty={general
@@ -249,19 +263,6 @@ export default function MainChat() {
                 </Pressable>
               )}
             </View>
-            {background.length > 0 && (
-              <View style={[s.head, { borderBottomColor: t.border }]}>
-                <Text style={{ color: t.text3, fontSize: 12, flex: 1, marginRight: space.sm }} numberOfLines={2}>
-                  {background.length === 1 ? "Background task" : `${background.length} background tasks`}:{" "}
-                  {background.map((b) => b.description.trim() || b.id).join(" · ")}
-                </Text>
-                {canWrite(me, demo) && (
-                  <Pressable onPress={() => void stopBackground()} hitSlop={8}>
-                    <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>Stop</Text>
-                  </Pressable>
-                )}
-              </View>
-            )}
             </>
           ) : null
         }

@@ -223,6 +223,7 @@ async fn ponsd_finishes_a_clean_exit_and_pauses_a_failing_one() {
                 since: None,
                 limit: Some(200),
                 wait_ms: None,
+                decisions_rev: None,
             },
         )
         .await

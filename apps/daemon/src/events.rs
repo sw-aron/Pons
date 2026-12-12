@@ -75,6 +75,9 @@ pub async fn watch_notifications(interval: std::time::Duration, daemon: crate::D
             prev_start = None;
             continue;
         }
+        // Failure alerts (#244) from the running agents of repos whose
+        // chat wants events.
+        chats.follow_agents(&chat_repos);
         let started = now_ms();
         let all = watcher.poll_all().await;
         if listening {

@@ -37,6 +37,8 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 struct Env {
+    /// Stops what still runs from the temp dir (#249), before it goes.
+    _reaper: pons_testkit::Reaper,
     tmp: tempfile::TempDir,
     root: PathBuf,
     path: String,
@@ -64,6 +66,7 @@ impl Env {
         let env = Env {
             path: format!("{}:{}", bin.display(), pons_testkit::base_path()),
             root,
+            _reaper: pons_testkit::Reaper::new(tmp.path()),
             tmp,
         };
         env.ok(&["init", "--lanes-dir", "../lanes"], &[]);
@@ -690,6 +693,65 @@ fn mcp_asks_runs_and_refuses_runs_the_owners_tools() {
     assert!(is_error && text.contains("pons_secret_ask"), "{text}");
 
     env.assert_nowhere(&[VALUE]);
+}
+
+#[test]
+fn multiline_values_stay_in_the_keychain_and_out_of_mcp_results() {
+    let env = Env::new();
+    let vars = env.main_chat();
+    let mut chat = Mcp::start(&env, &with(&vars));
+    let (is_error, text) = chat.call(
+        "pons_secret_ask",
+        json!({ "name": "PEM_KEY", "reason": "sign the test artifact" }),
+    );
+    assert!(!is_error, "{text}");
+    let asked: Value = serde_json::from_str(&text).unwrap();
+    let id = asked["request"]["id"].as_u64().unwrap();
+    let body = ["SYNTHETICmultiline0123456789", "YQ=="];
+    let pem = format!(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+        body[0], body[1]
+    );
+    let mut owner = Mcp::start(&env, &[("REVIEW_PEM", &pem)]);
+    let (is_error, filled) = owner.call(
+        "pons_secret_fill",
+        json!({ "id": id, "from_env": "REVIEW_PEM" }),
+    );
+    assert!(!is_error, "{filled}");
+    assert!(!filled.contains("SYNTHETIC"));
+    drop(owner);
+    let items = keychain_items(&env);
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(env.keychain().join(&items[0])).unwrap(),
+        pem
+    );
+
+    // A command can print only some lines, or prefix each with diagnostic
+    // text, on either stream. Those results still must not reveal a line.
+    let (is_error, text) = chat.call(
+        "pons_secret_run",
+        json!({
+            "command": ["sh", "-c", "printf '%s' \"$PEM_KEY\" | sed -n '2p'; printf '%s' \"$PEM_KEY\" | sed 's/^/diagnostic: /' >&2"],
+            "secrets": ["PEM_KEY"]
+        }),
+    );
+    assert!(!is_error, "{text}");
+    assert!(!text.contains("SYNTHETIC"), "{text}");
+    assert!(!text.contains(body[1]), "short final line is hidden too");
+    let run: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(run["stdout"], "[secret:PEM_KEY]\n");
+    assert!(
+        run["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("diagnostic: [secret:PEM_KEY]")
+    );
+    let (is_error, status) = chat.call("pons_chat_status", json!({}));
+    assert!(!is_error && !status.contains("SYNTHETIC"), "{status}");
+    let (is_error, requests) = chat.call("pons_secret_requests", json!({}));
+    assert!(!is_error && !requests.contains("SYNTHETIC"), "{requests}");
+    env.assert_nowhere(&body);
 }
 
 #[test]

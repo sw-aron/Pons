@@ -3,6 +3,7 @@
 // React elements (never raw HTML), so model output can't inject markup.
 
 import { useState, type ReactNode } from "react";
+import { needsPassword } from "./passwordRules";
 import { ExternalLink } from "./ui";
 
 /** What a chat can do with a shell code block (#147); Copy is always there. */
@@ -47,6 +48,8 @@ export function commandOf(text: string): string {
 function CodeBlock({ lang, text, actions }: { lang: string; text: string; actions?: CodeActions }) {
   const [copied, setCopied] = useState(false);
   const shell = isShellBlock(lang, text);
+  // Run here has no terminal to type a password into (L135): Open in Terminal only.
+  const runnable = shell && !needsPassword(commandOf(text));
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(shell ? commandOf(text) : text);
@@ -64,12 +67,12 @@ function CodeBlock({ lang, text, actions }: { lang: string; text: string; action
         <span className="grow" />
         <div className="md-code-actions">
         <button type="button" className="btn small code-action" onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</button>
-        {shell && actions?.run && (
+        {runnable && actions?.run && (
           <button type="button" className="btn small code-action" title={`Run it ${actions.runOn ? `on ${actions.runOn}` : "here"} as you, with your full access (never in the agents' sandbox), in this chat's directory`}
             onClick={() => actions.run!(commandOf(text))}>{actions.runOn ? `Run on ${actions.runOn}` : "Run here"}</button>
         )}
         {shell && actions?.openInTerminal && (
-          <button type="button" className="btn small code-action" title="Open your terminal in this chat's directory and run it there"
+          <button type="button" className="btn small code-action" title={runnable ? "Open your terminal in this chat's directory and run it there" : "It asks for a password, so it runs in your terminal (in this chat's directory)"}
             onClick={() => actions.openInTerminal!(commandOf(text))}>Open in Terminal</button>
         )}
         </div>

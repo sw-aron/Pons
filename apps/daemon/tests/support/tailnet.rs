@@ -117,6 +117,9 @@ impl Tailscale {
 
 /// A machine: its `ponsd` and everything that's its own.
 pub struct Machine {
+    /// Stops what its `ponsd` left running from its dir (live chats, agents)
+    /// when the test ends (#249).
+    _reaper: pons_testkit::Reaper,
     pub dir: PathBuf,
     pub tailscale: Tailscale,
     pub port: u16,
@@ -131,6 +134,7 @@ impl Machine {
         let dir = tmp.join(name);
         std::fs::create_dir_all(dir.join("home")).unwrap();
         Machine {
+            _reaper: pons_testkit::Reaper::new(&dir),
             tailscale: Tailscale::new(&dir.join("tailscale"), me, peers),
             dir,
             port: free_port(),

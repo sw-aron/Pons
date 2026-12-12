@@ -224,6 +224,10 @@ async fn a_peers_general_cannot_answer_the_owners_decisions() {
             .unwrap();
         assert_eq!(answered["decision"]["state"], "answered", "{answered}");
         assert_eq!(answered["decision"]["closed_by"], "human:macbook");
+        // Which client (L138): the peer token's machine, whatever it claims.
+        let via = &answered["decision"]["closed_via"];
+        assert_eq!(via["client"], "peer", "{answered}");
+        assert_eq!(via["checked"], true, "{answered}");
     }
     // ... from the phone ...
     let envelope = json!({"id": 1, "repo": project, "method": "chat_decision_answer",
@@ -235,13 +239,30 @@ async fn a_peers_general_cannot_answer_the_owners_decisions() {
     let answered = &reply["result"];
     assert_eq!(answered["decision"]["state"], "answered", "{reply}");
     assert_eq!(answered["decision"]["closed_by"], "human:phone", "{reply}");
-    // ... and on the mini itself.
-    let answer = json!({"method": "chat_decision_answer",
+    // A token not made by "Pair a phone" is just a remote token, by name.
+    let via = &answered["decision"]["closed_via"];
+    assert_eq!(
+        (&via["client"], &via["device"]),
+        (&json!("remote"), &json!("phone"))
+    );
+    // ... and on the mini itself, from its app, which names the person and
+    // itself; a local request that names neither isn't the owner's (L138).
+    let bare = json!({"method": "chat_decision_answer",
         "params": {"id": open[3], "text": "Something else"}});
+    let e = there(&mini, &project, bare).await.unwrap_err();
+    assert!(e.contains("say who"), "{e}");
+    let answer = json!({"method": "chat_decision_answer",
+        "params": {"id": open[3], "text": "Something else", "by": "human:owner",
+            "via": {"client": "desktop"}}});
     let answered = there(&mini, &project, answer).await.unwrap();
     assert_eq!(answered["decision"]["state"], "answered", "{answered}");
-    let closed_by = answered["decision"]["closed_by"].as_str().unwrap();
-    assert!(closed_by.starts_with("human:"), "{answered}");
+    assert_eq!(
+        answered["decision"]["closed_by"], "human:owner",
+        "{answered}"
+    );
+    let via = &answered["decision"]["closed_via"];
+    assert_eq!(via["client"], "desktop", "{answered}");
+    assert_eq!(via["pid"], std::process::id(), "{answered}");
     let left = there(
         &mini,
         &project,

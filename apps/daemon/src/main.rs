@@ -156,7 +156,7 @@ impl Daemon {
         // So does a decision (L116) recorded, answered or closed.
         // So does a secret request (L120) asked, answered or deleted in the
         // main chat or General: its status carries the cards (names and
-        // reasons only).
+        // reasons only). So does a connector sign-in request (L143).
         let decision_event = matches!(
             request,
             Request::ChatDecisionAdd { .. }
@@ -167,7 +167,17 @@ impl Daemon {
                 | Request::ChatSecretFill { .. }
                 | Request::ChatSecretDecline { .. }
                 | Request::ChatSecretDelete { .. }
-        ) || matches!(&request, Request::ChatSecretAsk { lane: None, .. });
+                | Request::ChatConnectorDecline { .. }
+        ) || matches!(
+            &request,
+            Request::ChatSecretAsk { lane: None, .. }
+                | Request::ChatConnectorAsk { lane: None, .. }
+        );
+        // And anything else that changes the open decisions: taking back an
+        // answer (unsend, a cleared queue) opens its decision again. The
+        // phone follows a chat by these events (decision-sync).
+        let decisions_before =
+            (!decision_event && request.is_write()).then(|| pons_api::chat::decisions::rev(&root));
         let repo = root.clone();
         // The chat whose `!` commands this request may start or move.
         let shell_target = pons_api::chat::shell::Target::new(
@@ -196,7 +206,9 @@ impl Daemon {
                 "approval": approval,
             }));
         }
-        if decision_event && result.is_ok() {
+        let decisions_changed =
+            decisions_before.is_some_and(|before| before != pons_api::chat::decisions::rev(&repo));
+        if (decision_event || decisions_changed) && result.is_ok() {
             events::emit(serde_json::json!({
                 "type": "chat",
                 "event": "status",
@@ -271,6 +283,16 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     // Chats with queued messages or a turn whose runner went away (the
     // daemon restarted mid-turn) carry on.
     let runtime = tokio::runtime::Handle::current();
+    // A connector sign-in that ends (L143) tells the apps, and wakes the
+    // chat whose card it answered.
+    {
+        let daemon = daemon.clone();
+        let runtime = runtime.clone();
+        pons_api::connectors::set_hooks(pons_api::connectors::Hooks {
+            emit: events::emit,
+            wake: Box::new(move |root| daemon.ensure_chat_runner(&runtime, root)),
+        });
+    }
     for repo in pons_api::registered_repos().unwrap_or_default() {
         daemon.ensure_chat_runner(&runtime, Path::new(&repo.path));
     }
@@ -524,6 +546,9 @@ async fn poll_devices() {
 }
 
 async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
+    // Which process is on the other end, as the OS says (L138): recorded
+    // with the requests that say which client sent them.
+    let peer = pons_platform::local::peer_pid(&stream);
     let (read, mut write) = pons_platform::local::split(stream);
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
@@ -531,13 +556,16 @@ async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
             continue;
         }
         let reply = match serde_json::from_str::<Envelope>(&line) {
-            Ok(envelope) => {
+            Ok(mut envelope) => {
                 let id = envelope.id;
+                envelope.request.arrived_locally(peer);
                 // MCP connections' servers (L127): ponsd calls them, with
                 // their tokens, for runs on this machine; only from here.
                 // General reaching another machine (L117): the same.
                 let result = if envelope.request.is_mcp_connection() {
                     mcp_connection(envelope).await
+                } else if envelope.request.is_connector() {
+                    connector(envelope).await
                 } else {
                     match elsewhere::intercept(&daemon, &envelope).await {
                         Some(result) => result,
@@ -578,6 +606,29 @@ async fn mcp_connection(envelope: Envelope) -> Result<serde_json::Value, String>
     tokio::task::spawn_blocking(move || pons_api::mcp_connections::serve(&repo, request))
         .await
         .map_err(|e| format!("the MCP connection call failed: {e}"))?
+}
+
+/// A connector request (L143), off the async threads: it runs the owner's
+/// `claude` and `codex` (a sign-in carries on in a thread of its own).
+async fn connector(envelope: Envelope) -> Result<serde_json::Value, String> {
+    let Envelope { request, .. } = envelope;
+    let write = request.is_write();
+    let method = serde_json::to_value(&request)
+        .ok()
+        .and_then(|v| v["method"].as_str().map(str::to_owned));
+    let result = tokio::task::spawn_blocking(move || pons_api::connectors::serve(request, true))
+        .await
+        .map_err(|e| format!("the connector request failed: {e}"))?;
+    if write {
+        // Which request, and whether it worked: never what a CLI printed.
+        events::emit(serde_json::json!({
+            "type": "connector",
+            "event": "request",
+            "method": method,
+            "ok": result.is_ok(),
+        }));
+    }
+    result
 }
 
 pub(crate) async fn handle(

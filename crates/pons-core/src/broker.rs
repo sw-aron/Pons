@@ -24,6 +24,9 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+mod split;
+pub use split::MAX_VALUE_LEN;
+
 /// The keychain service every Pons secret is stored under.
 pub const SERVICE: &str = "pons";
 
@@ -475,20 +478,45 @@ impl Injection {
         )
     }
 
-    /// Whether `text` contains a value; returns the secret's name.
+    /// Whether `text` contains a value (or a line of one, see
+    /// [`needles`]); returns the secret's name.
     pub fn find_in(&self, text: &str) -> Option<&str> {
         self.vars
             .iter()
-            .filter(|v| v.value.len() >= MIN_REDACT_LEN)
-            .find(|v| text.contains(&v.value))
+            .find(|v| needles(&v.value).any(|n| text.contains(n)))
             .map(|v| v.name.as_str())
     }
 }
 
+/// What gives a value away in some text: the value itself and, for one of
+/// several lines (a PEM key), each of its lines too (without a `\r`), since
+/// a command may print only some of them. The value must be at least
+/// [`MIN_REDACT_LEN`] bytes; its nonempty lines may be shorter (a PEM's
+/// final body line often is). A PEM block's `-----BEGIN …-----`/
+/// `-----END …-----` lines say nothing secret and are left.
+fn needles(value: &str) -> impl Iterator<Item = &str> {
+    let redact = value.len() >= MIN_REDACT_LEN;
+    let lines = (redact && value.contains('\n')).then(|| {
+        value.lines().map(|l| l.trim_end_matches('\r')).filter(|l| {
+            let line = l.trim();
+            !l.is_empty()
+                && !((line.starts_with("-----BEGIN ") || line.starts_with("-----END "))
+                    && line.ends_with("-----"))
+        })
+    });
+    redact
+        .then_some(value)
+        .into_iter()
+        .chain(lines.into_iter().flatten())
+}
+
 /// Replace each value (at least [`MIN_REDACT_LEN`] bytes) with `[secret:NAME]`,
-/// longest first so a value containing another is replaced whole.
+/// longest first so a value containing another is replaced whole. A value
+/// of several lines is also replaced line by line ([`needles`]).
 pub fn redact_with<'a>(text: &str, values: impl Iterator<Item = (&'a str, &'a str)>) -> String {
-    let mut pairs: Vec<(&str, &str)> = values.filter(|(_, v)| v.len() >= MIN_REDACT_LEN).collect();
+    let mut pairs: Vec<(&str, &str)> = values
+        .flat_map(|(name, value)| needles(value).map(move |n| (name, n)))
+        .collect();
     if pairs.is_empty() {
         return text.to_owned();
     }
@@ -549,24 +577,36 @@ impl Backend {
         }
     }
 
+    /// Store `value` as `name`, replacing what's there: in one keychain item
+    /// if it fits, else in numbered parts ([`split`]). Errors never hold the
+    /// value.
     pub(crate) fn store(&self, name: &str, value: &str) -> Result<(), String> {
+        split::store(self, name, value).map_err(|e| without_value(&e, value))
+    }
+
+    /// The value stored as `name`, joined from its parts if it has them.
+    pub(crate) fn fetch(&self, name: &str) -> Result<Option<String>, String> {
+        split::fetch(self, name)
+    }
+
+    /// Delete `name` and all its parts (missing is fine).
+    pub(crate) fn delete(&self, name: &str) -> Result<(), String> {
+        split::delete(self, name)
+    }
+
+    /// The longest value one item holds, in bytes.
+    fn item_max(&self, name: &str) -> usize {
         match self {
-            Backend::MacKeychain => {
-                // The value goes in on stdin, hex encoded, so it is never in
-                // any process's arguments.
-                let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
-                let line = format!(
-                    "add-generic-password -U -s {SERVICE} -a {name} -l pons:{name} -X {hex}\n"
-                );
-                let out = run_with_stdin("security", &["-i"], &line)?;
-                if !out.status.success() || !out.stderr.is_empty() {
-                    return Err(format!(
-                        "storing {name} in the keychain failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
-                Ok(())
-            }
+            Backend::MacKeychain => mac_keychain::room(SERVICE, name),
+            Backend::SecretTool => usize::MAX,
+            Backend::WindowsCredentials => WINDOWS_ITEM_MAX,
+            Backend::File(_) => FILE_ITEM_MAX,
+        }
+    }
+
+    fn store_item(&self, name: &str, value: &str) -> Result<(), String> {
+        match self {
+            Backend::MacKeychain => mac_keychain::store(SERVICE, name, value),
             Backend::SecretTool => {
                 let label = format!("--label=pons:{name}");
                 let out = run_with_stdin(
@@ -602,27 +642,9 @@ impl Backend {
         }
     }
 
-    pub(crate) fn fetch(&self, name: &str) -> Result<Option<String>, String> {
+    fn fetch_item(&self, name: &str) -> Result<Option<String>, String> {
         match self {
-            Backend::MacKeychain => {
-                let out = run_with_stdin(
-                    "security",
-                    &["find-generic-password", "-s", SERVICE, "-a", name, "-g"],
-                    "",
-                )?;
-                if out.status.code() == Some(44) {
-                    return Ok(None);
-                }
-                if !out.status.success() {
-                    return Err(format!(
-                        "reading {name} from the keychain failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
-                parse_security_password(&String::from_utf8_lossy(&out.stderr))
-                    .map(Some)
-                    .ok_or_else(|| format!("could not read {name} from the keychain's reply"))
-            }
+            Backend::MacKeychain => mac_keychain::fetch(SERVICE, name),
             Backend::SecretTool => {
                 let out = run_with_stdin(
                     "secret-tool",
@@ -650,23 +672,9 @@ impl Backend {
         }
     }
 
-    pub(crate) fn delete(&self, name: &str) -> Result<(), String> {
+    fn delete_item(&self, name: &str) -> Result<(), String> {
         match self {
-            Backend::MacKeychain => {
-                let out = run_with_stdin(
-                    "security",
-                    &["delete-generic-password", "-s", SERVICE, "-a", name],
-                    "",
-                )?;
-                if out.status.success() || out.status.code() == Some(44) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "deleting {name} from the keychain failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ))
-                }
-            }
+            Backend::MacKeychain => mac_keychain::delete(SERVICE, name),
             Backend::SecretTool => secret_tool_delete("secret-tool", name),
             Backend::WindowsCredentials => windows_credentials::delete(name),
             Backend::File(dir) => {
@@ -681,6 +689,117 @@ impl Backend {
                     Err(e) => Err(format!("deleting {name}: {e}")),
                 }
             }
+        }
+    }
+}
+
+impl split::Items for Backend {
+    fn item_max(&self, account: &str) -> usize {
+        Backend::item_max(self, account)
+    }
+    fn store_item(&self, account: &str, value: &str) -> Result<(), String> {
+        Backend::store_item(self, account, value)
+    }
+    fn fetch_item(&self, account: &str) -> Result<Option<String>, String> {
+        Backend::fetch_item(self, account)
+    }
+    fn delete_item(&self, account: &str) -> Result<(), String> {
+        Backend::delete_item(self, account)
+    }
+}
+
+/// The longest command line `security -i` reads, in bytes, without its line
+/// break. A longer one is cut there and the rest run as another command,
+/// which stores part of a value and echoes the rest in an error.
+const MAC_LINE_MAX: usize = 4095;
+
+/// The longest value a Windows credential holds (`CRED_MAX_CREDENTIAL_BLOB_SIZE`).
+const WINDOWS_ITEM_MAX: usize = 2560;
+
+/// The longest value one item of the file backend (tests only) holds: about
+/// as much as the macOS keychain's, so tests split values where macOS does.
+pub const FILE_ITEM_MAX: usize = 2000;
+
+/// One macOS keychain item at a time, through `security`, under `service`
+/// (always [`SERVICE`] but in a test that uses a throwaway one).
+mod mac_keychain {
+    use super::{MAC_LINE_MAX, parse_security_password, run_with_stdin};
+
+    /// The `security -i` command that stores hex-encoded `hex` as `name`.
+    fn add_command(service: &str, name: &str, hex: &str) -> String {
+        format!("add-generic-password -U -s {service} -a {name} -l {service}:{name} -X {hex}")
+    }
+
+    /// The longest value one item under `name` takes through `security -i`:
+    /// what's left of a line, hex encoded.
+    pub fn room(service: &str, name: &str) -> usize {
+        MAC_LINE_MAX.saturating_sub(add_command(service, name, "").len()) / 2
+    }
+
+    /// The `security -i` command that stores `value` as `name`, or why it
+    /// can't (too long for one line; [`super::Backend::store`] splits values
+    /// so that never happens). The error never holds the value.
+    pub fn add_line(service: &str, name: &str, value: &str) -> Result<String, String> {
+        let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+        let line = add_command(service, name, &hex);
+        if line.len() > MAC_LINE_MAX {
+            return Err(format!(
+                "storing {name} in the keychain failed: the value is {} bytes, and one keychain item takes at most {} \
+                 (nothing was stored)",
+                value.len(),
+                room(service, name)
+            ));
+        }
+        Ok(line + "\n")
+    }
+
+    pub fn store(service: &str, name: &str, value: &str) -> Result<(), String> {
+        // The value goes in on stdin, hex encoded, so it is never in any
+        // process's arguments.
+        let line = add_line(service, name, value)?;
+        let out = run_with_stdin("security", &["-i"], &line)?;
+        if !out.status.success() || !out.stderr.is_empty() {
+            return Err(format!(
+                "storing {name} in the keychain failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn fetch(service: &str, name: &str) -> Result<Option<String>, String> {
+        let out = run_with_stdin(
+            "security",
+            &["find-generic-password", "-s", service, "-a", name, "-g"],
+            "",
+        )?;
+        if out.status.code() == Some(44) {
+            return Ok(None);
+        }
+        if !out.status.success() {
+            return Err(format!(
+                "reading {name} from the keychain failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        parse_security_password(&String::from_utf8_lossy(&out.stderr))
+            .map(Some)
+            .ok_or_else(|| format!("could not read {name} from the keychain's reply"))
+    }
+
+    pub fn delete(service: &str, name: &str) -> Result<(), String> {
+        let out = run_with_stdin(
+            "security",
+            &["delete-generic-password", "-s", service, "-a", name],
+            "",
+        )?;
+        if out.status.success() || out.status.code() == Some(44) {
+            Ok(())
+        } else {
+            Err(format!(
+                "deleting {name} from the keychain failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
         }
     }
 }
@@ -748,6 +867,8 @@ fn file_name(name: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(windows)]
 mod windows_credentials {
     use pons_platform::credentials;
+
+    const _: () = assert!(super::WINDOWS_ITEM_MAX == credentials::MAX_LEN);
 
     fn target(name: &str) -> String {
         let hash = crate::remote::hash_token(name);
@@ -842,9 +963,17 @@ impl SecretValue {
         Self(value.into())
     }
 
-    /// The value with trailing line breaks taken off (a paste often has one).
+    /// The value as it's kept: a one-line value without the line breaks a
+    /// paste often brings at its end; a value of several lines (a PEM key)
+    /// exactly as given, since some (OpenSSH private keys) need their last
+    /// line break.
     fn trimmed(&self) -> &str {
-        self.0.trim_end_matches(['\n', '\r'])
+        let one_line = self.0.trim_end_matches(['\n', '\r']);
+        if one_line.contains('\n') {
+            &self.0
+        } else {
+            one_line
+        }
     }
 
     /// Why this value can't be saved from a card, or `None`. Never quotes it.
@@ -867,8 +996,33 @@ impl SecretValue {
         if v.contains('\0') {
             return Some("the value contains a NUL character".into());
         }
-        None
+        pem_problem(v)
     }
+}
+
+/// Why a value that looks like a PEM block (a private key, a certificate)
+/// can't be right: its line breaks were lost on the way (a one-line field
+/// drops them), or only part of it came (a terminal read one line). Never
+/// quotes it.
+fn pem_problem(v: &str) -> Option<String> {
+    if !v.contains("-----BEGIN ") {
+        return None;
+    }
+    if !v.contains('\n') {
+        return Some(
+            "that looks like a key or certificate whose line breaks were lost (it's all on one line); \
+             paste it into the card's field as it is, or pipe the file to `pons secret fill` (… < key.pem)"
+                .into(),
+        );
+    }
+    if !v.contains("-----END ") {
+        return Some(
+            "that looks like only the start of a key or certificate (no -----END line); \
+             paste all of it, or pipe the file to `pons secret fill` (… < key.pem)"
+                .into(),
+        );
+    }
+    None
 }
 
 impl std::fmt::Debug for SecretValue {
@@ -1129,6 +1283,165 @@ mod tests {
         );
     }
 
+    /// A synthetic PEM-shaped value (not a key), `lines` body lines long.
+    fn fake_pem(lines: usize) -> String {
+        let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        for i in 0..lines {
+            pem.push_str(&format!("SYNTHETICbody{i:04}{}\n", "A".repeat(50)));
+        }
+        pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+        pem
+    }
+
+    /// A value of several lines is kept exactly, its last line break too
+    /// (OpenSSH keys need it); a one-line value loses the ones a paste
+    /// brings. Keys whose line breaks were lost, or only begun, are refused.
+    #[test]
+    fn multi_line_values_are_kept_exactly() {
+        let pem = fake_pem(6);
+        let value = SecretValue::new(pem.clone());
+        assert_eq!(value.problem(), None);
+        assert_eq!(value.trimmed(), pem, "kept as given");
+        let crlf = SecretValue::new(pem.replace('\n', "\r\n"));
+        assert_eq!(crlf.trimmed(), pem.replace('\n', "\r\n"));
+        assert_eq!(
+            SecretValue::new("sk_test_SYNTHETIC_0123\r\n").trimmed(),
+            "sk_test_SYNTHETIC_0123"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let account = pasted_account(9).unwrap();
+        let backend = Backend::File(tmp.path().to_owned());
+        backend.store(&account, value.trimmed()).unwrap();
+        assert_eq!(backend.fetch(&account).unwrap().as_deref(), Some(&*pem));
+
+        // A one-line field joins the lines; a terminal reads only the first.
+        for (mangled, says) in [
+            (pem.replace('\n', ""), "line breaks were lost"),
+            (pem.replace('\n', " "), "line breaks were lost"),
+            (
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETICbody".to_owned(),
+                "only the start",
+            ),
+        ] {
+            let why = SecretValue::new(mangled).problem().unwrap();
+            assert!(why.contains(says) && !why.contains("SYNTHETIC"), "{why}");
+        }
+        // The size limit counts the whole value.
+        let big = SecretValue::new(fake_pem(PASTED_MAX_LEN / 60));
+        assert!(big.problem().unwrap().contains("16 KB"));
+    }
+
+    /// `security -i` cuts a line at 4095 bytes and runs the rest as another
+    /// command, echoing it: a value that long isn't sent at all, and the
+    /// error says so without any of it.
+    #[test]
+    fn mac_keychain_lines_fit_or_nothing_is_sent() {
+        let account = "pasted:12-0123456789abcdef";
+        let fits = fake_pem(25);
+        let line = mac_keychain::add_line(SERVICE, account, &fits).unwrap();
+        assert!(line.len() <= MAC_LINE_MAX + 1 && line.ends_with('\n'));
+        assert!(line.contains(" -X 2d2d2d2d2d424547494e20"), "hex encoded");
+        assert!(!line.contains("SYNTHETIC"));
+
+        let rsa4096_sized = fake_pem(50);
+        assert!(rsa4096_sized.len() > 3000);
+        let err = mac_keychain::add_line(SERVICE, account, &rsa4096_sized).unwrap_err();
+        let hex: String = rsa4096_sized.bytes().map(|b| format!("{b:02x}")).collect();
+        assert!(err.contains("nothing was stored"), "{err}");
+        assert!(
+            !err.contains("SYNTHETIC")
+                && !err.contains(&hex[..64])
+                && !err.contains(&hex[4000..4064]),
+            "{err}"
+        );
+        // The limit it states is the real one.
+        let room: usize = err
+            .split("at most ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(mac_keychain::add_line(SERVICE, account, &"x".repeat(room)).is_ok());
+        assert!(mac_keychain::add_line(SERVICE, account, &"x".repeat(room + 1)).is_err());
+    }
+
+    /// A command that prints only some lines of a multi-line secret has
+    /// them scrubbed too, and a diff line holding one is found.
+    #[test]
+    fn multi_line_values_are_scrubbed_line_by_line() {
+        let pem = fake_pem(3);
+        let body: Vec<&str> = pem.lines().filter(|l| l.starts_with("SYNTH")).collect();
+        let whole = redact_with(
+            &format!("cat: {pem}done"),
+            [("SSH_KEY", pem.as_str())].into_iter(),
+        );
+        assert_eq!(whole, "cat: [secret:SSH_KEY]done");
+        let some = format!("debug: {}\r\ndebug: {}\n", body[0], body[2]);
+        let out = redact_with(&some, [("SSH_KEY", pem.as_str())].into_iter());
+        assert_eq!(out, "debug: [secret:SSH_KEY]\r\ndebug: [secret:SSH_KEY]\n");
+        // The armor lines say nothing secret.
+        let armor = "-----BEGIN OPENSSH PRIVATE KEY-----";
+        assert_eq!(
+            redact_with(armor, [("SSH_KEY", pem.as_str())].into_iter()),
+            armor
+        );
+        let injection = Injection {
+            vars: vec![Injected {
+                name: "SSH_KEY".into(),
+                version: 1,
+                value: pem.clone(),
+            }],
+            missing: Vec::new(),
+        };
+        assert_eq!(injection.find_in(body[1]), Some("SSH_KEY"));
+        assert_eq!(injection.find_in(armor), None);
+        assert_eq!(injection.redact(body[1]), "[secret:SSH_KEY]");
+    }
+
+    #[test]
+    fn only_pem_boundaries_are_exempt_from_line_redaction() {
+        let value = "-----SYNTHETIC-secret-line\nsecond-SYNTHETIC-line\n";
+        let line = value.lines().next().unwrap();
+        assert_eq!(
+            redact_with(line, [("KEY", value)].into_iter()),
+            "[secret:KEY]"
+        );
+        let injection = Injection {
+            vars: vec![Injected {
+                name: "KEY".into(),
+                version: 1,
+                value: value.into(),
+            }],
+            missing: Vec::new(),
+        };
+        assert_eq!(injection.find_in(line), Some("KEY"));
+    }
+
+    #[test]
+    fn short_lines_of_a_multiline_secret_are_also_hidden() {
+        for value in [
+            "-----BEGIN PRIVATE KEY-----\nSYNTHETIClongbody\nYQ==\n-----END PRIVATE KEY-----\n",
+            "abcd\nefgh\n",
+        ] {
+            let injection = Injection {
+                vars: vec![Injected {
+                    name: "KEY".into(),
+                    version: 1,
+                    value: value.into(),
+                }],
+                missing: Vec::new(),
+            };
+            for line in value.lines().filter(|line| !line.starts_with("-----")) {
+                assert_eq!(injection.redact(line), "[secret:KEY]");
+                assert_eq!(injection.find_in(line), Some("KEY"));
+            }
+        }
+        // A value shorter than the existing minimum is still ignored.
+        assert_eq!(redact_with("ab", [("SHORT", "ab")].into_iter()), "ab");
+    }
+
     #[test]
     fn card_values_have_accounts_of_their_own() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1285,5 +1598,177 @@ esac\nexit 2\n"
             .collect();
         assert_eq!(keys, [("A", "1"), ("B", "two words"), ("C", "x")]);
         assert_eq!(lines[1].index, 2);
+    }
+
+    /// RSA-4096 sized keys (and longer values) are kept in parts on the file
+    /// backend, which holds about as much per item as the macOS keychain;
+    /// rotating and removing handle every part, and nothing but the parts
+    /// holds any of the value.
+    #[test]
+    fn long_values_are_kept_in_parts_and_removed_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Backend::File(tmp.path().to_owned());
+        let items = || -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let rsa4096_sized = fake_pem(55);
+        assert!(rsa4096_sized.len() > FILE_ITEM_MAX);
+        let account = "pasted:12-0123456789abcdef";
+        backend.store(account, &rsa4096_sized).unwrap();
+        assert!(backend.fetch(account).unwrap().as_deref() == Some(&*rsa4096_sized));
+        assert_eq!(
+            items(),
+            [
+                account.to_owned(),
+                format!("{account}#a1"),
+                format!("{account}#a2")
+            ]
+        );
+        let head = std::fs::read_to_string(tmp.path().join(&*file_name(account))).unwrap();
+        assert!(!head.contains("SYNTHETIC") && head.starts_with("pons-split:"));
+
+        // 8 KB, then a rotation to another long value, then a short one.
+        let eight = fake_pem(8 * 1024 / 64);
+        assert!(eight.len() >= 8 * 1024);
+        backend.store("BIG_KEY", &eight).unwrap();
+        assert!(backend.fetch("BIG_KEY").unwrap().as_deref() == Some(&*eight));
+        let rotated = fake_pem(100).replace("SYNTHETICbody", "SYNTHETICnext");
+        backend.store("BIG_KEY", &rotated).unwrap();
+        assert!(backend.fetch("BIG_KEY").unwrap().as_deref() == Some(&*rotated));
+        assert!(
+            items().iter().all(|i| !i.starts_with("BIG_KEY#a")),
+            "old parts gone"
+        );
+        backend.store("BIG_KEY", "sk_test_SYNTHETIC_short").unwrap();
+        assert!(
+            items().iter().all(|i| !i.starts_with("BIG_KEY#")),
+            "no parts left"
+        );
+
+        backend.store("BIG_KEY", &eight).unwrap();
+        backend.delete("BIG_KEY").unwrap();
+        backend.delete(account).unwrap();
+        assert!(items().is_empty(), "{:?}", items());
+
+        // Absurd sizes: refused, nothing stored, nothing of it in the error.
+        let huge = "SYNTHETIC".repeat(MAX_VALUE_LEN / 9 + 1);
+        let err = backend.store("BIG_KEY", &huge).unwrap_err();
+        assert!(
+            err.contains("at most 64 KB") && !err.contains("SYNTHETIC"),
+            "{err}"
+        );
+        assert!(items().is_empty());
+    }
+
+    /// A failing keychain mid-way through a split write keeps the earlier
+    /// value whole, and its error holds none of either value.
+    #[test]
+    fn a_split_write_that_fails_keeps_the_earlier_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Backend::File(tmp.path().to_owned());
+        let old = fake_pem(55);
+        backend.store("KEY", &old).unwrap();
+        std::fs::write(tmp.path().join(FAIL_STORE_AFTER), "").unwrap();
+        let new = fake_pem(70).replace("SYNTHETICbody", "SYNTHETICnext");
+        let err = backend.store("KEY", &new).unwrap_err();
+        assert!(
+            !err.contains("SYNTHETIC") && err.contains("earlier value"),
+            "{err}"
+        );
+        std::fs::remove_file(tmp.path().join(FAIL_STORE_AFTER)).unwrap();
+        assert!(backend.fetch("KEY").unwrap().as_deref() == Some(&*old));
+        backend.store("KEY", &new).unwrap();
+        assert!(backend.fetch("KEY").unwrap().as_deref() == Some(&*new));
+        backend.delete("KEY").unwrap();
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    /// The macOS keychain itself, under a throwaway service (never `pons`,
+    /// so the owner's items are never touched), cleaned up even on failure.
+    /// Ignored by default since it uses the login keychain, which can be
+    /// locked on a build machine: `cargo test -p pons-core -- --ignored
+    /// mac_keychain_round_trips`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "uses the login keychain (a throwaway service); run with --ignored"]
+    fn mac_keychain_round_trips_an_8_kb_value_in_parts() {
+        struct Mac(String);
+        impl split::Items for Mac {
+            fn item_max(&self, account: &str) -> usize {
+                mac_keychain::room(&self.0, account)
+            }
+            fn store_item(&self, account: &str, value: &str) -> Result<(), String> {
+                mac_keychain::store(&self.0, account, value)
+            }
+            fn fetch_item(&self, account: &str) -> Result<Option<String>, String> {
+                mac_keychain::fetch(&self.0, account)
+            }
+            fn delete_item(&self, account: &str) -> Result<(), String> {
+                mac_keychain::delete(&self.0, account)
+            }
+        }
+        /// Deletes every item the test may have made, however it ends.
+        struct Cleanup<'a>(&'a Mac);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = split::delete(self.0, "KEY");
+                for slot in ['a', 'b'] {
+                    for i in 1..=8 {
+                        let _ = mac_keychain::delete(&self.0.0, &format!("KEY#{slot}{i}"));
+                    }
+                }
+                let _ = mac_keychain::delete(&self.0.0, "KEY");
+            }
+        }
+        let mut random = [0u8; 6];
+        pons_platform::random(&mut random).unwrap();
+        let service = format!(
+            "pons-test-l145-{}",
+            random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert_ne!(service, SERVICE);
+        let mac = Mac(service);
+        let _cleanup = Cleanup(&mac);
+
+        let eight = fake_pem(8 * 1024 / 64);
+        assert!(eight.len() >= 8 * 1024 && eight.len() > split::Items::item_max(&mac, "KEY"));
+        split::store(&mac, "KEY", &eight).unwrap();
+        let head = mac_keychain::fetch(&mac.0, "KEY").unwrap().unwrap();
+        assert!(head.starts_with("pons-split:") && !head.contains("SYNTHETIC"));
+        assert!(
+            split::fetch(&mac, "KEY").unwrap().as_deref() == Some(&*eight),
+            "8 KB differs"
+        );
+
+        let rotated = fake_pem(70).replace("SYNTHETICbody", "SYNTHETICnext");
+        split::store(&mac, "KEY", &rotated).unwrap();
+        assert!(
+            split::fetch(&mac, "KEY").unwrap().as_deref() == Some(&*rotated),
+            "rotated differs"
+        );
+        assert_eq!(
+            mac_keychain::fetch(&mac.0, "KEY#a1").unwrap(),
+            None,
+            "old parts gone"
+        );
+
+        split::delete(&mac, "KEY").unwrap();
+        assert_eq!(split::fetch(&mac, "KEY").unwrap(), None);
+        for account in ["KEY", "KEY#a1", "KEY#b1"] {
+            assert_eq!(
+                mac_keychain::fetch(&mac.0, account).unwrap(),
+                None,
+                "{account}"
+            );
+        }
     }
 }

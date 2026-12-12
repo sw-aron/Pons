@@ -152,6 +152,8 @@ exec /bin/sh "$PROBE_FAKE" "$@"
 /// it, a stand-in for Claude Code on PATH, and something listening where
 /// `ponsd` would.
 struct World {
+    /// Stops what still runs from the temp dir (#249), before it goes.
+    _reaper: pons_testkit::Reaper,
     _tmp: tempfile::TempDir,
     base: PathBuf,
     _ponsd: UnixListener,
@@ -184,6 +186,7 @@ impl World {
         script("fake_claude.sh", FAKE_CLAUDE);
         let ponsd = UnixListener::bind(base.join("home/.pons/ponsd.sock")).unwrap();
         let world = Self {
+            _reaper: pons_testkit::Reaper::new(tmp.path()),
             _tmp: tmp,
             base,
             _ponsd: ponsd,

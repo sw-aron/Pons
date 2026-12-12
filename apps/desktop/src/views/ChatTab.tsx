@@ -144,6 +144,14 @@ export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: s
     cwd,
     setMode: (mode) => api.chatMode(repo, mode),
     unsend: (id) => api.chatUnsend(repo, id),
+    taskStop: (id) => api.chatTaskStop(repo, id),
+    stopAllTasks: async () => {
+      if (!(await confirmDialog(
+        "Stop the chat's background tasks? This closes its Claude Code process (a running turn stops too); the next message picks up the same conversation.",
+        "Stop background tasks",
+      ))) return;
+      await api.chatStop(repo, false, true);
+    },
     attachment: (message, index) => api.chatAttachment(repo, message, index),
     secrets: {
       fill: (input) => api.chatSecretFill(repo, input),
@@ -176,18 +184,8 @@ export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: s
             setGeneration((g) => g + 1);
           } catch (err) { setError(errorText(err)); }
         };
-        const stopBackground = async () => {
-          if (!(await confirmDialog(
-            "Stop the chat's background tasks? This closes its Claude Code process (a running turn stops too); the next message picks up the same conversation.",
-            "Stop background tasks",
-          ))) return;
-          setError(null);
-          try {
-            await api.chatStop(repo, false, true);
-          } catch (err) { setError(errorText(err)); }
-        };
         return <ChatHeader status={status} label={general ? "General chat" : "Main chat"}
-          onReset={() => void reset()} onStopBackground={() => void stopBackground()}
+          onReset={() => void reset()}
           connections={<ProjectConnections repo={repo} general={general}
             open={() => go({ kind: "assets", section: "mcp-connections", at: Date.now() })} />} />;
       }}
@@ -216,15 +214,13 @@ export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: s
   );
 }
 
-function ChatHeader({ status, label, onReset, onStopBackground, connections }: {
+function ChatHeader({ status, label, onReset, connections }: {
   status: ChatStatus | null;
   label: string;
   onReset: () => void;
-  onStopBackground: () => void;
   /** The MCP connections its chats and agents get (read-only, L127). */
   connections?: ReactNode;
 }) {
-  const background = status?.background_tasks ?? [];
   const parts: string[] = [];
   if (status?.model) parts.push(status.model);
   if (status?.turns) parts.push(`${status.turns} turn${status.turns === 1 ? "" : "s"}`);
@@ -245,16 +241,6 @@ function ChatHeader({ status, label, onReset, onStopBackground, connections }: {
           New session
         </button>
       </div>
-      {background.length > 0 && (
-        <div className="chat-column row">
-          <span className="grow faint small-text ellipsis"
-            title="Background tasks the chat started. They stop when the chat has been idle for 15 minutes or its process closes.">
-            {background.length === 1 ? "Background task" : `${background.length} background tasks`}:{" "}
-            {background.map((t) => t.description.trim() || t.id).join(" · ")}
-          </span>
-          <button className="btn ghost small" onClick={onStopBackground}>Stop</button>
-        </div>
-      )}
     </div>
   );
 }
