@@ -1,7 +1,9 @@
 # Codex as the main chat orchestrator (L155)
 
 Design only. Examined on 2026-12-14 against `/opt/homebrew/bin/codex`,
-`codex-cli 0.159.2`. No model turn, server, login or logout was started.
+`codex-cli 0.159.2`. The isolation follow-up attempted app-server startup and
+read CLI configuration inventories. No model turn, login or logout was run.
+The owner’s Codex config and credentials were not changed or copied.
 
 **Yes, with an app-server adapter. It is not a CLI flag change.** The installed
 protocol has live steering, durable threads, approval callbacks, questions,
@@ -12,11 +14,12 @@ of every Pons tool call also needs work: outside its opt-in macOS sandbox,
 most of the chat's tool policy is Claude Code's rules, which Codex does not
 read.
 
-Recommend a small, opt-in release for repo main chats. Use app-server, Ask
-mode, and lane agents for edits. Keep Claude Code as the default. Do not enable
-Codex until the isolation gates below are met. General, Auto/Full, direct lane
-edits and background command controls follow separately. These are proposals,
-not owner decisions already made.
+Owner decisions 29–34 approve a small, opt-in release for repo main chats.
+Use app-server, Pons Ask mode, and lane agents for edits. Native execution is
+read-only, has no network, and uses `approvalPolicy: "never"`. Pons tool cards
+remain. Keep Claude Code as the default. Do not enable Codex until isolation
+works with the existing home and sign-in. General, Auto/Full, direct lane
+edits and background command controls follow separately.
 
 ## Evidence and limits
 
@@ -24,13 +27,16 @@ The raw output is in [the evidence directory](../../.pons-private/codex-cli/READ
 It includes stdout, stderr, the default JSON schemas, schemas with
 `--experimental`, generated TypeScript, and SHA-256 hashes. These are private
 lane artifacts, retained with the lane archive, not files shipped in git.
-The links below resolve in this lane. The filenames and type names also let a
-reviewer regenerate the evidence with the installed version.
+Those original private artifacts belong to the earlier L155 lane. The
+filenames and type names let a reviewer regenerate them with the installed
+version. This follow-up’s evidence is in `.pons-private/isolation/`.
 
-Only CLI help, version and generated schemas were used to assess Codex.
-“Supported” means the interface exists, not that its runtime behavior was
-tested. A schema cannot establish config merge rules, approval frequency,
-sandbox enforcement, or crash delivery guarantees. Those limits matter here.
+The original design used CLI help, version and generated schemas. The
+isolation follow-up adds installed CLI inventories, attempted JSON-RPC probes,
+and version-matched source. See [isolation results](#isolation-probe-results-2026-12-14).
+Elsewhere, “Supported” still means the interface exists, not that its runtime
+behavior was tested. A schema cannot establish config merge rules, approval
+frequency, sandbox enforcement, or crash delivery guarantees. Those limits matter here.
 
 | Ref | Captured evidence |
 |---|---|
@@ -100,8 +106,8 @@ input; the lane parser subtracts it before recording uncached input.
 | Unexpected server requests | **Constraint.** | Default server requests also include `item/tool/call`, `account/chatgptAuthTokens/refresh` and the legacy approvals above (`attestation/generate` and `currentTime/read` are experimental-only). Answer every request Pons does not support with a JSON-RPC error or `decline`; never leave it waiting and never accept by default. Pons calls only an allowlist of client methods; never `config/value/write`, `config/batchWrite`, plugin, marketplace, skills, login or logout methods, which change the owner's Codex setup. S1. |
 | “Always allow” | **Workaround.** | Keep Pons's session-scoped tool grants at the Pons door. For native commands, expose only a scope Pons can explain. `acceptForSession` and execpolicy/network amendments exist, but are not equivalent to Pons's tool-name list. Do not write global Codex rules to implement this button. File `grantRoot` explicitly says its behavior is unclear. S4; `approvals::close`. |
 | AskUserQuestion-style cards | **Supported interface, partial parity.** | `item/tool/requestUserInput` carries question ids, options, `isOther`, `isSecret` and `isBlocking`. Respond with `answers` keyed by question id, each containing an answer array. No Claude `updatedInput` wrapper. No `multiSelect` field. Handle nonblocking requests and `serverRequest/resolved`; do not invent an answer on expiry. Availability in every model/mode is not established. S1, S5. |
-| Approval for every MCP tool call | **Workaround through Pons; needs new code.** | The schema has `mcpServer/elicitation/request`, but no generic callback guaranteed before every ordinary MCP call. Elicitation supports forms, URLs and verification; it is not a replacement for Pons policy. Pons's `pons mcp` must apply the chat's whole policy to every call. Today that happens only through a door, which needs Pons's macOS sandbox, and Codex's own sandbox cannot run inside it. So either Codex runs inside Pons's sandbox with Codex's sandbox off, or `pons mcp` gets a door-less enforcement path for Codex chats. Owner decision 5. An experimental alternative is to serve Pons tools as `dynamicTools` answered by the adapter (`item/tool/call`), which puts the check in Pons's process; it does not remove inherited servers. S1, S5–S6, S11; `approvals.rs`, `mcp.rs`. |
-| Only Pons MCP, no inherited servers | **Blocker to claiming parity today.** | `-c` overrides config values. It does not document whole-table replacement. `thread/start` and `thread/resume` also take a `config` map (default schema); its merge semantics are equally undocumented. `--strict-config` rejects unknown fields, not extra servers. `exec --ignore-user-config` preserves auth in `CODEX_HOME`, but app-server help does not advertise it. The lane's `mcp_servers.pons.*` overrides are insufficient. `mcpServer/startupStatus/updated` shows servers start with the thread. H2–H3, S2, S6. See isolation below. |
+| Approval for every MCP tool call | **Workaround through Pons; needs new code.** | The schema has `mcpServer/elicitation/request`, but no generic callback guaranteed before every ordinary MCP call. Elicitation supports forms, URLs and verification; it is not a replacement for Pons policy. Pons's `pons mcp` must apply the chat's whole policy to every call. Today that happens only through a door, which needs Pons's macOS sandbox, and Codex's own sandbox cannot run inside it. Decision 33 selects Codex’s read-only sandbox and a new door-less enforcement path in `pons mcp`. An experimental alternative is to serve Pons tools as `dynamicTools` answered by the adapter (`item/tool/call`), which puts the check in Pons's process; it does not remove inherited servers. S1, S5–S6, S11; `approvals.rs`, `mcp.rs`. |
+| Only Pons MCP, no inherited servers | **No verified isolated app-server path in 0.159.2.** | The installed CLI merges a whole `mcp_servers` override with inherited servers. Disabling the two user-config servers leaves another enabled server. App-server rejects `--ignore-user-config`; `--strict-config` validates keys, not server membership. Source confirms request overrides use the same merge path. Live thread/startup/auth results remain unverified because startup requires a read-write open of the protected `installation_id` file. See the exact results below. |
 | Main checkout read-only; lane writes only | **Workaround, release gate.** | `SandboxPolicy.workspaceWrite` has `writableRoots`, `networkAccess`, `excludeTmpdirEnvVar`, `excludeSlashTmp`; it is in the default schema only as `turn/start.sandboxPolicy` (thread start/resume take only a `SandboxMode` name). CLI `--add-dir` adds writes alongside the primary workspace, so repo-root cwd plus `--add-dir <lanes>` is not enough. Experimental runtime roots and permission profiles may help, but schemas do not prove deny precedence or enforcement. Pons's outer sandbox does not give lane-only writes either (see `sandbox.rs` above). The first release avoids the problem with Codex's `readOnly` policy: no native writes anywhere. `codex sandbox` (H5) can check that policy and AF_UNIX blocking (no `pons` CLI to `ponsd`) without a model turn. `externalSandbox` (default schema) is the policy for running inside Pons's sandbox. H1–H2, H5, S2–S3, S6. |
 | Orchestrator prompt | **Supported.** | Render the common prompt into `thread/start.developerInstructions` and supply it again on resume. `baseInstructions` also exists, but replacing Codex's base instructions is unnecessary. Replace Claude-specific Bash, TaskStop and tool-name paragraphs with backend capabilities. Preserve repo instructions; the start response names `instructionSources`. S2. |
 | Transcript and status | **Supported.** | Normalize `turn/started`, `turn/completed`, `item/started`, `item/completed` and assistant/output deltas. `ThreadItem` includes tool arguments, results, errors, file changes and commands. Store native ids with Pons ids. Unknown events remain in private raw logs. S1, S8. |
@@ -123,7 +129,7 @@ not a person answering a live callback. App-server can have a real Ask path.
 
 | Pons mode | Proposed app-server mapping | Limit |
 |---|---|---|
-| Ask (first release, recommended) | `sandboxPolicy: {type: "readOnly", networkAccess: false}`, `approvalPolicy: "never"`. No native approval cards; Pons tool calls get Pons's cards at `pons mcp`. | Native commands can read but not write or reach the network, so there is nothing native to approve; a refused write fails back to the model. Owner decision 6. Needs the H5 check that the policy holds. |
+| Ask (first release, approved) | `sandboxPolicy: {type: "readOnly", networkAccess: false}`, `approvalPolicy: "never"`. No native approval cards; Pons tool calls get Pons's cards at `pons mcp`. | Native commands can read but not write or reach the network, so there is nothing native to approve; a refused write fails back to the model. Owner decision 34. Needs the H5 check that the policy holds. |
 | Ask (with native cards) | `approvalPolicy: "untrusted"` (or `granular` with `sandbox_approval` and `request_permissions` false), `approvalsReviewer: "user"`; the same read-only sandbox. | The enum exists in S6 even though top-level CLI help lists only `on-request` and `never`. Verify accepted policy against `configRequirements/read`. Trusted commands can still run without a callback. Pons must decline every escalation (additional permissions, network, amendments, `grantRoot`, permission requests) whatever the owner clicks, because accepting one lifts the hard restriction. |
 | Auto | Candidate: `approvalPolicy: "on-request"`, `approvalsReviewer: "auto_review"`; keep the same sandbox and Pons enforcement. | S6 describes automatic review, not guaranteed escalation to a human on rejection. Pons MCP calls that need a card still ask at `pons mcp`. Do not label this Claude-equivalent Auto. Defer initially. |
 | Full | Candidate: Codex inside Pons's sandbox (door enforced) with `sandboxPolicy: {type: "externalSandbox"}` and `approvalPolicy: "never"`, as lane Full does today. | `never` is not “allow all”: denied execution may just fail. `dangerFullAccess` and the lane bypass flag remove Codex confinement and must never run outside Pons's sandbox. Pons's sandbox protects Pons state and main checkouts but not the owner's other files. macOS-only. Defer initially. |
@@ -159,18 +165,17 @@ Before enabling the adapter, establish all of these:
    `~/.codex/config.toml`. `config/read {includeLayers:true,cwd}` and
    `mcpServerStatus/list` can audit config and tools, but detecting an unwanted
    server after it starts is too late. Config isolation must precede startup.
-2. Resolve the missing app-server ignore-user-config contract. A whole
-   `mcp_servers` override is only a candidate until replacement semantics are
-   established. Enumerating and disabling known names can miss project or
-   plugin servers. `disabledPluginIds` is especially insufficient: S2 says
-   it does not yet filter plugin capabilities.
-3. If a separate Pons-managed `CODEX_HOME` is chosen, establish a supported
-   authentication path. It may require the owner's separate sign-in. Do not
-   copy token stores or change the user's home as an implicit workaround.
-   Exec's auth-preserving `--ignore-user-config` cannot be assumed to work on
-   app-server. No sign-in is part of this design pass. Check
-   `InitializeResponse.codexHome` is the home Pons chose, and `account/read`
-   is `chatgpt`, before the first turn. The existing API-billing guard strips
+2. Resolve the missing app-server isolation contract. The tested whole-table
+   override merges. Enumerating and disabling known names misses other config
+   layers and can race a config change. `disabledPluginIds` is insufficient:
+   S2 says it does not yet filter plugin capabilities. The remaining option
+   below needs a supported loader boundary before any server starts.
+3. Keep the owner’s existing `CODEX_HOME` and ChatGPT sign-in. Decision 30
+   rejects a separate home and copied credentials. Exec’s auth-preserving
+   `--ignore-user-config` does not work as an app-server flag. Check
+   `InitializeResponse.codexHome` is the existing home, and `account/read`
+   reports `chatgpt`, before the first turn. Do not log in or out during startup.
+   The existing API-billing guard strips
    only `ANTHROPIC_*` variables; Codex needs its own (refuse an `apiKey`
    account unless API billing is allowed). S10, S11.
 4. Keep main checkouts and Pons state read-only to model tools. The first
@@ -186,10 +191,10 @@ Before enabling the adapter, establish all of these:
    model's shell sandbox, so this check is the only one before side effects.
    Today `door_check` runs only behind a door, i.e. only in Pons's macOS
    sandbox, which Codex's own sandbox cannot run in; without it Claude's
-   `--settings` rules do most of the work, and Codex has no equivalent. Either
-   run Codex inside Pons's sandbox or add door-less enforcement for Codex
-   chats (owner decision 5). Preserve protected-path and secret approvals,
-   owner-only tools, self-control refusals and General's watched-repo rules.
+   `--settings` rules do most of the work, and Codex has no equivalent. Add
+   door-less enforcement for Codex chats, as selected in decision 33. Preserve
+   protected-path and secret approvals, owner-only tools, self-control refusals
+   and General's watched-repo rules.
 6. Audit inherited hooks, plugins, skills, apps, web search, browser and
    computer use, and native subagents as well as MCP config (`hooks/list`,
    `skills/list`, `plugin/installed`, `app/list` exist in the default schema).
@@ -210,6 +215,150 @@ test guard rightly refuses the real CLI), recorded with the version checked.
 Missing vendor semantics remain a release gate, even when every fake test
 passes. This design does not propose
 weakening the existing restrictions to get a green test.
+
+### Isolation probe results (2026-12-14)
+
+**No release recipe is verified.** Whole-table replacement does not work.
+Explicit disables can produce a Pons-only CLI inventory for the current
+config snapshot. They do not isolate future user, project or plugin layers.
+The live app-server matrix is incomplete for the reason below. Do not turn
+these inventory results into a claim about started servers or working auth.
+
+Evidence is in [`.pons-private/isolation/`](../../.pons-private/isolation/README.md).
+Each probe has its exact argv, cwd, redacted JSON-RPC journal or CLI output,
+stderr and result. The fixtures and runner are there too. The original L155
+evidence links above belong to that earlier lane; this follow-up does not
+recreate its private artifacts.
+
+**Probe boundary.** Each case uses a throwaway git repo under the evidence
+directory. `CODEX_HOME` remains `/Users/aron/.codex`. `pons` is a fake stdio
+MCP entry, never the real `pons mcp`. Its Python script answers `initialize`,
+`tools/list`, resource lists and ping. It cannot execute tools. The planned
+thread is ephemeral, `sandbox: "read-only"`, `approvalPolicy: "never"`.
+The runner never sends `turn/start`. Its `initialize` sets
+`explicitGatewayOauth: true`, which per the schema stops the server from
+starting a browser sign-in on its own. After initialization it would read
+`account/read` with `refreshToken: false`, then start the thread and use
+`mcpServerStatus/list` with `threadId` to avoid a second global discovery.
+It closes the child and its process group after each probe.
+
+**Runtime limit.** The first process failed while opening the home’s SQLite
+state. Moving `sqlite_home` and `log_dir` into the probe directory got past
+that failure. Startup then failed with `Operation not permitted (os error 1)`.
+The probe output shows only that error. The macOS sandbox log for the probe
+window names the denied file: `file-write-data ~/.codex/installation_id`
+(the review's tally is in `.pons-private/review-sandbox-log.txt`; the
+non-fatal "PATH aliases" warning is a denied `~/.codex/tmp/arg0`). Version-matched
+[`resolve_installation_id`](https://github.com/openai/codex/blob/rust-v0.159.2/codex-rs/core/src/installation_id.rs)
+opens that file read-write before reading it. The existing file is a valid
+UUID with mode 0644. The source returns it without writing in that case.
+A proposed exception for that open was rejected by automatic approval review:
+write access could violate the owner’s no-edits instruction. The exception
+was not run. The file remains protected. No separate home, credential copy,
+login, logout or config edit was used.
+
+Consequently, none of the app-server probes returned `initialize`.
+None reached `account/read`, `thread/start`, the MCP status list, or startup
+notifications. No inherited MCP startup was observed. The intended thread
+config maps below were **not sent**. Authentication preservation is unverified;
+there is no `account/read: chatgpt` result to report. This is an environment
+limit on the investigation, not evidence that the owner is signed out.
+
+For the variants below, `P` is this exact fake-server shape. The saved argv
+contains the resolved Python path and absolute script path:
+
+```json
+{
+  "command": "<sys.executable>",
+  "args": ["<lane>/.pons-private/isolation/fake_mcp.py"],
+  "startup_timeout_sec": 3
+}
+```
+
+| Candidate | Exact result on the installed CLI |
+|---|---|
+| `thread/start.config = {"mcp_servers":{"pons":P}}` | Prepared in `rpc-table-protected`. App-server exited 1 before initialization; the request was not sent. Source routes this map through the same config merge as CLI overrides. |
+| The same map plus `"mcp_servers.flowform-harness.enabled":false` and `"mcp_servers.node_repl.enabled":false` | Prepared in `rpc-disable-protected`. Same pre-handshake failure. Runtime disable behavior and startup events remain untested. |
+| App-server `-c 'mcp_servers={pons=P}'` | `cli-table-protected` exited 1 at the protected installation-ID open. The separate installed `codex mcp list --json` inventory kept `flowform-harness`, `node_repl`, `cua_repl` and fake `pons` enabled. `codex_app` was listed disabled. |
+| App-server table plus `-c mcp_servers.flowform-harness.enabled=false -c mcp_servers.node_repl.enabled=false` | `cli-disable-protected` had the same startup failure. CLI inventory marked those two disabled, but kept `cua_repl` and `pons` enabled. |
+| `-c 'mcp_servers={}'` | CLI inventory still listed the four inherited entries above. Empty tables do not clear inherited servers. |
+| Also disable effective inventory names through `mcp_servers.<name>.enabled=false` | Adding `cua_repl.enabled=false` failed configuration loading with `invalid transport` in `mcp_servers.cua_repl`. A plugin server name is not necessarily a global config entry. |
+| Disable the two user servers and set `plugins={"<id>"={enabled=false}, …}` for the 11 plugin ids listed in the owner's user config (all `@openai-bundled` or `@openai-primary-runtime`) | CLI inventory exited 0 with just `pons` enabled and the two user servers disabled; `cua_repl` and `codex_app` no longer appear. This covers the current enumerated snapshot only. It is not an app-server startup or auth test. |
+| `app-server --ignore-user-config`, or the flag before `app-server` | Both rejected the flag with exit 2. Exec advertises it; app-server does not accept it. |
+| `app-server --ignore-project-config` / `--no-project-config` | Both rejected the flag with exit 2. |
+| `app-server --strict-config` | Accepted, then exited 1 at the protected open. It does not select config layers. |
+| `--strict-config -c ignore_user_config=true`, `ignore_project_config=true`, or `user_config_path="…"` | Each exited 1 with `unknown configuration field` naming that key. These are loader controls, not TOML keys. |
+| `app-server -p NAME` | Rejected `-p` with exit 2. |
+| `codex -p NAME app-server` | `--help` accepts parsing, but an actual launch exits 1: `--profile only applies to runtime commands and codex mcp`. App-server is excluded. |
+| `-c profile="pons_probe"` with an inline `profiles` table | CLI inventory exits 1: legacy profile config is no longer supported. File profiles layer over base user config; they are not replacement files. |
+| Trusted repo `.codex/config.toml` with a second fake server | `cli-trusted-project-corrected` uses `-c 'projects={"<repo>"={trust_level="trusted"}}'`. It still stops before initialization. Actual project-server startup remains untested. Source permits project MCP config; see below. |
+| Project-layer parser check with `--strict-config` | A fake entry with `enabled="pons_probe_invalid_boolean"` failed at the project file’s line 4 when trusted. With `trust_level="untrusted"`, Codex warned that project config was disabled and continued to the protected-open failure. This proves layer selection, not MCP startup. |
+
+A first project-trust probe used a quoted dotted key containing the repo path.
+The CLI split the path at dots and warned that the setting was unknown. That
+probe is not evidence about trusted projects. The corrected probe uses a
+whole `projects` table. `codex mcp list` reads global config, so its omission
+of the project fixture is also not evidence that app-server ignores projects.
+No temp copy of the user config was needed. The second fake server lives only
+in the throwaway repo’s project config.
+
+**Source checks.** The matching 0.159.2 source agrees with the CLI inventory.
+[`merge_toml_values`](https://github.com/openai/codex/blob/rust-v0.159.2/codex-rs/config/src/merge.rs)
+recursively merges tables. It has no MCP-table replacement rule.
+App-server’s [`ConfigManager`](https://github.com/openai/codex/blob/rust-v0.159.2/codex-rs/app-server/src/config_manager.rs)
+appends request config entries to CLI overrides and runs the same builder.
+The [`loader`](https://github.com/openai/codex/blob/rust-v0.159.2/codex-rs/config/src/loader/mod.rs)
+stacks packaged defaults, the system config file, enterprise/cloud managed
+config, base user config, a selected profile, eligible project layers, the
+session flags (CLI `-c` plus request config), thread-config layers by
+precedence, and legacy managed config (file or MDM) on top. Any of these
+layers can add MCP servers, and every load rebuilds from the files on disk,
+so a server added to user or project config later appears in the next load.
+Untrusted projects skip their config layers; setting trust does not remove
+user or plugin servers.
+The [official configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
+documents per-server `enabled` and project trust, but no strict MCP replacement.
+
+[`LoaderOverrides`](https://github.com/openai/codex/blob/rust-v0.159.2/codex-rs/config/src/state.rs)
+has separate `ignore_user_config` and `ignore_project_config` fields.
+The [`app-server CLI dispatch`](https://github.com/openai/codex/blob/rust-v0.159.2/codex-rs/cli/src/main.rs)
+passes defaults. Putting those names in `-c` or the request map cannot set
+Rust loader fields. The alternate
+`CODEX_APP_SERVER_TEST_USER_CONFIG_FILE` hook is compiled only with debug
+assertions. It is not a release-CLI isolation contract. Its loader also loads
+the base user file, so an alternate file alone would still be additive.
+
+**Resume and fork.** Nothing reached `thread/resume`, so resume is untested.
+`ThreadResumeParams` and `ThreadForkParams` each take their own `config` map
+(default schema). A per-request recipe would have to be sent again on every
+resume and fork, and because each load re-reads the files, a server added to
+user or project config after the thread started could join on resume. The
+request-processor code for resume was not traced. A process-scoped input
+(below) would cover start, resume and fork alike; verify all three.
+
+**Smallest remaining option.** Ask upstream for a process-scoped strict MCP
+input on app-server. It must replace the effective external-server set before
+any connection starts, including plugin servers, while leaving auth in the
+existing `CODEX_HOME`. A required managed server that conflicts with Pons-only
+must refuse startup. This is narrower than moving credentials or replacing
+the entire Codex home. Exposing the existing user/project loader switches is
+useful, but alone does not establish exclusion of bundled or plugin servers.
+Neither interface is available as a verified recipe here. Decision 30 still
+gates the release. Do not ship a race-prone enumerate-and-disable workaround.
+
+When that interface exists, a fake-Codex regression should require it in the
+spawn argv before `initialize`. Seed user, project and plugin server fixtures.
+Verify only fake Pons starts, preserve the original home, read a fake
+`chatgpt` account, and reject extra servers or a missing capability before
+`turn/start`. Include start, resume and restart. Fake tests guard Pons’s
+request construction; the versioned no-turn real-CLI probe must establish
+actual exclusion and account reuse separately.
+
+**L146 / decision 27.** A strict MCP input shared by app-server and `exec`
+could also fix lane agents inheriting CLI servers. This snapshot-based
+workaround does not. Exec’s `--ignore-user-config` skips the user layer only;
+project layers and plugin/default sources still need review. No lane-agent
+behavior changed, and the dismissed card stays dismissed.
 
 ## Recommended architecture
 
@@ -301,7 +450,8 @@ ChatGPT subscription release.
 ## Proposed SPEC text
 
 The following is proposed text for the first release, ready to place under
-Pons chat. It is conditional on the owner choices and isolation gates above.
+Pons chat. It incorporates decisions 29–34 and still requires the isolation
+gates above.
 Do not treat this design document as an implemented contract.
 
 ### Codex main chats (L155)
@@ -309,8 +459,9 @@ Do not treat this design document as an implemented contract.
 The repo's main chat may use Claude Code or Codex. Its subscription is
 `orchestrator.subscription` and must allow the `orchestrator` role. Claude Code
 is the default. Codex is opt-in and requires a supported app-server version
-and an isolated Pons configuration. A failed prerequisite refuses startup and
-says why; Pons does not silently change providers. General remains on Claude
+and an isolated Pons configuration using the owner’s existing Codex home
+and ChatGPT sign-in. Pons does not copy credentials or create another home.
+A failed prerequisite refuses startup and says why; Pons does not silently change providers. General remains on Claude
 Code in this first release.
 
 **Backend and sessions.** Each session records its backend and native session
@@ -337,12 +488,13 @@ does not repeat tools or claim a turn succeeded without its completion.
 the chat's identity. Pons checks its effective configuration before any turn.
 Its own commands run read-only with no network, so the main checkout, the
 lanes and Pons's control files cannot be changed from its shell. This first
-release uses Ask mode and delegates file changes to lane agents. An Auto or
-Full setting is refused for Codex with an explanation, never silently
+release uses Pons Ask mode and delegates file changes to lane agents. Native
+execution uses `approvalPolicy: "never"` and has no native approval cards.
+An Auto or Full setting is refused for Codex with an explanation, never silently
 downgraded. Codex requests for more access are declined. Questions appear in
 Pons's cards. Pons applies the chat's full tool policy to every Pons tool
-call. Owner-only tools, self-control refusals, protected-path approvals and
-secret approvals still apply. Questions
+call through a door-less check in `pons mcp`. Owner-only tools, self-control
+refusals, protected-path approvals and secret approvals still apply. Questions
 are answered only by the owner. “Always allow” for Pons tools lasts until the
 Pons session ends; it does not edit the user's Codex rules.
 
@@ -365,15 +517,17 @@ actual choices. This lane intentionally does not edit SPEC.
 One vertical slice: a repo main chat can answer from the repo, create a lane,
 start a worker, follow its results, review and land through Pons, and resume
 the same conversation on its next turn. It runs on the existing Codex ChatGPT
-subscription, subject to the chosen isolation/auth solution.
+subscription and home. Decision 30 keeps this release waiting for an isolated
+config path; a separate home or copied credentials is not an alternative.
 
 Include backend selection and compatibility defaults; text input (attachments
 by path); queued turns; Stop; session resume/end/reset; common transcript and
 event attribution; questions; Pons tool cards and grants with the chat's full
 policy enforced in `pons mcp`; token usage and approximate context; the
-detached worker. Native execution is read-only with no network and, if owner
-decision 6 goes as recommended, there are no native approval cards at all;
-every escalation request is declined. Disable startup when the requested mode
+detached worker. Decisions 33 and 34 require Codex’s read-only sandbox, no
+native network access, `approvalPolicy: "never"`, and no native approval
+cards. Every escalation request is declined. Pons enforces its full tool
+policy without a door. Disable startup when the requested mode
 or isolation requirements cannot be honored. The prompt must delegate even
 small edits in this slice. Use only default-schema methods.
 
@@ -393,11 +547,12 @@ tests, rather than as one change.
 
 Implementation order:
 
-1. Resolve L146/config isolation, owner decisions 5 and 6, and the approved
-   first-release behavior; run the `codex sandbox` checks.
+1. Resolve config isolation under decision 30, then run the `codex sandbox`
+   checks. Decisions 29 and 31–34 already settle the first-release scope,
+   recovery, session switch, tool policy and native approval behavior.
 2. Extract the backend boundary without changing Claude's behavior.
 3. Add app-server transport, normalization and durable session/delivery state.
-4. Connect policy (including door-less enforcement if chosen), questions,
+4. Connect policy (including door-less enforcement), questions,
    usage and the worker; expose the picker last.
 
 ### Tests: fake Codex only
@@ -426,10 +581,10 @@ The fake should speak the captured JSON-RPC shapes and assert requests. Test:
   self-approval.
 - Pons tool policy without Claude's settings: self-control, prompt and General
   tools are refused, Ask-mode cards appear, and grants apply, for a Codex
-  chat's `pons mcp` with no door (or through the door, per decision 5).
+  chat's `pons mcp` with no door (decision 33).
 - No `turn/start` while a turn is active or unknown after reconnect.
 - Startup refuses an `apiKey` account (unless API billing is allowed) and a
-  `codexHome` other than the one Pons chose.
+  `codexHome` other than the owner’s existing home.
 - Extra inherited MCP servers, project layers, plugins and unsafe writable
   roots cause refusal before a turn. Missing isolation capability fails closed.
   Pons door tests use a fake client to verify authorization before side effects.
@@ -485,63 +640,19 @@ unverified vendor contracts listed above.
 
 ## Owner decisions
 
-These are card-ready choices. None has been answered by this design pass.
-Pons refused publication from this lane: “decisions are the chat's; say what
-needs deciding in your answer”. The main chat must publish the six prepared
-[card payloads](../../.pons-private/owner-decision-cards.json) (5 and 6 were
-added by the review). The refusal is saved in
-`.pons-private/decision-publication.json`; no card was created.
+The owner answered cards 29–34 via General on 2026-12-14. These answers are
+recorded from the owner instructions for this lane. They supersede the six
+unanswered proposals in the earlier design. No new cards were created here.
 
-1. **First release: narrow repo chat or full parity?** Options: **Repo chat
-   first**; Include General and direct edits; Wait for full parity.
-   Recommend **Repo chat first**. It gives GPT useful orchestration through
-   lane agents while deferring the least certain controls. It means Ask only,
-   read-only native commands, queued mid-turn input, and General staying on
-   Claude for now.
-2. **Isolation and authentication: how should Pons proceed?** Options:
-   **Wait for an auth-preserving isolated config path**; Use a separate
-   Pons-managed Codex home and owner sign-in. Recommend **Wait for an
-   auth-preserving isolated config path**, coordinated with L146/decision 27.
-   It preserves the existing subscription setup without copying credentials.
-   The separate home may unblock development but adds account setup and needs
-   a verified app-server config boundary too. Inheriting arbitrary MCP servers
-   is not a proposed option.
-3. **May an active Codex turn stop when its runner restarts?** Options:
-   **Allow interruption with explicit recovery**; Require a surviving worker
-   before release. Recommend **Allow interruption with explicit recovery**
-   for the opt-in slice. Saved threads resume, but in-flight work may stop and
-   ambiguous input needs an owner resend. This makes the first transport much
-   smaller. Requiring Claude's survival guarantee needs a persistent bridge.
-4. **How should changing provider handle the conversation?** Options:
-   **New session with briefing**; Build transcript import first. Recommend
-   **New session with briefing**. It preserves Pons provenance and the prior
-   summary without pretending a Claude session id belongs to Codex. The UI
-   should let the owner end and settle the old session before switching.
-5. **Where does Pons enforce its tool policy for a Codex chat?** Options:
-   **Codex's read-only sandbox plus a door-less check in `pons mcp`**; Run
-   Codex inside Pons's macOS sandbox through a door. Recommend **read-only
-   sandbox plus door-less check**. Today the chat's tool policy is mostly
-   Claude Code's own rules; the full check in `pons mcp` (`door_check`) runs
-   only behind a door, which exists only when the owner has turned Pons's
-   sandbox on, on macOS, and Codex's sandbox cannot run inside it. The
-   recommended path works with the sandbox setting off, keeps native commands
-   from writing anywhere (stricter than Pons's sandbox, which still lets a
-   chat change the owner's other files), and leaves Linux open. It costs new
-   enforcement code in `pons mcp`, plus a `codex sandbox` check that commands
-   cannot reach `ponsd`'s socket. The door path reuses audited code but makes
-   Codex chats macOS-only and opt-in, and runs Codex with its own sandbox off.
-   This decides whether a Codex chat can bypass Pons's tool rules at all.
-6. **Native approval cards in the first release?** Options: **None:
-   read-only, no network, `never`**; Native Ask cards (`untrusted`). Recommend
-   **None**. With nothing native able to write, a card only matters for
-   escalations, and accepting an escalation lifts the read-only restriction,
-   so Pons would have to decline them anyway. Dropping the native card path
-   removes a correlation/expiry/late-reply subsystem from the first slice.
-   Pons tool calls still get Pons's cards. The cost: the orchestrator cannot
-   run a command that writes or uses the network even with the owner's OK; it
-   asks a lane agent instead. This decides how small and how safe the first
-   release is.
+| Card | Owner’s answer | First-release consequence |
+|---|---|---|
+| 29 | **Repo chat first.** | Repo main chats only. General stays on Claude. Native edits, live steering and Auto/Full wait. |
+| 30 | **Wait for an isolated config path. No separate home.** | Keep the existing ChatGPT sign-in and Codex home. Do not copy credentials. Do not ship inherited MCP servers as a workaround. |
+| 31 | **Allow interruption with clear recovery.** | A runner restart may interrupt a turn. Resume the saved thread, show interruption and uncertain delivery, and never resend ambiguous input automatically. |
+| 32 | **New session with briefing.** | A provider switch starts a new Pons session with the normal briefing. Offer settling the old session first. Do not import vendor transcripts. |
+| 33 | **Read-only Codex sandbox plus a door-less check in `pons mcp`.** | Native commands cannot write. Pons checks every MCP call with the chat’s full policy even when Pons’s macOS sandbox is off. Verify native commands cannot reach `ponsd`’s socket. |
+| 34 | **No native approval cards. Read-only, no network, `approvalPolicy: "never"`.** | Decline native escalation requests. Pons tool cards and owner questions remain. Delegate writes and network work to lane agents. |
 
-No decision card is needed to choose whether Codex has a dollar price here:
-the inspected usage contract does not provide one. Show tokens and unknown
-cost. Likewise, a fake test cannot authorize weakening isolation.
+Decision 27 / L146 remains dismissed. It is not approval to preserve inherited
+servers or to change lane-agent behavior as part of this docs-only lane.
+The isolation result and remaining work are recorded above.
