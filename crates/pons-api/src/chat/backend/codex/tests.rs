@@ -101,6 +101,29 @@ fn exact_nested_isolation_map() {
 }
 
 #[test]
+fn only_enforced_pons_tools_bypass_codex_approval() {
+    chat::tests::temp_home();
+    let root = Path::new("/repo");
+    let server = pons_server(root, Some("gpt-test"), "chat-binding");
+    let config = client::isolation_config(
+        &json!({"config":{"mcp_servers":{"other":{"enabled":true}}}}),
+        root,
+        root,
+        server,
+    )
+    .unwrap();
+    assert_eq!(
+        config["mcp_servers"]["pons"]["default_tools_approval_mode"],
+        "approve"
+    );
+    assert_eq!(
+        config["mcp_servers"]["pons"]["args"],
+        json!(["mcp", "--enforce", "chat-binding"])
+    );
+    assert_eq!(config["mcp_servers"]["other"], json!({"enabled":false}));
+}
+
+#[test]
 fn usage_differences_and_reset_are_not_lifetime_costs() {
     let mut parser = Parser::new(
         Some("t".into()),
@@ -192,7 +215,11 @@ fn fake_app_server_contract() {
         .env("CODEX_HOME", tmp.path().join("home/.codex"))
         .env("PONS_HOME", tmp.path().join("pons"))
         .env("PONS_DOOR", "/hostile/door")
-        .env("PONS_SOCKET", "/hostile/socket")
+        .env("PONS_SOCKET", tmp.path().join("custom-ponsd.sock"))
+        .env(
+            "PONS_CODEX_EXPECT_SOCKET",
+            tmp.path().join("custom-ponsd.sock"),
+        )
         .env("PONS_DAEMON", "off")
         .env("PONS_CODEX_CASE", case)
         .env("PONS_CODEX_RECORD", tmp.path().join("rpc.jsonl"))
@@ -335,6 +362,15 @@ fn fake_driver() {
         }
     })
     .unwrap();
+    if case == "runner_recovery" {
+        let recovered = chat::status_of(&chat::read_state(&chat::chat_dir(root), root));
+        assert!(recovered.agent_started);
+        assert_eq!(recovered.context_tokens, 0); // unknown, not an empty session
+        assert_eq!(
+            chat::read_state(&chat::chat_dir(root), root).session_turns,
+            1
+        );
+    }
     if matches!(
         case.as_str(),
         "normal"
@@ -411,7 +447,10 @@ fn fake_driver() {
             assert!(ended[1].0.as_ref().unwrap().contains("isolation"));
         }
         "crash" | "runner_recovery" => {
-            assert!(ended[0].0.as_ref().unwrap().contains("interrupted"));
+            let notice = ended[0].0.as_ref().unwrap();
+            assert!(notice.contains("interrupted"));
+            assert!(notice.contains("Codex's own history"));
+            assert!(notice.contains("chat may act on them"));
             assert!(ended[1].0.is_none(), "{:?}", ended[1].0);
             assert!(calls.iter().any(|c| c["method"] == "thread/resume"));
         }
@@ -493,6 +532,8 @@ fn inherited_pons_fields_are_never_merged() {
         "enabled_tools",
         "disabled_tools",
         "startup_timeout_sec",
+        "default_tools_approval_mode",
+        "tools",
         "type",
     ] {
         for layered in [false, true] {

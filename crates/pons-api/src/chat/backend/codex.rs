@@ -86,6 +86,7 @@ fn developer_prompt(root: &Path) -> String {
         .replace("(Read, Grep, Glob)", "(read files and search)")
         .replace("Never tell them to use Claude Code's\nTerminal panel or its `!` prefix: they're in Pons, not Claude Code.", "Direct the owner to Pons's command composer.");
     prompt = prompt
+        .replace("Use `AskUserQuestion` only when you can't go on without the answer.", "If you cannot continue without an answer, ask the person in prose and wait for their next message, or use `pons_decision_add`.")
         .replace("I'll do it myself", "one lane agent")
         .replace(
             "fix the `<<<<<<<` markers in the lane",
@@ -95,7 +96,7 @@ fn developer_prompt(root: &Path) -> String {
             "Or hand it to one agent with `pons_agent_start` if you'd rather not.",
             "Always delegate implementation to a lane agent with `pons_agent_start`.",
         );
-    prompt.push_str("\n\nCodex capabilities: delegate even small edits to lane agents. Use Pons decision tools for durable decisions and question cards for short owner questions. Never use native subagents. Messages received mid-turn wait for your next turn.\n");
+    prompt.push_str("\n\nCodex capabilities: delegate even small edits to lane agents. Ask the person in prose or use `pons_decision_add` for decisions. Native question cards are unavailable in this release. Never use native subagents. Messages received mid-turn wait for your next turn.\n");
     prompt
 }
 
@@ -109,16 +110,15 @@ fn pons_server(root: &Path, model: Option<&str>, session: &str) -> Value {
     if let Ok(home) = std::env::var("PONS_HOME") {
         env.insert("PONS_HOME".into(), home.into());
     }
-    let home = pons_platform::home_dir().unwrap_or_default();
     env.insert(
         "PONS_SOCKET".into(),
-        pons_platform::local::default_address(&home.join(".pons"))
-            .to_string_lossy()
-            .into_owned()
-            .into(),
+        // ponsd sets PONS_SOCKET to its actual listener before starting chats.
+        crate::socket_path().to_string_lossy().into_owned().into(),
     );
     env.insert("PONS_DAEMON".into(), "require".into());
-    serde_json::json!({"command":chat::pons_bin(), "args":["mcp", "--enforce", session], "enabled":true, "env":env, "env_vars":[]})
+    // Only this server delegates approval to Pons (decision 33). Without this,
+    // Codex rejects MCP calls under approvalPolicy=never before --enforce runs.
+    serde_json::json!({"default_tools_approval_mode":"approve", "command":chat::pons_bin(), "args":["mcp", "--enforce", session], "enabled":true, "env":env, "env_vars":[]})
 }
 
 /// Called under the runner lock, before any cold resume. EOF normally stops
@@ -247,7 +247,7 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
 fn recovery_notice(turn: &RunningTurn, sent: bool) -> String {
     if sent {
         format!(
-            "Codex turn interrupted. Delivery of message(s) {:?} may be incomplete; review the transcript and resend the request you still need. Pons will resume the saved thread on your next message and will not resend these messages automatically.",
+            "Codex turn interrupted. Delivery of message(s) {:?} may be incomplete. Codex's own history may still contain these messages, and the chat may act on them. Check the transcript before resending any request. Pons will resume the saved thread on your next message and will not resend these messages automatically.",
             turn.messages
         )
     } else {

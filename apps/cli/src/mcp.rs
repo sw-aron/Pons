@@ -172,7 +172,7 @@ pub struct DaemonInstallArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatSendArgs {
     /// Owner-only provider choice: claude or codex; settles the old session.
-    /// Codex release 1: Ask only, no native writes or network, no steering, no images. General stays on Claude.
+    /// Codex release 1: Ask only, no native writes or network, no steering, no images or native question cards. Questions use chat or Pons decisions. General stays on Claude.
     pub subscription: Option<String>,
     /// The message for the repo's main chat.
     pub message: String,

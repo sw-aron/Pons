@@ -1797,7 +1797,8 @@ enum ChatCommand {
         model: Option<String>,
         /// Provider: claude (default) or codex (repo chats). Switches settle first.
         /// Codex release 1: Ask only, no native writes or network, no steering,
-        /// no images. General stays on Claude.
+        /// no images or native question cards. Questions use chat or Pons decisions.
+        /// General stays on Claude.
         #[arg(long)]
         subscription: Option<String>,
         /// Effort for this and later turns: low, medium, high, xhigh or max
@@ -9313,7 +9314,20 @@ fn short_duration(secs: i64) -> String {
 /// "42k of 200k tokens (21%)".
 fn context_line(status: &pons_api::ChatStatus) -> String {
     if status.context_tokens == 0 {
-        return "(no turns yet this session)".to_owned();
+        // A first turn still in flight hasn't reported usage yet; a started,
+        // idle session with none (a recovered interruption) is unknown.
+        return if status.agent_started && !status.running {
+            "(context usage unavailable)"
+        } else {
+            "(no turns yet this session)"
+        }
+        .to_owned();
+    }
+    if status.context_limit == 0 {
+        return format!(
+            "{} tokens (context window unavailable)",
+            pons_core::runs::human_count(status.context_tokens)
+        );
     }
     format!(
         "{} of {} tokens ({}%)",
@@ -9780,6 +9794,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(request.action(), pons_core::permissions::Action::AgentStart);
+    }
+
+    #[test]
+    fn chat_context_distinguishes_unknown_usage_from_an_empty_session() {
+        let mut status: pons_api::ChatStatus = serde_json::from_value(serde_json::json!({
+            "backend":"codex", "repo":"/test", "running":false, "turn":null,
+            "turn_started_at":null, "queued":0, "queue":[], "session_id":null,
+            "model":null, "turns":0, "cost_usd":0.0, "total_tokens":0, "last_seq":0
+        }))
+        .unwrap();
+        assert_eq!(context_line(&status), "(no turns yet this session)");
+        status.agent_started = true;
+        status.running = true; // a first turn in flight, as before
+        assert_eq!(context_line(&status), "(no turns yet this session)");
+        status.running = false;
+        status.turns = 3;
+        status.session_id = Some("recovered-thread".into());
+        assert_eq!(context_line(&status), "(context usage unavailable)");
+        status.context_tokens = 70;
+        assert_eq!(
+            context_line(&status),
+            "70 tokens (context window unavailable)"
+        );
+        status.context_limit = 2000;
+        assert_eq!(context_line(&status), "70 of 2k tokens (3%)");
     }
 
     /// A tool nobody classified would have no rule for chats and agents.

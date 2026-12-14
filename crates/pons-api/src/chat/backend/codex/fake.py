@@ -82,7 +82,7 @@ for line in sys.stdin:
         assert server['env_vars'] == []
         assert 'PONS_DOOR' not in server['env']
         assert server['env']['PONS_DAEMON'] == 'require'
-        assert server['env']['PONS_SOCKET'] != '/hostile/socket'
+        assert server['env']['PONS_SOCKET'] == os.environ['PONS_CODEX_EXPECT_SOCKET']
         assert set(server['env']) == {'PONS_ACTOR', 'PONS_THREAD', 'PONS_CHAT', 'PONS_HOME', 'PONS_SOCKET', 'PONS_DAEMON'}
         state = json.loads(Path(glob.glob(os.environ['PONS_HOME']+'/chat/*/chat.json')[0]).read_text())
         assert state['codex']['policy_session'] == server['args'][2]
@@ -96,7 +96,9 @@ for line in sys.stdin:
         assert cfg['projects'][os.getcwd()] == {'trust_level': 'untrusted'}
         assert p['sandbox'] == 'read-only' and p['approvalPolicy'] == 'never'
         assert p['developerInstructions'] and 'Delegate all writes' in p['developerInstructions']
-        assert all(word not in p['developerInstructions'] for word in ('TaskStop', 'run_in_background', 'Read, Grep, Glob'))
+        assert all(word not in p['developerInstructions'] for word in ('TaskStop', 'run_in_background', 'Read, Grep, Glob', 'AskUserQuestion'))
+        assert 'Ask the person in prose' in p['developerInstructions']
+        assert 'experimental_request_user_input' not in cfg.get('tools', {})
         if method == 'thread/resume':
             assert p['threadId'] == thread
         reply(req, {'thread': {'id': thread, 'status': {'type':'idle'}},
@@ -105,6 +107,7 @@ for line in sys.stdin:
             note('mcpServer/startupStatus/updated', {'name':'surprise', 'status':'ready'})
         note('mcpServer/startupStatus/updated', {'name':'pons', 'status':'ready'})
     elif method == 'mcpServerStatus/list':
+        assert p['threadId'] == thread and not p.get('serverName'), 'must check the whole inventory'
         servers = [{'name': 'pons', 'runtimeStatus':'connected'}]
         if (case == 'extra_status' or (case == 'extra_resume_status' and count('thread/resume'))) and p.get('cursor'):
             servers += [{'name':'inherited', 'runtimeStatus':'connected'}]
@@ -132,6 +135,12 @@ for line in sys.stdin:
         tool = {'type':'mcpToolCall', 'id':'lane-'+turn, 'server':'pons', 'tool':'pons_lane_new',
                 'arguments':{'name':'test-lane'}, 'status':'inProgress'}
         note('item/started', {'turnId':turn, 'item':tool})
+        # Model 0.159.2's own MCP gate, before Pons's --enforce policy.
+        if server.get('default_tools_approval_mode') != 'approve':
+            tool.update(status='failed', error={'message':'MCP tool call requires approval, but approval policy is never'})
+            note('item/completed', {'turnId':turn, 'item':tool})
+            finish()
+            continue
         tool.update(status='completed', result={'content':[{'type':'text','text':'created'}]})
         note('item/completed', {'turnId':turn, 'item':tool})
         if case == 'requests':

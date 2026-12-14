@@ -3,7 +3,10 @@
 The investigation below is the original design evidence. **Implementation
 status:** step 2 (backend boundary) and the door-less tool-policy check in
 `pons mcp` (decision 33) have landed. Step 3, the hidden app-server transport,
-is implemented. Step 4 connects repo-chat selection and cards; real-machine release gates remain.
+is implemented. Step 4 connects repo-chat selection and Pons policy cards; real-machine release gates remain.
+L161 (#274) corrects the question capability claim: default-mode 0.159.2 has
+no native question tool. Release 1 asks in prose or with `pons_decision_add`;
+the request handler remains defensive, with no experimental opt-in.
 Decision 36 below supersedes the original waiting/proposed-card text. No real
 agent was run for the implementation tests; they use a scripted fake.
 
@@ -570,7 +573,8 @@ ChatGPT subscription release.
 ## Implemented SPEC text
 
 The first-release contract now lives in [Codex main chats](../SPEC.md#codex-main-chats-268-l155).
-Step 4 connects selection, enforcement, question cards, recovery and presentation.
+Step 4 connects selection, enforcement, recovery and presentation. Native
+question cards are not available in release 1 (L161, #274).
 The investigation below remains historical evidence; decision 36 supersedes
 its earlier waiting requirement. Real-machine sandbox, managed-config and
 resume-isolation checks remain required before release.
@@ -587,7 +591,7 @@ The round-2 start recipe could unblock it only with a new owner decision
 
 Include backend selection and compatibility defaults; text input (attachments
 by path); queued turns; Stop; session resume/end/reset; common transcript and
-event attribution; questions; Pons tool cards and grants with the chat's full
+event attribution; prose questions and Pons decisions; Pons tool cards and grants with the chat's full
 policy enforced in `pons mcp`; token usage and approximate context; the
 detached worker. Decisions 33 and 34 require Codex’s read-only sandbox, no
 native network access, `approvalPolicy: "never"`, and no native approval

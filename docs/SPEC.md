@@ -2364,8 +2364,15 @@ isolation recipe from the design's probe. Before each start or cold resume,
 map disables them, enables only Pons, disables apps and plugins, and marks
 cwd and git root untrusted. No dotted overrides or owner config writes.
 The adapter requires Pons's thread-scoped startup `ready` event and checks
-all pages of `mcpServerStatus/list`. Any other server startup or running/
-unknown server status closes the child and fails before input. Effective
+all pages of `mcpServerStatus/list`. In 0.159.2, the unfiltered
+[status handler](https://github.com/openai/codex/blob/rust-v0.159.2/codex-rs/app-server/src/request_processors/mcp_processor.rs)
+uses a [separate discovery connection](https://github.com/openai/codex/blob/rust-v0.159.2/codex-rs/codex-mcp/src/mcp/mod.rs), so a thread open
+(start or resume) starts two `pons mcp --enforce` children with the same binding:
+the thread's connection and Codex's temporary inventory probe. This is not a
+duplicate Pons server entry. The probe cancels its startup token and drops its
+connection manager after discovery. Passing `serverName` would reuse the thread
+connection but hide other servers; Pons keeps the full inventory check.
+Any other server startup or running/unknown server status closes the child and fails before input. Effective
 sandbox/approval settings are checked too: read-only, network disabled,
 `approvalPolicy: never`. Fork is not offered; any future fork must use the
 same fresh config and verification path. This is enumerate-and-disable with
@@ -2379,7 +2386,10 @@ input correlation id, native turn id, delivery state (`queued`, `sending`,
 The sending attempt is durable before the write. Stop asks the owning runner
 to send `turn/interrupt`, then closes the child if it fails to finish. A lost
 runner or transport reports the unfinished turn as interrupted and names the
-messages the person may need to resend; ambiguous input is never replayed.
+messages the person may need to resend; ambiguous input is never replayed by
+Pons. Codex's own history can still contain accepted input from an interrupted
+turn, and the chat may act on it after resume. The interruption notice tells
+the person to check the transcript before resending.
 A recorded completion is recovered from the private notification journal.
 
 Completed assistant blocks and tool calls/results use the shared transcript,
@@ -2390,7 +2400,9 @@ missing/reset/uncertain counters remain incomplete. Dollar cost stays absent.
 Additive `cost_unknown_turns` counts on status and sessions describe numeric
 cost totals' coverage. Context is approximate latest input usage and the
 reported window (`context_approximate: true`); an absent window is unavailable
-(0), never Claude's fallback.
+(0), never Claude's fallback. An interrupted turn with no usage report leaves
+context unavailable; `pons chat status` says so for an already-started session
+instead of claiming that it has no turns.
 Sessions, running turns and cost rows retain `backend: codex`.
 
 Running Codex turns use the same progress collector as Claude: their normalized
@@ -2417,9 +2429,17 @@ not call native archive/delete methods. No provider fallback is attempted.
 **Enforcement and recovery.** Pons's sole MCP server runs `pons mcp --enforce
 <binding>`. Its Pons session binding is persisted before Codex starts MCP;
 the native thread id arrives later. Archive/reset revokes the binding.
+Only this entry sets `default_tools_approval_mode: "approve"` (the 0.159.2
+schema's `AppToolApproval` values are `auto`, `prompt`, `writes`, `approve`).
+This lets calls reach Pons's own `--enforce` policy and approval cards (decision
+33); without it Codex's `approvalPolicy: never` rejects them before Pons can
+check them. No other server gets this setting.
 The server env is constructed explicitly, with the chat identity, Pons home,
-standard daemon socket and `PONS_DAEMON=require`; it never copies `PONS_DOOR`,
-`PONS_SOCKET` or `PONS_DAEMON` from the agent environment. `--enforce` with
+running daemon's socket (`ponsd` sets `PONS_SOCKET` to its actual listener,
+including `--socket`) and `PONS_DAEMON=require`. The app-server itself receives
+no inherited `PONS_SOCKET`, `PONS_DOOR`, `PONS_DAEMON` or `PONS_LANE`; only the
+explicit Pons MCP entry receives the trusted runner's socket. It never copies
+`PONS_DOOR` or the inherited `PONS_DAEMON` mode into that entry. `--enforce` with
 `PONS_DOOR` is refused. An inherited `pons` entry containing anything other
 than command/args/enabled is refused in every reported layer, so owner/project
 env, cwd, tool filters and timeouts cannot survive a deep merge.
@@ -2433,16 +2453,18 @@ originator is `pons` (0.159.2 sets it to the client's `clientInfo.name`) or one
 of Codex's own names; later tokens (the terminal's) are ignored, and any other
 version is refused with a clear message.
 
-**Questions.** `item/tool/requestUserInput` uses the existing category
-`question` cards. Both apps and CLI/MCP replies accept question IDs; Codex
-answers are keyed by those IDs, each with an array containing the owner's
-answer. Claude question text keys are unchanged. Questions can wait while
-notifications continue; `serverRequest/resolved` clears a pending card.
-Dismissal, expiry, Stop or disconnection never invents an answer. Native
-permission escalation requests still receive refusals.
+**Questions.** Release 1 has no native question cards: real 0.159.2 does not
+expose `request_user_input` in this mode without experimental tools or plan
+mode, neither of which Pons enables. Chats ask the person in prose or use
+`pons_decision_add`. The defensive `item/tool/requestUserInput` handler remains
+and is tested with the fake only: answers are keyed by native question IDs,
+and dismissal, expiry, Stop or disconnection never invents an answer. This
+handler is not a release-1 capability claim. Native permission escalations
+still receive refusals.
 
 **First-release limits.** Visible before choosing Codex: Ask only, no native
-writes or network, no steering, no images, and General stays on Claude.
+writes or network, no steering, no images or native question cards, and General
+stays on Claude.
 Selecting Codex explicitly chooses Ask; changing it to Auto/Full is refused.
 The shared prompt replaces Claude-specific shell/background and tool-name
 instructions and delegates **all** edits, even small fixes, to lane agents.
@@ -2458,7 +2480,11 @@ Automated tests use only a scripted fake with isolated homes and
 `PONS_TEST_FORBID_REAL_AGENTS=1`. Release still requires real-machine checks:
 `codex sandbox` must deny writes and AF_UNIX access to ponsd; one real chat
 turn creates a lane; resume isolation must hold on a saved real thread; and
-managed configuration must be absent. These checks were not run by this lane.
+managed configuration must be absent. The real-machine L161 checks (#274)
+found the MCP approval blocker above; the fixes use fake agents only and do not
+clear the release gate. Repeat real lane creation, resume and provider-switch
+checks with these fixes, plus the outstanding desktop/phone checks, before
+shipping Codex selection. Claude remains the default.
 
 **Cost.** Each finished turn is an agent run: agent `main-chat`, kind `chat`,
 lane `(main chat)` (not a valid lane name, so it never mixes with a real
@@ -7508,4 +7534,5 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-14 | Decisions across sessions (L156, owner report: stale cards piled up after handoffs): open decisions carry over to the next session, which owns them, rather than being withdrawn when a session ends, because the spec keeps them past sessions and the person may still want to answer. The fix is in what the chats are told: the briefing says the open ones are the new session's and to withdraw the stale ones with a reason, and the settle turn, queued exits and both system prompts (repo chat and General) ask for the same review before a session hands off. `reset` stays a hard stop with no turn, so the next briefing does the review. |
 | 2026-12-14 | Door-less MCP policy (#268, L155, decision 33): share the chat's static rules and input policy in pons-api, render Claude settings from them, and opt a trusted MCP process into enforcement with a session-bound `--enforce` argument. Check policy and wait for cards through ponsd with no local fallback; session reset revokes the binding. Preserve the door path and legacy behavior. Auto asks conservatively here because no backend-neutral classifier exists. Process isolation and Codex launching remain separate work. |
 | 2026-12-14 | Progress heartbeats (L159, #272): deterministic local facts on existing status responses, with a separate daemon status tick, so silent delegated work stays visible without paid periodic turns. Stall transitions use the existing Pons event queue; recovery and queue handoffs are UI-only under `progress.notify = "changes"` pending the owner's wake-policy decision (default `stalled`). Deduplication lives beside the receiving chat's queue and unflushed transcript entries in one atomic state update, rather than a daemon-local set or a separately saved cursor that could repeat or lose a notice on restart. |
-| 2026-12-14 | Codex repo main chats (#268, L155 step 4; owner decisions 29–36): expose the app-server adapter for repo chats, leaving General on Claude. Provider changes settle and archive the old session before applying the new choice and briefing; a failed settle holds the switch and its queued messages. Bind door-less MCP enforcement to a Pons session id created before Codex returns its thread id, reject inherited Pons server fields, and require the old connection's child to be gone before resuming. Use existing question cards with native question IDs and show unknown dollar coverage explicitly. The first release selects Ask, delegates all edits, accepts text and file paths without images and has no steering; real-machine sandbox/resume checks remain release gates. |
+| 2026-12-14 | Codex repo main chats (#268, L155 step 4; owner decisions 29–36): expose the app-server adapter for repo chats, leaving General on Claude. Provider changes settle and archive the old session before applying the new choice and briefing; a failed settle holds the switch and its queued messages. Bind door-less MCP enforcement to a Pons session id created before Codex returns its thread id, reject inherited Pons server fields, and require the old connection's child to be gone before resuming. Retain the defensive native-question handler with question IDs and show unknown dollar coverage explicitly; #274 below corrects the release-1 question capability claim. The first release selects Ask, delegates all edits, accepts text and file paths without images and has no steering; real-machine sandbox/resume checks remain release gates. |
+| 2026-12-14 | Codex real-machine findings (#274, L161): approve tools only on the enforced Pons MCP entry so Codex's redundant approval gate does not reject them; explicitly use the running daemon's socket. Release 1 asks questions in prose or Pons decisions, without experimental tools. Keep the full MCP inventory check despite 0.159.2's extra discovery child. Interrupted input can remain in native history; warn before resending, and display absent context usage as unavailable. Fake-only fixes do not clear the real-machine release gates. |

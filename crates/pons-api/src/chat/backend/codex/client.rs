@@ -452,6 +452,9 @@ impl Client {
                 self.pending.push_back(value);
             }
         }
+        // 0.159.2 probes a separate MCP connection for an unfiltered inventory.
+        // Supplying serverName would reuse Pons's connection but hide unexpected
+        // servers. Keep every page of the full inventory (see SPEC, #274).
         let mut cursor = Value::Null;
         let mut cursors = std::collections::HashSet::new();
         let mut pons_connected = false;
