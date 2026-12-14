@@ -1,3 +1,4 @@
+import type { Progress } from "./progressRules";
 // Typed access to the Pons backend. Every call goes through pons-api, the
 // same layer the CLI and MCP server use. Outside Tauri (plain `npm run dev`
 // in a browser) a small in-memory sample repo answers instead, so the UI can
@@ -619,6 +620,7 @@ export interface GithubAppSetupPoll {
   error?: string | null;
 }
 export interface AgentRun {
+  progress?: Progress[];
   repo: string;
   lane: string;
   lane_path: string;
@@ -723,6 +725,8 @@ export interface AgentPreset {
 /** How much the main chat and lane agents may do unasked (#144). */
 export type ApprovalMode = "ask" | "auto" | "full";
 export interface AgentSettings {
+  /** Global, owner-only progress heartbeat settings. */
+  progress?: { show_after_secs: number; refresh_secs: number; stalled_after_secs: number; notify: "stalled" | "changes" | "off" };
   soft_cap: number;
   soft_cap_mode: "warn" | "slow";
   orchestrator: { subscription: string; model?: string | null; effort?: string | null };
@@ -1469,6 +1473,7 @@ export interface ConnectorRequest {
 }
 
 export interface ChatStatus {
+  progress?: Progress[];
   /** The repo root, or the general chat's workspace. */
   repo: string;
   /** Secrets the chat (or the lane's agent) asked for (L120): open, saved and the latest closed. */

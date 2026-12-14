@@ -74,6 +74,7 @@ pub mod events;
 pub mod failures;
 pub mod general;
 pub mod live;
+pub mod progress;
 pub mod secrets;
 pub mod shell;
 pub mod tasks;
@@ -189,6 +190,12 @@ pub struct RunningTurn {
 /// `chat.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatState {
+    #[serde(default)]
+    pub progress_marks: std::collections::BTreeMap<String, progress::Mark>,
+    #[serde(default)]
+    pub progress_steps: std::collections::BTreeMap<String, progress::LaneStep>,
+    #[serde(default)]
+    pub progress_awaited: std::collections::BTreeMap<String, progress::Awaited>,
     /// Native chat backend; old records are Claude Code.
     #[serde(default)]
     pub backend: ChatBackend,
@@ -537,6 +544,9 @@ pub enum ChatEntryKind {
 /// `pons chat status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatStatus {
+    /// Local progress facts for running and delegated work (L159).
+    #[serde(default)]
+    pub progress: Vec<progress::Progress>,
     pub repo: String,
     pub running: bool,
     /// The running turn's number.
@@ -970,9 +980,13 @@ fn status_of(state: &ChatState) -> ChatStatus {
     };
     let background_tasks = tasks(|p| &p.tasks);
     let foreground_tasks = tasks(|p| &p.foreground);
-    let tick =
-        !approvals.is_empty() || !background_tasks.is_empty() || !foreground_tasks.is_empty();
+    let progress = progress::collect(state, &progress::settings(), now_ms());
+    let tick = !progress.is_empty()
+        || !approvals.is_empty()
+        || !background_tasks.is_empty()
+        || !foreground_tasks.is_empty();
     ChatStatus {
+        progress,
         repo: state.repo.clone(),
         running: state.running.is_some(),
         turn: state.running.as_ref().map(|r| r.turn),
@@ -1797,6 +1811,9 @@ fn archive_session(
     state.context_noticed = false;
     // Replies belong to this session even when it has no watches (L112).
     state.awaiting.clear();
+    state.progress_awaited.clear();
+    state.progress_marks.clear();
+    state.progress_steps.clear();
     if general::is_general(Path::new(&state.repo)) {
         // Reset carries people's queued messages forward, but the old
         // session's watch instructions must not start new event turns.
@@ -1927,7 +1944,12 @@ pub fn log(
     decisions_rev: Option<u64>,
 ) -> ChatLog {
     let dir = chat_dir(root);
-    let deadline = wait.map(|w| std::time::Instant::now() + w);
+    let deadline = wait.map(|w| {
+        std::time::Instant::now()
+            + w.min(Duration::from_secs(u64::from(
+                progress::settings().refresh_secs,
+            )))
+    });
     let target = shell::Target::Main(root.to_owned());
     // A change to the decisions adds no entry (a dismissal, a withdrawal)
     // but the chat's card must show it at once, like the Decisions page and

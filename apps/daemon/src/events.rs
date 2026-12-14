@@ -111,3 +111,58 @@ fn now_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
+
+/// Heartbeats are status events, never periodic chat messages. Keep this
+/// independent of notification subscribers: the waiting chat may be closed
+/// in every client and must still hear a stall once.
+pub async fn watch_progress(daemon: crate::Daemon) {
+    // Chats that showed progress last tick: one more status event after
+    // their work ends clears the line; idle chats get no periodic events.
+    let mut shown = std::collections::BTreeSet::<std::path::PathBuf>::new();
+    loop {
+        let refresh = pons_api::progress::settings().refresh_secs;
+        let runtime = tokio::runtime::Handle::current();
+        let daemon = daemon.clone();
+        let before = std::mem::take(&mut shown);
+        shown = tokio::task::spawn_blocking(move || {
+            let mut now_shown = std::collections::BTreeSet::new();
+            let mut roots: Vec<std::path::PathBuf> = pons_api::registered_repos()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.path.into())
+                .collect();
+            roots.push(pons_api::chat::general::dir());
+            for root in roots {
+                let root = pons_platform::paths::canonicalize(&root).unwrap_or(root);
+                if !pons_api::chat::chat_dir(&root).join("chat.json").exists() {
+                    continue;
+                }
+                let polled = pons_api::progress::poll(&root).unwrap_or_else(|e| {
+                    crate::log(&format!("progress for {}: {e}", root.display()));
+                    Default::default()
+                });
+                let changed = !polled.entries.is_empty();
+                for entry in polled.entries {
+                    emit(serde_json::json!({ "type": "chat", "event": "entry", "repo": root, "entry": entry }));
+                }
+                if polled.wake {
+                    daemon.ensure_chat_runner(&runtime, &root);
+                }
+                // Idle chats (the common case) cost one cheap check and no event.
+                if polled.pending || changed || before.contains(&root) {
+                    emit(serde_json::json!({
+                        "type": "chat", "event": "status", "repo": root,
+                        "status": pons_api::chat::status(&root),
+                    }));
+                }
+                if polled.pending {
+                    now_shown.insert(root);
+                }
+            }
+            now_shown
+        })
+        .await
+        .unwrap_or_default();
+        tokio::time::sleep(std::time::Duration::from_secs(u64::from(refresh))).await;
+    }
+}

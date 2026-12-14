@@ -343,6 +343,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
         .unwrap_or(Duration::from_secs(10));
     push::start();
     tokio::spawn(events::watch_notifications(notify_every, daemon.clone()));
+    tokio::spawn(events::watch_progress(daemon.clone()));
     tokio::spawn(exit::watch(daemon.clone()));
     tokio::spawn(poll_devices());
     tokio::spawn(sweep_finished_lanes());

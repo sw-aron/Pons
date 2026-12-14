@@ -119,9 +119,60 @@ impl std::str::FromStr for ApprovalMode {
     }
 }
 
+/// Progress is computed locally, never by asking a model. Global, owner-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProgressSettings {
+    pub show_after_secs: u32,
+    pub refresh_secs: u32,
+    pub stalled_after_secs: u32,
+    pub notify: ProgressNotify,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressNotify {
+    #[default]
+    Stalled,
+    Changes,
+    Off,
+}
+
+impl Default for ProgressSettings {
+    fn default() -> Self {
+        Self {
+            show_after_secs: 120,
+            refresh_secs: 30,
+            stalled_after_secs: 600,
+            notify: ProgressNotify::Stalled,
+        }
+    }
+}
+
+impl ProgressSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.refresh_secs == 0 || self.refresh_secs > 3600 {
+            return Err("progress.refresh_secs must be between 1 and 3600".into());
+        }
+        if self.stalled_after_secs < self.refresh_secs || self.stalled_after_secs == 0 {
+            return Err(
+                "progress.stalled_after_secs must be at least progress.refresh_secs".into(),
+            );
+        }
+        if self.show_after_secs > self.stalled_after_secs {
+            return Err(
+                "progress.show_after_secs must not exceed progress.stalled_after_secs".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Everything in `agents.toml`, after merging over the defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSettings {
+    #[serde(default)]
+    pub progress: ProgressSettings,
     /// Running agents (across Pons) above which starts warn or slow down;
     /// 0 is off. Never refuses a start.
     #[serde(default)]
@@ -259,6 +310,7 @@ impl Default for AgentSettings {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             approval_mode: ApprovalMode::default(),
             sandbox: false,
+            progress: ProgressSettings::default(),
             orchestrator: OrchestratorDefault::default(),
             subscriptions,
             presets: BTreeMap::new(),
@@ -313,6 +365,7 @@ impl AgentSettings {
     /// Everything consistent: known names, defaults among the listed
     /// models, the orchestrator on a subscription that may orchestrate.
     pub fn validate(&self) -> Result<(), String> {
+        self.progress.validate()?;
         one_of("soft_cap_mode", &self.soft_cap_mode, &SOFT_CAP_MODES)?;
         if self.max_attempts == 0 {
             return Err("max_attempts must be at least 1".into());
@@ -423,7 +476,7 @@ fn defaults_table() -> toml::Table {
 
 /// Keys only the global file may set (a repo's file is in the repo, where
 /// an agent could write it). Only the owner changes them.
-const GLOBAL_ONLY_KEYS: [&str; 2] = ["approval_mode", "sandbox"];
+const GLOBAL_ONLY_KEYS: [&str; 3] = ["approval_mode", "sandbox", "progress"];
 
 fn from_layers(layers: &[toml::Table]) -> Result<AgentSettings, String> {
     let mut table = defaults_table();
@@ -441,6 +494,7 @@ fn from_layers(layers: &[toml::Table]) -> Result<AgentSettings, String> {
     let settings: AgentSettings = toml::Value::Table(table)
         .try_into()
         .map_err(|e| format!("agents.toml: {e}"))?;
+    settings.progress.validate()?;
     Ok(normalize(settings))
 }
 
@@ -483,14 +537,22 @@ fn write_table(path: &Path, table: &toml::Table) -> Result<(), String> {
     }
     let text = toml::to_string(table).map_err(|e| e.to_string())?;
     let tmp = path.with_extension(format!("toml.{}", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    pons_platform::private::write(&tmp, text)
+        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
 /// Keys whose value is a list (a comma-separated value is split).
 const LIST_KEYS: [&str; 2] = ["roles", "models"];
 /// Keys whose value is a number.
-const NUMBER_KEYS: [&str; 3] = ["soft_cap", "max_concurrent", "max_attempts"];
+const NUMBER_KEYS: [&str; 6] = [
+    "soft_cap",
+    "max_concurrent",
+    "max_attempts",
+    "show_after_secs",
+    "refresh_secs",
+    "stalled_after_secs",
+];
 /// Keys whose value is true or false.
 const BOOL_KEYS: [&str; 2] = ["enabled", "sandbox"];
 
@@ -527,13 +589,17 @@ fn parse_value(field: &str, value: &str) -> Result<toml::Value, String> {
 }
 
 /// The keys `set`/`unset` accept, for help and errors.
-pub const KEYS_HELP: &str = "soft_cap, soft_cap_mode, max_attempts, approval_mode (global only), sandbox (global only), orchestrator.{subscription,model,effort}, \
+pub const KEYS_HELP: &str = "soft_cap, soft_cap_mode, max_attempts, approval_mode (global only), sandbox (global only), progress.{show_after_secs,refresh_secs,stalled_after_secs,notify} (global only), orchestrator.{subscription,model,effort}, \
 subscriptions.<claude|codex>.{enabled,roles,models,default_model,default_effort,max_concurrent}, \
 presets.<name>.{subscription,model,effort,description}";
 
 fn check_key(parts: &[&str]) -> Result<(), String> {
     let ok = match parts {
         ["soft_cap" | "soft_cap_mode" | "max_attempts" | "approval_mode" | "sandbox"] => true,
+        [
+            "progress",
+            "show_after_secs" | "refresh_secs" | "stalled_after_secs" | "notify",
+        ] => true,
         ["orchestrator", "subscription" | "model" | "effort"] => true,
         ["subscriptions", _, f] => [
             "enabled",
@@ -564,7 +630,7 @@ fn check_key(parts: &[&str]) -> Result<(), String> {
 
 fn check_layer(layer: Layer, parts: &[&str]) -> Result<(), String> {
     match (layer, parts) {
-        (Layer::Repo(_), [key]) if GLOBAL_ONLY_KEYS.contains(key) => Err(format!(
+        (Layer::Repo(_), [key, ..]) if GLOBAL_ONLY_KEYS.contains(key) => Err(format!(
             "{key} is a global setting (~/.pons/agents.toml); a repo's file can't set it"
         )),
         _ => Ok(()),
@@ -574,13 +640,14 @@ fn check_layer(layer: Layer, parts: &[&str]) -> Result<(), String> {
 /// Whether changing `key` changes the approval mode (#144) or whether agents
 /// run in a sandbox, which only the owner (a person) may do.
 pub fn is_owner_only_key(key: &str) -> bool {
-    GLOBAL_ONLY_KEYS.contains(&key.trim())
+    GLOBAL_ONLY_KEYS.contains(&key.trim().split('.').next().unwrap_or(""))
 }
 
 /// What an owner-only key is, for messages: "the approval mode".
 pub fn owner_only_key_name(key: &str) -> &'static str {
     match key.trim() {
         "sandbox" => "whether agents run in a sandbox",
+        key if key == "progress" || key.starts_with("progress.") => "progress heartbeats",
         _ => "the approval mode",
     }
 }
@@ -1125,6 +1192,55 @@ mod tests {
         s.soft_cap_mode = "slow".into();
         let c = resolve(&s, &AgentRequest::default(), &busy).unwrap();
         assert_eq!(c.delay_ms, 5_000);
+    }
+
+    #[test]
+    fn progress_defaults_validation_and_owner_only_layer() {
+        let defaults = ProgressSettings::default();
+        assert_eq!(
+            (
+                defaults.show_after_secs,
+                defaults.refresh_secs,
+                defaults.stalled_after_secs
+            ),
+            (120, 30, 600)
+        );
+        assert_eq!(defaults.notify, ProgressNotify::Stalled);
+        for text in [
+            "refresh_secs = 0",
+            "refresh_secs = 3601",
+            "stalled_after_secs = 0",
+            "stalled_after_secs = 29",
+            "show_after_secs = 601",
+            "notify = 'everything'",
+        ] {
+            let parsed = from_layers(&[toml::from_str(&format!("[progress]\n{text}")).unwrap()]);
+            assert!(
+                parsed.is_err() || parsed.unwrap().validate().is_err(),
+                "{text}"
+            );
+        }
+        let global = toml::from_str("[progress]\nrefresh_secs = 15\nnotify = 'changes'").unwrap();
+        let repo = toml::from_str("[progress]\nrefresh_secs = 1\nnotify = 'off'").unwrap();
+        let settings = from_layers(&[global, repo]).unwrap();
+        assert_eq!(settings.progress.refresh_secs, 15);
+        assert_eq!(settings.progress.notify, ProgressNotify::Changes);
+        for field in [
+            "show_after_secs",
+            "refresh_secs",
+            "stalled_after_secs",
+            "notify",
+        ] {
+            let key = format!("progress.{field}");
+            assert!(is_owner_only_key(&key));
+            assert!(check_key(&["progress", field]).is_ok());
+            assert!(check_layer(Layer::Repo(Path::new("/r")), &["progress", field]).is_err());
+        }
+        assert!(check_key(&["progress", "unknown"]).is_err());
+        assert_eq!(
+            parse_value("refresh_secs", "30").unwrap().as_integer(),
+            Some(30)
+        );
     }
 
     #[test]

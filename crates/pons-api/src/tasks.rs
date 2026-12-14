@@ -2195,6 +2195,7 @@ mod tests {
 
     fn run(lane: &str, running: bool, exit: Option<i32>) -> AgentRun {
         AgentRun {
+            progress: Vec::new(),
             repo: "/r".into(),
             lane: lane.into(),
             lane_path: format!("/lanes/{lane}"),

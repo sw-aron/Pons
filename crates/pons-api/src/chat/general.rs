@@ -769,6 +769,38 @@ pub fn record_sent(
     let (watched, _) = update(root, |chat| {
         if chat.state.session.max(1) == session {
             chat.state.awaiting.insert(path.clone(), id);
+            let message = sent.status.queue.iter().find(|m| m.id == id);
+            chat.state.progress_awaited.insert(
+                path.clone(),
+                super::progress::Awaited {
+                    id,
+                    at: if is_reference(&path) {
+                        now_ms()
+                    } else {
+                        message.map_or_else(now_ms, |m| m.at)
+                    },
+                    activity: None,
+                    source_activity_at: None,
+                    what: format!(
+                        "{} · message {}{}",
+                        target.label(),
+                        id,
+                        message
+                            .map(|m| format!(
+                                " · {}",
+                                m.text
+                                    .trim_start_matches(FROM_GENERAL)
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                                    .chars()
+                                    .take(160)
+                                    .collect::<String>()
+                            ))
+                            .unwrap_or_default()
+                    ),
+                },
+            );
         }
         Ok(!watching(&chat.state, &path).is_empty())
     })?;
@@ -804,6 +836,8 @@ pub struct RepoOverview {
 /// watches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Overview {
+    #[serde(default)]
+    pub progress: Vec<super::progress::Progress>,
     pub repos: Vec<RepoOverview>,
     pub watches: Vec<Watch>,
     /// The owner's other machines and their projects (L117), for the general
@@ -894,6 +928,7 @@ pub fn overview(root: &Path) -> Result<Overview, String> {
         })
         .collect();
     Ok(Overview {
+        progress: super::progress::collect(&state, &super::progress::settings(), now_ms()),
         repos,
         watches: state.watches,
         machines: Vec::new(),
@@ -998,6 +1033,7 @@ pub fn daemon_event(event: &Value) -> Option<WatchEvent> {
             let _ = update(&general, |chat| {
                 if chat.state.awaiting.get(&key) == Some(&id) {
                     chat.state.awaiting.remove(&key);
+                    chat.state.progress_awaited.remove(&key);
                 }
                 Ok(())
             });
@@ -1089,6 +1125,7 @@ pub(crate) fn answered_elsewhere(
             return Ok(None);
         }
         chat.state.awaiting.remove(reference);
+        chat.state.progress_awaited.remove(reference);
         Ok(Some(chat.state.session_number()))
     })?;
     Ok(session.map(|session| {

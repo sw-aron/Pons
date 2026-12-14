@@ -136,6 +136,8 @@ impl AgentChatState {
 /// show either.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentChatStatus {
+    #[serde(default)]
+    pub progress: Vec<crate::progress::Progress>,
     pub repo: String,
     pub lane: String,
     pub agent: String,
@@ -878,6 +880,10 @@ fn status_of(state: &AgentChatState) -> AgentChatStatus {
     let latest = agents::current_run(&state.repo, &state.lane);
     let queue = crate::agent_queue::read(&state.repo, &state.lane);
     AgentChatStatus {
+        progress: latest
+            .as_ref()
+            .map(|r| crate::progress::for_run(r, &crate::progress::settings(), now_ms()))
+            .unwrap_or_default(),
         repo: state.repo.clone(),
         lane: state.lane.clone(),
         agent: state.agent.clone(),

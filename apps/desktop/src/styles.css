@@ -1065,3 +1065,6 @@ button.attachment-chip:hover { color: var(--text); border-color: var(--text-3, v
 .chat-running-text { min-width: 0; font-size: 12px; }
 .chat-running-time { flex: none; font-variant-numeric: tabular-nums; min-width: 52px; text-align: right; }
 .chat-running-nostop { flex: none; width: 30px; }
+
+.chat-progress { display: flex; flex-direction: column; gap: 4px; margin: 0 0 8px; padding: 6px 10px; overflow-wrap: anywhere; }
+.chat-progress .warning-text { color: var(--text-2); font-weight: 600; }

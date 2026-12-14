@@ -26,6 +26,7 @@ import { useWaiting } from "../waiting";
 import { WaitingList } from "./WaitingList";
 import { SecretRequestCard, type SecretActions } from "./SecretCards";
 import { ConnectorSignInCard } from "./ConnectorCards";
+import { ProgressRows } from "./ProgressRows";
 import { RunningRows } from "./RunningRows";
 
 const HISTORY = 200;
@@ -300,6 +301,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           <ErrorBox error={error ?? (connError && !away ? `Can't reach the chat: ${connError}` : null)} />
           <AwayLine machine={machine} tail="Your draft stays here." />
           {away && whileAway}
+          {!away && <ProgressRows items={status?.progress} />}
           {!away && (
             <RunningRows status={status} entries={entries} setError={setError}
               onStop={locked ? undefined : source.taskStop} onStopAll={locked ? undefined : source.stopAllTasks} />

@@ -33,6 +33,9 @@ use crate::{Request, dispatch};
 /// A coding agent run, as recorded when it started plus its live state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRun {
+    /// Read-time progress, including queued steps; never persisted in run records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub progress: Vec<crate::progress::Progress>,
     /// The repo root.
     pub repo: String,
     pub lane: String,
@@ -837,6 +840,7 @@ pub(crate) fn spawn_with(
 
     let started_at = now();
     let run = AgentRun {
+        progress: Vec::new(),
         id: format!("{key}-{started_at}-{}", child.id()),
         repo: repo_str,
         lane: lane.to_owned(),
@@ -889,7 +893,9 @@ fn codex_mcp_args(sandboxed: &crate::sandbox::Sandboxed) -> Vec<String> {
 }
 
 fn write_state(path: &Path, run: &AgentRun) -> Result<(), String> {
-    pons_platform::private::write(path, serde_json::to_string_pretty(run).unwrap())
+    let mut saved = run.clone();
+    saved.progress.clear();
+    pons_platform::private::write(path, serde_json::to_string_pretty(&saved).unwrap())
         .map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
@@ -1036,6 +1042,16 @@ fn states_in(dir: &Path) -> Vec<(PathBuf, AgentRun)> {
 /// Agent runs, newest first; only for one repo if given. Lists each lane's
 /// latest run (earlier ones are in [`agent_history`]).
 pub fn agent_list(repo: Option<&Path>) -> Result<Vec<AgentRun>, String> {
+    let settings = crate::progress::settings();
+    let now = crate::chat::now_ms();
+    let mut runs = agent_list_facts(repo)?;
+    for run in &mut runs {
+        run.progress = crate::progress::for_run(run, &settings, now);
+    }
+    Ok(runs)
+}
+
+pub(crate) fn agent_list_facts(repo: Option<&Path>) -> Result<Vec<AgentRun>, String> {
     let root = repo.map(repo_root_string).transpose()?;
     let mut runs: Vec<AgentRun> = states_in(&agents_dir())
         .into_iter()

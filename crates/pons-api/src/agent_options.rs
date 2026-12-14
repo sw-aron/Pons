@@ -349,6 +349,9 @@ pub fn agent_config_set(
     key: &str,
     value: &str,
 ) -> Result<AgentSettings, String> {
+    if settings::is_owner_only_key(key) {
+        crate::chat::approvals::refuse_owner_only_in_runs(settings::owner_only_key_name(key))?;
+    }
     let root = layer_root(repo)?;
     settings::set(
         root.as_deref().map_or(Layer::Global, Layer::Repo),
@@ -359,12 +362,18 @@ pub fn agent_config_set(
 
 /// Remove a key (back to the default); `presets.<name>` removes a preset.
 pub fn agent_config_unset(repo: Option<&Path>, key: &str) -> Result<AgentSettings, String> {
+    if settings::is_owner_only_key(key) {
+        crate::chat::approvals::refuse_owner_only_in_runs(settings::owner_only_key_name(key))?;
+    }
     let root = layer_root(repo)?;
     settings::unset(root.as_deref().map_or(Layer::Global, Layer::Repo), key)
 }
 
 /// Replace the global settings (Settings › Agents saves the whole form).
 pub fn agent_config_save(new: &AgentSettings) -> Result<AgentSettings, String> {
+    if new.progress != settings::load(None)?.progress {
+        crate::chat::approvals::refuse_owner_only_in_runs("progress heartbeats")?;
+    }
     settings::save(new)
 }
 

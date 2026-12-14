@@ -3154,6 +3154,63 @@ questions.
   queued messages, Stop (stops the run), "est." costs. An archived chat, or
   one that can't take follow-ups, shows a note instead of the composer.
 
+### Progress heartbeats (L159, #272)
+
+A long turn or a delegation is visible while it is pending. Pons computes
+`Progress` from its own persisted state, never by asking a model: the running
+chat turn, each lane's current agent and queued steps, and each project reply
+General awaits. A watch alone is a subscription, not pending work. An unrelated
+turn in that project does not count as activity on General's request.
+
+- **Record.** `id`, `kind` (`chat_turn`, `lane_agent`, `agent_queue`,
+  `project_reply`), `what` (lane/agent/task or project/message), `started_at`,
+  `elapsed` (seconds), `last_activity_at`, `last_activity`, and `state`.
+  Timestamps are Unix milliseconds. `observed_at`, `show_after_secs` and
+  `stalled_after_secs` let clients display elapsed time using the host's clock.
+  `lane` and `step` identify queue steps. Activity descriptions contain tool
+  names or fixed words, never tool arguments, output or raw log contents.
+- **Cheap facts.** Bounded transcript tails, raw agent-log modification times
+  (also for Codex), run start/end records and queue pause/enqueue times. The
+  queue's pending steps share the current step's activity while waiting.
+  Reading progress never advances queues, snapshots a repo or starts a run.
+  A late transcript ingest cannot make an old agent log look newly active.
+  Notices and incoming messages don't refresh the work's activity clock.
+- **States.** Idle for less than `refresh_secs` is `active`; from that boundary
+  until `stalled_after_secs` it is `quiet`; at that boundary it is `stalled`.
+  Elapsed and inactivity clamp at zero across a clock rollback. “Looks stalled”
+  describes observed silence, not proof the process has hung.
+- **Settings.** Global `~/.pons/agents.toml` only, owner-only (repo overrides
+  ignored; `set --here` refused), using the existing CLI/MCP config tools:
+  `[progress] show_after_secs = 120`, `refresh_secs = 30`,
+  `stalled_after_secs = 600`, `notify = "stalled"`. Refresh is 1–3600 seconds;
+  stall is at least refresh; show-after is 0–stall. Notify accepts `stalled`,
+  `changes`, `off`. Bad values are refused before writing; settings files are
+  written through `pons-platform`'s owner-only file path.
+- **Surfaces.** `ChatStatus.progress` (including `chat_log` waits),
+  `AgentChatStatus.progress`, each `pons_agents` run's `progress` (also queued
+  steps), and `pons_general_status.progress`. `ponsd` emits chat status events
+  every refresh interval, even when no client is listening. Chat-log waits
+  return at least once per refresh interval. Desktop and phone show one line
+  per pending item past show-after, with elapsed time and last activity, or
+  “looks stalled: no activity for …”. Completed items disappear. General's
+  replies on other machines reuse the existing reply watcher's reads, with
+  remote timestamps translated by `host_now`; replaying a read is not activity.
+- **Notices.** Each waiting main chat follows its lane agents and queues;
+  General follows the messages it sent, whether or not the project is watched.
+  Silence becoming stalled queues a `progress_stalled` Pons event by default,
+  under the existing event master switch, event-chain backstop and queued-exit
+  suppression. Its own running turn never wakes itself. With `notify =
+  "changes"`, recovery to active and a queue step finishing/next step starting
+  also append transcript notices for the UI only; they never start turns.
+  With `off`, only the live status lines remain. There are no periodic chat
+  messages. Quiet after a stall is not recovery: actual recent activity is.
+- **Restart safety.** Per-item transition markers and queue-step identities
+  live in the waiting chat's `chat.json`, saved in the same atomic update as
+  the event queue and recoverable transcript entries. A crash before transcript
+  append replays only missing entries; a restart cannot repeat the transition.
+  End/reset clears General's pending replies and their progress; a session
+  change while a poll is in flight invalidates its old work.
+
 ### Per-lane agent queue (#80)
 
 A lane is one folder, so it still has one agent at a time, but more can
@@ -7376,3 +7433,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-11 | Connectors terminal sign-in (L143, #253 release blocker): Claude Code 2.1.341 requires a terminal even for its browser callback flow. `ponsd` now creates a private controlling PTY through `pons-platform`, keeps stdin open without answering prompts, drains and drops output, and kills the entire process group on every outcome. Codex 0.159 login was verified with pipes in the release check and keeps them. Startup errors no longer blame a browser decline. Codex Add can start OAuth on its own; no skip-login option is advertised, so the Add form and MCP tool explain that behavior and the existing 30-second limit. |
 | 2026-12-14 | Decisions across sessions (L156, owner report: stale cards piled up after handoffs): open decisions carry over to the next session, which owns them, rather than being withdrawn when a session ends, because the spec keeps them past sessions and the person may still want to answer. The fix is in what the chats are told: the briefing says the open ones are the new session's and to withdraw the stale ones with a reason, and the settle turn, queued exits and both system prompts (repo chat and General) ask for the same review before a session hands off. `reset` stays a hard stop with no turn, so the next briefing does the review. |
 | 2026-12-14 | Door-less MCP policy (#268, L155, decision 33): share the chat's static rules and input policy in pons-api, render Claude settings from them, and opt a trusted MCP process into enforcement with a session-bound `--enforce` argument. Check policy and wait for cards through ponsd with no local fallback; session reset revokes the binding. Preserve the door path and legacy behavior. Auto asks conservatively here because no backend-neutral classifier exists. Process isolation and Codex launching remain separate work. |
+| 2026-12-14 | Progress heartbeats (L159, #272): deterministic local facts on existing status responses, with a separate daemon status tick, so silent delegated work stays visible without paid periodic turns. Stall transitions use the existing Pons event queue; recovery and queue handoffs are UI-only under `progress.notify = "changes"` pending the owner's wake-policy decision (default `stalled`). Deduplication lives beside the receiving chat's queue and unflushed transcript entries in one atomic state update, rather than a daemon-local set or a separately saved cursor that could repeat or lose a notice on restart. |

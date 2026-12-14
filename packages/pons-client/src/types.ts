@@ -1,3 +1,17 @@
+export interface Progress {
+  id: string;
+  kind: "chat_turn" | "lane_agent" | "agent_queue" | "project_reply";
+  what: string;
+  started_at: number;
+  elapsed: number;
+  last_activity_at: number;
+  last_activity: string;
+  state: "active" | "quiet" | "stalled";
+  observed_at: number;
+  show_after_secs: number;
+  stalled_after_secs: number;
+}
+
 // API types. Copied from apps/desktop/src/api.ts, which mirrors pons-api's
 // JSON. Keep the two in sync until the desktop app imports this package.
 
@@ -128,6 +142,7 @@ export interface RepoEntry {
   added_at: number;
 }
 export interface AgentRun {
+  progress?: Progress[];
   repo: string;
   lane: string;
   lane_path: string;
@@ -487,6 +502,7 @@ export interface SecretFillInput {
 }
 
 export interface ChatStatus {
+  progress?: Progress[];
   /** The repo root, or the general chat's workspace on the host. */
   repo: string;
   /** Secrets the chat (or the lane's agent) asked for (L120): open, saved and the latest closed. */

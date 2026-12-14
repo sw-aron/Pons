@@ -10,6 +10,7 @@ import { confirm } from "../lib/confirm";
 import {
   askStop, hostSkew, nextAsked, rowElapsed, runningRows, stopFailed, stopState, type Asked, type RunningRow,
 } from "../lib/runningRules";
+import { progressLines } from "../lib/progressRules";
 import { mono, space, useTheme } from "../lib/theme";
 import { ErrorBox } from "./ui";
 
@@ -25,18 +26,21 @@ export function Running({ status, entries, onStop, onStopAll }: {
   const rows = useMemo(() => runningRows(status, entries, 60), [status, entries]);
   const skew = useRef(0);
   useEffect(() => { skew.current = hostSkew(status?.host_now, Date.now()); }, [status]);
+  const received = useRef(Date.now());
+  useEffect(() => { received.current = Date.now(); }, [status]);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!rows.length) return;
+    if (!rows.length && !status?.progress?.length) return;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [rows.length]);
+  }, [rows.length, status?.progress?.length]);
   // Stops tapped here: "Stopping…" until the task ends or the stop is given up.
   const [asked, setAsked] = useState<Asked>({});
   useEffect(() => { setAsked((a) => nextAsked(a, rows, Date.now())); }, [rows, now]);
   const [error, setError] = useState<string | null>(null);
-  if (!rows.length) return null;
+  const progress = progressLines(status?.progress, now - received.current);
+  if (!rows.length && !progress.length) return null;
 
   const stop = async (row: RunningRow) => {
     if (!onStop || !row.stopId) return;
@@ -52,6 +56,7 @@ export function Running({ status, entries, onStop, onStopAll }: {
   const background = rows.filter((r) => r.where === "background").length;
   return (
     <View style={[s.box, { borderColor: t.border }]} accessibilityLabel="Running commands">
+      {progress.map((line) => <Text key={line.id} style={{ color: line.stalled ? t.text : t.text3, fontSize: 12, fontWeight: line.stalled ? "600" : "400" }}>{line.text}</Text>)}
       {rows.map((row) => {
         const state = stopState(row, asked);
         const stopping = state === "stopping";

@@ -87,6 +87,8 @@ pub use agents::{
 pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
 pub use chat::approvals::{Approval, ApprovalAnswer, ApprovalRequest, ApprovalStatus};
 pub use chat::live::BackgroundTask;
+/// Locally computed progress for pending work (L159).
+pub use chat::progress;
 pub use chat::{
     AttachmentInput, ChatAttachment, ChatBriefing, ChatEnded, ChatEntry, ChatEntryKind, ChatLog,
     ChatOpened, ChatSendOptions, ChatSent, ChatSession, ChatSessionView, ChatStatus, ChatUnsent,

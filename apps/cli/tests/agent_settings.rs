@@ -416,6 +416,51 @@ fn agent_config_over_mcp() {
         json!(["opus", "sonnet", "haiku"])
     );
 
+    // Progress uses the same owner-only config path, defaults and validation
+    // from both surfaces, without adding another command or tool.
+    assert_eq!(
+        options["settings"]["progress"],
+        json!({
+            "show_after_secs":120,"refresh_secs":30,"stalled_after_secs":600,"notify":"stalled"
+        })
+    );
+    for (key, value) in [
+        ("progress.show_after_secs", "60"),
+        ("progress.refresh_secs", "15"),
+        ("progress.stalled_after_secs", "900"),
+        ("progress.notify", "changes"),
+    ] {
+        let (err, set) = call("pons_agent_config_set", json!({"key":key,"value":value}));
+        assert!(!err, "{set}");
+        assert_eq!(
+            env.json(&["agent", "config", "show"])["settings"]["progress"],
+            set["progress"]
+        );
+        env.ok(&["agent", "config", "unset", key]);
+        let (_, shown) = call("pons_agent_options", json!({}));
+        assert_eq!(
+            shown["settings"]["progress"],
+            options["settings"]["progress"]
+        );
+        let (err, _) = call(
+            "pons_agent_config_set",
+            json!({"key":key,"value":value,"here":true}),
+        );
+        assert!(err, "repo overrides are refused");
+    }
+    for (key, value) in [
+        ("progress.refresh_secs", "0"),
+        ("progress.notify", "periodic"),
+        ("progress.stalled_after_secs", "1"),
+    ] {
+        assert!(call("pons_agent_config_set", json!({"key":key,"value":value})).0);
+        assert!(
+            !env.run(&["agent", "config", "set", key, value])
+                .status
+                .success()
+        );
+    }
+
     // The CLI sees what MCP wrote.
     env.ok(&["agent", "config", "set", "soft_cap", "5"]);
     let (_, options) = call("pons_agent_options", json!({}));

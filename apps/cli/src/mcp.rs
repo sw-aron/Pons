@@ -702,7 +702,8 @@ pub struct AgentOptionsArgs {
 pub struct AgentConfigSetArgs {
     /// Dotted key: soft_cap, soft_cap_mode, orchestrator.{subscription,model,effort},
     /// subscriptions.<claude|codex>.{enabled,roles,models,default_model,default_effort,max_concurrent},
-    /// presets.<name>.{subscription,model,effort,description}. approval_mode and sandbox
+    /// presets.<name>.{subscription,model,effort,description},
+    /// progress.{show_after_secs,refresh_secs,stalled_after_secs,notify}. approval_mode, progress and sandbox
     /// are the owner's: refused from a chat or an agent.
     pub key: String,
     /// The value. Lists (roles, models) are comma-separated; empty clears a model or effort.
@@ -5700,7 +5701,7 @@ default model and effort, max_concurrent; the orchestrator default; presets; sof
 
     #[tool(
         description = "Change one agent setting (a person's preference: only when asked), e.g. subscriptions.codex.enabled=false, \
-subscriptions.claude.models=opus,sonnet,haiku, orchestrator.model=opus, presets.quick.model=haiku, soft_cap=8. \
+subscriptions.claude.models=opus,sonnet,haiku, orchestrator.model=opus, presets.quick.model=haiku, soft_cap=8, progress.refresh_secs=30 (global, owner-only). \
 Validated before it's written; returns the settings in effect."
     )]
     async fn pons_agent_config_set(
