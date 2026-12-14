@@ -709,13 +709,8 @@ async fn ask_question(ctx: &RunContext, input: &Value, tool_use_id: Option<Strin
 /// Allow with the input plus `answers`, how Claude Code's permission prompt
 /// fills in `AskUserQuestion` (question text -> answer).
 pub fn question_reply(input: &Value, answers: &BTreeMap<String, String>) -> Value {
-    let mut updated = input.clone();
-    if let Some(obj) = updated.as_object_mut() {
-        obj.insert("answers".into(), json!(answers));
-    } else {
-        updated = json!({ "answers": answers });
-    }
-    json!({ "behavior": "allow", "updatedInput": updated })
+    super::ChatBackend::Claude
+        .answer_request(super::backend::RequestAnswer::Question { input, answers })
 }
 
 // ---------- policy ----------
@@ -2208,11 +2203,11 @@ where
 
 /// What Claude Code expects back from the permission prompt tool.
 pub fn prompt_reply(allow: bool, input: &Value, message: &str) -> Value {
-    if allow {
-        json!({ "behavior": "allow", "updatedInput": input })
-    } else {
-        json!({ "behavior": "deny", "message": message })
-    }
+    super::ChatBackend::Claude.answer_request(super::backend::RequestAnswer::Permission {
+        allow,
+        input,
+        message,
+    })
 }
 
 #[cfg(test)]

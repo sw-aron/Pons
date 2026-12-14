@@ -42,7 +42,6 @@
 //!   are the session's context size; past [`CONTEXT_NOTICE_PERCENT`] of the
 //!   model's window a notice offers to end the session.
 
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -50,13 +49,21 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use pons_core::runs::{AgentRunRecord, RunUsage};
-use pons_platform::process::{self, Background, Run, pid_alive};
+use pons_platform::process::{self, pid_alive};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::agents::{self, parse_usage};
+use crate::agents;
 pub use attachments::{AttachmentInput, ChatAttachment};
 pub use pons_core::agent_settings::ApprovalMode;
+
+pub mod backend;
+pub use backend::ChatBackend;
+use backend::{EventParser, TurnOutcome};
+// Lane-agent Claude transcripts share the same parser.
+pub(crate) use backend::claude::StreamParser;
+#[cfg(test)]
+use backend::claude::{claude_args, claude_settings};
 
 pub mod approvals;
 pub mod attachments;
@@ -137,6 +144,9 @@ fn is_false(b: &bool) -> bool {
 /// The turn in progress.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunningTurn {
+    /// Native chat backend; old records are Claude Code.
+    #[serde(default)]
+    pub backend: ChatBackend,
     pub turn: u64,
     /// The `sh` wrapper's pid, which is also the process group (0 if the
     /// process couldn't be started).
@@ -178,6 +188,9 @@ pub struct RunningTurn {
 /// `chat.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatState {
+    /// Native chat backend; old records are Claude Code.
+    #[serde(default)]
+    pub backend: ChatBackend,
     pub repo: String,
     /// The Claude Code session the chat resumes.
     #[serde(default)]
@@ -630,6 +643,9 @@ pub struct ChatStatus {
 /// A chat session, archived or current (`pons chat sessions`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatSession {
+    /// Native chat backend; old records are Claude Code.
+    #[serde(default)]
+    pub backend: ChatBackend,
     /// The session's number.
     pub id: u64,
     /// The Claude Code session it resumed.
@@ -1055,13 +1071,9 @@ pub fn approval_mode_label(mode: ApprovalMode) -> &'static str {
 /// The context window for the chat's model: what Claude Code reported, else
 /// 1M for `[1m]` models, else [`DEFAULT_CONTEXT_LIMIT`].
 fn context_limit(state: &ChatState) -> u64 {
-    state.context_limit.unwrap_or_else(|| {
-        if state.model.as_deref().is_some_and(|m| m.contains("[1m]")) {
-            1_000_000
-        } else {
-            DEFAULT_CONTEXT_LIMIT
-        }
-    })
+    state
+        .context_limit
+        .unwrap_or_else(|| state.backend.context_limit(state.model.as_deref()))
 }
 
 /// The chat's state now.
@@ -1378,7 +1390,7 @@ fn stop_with(
                 .is_some_and(|p| !p.tasks.is_empty() && p.closing.is_none());
         if stop_tasks && let Some(p) = &mut chat.state.live {
             let what: Vec<String> = p.tasks.iter().map(|t| t.description.clone()).collect();
-            live::close(&dir, p, live::STOP_TASKS)?;
+            chat.state.backend.close(&dir, p, live::STOP_TASKS)?;
             chat.push(
                 None,
                 None,
@@ -1394,12 +1406,14 @@ fn stop_with(
             turn.stop_requested = true;
             turn.stop_at = Some(now_ms());
             if let Some(p) = &mut chat.state.live
-                && (drop_sent || stop_tasks || live::interrupt(&dir, p).is_err())
+                && (drop_sent || stop_tasks || chat.state.backend.interrupt(&dir, p).is_err())
             {
-                live::close(&dir, p, "stopped")?;
+                chat.state.backend.close(&dir, p, "stopped")?;
             }
         } else if drop_sent && let Some(p) = &mut chat.state.live {
-            live::close(&dir, p, "its queued messages were dropped")?;
+            chat.state
+                .backend
+                .close(&dir, p, "its queued messages were dropped")?;
         }
         if let Some(p) = &mut chat.state.live
             && drop_sent
@@ -1668,6 +1682,7 @@ fn read_session(dir: &Path) -> Option<ChatSession> {
 
 fn current_session(state: &ChatState) -> ChatSession {
     ChatSession {
+        backend: state.backend,
         id: state.session_number(),
         session_id: state.session_id.clone(),
         started_at: if state.session_started_at > 0 {
@@ -2157,6 +2172,7 @@ fn start_turn(
         }
         let model = chat.state.model.clone();
         let mut turn = RunningTurn {
+            backend: chat.state.backend,
             turn: n,
             pid: 0,
             started_at: now_ms(),
@@ -2174,7 +2190,10 @@ fn start_turn(
             sandboxed: false,
         };
         let mode = effective_approval_mode(&chat.state);
-        match spawn_turn(root, &chat.dir, &turn, &prompt, mode) {
+        match turn
+            .backend
+            .start_turn(root, &chat.dir, &turn, &prompt, mode)
+        {
             Ok((pid, sandboxed)) => {
                 turn.pid = pid;
                 turn.sandboxed = sandboxed;
@@ -2276,109 +2295,6 @@ pub(crate) fn chat_thread(root: &Path) -> String {
     format!("pons:chat/{name}")
 }
 
-/// A Claude Code permission rule path for an absolute directory (`//abs`).
-fn rule_path(dir: &Path) -> Result<String, String> {
-    Ok(format!("{}/**", pons_platform::paths::claude_rule(dir)?))
-}
-
-/// Claude Code settings for a turn, mirroring the default approval policy
-/// ([`approvals::decide`]): Pons read and lane tools, reading anywhere and
-/// editing inside the lanes directory are allowed; edits to the main
-/// checkout and the chat's self-tools are denied outright (so allow rules in
-/// the user's own settings can't re-enable them); everything else (Bash,
-/// web, other Pons tools) goes to the permission prompt tool, which asks a
-/// person. In Auto mode Claude Code's classifier decides those first and
-/// asks only about risky ones; in Full access nothing asks, but the deny
-/// rules still hold (#144).
-///
-/// An error where Claude Code isn't known to obey the rules for paths
-/// (Windows): the turn must not run without them.
-pub(crate) fn claude_settings(
-    root: &Path,
-    lanes: &Path,
-    mode: ApprovalMode,
-) -> Result<Value, String> {
-    let mut allow: Vec<String> = ["Read", "Glob", "Grep", "LS", "TodoWrite"]
-        .map(str::to_owned)
-        .to_vec();
-    for tool in approvals::PONS_READ_TOOLS {
-        allow.push(format!("mcp__pons__{tool}"));
-    }
-    for tool in approvals::PONS_LANE_TOOLS {
-        // Without a lane these act on the main checkout: ask.
-        if !matches!(*tool, "pons_sync" | "pons_snapshot") {
-            allow.push(format!("mcp__pons__{tool}"));
-        }
-    }
-    for tool in approvals::DECISION_TOOLS {
-        allow.push(format!("mcp__pons__{tool}"));
-    }
-    // The general chat (L112) edits in its workspace and any registered
-    // repo's lanes, never a registered main checkout.
-    let in_general = general::is_general(root);
-    let edit_dirs = if in_general {
-        general::edit_dirs(root)
-    } else {
-        vec![lanes.to_owned()]
-    };
-    for dir in &edit_dirs {
-        let path = rule_path(dir)?;
-        for tool in approvals::EDIT_TOOLS {
-            allow.push(format!("{tool}({path})"));
-        }
-    }
-    let mut deny: Vec<String> = approvals::CHAT_SELF_TOOLS
-        .iter()
-        .chain(approvals::OWNER_ONLY)
-        .chain(approvals::PROMPT_TOOLS)
-        .map(|t| format!("mcp__pons__{t}"))
-        .collect();
-    // The general chat's tools (L112): only it uses them. Its messages to
-    // repo chats always reach the prompt tool, which allows watched repos
-    // and asks the owner about the rest, whatever the mode.
-    let mut ask = vec![approvals::QUESTION_TOOL.to_owned()];
-    for tool in approvals::GENERAL_TOOLS {
-        let rule = format!("mcp__pons__{tool}");
-        if !in_general {
-            deny.push(rule);
-        } else if approvals::ASK_IN_EVERY_MODE.contains(tool) {
-            ask.push(rule);
-        } else {
-            allow.push(rule);
-        }
-    }
-    let checkouts = if in_general {
-        general::main_checkouts()
-    } else if !lanes.starts_with(root) {
-        vec![root.to_owned()]
-    } else {
-        Vec::new()
-    };
-    for checkout in &checkouts {
-        let path = rule_path(checkout)?;
-        for tool in approvals::EDIT_TOOLS {
-            deny.push(format!("{tool}({path})"));
-        }
-    }
-    // Pons's own state (the approval mode, chats' approvals, permissions)
-    // is never the chat's to edit, in any mode.
-    deny.extend(approvals::pons_state_denies()?);
-    Ok(json!({
-        "permissions": {
-            "defaultMode": mode.claude_permission_mode(),
-            "allow": allow,
-            "deny": deny,
-            // AskUserQuestion always reaches the prompt tool, so the owner
-            // answers it in the chat whatever the mode (#157).
-            "ask": ask,
-            "additionalDirectories": edit_dirs,
-        },
-        // Long Bash commands go to the background, so the chat keeps taking
-        // messages while they run (#247).
-        "hooks": bash_hook::settings(),
-    }))
-}
-
 /// Who the chat's runs are: its actor, thread and repo.
 fn chat_identity(root: &Path, model: Option<&str>) -> [(&'static str, String); 3] {
     [
@@ -2406,145 +2322,6 @@ pub(crate) fn chat_sandbox(
     )
 }
 
-/// The `claude` arguments for a turn (the prompt goes on stdin). In
-/// `sandboxed`, its Pons tools use that run's own connection.
-pub(crate) fn claude_args(
-    root: &Path,
-    turn: &RunningTurn,
-    mode: ApprovalMode,
-    sandboxed: Option<&crate::sandbox::Sandboxed>,
-) -> Result<Vec<String>, String> {
-    let lanes = lanes_dir(root);
-    let mut prompt = if general::is_general(root) {
-        general::prompt(root)
-    } else {
-        PROMPT
-            .replace("{{repo}}", &root_string(root))
-            .replace("{{lanes_dir}}", &lanes.to_string_lossy())
-            .replace(
-                "{{repo_name}}",
-                &root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            )
-    };
-    let mut args: Vec<String> = [
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--permission-mode",
-        mode.claude_permission_mode(),
-        "--permission-prompt-tool",
-        approvals::PROMPT_TOOL,
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    if turn.live.is_some() {
-        args.extend(["--input-format", "stream-json", "--replay-user-messages"].map(str::to_owned));
-    }
-    args.push("--settings".into());
-    args.push(claude_settings(root, &lanes, mode)?.to_string());
-    if sandboxed.is_some() {
-        prompt.push_str("\n\n");
-        prompt.push_str(crate::sandbox::CHAT_NOTE);
-    }
-    args.push("--append-system-prompt".into());
-    args.push(prompt);
-    // The chat's own model and effort win (#104); otherwise the orchestrator
-    // defaults from the agent settings (#90).
-    let (default_model, default_effort) = crate::agent_options::orchestrator_default(root);
-    if let Some(model) = turn.model.clone().or(default_model) {
-        args.push("--model".into());
-        args.push(model);
-    }
-    if let Some(effort) = turn.effort.clone().or(default_effort) {
-        args.push("--effort".into());
-        args.push(effort);
-    }
-    args.push(if turn.resumed {
-        "--resume".into()
-    } else {
-        "--session-id".into()
-    });
-    args.push(turn.session_id.clone());
-    // Variadic, so it goes last: nothing after it can be taken for a config.
-    args.push("--strict-mcp-config".into());
-    args.push("--mcp-config".into());
-    args.push(match sandboxed {
-        Some(sandboxed) => sandboxed.mcp_config().to_string(),
-        None => mcp_config(root, turn.model.as_deref()).to_string(),
-    });
-    Ok(args)
-}
-
-/// `$PONS_CLAUDE`, else `claude`.
-pub(crate) fn claude_program() -> std::ffi::OsString {
-    std::env::var_os("PONS_CLAUDE").unwrap_or_else(|| "claude".into())
-}
-
-/// Start `claude` (or `$PONS_CLAUDE`) for a turn in the background, writing
-/// to the turn's log.
-/// Returns the wrapper's pid (its own process group), and whether it's in
-/// the sandbox.
-fn spawn_turn(
-    root: &Path,
-    dir: &Path,
-    turn: &RunningTurn,
-    prompt: &str,
-    mode: ApprovalMode,
-) -> Result<(u32, bool), String> {
-    let n = turn.turn;
-    let log = turn_file(dir, n, "log");
-    let exit = turn_file(dir, n, "exit");
-    let prompt_file = turn_file(dir, n, "prompt");
-    let _ = std::fs::remove_file(&exit);
-    let sandboxed = chat_sandbox(root, turn.model.as_deref())?;
-    // First: where Claude's rules don't work, it's refused.
-    let mut run: Vec<std::ffi::OsString> = vec![claude_program()];
-    run.extend(
-        claude_args(root, turn, mode, sandboxed.as_ref())?
-            .into_iter()
-            .map(Into::into),
-    );
-    let run = match &sandboxed {
-        Some(sandboxed) => sandboxed.argv(&run)?,
-        None => run,
-    };
-    pons_platform::private::write(&prompt_file, prompt)
-        .map_err(|e| format!("writing prompt: {e}"))?;
-    let out =
-        pons_platform::private::create(&log).map_err(|e| format!("creating turn log: {e}"))?;
-    let err = out.try_clone().map_err(|e| e.to_string())?;
-    let mut command = Background {
-        run: Run::Program(&run[0], &run[1..]),
-        exit: &exit,
-        exit_var: "PONS_AGENT_EXIT",
-        stdin: Some(("PONS_CHAT_PROMPT", &prompt_file)),
-    }
-    .command(&pons_bin())?;
-    command
-        .current_dir(root)
-        .env("PONS_ACTOR", chat_actor(root, turn.model.as_deref()))
-        .env("PONS_THREAD", chat_thread(root))
-        .env("PONS_CHAT", root)
-        // Started from inside a Claude Code session (the CLI run by an
-        // agent), claude would otherwise think it's nested.
-        .env_remove("CLAUDECODE")
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err);
-    pons_platform::run_env::clear(&mut command);
-    approvals::claude_env(&mut command);
-    bash_hook::env(&mut command);
-    agents::guard_api_billing(&mut command);
-    crate::agent_guard::check_command(&command, &claude_program())?;
-    let child = process::spawn_detached(&mut command)
-        .map_err(|e| format!("could not start claude: {e}"))?;
-    Ok((child.id(), sandboxed.is_some()))
-}
-
 /// Follow a turn's raw log into the transcript until the process exits, then
 /// record how it ended. Resumes where an earlier runner left off.
 fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), String> {
@@ -2558,7 +2335,7 @@ fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), St
         .filter(|e| e.turn == Some(n))
         .filter_map(|e| e.line)
         .max();
-    let mut parser = StreamParser::default();
+    let mut parser = EventParser::new(turn.backend);
     let mut offset = 0u64;
     let mut line_no = 0u64;
     let mut pending: Vec<u8> = Vec::new();
@@ -2584,7 +2361,7 @@ fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), St
         }
         let mut batch: Vec<(u64, ChatEntryKind)> = Vec::new();
         for line in lines {
-            let kinds = parser.line(&line);
+            let kinds = turn.backend.normalize_event(&mut parser, &line).entries;
             if done.is_none_or(|d| line_no > d) {
                 batch.extend(kinds.into_iter().map(|k| (line_no, k)));
             }
@@ -2611,7 +2388,7 @@ fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), St
 fn finish(
     root: &Path,
     turn: &RunningTurn,
-    parser: &StreamParser,
+    parser: &EventParser,
     emit: &dyn Fn(Value),
 ) -> Result<(), String> {
     let dir = chat_dir(root);
@@ -2622,40 +2399,25 @@ fn finish(
         .ok()
         .and_then(|c| c.trim().parse().ok());
     let (_, entries) = update(root, |chat| {
-        finish_in(chat, turn, parser, &raw, exit_code, None, None)
+        finish_in(chat, turn, parser.outcome(&raw, exit_code, None, None))
     })?;
     emit_entries(root, &entries, emit);
     emit_status(root, emit);
     Ok(())
 }
 
-/// Record a finished turn (under the chat's lock): its end entry, cost
-/// record and the session. `raw` is the turn's stream-json; `error` says
-/// why it failed when the output doesn't; `cost_base` is a live process's
-/// cumulative cost before this turn (its `total_cost_usd` counts every turn
-/// the process ran).
+/// Record a normalized finished turn under the chat lock. Vendor parsing,
+/// error text and cumulative accounting belong to the backend.
 pub(crate) fn finish_in(
     chat: &mut Chat,
     turn: &RunningTurn,
-    parser: &StreamParser,
-    raw: &str,
-    exit_code: Option<i32>,
-    error: Option<String>,
-    cost_base: Option<f64>,
+    outcome: TurnOutcome,
 ) -> Result<(), String> {
     let n = turn.turn;
-    let mut parsed = parse_usage(raw);
-    if let (Some(base), Some(cost)) = (cost_base, parsed.usage.cost_usd) {
-        parsed.usage.cost_usd = Some((cost - base).max(0.0));
-    }
+    let exit_code = outcome.exit_code;
     let ended = now_ms();
     let duration_ms = (ended - turn.started_at).max(0) as u64;
-    let model = parser
-        .model
-        .clone()
-        .or(parsed.model.clone())
-        .or(turn.model.clone());
-    let error_hint = error;
+    let model = outcome.model.clone().or(turn.model.clone());
     {
         let stopped = chat
             .state
@@ -2664,53 +2426,28 @@ pub(crate) fn finish_in(
             .is_some_and(|r| r.turn == n && r.stop_requested);
         let error = if stopped {
             None
-        } else if let Some(e) = &turn.spawn_error {
-            Some(e.clone())
-        } else if parsed.is_error && parsed.answer.is_some() {
-            parsed.answer.clone()
-        } else if let Some(e) = &error_hint {
-            Some(e.clone())
-        } else if parsed.is_error {
-            Some(
-                parsed
-                    .answer
-                    .clone()
-                    .unwrap_or_else(|| "Claude Code reported an error".into()),
-            )
-        } else if exit_code != Some(0) {
-            let stderr: Vec<&str> = raw
-                .lines()
-                .filter(|l| serde_json::from_str::<Value>(l.trim()).is_err())
-                .filter(|l| !l.trim().is_empty())
-                .collect();
-            let tail = stderr[stderr.len().saturating_sub(5)..].join("\n");
-            Some(match (exit_code, tail.is_empty()) {
-                (Some(c), true) => format!("claude exited with code {c}"),
-                (None, true) => "the turn's process went away".to_owned(),
-                (_, false) => tail,
-            })
         } else {
-            None
+            turn.spawn_error.clone().or(outcome.error.clone())
         };
-        if parser.session_id.is_some() {
+        if outcome.session_id.is_some() {
             chat.state.session_started = true;
-            if let Some(id) = &parser.session_id {
+            if let Some(id) = &outcome.session_id {
                 chat.state.session_id = Some(id.clone());
             }
         }
-        chat.state.cost_usd += parsed.usage.cost_usd.unwrap_or(0.0);
-        chat.state.total_tokens += parsed.usage.total_tokens().unwrap_or(0);
-        chat.state.session_cost_usd += parsed.usage.cost_usd.unwrap_or(0.0);
+        chat.state.cost_usd += outcome.usage.cost_usd.unwrap_or(0.0);
+        chat.state.total_tokens += outcome.usage.total_tokens().unwrap_or(0);
+        chat.state.session_cost_usd += outcome.usage.cost_usd.unwrap_or(0.0);
         chat.state.session_turns += 1;
-        for lane in &parser.created_lanes {
+        for lane in &outcome.created_lanes {
             if !chat.state.session_lanes.contains(lane) {
                 chat.state.session_lanes.push(lane.clone());
             }
         }
-        if let Some(tokens) = parser.context_tokens {
+        if let Some(tokens) = outcome.context_tokens {
             chat.state.context_tokens = tokens;
         }
-        if let Some(window) = parser.context_window {
+        if let Some(window) = outcome.context_window {
             chat.state.context_limit = Some(window);
         }
         chat.state.running = None;
@@ -2718,25 +2455,28 @@ pub(crate) fn finish_in(
         for m in &mut chat.state.queue {
             m.next_step = false;
         }
-        let record = AgentRunRecord {
-            id: format!(
-                "chat-{}-{n}",
-                chat.dir
-                    .file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ),
-            lane: CHAT_LANE.to_owned(),
-            change_id: String::new(),
-            agent: CHAT_AGENT.to_owned(),
-            model: model.clone(),
-            kind: "chat".to_owned(),
-            task: turn.task.clone(),
-            started_at: turn.started_at / 1000,
-            ended_at: Some(ended / 1000),
-            duration_ms: Some(duration_ms),
-            exit_code,
-            usage: parsed.usage.clone(),
+        let record = ChatCostRecord {
+            backend: turn.backend,
+            run: AgentRunRecord {
+                id: format!(
+                    "chat-{}-{n}",
+                    chat.dir
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ),
+                lane: CHAT_LANE.to_owned(),
+                change_id: String::new(),
+                agent: CHAT_AGENT.to_owned(),
+                model: model.clone(),
+                kind: "chat".to_owned(),
+                task: turn.task.clone(),
+                started_at: turn.started_at / 1000,
+                ended_at: Some(ended / 1000),
+                duration_ms: Some(duration_ms),
+                exit_code,
+                usage: outcome.usage.clone(),
+            },
         };
         let mut file = pons_platform::private::append(&chat.dir.join("turns.jsonl"))
             .map_err(|e| format!("opening turns.jsonl: {e}"))?;
@@ -2752,9 +2492,9 @@ pub(crate) fn finish_in(
                 stopped,
                 error,
                 duration_ms,
-                usage: parsed.usage.clone(),
+                usage: outcome.usage.clone(),
                 model: model.clone(),
-                result: parsed.answer.clone(),
+                result: outcome.answer.clone(),
             },
         );
         let settled = chat
@@ -2774,7 +2514,7 @@ pub(crate) fn finish_in(
                 },
             );
         } else if settled {
-            let archived = archive_session(chat, "end", parsed.answer.clone())?;
+            let archived = archive_session(chat, "end", outcome.answer.clone())?;
             chat.push(
                 None,
                 None,
@@ -2811,6 +2551,15 @@ write a handoff summary and start fresh with a briefing: `pons chat end`",
     Ok(())
 }
 
+/// Chat cost journal row. Flattening preserves every existing run JSON key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCostRecord {
+    #[serde(default)]
+    pub backend: ChatBackend,
+    #[serde(flatten)]
+    pub run: AgentRunRecord,
+}
+
 /// Store finished turns' cost in the repo's metadata, as agent `main-chat`
 /// (so `pons cost` counts them). Best effort.
 pub(crate) fn sync_runs(repo: &pons_engine::PonsRepo) {
@@ -2823,8 +2572,8 @@ pub(crate) fn sync_runs(repo: &pons_engine::PonsRepo) {
         let records: Vec<&str> = text.lines().collect();
         while chat.state.recorded_turns < records.len() {
             let line = records[chat.state.recorded_turns];
-            if let Ok(record) = serde_json::from_str::<AgentRunRecord>(line)
-                && repo.record_run(&record).is_err()
+            if let Ok(record) = serde_json::from_str::<ChatCostRecord>(line)
+                && repo.record_run(&record.run).is_err()
             {
                 break;
             }
@@ -2832,156 +2581,6 @@ pub(crate) fn sync_runs(repo: &pons_engine::PonsRepo) {
         }
         Ok(())
     });
-}
-
-/// Turns Claude Code's stream-json into transcript entries, line by line.
-#[derive(Debug, Default)]
-pub(crate) struct StreamParser {
-    /// tool_use id -> tool name, to name results.
-    tools: HashMap<String, String>,
-    /// From the `system`/`init` event: the session actually used.
-    pub session_id: Option<String>,
-    pub model: Option<String>,
-    /// tool_use id -> lane, for `pons_lane_new` / `pons_agent_start` calls
-    /// waiting for their result.
-    lane_calls: HashMap<String, String>,
-    /// Lanes created by this turn's successful `pons_lane_new` and
-    /// `pons_agent_start` calls.
-    pub created_lanes: Vec<String>,
-    /// Input + cache tokens of the latest assistant message: the context size.
-    pub context_tokens: Option<u64>,
-    /// The model's context window, from the result's `modelUsage`.
-    pub context_window: Option<u64>,
-    /// tool_use id -> shell command, for Bash calls.
-    commands: HashMap<String, String>,
-    /// Background tasks by Claude Code's task id (#247): those that went to
-    /// the background get a `TaskEnd` entry when they end.
-    tasks: HashMap<String, StreamTask>,
-}
-
-/// A task Claude Code reported (`task_started`), or a command whose result
-/// said it went to the background.
-#[derive(Debug, Default, Clone)]
-struct StreamTask {
-    tool_use_id: Option<String>,
-    /// The shell command, else Claude Code's description.
-    command: String,
-    backgrounded: bool,
-    ended: bool,
-}
-
-/// The task id in a Bash result saying the command went to the background:
-/// `Command running in background with ID: X.` or `... was moved to the
-/// background (ID: X).`
-fn backgrounded_task(text: &str) -> Option<String> {
-    let head = text.get(..text.len().min(400)).unwrap_or(text);
-    let rest = head
-        .split_once("background with ID: ")
-        .or_else(|| head.split_once("background (ID: "))?
-        .1;
-    let id: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    (!id.is_empty()).then_some(id)
-}
-
-/// `... failed with exit code N` / `(exit code N)` in a task summary.
-fn summary_exit_code(summary: &str) -> Option<i32> {
-    let rest = summary.rsplit_once("exit code ")?.1;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
-impl StreamParser {
-    /// The shell command (else description) of background task `id`.
-    pub(crate) fn task_command(&self, id: &str) -> Option<String> {
-        self.tasks
-            .get(id)
-            .map(|t| t.command.clone())
-            .filter(|c| !c.is_empty())
-    }
-
-    /// The `tool_use` id that started task `id`, when known.
-    pub(crate) fn task_tool_use(&self, id: &str) -> Option<String> {
-        self.tasks.get(id).and_then(|t| t.tool_use_id.clone())
-    }
-
-    /// Whether task `id` went to the background.
-    pub(crate) fn task_backgrounded(&self, id: &str) -> bool {
-        self.tasks.get(id).is_some_and(|t| t.backgrounded)
-    }
-
-    /// Track a `system` task event; a backgrounded task ending comes back
-    /// as a `TaskEnd` entry (once).
-    fn task_event(&mut self, event: &Value) -> Option<ChatEntryKind> {
-        let str_at = |k: &str| {
-            event
-                .get(k)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        };
-        let id = str_at("task_id");
-        if id.is_empty() {
-            return None;
-        }
-        let tool_use_id = Some(str_at("tool_use_id")).filter(|t| !t.is_empty());
-        let command_of = |tool: &Option<String>, commands: &HashMap<String, String>| {
-            tool.as_ref().and_then(|t| commands.get(t)).cloned()
-        };
-        match event.get("subtype").and_then(Value::as_str).unwrap_or("") {
-            "task_started" => {
-                let command = command_of(&tool_use_id, &self.commands)
-                    .unwrap_or_else(|| str_at("description"));
-                let task = self.tasks.entry(id).or_default();
-                task.tool_use_id = task.tool_use_id.take().or(tool_use_id);
-                if task.command.is_empty() {
-                    task.command = command;
-                }
-                task.backgrounded |= event["is_backgrounded"] == true;
-                None
-            }
-            "task_updated" => {
-                if event["patch"]["is_backgrounded"] == true {
-                    self.tasks.entry(id).or_default().backgrounded = true;
-                }
-                None
-            }
-            "task_notification" => {
-                let status = str_at("status");
-                if matches!(status.as_str(), "" | "running" | "pending") {
-                    return None;
-                }
-                let task = self.tasks.get_mut(&id)?;
-                if !task.backgrounded || task.ended {
-                    return None;
-                }
-                task.ended = true;
-                let tool_use_id = task.tool_use_id.clone().or(tool_use_id);
-                let command = match &task.command {
-                    c if !c.is_empty() => c.clone(),
-                    _ => command_of(&tool_use_id, &self.commands).unwrap_or_default(),
-                };
-                let summary = str_at("summary");
-                let text = if summary.trim().is_empty() {
-                    format!("Background command {status}")
-                } else {
-                    summary.clone()
-                };
-                let (text, _) = truncate(&text, RESULT_MAX);
-                Some(ChatEntryKind::TaskEnd {
-                    task_id: id,
-                    tool_use_id,
-                    command,
-                    exit_code: summary_exit_code(&summary),
-                    status,
-                    text,
-                })
-            }
-            _ => None,
-        }
-    }
 }
 
 fn truncate(text: &str, max: usize) -> (String, bool) {
@@ -2993,149 +2592,6 @@ fn truncate(text: &str, max: usize) -> (String, bool) {
         .find(|&i| text.is_char_boundary(i))
         .unwrap_or(0);
     (text[..cut].to_owned(), true)
-}
-
-impl StreamParser {
-    pub fn line(&mut self, line: &str) -> Vec<ChatEntryKind> {
-        let trimmed = line.trim();
-        let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
-            if trimmed.is_empty() {
-                return Vec::new();
-            }
-            return vec![ChatEntryKind::Stderr {
-                text: line.trim_end().to_owned(),
-            }];
-        };
-        let str_at = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
-        // Subagent traffic (not allowed by default, but be safe) stays out.
-        if event
-            .get("parent_tool_use_id")
-            .is_some_and(|p| !p.is_null())
-        {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        match event.get("type").and_then(Value::as_str) {
-            Some("system") if event.get("subtype").and_then(Value::as_str) == Some("init") => {
-                if let Some(id) = str_at(&event, "session_id") {
-                    self.session_id = Some(id);
-                }
-                if let Some(m) = str_at(&event, "model") {
-                    self.model = Some(m);
-                }
-            }
-            Some("system") => out.extend(self.task_event(&event)),
-            Some("assistant") => {
-                let usage = &event["message"]["usage"];
-                if usage.is_object() {
-                    let n = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    let tokens = n("input_tokens")
-                        + n("cache_read_input_tokens")
-                        + n("cache_creation_input_tokens");
-                    if tokens > 0 {
-                        self.context_tokens = Some(tokens);
-                    }
-                }
-                for item in event["message"]["content"].as_array().into_iter().flatten() {
-                    match item.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(t) = str_at(item, "text")
-                                && !t.trim().is_empty()
-                            {
-                                out.push(ChatEntryKind::Assistant { text: t });
-                            }
-                        }
-                        Some("tool_use") => {
-                            let id = str_at(item, "id").unwrap_or_default();
-                            let name = str_at(item, "name").unwrap_or_else(|| "tool".into());
-                            self.tools.insert(id.clone(), name.clone());
-                            if name == "Bash"
-                                && let Some(command) =
-                                    item["input"].get("command").and_then(Value::as_str)
-                            {
-                                self.commands.insert(id.clone(), command.to_owned());
-                            }
-                            let lane_key = match name.strip_prefix("mcp__pons__") {
-                                Some("pons_lane_new") => Some("name"),
-                                Some("pons_agent_start") => Some("lane"),
-                                _ => None,
-                            };
-                            if let Some(lane) = lane_key
-                                .and_then(|k| item["input"].get(k))
-                                .and_then(Value::as_str)
-                            {
-                                self.lane_calls.insert(id.clone(), lane.to_owned());
-                            }
-                            let mut input = item.get("input").cloned().unwrap_or(Value::Null);
-                            let serialized = input.to_string();
-                            if serialized.len() > INPUT_MAX {
-                                input = json!({
-                                    "_truncated": truncate(&serialized, INPUT_MAX).0,
-                                });
-                            }
-                            out.push(ChatEntryKind::ToolCall { id, name, input });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("user") => {
-                for item in event["message"]["content"].as_array().into_iter().flatten() {
-                    if item.get("type").and_then(Value::as_str) != Some("tool_result") {
-                        continue;
-                    }
-                    let id = str_at(item, "tool_use_id").unwrap_or_default();
-                    let is_error = item.get("is_error").and_then(Value::as_bool) == Some(true);
-                    if let Some(lane) = self.lane_calls.remove(&id)
-                        && !is_error
-                        && !self.created_lanes.contains(&lane)
-                    {
-                        self.created_lanes.push(lane);
-                    }
-                    let text = match &item["content"] {
-                        Value::String(s) => s.clone(),
-                        Value::Array(parts) => parts
-                            .iter()
-                            .filter_map(|p| p.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        Value::Null => String::new(),
-                        other => other.to_string(),
-                    };
-                    if !is_error && let Some(task) = backgrounded_task(&text) {
-                        let command = self.commands.get(&id).cloned().unwrap_or_default();
-                        let entry = self.tasks.entry(task).or_default();
-                        entry.backgrounded = true;
-                        entry.tool_use_id.get_or_insert_with(|| id.clone());
-                        if entry.command.is_empty() || !command.is_empty() {
-                            entry.command = command;
-                        }
-                    }
-                    let (text, truncated) = truncate(&text, RESULT_MAX);
-                    out.push(ChatEntryKind::ToolResult {
-                        name: self.tools.get(&id).cloned(),
-                        id,
-                        is_error,
-                        text,
-                        truncated,
-                    });
-                }
-            }
-            Some("result") => {
-                let window = event["modelUsage"]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|m| m.values())
-                    .filter_map(|u| u.get("contextWindow").and_then(Value::as_u64))
-                    .max();
-                if window.is_some() {
-                    self.context_window = window;
-                }
-            }
-            _ => {}
-        }
-        out
-    }
 }
 
 /// One entry as readable text (empty for entries not worth a line).
@@ -3531,12 +2987,94 @@ pub fn ensure_local_runner(root: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::agents::parse_usage;
     #[cfg(unix)]
     pub(crate) fn assert_private(path: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(path).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "{} is readable by others", path.display());
     }
+    /// Old `chat.json` (no `backend`) loads as Claude, running turn too,
+    /// and keeps its native session id.
+    #[test]
+    fn old_chat_json_defaults_sessions_and_running_turns_to_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("chat.json"),
+            r#"{
+            "repo":"/old-repo", "session_id":"native-session", "session_started":true,
+            "session":3, "last_seq":17,
+            "running":{"turn":4,"pid":123,"started_at":1000,"messages":[17],
+                       "session_id":"native-session","resumed":true}
+        }"#,
+        )
+        .unwrap();
+        let state = read_state(dir.path(), Path::new("/old-repo"));
+        assert_eq!(state.backend, ChatBackend::Claude);
+        assert_eq!(state.session_id.as_deref(), Some("native-session"));
+        assert_eq!(state.session, 3);
+        let turn = state.running.as_ref().unwrap();
+        assert_eq!(turn.backend, ChatBackend::Claude);
+        assert_eq!(turn.session_id, "native-session");
+        assert_eq!(turn.messages, vec![17]);
+        assert_eq!(current_session(&state).backend, ChatBackend::Claude);
+        write_state(dir.path(), &state).unwrap();
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("chat.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["backend"], "claude");
+        assert_eq!(saved["running"]["backend"], "claude");
+        assert_eq!(saved["session_id"], "native-session");
+    }
+
+    #[test]
+    fn old_session_json_defaults_to_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("session.json"),
+            r#"{
+            "id":2,"session_id":"archived-native","started_at":1000,"ended_at":2000,
+            "ended_by":"end","turns":3,"cost_usd":0.25,"current":false,
+            "summary":"Done","lanes":["one"]
+        }"#,
+        )
+        .unwrap();
+        let session = read_session(dir.path()).unwrap();
+        assert_eq!(session.backend, ChatBackend::Claude);
+        assert_eq!(session.session_id.as_deref(), Some("archived-native"));
+        assert_eq!(session.summary.as_deref(), Some("Done"));
+        let saved = serde_json::to_value(&session).unwrap();
+        assert_eq!(saved["backend"], "claude");
+        assert_eq!(saved["session_id"], "archived-native");
+    }
+
+    #[test]
+    fn old_cost_records_default_to_claude_and_keep_run_keys() {
+        let old = r#"{"id":"chat-old-1","lane":"(main chat)","change_id":"",
+            "agent":"main-chat","kind":"chat","task":"hello","started_at":1,
+            "ended_at":2,"duration_ms":1000,"exit_code":0,"model":"claude-haiku",
+            "input_tokens":12,"output_tokens":30,"cost_usd":0.25}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turns.jsonl");
+        std::fs::write(&path, format!("{old}\n")).unwrap();
+        let record: ChatCostRecord =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(record.backend, ChatBackend::Claude);
+        let original: AgentRunRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(record.run, original);
+        let saved = serde_json::to_value(&record).unwrap();
+        assert_eq!(saved["backend"], "claude");
+        assert_eq!(saved["cost_usd"], 0.25);
+        assert!(saved.get("run").is_none());
+        let round_trip: ChatCostRecord = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(round_trip.backend, ChatBackend::Claude);
+        assert_eq!(round_trip.run, original);
+        assert_eq!(
+            serde_json::from_value::<AgentRunRecord>(saved).unwrap(),
+            original
+        );
+    }
+
     /// The orchestrator prompt carries the sizing recipe and guardrails
     /// (#82), naming tools that exist.
     #[test]
@@ -3812,6 +3350,7 @@ warning: something on stderr
     #[test]
     fn approval_modes_map_to_permission_modes() {
         let turn = RunningTurn {
+            backend: crate::chat::ChatBackend::Claude,
             turn: 1,
             pid: 0,
             started_at: 0,
@@ -3910,6 +3449,7 @@ warning: something on stderr
             let messages: Vec<u64> = chat.state.queue.drain(..).map(|m| m.id).collect();
             chat.state.turns = 1;
             chat.state.running = Some(RunningTurn {
+                backend: crate::chat::ChatBackend::Claude,
                 turn: 1,
                 pid: 0,
                 started_at: now_ms(),
@@ -4056,6 +3596,7 @@ warning: something on stderr
             let messages: Vec<u64> = chat.state.queue.drain(..).map(|m| m.id).collect();
             chat.state.turns = 1;
             chat.state.running = Some(RunningTurn {
+                backend: crate::chat::ChatBackend::Claude,
                 turn: 1,
                 pid: child.id(),
                 started_at: now_ms(),
@@ -4396,6 +3937,7 @@ warning: something on stderr
             let messages = take_turn_messages(&mut chat.state.queue);
             chat.state.turns += 1;
             let turn = RunningTurn {
+                backend: crate::chat::ChatBackend::Claude,
                 turn: chat.state.turns,
                 pid: 0,
                 started_at: now_ms(),

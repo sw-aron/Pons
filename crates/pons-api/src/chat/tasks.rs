@@ -29,8 +29,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
+use super::backend::claude::live::request_id;
+#[cfg(test)]
+use super::backend::claude::live::{REQUEST_PREFIX, line_in};
 use super::live::{BackgroundTask, LiveProcess};
 use super::{ChatEntryKind, agents, now_ms, update};
 
@@ -39,9 +41,7 @@ use super::{ChatEntryKind, agents, now_ms, update};
 pub const NO_ANSWER: Duration = Duration::from_secs(20);
 /// How long a stop is remembered after its task left the running set
 /// without a `task_end` (the end can come a little after).
-const FORGET_AFTER: Duration = Duration::from_secs(120);
-/// `request_id` prefix of Pons's `stop_task` control requests.
-const REQUEST_PREFIX: &str = "pons-task-stop-";
+pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(120);
 
 /// The owner asked Claude Code to stop one of the live process's tasks.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -68,13 +68,8 @@ pub struct StoppedTask {
     pub already: bool,
 }
 
-/// A new `request_id` for a `stop_task` request for task `id`.
-pub(crate) fn request_id(id: &str) -> String {
-    format!("{REQUEST_PREFIX}{id}-{}", now_ms())
-}
-
 /// Whether task `id` is still running in `p`.
-fn running(p: &LiveProcess, id: &str) -> bool {
+pub(crate) fn running(p: &LiveProcess, id: &str) -> bool {
     p.tasks.iter().chain(&p.foreground).any(|t| t.id == id)
 }
 
@@ -145,7 +140,7 @@ pub fn stop(root: &Path, id: &str, by: Option<&str>) -> Result<StoppedTask, Stri
             });
         }
         let request = request_id(&task.id);
-        super::live::stop_task(&dir, p, &task.id, &request)
+        chat.state.backend.stop_task(&dir, p, &task.id, &request)
             .map_err(|e| format!("couldn't ask Claude Code to stop {}: {e}", task.id))?;
         let what = agents::clip(&label(&task), 200);
         p.stopping.push(TaskStop {
@@ -175,65 +170,8 @@ pub fn stop(root: &Path, id: &str, by: Option<&str>) -> Result<StoppedTask, Stri
     .map(|(stopped, _)| stopped)
 }
 
-/// A stream line seen by the runner: Claude Code refusing a `stop_task`
-/// gives the stop up with a notice, a stopped task's `task_end` says
-/// `stopped` and who did it, and stops of tasks that left a while ago are
-/// forgotten. Notices go in `kinds`, after the line's own entries.
-pub(crate) fn line_in(p: &mut LiveProcess, event: &Value, kinds: &mut Vec<ChatEntryKind>) {
-    if p.stopping.is_empty() {
-        return;
-    }
-    if event.get("type").and_then(Value::as_str) == Some("control_response") {
-        let response = &event["response"];
-        let request = response.get("request_id").and_then(Value::as_str);
-        if response.get("subtype").and_then(Value::as_str) == Some("error")
-            && let Some(i) = p
-                .stopping
-                .iter()
-                .position(|s| Some(s.request.as_str()) == request)
-        {
-            let stop = p.stopping.remove(i);
-            let error = response
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("no reason given");
-            kinds.push(ChatEntryKind::Notice {
-                text: format!(
-                    "Couldn't stop {}: Claude Code said {}. It's still running.",
-                    what(&stop),
-                    agents::clip(error, 300)
-                ),
-            });
-        }
-    }
-    for kind in kinds.iter_mut() {
-        if let ChatEntryKind::TaskEnd {
-            task_id,
-            status,
-            text,
-            ..
-        } = kind
-            && let Some(i) = p.stopping.iter().position(|s| &s.id == task_id)
-        {
-            let stop = p.stopping.remove(i);
-            if !matches!(status.as_str(), "killed" | "stopped") {
-                *status = "stopped".to_owned();
-            }
-            text.push_str(&format!(" (stopped by {})", stop.by));
-        }
-    }
-    let now = now_ms();
-    let gone: Vec<bool> = p
-        .stopping
-        .iter()
-        .map(|s| !running(p, &s.id) && now - s.at >= FORGET_AFTER.as_millis() as i64)
-        .collect();
-    let mut gone = gone.into_iter();
-    p.stopping.retain(|_| !gone.next().unwrap_or(false));
-}
-
 /// What a stop stops, for notices.
-fn what(stop: &TaskStop) -> String {
+pub(crate) fn what(stop: &TaskStop) -> String {
     if stop.what.is_empty() {
         stop.id.clone()
     } else {
@@ -284,7 +222,7 @@ mod tests {
 
     use super::super::{ChatEntry, chat_dir, read_entries, read_state};
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn task(id: &str, command: &str, tool: &str) -> BackgroundTask {
         BackgroundTask {

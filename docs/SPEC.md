@@ -2317,6 +2317,28 @@ leaves work starts a detached `pons chat worker` (hidden command, its own
 process group, output in `worker.log`). Every chat request checks whether a
 runner is needed, so nothing waits on a dead one for long.
 
+**Backend boundary (#268, L155 step 2).** `chat/backend.rs` dispatches a
+small `ChatBackend` enum (currently only `claude`): capabilities,
+start/resume, start turn, steer, interrupt, answer request, close, and event
+normalization. Claude's launch arguments and settings, stream-json parser,
+FIFO/replay and task-control protocol, context fallback and cumulative-cost
+subtraction live under `chat/backend/claude`. Turn completion consumes a
+normalized `TurnOutcome` (answer, error, usage, native session id, model,
+context and created lanes), not raw vendor output. Native tool-call ids stay
+on transcript entries.
+
+Pons still owns queue delivery and Unsend, transcript sequence and recovery,
+archives, briefings, event batching and failure alerts, decisions, attachment
+storage, owner shell commands, approval policy and card persistence. Current
+sessions (`chat.json`), archived/current `ChatSession` records (`session.json`),
+running turns and the chat's cost journal (`turns.jsonl`) carry `backend`.
+Missing fields deserialize as `claude`; `session_id` remains the native id and
+all existing JSON keys remain. Cost journal rows flatten the existing run
+record alongside backend identity; the existing cost aggregation is unchanged.
+This extraction preserves Claude behavior and does not enable Codex or change
+orchestrator validation, settings or the picker. The adapter and first-release
+gates follow the [Codex orchestrator design](design/codex-orchestrator.md).
+
 **Cost.** Each finished turn is an agent run: agent `main-chat`, kind `chat`,
 lane `(main chat)` (not a valid lane name, so it never mixes with a real
 lane), no change id, model from the stream, usage and cost from the `result`
@@ -2343,7 +2365,7 @@ foreground_tasks}`; `chat_task_stop {id, by?}` → `{task, already}` (see
 index?, full?, max?}` → `{message, index, name, mime, stored_mime, size,
 full, width?, height?, data}` (#199, see Composer details); `chat_end` → `{id?, archived?, status}` (`id` is
 the settle message to follow like a sent one); `chat_sessions` →
-`[ChatSession {id, session_id, started_at, ended_at, ended_by, turns,
+`[ChatSession {id, backend, session_id, started_at, ended_at, ended_by, turns,
 cost_usd, lanes, summary, current}]`; `chat_show {id}` → `{session,
 entries}`; `chat_delete {id}` → `ChatSession`; `chat_briefing` → `{text}`; `chat_events` (see below);
 `chat_run`, `chat_run_stop` and `chat_run_output` ([`!`

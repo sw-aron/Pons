@@ -1157,6 +1157,7 @@ mod tests {
         add(&root, &[ask("Pay?"), ask("Rename?")], None).unwrap();
         update(&root, |chat| {
             chat.state.running = Some(super::super::RunningTurn {
+                backend: crate::chat::ChatBackend::Claude,
                 turn: 1,
                 pid: 0,
                 started_at: now_ms(),

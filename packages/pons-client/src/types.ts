@@ -728,6 +728,9 @@ export interface DecisionSent extends ChatSent {
 /** An ended main-chat session (#69). */
 export interface ChatSession {
   id: number;
+  /** The chat backend (#268); missing from older servers means Claude Code. */
+  backend?: "claude";
+  /** The backend's native session id. */
   session_id: string | null;
   started_at: number;
   ended_at: number | null;
