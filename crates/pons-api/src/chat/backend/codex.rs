@@ -1,0 +1,445 @@
+//! Hidden Codex transport (L155 step 3). Selection, question cards and worker
+//! product wiring are step 4. The runner owns stdio; it never replays uncertain
+//! input, falls back to exec, or reconnects to a shared Codex daemon.
+mod client;
+mod parser;
+#[cfg(test)]
+mod tests;
+
+use std::io::Write;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::chat::{self, ChatBackend, ChatEntryKind, RunningTurn};
+use client::Client;
+pub(crate) use parser::Parser;
+use parser::Totals;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Durable {
+    pub generation: u64,
+    pub native_turn: Option<String>,
+    pub input_id: Option<String>,
+    pub delivery: Delivery,
+    /// Last fully accounted thread total. None means incomplete/unknown, not zero.
+    pub usage_total: Option<Totals>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    #[default]
+    Queued,
+    Sending,
+    Accepted,
+    Uncertain,
+    Completed,
+}
+
+pub(crate) fn prepare(dir: &Path, turn: &RunningTurn, prompt: &str) -> Result<(u32, bool), String> {
+    pons_platform::private::write(&chat::turn_file(dir, turn.turn, "prompt"), prompt)
+        .map_err(|e| e.to_string())?;
+    // Not Pons's sandbox (Settings › Agents): Codex's own read-only sandbox
+    // is checked separately, so don't claim the Pons one in status.
+    Ok((0, false))
+}
+
+fn developer_prompt(root: &Path) -> String {
+    // Keep the common instructions, replacing only Claude-specific execution
+    // capabilities. Even small changes must be delegated in this release.
+    let mut prompt = chat::PROMPT
+        .replace("{{repo}}", &root.to_string_lossy())
+        .replace(
+            "{{repo_name}}",
+            &root.file_name().unwrap_or_default().to_string_lossy(),
+        )
+        .replace("{{lanes_dir}}", &chat::lanes_dir(root).to_string_lossy());
+    if let (Some(start), Some(end)) = (
+        prompt.find("- If you do run a shell command:"),
+        prompt.find("- Edits in a lane"),
+    ) {
+        prompt.replace_range(start..end, "- Native commands are read-only and have no network. Delegate all writes, builds and network work to Pons lane agents. There are no native approval cards, background controls or live steering.\n");
+    }
+    prompt = prompt
+        .replace(
+            "Do it yourself:",
+            "Delegate the implementation to one lane agent:",
+        )
+        .replace(
+            "2. Edit files inside the returned lane path.",
+            "2. Start a lane agent with `pons_agent_start` to edit the returned lane path.",
+        )
+        .replace(
+            "fix them in the lane and land again",
+            "ask the lane agent to fix them and land again",
+        );
+    prompt.push_str("\n\nCodex capabilities: delegate even small edits to lane agents. Use Pons decision tools for owner questions until native question cards are connected. Never use native subagents. Messages received mid-turn wait for your next turn.\n");
+    prompt
+}
+
+fn pons_server(root: &Path, model: Option<&str>) -> Value {
+    let mut server = chat::mcp_config(root, model)["mcpServers"]["pons"].clone();
+    server.as_object_mut().unwrap().remove("type");
+    server["enabled"] = true.into();
+    // TODO(mcp-doorless-policy, L155 step 4): add the landed enforcement flag
+    // here (not an invented env name). The picker/validation MUST remain
+    // Claude-only until every Pons MCP call enforces the chat's full policy.
+    server
+}
+
+fn git_root(root: &Path) -> Result<std::path::PathBuf, String> {
+    let output = std::process::Command::new("git")
+        .args(["-C"])
+        .arg(root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("Cannot determine git root for Codex config isolation".into());
+    }
+    let path = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+    Ok(std::path::PathBuf::from(path.trim()))
+}
+
+/// Held by the shared runner lock. Every connection cold-resumes, re-reads
+/// config and checks isolation before input. No live steering or fallback.
+pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
+    let dir = chat::chat_dir(root);
+    if let Some(turn) = chat::read_state(&dir, root).running {
+        let durable = chat::read_state(&dir, root).codex.unwrap_or_default();
+        let mut parser = Parser::new(
+            (!turn.session_id.is_empty()).then(|| turn.session_id.clone()),
+            durable.usage_total,
+        );
+        parser.native_turn = durable.native_turn;
+        replay(root, &turn, &mut parser, emit)?;
+        complete(root, &turn, &parser, None, emit)?;
+    }
+    loop {
+        let briefing = chat::next_turn_briefing(root);
+        let Some(mut turn) = chat::start_turn(root, briefing, emit)? else {
+            return Ok(());
+        };
+        // Last turn's delivery state must not describe this one (a failure
+        // before input would otherwise read as uncertain or completed).
+        chat::update(root, |chat| {
+            let durable = chat.state.codex.get_or_insert_with(Durable::default);
+            durable.native_turn = None;
+            durable.input_id = None;
+            durable.delivery = Delivery::Queued;
+            Ok(())
+        })?;
+        let state = chat::read_state(&dir, root);
+        let baseline = if turn.resumed {
+            state.codex.as_ref().and_then(|d| d.usage_total.clone())
+        } else {
+            Some(Totals::default())
+        };
+        let mut parser = Parser::new(None, baseline);
+        let result = execute(root, &mut turn, &mut parser, emit);
+        let error = result.err().map(|e| {
+            let action = if e.contains("no rollout found") {
+                " The thread was lost before Codex saved its first input. Reset the Pons session, then resend the request."
+            } else { "" };
+            format!("{e}.{action}")
+        });
+        complete(root, &turn, &parser, error, emit)?;
+    }
+}
+
+fn recovery_notice(turn: &RunningTurn, sent: bool) -> String {
+    if sent {
+        format!(
+            "Codex turn interrupted. Delivery of message(s) {:?} may be incomplete; review the transcript and resend the request you still need. Pons will resume the saved thread on your next message and will not resend these messages automatically.",
+            turn.messages
+        )
+    } else {
+        format!(
+            "Codex turn ended before message(s) {:?} were sent; Codex did not receive them. Resend them when ready; Pons will not resend them automatically.",
+            turn.messages
+        )
+    }
+}
+
+fn execute(
+    root: &Path,
+    turn: &mut RunningTurn,
+    parser: &mut Parser,
+    emit: &dyn Fn(Value),
+) -> Result<(), String> {
+    let dir = chat::chat_dir(root);
+    let state = chat::read_state(&dir, root);
+    if chat::effective_approval_mode(&state) != chat::ApprovalMode::Ask {
+        return Err("Codex main chat currently supports only Ask mode".into());
+    }
+    if chat::general::is_general(root) {
+        return Err("Codex is not supported in General yet".into());
+    }
+    if let Some(error) = &turn.spawn_error {
+        return Err(error.clone());
+    }
+    let prompt = std::fs::read_to_string(chat::turn_file(&dir, turn.turn, "prompt"))
+        .map_err(|e| e.to_string())?;
+    let mut client = Client::spawn(root, &chat::turn_file(&dir, turn.turn, "stderr"))?;
+    let result = client.open_thread(
+        root,
+        &git_root(root)?,
+        turn.resumed.then_some(turn.session_id.as_str()),
+        &developer_prompt(root),
+        turn.model.as_deref(),
+        pons_server(root, turn.model.as_deref()),
+    )?;
+    let id = result["thread"]["id"]
+        .as_str()
+        .ok_or("Codex omitted thread id")?
+        .to_owned();
+    turn.session_id = id.clone();
+    parser.thread = Some(id.clone());
+    // Save the returned native id BEFORE startup checks and BEFORE any input.
+    chat::update(root, |chat| {
+        chat.state.session_id = Some(id.clone());
+        chat.state.session_started = true;
+        if let Some(running) = &mut chat.state.running {
+            running.session_id = id.clone();
+        }
+        chat.push(
+            Some(turn.turn),
+            None,
+            ChatEntryKind::TurnStart {
+                messages: turn.messages.clone(),
+                session_id: id,
+                resumed: turn.resumed,
+                model: turn.model.clone(),
+            },
+        );
+        let durable = chat.state.codex.get_or_insert_with(Durable::default);
+        durable.generation += 1;
+        durable.native_turn = None;
+        durable.input_id = None;
+        durable.delivery = Delivery::Queued;
+        durable.usage_total = parser.baseline.clone();
+        Ok(())
+    })?;
+    client.verify_thread()?;
+    // Startup notifications are not this turn's transcript or usage. A resume
+    // may report a current cumulative baseline; retain it before sending.
+    while let Some(value) = client.next(Duration::ZERO)? {
+        if value["method"] == "thread/tokenUsage/updated"
+            && value["params"]["threadId"] == turn.session_id
+        {
+            parser.baseline =
+                serde_json::from_value(value["params"]["tokenUsage"]["total"].clone()).ok();
+        }
+    }
+    if chat::read_state(&dir, root)
+        .running
+        .is_some_and(|r| r.stop_requested)
+    {
+        return Err("Codex stopped before input was sent".into());
+    }
+    let input_id = chat::new_session_id();
+    chat::update(root, |chat| {
+        let durable = chat.state.codex.as_mut().ok_or("Codex state missing")?;
+        durable.input_id = Some(input_id.clone());
+        durable.delivery = Delivery::Sending;
+        durable.usage_total = parser.baseline.clone();
+        Ok(())
+    })?;
+    let native_turn = client.start_turn(
+        &prompt,
+        &input_id,
+        turn.model.as_deref(),
+        turn.effort.as_deref(),
+    )?;
+    parser.native_turn = Some(native_turn.clone());
+    chat::update(root, |chat| {
+        let durable = chat.state.codex.as_mut().ok_or("Codex state missing")?;
+        durable.native_turn = Some(native_turn.clone());
+        durable.delivery = Delivery::Accepted;
+        Ok(())
+    })?;
+    let mut log = pons_platform::private::append(&chat::turn_file(&dir, turn.turn, "log"))
+        .map_err(|e| e.to_string())?;
+    let mut line = 0;
+    let mut stopped_at = None;
+    loop {
+        if chat::read_state(&dir, root)
+            .running
+            .is_some_and(|r| r.stop_requested)
+            && stopped_at.is_none()
+        {
+            stopped_at = Some(Instant::now());
+            client.interrupt(&native_turn)?;
+        }
+        if stopped_at.is_some_and(|at| at.elapsed() > chat::live::STOP_GRACE) {
+            return Err("Codex did not finish after Stop; its app-server was shut down".into());
+        }
+        let Some(value) = client.next(chat::POLL)? else {
+            continue;
+        };
+        // Journal only default notifications for this thread. Config/account
+        // responses and unsupported server request payloads can contain secrets.
+        if value["params"]["threadId"] != turn.session_id {
+            continue;
+        }
+        let text = value.to_string();
+        writeln!(log, "{text}")
+            .and_then(|_| log.sync_data())
+            .map_err(|e| e.to_string())?;
+        publish(root, turn, parser, &text, line, true, emit)?;
+        line += 1;
+        if parser.complete {
+            return Ok(());
+        }
+    }
+}
+
+fn publish(
+    root: &Path,
+    turn: &RunningTurn,
+    parser: &mut Parser,
+    text: &str,
+    line: u64,
+    append: bool,
+    emit: &dyn Fn(Value),
+) -> Result<(), String> {
+    let event = parser.line(text);
+    if append {
+        let (_, entries) = chat::update(root, |chat| {
+            for entry in event.entries {
+                chat.push(Some(turn.turn), Some(line), entry);
+            }
+            Ok(())
+        })?;
+        chat::emit_entries(root, &entries, emit);
+    }
+    Ok(())
+}
+
+fn replay(
+    root: &Path,
+    turn: &RunningTurn,
+    parser: &mut Parser,
+    emit: &dyn Fn(Value),
+) -> Result<(), String> {
+    let dir = chat::chat_dir(root);
+    let done = chat::read_entries(&dir)
+        .iter()
+        .filter(|e| e.turn == Some(turn.turn))
+        .filter_map(|e| e.line)
+        .max();
+    let raw = std::fs::read_to_string(chat::turn_file(&dir, turn.turn, "log")).unwrap_or_default();
+    for (line, text) in raw.lines().enumerate() {
+        publish(
+            root,
+            turn,
+            parser,
+            text,
+            line as u64,
+            done.is_none_or(|done| line as u64 > done),
+            emit,
+        )?;
+    }
+    Ok(())
+}
+
+fn complete(
+    root: &Path,
+    turn: &RunningTurn,
+    parser: &Parser,
+    error: Option<String>,
+    emit: &dyn Fn(Value),
+) -> Result<(), String> {
+    let (_, entries) = chat::update(root, |chat| {
+        if !chat
+            .state
+            .running
+            .as_ref()
+            .is_some_and(|r| r.turn == turn.turn && r.backend == ChatBackend::Codex)
+        {
+            return Ok(());
+        }
+        let durable = chat.state.codex.get_or_insert_with(Durable::default);
+        // Only a durable sending attempt can have reached Codex.
+        let sent = matches!(
+            durable.delivery,
+            Delivery::Sending | Delivery::Accepted | Delivery::Uncertain
+        );
+        let error = if parser.complete {
+            error
+        } else {
+            let notice = recovery_notice(turn, sent);
+            Some(error.map_or(notice.clone(), |e| format!("{e} {notice}")))
+        };
+        if let Some(error) = &error {
+            chat.push(
+                Some(turn.turn),
+                None,
+                ChatEntryKind::Notice {
+                    text: error.clone(),
+                },
+            );
+        }
+        let durable = chat.state.codex.get_or_insert_with(Durable::default);
+        durable.delivery = if parser.complete {
+            Delivery::Completed
+        } else if sent {
+            Delivery::Uncertain
+        } else {
+            Delivery::Queued
+        };
+        // A crash can lose usage after the last snapshot. Don't charge it to
+        // the next turn. Resume must provide a fresh baseline in that case.
+        durable.usage_total = if parser.complete {
+            parser.total.clone()
+        } else {
+            None
+        };
+        chat.state.context_tokens = parser.outcome(None).context_tokens.unwrap_or(0);
+        chat.state.context_limit = parser.outcome(None).context_window;
+        let mut outcome = parser.outcome(error);
+        if outcome.error.is_some() {
+            outcome.exit_code = Some(1);
+        }
+        chat::finish_in(chat, turn, outcome)
+    })?;
+    chat::emit_entries(root, &entries, emit);
+    chat::emit_status(root, emit);
+    Ok(())
+}
+
+/// A completion can be journaled before chat.json is replaced. Its stable
+/// Pons run id makes replay idempotent without ever replaying model/tool input.
+pub(crate) fn append_cost(path: &Path, record: &chat::ChatCostRecord) -> Result<(), String> {
+    let mut bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("reading Codex cost journal: {e}")),
+    };
+    // Recover an incomplete last append; complete rows always end in newline.
+    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if end != bytes.len() {
+        pons_platform::private::append(path)
+            .and_then(|file| file.set_len(end as u64))
+            .map_err(|e| format!("repairing Codex cost journal: {e}"))?;
+        bytes.truncate(end);
+    }
+    for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let row: Value =
+            serde_json::from_slice(line).map_err(|e| format!("invalid cost journal: {e}"))?;
+        if row["id"] == record.run.id {
+            return Ok(());
+        }
+    }
+    let mut file = pons_platform::private::append(path).map_err(|e| e.to_string())?;
+    writeln!(
+        file,
+        "{}",
+        serde_json::to_string(record).map_err(|e| e.to_string())?
+    )
+    .and_then(|_| file.sync_data())
+    .map_err(|e| format!("writing Codex cost journal: {e}"))
+}

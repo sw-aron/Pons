@@ -10,7 +10,9 @@ use serde_json::Value;
 use super::{ApprovalMode, Chat, ChatAttachment, ChatEntryKind, RunningTurn, live::LiveProcess};
 
 pub(crate) mod claude;
+pub(crate) mod codex;
 pub(crate) use claude::live::{Started, WriteError};
+pub use codex::Durable as CodexState;
 
 /// Persisted identity, never inferred from the model name. Missing fields in
 /// existing sessions, turns and cost records mean Claude Code.
@@ -19,6 +21,7 @@ pub(crate) use claude::live::{Started, WriteError};
 pub enum ChatBackend {
     #[default]
     Claude,
+    Codex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,11 +84,17 @@ pub(crate) struct Event {
 
 pub(crate) enum EventParser {
     Claude(claude::StreamParser),
+    Codex(codex::Parser),
 }
 
 impl ChatBackend {
     pub fn capabilities(self) -> Capabilities {
         match self {
+            Self::Codex => Capabilities {
+                live_input: false,
+                background_stop: false,
+                active_turn_settings: false,
+            },
             Self::Claude => Capabilities {
                 live_input: !cfg!(windows),
                 background_stop: true,
@@ -97,6 +106,7 @@ impl ChatBackend {
     pub(crate) fn start_resume(self, root: &Path, chat: &mut Chat) -> Result<Started, String> {
         match self {
             Self::Claude => claude::live::spawn(root, chat),
+            Self::Codex => Err("Codex stdio belongs to its drain runner".into()),
         }
     }
 
@@ -112,17 +122,20 @@ impl ChatBackend {
     ) -> Result<(u32, bool), String> {
         match self {
             Self::Claude => claude::spawn_turn(root, dir, turn, prompt, mode),
+            Self::Codex => codex::prepare(dir, turn, prompt),
         }
     }
 
     pub(crate) fn prepare_input(self, id: &str, text: &str, images: &[ChatAttachment]) -> Input {
         match self {
             Self::Claude => Input::Claude(claude::live::user_line(id, text, images)),
+            Self::Codex => unreachable!("Codex uses queued text input in its drain runner"),
         }
     }
 
     pub(crate) fn steer(self, dir: &Path, process: u64, input: &Input) -> Result<(), WriteError> {
         match (self, input) {
+            (Self::Codex, _) => Err(WriteError::Failed("Codex does not support steering".into())),
             (Self::Claude, Input::Claude(line)) => claude::live::write_line(
                 dir,
                 process,
@@ -135,12 +148,16 @@ impl ChatBackend {
     pub(crate) fn interrupt(self, dir: &Path, process: &LiveProcess) -> Result<(), String> {
         match self {
             Self::Claude => claude::live::interrupt(dir, process),
+            Self::Codex => Err("Codex interrupts are handled by its drain runner".into()),
         }
     }
 
     pub(crate) fn answer_request(self, answer: RequestAnswer<'_>) -> Value {
         match self {
             Self::Claude => claude::answer_request(answer),
+            Self::Codex => {
+                serde_json::json!({"error":{"code":-32601,"message":"Codex native cards are not supported"}})
+            }
         }
     }
 
@@ -152,12 +169,14 @@ impl ChatBackend {
     ) -> Result<(), String> {
         match self {
             Self::Claude => claude::live::close(dir, process, why),
+            Self::Codex => Err("Codex stdio belongs to its drain runner".into()),
         }
     }
 
     pub(crate) fn kill(self, process: &LiveProcess) -> Result<(), String> {
         match self {
             Self::Claude => claude::live::kill(process),
+            Self::Codex => Err("Codex stdio belongs to its drain runner".into()),
         }
     }
 
@@ -170,18 +189,22 @@ impl ChatBackend {
     ) -> Result<(), String> {
         match self {
             Self::Claude => claude::live::stop_task(dir, process, id, request),
+            Self::Codex => Err("Codex background task controls are not supported".into()),
         }
     }
 
     pub(crate) fn normalize_event(self, parser: &mut EventParser, line: &str) -> Event {
         match (self, parser) {
             (Self::Claude, EventParser::Claude(parser)) => claude::normalize_event(parser, line),
+            (Self::Codex, EventParser::Codex(parser)) => parser.line(line),
+            _ => unreachable!("parser and backend must agree"),
         }
     }
 
     pub(crate) fn tail_error(self, stderr: &[String], exit_code: Option<i32>) -> String {
         match self {
             Self::Claude => claude::live::tail_error(stderr, exit_code),
+            Self::Codex => "Codex app-server disconnected; turn interrupted".into(),
         }
     }
 
@@ -193,6 +216,7 @@ impl ChatBackend {
     ) -> Option<String> {
         match self {
             Self::Claude => claude::live::unsupported(any_json, stderr, exit_code),
+            Self::Codex => None,
         }
     }
 
@@ -200,6 +224,7 @@ impl ChatBackend {
         match self {
             Self::Claude if model.is_some_and(|m| m.contains("[1m]")) => 1_000_000,
             Self::Claude => super::DEFAULT_CONTEXT_LIMIT,
+            Self::Codex => 0, // Unknown, never a Claude window.
         }
     }
 }
@@ -208,6 +233,7 @@ impl EventParser {
     pub(crate) fn new(backend: ChatBackend) -> Self {
         match backend {
             ChatBackend::Claude => Self::Claude(claude::StreamParser::default()),
+            ChatBackend::Codex => Self::Codex(codex::Parser::default()),
         }
     }
 
@@ -220,17 +246,20 @@ impl EventParser {
     ) -> TurnOutcome {
         match self {
             Self::Claude(parser) => claude::outcome(parser, raw, exit_code, error, cost_base),
+            Self::Codex(parser) => parser.outcome(error),
         }
     }
 
     pub(crate) fn update_tasks(&self, process: &mut LiveProcess, event: &mut Event) -> bool {
         match self {
             Self::Claude(parser) => claude::update_tasks(parser, process, event),
+            Self::Codex(_) => false,
         }
     }
 
     pub(crate) fn end_turn(&mut self) {
         match self {
+            Self::Codex(parser) => *parser = codex::Parser::default(),
             Self::Claude(parser) => {
                 parser.created_lanes.clear();
                 parser.context_tokens = None;

@@ -1,6 +1,13 @@
 # Codex as the main chat orchestrator (L155)
 
-Original design pass (implementation follow-up below). Examined on 2026-12-14 against `/opt/homebrew/bin/codex`,
+The investigation below is the original design evidence. **Implementation
+status:** step 2 (backend boundary) and the door-less tool-policy check in
+`pons mcp` (decision 33) have landed. Step 3, the hidden app-server transport,
+is implemented. Selection and the remaining release gates stay in step 4.
+Decision 36 below supersedes the original waiting/proposed-card text. No real
+agent was run for the implementation tests; they use a scripted fake.
+
+Examined on 2026-12-14 against `/opt/homebrew/bin/codex`,
 `codex-cli 0.159.2`. The isolation follow-up attempted app-server startup and
 read CLI configuration inventories. A second round (decision 35) started
 app-server for real and ran the MCP isolation matrix. No model turn, login or
@@ -781,7 +788,16 @@ Decision 27 / L146 remains dismissed. It is not approval to preserve inherited
 servers or to change lane-agent behavior as part of this docs-only lane.
 The isolation result and remaining work are recorded above.
 
-**Proposed card (not yet created).** "Codex 0.159.2 has no strict MCP option.
+**Decision 36 (owner, 2026-12-14; implementation task): Build on it, fail
+closed.** Use the nested enumerate-and-disable recipe before every start,
+resume and future fork; check startup events and the full MCP inventory before
+turn input, and shut down on any extra server. This supersedes the pending
+proposal below and decision 30's waiting requirement for this recipe. It does
+not authorize a separate home, inherited tools, or exposing the transport
+before the remaining first-release gates. L155 step 3 adds the hidden adapter;
+see SPEC's "Hidden Codex transport" for the implemented scope.
+
+**Original proposed card (superseded by decision 36).** "Codex 0.159.2 has no strict MCP option.
 A start recipe (turn off each user server by name, turn off the apps and
 plugins features, untrust the repo, then refuse to continue if anything but
 Pons starts) started only Pons in every test. It lists names and cannot

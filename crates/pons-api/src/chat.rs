@@ -192,8 +192,10 @@ pub struct ChatState {
     /// Native chat backend; old records are Claude Code.
     #[serde(default)]
     pub backend: ChatBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<backend::CodexState>,
     pub repo: String,
-    /// The Claude Code session the chat resumes.
+    /// The native session the chat resumes.
     #[serde(default)]
     pub session_id: Option<String>,
     /// Whether a turn got far enough to create the session (Claude Code
@@ -228,6 +230,9 @@ pub struct ChatState {
     pub recorded_turns: usize,
     #[serde(default)]
     pub cost_usd: f64,
+    /// Turns with no dollar cost; numeric totals cover only known costs.
+    #[serde(default)]
+    pub cost_unknown_turns: u64,
     #[serde(default)]
     pub total_tokens: u64,
     /// Unix seconds.
@@ -251,6 +256,8 @@ pub struct ChatState {
     /// Estimated API-equivalent cost of the current session's turns.
     #[serde(default)]
     pub session_cost_usd: f64,
+    #[serde(default)]
+    pub session_cost_unknown_turns: u64,
     /// The queued settle turn's message id while the session is ending.
     #[serde(default)]
     pub ending: Option<u64>,
@@ -548,6 +555,9 @@ pub struct ChatStatus {
     /// `total_cost_usd`, priced at API rates. Not a charge when Claude Code
     /// is logged in with a subscription.
     pub cost_usd: f64,
+    /// Turns with no dollar cost; numeric totals cover only known costs.
+    #[serde(default)]
+    pub cost_unknown_turns: u64,
     pub total_tokens: u64,
     /// The newest entry's `seq` (0 for an empty chat).
     pub last_seq: u64,
@@ -567,6 +577,8 @@ pub struct ChatStatus {
     /// The model's context window in tokens.
     #[serde(default)]
     pub context_limit: u64,
+    #[serde(default)]
+    pub context_approximate: bool,
     /// Whether a live Claude Code process is up (it takes messages mid-turn).
     #[serde(default)]
     pub live: bool,
@@ -664,6 +676,9 @@ pub struct ChatSession {
     /// Estimated API-equivalent cost of its turns (not a charge on a
     /// subscription).
     pub cost_usd: f64,
+    /// Turns with no dollar cost; numeric totals cover only known costs.
+    #[serde(default)]
+    pub cost_unknown_turns: u64,
     /// Lanes it created.
     #[serde(default)]
     pub lanes: Vec<String>,
@@ -969,6 +984,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         effort: state.effort.clone(),
         turns: state.turns,
         cost_usd: state.cost_usd,
+        cost_unknown_turns: state.cost_unknown_turns,
         total_tokens: state.total_tokens,
         last_seq: state.last_seq,
         session: state.session_number(),
@@ -976,6 +992,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         ending: state.ending.is_some(),
         context_tokens: state.context_tokens,
         context_limit: context_limit(state),
+        context_approximate: state.backend == ChatBackend::Codex,
         live: state.live.is_some(),
         background_tasks,
         foreground_tasks,
@@ -1426,7 +1443,11 @@ fn stop_with(
         {
             turn.stop_requested = true;
             let exit = turn_file(&dir, turn.turn, "exit");
-            crate::stopping::stop("the chat's turn", turn.pid, &exit, end)?;
+            if turn.backend == ChatBackend::Codex {
+                turn.stop_at = Some(now_ms()); // The stdio owner sends turn/interrupt.
+            } else {
+                crate::stopping::stop("the chat's turn", turn.pid, &exit, end)?;
+            }
         }
         if clear_queue && !chat.state.queue.is_empty() {
             let n = chat.state.queue.len();
@@ -1695,6 +1716,7 @@ fn current_session(state: &ChatState) -> ChatSession {
         ended_by: None,
         turns: state.session_turns,
         cost_usd: state.session_cost_usd,
+        cost_unknown_turns: state.session_cost_unknown_turns,
         lanes: state.session_lanes.clone(),
         summary: None,
         current: true,
@@ -1767,9 +1789,11 @@ fn archive_session(
     state.session_lanes.clear();
     state.session_turns = 0;
     state.session_cost_usd = 0.0;
+    state.session_cost_unknown_turns = 0;
     state.ending = None;
     state.context_tokens = 0;
     state.context_limit = None;
+    state.codex = None;
     state.context_noticed = false;
     // Replies belong to this session even when it has no watches (L112).
     state.awaiting.clear();
@@ -1984,23 +2008,27 @@ pub fn drain(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
             Err(std::fs::TryLockError::Error(e)) => return Err(format!("locking runner: {e}")),
         }
-        // A per-turn process left behind by a runner that went away.
-        if let Some(turn) = read_state(&dir, root).running
-            && turn.live.is_none()
-        {
-            follow(root, turn, emit)?;
-        }
-        let state = read_state(&dir, root);
-        if live::enabled(&state) || state.live.is_some() {
-            live::run(root, emit)?;
-        }
-        if !live::enabled(&read_state(&dir, root)) {
-            loop {
-                let briefing = next_turn_briefing(root);
-                let Some(turn) = start_turn(root, briefing, emit)? else {
-                    break;
-                };
+        if read_state(&dir, root).backend == ChatBackend::Codex {
+            backend::codex::run(root, emit)?;
+        } else {
+            // A per-turn process left behind by a runner that went away.
+            if let Some(turn) = read_state(&dir, root).running
+                && turn.live.is_none()
+            {
                 follow(root, turn, emit)?;
+            }
+            let state = read_state(&dir, root);
+            if live::enabled(&state) || state.live.is_some() {
+                live::run(root, emit)?;
+            }
+            if !live::enabled(&read_state(&dir, root)) {
+                loop {
+                    let briefing = next_turn_briefing(root);
+                    let Some(turn) = start_turn(root, briefing, emit)? else {
+                        break;
+                    };
+                    follow(root, turn, emit)?;
+                }
             }
         }
         drop(lock);
@@ -2155,9 +2183,12 @@ fn start_turn(
         let resumed = chat.state.session_started && chat.state.session_id.is_some();
         let session_id = match (&chat.state.session_id, resumed) {
             (Some(id), true) => id.clone(),
+            _ if chat.state.backend == ChatBackend::Codex => String::new(),
             _ => new_session_id(),
         };
-        chat.state.session_id = Some(session_id.clone());
+        if chat.state.backend == ChatBackend::Claude {
+            chat.state.session_id = Some(session_id.clone());
+        }
         let settling = messages.iter().any(|m| m.source == END_SOURCE);
         let mut prompt = if settling {
             settle_prompt(root, &chat.state.session_lanes)
@@ -2216,16 +2247,18 @@ fn start_turn(
                 },
             );
         }
-        chat.push(
-            Some(n),
-            None,
-            ChatEntryKind::TurnStart {
-                messages: turn.messages.clone(),
-                session_id,
-                resumed,
-                model,
-            },
-        );
+        if turn.backend == ChatBackend::Claude {
+            chat.push(
+                Some(n),
+                None,
+                ChatEntryKind::TurnStart {
+                    messages: turn.messages.clone(),
+                    session_id,
+                    resumed,
+                    model,
+                },
+            );
+        }
         chat.state.running = Some(turn.clone());
         Ok(Some(turn))
     })?;
@@ -2436,6 +2469,10 @@ pub(crate) fn finish_in(
                 chat.state.session_id = Some(id.clone());
             }
         }
+        if outcome.usage.cost_usd.is_none() {
+            chat.state.cost_unknown_turns += 1;
+            chat.state.session_cost_unknown_turns += 1;
+        }
         chat.state.cost_usd += outcome.usage.cost_usd.unwrap_or(0.0);
         chat.state.total_tokens += outcome.usage.total_tokens().unwrap_or(0);
         chat.state.session_cost_usd += outcome.usage.cost_usd.unwrap_or(0.0);
@@ -2479,10 +2516,14 @@ pub(crate) fn finish_in(
                 usage: outcome.usage.clone(),
             },
         };
-        let mut file = pons_platform::private::append(&chat.dir.join("turns.jsonl"))
-            .map_err(|e| format!("opening turns.jsonl: {e}"))?;
-        writeln!(file, "{}", serde_json::to_string(&record).unwrap())
-            .map_err(|e| format!("writing turns.jsonl: {e}"))?;
+        if turn.backend == ChatBackend::Codex {
+            backend::codex::append_cost(&chat.dir.join("turns.jsonl"), &record)?;
+        } else {
+            let mut file = pons_platform::private::append(&chat.dir.join("turns.jsonl"))
+                .map_err(|e| format!("opening turns.jsonl: {e}"))?;
+            writeln!(file, "{}", serde_json::to_string(&record).unwrap())
+                .map_err(|e| format!("writing turns.jsonl: {e}"))?;
+        }
         let failed = error.is_some();
         approvals::cancel_in(chat, None, "the turn ended");
         chat.push(

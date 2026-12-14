@@ -4395,6 +4395,7 @@ dependencies = [
  "pons-core",
  "pons-engine",
  "pons-platform",
+ "pons-testkit",
  "serde",
  "serde_json",
  "sha2",

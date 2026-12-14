@@ -2318,7 +2318,7 @@ process group, output in `worker.log`). Every chat request checks whether a
 runner is needed, so nothing waits on a dead one for long.
 
 **Backend boundary (#268, L155 step 2).** `chat/backend.rs` dispatches a
-small `ChatBackend` enum (currently only `claude`): capabilities,
+small `ChatBackend` enum (`claude` and the hidden `codex` adapter): capabilities,
 start/resume, start turn, steer, interrupt, answer request, close, and event
 normalization. Claude's launch arguments and settings, stream-json parser,
 FIFO/replay and task-control protocol, context fallback and cumulative-cost
@@ -2338,6 +2338,61 @@ record alongside backend identity; the existing cost aggregation is unchanged.
 This extraction preserves Claude behavior and does not enable Codex or change
 orchestrator validation, settings or the picker. The adapter and first-release
 gates follow the [Codex orchestrator design](design/codex-orchestrator.md).
+
+**Hidden Codex transport (#268, L155 step 3).** The second backend owns a
+private `codex app-server --listen stdio://` child under the same drain-runner
+lock. It uses the default 0.159.2 protocol contract with an explicit client
+method allowlist, without experimental opt-in. There is no exec fallback,
+shared daemon, steering, native approval UI or native background-task control.
+Every unsupported server request receives an error or refusal, including all
+native escalation requests. The existing home and `account/read` ChatGPT
+sign-in are required; an API-key account is refused before any input. Other
+CLI versions are refused until their contract is verified. The provider is
+OpenAI, with API-key environment variables removed and provider auth overrides refused.
+
+Decision 36 (owner, 2026-12-14: **build on it, fail closed**) accepts the
+isolation recipe from the design's probe. Before each start or cold resume,
+`config/read` inventories effective and reported layer MCP names. One nested
+map disables them, enables only Pons, disables apps and plugins, and marks
+cwd and git root untrusted. No dotted overrides or owner config writes.
+The adapter requires Pons's thread-scoped startup `ready` event and checks
+all pages of `mcpServerStatus/list`. Any other server startup or running/
+unknown server status closes the child and fails before input. Effective
+sandbox/approval settings are checked too: read-only, network disabled,
+`approvalPolicy: never`. Fork is not offered; any future fork must use the
+same fresh config and verification path. This is enumerate-and-disable with
+a post-start check, not a guarantee that an unwanted process never starts.
+
+Pons saves the returned native thread id before sending any turn input.
+Queued messages wait until completion; each subsequent turn cold-resumes the
+saved thread and verifies it is idle. `chat.json` records connection generation,
+input correlation id, native turn id, delivery state (`queued`, `sending`,
+`accepted`, `uncertain`, `completed`) and the cumulative usage baseline.
+The sending attempt is durable before the write. Stop asks the owning runner
+to send `turn/interrupt`, then closes the child if it fails to finish. A lost
+runner or transport reports the unfinished turn as interrupted and names the
+messages the person may need to resend; ambiguous input is never replayed.
+A recorded completion is recovered from the private notification journal.
+
+Completed assistant blocks and tool calls/results use the shared transcript,
+with native call ids and `mcp__pons__pons_*` names for attribution. Reasoning
+and unknown notifications do not become assistant text. Token usage is the
+cumulative total difference, with cached input removed from uncached input;
+missing/reset/uncertain counters remain incomplete. Dollar cost stays absent.
+Additive `cost_unknown_turns` counts on status and sessions describe numeric
+cost totals' coverage. Context is approximate latest input usage and the
+reported window (`context_approximate: true`); an absent window is unavailable
+(0), never Claude's fallback.
+Sessions, running turns and cost rows retain `backend: codex`.
+
+This adapter is **not selectable**: orchestrator subscription validation,
+settings and picker remain Claude-only. Step 4 must connect the door-less
+Pons MCP enforcement flag (the explicit TODO in `codex::pons_server`), native
+owner questions, worker lifecycle and usage/capability presentation, plus
+session switching/archive behavior, before exposing selection. No real agent
+runs are used by automated tests: a scripted fake on PATH runs with isolated
+homes and `PONS_TEST_FORBID_REAL_AGENTS=1`. Real-version isolation and sandbox
+checks remain pre-release gates described in the design.
 
 **Cost.** Each finished turn is an agent run: agent `main-chat`, kind `chat`,
 lane `(main chat)` (not a valid lane name, so it never mixes with a real
