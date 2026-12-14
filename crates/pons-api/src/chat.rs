@@ -1574,7 +1574,9 @@ workspace and across projects, decisions, and next steps. Name the repo for ever
 you mention, and pass an explicit repo to any Pons tool. Leave handoff notes on unfinished lanes \
 you created directly; do not settle other orchestrators' lanes. Don't start new work or agents. \
 Watches and pending replies end with this session; mention any watching the person may want to \
-restart. Running repo chats and agents continue. Answer with the session summary only, under \
+restart. Running repo chats and agents continue. Review your open decisions (`pons_decisions`): \
+withdraw any that no longer apply with `pons_decision_withdraw` and a reason; the rest carry over \
+to the next session, so list them under Decisions. Answer with the session summary only, under \
 40 lines; Pons stores it for the next session."
             .to_owned();
     }
@@ -1591,6 +1593,8 @@ Settle the lanes this session owns: {owned}.\n\
 - No changes: remove it (`pons_lane_rm`).\n\
 - Unfinished: leave it and write a `pons_note` handoff on it (what's done, what's next, gotchas).\n\
 Don't start new work or agents; running agents keep going, so mention them.\n\n\
+Review the open decisions (`pons_decisions`): withdraw any that no longer apply with `pons_decision_withdraw` \
+and a reason. The rest carry over to the next session, which owns them; list them under Decisions.\n\n\
 Then answer with the session summary only, in markdown, under these headings: Done, Landed, Still open \
 (lane: state, next step), Decisions, Next action. Keep it under 40 lines; Pons stores it and gives it to the next session."
     )
@@ -4378,6 +4382,11 @@ warning: something on stderr
         let prompt = settle_prompt(Path::new("/repo"), &["a".into(), "b".into()]);
         assert!(prompt.contains("owns: a, b."), "{prompt}");
         assert!(prompt.contains("pons_note"));
+        // Every chat kind with decisions reviews them before it hands off
+        // (L156): the repo chat and General.
+        assert!(prompt.contains("pons_decision_withdraw"), "{prompt}");
+        let general = settle_prompt(&general::dir(), &[]);
+        assert!(general.contains("pons_decision_withdraw"), "{general}");
     }
 
     /// Run a fake finished turn for the queued messages: write `stream` as

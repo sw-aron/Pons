@@ -2513,7 +2513,8 @@ doesn't bloat. **End** (`pons chat end`, `pons_chat_end`, `chat_end`) queues a
 settle turn after anything already queued (it runs alone, resuming the
 session): the chat is told the lanes this session owns and to land what's
 ready (`pons_land test=true` or queue it), remove lanes with no changes, leave
-a `pons_note` handoff on unfinished ones, start nothing new, and answer with a
+a `pons_note` handoff on unfinished ones, withdraw open decisions that no
+longer apply (the rest carry over), start nothing new, and answer with a
 session summary (Done, Landed, Still open, Decisions, Next action; under 40
 lines). When that turn finishes, its answer becomes the summary, the
 transcript and raw logs move to `sessions/<n>/` read-only with `session.json`
@@ -2537,7 +2538,9 @@ with a briefing built from Pons state instead of the old transcript: the last
 ended session's summary, open lanes (owner actor, files changed, conflict,
 behind trunk, issue), the latest handoff notes, running agents, the landing
 queue, open issues (first 15), the last 5 landings and the open
-[decisions](#decisions-l116). It's prepended to the
+[decisions](#decisions-l116), which the new session is told are its own now
+(check each, withdraw the stale ones with a reason, don't ask the rest again).
+It's prepended to the
 first turn's prompt (followed by the person's message) rather than passed with
 `--append-system-prompt`, because the system prompt is given again on every
 `--resume` and the briefing must stay in the session's history as of its
@@ -3585,6 +3588,15 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   labels and reasons are cut to one line (so they can't pose as more of the
   message that quotes them), `recommended` must be one of the labels, and a
   question that's already open is refused.
+- **Across sessions (L156).** Ending, resetting or handing off a session
+  closes no decisions: the person may still want to answer them. They're
+  carried over instead, and the session that inherits them owns them. A
+  fresh session's briefing lists the open ones and tells it to check each
+  against live state, withdraw the stale ones (`pons_decision_withdraw` with
+  a reason) and not ask the rest again. The settle turn (`end`) and a queued
+  exit withdraw stale ones before they report. A `reset` has no turn to do
+  it in, so the next briefing covers it. This holds for repo chats and the
+  general chat alike.
 - **Requests.** `chat_decisions {all?}` → `[Decision]`; `chat_decision_add
   {decisions, by?}` (all or none), `chat_decision_withdraw {ids, reason?,
   by?, via?}` → `[Decision]`; `chat_decision_mark {id, answer, message?, by?,
@@ -7240,3 +7252,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-11 | Decisions in sync across surfaces (decision-sync, owner report): the decisions stay in each chat's `chat.json` only, and the fix is that every reader hears about every change, rather than a second store or a client-side merge. The chat card's long poll wakes on a change to the open decisions as well as on entries, ponsd emits a status event after any chat request that changed them (not only the five decision requests: unsend and a cleared queue reopen), and every read, event and reply carries the chat's `decisions_rev`, so each surface ignores anything older than what it shows. Timing (forgetting a local close once a read agreed, comparing at the start of each wait) was tried first and failed review: an answer unsent before any read saw it closed stayed hidden, an overtaken phone poll brought back a dismissed decision, and a change between two long polls waited 25 s. A per-chat revision written in the same update as the change orders all three without clocks or cursors (a dismissal doesn't move the transcript's `seq`). An answer the owner gives in the general chat to a project's decision was impossible to record (General's mark went to General's own decision with the same id). Now General marks it in the project with evidence from its own transcript, and the project's chat is told by a Pons event in the same update, so the project's agent learns the answer without an agent's message ever counting as the owner's. Unwatched projects take only an option's label this way, since General talks to them otherwise only with the owner's yes. |
 | 2026-12-11 | Connectors (L143): Pons signs in to the CLIs' MCP servers by running each CLI's own commands (`claude mcp login`, `logout`, `list`, `add`, `remove` and the same for `codex mcp`) as child processes, rather than doing OAuth itself and writing their token stores. Claude Code keeps MCP tokens in the same keychain blob as the claude.ai login, in an undocumented format, so writing it could sign the owner out; driving the CLIs leaves every token where the CLI reads it and Pons never sees one. Sign-in runs in `ponsd` (it outlives the app and is never inside a run), only on a person's click (the Connectors page, or the card an agent's `pons_connector_signin` raises; agents never start it), and the child's output is reduced to fixed words and dropped, since it carries the authorization URL and codes. |
 | 2026-12-11 | Connectors terminal sign-in (L143, #253 release blocker): Claude Code 2.1.341 requires a terminal even for its browser callback flow. `ponsd` now creates a private controlling PTY through `pons-platform`, keeps stdin open without answering prompts, drains and drops output, and kills the entire process group on every outcome. Codex 0.159 login was verified with pipes in the release check and keeps them. Startup errors no longer blame a browser decline. Codex Add can start OAuth on its own; no skip-login option is advertised, so the Add form and MCP tool explain that behavior and the existing 30-second limit. |
+| 2026-12-14 | Decisions across sessions (L156, owner report: stale cards piled up after handoffs): open decisions carry over to the next session, which owns them, rather than being withdrawn when a session ends, because the spec keeps them past sessions and the person may still want to answer. The fix is in what the chats are told: the briefing says the open ones are the new session's and to withdraw the stale ones with a reason, and the settle turn, queued exits and both system prompts (repo chat and General) ask for the same review before a session hands off. `reset` stays a hard stop with no turn, so the next briefing does the review. |

@@ -104,6 +104,9 @@ message has scrolled away. Still ask in your reply as usual.
   they answer in the chat instead ("A for the first, no to the second"), mark
   each one with `pons_decision_mark`, only with what they said.
 - Withdraw ones that no longer apply with `pons_decision_withdraw`.
+- Open decisions outlive the session. A fresh session's briefing lists the
+  ones still open: they're yours now. Withdraw the stale ones with a reason,
+  and don't ask the rest again. Before a session ends, do the same.
 - Use `AskUserQuestion` only when you can't go on without the answer.
 - An answer is an ordinary message: it doesn't approve protected paths,
   secrets or anything Pons asks them to allow.
