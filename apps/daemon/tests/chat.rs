@@ -336,6 +336,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
         .call(
             &root,
             Request::ChatSend {
+                subscription: None,
                 text: "SLOW please".into(),
                 from: None,
                 model: None,
@@ -416,6 +417,7 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
         .call(
             &root,
             Request::ChatSend {
+                subscription: None,
                 text: "after the restart".into(),
                 from: None,
                 model: None,

@@ -301,10 +301,7 @@ fn pons_tools_work_through_it() {
     let world = World::new();
     // The run is the client itself: its input and output are the wrapper's.
     let mut run = world.hold();
-    run.args([PONS, "mcp", "--door"])
-        .arg(world.door())
-        // The door wins even over an invalid enforcement identity.
-        .args(["--enforce", "unknown-session"]);
+    run.args([PONS, "mcp", "--door"]).arg(world.door());
     let mut mcp = Mcp::start(run);
     let tools = mcp.request("tools/list", json!({}));
     let has = |name: &str| {
@@ -990,4 +987,16 @@ fn doorless_owner_questions_ask_once_even_in_full_and_waits_fail_closed() {
         drop(daemon);
         assert!(call.join().unwrap().is_err());
     });
+}
+
+#[test]
+fn enforce_and_door_are_mutually_exclusive() {
+    let world = World::new();
+    let out = world
+        .command(&["mcp", "--enforce", "fake-policy-session"])
+        .env("PONS_DOOR", world.door())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--enforce cannot be combined with PONS_DOOR"));
 }

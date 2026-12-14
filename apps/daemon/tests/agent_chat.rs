@@ -197,6 +197,7 @@ async fn lane_agent_follow_ups_through_ponsd() {
         .call(
             &root,
             Request::ChatSend {
+                subscription: None,
                 text: "hello".into(),
                 from: None,
                 model: None,

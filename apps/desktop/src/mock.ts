@@ -962,7 +962,7 @@ export async function mock(command: string, args: Record<string, unknown>): Prom
       return mockAgentSetup();
     case "agent_config_save": {
       const next = args.settings as AgentSettings;
-      if (next.orchestrator.subscription !== "claude") throw "orchestrator.subscription: the main chat runs Claude Code, so it must be \"claude\"";
+
       for (const [name, sub] of Object.entries(next.subscriptions)) {
         if (sub.default_model && sub.models.length && !sub.models.includes(sub.default_model))
           throw `subscriptions.${name}.default_model: unknown model "${sub.default_model}" for ${name}`;
@@ -1382,7 +1382,7 @@ let mockAgentSettings: AgentSettings = {
   orchestrator: { subscription: "claude", model: "claude-opus-5-5", effort: "medium" },
   subscriptions: {
     claude: { enabled: true, roles: ["orchestrator", "coordinator", "worker"], models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], default_model: null, default_effort: null, max_concurrent: 0 },
-    codex: { enabled: true, roles: ["coordinator", "worker"], models: ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"], default_model: null, default_effort: null, max_concurrent: 0 },
+    codex: { enabled: true, roles: ["orchestrator", "coordinator", "worker"], models: ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"], default_model: null, default_effort: null, max_concurrent: 0 },
   },
   presets: {},
 };

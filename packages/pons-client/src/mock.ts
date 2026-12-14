@@ -465,6 +465,12 @@ export function createMockClient(): PonsClient {
       }
       return { ...a.run };
     },
+    async chatAgentOptions() {
+      return { settings: { orchestrator: { subscription: "claude" }, subscriptions: {
+        claude: { enabled: true, roles: ["orchestrator"], models: ["opus", "sonnet", "haiku"] },
+        codex: { enabled: true, roles: ["orchestrator"], models: ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] },
+      } }, status: [{ name: "claude", installed: true, detected_models: [] }, { name: "codex", installed: true, detected_models: [] }], efforts: ["low", "medium", "high", "xhigh", "max"] };
+    },
     async agentStart(path, name, task, agentName, model = null) {
       await delay(300);
       const agent: AgentName = agentName ?? "claude";

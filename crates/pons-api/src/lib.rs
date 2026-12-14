@@ -506,6 +506,8 @@ pub enum Request {
     /// behind a running one (see `chat`). Never handled by the repo's owner
     /// thread: `ponsd` runs chat turns itself, else a `pons chat worker`.
     ChatSend {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription: Option<String>,
         text: String,
         /// Who sends it, `kind:name`; defaults to the local user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1177,6 +1179,7 @@ pub fn execute_chat(
     }
     match request {
         Request::ChatSend {
+            subscription,
             text,
             from,
             model,
@@ -1187,6 +1190,7 @@ pub fn execute_chat(
             let sent = chat::send(
                 root,
                 &ChatSendOptions {
+                    subscription,
                     text,
                     from,
                     model,
@@ -1674,6 +1678,8 @@ impl Request {
         match self {
             r if !r.is_write() => Action::Read,
             Request::Approve { .. } => Action::Approve,
+            Request::ChatSend { subscription, model, effort, .. }
+                if subscription.is_some() || model.is_some() || effort.is_some() => Action::Settings,
             Request::Init { .. }
             | Request::Authority { .. }
             | Request::AddRemote { .. }

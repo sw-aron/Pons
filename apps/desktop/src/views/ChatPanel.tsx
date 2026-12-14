@@ -108,7 +108,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   const defaults = useMemo(() => {
     const s = agentOptions?.settings;
     if (!s) return { model: null, effort: null };
-    if (kind === "main") return { model: s.orchestrator.model ?? null, effort: s.orchestrator.effort ?? null };
+    if (kind === "main" && !(isGeneral(repo) && s.orchestrator.subscription !== "claude")) return { model: s.orchestrator.model ?? null, effort: s.orchestrator.effort ?? null };
     const claude = s.subscriptions.claude;
     return { model: claude?.default_model ?? null, effort: claude?.default_effort ?? null };
   }, [agentOptions, kind]);

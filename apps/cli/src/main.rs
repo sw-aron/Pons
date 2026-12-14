@@ -1792,9 +1792,14 @@ enum ChatCommand {
         /// Follow the transcript until the turn answering this message ends.
         #[arg(long)]
         wait: bool,
-        /// Claude model for this and later turns (e.g. `sonnet`, `haiku`).
+        /// Provider model for this and later turns (e.g. `sonnet`, `gpt-6-sol`).
         #[arg(long)]
         model: Option<String>,
+        /// Provider: claude (default) or codex (repo chats). Switches settle first.
+        /// Codex release 1: Ask only, no native writes or network, no steering,
+        /// no images. General stays on Claude.
+        #[arg(long)]
+        subscription: Option<String>,
         /// Effort for this and later turns: low, medium, high, xhigh or max
         /// (an empty value goes back to the agent settings' default).
         #[arg(long)]
@@ -8238,9 +8243,18 @@ fn parse_on_off(value: &str) -> Result<bool, String> {
     }
 }
 
+fn chat_cost(cost: f64, unknown: u64) -> String {
+    match (cost > 0.0, unknown > 0) {
+        (false, true) => "unknown".into(),
+        (true, true) => format!("est. ${cost:.2} + unknown"),
+        (_, false) => format!("est. ${cost:.2} at API prices; not billed on a subscription"),
+    }
+}
+
 async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<()> {
     match command {
         ChatCommand::Send {
+            subscription,
             message,
             wait,
             model,
@@ -8252,6 +8266,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             let sent: pons_api::ChatSent = call(
                 cwd,
                 Request::ChatSend {
+                    subscription,
                     text: message,
                     from: Some(from),
                     model,
@@ -8349,17 +8364,17 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     None => "idle".to_owned(),
                 };
                 format!(
-                    "{state}{}, {} queued\n  session: {} ({})\n  context: {}\n  model:   {}\n  mode:    {}\n  turns:   {} ({} tokens, est. ${:.2} at API prices; not billed on a subscription)",
+                    "{state}{}, {} queued\n  session: {} ({})\n  context: {}\n  model:   {}\n  mode:    {}\n  turns:   {} ({} tokens, cost: {})",
                     if status.ending { ", ending the session" } else { "" },
                     status.queued,
                     status.session,
                     status.session_id.as_deref().unwrap_or("not started"),
                     context_line(&status),
-                    status.model.as_deref().unwrap_or("(Claude Code's default)"),
+                    status.model.as_deref().unwrap_or(if status.backend == pons_api::chat::ChatBackend::Codex { "Codex · tokens only" } else { "(Claude Code's default)" }),
                     pons_api::chat::approval_mode_label(status.approval_mode),
                     status.turns,
                     pons_core::runs::human_count(status.total_tokens),
-                    status.cost_usd,
+                    chat_cost(status.cost_usd, status.cost_unknown_turns.max(u64::from(status.backend == pons_api::chat::ChatBackend::Codex))),
                 ) + &background_lines(&status)
             })
         }
@@ -8536,11 +8551,16 @@ risky commands always ({}).",
                             (false, None) => "archived".to_owned(),
                         };
                         let mut line = format!(
-                            "{:>4}  {:<16} {:>3} turn(s)  est. ${:.2}  started {}",
+                            "{:>4}  {:<16} {:>3} turn(s)  cost: {}  started {}",
                             s.id,
                             how,
                             s.turns,
-                            s.cost_usd,
+                            chat_cost(
+                                s.cost_usd,
+                                s.cost_unknown_turns.max(u64::from(
+                                    s.backend == pons_api::chat::ChatBackend::Codex
+                                ))
+                            ),
                             ago(s.started_at / 1000)
                         );
                         if !s.lanes.is_empty() {
@@ -8560,11 +8580,15 @@ risky commands always ({}).",
             out.print(&view, || {
                 let s = &view.session;
                 let mut text = format!(
-                    "Session {}{} ({} turn(s), est. ${:.2} at API prices)\n",
+                    "Session {}{} ({} turn(s), cost: {})\n",
                     s.id,
                     if s.current { " (current)" } else { "" },
                     s.turns,
-                    s.cost_usd
+                    chat_cost(
+                        s.cost_usd,
+                        s.cost_unknown_turns
+                            .max(u64::from(s.backend == pons_api::chat::ChatBackend::Codex))
+                    )
                 );
                 if !s.lanes.is_empty() {
                     text.push_str(&format!("lanes: {}\n", s.lanes.join(", ")));
@@ -9731,6 +9755,32 @@ fn render_lane_clean(report: &pons_api::LaneCleanReport) -> String {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn codex_chat_selection_and_unknown_cost() {
+        let parsed = Cli::try_parse_from([
+            "pons",
+            "chat",
+            "send",
+            "hello",
+            "--subscription",
+            "codex",
+            "--model",
+            "gpt-6-sol",
+            "--effort",
+            "xhigh",
+        ]);
+        assert!(parsed.is_ok());
+        assert_eq!(chat_cost(0.0, 1), "unknown");
+        assert_eq!(chat_cost(1.25, 2), "est. $1.25 + unknown");
+        let request: Request = serde_json::from_value(serde_json::json!({"method":"chat_send", "params":{"text":"hello", "subscription":"codex"}})).unwrap();
+        assert_eq!(request.action(), pons_core::permissions::Action::Settings);
+        let request: Request = serde_json::from_value(
+            serde_json::json!({"method":"chat_send", "params":{"text":"hello"}}),
+        )
+        .unwrap();
+        assert_eq!(request.action(), pons_core::permissions::Action::AgentStart);
+    }
 
     /// A tool nobody classified would have no rule for chats and agents.
     #[test]

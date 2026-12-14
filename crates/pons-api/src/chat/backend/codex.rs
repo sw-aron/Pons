@@ -1,5 +1,4 @@
-//! Hidden Codex transport (L155 step 3). Selection, question cards and worker
-//! product wiring are step 4. The runner owns stdio; it never replays uncertain
+//! Codex repo-chat transport. The runner owns stdio; it never replays uncertain
 //! input, falls back to exec, or reconnects to a shared Codex daemon.
 mod client;
 mod parser;
@@ -21,6 +20,13 @@ use parser::Totals;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Durable {
     pub generation: u64,
+    #[serde(default)]
+    pub child_pid: Option<u32>,
+    #[serde(default)]
+    pub child_token: Option<String>,
+    /// Pons session binding, created before Codex returns its native thread id.
+    #[serde(default)]
+    pub policy_session: Option<String>,
     pub native_turn: Option<String>,
     pub input_id: Option<String>,
     pub delivery: Delivery,
@@ -76,18 +82,102 @@ fn developer_prompt(root: &Path) -> String {
             "fix them in the lane and land again",
             "ask the lane agent to fix them and land again",
         );
-    prompt.push_str("\n\nCodex capabilities: delegate even small edits to lane agents. Use Pons decision tools for owner questions until native question cards are connected. Never use native subagents. Messages received mid-turn wait for your next turn.\n");
+    prompt = prompt.replace("There is no shell:", "For workflow operations,")
+        .replace("(Read, Grep, Glob)", "(read files and search)")
+        .replace("Never tell them to use Claude Code's\nTerminal panel or its `!` prefix: they're in Pons, not Claude Code.", "Direct the owner to Pons's command composer.");
+    prompt = prompt
+        .replace("I'll do it myself", "one lane agent")
+        .replace(
+            "fix the `<<<<<<<` markers in the lane",
+            "ask the lane agent to resolve the conflict",
+        )
+        .replace(
+            "Or hand it to one agent with `pons_agent_start` if you'd rather not.",
+            "Always delegate implementation to a lane agent with `pons_agent_start`.",
+        );
+    prompt.push_str("\n\nCodex capabilities: delegate even small edits to lane agents. Use Pons decision tools for durable decisions and question cards for short owner questions. Never use native subagents. Messages received mid-turn wait for your next turn.\n");
     prompt
 }
 
-fn pons_server(root: &Path, model: Option<&str>) -> Value {
-    let mut server = chat::mcp_config(root, model)["mcpServers"]["pons"].clone();
-    server.as_object_mut().unwrap().remove("type");
-    server["enabled"] = true.into();
-    // TODO(mcp-doorless-policy, L155 step 4): add the landed enforcement flag
-    // here (not an invented env name). The picker/validation MUST remain
-    // Claude-only until every Pons MCP call enforces the chat's full policy.
-    server
+fn pons_server(root: &Path, model: Option<&str>, session: &str) -> Value {
+    // Codex inherits a small default OS environment for stdio MCP children.
+    // No PONS transport variable is inherited: build this identity explicitly.
+    let mut env = serde_json::Map::new();
+    for (key, value) in chat::chat_identity(root, model) {
+        env.insert(key.into(), value.into());
+    }
+    if let Ok(home) = std::env::var("PONS_HOME") {
+        env.insert("PONS_HOME".into(), home.into());
+    }
+    let home = pons_platform::home_dir().unwrap_or_default();
+    env.insert(
+        "PONS_SOCKET".into(),
+        pons_platform::local::default_address(&home.join(".pons"))
+            .to_string_lossy()
+            .into_owned()
+            .into(),
+    );
+    env.insert("PONS_DAEMON".into(), "require".into());
+    serde_json::json!({"command":chat::pons_bin(), "args":["mcp", "--enforce", session], "enabled":true, "env":env, "env_vars":[]})
+}
+
+/// Called under the runner lock, before any cold resume. EOF normally stops
+/// the old server; a killed runner may have left it alive. Never start a new
+/// connection while the persisted generation's process can still be running.
+pub(crate) fn reap_orphan(root: &Path) -> Result<(), String> {
+    let state = chat::read_state(&chat::chat_dir(root), root);
+    let Some(durable) = state.codex else {
+        return Ok(());
+    };
+    ensure_child_gone(&durable)?;
+    let pid = durable.child_pid;
+    chat::update(root, |chat| {
+        if let Some(current) = &mut chat.state.codex
+            && current.generation == durable.generation
+            && current.child_pid == pid
+        {
+            current.child_pid = None;
+            current.child_token = None;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Also used while archiving, before the persisted child identity is discarded.
+pub(crate) fn ensure_child_gone(durable: &Durable) -> Result<(), String> {
+    let Some(pid) = durable.child_pid.filter(|p| *p > 0) else {
+        return Ok(());
+    };
+    let same_child = || -> Result<bool, String> {
+        if !pons_platform::process::pid_alive(pid) {
+            return Ok(false);
+        }
+        let saved = durable
+            .child_token
+            .as_ref()
+            .ok_or("Cannot identify the previous Codex child; refusing resume")?;
+        let current = pons_platform::process::birth_token(pid)
+            .ok_or("Cannot inspect the previous Codex child; refusing resume")?;
+        Ok(*saved == current)
+    };
+    let wait = |duration| -> Result<bool, String> {
+        let until = Instant::now() + duration;
+        while same_child()? && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(!same_child()?)
+    };
+    if !wait(Duration::from_millis(500))? && same_child()? {
+        pons_platform::process::kill(pid).map_err(|e| format!("Stopping orphaned Codex: {e}"))?;
+        if !wait(Duration::from_secs(3))? {
+            return Err(format!(
+                "Codex connection {} (pid {pid}) is still running; refusing resume",
+                durable.generation
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn git_root(root: &Path) -> Result<std::path::PathBuf, String> {
@@ -108,6 +198,7 @@ fn git_root(root: &Path) -> Result<std::path::PathBuf, String> {
 /// config and checks isolation before input. No live steering or fallback.
 pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
     let dir = chat::chat_dir(root);
+    reap_orphan(root)?;
     if let Some(turn) = chat::read_state(&dir, root).running {
         let durable = chat::read_state(&dir, root).codex.unwrap_or_default();
         let mut parser = Parser::new(
@@ -119,6 +210,9 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
         complete(root, &turn, &parser, None, emit)?;
     }
     loop {
+        if chat::read_state(&dir, root).backend != ChatBackend::Codex {
+            return Ok(());
+        }
         let briefing = chat::next_turn_briefing(root);
         let Some(mut turn) = chat::start_turn(root, briefing, emit)? else {
             return Ok(());
@@ -183,6 +277,14 @@ fn execute(
     }
     let prompt = std::fs::read_to_string(chat::turn_file(&dir, turn.turn, "prompt"))
         .map_err(|e| e.to_string())?;
+    reap_orphan(root)?;
+    let (binding, _) = chat::update(root, |chat| {
+        let durable = chat.state.codex.get_or_insert_with(Durable::default);
+        Ok(durable
+            .policy_session
+            .get_or_insert_with(chat::new_session_id)
+            .clone())
+    })?;
     let mut client = Client::spawn(root, &chat::turn_file(&dir, turn.turn, "stderr"))?;
     let result = client.open_thread(
         root,
@@ -190,7 +292,7 @@ fn execute(
         turn.resumed.then_some(turn.session_id.as_str()),
         &developer_prompt(root),
         turn.model.as_deref(),
-        pons_server(root, turn.model.as_deref()),
+        pons_server(root, turn.model.as_deref(), &binding),
     )?;
     let id = result["thread"]["id"]
         .as_str()
@@ -216,7 +318,6 @@ fn execute(
             },
         );
         let durable = chat.state.codex.get_or_insert_with(Durable::default);
-        durable.generation += 1;
         durable.native_turn = None;
         durable.input_id = None;
         durable.delivery = Delivery::Queued;

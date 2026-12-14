@@ -503,6 +503,9 @@ export interface SecretFillInput {
 
 export interface ChatStatus {
   progress?: Progress[];
+  backend?: "claude" | "codex";
+  cost_unknown_turns?: number;
+  session_cost_unknown_turns?: number;
   /** The repo root, or the general chat's workspace on the host. */
   repo: string;
   /** Secrets the chat (or the lane's agent) asked for (L120): open, saved and the latest closed. */
@@ -524,6 +527,7 @@ export interface ChatStatus {
   queue: ChatQueued[];
   session_id: string | null;
   model: string | null;
+  effort?: string | null;
   turns: number;
   cost_usd: number;
   total_tokens: number;
@@ -743,9 +747,9 @@ export interface DecisionSent extends ChatSent {
 }
 /** An ended main-chat session (#69). */
 export interface ChatSession {
+  backend?: "claude" | "codex";
+  cost_unknown_turns?: number;
   id: number;
-  /** The chat backend (#268); missing from older servers means Claude Code. */
-  backend?: "claude";
   /** The backend's native session id. */
   session_id: string | null;
   started_at: number;
@@ -983,3 +987,14 @@ export interface StorageSummary {
   /** This project's removed lanes' private notes. */
   archive?: StorageSize;
 }
+
+/** Agent inventory used by the repo chat's model picker. */
+export interface ChatAgentOptions {
+  settings: {
+    orchestrator: { subscription: string; model?: string | null; effort?: string | null };
+    subscriptions: Record<string, { enabled: boolean; roles: string[]; models: string[]; default_model?: string | null }>;
+  };
+  status: { name: string; installed: boolean; detected_models: string[] }[];
+  efforts: string[];
+}
+export interface ChatChoice { subscription?: string; model?: string; effort?: string }

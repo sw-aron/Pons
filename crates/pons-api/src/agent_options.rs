@@ -294,12 +294,22 @@ pub(crate) fn resolve_agent_with(
     settings::resolve(&s, request, &load)
 }
 
-/// The main chat's model and effort (`None`: Claude Code's default).
-pub fn orchestrator_default(root: &Path) -> (Option<String>, Option<String>) {
-    match settings::load(Some(root)) {
-        Ok(s) => (s.orchestrator.model, s.orchestrator.effort),
-        Err(_) => (None, None),
+/// The configured subscription, model and effort. General always uses Claude.
+pub fn orchestrator_default(root: &Path) -> (String, Option<String>, Option<String>) {
+    let s = settings::load(Some(root)).unwrap_or_default();
+    if crate::chat::general::is_general(root) && s.orchestrator.subscription != "claude" {
+        let sub = s.subscriptions.get("claude");
+        return (
+            "claude".into(),
+            sub.and_then(|s| s.default_model.clone()),
+            sub.and_then(|s| s.default_effort.clone()),
+        );
     }
+    (
+        s.orchestrator.subscription,
+        s.orchestrator.model,
+        s.orchestrator.effort,
+    )
 }
 
 /// Settings, availability and load: `pons agent config show`, the

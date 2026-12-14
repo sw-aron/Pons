@@ -327,7 +327,7 @@ function QuestionCard({
       <Text style={[s.cardTitle, { color: t.text }]}>{approvalTitle(approval)}</Text>
       {questions.map((q, i) => {
         const pick = picks[i] ?? emptyPick();
-        const answered = done?.[q.question];
+        const answered = done?.[q.id ?? q.question];
         return (
           <View key={i} style={s.question}>
             {!!q.header && <Text style={[s.qHeader, { color: t.text3 }]}>{q.header.toUpperCase()}{q.multiSelect ? " · pick any" : ""}</Text>}
@@ -354,6 +354,7 @@ function QuestionCard({
                   );
                 })}
                 <TextInput
+                  secureTextEntry={q.isSecret}
                   value={pick.other}
                   onChangeText={(v) => setPick(i, typeOther(q, pick, v))}
                   placeholder="Other…"
@@ -364,7 +365,7 @@ function QuestionCard({
               </>
             ) : (
               <Text selectable style={[s.meta, { color: t.text2 }]}>
-                {answered ? `→ ${answered}` : q.options.map((o) => o.label).join(" · ")}
+                {answered ? `→ ${q.isSecret ? "••••••" : answered}` : q.options.map((o) => o.label).join(" · ")}
               </Text>
             )}
           </View>

@@ -1,5 +1,7 @@
 import type {
   ApprovalMode,
+  ChatAgentOptions,
+  ChatChoice,
   AgentChatLog,
   GithubAppStatus,
   AgentLog,
@@ -108,7 +110,8 @@ export interface PonsClient {
    * Send a message. Attachments' `[Image #n]` / `[File #n: name]` tokens in
    * the text refer to them by position (#156, see `attachmentRefs`).
    */
-  chatSend(repo: string, text: string, attachments?: AttachmentInput[]): Promise<ChatSent>;
+  chatAgentOptions(repo: string): Promise<ChatAgentOptions>;
+  chatSend(repo: string, text: string, attachments?: AttachmentInput[], choice?: ChatChoice): Promise<ChatSent>;
   /**
    * Take back a queued message (#183) that no turn has yet, including one
    * sent mid-turn that waits for the turn's next step (L103). The host

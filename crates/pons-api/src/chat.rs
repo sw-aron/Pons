@@ -58,6 +58,7 @@ pub use attachments::{AttachmentInput, ChatAttachment};
 pub use pons_core::agent_settings::ApprovalMode;
 
 pub mod backend;
+mod selection;
 pub use backend::ChatBackend;
 use backend::{EventParser, TurnOutcome};
 // Lane-agent Claude transcripts share the same parser.
@@ -196,6 +197,11 @@ pub struct ChatState {
     pub progress_steps: std::collections::BTreeMap<String, progress::LaneStep>,
     #[serde(default)]
     pub progress_awaited: std::collections::BTreeMap<String, progress::Awaited>,
+    /// Explicit owner choice; otherwise follow orchestrator settings.
+    #[serde(default)]
+    pub subscription: Option<String>,
+    #[serde(default)]
+    pub pending_selection: Option<selection::Selection>,
     /// Native chat backend; old records are Claude Code.
     #[serde(default)]
     pub backend: ChatBackend,
@@ -547,6 +553,8 @@ pub struct ChatStatus {
     /// Local progress facts for running and delegated work (L159).
     #[serde(default)]
     pub progress: Vec<progress::Progress>,
+    #[serde(default)]
+    pub backend: ChatBackend,
     pub repo: String,
     pub running: bool,
     /// The running turn's number.
@@ -763,6 +771,9 @@ pub struct ChatOpened {
 /// What to send.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatSendOptions {
+    /// Owner's provider selection for repo main chats; switches settle first.
+    #[serde(default)]
+    pub subscription: Option<String>,
     pub text: String,
     /// Who sends it, `kind:name`; defaults to the local user.
     pub from: Option<String>,
@@ -987,6 +998,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         || !foreground_tasks.is_empty();
     ChatStatus {
         progress,
+        backend: state.backend,
         repo: state.repo.clone(),
         running: state.running.is_some(),
         turn: state.running.as_ref().map(|r| r.turn),
@@ -1039,6 +1051,9 @@ pub fn default_approval_mode() -> ApprovalMode {
 }
 
 fn effective_approval_mode(state: &ChatState) -> ApprovalMode {
+    if state.backend == ChatBackend::Codex {
+        return ApprovalMode::Ask;
+    }
     state.approval_mode.unwrap_or_else(default_approval_mode)
 }
 
@@ -1067,6 +1082,10 @@ pub fn set_approval_mode(
         ));
     }
     let (status, _) = update(root, |chat| {
+        if chat.state.backend == ChatBackend::Codex && mode.is_some_and(|m| m != ApprovalMode::Ask)
+        {
+            return Err("Codex main chat supports Ask only in release 1".into());
+        }
         let before = effective_approval_mode(&chat.state);
         chat.state.approval_mode = mode;
         let after = effective_approval_mode(&chat.state);
@@ -1151,7 +1170,6 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
     if options.event.is_some() && !options.attachments.is_empty() {
         return Err("Pons events can't have attachments".into());
     }
-    let effort = check_effort(options.effort.as_deref())?;
     let loaded = attachments::load(&options.attachments)?;
     let from = options
         .from
@@ -1160,10 +1178,8 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
     // Before anything is queued.
     let grant = general::check_message(root, &from, options)?;
     let ((id, queued), _) = update(root, |chat| {
+        selection::select(chat, root, options, &from, &loaded)?;
         let sent = send_in(chat, options, &from, loaded)?;
-        if let Some(effort) = &effort {
-            chat.state.effort = Some(effort.clone()).filter(|e| !e.is_empty());
-        }
         Ok(sent)
     })
     .inspect_err(|_| general::give_back(grant))?;
@@ -1230,9 +1246,6 @@ fn send_in(
         context,
         next_step,
     });
-    if let Some(model) = &options.model {
-        chat.state.model = Some(model.clone()).filter(|m| !m.is_empty());
-    }
     Ok((id, queued))
 }
 
@@ -1462,6 +1475,9 @@ fn stop_with(
             } else {
                 crate::stopping::stop("the chat's turn", turn.pid, &exit, end)?;
             }
+        }
+        if clear_queue && chat.state.pending_selection.take().is_some() {
+            chat.state.ending = None;
         }
         if clear_queue && !chat.state.queue.is_empty() {
             let n = chat.state.queue.len();
@@ -1696,6 +1712,10 @@ pub fn end(root: &Path) -> Result<ChatEnded, String> {
             context: None,
             next_step: false,
         });
+        if chat.state.pending_selection.is_some() {
+            let settle = chat.state.queue.pop().unwrap();
+            chat.state.queue.insert(0, settle);
+        }
         chat.state.ending = Some(id);
         Ok((Some(id), None))
     })?;
@@ -1756,6 +1776,9 @@ fn archive_session(
     summary: Option<String>,
 ) -> Result<ChatSession, String> {
     // First: if it can't be stopped, the session goes on.
+    if let Some(durable) = &chat.state.codex {
+        backend::codex::ensure_child_gone(durable)?;
+    }
     let discarded = live::discard(&chat.dir, &mut chat.state)?;
     chat.flush()?;
     let mut session = current_session(&chat.state);
@@ -1808,6 +1831,9 @@ fn archive_session(
     state.context_tokens = 0;
     state.context_limit = None;
     state.codex = None;
+    if let Some(selection) = state.pending_selection.take() {
+        selection.apply(state);
+    }
     state.context_noticed = false;
     // Replies belong to this session even when it has no watches (L112).
     state.awaiting.clear();
@@ -2008,6 +2034,9 @@ pub fn needs_runner(root: &Path) -> bool {
         return false;
     }
     let state = read_state(&dir, root);
+    if state.pending_selection.is_some() && state.ending.is_none() && state.running.is_none() {
+        return false;
+    }
     if state.queue.is_empty() && state.running.is_none() && state.live.is_none() {
         return false;
     }
@@ -2045,6 +2074,9 @@ pub fn drain(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
             }
             if !live::enabled(&read_state(&dir, root)) {
                 loop {
+                    if read_state(&dir, root).backend != ChatBackend::Claude {
+                        break;
+                    }
                     let briefing = next_turn_briefing(root);
                     let Some(turn) = start_turn(root, briefing, emit)? else {
                         break;
@@ -2057,7 +2089,11 @@ pub fn drain(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
         // Something queued while the lock was being released goes round again
         // (the sender's own attempt to start a runner saw the lock held).
         let state = read_state(&dir, root);
-        if state.queue.is_empty() && state.running.is_none() && state.live.is_none() {
+        if (state.queue.is_empty() && state.running.is_none() && state.live.is_none())
+            || (state.pending_selection.is_some()
+                && state.ending.is_none()
+                && state.running.is_none())
+        {
             return Ok(());
         }
     }
@@ -2196,7 +2232,10 @@ fn start_turn(
     emit: &dyn Fn(Value),
 ) -> Result<Option<RunningTurn>, String> {
     let (turn, entries) = update(root, |chat| {
-        if chat.state.running.is_some() || chat.state.queue.is_empty() {
+        if chat.state.running.is_some()
+            || chat.state.queue.is_empty()
+            || (chat.state.pending_selection.is_some() && chat.state.ending.is_none())
+        {
             return Ok(None);
         }
         let messages = take_turn_messages(&mut chat.state.queue);
@@ -2224,7 +2263,15 @@ fn start_turn(
                 "{briefing}\n\n---\n\nThe person's message (this is the first turn of a fresh session):\n\n{prompt}"
             );
         }
-        let model = chat.state.model.clone();
+        let mut model = chat.state.model.clone();
+        let mut effort = chat.state.effort.clone();
+        if chat.state.backend == ChatBackend::Codex {
+            let (provider, default_model, default_effort) = crate::orchestrator_default(root);
+            if provider == "codex" {
+                model = model.or(default_model);
+                effort = effort.or(default_effort);
+            }
+        }
         let mut turn = RunningTurn {
             backend: chat.state.backend,
             turn: n,
@@ -2234,7 +2281,7 @@ fn start_turn(
             session_id: session_id.clone(),
             resumed,
             model: model.clone(),
-            effort: chat.state.effort.clone(),
+            effort,
             stop_requested: false,
             spawn_error: None,
             task: agents::clip(&prompt, 120),

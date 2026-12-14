@@ -171,9 +171,12 @@ pub struct DaemonInstallArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatSendArgs {
+    /// Owner-only provider choice: claude or codex; settles the old session.
+    /// Codex release 1: Ask only, no native writes or network, no steering, no images. General stays on Claude.
+    pub subscription: Option<String>,
     /// The message for the repo's main chat.
     pub message: String,
-    /// Claude model for this and later turns (e.g. "sonnet").
+    /// Provider model for this and later turns (e.g. "sonnet" or "gpt-6-sol").
     pub model: Option<String>,
     /// Effort for this and later turns: low, medium, high, xhigh or max ("" goes back to the default).
     pub effort: Option<String>,
@@ -4024,6 +4027,7 @@ repo through Pons); every pons_chat_* tool takes it."
         self.run(
             args.repo,
             Request::ChatSend {
+                subscription: args.subscription,
                 text: args.message,
                 from,
                 model: args.model,
@@ -4057,7 +4061,7 @@ repo through Pons); every pons_chat_* tool takes it."
 
     #[tool(
         description = "Open the main chat: creates its current session if there isn't one (created=true) and returns the \
-session's last `limit` entries (default 200) and status. Doesn't start the agent or cost anything: Claude Code runs when the \
+session's last `limit` entries (default 200) and status. Doesn't start the agent or cost anything: the selected provider runs when the \
 first message is sent with pons_chat_send (status.agent_started says whether it has run this session). repo=\"@general\" \
 opens the general chat (status.general is true)."
     )]
@@ -6252,6 +6256,9 @@ pub fn tool_names() -> Vec<String> {
 }
 
 pub async fn serve(cwd: PathBuf, enforce: Option<String>) -> Result<()> {
+    if enforce.is_some() && std::env::var_os("PONS_DOOR").is_some() {
+        anyhow::bail!("--enforce cannot be combined with PONS_DOOR");
+    }
     let mut server = PonsMcp::new(cwd.clone());
     server.enforcement =
         enforce.map(|session| pons_api::chat::tool_policy::Enforcement::from_env(&cwd, session));

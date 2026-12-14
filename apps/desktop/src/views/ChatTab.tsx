@@ -1,3 +1,4 @@
+import { chatCost } from "../chatProviders";
 // The repo's main chat (M8, #66): a Claude Code conversation that works only
 // through Pons. Opening it runs `chat_open`, which makes the session if
 // there's none (the agent only starts with the first message, #128) and
@@ -222,6 +223,7 @@ function ChatHeader({ status, label, onReset, connections }: {
   connections?: ReactNode;
 }) {
   const parts: string[] = [];
+  if (status?.backend === "codex") parts.push("Codex · tokens only");
   if (status?.model) parts.push(status.model);
   if (status?.turns) parts.push(`${status.turns} turn${status.turns === 1 ? "" : "s"}`);
   if (status?.context_tokens && status.context_limit)
@@ -232,7 +234,7 @@ function ChatHeader({ status, label, onReset, connections }: {
       <div className="chat-column row">
         <span className="grow faint small-text ellipsis" title={status?.session_id ? `Session ${status.session_id}` : undefined}>
           {label}{parts.length ? ` · ${parts.join(" · ")}` : ""}
-          {status && status.cost_usd > 0 && <span title={COST_NOTE}> · ${status.cost_usd.toFixed(2)} est.</span>}
+          {status && (status.backend === "codex" || status.cost_usd > 0 || !!status.cost_unknown_turns) && <span title={COST_NOTE}> · cost {chatCost(status.cost_usd, status.cost_unknown_turns, status.backend === "codex")}</span>}
         </span>
         {connections}
         <button className="btn ghost small" disabled={!status || status.running}

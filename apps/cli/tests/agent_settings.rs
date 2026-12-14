@@ -174,7 +174,7 @@ fn config_round_trip_and_agent_start_flags() {
     );
     assert_eq!(
         s["subscriptions"]["codex"]["roles"],
-        json!(["coordinator", "worker"])
+        json!(["orchestrator", "coordinator", "worker"])
     );
     let status = |name: &str| {
         shown["status"]
@@ -237,14 +237,20 @@ fn config_round_trip_and_agent_start_flags() {
         "red",
     ]);
     assert!(err.contains("unknown key"), "{err}");
-    let err = env.fails(&[
+    env.ok(&[
         "agent",
         "config",
         "set",
         "orchestrator.subscription",
         "codex",
     ]);
-    assert!(err.contains("Claude Code"), "{err}");
+    env.ok(&[
+        "agent",
+        "config",
+        "set",
+        "orchestrator.subscription",
+        "claude",
+    ]);
     let file = std::fs::read_to_string(env.home.join("agents.toml")).unwrap();
     assert!(file.contains("gpt-6-sol"), "{file}");
 
@@ -308,6 +314,13 @@ fn config_round_trip_and_agent_start_flags() {
         "gpt-6-sol",
     ]);
     assert!(err.contains("unknown model"), "{err}");
+    env.ok(&[
+        "agent",
+        "config",
+        "set",
+        "subscriptions.codex.roles",
+        "coordinator,worker",
+    ]);
     let err = env.fails(&[
         "agent",
         "start",
@@ -467,4 +480,83 @@ fn agent_config_over_mcp() {
     assert_eq!(options["settings"]["soft_cap"], 5);
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn progress_and_provider_config_changes_are_refused_in_runs() {
+    let env = Env::new();
+    let before = env.json(&["agent", "config", "show"])["settings"].clone();
+    for (identity, value) in [
+        ("PONS_ACTOR", "agent:main-chat"),
+        ("PONS_CHAT", env.root.to_str().unwrap()),
+        ("PONS_LANE", "worker"),
+    ] {
+        for (key, setting) in [
+            ("progress.refresh_secs", "15"),
+            ("progress.notify", "off"),
+            ("orchestrator.subscription", "codex"),
+        ] {
+            for args in [
+                vec!["agent", "config", "set", key, setting],
+                vec!["agent", "config", "unset", key],
+            ] {
+                let out = env
+                    .command()
+                    .args(&args)
+                    .env(identity, value)
+                    .output()
+                    .unwrap();
+                assert!(!out.status.success(), "{args:?} with {identity}");
+                assert!(String::from_utf8_lossy(&out.stderr).contains("owner"));
+            }
+        }
+    }
+    assert_eq!(env.json(&["agent", "config", "show"])["settings"], before);
+}
+
+#[test]
+fn orchestrator_provider_switch_resets_model_and_effort() {
+    let env = Env::new();
+    for (key, value) in [
+        ("orchestrator.model", "haiku"),
+        ("orchestrator.effort", "max"),
+    ] {
+        env.ok(&["agent", "config", "set", key, value]);
+    }
+    let settings = env.json(&[
+        "agent",
+        "config",
+        "set",
+        "orchestrator.subscription",
+        "codex",
+    ]);
+    assert_eq!(settings["orchestrator"]["subscription"], "codex");
+    assert!(settings["orchestrator"]["model"].is_null());
+    assert!(settings["orchestrator"]["effort"].is_null());
+    assert!(
+        env.fails(&["agent", "config", "set", "orchestrator.model", "opus"])
+            .contains("codex")
+    );
+    assert!(
+        env.fails(&["agent", "config", "set", "orchestrator.effort", "max"])
+            .contains("codex")
+    );
+    env.ok(&["agent", "config", "set", "orchestrator.model", "gpt-6-sol"]);
+    let same = env.json(&[
+        "agent",
+        "config",
+        "set",
+        "orchestrator.subscription",
+        "codex",
+    ]);
+    assert_eq!(same["orchestrator"]["model"], "gpt-6-sol");
+    let settings = env.json(&[
+        "agent",
+        "config",
+        "set",
+        "orchestrator.subscription",
+        "claude",
+    ]);
+    assert_eq!(settings["orchestrator"]["subscription"], "claude");
+    assert!(settings["orchestrator"]["model"].is_null());
 }

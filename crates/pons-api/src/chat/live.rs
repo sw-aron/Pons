@@ -284,6 +284,9 @@ pub(crate) fn discard(dir: &Path, state: &mut ChatState) -> Result<Option<String
 /// turn. A settle turn (`end`) goes alone once nothing else is in flight, and
 /// messages after it wait for it; nothing goes while a stop is pending.
 fn sendable(state: &ChatState) -> Option<Vec<QueuedMessage>> {
+    if state.pending_selection.is_some() && state.ending.is_none() {
+        return None;
+    }
     if state.running.as_ref().is_some_and(|r| r.stop_requested) {
         return None;
     }
@@ -391,7 +394,9 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
         // Reap processes that are no longer the chat's.
         children.retain(|_, c| c.child.try_wait().ok().flatten().is_none());
         let state = read_state(&dir, root);
-        if !enabled(&state) && state.live.is_none() {
+        if (state.pending_selection.is_some() && state.ending.is_none() && state.running.is_none())
+            || (!enabled(&state) && state.live.is_none())
+        {
             return Ok(());
         }
         match &state.live {

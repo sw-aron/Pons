@@ -198,7 +198,15 @@ pub fn decide(
 /// wait. Reading damaged/missing state yields no session and fails closed.
 pub fn check(root: &Path, session: &str, tool: &str, input: &Value) -> Result<Decision, String> {
     let state = super::read_state(&super::chat_dir(root), root);
-    if session.is_empty() || state.session_id.as_deref() != Some(session) {
+    let binding = if state.backend == super::ChatBackend::Codex {
+        state
+            .codex
+            .as_ref()
+            .and_then(|d| d.policy_session.as_deref())
+    } else {
+        state.session_id.as_deref()
+    };
+    if session.is_empty() || binding != Some(session) {
         return Err("Pons doesn't know this chat session (it may have ended or reset)".into());
     }
     Ok(decide(
@@ -222,6 +230,9 @@ pub struct Enforcement {
 
 impl Enforcement {
     pub fn from_env(cwd: &Path, session: String) -> Result<Self, String> {
+        if std::env::var_os("PONS_DOOR").is_some() {
+            return Err("--enforce cannot be combined with PONS_DOOR".into());
+        }
         let Some(approvals::RunContext::Chat { root }) = approvals::RunContext::current(cwd)?
         else {
             return Err(

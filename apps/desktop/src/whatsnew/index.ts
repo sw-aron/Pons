@@ -26,6 +26,10 @@ export const WHATS_NEW: WhatsNewEntry[] = [
     date: "2026-12-11",
     items: [
       {
+        title: "Codex in repo main chats",
+        text: "Choose Codex in a project's model picker or agent settings. Release 1 uses Ask mode, delegates all edits to lane agents, and reports tokens with unknown cost. Switching settles the old session and starts a new one with a briefing. General stays on Claude; native writes, network, steering and images are not available in Codex chats yet.",
+      },
+      {
         title: "Connectors: sign in to MCP servers without Terminal",
         text: "Shared assets › Connectors lists the MCP servers your Claude Code and Codex use, shows which need signing in, and signs you in, out or removes them with a click. You can also add one by URL. Pons runs the CLIs' own sign-in, so tokens stay where they keep them and Pons never sees one. When an agent needs a server signed in, you get a card, not a message.",
       },

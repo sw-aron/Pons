@@ -1,8 +1,9 @@
 //! Default-schema JSON-RPC, pinned to the 0.159.2 contract. No config writes,
 //! login, experimental API, native execution, or shared daemon connection.
+use crate::chat::{self, approvals};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -45,6 +46,9 @@ impl Method {
 
 pub(super) struct Client {
     tree: Tree,
+    root: PathBuf,
+    generation: u64,
+    questions: Vec<(Value, u64)>,
     writer: Sender<(Value, Sender<Result<(), String>>)>,
     reader: Receiver<Result<Value, String>>,
     next_id: u64,
@@ -58,7 +62,20 @@ pub(super) struct Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.tree.kill();
+        if self.tree.kill().is_ok() {
+            let _ = chat::update(&self.root, |chat| {
+                if let Some(d) = &mut chat.state.codex
+                    && d.generation == self.generation
+                {
+                    d.child_pid = None;
+                    d.child_token = None;
+                }
+                Ok(())
+            });
+        }
+        for (_, id) in &self.questions {
+            approvals::expire(&self.root, *id, "Codex connection ended");
+        }
     }
 }
 
@@ -73,6 +90,10 @@ impl Client {
             .current_dir(root)
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")
+            .env_remove("PONS_DOOR")
+            .env_remove("PONS_SOCKET")
+            .env_remove("PONS_DAEMON")
+            .env_remove("PONS_LANE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(pons_platform::private::append(stderr).map_err(|e| e.to_string())?);
@@ -114,6 +135,9 @@ impl Client {
         });
         let mut client = Self {
             tree,
+            root: root.to_owned(),
+            generation: 0,
+            questions: Vec::new(),
             writer,
             reader,
             next_id: 0,
@@ -124,6 +148,20 @@ impl Client {
             idle: false,
             active_turn: None,
         };
+        let pid = client.tree.child_mut().id();
+        let token = pons_platform::process::birth_token(pid)
+            .ok_or("Cannot identify the Codex child process")?;
+        let (generation, _) = chat::update(root, |chat| {
+            let d = chat.state.codex.get_or_insert_with(super::Durable::default);
+            d.generation += 1;
+            d.child_pid = Some(pid);
+            d.child_token = Some(token);
+            if let Some(turn) = &mut chat.state.running {
+                turn.pid = pid;
+            }
+            Ok(d.generation)
+        })?;
+        client.generation = generation;
         let initialized = client.call(
             Method::Initialize,
             json!({
@@ -131,16 +169,7 @@ impl Client {
                 "capabilities": {"explicitGatewayOauth": true}
             }),
         )?;
-        let supported = initialized["userAgent"].as_str().is_some_and(|agent| {
-            agent
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
-                .any(|part| part == SUPPORTED_VERSION)
-        });
-        if !supported {
-            return Err(format!(
-                "Unsupported Codex app-server version; Pons requires the tested {SUPPORTED_VERSION} protocol"
-            ));
-        }
+        check_version(initialized["userAgent"].as_str().unwrap_or_default())?;
         let expected_home = std::env::var_os("CODEX_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| pons_platform::home_dir().map(|p| p.join(".codex")))
@@ -176,10 +205,12 @@ impl Client {
     fn receive(&mut self, timeout: Duration) -> Result<Option<Value>, String> {
         let deadline = Instant::now() + timeout;
         for _ in 0..1024 {
-            let value = match self
-                .reader
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
+            self.poll_questions()?;
+            let value = match self.reader.recv_timeout(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100)),
+            ) {
                 Ok(value) => value?,
                 Err(RecvTimeoutError::Timeout) => return Ok(None),
                 Err(RecvTimeoutError::Disconnected) => {
@@ -187,11 +218,31 @@ impl Client {
                 }
             };
             if value.get("method").is_some() && value.get("id").is_some() {
-                self.write(refusal(&value))?;
+                if value["method"] == "item/tool/requestUserInput" {
+                    if let Err(error) = self.question(&value) {
+                        self.write(
+                            json!({"id":value["id"],"error":{"code":-32602,"message":error}}),
+                        )?;
+                    }
+                } else {
+                    self.write(refusal(&value))?;
+                }
                 continue;
             }
             if let Some(method) = value["method"].as_str() {
                 let p = &value["params"];
+                if method == "serverRequest/resolved"
+                    && self.thread.as_deref() == p["threadId"].as_str()
+                {
+                    self.questions.retain(|(id, card)| {
+                        if *id == p["requestId"] {
+                            approvals::expire(&self.root, *card, "Codex resolved the question");
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
                 if method == "mcpServer/startupStatus/updated" {
                     let name = p["name"]
                         .as_str()
@@ -234,6 +285,80 @@ impl Client {
             return Ok(Some(value));
         }
         Err("Codex sent too many unsupported requests without progress".into())
+    }
+
+    fn question(&mut self, request: &Value) -> Result<(), String> {
+        let p = &request["params"];
+        if self.thread.is_none()
+            || self.thread.as_deref() != p["threadId"].as_str()
+            || self.active_turn.is_none()
+            || self.active_turn.as_deref() != p["turnId"].as_str()
+        {
+            return Err("Question does not belong to the active Codex turn".into());
+        }
+        let qs = p["questions"]
+            .as_array()
+            .filter(|q| !q.is_empty())
+            .ok_or("Question has no questions")?;
+        let mut ids = std::collections::HashSet::new();
+        for q in qs {
+            let id = q["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("Question omitted id")?;
+            if !ids.insert(id) || q["question"].as_str().is_none() {
+                return Err("Invalid question ids or text".into());
+            }
+        }
+        let card = approvals::request(
+            &self.root,
+            &approvals::ApprovalRequest {
+                category: approvals::QUESTION.into(),
+                tool: "item/tool/requestUserInput".into(),
+                input: json!({"questions":qs}),
+                summary: "Codex has a question".into(),
+                requester: "chat".into(),
+                tool_use_id: Some(request["id"].to_string()),
+                waiter_pid: std::process::id(),
+                ..Default::default()
+            },
+        )?;
+        self.questions.push((request["id"].clone(), card.id));
+        Ok(())
+    }
+
+    fn poll_questions(&mut self) -> Result<(), String> {
+        let mut pending = Vec::new();
+        for (id, card) in std::mem::take(&mut self.questions) {
+            let approval = approvals::get(&self.root, card);
+            if approval
+                .as_ref()
+                .is_some_and(|a| a.status == approvals::ApprovalStatus::Pending)
+            {
+                pending.push((id, card));
+                continue;
+            }
+            let response = match approval {
+                Some(a)
+                    if a.status == approvals::ApprovalStatus::Allowed && a.answers.is_some() =>
+                {
+                    let answers: serde_json::Map<String, Value> = a
+                        .answers
+                        .unwrap()
+                        .into_iter()
+                        .map(|(key, answer)| (key, json!({"answers":[answer]})))
+                        .collect();
+                    json!({"id":id,"result":{"answers":answers}})
+                }
+                _ => {
+                    approvals::expire(&self.root, card, "Question ended unanswered");
+                    json!({"id":id,"error":{"code":-32000,"message":"Owner did not answer the question"}})
+                }
+            };
+            self.write(response)?;
+        }
+        self.questions = pending;
+        Ok(())
     }
 
     fn call(&mut self, method: Method, params: Value) -> Result<Value, String> {
@@ -444,9 +569,15 @@ pub(super) fn isolation_config(
                 .as_object()
                 .ok_or("Codex mcp_servers is not a table")?
             {
-                if name == "pons" && entry.get("url").is_some() {
+                if name == "pons"
+                    && entry.as_object().is_none_or(|fields| {
+                        fields
+                            .keys()
+                            .any(|key| !["command", "args", "enabled"].contains(&key.as_str()))
+                    })
+                {
                     return Err(
-                        "Codex isolation cannot replace an inherited HTTP server named pons".into(),
+                        "Codex isolation refuses inherited pons fields; remove or rename that MCP entry".into(),
                     );
                 }
                 servers.insert(name.clone(), json!({"enabled":false}));
@@ -495,6 +626,73 @@ fn refusal(request: &Value) -> Value {
         }
         _ => {
             json!({"id":id,"error":{"code":-32601,"message":"Pons does not support this Codex server request"}})
+        }
+    }
+}
+
+/// 0.159.2 answers `<originator>/<build version> (<os>) <terminal> (<client>; <ver>)`
+/// and sets the originator to our `clientInfo.name` ("pons"); see
+/// codex-rs/login/src/auth/default_client.rs `get_codex_user_agent`. Only the
+/// first token is Codex's own build version: later tokens are the terminal's.
+fn check_version(agent: &str) -> Result<(), String> {
+    let supported = agent
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|token| token.split_once('/'))
+        .is_some_and(|(product, version)| {
+            version == SUPPORTED_VERSION
+                && matches!(
+                    product,
+                    "pons"
+                        | "codex"
+                        | "codex-cli"
+                        | "codex_cli"
+                        | "codex_cli_rs"
+                        | "codex-app-server"
+                        | "codex_app_server"
+                )
+        });
+    if supported {
+        Ok(())
+    } else {
+        Err(format!(
+            "Unsupported Codex app-server version ({agent}); Pons requires codex/{SUPPORTED_VERSION}"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn version_requires_one_exact_codex_product() {
+        for agent in [
+            "codex/0.159.2",
+            "codex_cli_rs/0.159.2 (Mac OS)",
+            // What a real 0.159.2 app-server answers Pons's initialize with.
+            "pons/0.159.2 (Mac OS 26.2.0; arm64) iTerm.app/3.6.6 (pons; 0.2.20)",
+            "pons/0.159.2 (Mac OS 26.2.0; arm64) unknown (pons; 0.2.20)",
+        ] {
+            assert!(check_version(agent).is_ok(), "{agent}");
+        }
+        for agent in [
+            "0.159.2",
+            "other/0.159.2",
+            "codex/0.160.0 other/0.159.2",
+            "codex/0.159.2-dev",
+            "codex/0.159.20",
+            "codex/0.159.2/extra",
+            "pons/1 codex-cli/0.159.2",
+            "pons/0.160.0 (Mac OS 26.2.0; arm64) codex/0.159.2 (pons; 0.159.2)",
+            "pons/0.159.2-alpha.1 (Mac OS 26.2.0; arm64) unknown (pons; 0.2.20)",
+            "",
+        ] {
+            assert!(
+                check_version(agent)
+                    .unwrap_err()
+                    .contains("Unsupported Codex"),
+                "{agent}"
+            );
         }
     }
 }

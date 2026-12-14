@@ -199,13 +199,13 @@ export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: Ca
       </div>
       {questions.map((q, i) => {
         const pick = picks[i] ?? emptyPick();
-        const given = done?.answers?.[q.question];
+        const given = done?.answers?.[q.id ?? q.question];
         return (
           <div key={i} className="chat-question-item">
             {q.header && <div className="chat-question-header faint small-text">{literal(q.header)}{q.multiSelect ? " · pick any" : ""}</div>}
             <div className="selectable question-text"><bdi>{literal(q.question)}</bdi></div>
             {done ? (
-              <div className="small-text selectable">{given ? `→ ${given}` : <span className="faint">{literal(q.options.map((o) => o.label).join(" · "))}</span>}</div>
+              <div className="small-text selectable">{given ? `→ ${q.isSecret ? "••••••" : given}` : <span className="faint">{literal(q.options.map((o) => o.label).join(" · "))}</span>}</div>
             ) : (
               <div className="chat-question-options" role={q.multiSelect ? "group" : "radiogroup"}>
                 {q.options.map((o) => {
@@ -222,7 +222,7 @@ export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: Ca
                     </label>
                   );
                 })}
-                <input className="chat-question-other" placeholder="Other…" value={pick.other} disabled={busy || !active}
+                <input type={q.isSecret ? "password" : "text"} className="chat-question-other" placeholder="Other…" value={pick.other} disabled={busy || !active}
                   onChange={(ev) => setPick(i, typeOther(q, pick, ev.target.value))}
                   onKeyDown={(ev) => { if (ev.key === "Enter" && answers) void send(answers); }} />
               </div>

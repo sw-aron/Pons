@@ -3,7 +3,7 @@
 The investigation below is the original design evidence. **Implementation
 status:** step 2 (backend boundary) and the door-less tool-policy check in
 `pons mcp` (decision 33) have landed. Step 3, the hidden app-server transport,
-is implemented. Selection and the remaining release gates stay in step 4.
+is implemented. Step 4 connects repo-chat selection and cards; real-machine release gates remain.
 Decision 36 below supersedes the original waiting/proposed-card text. No real
 agent was run for the implementation tests; they use a scripted fake.
 
@@ -567,70 +567,13 @@ new clients avoid implying Codex was free. Do not silently convert missing
 Codex cost to a complete zero-dollar total. No price table is needed for the
 ChatGPT subscription release.
 
-## Proposed SPEC text
+## Implemented SPEC text
 
-The following is proposed text for the first release, ready to place under
-Pons chat. It incorporates decisions 29–34 and still requires the isolation
-gates above.
-Do not treat this design document as an implemented contract.
-
-### Codex main chats (L155)
-
-The repo's main chat may use Claude Code or Codex. Its subscription is
-`orchestrator.subscription` and must allow the `orchestrator` role. Claude Code
-is the default. Codex is opt-in and requires a supported app-server version
-and an isolated Pons configuration using the owner’s existing Codex home
-and ChatGPT sign-in. Pons does not copy credentials or create another home.
-A failed prerequisite refuses startup and says why; Pons does not silently change providers. General remains on Claude
-Code in this first release.
-
-**Backend and sessions.** Each session records its backend and native session
-id. Older sessions are Claude Code sessions. Codex starts a persistent thread
-with `thread/start`, records the returned id, and resumes it with
-`thread/resume`. A backend change starts a new Pons session with the normal
-briefing. It does not import the old vendor's transcript. End settles the
-session and stores its summary; reset archives it without settling. Codex's
-thread is archived after Pons has saved its own archive.
-
-**Turns.** Codex runs as a private `codex app-server` child over stdio. Pons
-starts and interrupts turns through JSON-RPC and records their messages and
-tool results in the common transcript. In the first release, messages sent
-while a turn runs wait for the next turn and may be unsent until delivery
-starts. Model and effort changes apply to the next turn. The detached
-`pons chat worker` uses the same adapter when `ponsd` is absent.
-
-If the runner dies, the next runner resumes the saved thread. An unfinished
-turn is reported as interrupted. Input whose delivery cannot be recovered is
-shown as uncertain and is not sent again automatically. An ordinary restart
-does not repeat tools or claim a turn succeeded without its completion.
-
-**Tools and approvals.** Codex starts only with the Pons MCP connection and
-the chat's identity. Pons checks its effective configuration before any turn.
-Its own commands run read-only with no network, so the main checkout, the
-lanes and Pons's control files cannot be changed from its shell. This first
-release uses Pons Ask mode and delegates file changes to lane agents. Native
-execution uses `approvalPolicy: "never"` and has no native approval cards.
-An Auto or Full setting is refused for Codex with an explanation, never silently
-downgraded. Codex requests for more access are declined. Questions appear in
-Pons's cards. Pons applies the chat's full tool policy to every Pons tool
-call through a door-less check in `pons mcp`. Owner-only tools, self-control
-refusals, protected-path approvals and secret approvals still apply. Questions
-are answered only by the owner. “Always allow” for Pons tools lasts until the
-Pons session ends; it does not edit the user's Codex rules.
-
-**Status.** Codex reports token usage. For a ChatGPT login the chat shows
-tokens and “ChatGPT subscription”, with no dollar cost. Unknown cost is not
-zero cost. Context fill is an estimate from the latest reported input and
-window; an absent window shows unavailable. Attachments remain in Pons storage
-and are passed by path. Image input, rate limits, background terminal controls
-and Windows runtime support are deferred.
-The person's `!` commands keep using Pons's shell runner.
-
-When adopting this text, also replace the Claude-only clauses in Agent
-settings, the Pons chat introduction, next-step input, composer/picker, General
-setup and the approval-mode table. Keep the existing detailed Claude behavior
-under an explicit Claude heading. Update the decisions log with the owner's
-actual choices. This lane intentionally does not edit SPEC.
+The first-release contract now lives in [Codex main chats](../SPEC.md#codex-main-chats-268-l155).
+Step 4 connects selection, enforcement, question cards, recovery and presentation.
+The investigation below remains historical evidence; decision 36 supersedes
+its earlier waiting requirement. Real-machine sandbox, managed-config and
+resume-isolation checks remain required before release.
 
 ## Small first release
 
@@ -795,7 +738,7 @@ turn input, and shut down on any extra server. This supersedes the pending
 proposal below and decision 30's waiting requirement for this recipe. It does
 not authorize a separate home, inherited tools, or exposing the transport
 before the remaining first-release gates. L155 step 3 adds the hidden adapter;
-see SPEC's "Hidden Codex transport" for the implemented scope.
+see SPEC's "Codex main chats" for the implemented scope.
 
 **Original proposed card (superseded by decision 36).** "Codex 0.159.2 has no strict MCP option.
 A start recipe (turn off each user server by name, turn off the apps and

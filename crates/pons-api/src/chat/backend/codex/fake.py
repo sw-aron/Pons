@@ -11,6 +11,7 @@ from pathlib import Path
 assert sys.argv[1:] == ['app-server', '--listen', 'stdio://']
 assert os.environ['PONS_TEST_FORBID_REAL_AGENTS'] == '1'
 case = os.environ['PONS_CODEX_CASE']
+assert all(k not in os.environ for k in ('PONS_DOOR', 'PONS_SOCKET', 'PONS_DAEMON', 'PONS_LANE'))
 record = Path(os.environ['PONS_CODEX_RECORD'])
 with Path(str(record)+'.pids').open('a') as pids:
     pids.write(str(os.getpid())+'\n')
@@ -56,14 +57,18 @@ for line in sys.stdin:
     p = req.get('params', {})
     if method == 'initialize':
         assert not p['capabilities'].get('experimentalApi', False)
-        reply(req, {'codexHome': os.environ['CODEX_HOME'], 'userAgent':'codex/0.160.0' if case == 'version' else 'codex/0.159.2'})
+        # Like 0.159.2: the originator is clientInfo.name, then the build version.
+        client = p['clientInfo']
+        build = '0.160.0' if case == 'version' else '0.159.2'
+        agent = f"{client['name']}/{build} (Mac OS 26.2.0; arm64) unknown ({client['name']}; {client['version']})"
+        reply(req, {'codexHome': os.environ['CODEX_HOME'], 'userAgent': agent})
     elif method == 'initialized':
         pass
     elif method == 'account/read':
         assert p == {'refreshToken': False}
         reply(req, {'account': {'type': 'apiKey' if case == 'api_key' else 'chatgpt'}})
     elif method == 'config/read':
-        reply(req, {'config': {'mcp_servers': {'old.server': {'command': 'never-start'}}},
+        reply(req, {'config': {'mcp_servers': {'old.server': {'command': 'never-start'}, **({'pons': {'command': 'old', 'env': {'PONS_DOOR':'bad'}, 'cwd':'/bad', 'env_vars':['PONS_DOOR']}} if case == 'inherited_pons' else {})}},
                     'layers': [{'config': {'mcp_servers': {'project-server': {'command':'never-start'}}}}]})
     elif method in ('thread/start', 'thread/resume'):
         assert count('config/read') == count('thread/start') + count('thread/resume')
@@ -72,10 +77,26 @@ for line in sys.stdin:
         assert cfg['mcp_servers']['old.server'] == {'enabled': False}
         assert cfg['mcp_servers']['project-server'] == {'enabled': False}
         assert cfg['mcp_servers']['pons']['enabled'] is True
-        assert cfg['mcp_servers']['pons']['args'] == ['mcp']
+        server = cfg['mcp_servers']['pons']
+        assert server['args'][:2] == ['mcp', '--enforce'] and server['args'][2]
+        assert server['env_vars'] == []
+        assert 'PONS_DOOR' not in server['env']
+        assert server['env']['PONS_DAEMON'] == 'require'
+        assert server['env']['PONS_SOCKET'] != '/hostile/socket'
+        assert set(server['env']) == {'PONS_ACTOR', 'PONS_THREAD', 'PONS_CHAT', 'PONS_HOME', 'PONS_SOCKET', 'PONS_DAEMON'}
+        state = json.loads(Path(glob.glob(os.environ['PONS_HOME']+'/chat/*/chat.json')[0]).read_text())
+        assert state['codex']['policy_session'] == server['args'][2]
+        assert state['codex']['child_pid'] == os.getpid()
+        assert state['codex']['generation'] > 0
+        orphan = Path(str(record)+'.orphan')
+        if orphan.exists():
+            try: os.kill(int(orphan.read_text()), 0)
+            except ProcessLookupError: pass
+            else: raise AssertionError('orphan must be gone before resume')
         assert cfg['projects'][os.getcwd()] == {'trust_level': 'untrusted'}
         assert p['sandbox'] == 'read-only' and p['approvalPolicy'] == 'never'
         assert p['developerInstructions'] and 'Delegate all writes' in p['developerInstructions']
+        assert all(word not in p['developerInstructions'] for word in ('TaskStop', 'run_in_background', 'Read, Grep, Glob'))
         if method == 'thread/resume':
             assert p['threadId'] == thread
         reply(req, {'thread': {'id': thread, 'status': {'type':'idle'}},
@@ -123,6 +144,14 @@ for line in sys.stdin:
                 ('item/tool/call', {}), ('account/chatgptAuthTokens/refresh', {}), ('unknown/newRequest', {})]
             for idx, (name, params) in enumerate(requests):
                 send({'id':'server-'+str(idx),'method':name,'params':params})
+        elif case.startswith('question'):
+            send({'id':'question-card', 'method':'item/tool/requestUserInput', 'params': {
+                'threadId':thread, 'turnId':turn, 'itemId':'ask', 'isBlocking':False,
+                'questions':[{'id':'one', 'question':'Pick one?', 'header':'First', 'isOther':True, 'options':[{'label':'A','description':'first'}]},
+                             {'id':'two', 'question':'Pick one?', 'header':'Second', 'isOther':True, 'options':[]}]}})
+            if case == 'question_resolved':
+                note('serverRequest/resolved', {'requestId':'question-card'})
+                finish()
         elif case != 'stop':
             finish()
     elif method == 'turn/interrupt':
@@ -130,12 +159,17 @@ for line in sys.stdin:
         reply(req, {})
         active = False
         note('turn/completed', {'turn':{'id':turn, 'status':'interrupted'}})
+    elif method is None and req.get('id') == 'question-card':
+        if case == 'question': assert req['result']['answers'] == {'one':{'answers':['A']}, 'two':{'answers':['free text']}}
+        else: assert 'error' in req and 'result' not in req
+        finish()
     elif method is None and str(req.get('id','')).startswith('server-'):
         idx = int(req['id'].split('-')[1])
         if idx in (0,1): assert req['result']['decision'] == 'decline'
         elif idx == 2: assert req['result']['permissions'] == {}
         elif idx in (3,4): assert req['result']['decision'] == 'denied'
         elif idx == 5: assert req['result']['action'] == 'decline'
+        elif idx == 6: assert req['error']['code'] == -32602
         else: assert req['error']['code'] == -32601
         if idx == 9: finish()
     else:

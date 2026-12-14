@@ -555,6 +555,7 @@ pub fn always_allowed(root: &Path, lane: Option<&str>) -> Vec<String> {
 /// One question of an `AskUserQuestion` input.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Question {
+    pub id: Option<String>,
     pub question: String,
     pub header: String,
     pub labels: Vec<String>,
@@ -571,6 +572,7 @@ pub fn questions(input: &Value) -> Vec<Question> {
                 .filter_map(|q| {
                     let question = q.get("question")?.as_str()?.to_owned();
                     Some(Question {
+                        id: q.get("id").and_then(Value::as_str).map(str::to_owned),
                         header: q
                             .get("header")
                             .and_then(Value::as_str)
@@ -615,7 +617,8 @@ pub fn question_answers(
         let found = qs
             .iter()
             .enumerate()
-            .find(|(_, q)| q.question == key)
+            .find(|(_, q)| q.id.as_deref() == Some(key))
+            .or_else(|| qs.iter().enumerate().find(|(_, q)| q.question == key))
             .or_else(|| {
                 qs.iter()
                     .enumerate()
@@ -633,9 +636,15 @@ pub fn question_answers(
         if value.is_empty() {
             return Err(format!("the answer to {:?} is empty", q.question));
         }
-        out.insert(q.question.clone(), value.to_owned());
+        out.insert(
+            q.id.as_ref().unwrap_or(&q.question).clone(),
+            value.to_owned(),
+        );
     }
-    if let Some(missing) = qs.iter().find(|q| !out.contains_key(&q.question)) {
+    if let Some(missing) = qs
+        .iter()
+        .find(|q| !out.contains_key(q.id.as_ref().unwrap_or(&q.question)))
+    {
         return Err(format!(
             "answer every question; {:?} has no answer",
             missing.question

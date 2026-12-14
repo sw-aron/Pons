@@ -2,6 +2,76 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn normalized_codex_events_drive_running_turn_progress() {
+    let root = chat::tests::temp_home().join("codex-normalized-progress");
+    let turn: RunningTurn = serde_json::from_value(json!({
+        "backend":"codex", "turn":1, "pid":0, "started_at":1000,
+        "messages":[1], "session_id":"thread-progress", "resumed":false,
+        "task":"test progress"
+    }))
+    .unwrap();
+    chat::update(&root, |chat| {
+        chat.state.backend = ChatBackend::Codex;
+        chat.state.running = Some(turn.clone());
+        Ok(())
+    })
+    .unwrap();
+    let mut parser = Parser::new(Some(turn.session_id.clone()), None);
+    parser.native_turn = Some("native-turn".into());
+    let settings = pons_core::agent_settings::ProgressSettings::default();
+    for (line, (method, item, label)) in [
+        ("item/started", json!({"id":"tool", "type":"mcpToolCall", "server":"pons", "tool":"pons_test", "arguments":{"secret":"private input"}}), "pons_test"),
+        ("item/completed", json!({"id":"tool", "type":"mcpToolCall", "server":"pons", "tool":"pons_test", "status":"completed", "result":{"content":[{"text":"private output"}]}}), "pons_test"),
+        ("item/completed", json!({"id":"answer", "type":"agentMessage", "text":"private assistant text"}), "assistant message"),
+    ].into_iter().enumerate() {
+        let event = json!({"method":method,"params":{"threadId":turn.session_id,"turnId":"native-turn","item":item}});
+        publish(&root, &turn, &mut parser, &event.to_string(), line as u64, true, &|_| {}).unwrap();
+        let state = chat::read_state(&chat::chat_dir(&root), &root);
+        let at = chat::read_entries(&chat::chat_dir(&root)).last().unwrap().ts;
+        for (idle, expected) in [
+            (0, chat::progress::State::Active),
+            (30_000, chat::progress::State::Quiet),
+            (600_000, chat::progress::State::Stalled),
+        ] {
+            let progress = chat::progress::collect(&state, &settings, at + idle);
+            assert_eq!(progress[0].kind, chat::progress::Kind::ChatTurn);
+            assert_eq!(progress[0].last_activity_at, at);
+            assert_eq!(progress[0].last_activity, label);
+            assert_eq!(progress[0].state, expected);
+            assert!(!serde_json::to_string(&progress).unwrap().contains("private"));
+        }
+    }
+    let before = chat::status_of(&chat::read_state(&chat::chat_dir(&root), &root));
+    for event in [
+        json!({"method":"item/reasoning/textDelta","params":{"threadId":turn.session_id,"turnId":"native-turn","delta":"private reasoning"}}),
+        json!({"method":"unknown","params":{"threadId":turn.session_id}}),
+        json!({"method":"item/completed","params":{"threadId":"another-thread","item":{"id":"wrong-thread","type":"agentMessage","text":"ignore"}}}),
+        json!({"method":"item/completed","params":{"threadId":turn.session_id,"turnId":"another-turn","item":{"id":"wrong-turn","type":"agentMessage","text":"ignore"}}}),
+    ] {
+        publish(
+            &root,
+            &turn,
+            &mut parser,
+            &event.to_string(),
+            10,
+            true,
+            &|_| {},
+        )
+        .unwrap();
+    }
+    let after = chat::status_of(&chat::read_state(&chat::chat_dir(&root), &root));
+    assert_eq!(after.backend, ChatBackend::Codex);
+    assert_eq!(
+        after.progress[0].last_activity_at,
+        before.progress[0].last_activity_at
+    );
+    assert_eq!(
+        after.progress[0].last_activity,
+        before.progress[0].last_activity
+    );
+}
+
+#[test]
 fn exact_nested_isolation_map() {
     let inventory = json!({"config":{"mcp_servers":{"user.server":{"enabled":true}}},"layers":[{"config":{"mcp_servers":{"project":{"enabled":true}}}}]});
     let pons = json!({"enabled":true,"command":"/bin/pons","args":["mcp"],"env":{"PONS_CHAT":"/repo/sub"}});
@@ -66,6 +136,11 @@ fn usage_differences_and_reset_are_not_lifetime_costs() {
 fn fake_app_server_contract() {
     for case in [
         "normal",
+        "inherited_pons",
+        "orphan",
+        "question",
+        "question_expired",
+        "question_resolved",
         "queue",
         "requests",
         "extra_start",
@@ -116,6 +191,9 @@ fn fake_app_server_contract() {
         .env("HOME", tmp.path().join("home"))
         .env("CODEX_HOME", tmp.path().join("home/.codex"))
         .env("PONS_HOME", tmp.path().join("pons"))
+        .env("PONS_DOOR", "/hostile/door")
+        .env("PONS_SOCKET", "/hostile/socket")
+        .env("PONS_DAEMON", "off")
         .env("PONS_CODEX_CASE", case)
         .env("PONS_CODEX_RECORD", tmp.path().join("rpc.jsonl"))
         .env("PONS_CODEX_TEST_ROOT", &root);
@@ -141,6 +219,7 @@ fn fake_driver() {
     let case = std::env::var("PONS_CODEX_CASE").unwrap();
     chat::update(root, |chat| {
         chat.state.backend = ChatBackend::Codex;
+        chat.state.subscription = Some("codex".into());
         chat.state.approval_mode = Some(chat::ApprovalMode::Ask);
         Ok(())
     })
@@ -176,6 +255,71 @@ fn fake_driver() {
                 json!({"method":"turn/completed","params":{"threadId":"thread-pons-test","turn":{"id":"saved","status":"completed"}}}).to_string()+"\n").unwrap();
         }
     }
+    let question_thread = if matches!(case.as_str(), "question" | "question_expired") {
+        let root = root.to_owned();
+        let case = case.clone();
+        Some(std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(a) = chat::approvals::list(&root, false)
+                    .into_iter()
+                    .find(|a| a.category == "question")
+                {
+                    if case == "question_expired" {
+                        chat::approvals::expire(&root, a.id, "test expiry");
+                    } else {
+                        chat::approvals::answer(
+                            &root,
+                            &chat::approvals::ApprovalAnswer {
+                                id: a.id,
+                                allow: true,
+                                by: Some("human:tester".into()),
+                                answers: Some(std::collections::BTreeMap::from([
+                                    ("one".into(), "A".into()),
+                                    ("two".into(), "free text".into()),
+                                ])),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                    }
+                    break;
+                }
+                assert!(Instant::now() < deadline, "question card missing");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }))
+    } else {
+        None
+    };
+    let orphan = if case == "orphan" {
+        let mut child =
+            pons_platform::process::Tree::spawn(std::process::Command::new("sleep").arg("30"))
+                .unwrap();
+        let pid = child.child_mut().id();
+        std::fs::write(
+            format!("{}.orphan", std::env::var("PONS_CODEX_RECORD").unwrap()),
+            pid.to_string(),
+        )
+        .unwrap();
+        chat::update(root, |chat| {
+            chat.state.session_id = Some("thread-pons-test".into());
+            chat.state.session_started = true;
+            chat.state.codex = Some(Durable {
+                generation: 40,
+                child_pid: Some(pid),
+                child_token: pons_platform::process::birth_token(pid),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+        Some(std::thread::spawn(move || {
+            child.child_mut().wait().unwrap()
+        }))
+    } else {
+        None
+    };
     let queued = std::sync::atomic::AtomicBool::new(false);
     chat::drain(root, &|v| {
         if v["event"] == "entry"
@@ -202,6 +346,12 @@ fn fake_driver() {
     ) {
         send();
         chat::drain(root, &|_| {}).unwrap();
+    }
+    if let Some(thread) = question_thread {
+        thread.join().unwrap();
+    }
+    if let Some(thread) = orphan {
+        thread.join().unwrap();
     }
     let dir = chat::chat_dir(root);
     let state = chat::read_state(&dir, root);
@@ -244,7 +394,8 @@ fn fake_driver() {
         assert_eq!(usage.cost_usd, None);
     }
     match case.as_str() {
-        "extra_start" | "extra_status" | "api_key" | "active" | "unsafe" | "version" => {
+        "inherited_pons" | "extra_start" | "extra_status" | "api_key" | "active" | "unsafe"
+        | "version" => {
             assert_eq!(starts, 0);
             let error = ended[0].0.as_ref().expect("expected refusal");
             // Refused before input: say so, rather than "delivery uncertain".
@@ -270,7 +421,7 @@ fn fake_driver() {
         }
         _ => {
             assert!(ended.iter().all(|e| e.0.is_none()), "{ended:?}");
-            if case != "completed_recovery" {
+            if case != "completed_recovery" && case != "orphan" {
                 for (_, usage, _) in &ended {
                     assert_eq!(usage.input_tokens, Some(80));
                     assert_eq!(usage.output_tokens, Some(50));
@@ -301,6 +452,15 @@ fn fake_driver() {
     let before = std::fs::read(dir.join("turns.jsonl")).unwrap();
     chat::drain(root, &|_| {}).unwrap();
     assert_eq!(before, std::fs::read(dir.join("turns.jsonl")).unwrap());
+    if let Some(binding) = state
+        .codex
+        .as_ref()
+        .and_then(|d| d.policy_session.as_deref())
+    {
+        assert!(chat::tool_policy::check(root, binding, "pons_status", &json!({})).is_ok());
+        chat::reset(root).unwrap();
+        assert!(chat::tool_policy::check(root, binding, "pons_status", &json!({})).is_err());
+    }
 }
 
 #[test]
@@ -321,4 +481,62 @@ fn cost_completion_replay_and_torn_append_are_idempotent() {
     file.write_all(b"{\"id\":").unwrap();
     append_cost(&path, &record).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn inherited_pons_fields_are_never_merged() {
+    for field in [
+        "env",
+        "env_vars",
+        "cwd",
+        "url",
+        "enabled_tools",
+        "disabled_tools",
+        "startup_timeout_sec",
+        "type",
+    ] {
+        for layered in [false, true] {
+            let entry = json!({"mcp_servers":{"pons":{field:"untrusted"}}});
+            let inventory = if layered {
+                json!({"config":{}, "layers":[{"config":entry}]})
+            } else {
+                json!({"config":entry})
+            };
+            assert!(
+                client::isolation_config(
+                    &inventory,
+                    Path::new("/repo"),
+                    Path::new("/repo"),
+                    json!({})
+                )
+                .unwrap_err()
+                .contains("inherited pons")
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reused_pid_is_not_killed() {
+    chat::tests::temp_home();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child =
+        pons_platform::process::Tree::spawn(std::process::Command::new("sleep").arg("30")).unwrap();
+    let pid = child.child_mut().id();
+    chat::update(tmp.path(), |chat| {
+        chat.state.codex = Some(Durable {
+            generation: 1,
+            child_pid: Some(pid),
+            child_token: Some("different-process".into()),
+            ..Default::default()
+        });
+        Ok(())
+    })
+    .unwrap();
+    let result = reap_orphan(tmp.path());
+    let alive = pons_platform::process::pid_alive(pid);
+    child.kill().unwrap();
+    result.unwrap();
+    assert!(alive, "a reused PID must not be signalled");
 }

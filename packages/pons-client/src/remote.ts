@@ -2,6 +2,7 @@ import type { PonsClient } from "./client";
 import { GENERAL_CHAT } from "./types";
 import type {
   AgentChatLog,
+  ChatAgentOptions,
   GithubAppStatus,
   AgentLog,
   AgentRun,
@@ -174,8 +175,9 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
       }
     },
     chatStatus: (repo) => request<ChatStatus>(repo, "chat_status"),
-    chatSend: (repo, text, attachments = []) =>
-      request<ChatSent>(repo, "chat_send", { text, from: actor, ...(attachments.length ? { attachments } : {}) }),
+    chatAgentOptions: (repo) => op<ChatAgentOptions>("agent_options", { repo }),
+    chatSend: (repo, text, attachments = [], choice = {}) =>
+      request<ChatSent>(repo, "chat_send", { text, from: actor, ...choice, ...(attachments.length ? { attachments } : {}) }),
     chatUnsend: (repo, id) => request<ChatUnsent>(repo, "chat_unsend", { id, by: actor }),
     chatAttachment: (repo, message, index, opts = {}) =>
       request<ChatAttachmentData>(repo, "chat_attachment", defined({ message, index, full: opts.full || undefined, max: opts.max })),

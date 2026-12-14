@@ -153,7 +153,12 @@ pub(crate) fn claude_args(
     args.push(prompt);
     // The chat's own model and effort win (#104); otherwise the orchestrator
     // defaults from the agent settings (#90).
-    let (default_model, default_effort) = crate::agent_options::orchestrator_default(root);
+    let (subscription, mut default_model, mut default_effort) =
+        crate::agent_options::orchestrator_default(root);
+    if subscription != "claude" {
+        default_model = None;
+        default_effort = None;
+    }
     if let Some(model) = turn.model.clone().or(default_model) {
         args.push("--model".into());
         args.push(model);

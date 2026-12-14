@@ -23,6 +23,7 @@ import {
 } from "../api";
 import type { RepoMachine } from "../machines";
 import { Spinner } from "../ui";
+import { isGeneral } from "../machineRoute";
 import { ModelPicker, type ModelChoice } from "./ModelPicker";
 import { insertTokens, removeAttachmentToken, renumber, syncAttachmentTokens } from "../../../../packages/pons-client/src/attachmentRefs";
 import { ApprovalModePicker } from "./ApprovalMode";
@@ -298,8 +299,12 @@ export function Composer(props: ComposerProps) {
     }
     setSending(true);
     setNote(null);
+    if ((choice.subscription ?? status?.backend) === "codex" && files.some((f) => f.mime.startsWith("image/"))) {
+      setNote("Codex release 1 does not support images; remove the images."); setSending(false); return;
+    }
     const extras: SendExtras = {};
     if (files.length) extras.attachments = files.map((f) => f.input);
+    if (choice.subscription) extras.subscription = choice.subscription;
     if (choice.model) extras.model = choice.model;
     if (choice.effort !== null) extras.effort = choice.effort;
     const keep = { text, files };
@@ -453,9 +458,10 @@ export function Composer(props: ComposerProps) {
         {status?.sandboxed && (
           <span className="faint small-text" title="This chat runs in the sandbox (Settings › Agents)">Sandboxed</span>
         )}
-        {mode && <ApprovalModePicker {...mode} />}
-        {!textOnly && <ModelPicker repo={repo} model={model} effort={effort}
+        {mode && (status?.backend === "codex" ? <span title="Codex release 1 supports Ask only">Ask only</span> : <ApprovalModePicker {...mode} />)}
+        {!textOnly && <ModelPicker repo={repo} model={model} effort={effort} codex={!lane && !status?.general && !isGeneral(repo)} subscription={choice.subscription ?? status?.backend}
           onChange={(c) => setChoice((prev) => ({
+            subscription: c.subscription ?? prev.subscription,
             model: c.model !== undefined ? c.model : prev.model,
             effort: c.effort !== undefined ? c.effort : prev.effort,
           }))} />}

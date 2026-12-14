@@ -692,7 +692,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Agents and their output | `pons agent list\|log\|stop` | `pons_agents`, `pons_agent_log`, `pons_agent_stop` |
 | Queue an agent in a lane (coder → tester → reviewer) | `pons agent start <lane> -t <task> --queue [--role] [--tier] [--continue-on-failure]` | `pons_agent_start` (`queue`, `role`, `tier`, `continue_on_failure`) |
 | A lane's agent queue | `pons agent queue <lane> [--resume]`, `pons agent unqueue <lane> <id>` | `pons_agent_queue` (`resume`), `pons_agent_unqueue` |
-| Message the repo's main chat | `pons chat send "<message>" [--wait] [--model] [--effort] [--attach <path>…] [--actor]` | `pons_chat_send` (`model`, `effort`, `attachments`, `actor`) |
+| Message the repo's main chat | `pons chat send "<message>" [--wait] [--subscription] [--model] [--effort] [--attach <path>…] [--actor]` | `pons_chat_send` (`subscription`, `model`, `effort`, `attachments`, `actor`) |
 | The main chat's transcript | `pons chat log [--since <seq>] [--limit N] [-f]` | `pons_chat_log` (`since`, `limit`, `wait_ms`) |
 | Open the main chat (its session, created if none; the agent waits for the first message) | `pons chat open [--limit N]` | `pons_chat_open` (`limit`) |
 | Main chat state, stop, new session | `pons chat status\|stop [--clear-queue] [--background]\|reset` | `pons_chat_status`, `pons_chat_stop` (`clear_queue`, `background`), `pons_chat_reset` |
@@ -1917,13 +1917,20 @@ each job. There are no fixed tiers; named presets are optional.
   `default_model`, `default_effort` (unset = the CLI's default) and
   `max_concurrent` (0 = no limit). Defaults: both enabled; claude may serve
   every role with `opus`, `sonnet`, `haiku` (Claude Code's aliases, always
-  the latest of each family); codex serves coordinator and worker with
+  the latest of each family); codex may also serve every role, with
   `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`.
 - **Orchestrator.** `[orchestrator] subscription/model/effort` is the main
   chat's default: a turn passes `--model` (unless the chat picked one with
   `chat send --model`) and `--effort` (unless the chat picked one with
-`chat send --effort`, #104). The main chat runs Claude Code, so the
-  subscription must be `claude` and allowed the orchestrator role.
+  `chat send --effort`, #104). Repo main chats accept `claude` (default) or
+  `codex`, enabled and allowed the orchestrator role. General stays on Claude.
+  `chat send --subscription codex` (MCP `pons_chat_send.subscription`) selects
+  it for that chat. Provider/model/effort selection is owner-only; changing
+  the configured provider resets its model and effort. `orchestrator.subscription`
+  is global only (a repo's file is ignored for it and `set --here` is refused,
+  since an agent could write that file); a repo may still set the model/effort. Models must belong to
+  the provider and its configured list; Codex chat efforts are low/medium/high/xhigh
+  (not Claude's max). See [Codex main chats](#codex-main-chats-268-l155).
 - **Approval mode.** `approval_mode` (`ask`, `auto`, `full`; default `auto`)
   is the default for chats that haven't chosen their own (#144). Global
   file only: the repo layer is ignored and `set --here` is refused, since a
@@ -1976,9 +1983,9 @@ each job. There are no fixed tiers; named presets are optional.
   (comma-separated), `orchestrator.effort`, `presets.quick.model`,
   `soft_cap`, `max_attempts`; `unset presets.<name>` removes a preset. The merged result is
   validated before anything is written. Remotely, reading needs `read` and
-  changing needs maintainer (the `land` action), but `approval_mode` and
-  `sandbox` need owner. Settings › Agents in the app edits the global file
-  as a whole form.
+  changing needs maintainer (the `land` action), but `approval_mode`,
+  `sandbox`, `progress.*` and `orchestrator.*` need owner. Settings › Agents
+  in the app edits the global file as a whole form.
 
 ## Agents run in a sandbox
 
@@ -2163,12 +2170,12 @@ and do once they can.
 
 ## Pons chat (M8)
 
-Each registered repo has one **main chat**: a Claude Code conversation that
+Each registered repo has one **main chat**: a Claude Code or opt-in Codex conversation that
 acts as the person's orchestrator and works only through Pons (#64; events
 waking it are #65, the app's chat view #66, lane agents as chats #67,
 interactive approvals #68).
 
-**Turns run in a live process** (#68; see [Live turns and
+**Claude turns run in a live process** (#68; see [Live turns and
 approvals](#live-turns-and-approvals-68)). With live mode off
 (`PONS_CHAT_LIVE=0`, or after Claude Code rejected the stream-json input
 flags) every turn is its own short process. Either way `claude` runs with
@@ -2335,11 +2342,12 @@ running turns and the chat's cost journal (`turns.jsonl`) carry `backend`.
 Missing fields deserialize as `claude`; `session_id` remains the native id and
 all existing JSON keys remain. Cost journal rows flatten the existing run
 record alongside backend identity; the existing cost aggregation is unchanged.
-This extraction preserves Claude behavior and does not enable Codex or change
-orchestrator validation, settings or the picker. The adapter and first-release
-gates follow the [Codex orchestrator design](design/codex-orchestrator.md).
+The shared boundary preserves Claude behavior. Codex selection and its release
+gates are described below and in the [design](design/codex-orchestrator.md).
 
-**Hidden Codex transport (#268, L155 step 3).** The second backend owns a
+### Codex main chats (#268, L155)
+
+**Transport.** The second backend owns a
 private `codex app-server --listen stdio://` child under the same drain-runner
 lock. It uses the default 0.159.2 protocol contract with an explicit client
 method allowlist, without experimental opt-in. There is no exec fallback,
@@ -2385,14 +2393,72 @@ reported window (`context_approximate: true`); an absent window is unavailable
 (0), never Claude's fallback.
 Sessions, running turns and cost rows retain `backend: codex`.
 
-This adapter is **not selectable**: orchestrator subscription validation,
-settings and picker remain Claude-only. Step 4 must connect the door-less
-Pons MCP enforcement flag (the explicit TODO in `codex::pons_server`), native
-owner questions, worker lifecycle and usage/capability presentation, plus
-session switching/archive behavior, before exposing selection. No real agent
-runs are used by automated tests: a scripted fake on PATH runs with isolated
-homes and `PONS_TEST_FORBID_REAL_AGENTS=1`. Real-version isolation and sandbox
-checks remain pre-release gates described in the design.
+Running Codex turns use the same progress collector as Claude: their normalized
+assistant messages and tool calls/results supply the last activity timestamp
+and label. Unknown notifications and reasoning never reset that clock or appear
+in progress rows; raw notification-log writes are not chat activity.
+
+**Selection and sessions.** The owner can select Codex for repo main chats in
+agent settings or the desktop/phone model picker, or with `pons chat send
+--subscription codex --model <model> --effort <effort>` (`pons_chat_send` has
+matching fields). The resolver returns subscription, model and effort.
+General refuses an explicit Codex selection and uses Claude defaults even
+when the global repo-chat default is Codex. Old sessions remain Claude.
+
+A provider switch queues a settle turn on the **old** provider after its
+existing work. Only after that turn succeeds does Pons archive the session
+with its summary, apply the new provider, clear old model/effort names, and
+start the queued message in a new session with the normal Pons briefing.
+No vendor transcript is imported. If settling fails or is stopped, the switch
+and subsequent messages wait: retry End or explicitly Reset without settling.
+Reset archives immediately. Pons retains the native thread on disk; it does
+not call native archive/delete methods. No provider fallback is attempted.
+
+**Enforcement and recovery.** Pons's sole MCP server runs `pons mcp --enforce
+<binding>`. Its Pons session binding is persisted before Codex starts MCP;
+the native thread id arrives later. Archive/reset revokes the binding.
+The server env is constructed explicitly, with the chat identity, Pons home,
+standard daemon socket and `PONS_DAEMON=require`; it never copies `PONS_DOOR`,
+`PONS_SOCKET` or `PONS_DAEMON` from the agent environment. `--enforce` with
+`PONS_DOOR` is refused. An inherited `pons` entry containing anything other
+than command/args/enabled is refused in every reported layer, so owner/project
+env, cwd, tool filters and timeouts cannot survive a deep merge.
+
+The app-server PID and OS birth token are saved with its connection generation
+before initialization (a reused PID is never treated as the old child).
+Before a cold resume the runner waits for the old child to exit, kills it if
+necessary, and refuses to resume while it remains alive. Initialize's
+`userAgent` must start with `<originator>/0.159.2` exactly, where the
+originator is `pons` (0.159.2 sets it to the client's `clientInfo.name`) or one
+of Codex's own names; later tokens (the terminal's) are ignored, and any other
+version is refused with a clear message.
+
+**Questions.** `item/tool/requestUserInput` uses the existing category
+`question` cards. Both apps and CLI/MCP replies accept question IDs; Codex
+answers are keyed by those IDs, each with an array containing the owner's
+answer. Claude question text keys are unchanged. Questions can wait while
+notifications continue; `serverRequest/resolved` clears a pending card.
+Dismissal, expiry, Stop or disconnection never invents an answer. Native
+permission escalation requests still receive refusals.
+
+**First-release limits.** Visible before choosing Codex: Ask only, no native
+writes or network, no steering, no images, and General stays on Claude.
+Selecting Codex explicitly chooses Ask; changing it to Auto/Full is refused.
+The shared prompt replaces Claude-specific shell/background and tool-name
+instructions and delegates **all** edits, even small fixes, to lane agents.
+Text and non-image attachments (as paths) are accepted in this release. The person's `!` commands still use
+Pons's shell runner. Background terminal controls, rate limits and Windows
+runtime support remain deferred.
+
+The header says **Codex · tokens only**. The app and `pons chat status` use
+`cost_unknown_turns` (and session coverage) to show **unknown**, or a known
+subtotal plus unknown; absent dollar usage is never presented as $0.
+
+Automated tests use only a scripted fake with isolated homes and
+`PONS_TEST_FORBID_REAL_AGENTS=1`. Release still requires real-machine checks:
+`codex sandbox` must deny writes and AF_UNIX access to ponsd; one real chat
+turn creates a lane; resume isolation must hold on a saved real thread; and
+managed configuration must be absent. These checks were not run by this lane.
 
 **Cost.** Each finished turn is an agent run: agent `main-chat`, kind `chat`,
 lane `(main chat)` (not a valid lane name, so it never mixes with a real
@@ -2403,7 +2469,7 @@ event. Like agent runs they're copied into `agent_runs` lazily (`log`,
 running totals.
 
 **API.** Requests (socket, `/v1/rpc`, in-process): `chat_send {text, from?,
-model?, effort?, attachments?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?, decisions_rev?}` →
+subscription?, model?, effort?, attachments?}` → `{id, queued, status}`; `chat_log {since?, limit?, wait_ms?, decisions_rev?}` →
 `{entries, status}` (`wait_ms` ≤ 30000 long-polls for an entry after `since`,
 so clients follow without a stream, or for the decisions' revision to differ
 from `decisions_rev`, see [Decisions](#decisions-l116)); `chat_open {limit?}` → `{created,
@@ -2478,8 +2544,8 @@ it (they go in order). Pons events aren't held. The window is the rest of
 the step that was running when it was sent: sent while a tool runs, it can
 be edited until the tool returns; sent while the model writes, until it
 finishes that message. Per-turn runs (live off) were already queued until
-the turn ends; the main chat runs only Claude Code, so there's no agent
-without a detectable boundary.
+the turn ends. Codex messages also wait for the next turn; no Codex steering
+is offered in release 1.
 
 **App view (#66).** Each repo has a Chat tab (first tab, and a Chat row under
 the repo in the sidebar, pulsing while a turn runs). It loads the last 200
@@ -2576,15 +2642,18 @@ wide one scrolls inside itself.
   mark. Its popover has a rail (favourites, Claude, Codex), a search box, the
   models from agent settings (#90) with ⌘1–⌘4 for the first four, a star per
   model (favourites in localStorage), and a Reasoning column (Default, Low,
-  Medium, High, Extra High, Max). Only Claude models can be picked (the main
-  chat and agent follow-ups run Claude Code); Codex and disabled
-  subscriptions are greyed with a tooltip. The choice goes with the next
-  message as `model`/`effort` and sticks in `chat.json` like the model
-  (`effort: ""` goes back to the default). A live process is restarted when
-  the model or effort changes.
+  Medium, High, Extra High, and Claude's Max). Repo main chats enable Codex;
+  General and lane follow-ups keep it greyed with a reason. Disabled
+  subscriptions and missing orchestrator roles cannot be selected. The desktop
+  and phone list the first-release limits before choosing Codex. The choice
+  goes with the next message as `subscription`/`model`/`effort` and sticks in
+  `chat.json` (`effort: ""` goes back to the default). Provider switches settle
+  the old session first; Claude model/effort changes restart its live process.
 
-**Remote permissions.** `chat_log`/`chat_status` are `read`. `chat_send`,
-`chat_stop` and `chat_reset` are `agent-start`, and `chat_send`/`chat_reset`
+**Remote permissions.** `chat_log`/`chat_status` are `read`. Ordinary
+`chat_send`, `chat_stop` and `chat_reset` are `agent-start`; `chat_send` with
+subscription/model/effort is `settings` (owner only).
+
 **Sessions (#69).** The chat is a series of numbered sessions so context
 doesn't bloat. **End** (`pons chat end`, `pons_chat_end`, `chat_end`) queues a
 settle turn after anything already queued (it runs alone, resuming the
@@ -3034,9 +3103,9 @@ turns resume alongside registered repo chats, even though it isn't in the regist
   that lives on another needs nothing here. On a computer that can't run the chat yet, the
   desktop's General page is a setup page instead (no composer), and the row's
   second line says "Set up". Steps: *Claude Code* (required: installed, then
-  signed in; the main chat runs only Claude Code), *Tailscale* (installed,
+  signed in; General runs only Claude Code), *Tailscale* (installed,
   then signed in; "Skip for now" is remembered on this computer) and *Codex*
-  (optional, never blocks; with only Codex the page says chats need Claude
+  (optional, never blocks; with only Codex the page says General needs Claude
   Code). Each unfinished step has one thing to do: the vendor's install
   command or the sign-in command, shown exactly, with Copy and a button that
   runs it in the person's terminal app, or Tailscale's download page or app.
@@ -3403,18 +3472,19 @@ unreachable ponsd fail closed, even for allowed reads and with
 
 Approval polling stays on ponsd and rechecks the session. A disconnect,
 expiry, cancellation, denial or disappearing approval refuses the call.
-The server does not ask twice for owner questions. When a door is present,
-its existing enforcement takes precedence, including its permission-prompt
-exception and one-use grants. Without either opt-in or a door, MCP behavior
+The server does not ask twice for owner questions. Combining `--enforce`
+with `PONS_DOOR` is refused. Without `--enforce`, the door retains its existing
+permission-prompt exception and one-use grants. Without either opt-in or a door, MCP behavior
 stays unchanged. The frozen tool table in
 `crates/pons-api/tests/fixtures/chat_tool_policy.tsv` checks every registered
 Pons tool against the pre-change Claude settings for repo chats and General.
 
-This is a policy gate, not process isolation. A future launcher must keep the
-server's launch arguments and environment outside agent control and prevent
+This is a policy gate, not process isolation. The Codex launcher keeps the
+server's launch arguments and environment outside agent control and must prevent
 native commands from reaching ponsd or starting an unrestricted MCP server.
-This change launches no Codex process and does not enable Codex chats; native
-isolation and adapter wiring remain release gates (owner decision 33).
+Codex repo chats run Pons's server with `--enforce` (see [Codex main
+chats](#codex-main-chats-268-l155)); real-machine native isolation checks
+remain release gates (owner decision 33).
 
 ### Live turns and approvals (#68)
 
@@ -3676,6 +3746,10 @@ mode.
 | Ask | `--permission-mode default` (lane agents: `acceptEdits`, or `default` with the scope's rules), as before #144 | `--sandbox workspace-write` |
 | Auto (default) | `--permission-mode auto`: its classifier runs safe actions; what it would block goes to the prompt tool, so a person still gets a card | `--approve-for-me` (approval requests go to Codex's automatic review, in the workspace-write sandbox) |
 | Full access | `--permission-mode bypassPermissions`: nothing asks | `--dangerously-bypass-approvals-and-sandbox` |
+
+Codex **main chats** support Ask only in release 1: read-only sandbox,
+no network and native `approvalPolicy: never`; Pons tool approvals use the
+existing cards. Selecting Codex chooses Ask, and Auto/Full changes are refused.
 
 - **Always asks.** Pons's own approvals (landing protected paths, waiving
   what look like secrets) happen inside `pons_land` and ask in every mode.
@@ -7434,3 +7508,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-14 | Decisions across sessions (L156, owner report: stale cards piled up after handoffs): open decisions carry over to the next session, which owns them, rather than being withdrawn when a session ends, because the spec keeps them past sessions and the person may still want to answer. The fix is in what the chats are told: the briefing says the open ones are the new session's and to withdraw the stale ones with a reason, and the settle turn, queued exits and both system prompts (repo chat and General) ask for the same review before a session hands off. `reset` stays a hard stop with no turn, so the next briefing does the review. |
 | 2026-12-14 | Door-less MCP policy (#268, L155, decision 33): share the chat's static rules and input policy in pons-api, render Claude settings from them, and opt a trusted MCP process into enforcement with a session-bound `--enforce` argument. Check policy and wait for cards through ponsd with no local fallback; session reset revokes the binding. Preserve the door path and legacy behavior. Auto asks conservatively here because no backend-neutral classifier exists. Process isolation and Codex launching remain separate work. |
 | 2026-12-14 | Progress heartbeats (L159, #272): deterministic local facts on existing status responses, with a separate daemon status tick, so silent delegated work stays visible without paid periodic turns. Stall transitions use the existing Pons event queue; recovery and queue handoffs are UI-only under `progress.notify = "changes"` pending the owner's wake-policy decision (default `stalled`). Deduplication lives beside the receiving chat's queue and unflushed transcript entries in one atomic state update, rather than a daemon-local set or a separately saved cursor that could repeat or lose a notice on restart. |
+| 2026-12-14 | Codex repo main chats (#268, L155 step 4; owner decisions 29–36): expose the app-server adapter for repo chats, leaving General on Claude. Provider changes settle and archive the old session before applying the new choice and briefing; a failed settle holds the switch and its queued messages. Bind door-less MCP enforcement to a Pons session id created before Codex returns its thread id, reject inherited Pons server fields, and require the old connection's child to be gone before resuming. Use existing question cards with native question IDs and show unknown dollar coverage explicitly. The first release selects Ask, delegates all edits, accepts text and file paths without images and has no steering; real-machine sandbox/resume checks remain release gates. |

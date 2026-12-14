@@ -425,6 +425,7 @@ pub fn deliver(
     let sent = super::send(
         root,
         &ChatSendOptions {
+            subscription: None,
             text: render(&events, alerts),
             from: Some(EVENT_SENDER.to_owned()),
             model: None,

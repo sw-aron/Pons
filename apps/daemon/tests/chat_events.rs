@@ -228,6 +228,7 @@ async fn pons_events_wake_the_main_chat() {
         .call(
             &root,
             Request::ChatSend {
+                subscription: None,
                 text: "hello".into(),
                 from: None,
                 model: None,
@@ -286,6 +287,7 @@ async fn pons_events_wake_the_main_chat() {
         .call(
             &root,
             Request::ChatSend {
+                subscription: None,
                 text: "STOPLANE".into(),
                 from: None,
                 model: None,
