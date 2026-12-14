@@ -3259,6 +3259,51 @@ app (Terminal by default; stored in the app's local storage).
 the share sheet) and Run here, plus `!` in the composer, for admin tokens;
 the command runs on the Mac and its output comes back with the chat log.
 
+### Pons tool policy without a door (#268, L155)
+
+The chat's Pons tool policy lives in `pons-api::chat::tool_policy`: static
+allow/deny/ask rules plus the permission callback's input-dependent checks.
+Claude's renderer stays in `chat/backend/claude.rs` and generates settings
+from those shared rules, preserving trunk's serialized settings (including
+rule order) in Ask, Auto and Full modes for repo chats and General. A frozen
+pre-refactor renderer checks that compatibility. Its native tools, permission
+callback, Auto classifier and door behavior are unchanged.
+
+`pons mcp --enforce <SESSION_ID>` opts a **chat** server into Pons-side checks
+without the macOS sandbox. Pons's launcher supplies the session id and the
+server's `PONS_CHAT` and agent `PONS_ACTOR`, captured at startup. Tool arguments
+cannot replace them or switch enforcement off. A lane identity is refused.
+Before every `tools/call`, including remote connection tools, the server asks
+ponsd's host-only `chat_tool_policy` RPC to check the session and evaluate the
+policy. A name that is neither a Pons tool nor a connection tool is refused
+before any card reaches the owner. Missing/unknown/ended sessions, unreadable state, old daemons and
+unreachable ponsd fail closed, even for allowed reads and with
+`PONS_DAEMON=off`. Reset and a completed end invalidate the session binding.
+
+| Policy | Door-less behavior |
+|---|---|
+| Read tools, lane tools, decision tools, chat-only workflow tools | Allow, with the existing input checks; sync/snapshot without a lane ask. |
+| Self-control, permission-prompt, owner-only tools; General writes from repo chats | Deny before grants or approval mode. |
+| Owner questions (including custom preview commands), other tools in Ask | Record the existing approval card through ponsd and wait for Allow/Deny. Secrets' `value` is hidden. |
+| Always allow | Read the chat's current grants on every call; never override a denial. |
+| Full | Allow ordinary policy asks; owner questions and General's special send rule still apply. |
+| Auto | Conservatively use Ask where a classifier is needed. This path has no native classifier; Claude still uses its own. |
+
+Approval polling stays on ponsd and rechecks the session. A disconnect,
+expiry, cancellation, denial or disappearing approval refuses the call.
+The server does not ask twice for owner questions. When a door is present,
+its existing enforcement takes precedence, including its permission-prompt
+exception and one-use grants. Without either opt-in or a door, MCP behavior
+stays unchanged. The frozen tool table in
+`crates/pons-api/tests/fixtures/chat_tool_policy.tsv` checks every registered
+Pons tool against the pre-change Claude settings for repo chats and General.
+
+This is a policy gate, not process isolation. A future launcher must keep the
+server's launch arguments and environment outside agent control and prevent
+native commands from reaching ponsd or starting an unrestricted MCP server.
+This change launches no Codex process and does not enable Codex chats; native
+isolation and adapter wiring remain release gates (owner decision 33).
+
 ### Live turns and approvals (#68)
 
 **One live process per chat.** The runner keeps one `claude -p
@@ -7275,3 +7320,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-11 | Connectors (L143): Pons signs in to the CLIs' MCP servers by running each CLI's own commands (`claude mcp login`, `logout`, `list`, `add`, `remove` and the same for `codex mcp`) as child processes, rather than doing OAuth itself and writing their token stores. Claude Code keeps MCP tokens in the same keychain blob as the claude.ai login, in an undocumented format, so writing it could sign the owner out; driving the CLIs leaves every token where the CLI reads it and Pons never sees one. Sign-in runs in `ponsd` (it outlives the app and is never inside a run), only on a person's click (the Connectors page, or the card an agent's `pons_connector_signin` raises; agents never start it), and the child's output is reduced to fixed words and dropped, since it carries the authorization URL and codes. |
 | 2026-12-11 | Connectors terminal sign-in (L143, #253 release blocker): Claude Code 2.1.341 requires a terminal even for its browser callback flow. `ponsd` now creates a private controlling PTY through `pons-platform`, keeps stdin open without answering prompts, drains and drops output, and kills the entire process group on every outcome. Codex 0.159 login was verified with pipes in the release check and keeps them. Startup errors no longer blame a browser decline. Codex Add can start OAuth on its own; no skip-login option is advertised, so the Add form and MCP tool explain that behavior and the existing 30-second limit. |
 | 2026-12-14 | Decisions across sessions (L156, owner report: stale cards piled up after handoffs): open decisions carry over to the next session, which owns them, rather than being withdrawn when a session ends, because the spec keeps them past sessions and the person may still want to answer. The fix is in what the chats are told: the briefing says the open ones are the new session's and to withdraw the stale ones with a reason, and the settle turn, queued exits and both system prompts (repo chat and General) ask for the same review before a session hands off. `reset` stays a hard stop with no turn, so the next briefing does the review. |
+| 2026-12-14 | Door-less MCP policy (#268, L155, decision 33): share the chat's static rules and input policy in pons-api, render Claude settings from them, and opt a trusted MCP process into enforcement with a session-bound `--enforce` argument. Check policy and wait for cards through ponsd with no local fallback; session reset revokes the binding. Preserve the door path and legacy behavior. Auto asks conservatively here because no backend-neutral classifier exists. Process isolation and Codex launching remain separate work. |

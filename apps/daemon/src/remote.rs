@@ -1021,7 +1021,10 @@ impl Remote {
             return error(StatusCode::FORBIDDEN, pons_api::connectors::NOT_OVER_REMOTE);
         }
         // Approval requests come from runs on this machine (`pons mcp`).
-        if matches!(envelope.request, Request::ChatApprovalRequest { .. }) {
+        if matches!(
+            envelope.request,
+            Request::ChatApprovalRequest { .. } | Request::ChatToolPolicy { .. }
+        ) {
             return error(
                 StatusCode::FORBIDDEN,
                 "approval requests come only from runs on the host",

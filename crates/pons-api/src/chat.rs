@@ -77,6 +77,7 @@ pub mod live;
 pub mod secrets;
 pub mod shell;
 pub mod tasks;
+pub mod tool_policy;
 pub mod waiting;
 
 /// The orchestrator system prompt, appended to Claude Code's own.

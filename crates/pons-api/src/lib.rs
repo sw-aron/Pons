@@ -654,6 +654,12 @@ pub enum Request {
         #[serde(flatten)]
         request: chat::approvals::ApprovalRequest,
     },
+    /// Host-only policy check for an MCP server bound to a chat session.
+    ChatToolPolicy {
+        session_id: String,
+        tool: String,
+        input: Value,
+    },
     /// Queue an exit (#129): once running agents are done, the main chat
     /// finishes (lands, updates docs, pushes, deploys) or pauses (handoff
     /// notes, unfinished lanes saved to branches). Driven by `ponsd`.
@@ -1022,6 +1028,7 @@ impl Request {
                 | Request::ChatApprovals { .. }
                 | Request::ChatAnswer { .. }
                 | Request::ChatApprovalRequest { .. }
+                | Request::ChatToolPolicy { .. }
                 | Request::ExitQueue { .. }
                 | Request::ExitCancel
                 | Request::ExitStatus
@@ -1266,6 +1273,11 @@ pub fn execute_chat(
         Request::ChatDelete { id } => json(&chat::delete(root, id)?),
         Request::ChatApprovals { all } => json(&chat::approvals::list(root, all)),
         Request::ChatAnswer { answer } => json(&chat::approvals::answer(root, &answer)?),
+        Request::ChatToolPolicy {
+            session_id,
+            tool,
+            input,
+        } => json(&chat::tool_policy::check(root, &session_id, &tool, &input)?),
         Request::ChatApprovalRequest { request } => {
             json(&chat::approvals::request(root, &request)?)
         }
@@ -1566,6 +1578,7 @@ impl Request {
                 | Request::ChatAttachment { .. }
                 | Request::ChatBriefing
                 | Request::ChatApprovals { .. }
+                | Request::ChatToolPolicy { .. }
                 | Request::ExitStatus
                 | Request::Deploy {
                     set: None,
@@ -1953,6 +1966,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatApprovals { .. }
         | Request::ChatAnswer { .. }
         | Request::ChatApprovalRequest { .. }
+        | Request::ChatToolPolicy { .. }
         | Request::ExitQueue { .. }
         | Request::ExitCancel
         | Request::ExitStatus

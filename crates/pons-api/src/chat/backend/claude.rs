@@ -5,7 +5,7 @@ use crate::agents::parse_usage;
 use crate::chat::{
     ApprovalMode, ChatEntryKind, INPUT_MAX, PROMPT, RESULT_MAX, RunningTurn, approvals, bash_hook,
     chat_actor, chat_sandbox, chat_thread, general, lanes_dir, mcp_config, pons_bin, root_string,
-    truncate, turn_file,
+    tool_policy, truncate, turn_file,
 };
 use pons_platform::process;
 use pons_platform::process::{Background, Run};
@@ -41,21 +41,26 @@ pub(crate) fn claude_settings(
     let mut allow: Vec<String> = ["Read", "Glob", "Grep", "LS", "TodoWrite"]
         .map(str::to_owned)
         .to_vec();
-    for tool in approvals::PONS_READ_TOOLS {
-        allow.push(format!("mcp__pons__{tool}"));
-    }
-    for tool in approvals::PONS_LANE_TOOLS {
-        // Without a lane these act on the main checkout: ask.
-        if !matches!(*tool, "pons_sync" | "pons_snapshot") {
-            allow.push(format!("mcp__pons__{tool}"));
+    let in_general = general::is_general(root);
+    let mut deny = Vec::new();
+    let mut ask = vec![approvals::QUESTION_TOOL.to_owned()];
+    let mut general_allow = Vec::new();
+    for (tool, rule) in tool_policy::rules(in_general) {
+        let name = format!("mcp__pons__{tool}");
+        match rule {
+            // Keep General's allows after native edit rules, as in trunk's
+            // serialized settings. The shared policy decides every rule.
+            tool_policy::Rule::Allow if approvals::GENERAL_TOOLS.contains(&tool) => {
+                general_allow.push(name);
+            }
+            tool_policy::Rule::Allow => allow.push(name),
+            tool_policy::Rule::Deny => deny.push(name),
+            tool_policy::Rule::Ask => ask.push(name),
+            tool_policy::Rule::Prompt => {}
         }
-    }
-    for tool in approvals::DECISION_TOOLS {
-        allow.push(format!("mcp__pons__{tool}"));
     }
     // The general chat (L112) edits in its workspace and any registered
     // repo's lanes, never a registered main checkout.
-    let in_general = general::is_general(root);
     let edit_dirs = if in_general {
         general::edit_dirs(root)
     } else {
@@ -67,26 +72,7 @@ pub(crate) fn claude_settings(
             allow.push(format!("{tool}({path})"));
         }
     }
-    let mut deny: Vec<String> = approvals::CHAT_SELF_TOOLS
-        .iter()
-        .chain(approvals::OWNER_ONLY)
-        .chain(approvals::PROMPT_TOOLS)
-        .map(|t| format!("mcp__pons__{t}"))
-        .collect();
-    // The general chat's tools (L112): only it uses them. Its messages to
-    // repo chats always reach the prompt tool, which allows watched repos
-    // and asks the owner about the rest, whatever the mode.
-    let mut ask = vec![approvals::QUESTION_TOOL.to_owned()];
-    for tool in approvals::GENERAL_TOOLS {
-        let rule = format!("mcp__pons__{tool}");
-        if !in_general {
-            deny.push(rule);
-        } else if approvals::ASK_IN_EVERY_MODE.contains(tool) {
-            ask.push(rule);
-        } else {
-            allow.push(rule);
-        }
-    }
+    allow.extend(general_allow);
     let checkouts = if in_general {
         general::main_checkouts()
     } else if !lanes.starts_with(root) {
@@ -670,6 +656,36 @@ pub(crate) fn answer_request(answer: super::RequestAnswer<'_>) -> Value {
                 updated = json!({ "answers": answers });
             }
             json!({ "behavior": "allow", "updatedInput": updated })
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod settings_tests {
+    use super::*;
+
+    include!("../../../tests/fixtures/claude_settings_6c077e1c.rs");
+
+    #[test]
+    fn shared_policy_settings_are_byte_identical_to_trunk() {
+        let _general = crate::chat::tests::general_lock();
+        let home = crate::chat::tests::temp_home();
+        let repo = home.join("settings-compatibility-repo");
+        let general = general::ensure().unwrap();
+        for (root, lanes) in [
+            (&repo, home.join("lanes")),
+            (&repo, repo.join("lanes")),
+            (&general, general.clone()),
+        ] {
+            for mode in [ApprovalMode::Ask, ApprovalMode::Auto, ApprovalMode::Full] {
+                assert_eq!(
+                    claude_settings(root, &lanes, mode).unwrap().to_string(),
+                    trunk_claude_settings(root, &lanes, mode)
+                        .unwrap()
+                        .to_string(),
+                    "{root:?} {lanes:?} {mode}",
+                );
+            }
         }
     }
 }

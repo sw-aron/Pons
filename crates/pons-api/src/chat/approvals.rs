@@ -1155,7 +1155,7 @@ pub async fn ask_owner_first(cwd: &Path, tool: &str, input: &Value) -> Result<()
 }
 
 /// What a run is told about an approval it didn't get.
-fn refused_message(a: &Approval) -> String {
+pub(super) fn refused_message(a: &Approval) -> String {
     match (a.status, &a.message) {
         (ApprovalStatus::Denied, Some(m)) => format!("A person denied this: {m}"),
         (ApprovalStatus::Denied, None) => {
@@ -1221,7 +1221,7 @@ pub enum Requester {
 }
 
 /// What the policy says about a tool use.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Decision {
     Allow,
     Deny(String),
@@ -1244,80 +1244,7 @@ pub fn decide(
         return Decision::Ask;
     }
     if let Some(pons) = tool.strip_prefix("mcp__pons__") {
-        // An MCP connection's tool (L127): Pons can't tell what it does, so
-        // a person says unless they always allowed it.
-        if crate::mcp_connections::split_tool(pons).is_some() {
-            return if always.iter().any(|a| a == tool) {
-                Decision::Allow
-            } else {
-                Decision::Ask
-            };
-        }
-        // A read tool used to change or reach what's the owner's (the build
-        // cache's settings, checking a connection's server): refused, even
-        // if a person once allowed the tool for good.
-        if !OWNER_ONLY.contains(&pons)
-            && let Some(why) = owner_only_refusal(pons, input)
-        {
-            return Decision::Deny(why);
-        }
-        let chat = matches!(requester, Requester::Chat { .. });
-        // The general chat's tools (L112): its own, never a repo chat's or
-        // an agent's. It messages a watched repo's chat without asking;
-        // any other repo's chat only with the owner's yes.
-        if GENERAL_TOOLS.contains(&pons) {
-            if !(chat && super::general::is_general(root)) {
-                return Decision::Deny(format!(
-                    "{pons} is the general chat's; repo chats and agents don't direct other chats"
-                ));
-            }
-            let unwatched = pons == "pons_general_send"
-                && !input
-                    .get("repo")
-                    .and_then(Value::as_str)
-                    .is_some_and(super::general::is_watched);
-            if !unwatched {
-                return Decision::Allow;
-            }
-        } else if OWNER_ONLY.contains(&pons)
-            || PROMPT_TOOLS.contains(&pons)
-            || (chat && CHAT_SELF_TOOLS.contains(&pons))
-        {
-            return Decision::Deny(format!(
-                "{pons} isn't available to {}; a person does that",
-                if chat { "the main chat" } else { "agents" }
-            ));
-        }
-        if DECISION_TOOLS.contains(&pons) {
-            return if chat {
-                Decision::Allow
-            } else {
-                Decision::Deny(format!(
-                    "{pons} is the chat's; say what needs deciding in your answer"
-                ))
-            };
-        }
-        // `pons mcp` asks the owner itself, once, in every mode.
-        if ASK_OWNER.contains(&pons) && asks_owner(pons, input) {
-            return Decision::Allow;
-        }
-        // Without a lane, sync and snapshot act on the main checkout.
-        let lane_given = input.get("lane").is_some_and(|l| l.is_string());
-        let lane_tool = PONS_LANE_TOOLS.contains(&pons)
-            && (lane_given || !matches!(pons, "pons_sync" | "pons_snapshot"))
-            && !another_lane(requester, pons, input);
-        if PONS_READ_TOOLS.contains(&pons) || lane_tool {
-            return Decision::Allow;
-        }
-        // The main chat's small-task loop is lane -> edit -> land, so landing
-        // and messaging its agents don't ask (checks, protected paths and
-        // secret scanning still gate a landing). Agents still ask to land.
-        if chat && CHAT_ONLY_TOOLS.contains(&pons) {
-            return Decision::Allow;
-        }
-        if chat && EXIT_WRAP_UP_TOOLS.contains(&pons) && crate::exit::wrapping_up(root) {
-            return Decision::Allow;
-        }
+        return super::tool_policy::prompt_decision(root, requester, pons, input, always);
     } else if READ_TOOLS.contains(&tool) {
         return Decision::Allow;
     } else if EDIT_TOOLS.contains(&tool) {
@@ -1403,7 +1330,7 @@ pub const OWN_LANE_TOOLS: &[&str] = &[
 
 /// Whether a lane agent's use of a lane tool changes a lane other than its
 /// own. Reading another lane's note or scope doesn't.
-fn another_lane(requester: &Requester, tool: &str, input: &Value) -> bool {
+pub(super) fn another_lane(requester: &Requester, tool: &str, input: &Value) -> bool {
     let Requester::Agent { lane: own, .. } = requester else {
         return false;
     };

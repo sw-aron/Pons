@@ -545,6 +545,9 @@ enum Command {
         /// Use this run's connection to Pons (for agents in a sandbox).
         #[arg(long, value_name = "SOCKET", hide = true)]
         door: Option<PathBuf>,
+        /// Enforce the chat policy through ponsd, bound to this session by Pons.
+        #[arg(long, value_name = "SESSION_ID")]
+        enforce: Option<String>,
     },
     /// Manage ponsd, the background daemon.
     #[command(subcommand)]
@@ -4031,8 +4034,13 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Connector(cmd) => run_connector(&cwd, &out, cmd).await,
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
         Command::GithubApp(cmd) => run_github_app(&cwd, &out, cmd).await,
-        Command::Mcp { door: None } => mcp::serve(cwd).await,
-        Command::Mcp { door: Some(socket) } => {
+        Command::Mcp {
+            door: None,
+            enforce,
+        } => mcp::serve(cwd, enforce).await,
+        Command::Mcp {
+            door: Some(socket), ..
+        } => {
             let said = pons_api::door::connect(&socket).await;
             said.map_err(anyhow::Error::msg)?;
             std::process::exit(0)
@@ -9751,6 +9759,38 @@ mod tests {
         for tool in lists.concat() {
             assert!(tools.iter().any(|t| t == tool), "{tool} isn't an MCP tool");
         }
+    }
+
+    #[test]
+    fn every_tool_matches_the_claude_policy_table() {
+        use pons_api::chat::tool_policy::{Rule, rule};
+        let table = include_str!("../../../crates/pons-api/tests/fixtures/chat_tool_policy.tsv");
+        let mut names = Vec::new();
+        for line in table.lines().filter(|l| !l.starts_with('#')) {
+            let columns: Vec<_> = line.split('\t').collect();
+            names.push(columns[0].to_owned());
+            for (general, expected) in [(false, columns[1]), (true, columns[2])] {
+                let expected = match expected {
+                    "allow" => Rule::Allow,
+                    "deny" => Rule::Deny,
+                    "ask" => Rule::Ask,
+                    "prompt" => Rule::Prompt,
+                    _ => panic!("bad table"),
+                };
+                assert_eq!(
+                    rule(columns[0], general),
+                    expected,
+                    "{} general={general}",
+                    columns[0]
+                );
+            }
+        }
+        let mut tools = mcp::tool_names();
+        tools.sort();
+        assert_eq!(
+            names, tools,
+            "update the reviewed policy table for new tools"
+        );
     }
 
     /// Baseline rule: everything a user can do is also an MCP tool. Every

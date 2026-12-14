@@ -1,6 +1,6 @@
 # Codex as the main chat orchestrator (L155)
 
-Design only. Examined on 2026-12-14 against `/opt/homebrew/bin/codex`,
+Original design pass (implementation follow-up below). Examined on 2026-12-14 against `/opt/homebrew/bin/codex`,
 `codex-cli 0.159.2`. The isolation follow-up attempted app-server startup and
 read CLI configuration inventories. A second round (decision 35) started
 app-server for real and ran the MCP isolation matrix. No model turn, login or
@@ -793,3 +793,21 @@ test must run one small turn or call `thread/archive`, and both write under
 `~/.codex/sessions`. Recommended: (c), then file the request. The post-start
 check refuses a chat before any model turn, and the slice is opt-in and
 read-only. Resume is what every later turn uses, so it should be observed once.
+
+## Door-less policy implementation (L155 follow-up)
+
+Decision 33's Pons-side gate is implemented by `pons mcp --enforce
+<SESSION_ID>` and `pons-api::chat::tool_policy`; see the
+[SPEC](../SPEC.md#pons-tool-policy-without-a-door-268-l155). The future trusted
+launcher must pass the Pons chat session id plus `PONS_CHAT`/`PONS_ACTOR` in
+the server environment. No model-side argument or tool can turn this running
+server's enforcement off. It requires ponsd even for reads, checks the session
+on each call and approval poll, and uses the existing cards and grants.
+Claude settings and callbacks share the policy; door behavior is retained.
+
+This follow-up does not start Codex, wire its MCP config, or establish native
+process isolation. The launcher must still prevent direct ponsd access and
+replacement unrestricted servers. The first release remains Ask-only; the
+generic enforcement path conservatively treats Auto as Ask and preserves
+Full's exceptions for owner questions. General remains out of the first
+Codex release even though its policy is covered by the shared settings table.

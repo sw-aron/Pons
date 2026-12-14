@@ -33,6 +33,7 @@ use serde::Deserialize;
 #[derive(Clone)]
 pub struct PonsMcp {
     default_repo: PathBuf,
+    enforcement: Option<Result<pons_api::chat::tool_policy::Enforcement, String>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -1884,6 +1885,7 @@ impl PonsMcp {
     pub fn new(default_repo: PathBuf) -> Self {
         Self {
             default_repo,
+            enforcement: None,
             tool_router: Self::tool_router(),
         }
     }
@@ -6143,7 +6145,8 @@ impl ServerHandler for PonsMcp {
     /// Every tool call: in a run, what it does is the run's (it can't sign
     /// as a person), the owner's tools are refused and some others ask the
     /// owner first. Behind a run's door, the run's policy and approval mode
-    /// are applied here too, whoever is on the other end.
+    /// are applied here too, whoever is on the other end. A server launched
+    /// with `--enforce` applies the chat policy through ponsd without a door.
     async fn call_tool(
         &self,
         mut request: CallToolRequestParams,
@@ -6164,15 +6167,32 @@ impl ServerHandler for PonsMcp {
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
         }
-        if pons_api::door::served()
-            && let Err(why) = approvals::door_check(&self.default_repo, tool, &input).await
-        {
+        let door = pons_api::door::served();
+        let checked = if door {
+            approvals::door_check(&self.default_repo, tool, &input).await
+        } else if let Some(enforcement) = &self.enforcement {
+            match enforcement {
+                // An unknown name never reaches the owner as a card.
+                Ok(_) if !connection_tool && !self.tool_router.has_route(tool) => {
+                    Err(format!("{tool} isn't a Pons tool"))
+                }
+                Ok(policy) => policy.enforce(tool, &input).await,
+                Err(why) => Err(why.clone()),
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(why) = checked {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
         }
         if connection_tool {
             return Ok(self.call_connection_tool(tool, input).await.into());
         }
-        if let Err(why) = approvals::ask_owner_first(&self.default_repo, tool, &input).await {
+        // Enforcement already includes owner questions. The door and legacy
+        // paths retain their existing separate owner check.
+        if (door || self.enforcement.is_none())
+            && let Err(why) = approvals::ask_owner_first(&self.default_repo, tool, &input).await
+        {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
         }
         let call = ToolCallContext::new(self, request, context);
@@ -6230,8 +6250,11 @@ pub fn tool_names() -> Vec<String> {
         .collect()
 }
 
-pub async fn serve(cwd: PathBuf) -> Result<()> {
-    let service = PonsMcp::new(cwd).serve(rmcp::transport::stdio()).await?;
+pub async fn serve(cwd: PathBuf, enforce: Option<String>) -> Result<()> {
+    let mut server = PonsMcp::new(cwd.clone());
+    server.enforcement =
+        enforce.map(|session| pons_api::chat::tool_policy::Enforcement::from_env(&cwd, session));
+    let service = server.serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
 }

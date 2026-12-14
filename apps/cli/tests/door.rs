@@ -301,7 +301,10 @@ fn pons_tools_work_through_it() {
     let world = World::new();
     // The run is the client itself: its input and output are the wrapper's.
     let mut run = world.hold();
-    run.args([PONS, "mcp", "--door"]).arg(world.door());
+    run.args([PONS, "mcp", "--door"])
+        .arg(world.door())
+        // The door wins even over an invalid enforcement identity.
+        .args(["--enforce", "unknown-session"]);
     let mut mcp = Mcp::start(run);
     let tools = mcp.request("tools/list", json!({}));
     let has = |name: &str| {
@@ -805,4 +808,186 @@ fn without_its_sandbox_a_run_doesnt_start() {
         assert!(!ran.exists(), "{sandbox:?}");
         assert!(!world.door().exists(), "{sandbox:?}");
     }
+}
+
+// Door-less enforcement uses only a fake recorded session, never a model.
+impl World {
+    fn policy_session(&self) {
+        self.pons(&["chat", "open"]);
+        self.pons(&["chat", "mode", "ask"]);
+        let dir = std::fs::read_dir(self.base.join("home/chat"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.join("chat.json").exists())
+            .unwrap();
+        let path = dir.join("chat.json");
+        let mut state: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        state["session_id"] = json!("fake-policy-session");
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+
+    fn enforced(&self, session: &str) -> Mcp {
+        let mut command = self.command(&["mcp", "--enforce", session]);
+        command
+            .env("PONS_CHAT", &self.root)
+            .env("PONS_ACTOR", ACTOR)
+            .env("PONS_APPROVAL_TIMEOUT_SECS", "5");
+        Mcp::start(command)
+    }
+
+    fn answer_policy(&self, allow: bool, always: bool) -> u64 {
+        let mut pending = Vec::<Value>::new();
+        wait_until("policy approval", || {
+            pending = serde_json::from_str(&self.pons(&["--json", "chat", "approvals"])).unwrap();
+            !pending.is_empty()
+        });
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["actor"], ACTOR);
+        assert_eq!(pending[0]["requester"], "chat");
+        let id = pending[0]["id"].as_u64().unwrap();
+        let id_text = id.to_string();
+        let mut args = vec![
+            "chat",
+            "answer",
+            &id_text,
+            if allow { "allow" } else { "deny" },
+        ];
+        if always {
+            args.push("--always");
+        }
+        self.pons(&args);
+        id
+    }
+}
+
+#[test]
+fn doorless_policy_denies_asks_and_remembers_grants() {
+    let mut world = World::new();
+    world.policy_session();
+    let _daemon = world.ponsd();
+    let mut mcp = world.enforced("fake-policy-session");
+    for tool in [
+        "pons_chat_send",
+        "pons_permission_prompt",
+        "pons_general_watch",
+        "pons_chat_answer",
+    ] {
+        let why = mcp.tool(tool, json!({})).unwrap_err();
+        assert!(
+            why.contains("isn't available") || why.contains("owner"),
+            "{tool}: {why}"
+        );
+    }
+    assert!(mcp.tool("pons_status", json!({"lane":"mine"})).is_ok());
+    // A made-up name is refused before any card reaches the owner.
+    assert!(
+        mcp.tool("pons_not_a_tool", json!({}))
+            .unwrap_err()
+            .contains("isn't a Pons tool")
+    );
+    for (allow, always) in [(false, false), (true, false), (true, true)] {
+        let result = std::thread::scope(|s| {
+            let calling = s.spawn(|| mcp.tool("pons_cli_status", json!({})));
+            world.answer_policy(allow, always);
+            calling.join().unwrap()
+        });
+        assert_eq!(result.is_ok(), allow, "{result:?}");
+    }
+    // Same server observes the grant immediately, without another card.
+    assert!(mcp.tool("pons_cli_status", json!({})).is_ok());
+    let all: Vec<Value> =
+        serde_json::from_str(&world.pons(&["--json", "chat", "approvals", "--all"])).unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(all[2]["always"].as_bool().unwrap());
+    // Arguments cannot opt out or substitute another session's policy.
+    assert!(
+        mcp.tool(
+            "pons_chat_reset",
+            json!({"enforce":false,"session_id":"other"})
+        )
+        .is_err()
+    );
+    world.pons(&["chat", "reset"]);
+    assert!(
+        mcp.tool("pons_status", json!({"lane":"mine"}))
+            .unwrap_err()
+            .contains("session")
+    );
+}
+
+#[test]
+fn doorless_policy_fails_closed_and_off_stays_legacy() {
+    let mut world = World::new();
+    world.policy_session();
+    let mut mcp = world.enforced("fake-policy-session");
+    // Even reads refuse, despite PONS_DAEMON=off and valid local state.
+    assert!(
+        mcp.tool("pons_status", json!({"lane":"mine"}))
+            .unwrap_err()
+            .contains("requires ponsd")
+    );
+    let daemon = world.ponsd();
+    assert!(mcp.tool("pons_status", json!({"lane":"mine"})).is_ok());
+    assert!(
+        world
+            .enforced("unknown")
+            .tool("pons_status", json!({}))
+            .unwrap_err()
+            .contains("session")
+    );
+    let mut missing = Mcp::start(world.command(&["mcp", "--enforce", "fake-policy-session"]));
+    assert!(
+        missing
+            .tool("pons_status", json!({}))
+            .unwrap_err()
+            .contains("identity")
+    );
+    let mut lane = world.command(&["mcp", "--enforce", "fake-policy-session"]);
+    lane.env("PONS_CHAT", &world.root)
+        .env("PONS_LANE", "mine")
+        .env("PONS_ACTOR", ACTOR);
+    assert!(Mcp::start(lane).tool("pons_status", json!({})).is_err());
+    drop(daemon);
+    assert!(mcp.tool("pons_status", json!({})).is_err());
+    world.daemon = false;
+    let mut command = world.command(&["mcp"]);
+    command
+        .env("PONS_CHAT", &world.root)
+        .env("PONS_ACTOR", ACTOR);
+    let mut legacy = Mcp::start(command);
+    assert!(legacy.tool("pons_cli_status", json!({})).is_ok());
+    // Legacy handler-specific self-control and owner refusals still hold.
+    assert!(legacy.tool("pons_chat_reset", json!({})).is_err());
+    assert!(legacy.tool("pons_chat_answer", json!({})).is_err());
+}
+
+#[test]
+fn doorless_owner_questions_ask_once_even_in_full_and_waits_fail_closed() {
+    let mut world = World::new();
+    world.policy_session();
+    let daemon = world.ponsd();
+    let mut mcp = world.enforced("fake-policy-session");
+    world.pons(&["chat", "mode", "full"]);
+    assert!(mcp.tool("pons_cli_status", json!({})).is_ok());
+    let result = std::thread::scope(|s| {
+        let call = s.spawn(|| mcp.tool("pons_lane_clone", json!({"enabled":false})));
+        world.answer_policy(true, false);
+        call.join().unwrap()
+    });
+    assert!(result.is_ok(), "{result:?}");
+    let all: Vec<Value> =
+        serde_json::from_str(&world.pons(&["--json", "chat", "approvals", "--all"])).unwrap();
+    assert_eq!(all.len(), 1, "one card, not another ask_owner_first card");
+    world.pons(&["chat", "mode", "auto"]);
+    std::thread::scope(|s| {
+        let call = s.spawn(|| mcp.tool("pons_cli_status", json!({})));
+        wait_until("pending approval before daemon exit", || {
+            let pending: Vec<Value> =
+                serde_json::from_str(&world.pons(&["--json", "chat", "approvals"])).unwrap();
+            !pending.is_empty()
+        });
+        drop(daemon);
+        assert!(call.join().unwrap().is_err());
+    });
 }
