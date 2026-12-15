@@ -42,6 +42,8 @@ slow() {
   case "$1" in *SLOW*)
     echo '{"type":"assistant","message":{"content":[{"type":"text","text":"thinking slowly"},{"type":"tool_use","id":"toolu_slow","name":"Bash","input":{"command":"sleep"}}]},"parent_tool_use_id":null}'
     sleep "${FAKE_SLOW_SECS:-30}"
+    # A deterministic completion gate for handoff tests (no timing race).
+    while [ -e "$FAKE_OUT/hold-turn" ]; do sleep 0.05; done
     echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_slow","content":"slept"}]},"parent_tool_use_id":null}'
     step=1;;
   esac

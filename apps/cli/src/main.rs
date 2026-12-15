@@ -1918,6 +1918,8 @@ enum ChatCommand {
         #[arg(long)]
         wait: bool,
     },
+    /// End your own chat session after this handoff turn finishes (chat only).
+    HandoffEnd,
     /// List the chat's sessions (archived and current).
     Sessions,
     /// Show a session's transcript and summary.
@@ -8538,6 +8540,10 @@ risky commands always ({}).",
                 None => Ok(()),
             }
         }
+        ChatCommand::HandoffEnd => {
+            let status: pons_api::ChatStatus = call(cwd, Request::ChatHandoffEnd).await?;
+            out.print(&status, || format!("Session {} will be archived after this turn finishes, with its final answer as the summary.", status.session))
+        }
         ChatCommand::Sessions => {
             let sessions: Vec<pons_api::ChatSession> = call(cwd, Request::ChatSessions).await?;
             out.print(&sessions, || {
@@ -9832,6 +9838,7 @@ mod tests {
             CHAT_ONLY_TOOLS,
             CHAT_SELF_TOOLS,
             DECISION_TOOLS,
+            CHAT_SESSION_TOOLS,
             OWNER_ONLY,
             ASK_OWNER,
             PROMPT_TOOLS,
@@ -9968,6 +9975,7 @@ mod tests {
             ("chat reset", "pons_chat_reset"),
             ("chat events", "pons_chat_events"),
             ("chat end", "pons_chat_end"),
+            ("chat handoff-end", "pons_chat_handoff_end"),
             ("chat sessions", "pons_chat_sessions"),
             ("chat show", "pons_chat_show"),
             ("chat delete", "pons_chat_delete"),

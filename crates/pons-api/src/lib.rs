@@ -629,6 +629,8 @@ pub enum Request {
     /// the session is archived and the next message starts a fresh one with
     /// a briefing.
     ChatEnd,
+    /// Archive the calling chat after its current handoff turn.
+    ChatHandoffEnd,
     /// The main chat's sessions, archived and current.
     ChatSessions,
     /// One chat session with its transcript.
@@ -1033,6 +1035,7 @@ impl Request {
                 | Request::ChatReset
                 | Request::ChatEvents { .. }
                 | Request::ChatEnd
+                | Request::ChatHandoffEnd
                 | Request::ChatSessions
                 | Request::ChatShow { .. }
                 | Request::ChatDelete { .. }
@@ -1277,6 +1280,7 @@ pub fn execute_chat(
                 json(&chat::events::set(root, on, &enable, &disable, &failures)?)
             }
         }
+        Request::ChatHandoffEnd => json(&chat::handoff_end(root)?),
         Request::ChatEnd => {
             let ended = chat::end(root)?;
             ensure_runner(root)?;
@@ -1746,7 +1750,7 @@ impl Request {
             | Request::ChatDecisionMark { .. }
             | Request::ChatDecisionAnswer { .. }
             | Request::ChatDecisionDismiss { .. } => Action::AgentStart,
-            Request::ChatEnd => Action::AgentStart,
+            Request::ChatEnd | Request::ChatHandoffEnd => Action::AgentStart,
             // Deleting a transcript is like removing history: maintainer.
             Request::ChatDelete { .. } => Action::Land,
             // Answering lets a run do what it asked (run commands, land):
@@ -1988,6 +1992,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatReset
         | Request::ChatEvents { .. }
         | Request::ChatEnd
+        | Request::ChatHandoffEnd
         | Request::ChatSessions
         | Request::ChatShow { .. }
         | Request::ChatDelete { .. }
@@ -3116,6 +3121,13 @@ impl Client {
 pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
     pons_core::peers::refuse_remote_repo(repo)?;
     request.refuse_in_runs()?;
+    let own;
+    let repo = if matches!(request, Request::ChatHandoffEnd) {
+        own = chat::handoff_root(repo)?;
+        own.as_path()
+    } else {
+        repo
+    };
     let mode = DaemonMode::from_env();
     if mode != DaemonMode::Off && !matches!(request, Request::Init { .. }) {
         match Client::connect(&socket_path()).await {
@@ -3136,6 +3148,11 @@ pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
 pub async fn run_local(repo: PathBuf, mut request: Request) -> Result<Value, String> {
     pons_core::peers::refuse_remote_repo(&repo)?;
     request.refuse_in_runs()?;
+    let repo = if matches!(request, Request::ChatHandoffEnd) {
+        chat::handoff_root(&repo)?
+    } else {
+        repo
+    };
     // No ponsd between: the client is this process.
     request.arrived_locally(Some(std::process::id()));
     let handle = std::thread::spawn(move || {
@@ -3456,6 +3473,8 @@ mod tests {
             Role::Maintainer
         );
         assert_eq!(Request::ChatEnd.action(), Action::AgentStart);
+        assert_eq!(Request::ChatHandoffEnd.action(), Action::AgentStart);
+        assert!(Request::ChatHandoffEnd.is_chat() && Request::ChatHandoffEnd.is_write());
         assert!(Request::ChatEnd.is_chat() && Request::ChatDelete { id: 1 }.is_chat());
         assert!(
             !Request::ChatBriefing.is_chat(),

@@ -672,7 +672,7 @@ mod settings_tests {
     include!("../../../tests/fixtures/claude_settings_6c077e1c.rs");
 
     #[test]
-    fn shared_policy_settings_are_byte_identical_to_trunk() {
+    fn shared_policy_settings_preserve_trunk_except_handoff_tool() {
         let _general = crate::chat::tests::general_lock();
         let home = crate::chat::tests::temp_home();
         let repo = home.join("settings-compatibility-repo");
@@ -683,8 +683,15 @@ mod settings_tests {
             (&general, general.clone()),
         ] {
             for mode in [ApprovalMode::Ask, ApprovalMode::Auto, ApprovalMode::Full] {
+                let mut settings = claude_settings(root, &lanes, mode).unwrap();
+                // L163 deliberately adds one self-only tool. Preserve every
+                // pre-existing setting and its ordering byte for byte.
+                let allow = settings["permissions"]["allow"].as_array_mut().unwrap();
+                let handoff = serde_json::json!("mcp__pons__pons_chat_handoff_end");
+                assert_eq!(allow.iter().filter(|t| *t == &handoff).count(), 1);
+                allow.retain(|t| t != &handoff);
                 assert_eq!(
-                    claude_settings(root, &lanes, mode).unwrap().to_string(),
+                    settings.to_string(),
                     trunk_claude_settings(root, &lanes, mode)
                         .unwrap()
                         .to_string(),

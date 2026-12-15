@@ -232,6 +232,7 @@ fn claude_scope_settings(scope: &[String]) -> Result<String, String> {
         .iter()
         .chain(crate::chat::approvals::PROMPT_TOOLS)
         .chain(crate::chat::approvals::DECISION_TOOLS)
+        .chain(crate::chat::approvals::CHAT_SESSION_TOOLS)
         .map(|t| format!("mcp__pons__{t}"))
         .collect();
     deny.extend(crate::chat::approvals::pons_state_denies()?);

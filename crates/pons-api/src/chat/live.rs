@@ -290,6 +290,12 @@ fn sendable(state: &ChatState) -> Option<Vec<QueuedMessage>> {
     if state.running.as_ref().is_some_and(|r| r.stop_requested) {
         return None;
     }
+    // A scheduled handoff end (L163) closes the session when this turn
+    // finishes: nothing else joins the closing turn (its answer is the
+    // summary), so what's queued starts the next session with a briefing.
+    if state.handoff_end.is_some() {
+        return None;
+    }
     let settling = state.running.as_ref().is_some_and(|r| r.task == END_TASK);
     let unsent: Vec<&QueuedMessage> = state.queue.iter().filter(|m| m.sent.is_none()).collect();
     let first = unsent.first()?;
@@ -1180,6 +1186,17 @@ mod tests {
         let mut stopping = state.clone();
         stopping.running.as_mut().unwrap().stop_requested = true;
         assert_eq!(ids(sendable(&stopping)), None);
+        // A scheduled handoff end (L163) takes nothing more into the
+        // closing turn, events included: they wait for the next session.
+        let mut handing_off = state.clone();
+        handing_off.handoff_end = Some(crate::chat::HandoffEnd {
+            turn: 1,
+            requested_by: crate::chat::HandoffRequester {
+                seq: 1,
+                from: "human:owner".into(),
+            },
+        });
+        assert_eq!(ids(sendable(&handing_off)), None);
         // One held for the step holds what's after it too (L103).
         let mut held = state.clone();
         held.queue[1].next_step = true;

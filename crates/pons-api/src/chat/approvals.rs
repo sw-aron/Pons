@@ -903,6 +903,10 @@ pub const DECISION_TOOLS: &[&str] = &[
     "pons_decision_mark",
 ];
 
+/// Self-only session workflow. Pons checks the running turn's triggering
+/// messages before scheduling an end; lane agents cannot use these.
+pub const CHAT_SESSION_TOOLS: &[&str] = &["pons_chat_handoff_end"];
+
 /// Pons MCP tools that are the owner's: no chat or agent run may use them.
 /// The policy ([`decide`]), the deny rules of chats and agents, and `pons
 /// mcp` itself all refuse what's in this list.

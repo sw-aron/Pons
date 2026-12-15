@@ -125,7 +125,7 @@ pub(super) fn select(
                 choice.apply(&mut chat.state);
                 return Ok(());
             }
-            if chat.state.ending.is_none() {
+            if chat.state.ending.is_none() && chat.state.handoff_end.is_none() {
                 let id = chat.push(None, None, ChatEntryKind::Notice { text: "Switching provider: settling the old session first. The new session starts with a briefing.".into() });
                 chat.state.queue.push(QueuedMessage {
                     id,

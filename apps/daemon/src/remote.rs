@@ -1090,6 +1090,12 @@ impl Remote {
                 "an answer given in the general chat is marked by the general chat on its own computer, not over remote access",
             );
         }
+        if matches!(envelope.request, Request::ChatHandoffEnd) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "handoff end is local to the calling chat; send that chat a handoff request instead",
+            );
+        }
         // The main chat starts any agent and lands, so talking to it (or
         // resetting or ending it) needs what starting an unscoped agent
         // needs (maintainer). Choosing which events wake it is the same: they

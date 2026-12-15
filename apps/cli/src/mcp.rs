@@ -4261,6 +4261,13 @@ transcript. Returns the settle turn's message id (follow it with pons_chat_log s
     }
 
     #[tool(
+        description = "End your own session after the requested handoff. Write handoff notes and review open decisions, call this tool, then make your final message the session summary (Done, Landed, Still open, Decisions, Next action) with nothing after it. Pons archives only when this turn finishes successfully, using that final answer as the summary; no second settle turn. Requires a triggering message from a person or General. Event-only turns and lane agents are refused. No arguments: the chat and requester come from Pons state."
+    )]
+    async fn pons_chat_handoff_end(&self) -> Result<CallToolResult, McpError> {
+        self.run(None, Request::ChatHandoffEnd).await
+    }
+
+    #[tool(
         description = "The main chat's sessions, oldest first: archived ones (how they ended, turns, estimated API-equivalent \
 cost, lanes created, summary) and the current one."
     )]

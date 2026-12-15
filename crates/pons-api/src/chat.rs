@@ -274,6 +274,9 @@ pub struct ChatState {
     /// The queued settle turn's message id while the session is ending.
     #[serde(default)]
     pub ending: Option<u64>,
+    /// Archive after this running turn completes successfully (L163).
+    #[serde(default)]
+    pub handoff_end: Option<HandoffEnd>,
     /// The session's current context size in tokens (input + cache tokens
     /// of the latest assistant message).
     #[serde(default)]
@@ -585,8 +588,8 @@ pub struct ChatStatus {
     /// Lanes the current session created (the lanes `end` settles).
     #[serde(default)]
     pub session_lanes: Vec<String>,
-    /// Whether `end` is settling the session (its settle turn is queued or
-    /// running).
+    /// Whether an owner settle is queued/running or this turn has scheduled
+    /// a handoff end.
     #[serde(default)]
     pub ending: bool,
     /// The session's current context size in tokens.
@@ -687,9 +690,12 @@ pub struct ChatSession {
     /// Unix milliseconds; None for the current session.
     #[serde(default)]
     pub ended_at: Option<i64>,
-    /// `end` (settled and summarized) or `reset`; None for the current one.
+    /// `end`, `handoff` (settled and summarized) or `reset`; None when current.
     #[serde(default)]
     pub ended_by: Option<String>,
+    /// Who asked for a handoff end; absent on older sessions and owner ends.
+    #[serde(default)]
+    pub requested_by: Option<HandoffRequester>,
     pub turns: u64,
     /// Estimated API-equivalent cost of its turns (not a charge on a
     /// subscription).
@@ -700,10 +706,23 @@ pub struct ChatSession {
     /// Lanes it created.
     #[serde(default)]
     pub lanes: Vec<String>,
-    /// The summary its settle turn wrote (`end` only).
+    /// The final answer of its settle or handoff turn.
     #[serde(default)]
     pub summary: Option<String>,
     pub current: bool,
+}
+
+/// The triggering message that authorized a handoff end, read from Pons state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HandoffRequester {
+    pub seq: u64,
+    pub from: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffEnd {
+    pub turn: u64,
+    pub requested_by: HandoffRequester,
 }
 
 /// `pons chat show <id>`.
@@ -1015,7 +1034,7 @@ fn status_of(state: &ChatState) -> ChatStatus {
         last_seq: state.last_seq,
         session: state.session_number(),
         session_lanes: state.session_lanes.clone(),
-        ending: state.ending.is_some(),
+        ending: state.ending.is_some() || state.handoff_end.is_some(),
         context_tokens: state.context_tokens,
         context_limit: context_limit(state),
         context_approximate: state.backend == ChatBackend::Codex,
@@ -1672,7 +1691,7 @@ Then answer with the session summary only, in markdown, under these headings: Do
 /// started, nothing queued) is archived at once.
 pub fn end(root: &Path) -> Result<ChatEnded, String> {
     let ((id, archived), _) = update(root, |chat| {
-        if chat.state.ending.is_some() {
+        if chat.state.ending.is_some() || chat.state.handoff_end.is_some() {
             return Err("the session is already ending".into());
         }
         let idle = chat.state.running.is_none() && chat.state.queue.is_empty();
@@ -1726,6 +1745,82 @@ pub fn end(root: &Path) -> Result<ChatEnded, String> {
     })
 }
 
+/// Resolve a self-only call from the launch environment, never tool arguments.
+/// Lane identity takes precedence over an inherited chat identity.
+pub(crate) fn handoff_root(cwd: &Path) -> Result<PathBuf, String> {
+    match approvals::RunContext::current(cwd)? {
+        Some(approvals::RunContext::Chat { root }) => Ok(root),
+        _ => Err("handoff end is only available inside a main chat turn, not lane agents; use `pons chat end` as the owner".into()),
+    }
+}
+
+/// Schedule the current turn's already-written handoff for archival. No
+/// requester, summary, session or message id comes from the caller.
+pub fn handoff_end(root: &Path) -> Result<ChatStatus, String> {
+    update(root, |chat| {
+        let turn = chat
+            .state
+            .running
+            .as_ref()
+            .ok_or("handoff end needs a running chat turn")?;
+        if turn.stop_requested || turn.spawn_error.is_some() {
+            return Err(
+                "the current turn is stopping or failed; handoff end was not scheduled".into(),
+            );
+        }
+        if chat.state.ending.is_some() {
+            return Err("the session already has an owner-requested settle turn".into());
+        }
+        if chat
+            .state
+            .handoff_end
+            .as_ref()
+            .is_some_and(|h| h.turn == turn.turn)
+        {
+            return Ok(());
+        }
+        // Only messages this turn actually answers count. In particular a
+        // person queued behind an event-only turn cannot authorize that turn.
+        // Messages carried across an end can live in the preceding archive.
+        let since = turn
+            .messages
+            .iter()
+            .min()
+            .copied()
+            .unwrap_or(1)
+            .saturating_sub(1);
+        let requested_by = archived_since(&chat.dir, since)
+            .into_iter()
+            .chain(read_entries(&chat.dir))
+            .find_map(|entry| {
+                if !turn.messages.contains(&entry.seq) {
+                    return None;
+                }
+                match entry.entry {
+                    ChatEntryKind::User { from, .. }
+                        if from.starts_with("human:")
+                            || (!general::is_general(root) && general::is_general_agent(&from)) =>
+                    {
+                        Some(HandoffRequester {
+                            seq: entry.seq,
+                            from,
+                        })
+                    }
+                    _ => None,
+                }
+            });
+        let requested_by = requested_by.ok_or(
+            "handoff end requires a triggering message from a person (human:) or General's checked send; Pons events and agent-only turns cannot end the session"
+        )?;
+        chat.state.handoff_end = Some(HandoffEnd {
+            turn: turn.turn,
+            requested_by,
+        });
+        Ok(())
+    })?;
+    Ok(status(root))
+}
+
 fn sessions_dir(dir: &Path) -> PathBuf {
     dir.join("sessions")
 }
@@ -1748,6 +1843,7 @@ fn current_session(state: &ChatState) -> ChatSession {
         },
         ended_at: None,
         ended_by: None,
+        requested_by: None,
         turns: state.session_turns,
         cost_usd: state.session_cost_usd,
         cost_unknown_turns: state.session_cost_unknown_turns,
@@ -1785,6 +1881,13 @@ fn archive_session(
     session.current = false;
     session.ended_at = Some(now_ms());
     session.ended_by = Some(ended_by.to_owned());
+    if ended_by == "handoff" {
+        session.requested_by = chat
+            .state
+            .handoff_end
+            .as_ref()
+            .map(|h| h.requested_by.clone());
+    }
     session.summary = summary.filter(|s| !s.trim().is_empty());
     let archive = sessions_dir(&chat.dir).join(session.id.to_string());
     if archive.exists() {
@@ -1828,6 +1931,7 @@ fn archive_session(
     state.session_cost_usd = 0.0;
     state.session_cost_unknown_turns = 0;
     state.ending = None;
+    state.handoff_end = None;
     state.context_tokens = 0;
     state.context_limit = None;
     state.codex = None;
@@ -2612,20 +2716,26 @@ pub(crate) fn finish_in(
             .state
             .ending
             .is_some_and(|id| turn.messages.contains(&id));
-        if settled && (stopped || failed) {
+        let handoff = chat.state.handoff_end.as_ref().is_some_and(|h| h.turn == n);
+        if (settled || handoff) && (stopped || failed) {
             chat.state.ending = None;
+            chat.state.handoff_end = None;
             chat.push(
                 None,
                 None,
                 ChatEntryKind::Notice {
                     text: format!(
                         "the session wasn't ended ({}); it continues. Try `pons chat end` again, or `pons chat reset` to start fresh without settling",
-                        if stopped { "the settle turn was stopped" } else { "the settle turn failed" }
+                        if stopped { "the closing turn was stopped" } else { "the closing turn failed" }
                     ),
                 },
             );
-        } else if settled {
-            let archived = archive_session(chat, "end", outcome.answer.clone())?;
+        } else if settled || handoff {
+            let archived = archive_session(
+                chat,
+                if handoff { "handoff" } else { "end" },
+                outcome.answer.clone(),
+            )?;
             chat.push(
                 None,
                 None,
@@ -4044,11 +4154,19 @@ warning: something on stderr
     /// Run a fake finished turn for the queued messages: write `stream` as
     /// its raw log with exit 0 and record it the way the runner does.
     fn fake_turn(root: &Path, stream: &str) {
+        let turn = fake_running_turn(root, ChatBackend::Claude);
+        let dir = chat_dir(root);
+        std::fs::write(turn_file(&dir, turn.turn, "log"), stream).unwrap();
+        std::fs::write(turn_file(&dir, turn.turn, "exit"), "0\n").unwrap();
+        follow(root, turn, &|_| {}).unwrap();
+    }
+
+    fn fake_running_turn(root: &Path, backend: ChatBackend) -> RunningTurn {
         let (turn, _) = update(root, |chat| {
             let messages = take_turn_messages(&mut chat.state.queue);
             chat.state.turns += 1;
             let turn = RunningTurn {
-                backend: crate::chat::ChatBackend::Claude,
+                backend,
                 turn: chat.state.turns,
                 pid: 0,
                 started_at: now_ms(),
@@ -4065,13 +4183,228 @@ warning: something on stderr
                 stop_at: None,
                 sandboxed: false,
             };
-            std::fs::write(turn_file(&chat.dir, turn.turn, "log"), stream).unwrap();
-            std::fs::write(turn_file(&chat.dir, turn.turn, "exit"), "0\n").unwrap();
+            chat.state.backend = backend;
+            chat.state.subscription = Some(
+                match backend {
+                    ChatBackend::Claude => "claude",
+                    ChatBackend::Codex => "codex",
+                }
+                .into(),
+            );
             chat.state.running = Some(turn.clone());
             Ok(turn)
         })
         .unwrap();
-        follow(root, turn, &|_| {}).unwrap();
+        turn
+    }
+
+    fn handoff_message(from: &str) -> ChatSendOptions {
+        ChatSendOptions {
+            text: "Write a handoff and end this session".into(),
+            from: Some(from.into()),
+            ..Default::default()
+        }
+    }
+
+    fn fake_finish(root: &Path, turn: &RunningTurn, error: Option<String>) {
+        update(root, |chat| {
+            finish_in(
+                chat,
+                turn,
+                TurnOutcome {
+                    answer: Some(
+                        "## Done\nHandoff written.\n## Next action\nResume the work.".into(),
+                    ),
+                    session_id: Some("native-session".into()),
+                    exit_code: Some(if error.is_some() { 1 } else { 0 }),
+                    error,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn handoff_archives_only_after_completion_for_both_backends() {
+        for backend in [ChatBackend::Claude, ChatBackend::Codex] {
+            let root = temp_home().join(format!("handoff-{backend:?}"));
+            let sent = send(&root, &handoff_message("human:owner")).unwrap();
+            let turn = fake_running_turn(&root, backend);
+            let scheduled = handoff_end(&root).unwrap();
+            assert!(scheduled.ending);
+            assert_eq!(scheduled.queued, 0, "no extra settle turn");
+            assert_eq!(scheduled.session, 1);
+            assert!(show(&root, 1).unwrap().session.current);
+            assert!(end(&root).is_err(), "no duplicate settle");
+            handoff_end(&root).unwrap(); // retry is idempotent
+            let next = send(&root, &handoff_message("human:next")).unwrap();
+            fake_finish(&root, &turn, None);
+            let archived = show(&root, 1).unwrap();
+            assert_eq!(archived.session.backend, backend);
+            assert_eq!(archived.session.ended_by.as_deref(), Some("handoff"));
+            assert_eq!(
+                archived.session.requested_by,
+                Some(HandoffRequester {
+                    seq: sent.id,
+                    from: "human:owner".into()
+                })
+            );
+            assert_eq!(archived.session.turns, 1);
+            assert!(
+                archived
+                    .session
+                    .summary
+                    .as_ref()
+                    .unwrap()
+                    .contains("Handoff written")
+            );
+            assert!(archived.entries.iter().any(|e| matches!(&e.entry,
+                ChatEntryKind::TurnEnd { result, .. } if result == &archived.session.summary)));
+            assert_eq!(
+                std::fs::read_to_string(sessions_dir(&chat_dir(&root)).join("1/summary.md"))
+                    .unwrap(),
+                archived.session.summary.unwrap()
+            );
+            let state = read_state(&chat_dir(&root), &root);
+            assert_eq!(state.session, 2);
+            assert!(!state.session_started);
+            assert!(state.session_id.is_none());
+            assert!(state.handoff_end.is_none());
+            assert_eq!(state.queue[0].id, next.id);
+            let next_turn = fake_running_turn(&root, backend);
+            handoff_end(&root).unwrap();
+            fake_finish(&root, &next_turn, None);
+            assert_eq!(
+                show(&root, 2).unwrap().session.requested_by.unwrap().seq,
+                next.id
+            );
+        }
+    }
+
+    #[test]
+    fn handoff_provider_change_does_not_queue_a_second_settle() {
+        let root = temp_home().join("handoff-provider-switch");
+        send(&root, &handoff_message("human:owner")).unwrap();
+        let turn = fake_running_turn(&root, ChatBackend::Claude);
+        handoff_end(&root).unwrap();
+        let mut next = handoff_message("human:owner");
+        next.subscription = Some("codex".into());
+        let sent = send(&root, &next).unwrap();
+        assert_eq!(sent.status.queued, 1);
+        fake_finish(&root, &turn, None);
+        let state = read_state(&chat_dir(&root), &root);
+        assert_eq!(state.backend, ChatBackend::Codex);
+        assert!(state.pending_selection.is_none());
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue[0].id, sent.id);
+        assert_eq!(state.queue[0].source, "user");
+    }
+
+    #[test]
+    fn handoff_refuses_events_agents_old_and_queued_human_messages() {
+        for (i, from) in [
+            "pons",
+            "agent:worker",
+            "agent:lane-worker",
+            "human:owner",
+            "agent:general-chat",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let root = temp_home().join(format!("handoff-refused-{i}"));
+            send(&root, &handoff_message("human:old")).unwrap();
+            fake_turn(&root, STREAM);
+            let mut message = handoff_message(from);
+            if i == 0 || i >= 3 {
+                message.event = Some("checks_failed".into());
+            }
+            send(&root, &message).unwrap();
+            let turn = fake_running_turn(&root, ChatBackend::Claude);
+            send(&root, &handoff_message("human:queued")).unwrap();
+            let error = handoff_end(&root).unwrap_err();
+            assert!(error.contains("triggering message"), "{error}");
+            assert!(!status(&root).ending);
+            fake_finish(&root, &turn, None);
+            assert_eq!(status(&root).session, 1);
+        }
+    }
+
+    #[test]
+    fn handoff_failure_or_stop_keeps_session_and_clears_request() {
+        for stopped in [false, true] {
+            let root = temp_home().join(format!("handoff-failure-{stopped}"));
+            assert!(handoff_end(&root).unwrap_err().contains("running"));
+            send(&root, &handoff_message("human:owner")).unwrap();
+            let turn = fake_running_turn(&root, ChatBackend::Claude);
+            handoff_end(&root).unwrap();
+            update(&root, |chat| {
+                chat.state.running.as_mut().unwrap().stop_requested = stopped;
+                Ok(())
+            })
+            .unwrap();
+            fake_finish(&root, &turn, (!stopped).then(|| "failed".into()));
+            assert_eq!(status(&root).session, 1);
+            assert!(!status(&root).ending);
+            reset(&root).unwrap();
+            assert!(show(&root, 1).unwrap().session.requested_by.is_none());
+        }
+    }
+
+    #[test]
+    fn handoff_general_checked_send_and_owner_in_general() {
+        let _lock = general_lock();
+        temp_home();
+        let general = general::ensure().unwrap();
+        reset(&general).unwrap();
+        let repo = temp_home().join("handoff-general-project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = pons_platform::paths::canonicalize(&repo).unwrap();
+        register(&repo, "handoff-project");
+        assert!(general::send(&general, "handoff-project", "hand off", None).is_err());
+        general::watch(
+            &general,
+            &["handoff-project".into()],
+            "manage handoffs",
+            Some("human:owner"),
+        )
+        .unwrap();
+        let sent = general::send(&general, "handoff-project", "hand off", None).unwrap();
+        let turn = fake_running_turn(&repo, ChatBackend::Claude);
+        handoff_end(&repo).unwrap();
+        fake_finish(&repo, &turn, None);
+        let requester = show(&repo, 1).unwrap().session.requested_by.unwrap();
+        assert!(general::is_general_agent(&requester.from));
+        // The message was delivered by General's checked path.
+        assert_eq!(requester.seq, sent.sent.id);
+
+        let id = status(&general).session;
+        send(&general, &handoff_message("human:owner")).unwrap();
+        let turn = fake_running_turn(&general, ChatBackend::Claude);
+        handoff_end(&general).unwrap();
+        fake_finish(&general, &turn, None);
+        assert_eq!(
+            show(&general, id).unwrap().session.ended_by.as_deref(),
+            Some("handoff")
+        );
+        send(&general, &handoff_message("human:next")).unwrap();
+        assert!(
+            next_turn_briefing(&general)
+                .unwrap()
+                .contains("Handoff written")
+        );
+        // General cannot authorize itself by messaging itself as an agent.
+        update(&general, |chat| {
+            chat.state.queue.clear();
+            Ok(())
+        })
+        .unwrap();
+        send(&general, &handoff_message("agent:general-chat")).unwrap();
+        let turn = fake_running_turn(&general, ChatBackend::Claude);
+        assert!(handoff_end(&general).is_err());
+        fake_finish(&general, &turn, None);
+        reset(&general).unwrap();
     }
 
     #[test]

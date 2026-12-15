@@ -710,6 +710,7 @@ One API, three surfaces: the CLI, RPC (for programs) and MCP (for agents).
 | Answer or dismiss one (a person only) | `pons chat decision answer <id> <option>\|-m <text>`, `pons chat decision dismiss <id>` | `pons_decision_answer` (`id`, `option` or `text`), `pons_decision_dismiss` (`id`) |
 | Record, withdraw, mark as answered in the chat | `pons chat decision add <question> -o <label[=description]>… [--recommend --reason --context]`, `withdraw <id>… [--reason]`, `mark <id> <answer> [--message <seq>]` | `pons_decision_add` (`decisions`), `pons_decision_withdraw` (`ids`, `reason`), `pons_decision_mark` (`id`, `answer`, `message`) |
 | End the chat session (settle lanes, summary, archive) | `pons chat end [--wait]` | `pons_chat_end` |
+| End your own session after this handoff turn (L163) | `pons chat handoff-end` | `pons_chat_handoff_end` (no arguments) |
 | Chat sessions: list, show, delete | `pons chat sessions\|show <id>\|delete <id>` | `pons_chat_sessions`, `pons_chat_show` (`id`), `pons_chat_delete` (`id`) |
 | The briefing a fresh chat session gets | `pons chat briefing` | `pons_chat_briefing` |
 | Preview a lane (dev server on its own port) | `pons preview start <lane> [--cmd <command>] [--timeout <s>]` | `pons_preview_start` (`command`, `timeout_secs`) |
@@ -2821,6 +2822,30 @@ one (the current one is refused). Finishing and pausing a whole session
 when agents are done is a queued exit (#129, below); a repo-wide
 `pons handoff` is not built yet.
 
+**Self handoff (L163).** `pons_chat_handoff_end` / `pons chat handoff-end`
+schedules the calling main chat's session to end when its current turn
+finishes successfully. The chat first leaves its handoff notes and reviews open
+decisions, calls the tool, then ends the turn with the summary (the usual
+headings) as its last message. Nothing more joins the closing turn: queued
+messages and events wait for the next session. There is no second
+settle turn: the current turn's final answer becomes the archived summary,
+with `ended_by: "handoff"` and `requested_by: {seq, from}` naming the first
+qualifying triggering message. Pons checks the running turn's message seqs
+against its transcript under the chat lock: a `human:` user message qualifies;
+a project's user message from General qualifies because General's sends are
+checked before queueing (including relayed sends). An event never qualifies,
+even if its sender claims a human or General; neither do lane-agent messages,
+old messages or messages still queued for a later turn. General itself needs
+a person's message. The tool takes no arguments; the launch environment binds
+the target to the chat itself, and Pons derives the requester and summary.
+Lane agents are refused, including when they inherit a chat environment;
+remote callers send the chat a handoff request instead. Both backends use the
+same check and completion path. Failed or stopped turns cancel the scheduled
+handoff end and keep the session, as with a failed settle turn. A pending
+owner settle is refused rather than replaced. A provider switch requested
+while the handoff is pending uses that same completion, without queueing
+another settle. Queued messages survive the archive and the next turn receives the fresh-session briefing.
+
 **Briefing.** The first turn of a fresh session (not a settle turn) starts
 with a briefing built from Pons state instead of the old transcript: the last
 ended session's summary, open lanes (owner actor, files changed, conflict,
@@ -2855,7 +2880,8 @@ additionally need what an unscoped agent needs (maintainer), since the chat
 starts any agent and lands. `chat_delete` is `land` (maintainer). The chat
 itself can't call `pons_chat_end` or `pons_chat_delete` (denied in its
 settings and refused by `pons mcp` under `$PONS_CHAT`): ending is the
-person's call. A remote sender is recorded as `human:<principal>`
+person's call. The self-only `pons_chat_handoff_end` exception above executes
+a handoff already requested in a qualifying turn. A remote sender is recorded as `human:<principal>`
 whatever `from` claims, unless it claims an `agent:`.
 `chat_events` is `read` with no fields; changing it is `agent-start` plus the
 same maintainer check (events start turns).
@@ -3830,6 +3856,9 @@ ask, it calls that tool, which `pons mcp` serves only inside a run
 Every Pons MCP tool is in exactly one list in `pons_api::chat::approvals` (a
 test fails for one that isn't):
 - `PONS_READ_TOOLS`, `PONS_LANE_TOOLS`: any run.
+- `CHAT_SESSION_TOOLS`: only the calling main chat, after Pons checks its
+  triggering messages (`pons_chat_handoff_end`); never lane agents. The
+  owner's `pons_chat_end`/reset/delete controls remain separate.
 - `CHAT_ONLY_TOOLS`, `DECISION_TOOLS`: the main chat; `GENERAL_TOOLS`: the
   general chat. `CHAT_SELF_TOOLS`: not the chat itself.
 - `OWNER_ONLY`: no run. Approvals, questions, the approval mode, decisions,
@@ -7682,3 +7711,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-14 | Codex code-mode routing (#274 F11): retain the F10 host disable because the standalone V8 host is outside the native OS sandbox. Use 0.159.2's `direct_only_tool_namespaces` for `mcp__pons` so model metadata selecting code-mode-only cannot hide Pons tools. Pin namespace spelling and both host fields false (either true selects the host), and verify them on every open. Direct calls retain the enforced MCP policy. Fake coverage is not release clearance. |
 | 2026-12-14 | Agent completion latency (L162): split file-only exit polling and its bounded one-second batches from the full repository notification loop. A slow repository snapshot or review previously held up completions for every repo and prevented due batches from flushing. Keep notification switches, self-cause filtering and live-input semantics; queued steps and their recent history use the same exit-file path. |
 | 2026-12-14 | MCP approval lifetimes (#274 F12): pin Codex's per-Pons tool timeout to the card lifetime plus 120 seconds and verify it on every start/resume, since 0.159.2's outer timeout drops the request without notifying the server. Also cancel an enforced call's card on MCP cancellation and refuse dispatch after the waiter stops. Keep Claude's per-Pons total and idle deadlines beyond the card too. Fake clients cover timeout/retry, late Allow and cold-resume drift; no real agents were run and the release gates stay open. |
+| 2026-12-14 | Self handoff end (L163): a separate, argument-free chat tool schedules archival at successful completion of the current turn, reusing the shared settle archive and briefing path for Claude and Codex. Pons derives authorization from the running turn’s recorded user messages (human, or General’s checked send to a project), records the message seq and sender, and uses the final answer as the summary. Event-only and agent-only turns cannot discard their context. Chosen over relaxing `pons_chat_end`, which still queues the owner’s separate settle turn. |

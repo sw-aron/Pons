@@ -35,6 +35,7 @@ pub fn rule(tool: &str, general: bool) -> Rule {
     } else if PONS_READ_TOOLS.contains(&tool)
         || (PONS_LANE_TOOLS.contains(&tool) && !matches!(tool, "pons_sync" | "pons_snapshot"))
         || DECISION_TOOLS.contains(&tool)
+        || CHAT_SESSION_TOOLS.contains(&tool)
     {
         Rule::Allow
     } else {
@@ -50,6 +51,7 @@ pub fn rules(general: bool) -> impl Iterator<Item = (&'static str, Rule)> {
         .iter()
         .chain(PONS_LANE_TOOLS)
         .chain(DECISION_TOOLS)
+        .chain(CHAT_SESSION_TOOLS)
         .chain(CHAT_SELF_TOOLS)
         .chain(OWNER_ONLY)
         .chain(PROMPT_TOOLS)
@@ -112,6 +114,15 @@ pub(super) fn prompt_decision(
             "{pons} isn't available to {}; a person does that",
             if chat { "the main chat" } else { "agents" }
         ));
+    }
+    if CHAT_SESSION_TOOLS.contains(&pons) {
+        return if chat {
+            Decision::Allow
+        } else {
+            Decision::Deny(format!(
+                "{pons} is only available to the main chat, not lane agents"
+            ))
+        };
     }
     if DECISION_TOOLS.contains(&pons) {
         return if chat {
@@ -466,6 +477,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn handoff_is_allowed_to_chats_but_never_lane_agents() {
+        let root = Path::new("/repo");
+        let tool = "pons_chat_handoff_end";
+        for mode in [ApprovalMode::Ask, ApprovalMode::Auto, ApprovalMode::Full] {
+            assert_eq!(decide(root, tool, &json!({}), &[], mode), Decision::Allow);
+        }
+        let requester = Requester::Agent {
+            lane: "worker".into(),
+            lane_path: root.join("worker"),
+            scope: vec![],
+        };
+        assert!(matches!(
+            prompt_decision(
+                root,
+                &requester,
+                tool,
+                &json!({"from":"human:owner"}),
+                &[format!("mcp__pons__{tool}")]
+            ),
+            Decision::Deny(_)
+        ));
     }
 
     #[test]

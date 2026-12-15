@@ -37,6 +37,7 @@ pons_chat_briefing	allow	allow
 pons_chat_delete	deny	deny
 pons_chat_end	deny	deny
 pons_chat_events	prompt	prompt
+pons_chat_handoff_end	allow	allow
 pons_chat_log	allow	allow
 pons_chat_mode	deny	deny
 pons_chat_open	allow	allow
