@@ -6,14 +6,127 @@ import os
 import sys
 import signal
 import copy
-import tomllib
+try:
+    import tomllib
+    if os.environ.get('PONS_FAKE_CODEX_MINI_TOML') == '1':
+        raise ImportError
+    toml_loads = tomllib.loads
+except ImportError:
+    # Python before 3.11 (the macOS runners' system python3) has no tomllib.
+    # The launcher only passes `key=<inline TOML value>` pairs, so a small
+    # parser for inline values is enough.
+    def toml_loads(text):
+        i = 0
+        def ws():
+            nonlocal i
+            while i < len(text) and text[i] in ' \t':
+                i += 1
+        def key():
+            nonlocal i
+            ws()
+            if text[i] in '"\'':
+                return string()
+            start = i
+            while i < len(text) and (text[i].isalnum() or text[i] in '_-'):
+                i += 1
+            assert i > start, text[start:]
+            return text[start:i]
+        def keys():
+            nonlocal i
+            path = [key()]
+            ws()
+            while i < len(text) and text[i] == '.':
+                i += 1
+                path.append(key())
+                ws()
+            return path
+        def string():
+            nonlocal i
+            quote = text[i]
+            i += 1
+            out = []
+            while text[i] != quote:
+                c = text[i]
+                if quote == '"' and c == '\\':
+                    e = text[i + 1]
+                    if e in 'uU':
+                        n = 4 if e == 'u' else 8
+                        out.append(chr(int(text[i + 2:i + 2 + n], 16)))
+                        i += 2 + n
+                        continue
+                    out.append({'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', '"': '"', '\\': '\\'}[e])
+                    i += 2
+                    continue
+                out.append(c)
+                i += 1
+            i += 1
+            return ''.join(out)
+        def put(table, path, v):
+            for k in path[:-1]:
+                table = table.setdefault(k, {})
+            assert path[-1] not in table, path
+            table[path[-1]] = v
+        def value():
+            nonlocal i
+            ws()
+            c = text[i]
+            if c in '"\'':
+                return string()
+            if c == '{':
+                i += 1
+                table = {}
+                ws()
+                if text[i] == '}':
+                    i += 1
+                    return table
+                while True:
+                    path = keys()
+                    assert text[i] == '=', text[i:]
+                    i += 1
+                    put(table, path, value())
+                    ws()
+                    if text[i] == '}':
+                        i += 1
+                        return table
+                    assert text[i] == ',', text[i:]
+                    i += 1
+            if c == '[':
+                i += 1
+                items = []
+                while True:
+                    ws()
+                    if text[i] == ']':
+                        i += 1
+                        return items
+                    items.append(value())
+                    ws()
+                    if text[i] == ',':
+                        i += 1
+            for word, v in (('true', True), ('false', False)):
+                if text.startswith(word, i):
+                    i += len(word)
+                    return v
+            start = i
+            while i < len(text) and text[i] in '+-0123456789._eE':
+                i += 1
+            n = text[start:i].replace('_', '')
+            assert n, text[start:]
+            return float(n) if any(ch in n for ch in '.eE') else int(n)
+        result = {}
+        path = keys()
+        assert text[i] == '=', text[i:]
+        i += 1
+        put(result, path, value())
+        ws()
+        assert i == len(text), text[i:]
+        return result
 signal.alarm(20)
 from pathlib import Path
 
 argv = sys.argv[1:]
 launch = {}
 while argv and argv[0] == '-c':
-    entry = tomllib.loads(argv[1])
+    entry = toml_loads(argv[1])
     assert len(entry) == 1
     launch.update(entry)
     argv = argv[2:]
