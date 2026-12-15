@@ -75,22 +75,37 @@ fn normalized_codex_events_drive_running_turn_progress() {
 fn exact_nested_isolation_map() {
     let inventory = json!({"config":{"mcp_servers":{"user.server":{"enabled":true}}},"layers":[{"config":{"mcp_servers":{"project":{"enabled":true}}}}]});
     let pons = json!({"enabled":true,"command":"/bin/pons","args":["mcp"],"env":{"PONS_CHAT":"/repo/sub"}});
+    let config = isolation::isolation_config(
+        &inventory,
+        Path::new("/repo/sub"),
+        Path::new("/repo"),
+        pons.clone(),
+    )
+    .unwrap();
     assert_eq!(
-        client::isolation_config(
-            &inventory,
-            Path::new("/repo/sub"),
-            Path::new("/repo"),
-            pons.clone()
-        )
-        .unwrap(),
-        json!({
-            "mcp_servers":{"user.server":{"enabled":false},"project":{"enabled":false},"pons":pons},
-            "features":{"apps":false,"plugins":false},
-            "projects":{"/repo/sub":{"trust_level":"untrusted"},"/repo":{"trust_level":"untrusted"}}
-        })
+        config["mcp_servers"],
+        json!({"user.server":{"enabled":false},"project":{"enabled":false},"pons":pons})
     );
+    assert_eq!(
+        config["projects"],
+        json!({"/repo/sub":{"trust_level":"untrusted"},"/repo":{"trust_level":"untrusted"}})
+    );
+    assert_eq!(config["notify"], json!([]));
+    assert_eq!(config["features"]["hooks"], false);
+    assert_eq!(config["features"]["codex_hooks"], false);
+    assert_eq!(
+        config["features"]["code_mode"],
+        json!({"enabled":false,"direct_only_tool_namespaces":["mcp__pons"],"excluded_tool_namespaces":[]})
+    );
+    assert_eq!(
+        config["features"]["code_mode_host"],
+        json!({"enabled":false,"disable_in_process_fallback":false})
+    );
+    assert_eq!(config["features"]["non_prefixed_mcp_tool_names"], false);
+    assert_eq!(config["otel"]["exporter"], "none");
+    assert!(config.as_object().unwrap().keys().all(|k| !k.contains('.')));
     assert!(
-        client::isolation_config(
+        isolation::isolation_config(
             &json!({}),
             Path::new("/repo"),
             Path::new("/repo"),
@@ -105,7 +120,7 @@ fn only_enforced_pons_tools_bypass_codex_approval() {
     chat::tests::temp_home();
     let root = Path::new("/repo");
     let server = pons_server(root, Some("gpt-test"), "chat-binding");
-    let config = client::isolation_config(
+    let config = isolation::isolation_config(
         &json!({"config":{"mcp_servers":{"other":{"enabled":true}}}}),
         root,
         root,
@@ -159,6 +174,18 @@ fn usage_differences_and_reset_are_not_lifetime_costs() {
 fn fake_app_server_contract() {
     for case in [
         "normal",
+        "notify_start",
+        "hooks_start",
+        "notify_resume",
+        "hooks_resume",
+        "managed_layer",
+        "managed_requirements",
+        "missing_layers",
+        "shell_set",
+        "provider_route",
+        "code_mode_start",
+        "code_mode_resume",
+        "code_mode_nested",
         "inherited_pons",
         "orphan",
         "question",
@@ -222,9 +249,37 @@ fn fake_app_server_contract() {
         )
         .env("PONS_DAEMON", "off")
         .env("PONS_CODEX_CASE", case)
+        .env("OPENAI_BASE_URL", "https://must-not-inherit.invalid")
+        .env("HTTPS_PROXY", "https://must-not-inherit.invalid")
+        .env(
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "https://must-not-inherit.invalid",
+        )
+        .env("CODEX_SQLITE_HOME", "/must-not-inherit")
+        .env("BASH_ENV", "/must-not-inherit")
+        .env("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "0")
         .env("PONS_CODEX_RECORD", tmp.path().join("rpc.jsonl"))
         .env("PONS_CODEX_TEST_ROOT", &root);
         let out = cmd.output().unwrap();
+        if !out.status.success() {
+            for dir in std::fs::read_dir(tmp.path().join("pons/chat"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if let Ok(files) = std::fs::read_dir(dir.path().join("turns")) {
+                    for file in files
+                        .flatten()
+                        .filter(|f| f.path().extension().is_some_and(|e| e == "stderr"))
+                    {
+                        eprintln!(
+                            "fake {case}: {}",
+                            std::fs::read_to_string(file.path()).unwrap_or_default()
+                        );
+                    }
+                }
+            }
+        }
         assert!(
             out.status.success(),
             "{case}: {}\n{}",
@@ -376,6 +431,9 @@ fn fake_driver() {
         "normal"
             | "extra_resume"
             | "extra_resume_status"
+            | "notify_resume"
+            | "hooks_resume"
+            | "code_mode_resume"
             | "crash"
             | "runner_recovery"
             | "completed_recovery"
@@ -426,12 +484,33 @@ fn fake_driver() {
         );
     }
 
+    assert!(
+        !Path::new(&format!(
+            "{}.escaped",
+            std::env::var("PONS_CODEX_RECORD").unwrap()
+        ))
+        .exists(),
+        "inherited program/exporter ran"
+    );
     for (_, usage, _) in &ended {
         assert_eq!(usage.cost_usd, None);
     }
     match case.as_str() {
-        "inherited_pons" | "extra_start" | "extra_status" | "api_key" | "active" | "unsafe"
-        | "version" => {
+        "inherited_pons"
+        | "extra_start"
+        | "extra_status"
+        | "api_key"
+        | "active"
+        | "unsafe"
+        | "version"
+        | "notify_start"
+        | "hooks_start"
+        | "managed_layer"
+        | "managed_requirements"
+        | "missing_layers"
+        | "shell_set"
+        | "provider_route"
+        | "code_mode_start" => {
             assert_eq!(starts, 0);
             let error = ended[0].0.as_ref().expect("expected refusal");
             // Refused before input: say so, rather than "delivery uncertain".
@@ -441,7 +520,11 @@ fn fake_driver() {
                 Delivery::Queued
             ));
         }
-        "extra_resume" | "extra_resume_status" => {
+        "extra_resume"
+        | "extra_resume_status"
+        | "notify_resume"
+        | "hooks_resume"
+        | "code_mode_resume" => {
             assert_eq!(starts, 1);
             assert!(ended[0].0.is_none());
             assert!(ended[1].0.as_ref().unwrap().contains("isolation"));
@@ -458,6 +541,15 @@ fn fake_driver() {
             assert!(*ended[0].2);
             assert!(calls.iter().any(|c| c["method"] == "turn/interrupt"));
         }
+        "code_mode_nested" => {
+            assert_eq!(starts, 1);
+            assert!(ended[0].0.is_none());
+            assert!(state.session_lanes.is_empty());
+            assert!(entries.iter().any(|e| matches!(
+                &e.entry,
+                ChatEntryKind::Assistant { text } if text.contains("code-mode host is disabled")
+            )));
+        }
         _ => {
             assert!(ended.iter().all(|e| e.0.is_none()), "{ended:?}");
             if case != "completed_recovery" && case != "orphan" {
@@ -471,8 +563,40 @@ fn fake_driver() {
             }
             if matches!(case.as_str(), "normal" | "queue") {
                 assert_eq!(starts, 2);
+                assert_eq!(
+                    entries
+                        .iter()
+                        .filter(|entry| matches!(
+                            &entry.entry,
+                            ChatEntryKind::ToolResult { name: Some(name), is_error: false, .. }
+                                if name == "mcp__pons__pons_lane_new"
+                        ))
+                        .count(),
+                    2,
+                    "Pons tools must work on both start and cold resume"
+                );
             }
         }
+    }
+    let setting = match case.as_str() {
+        "notify_start" | "notify_resume" | "managed_layer" => Some("notify"),
+        "hooks_start" | "hooks_resume" => Some("features.hooks"),
+        "managed_requirements" => Some("featureRequirements"),
+        "missing_layers" => Some("config/read.layers"),
+        "shell_set" => Some("shell_environment_policy.set"),
+        "provider_route" => Some("openai_base_url"),
+        "code_mode_start" | "code_mode_resume" => {
+            Some("features.code_mode.direct_only_tool_namespaces")
+        }
+        _ => None,
+    };
+    if let Some(setting) = setting {
+        let error = ended.last().unwrap().0.as_ref().unwrap();
+        assert!(error.contains(setting), "{error}");
+        assert!(
+            !error.contains("private-value"),
+            "diagnostics must not expose config values"
+        );
     }
     let records: Vec<Value> = std::fs::read_to_string(dir.join("turns.jsonl"))
         .unwrap()
@@ -544,7 +668,7 @@ fn inherited_pons_fields_are_never_merged() {
                 json!({"config":entry})
             };
             assert!(
-                client::isolation_config(
+                isolation::isolation_config(
                     &inventory,
                     Path::new("/repo"),
                     Path::new("/repo"),
@@ -580,4 +704,107 @@ fn a_reused_pid_is_not_killed() {
     child.kill().unwrap();
     result.unwrap();
     assert!(alive, "a reused PID must not be signalled");
+}
+
+#[test]
+fn execution_and_export_config_refuses_unsafe_effective_values_and_layers() {
+    let safe = isolation::baseline(Path::new("/repo"), Path::new("/repo")).unwrap();
+    let inventory = json!({"config":safe,"layers":[
+        {"name":{"type":"user"},"config":{"notify":["owner-program"],"hooks":{"Stop":[{"hooks":[{"type":"command","command":"owner-hook"}]}]}}},
+        {"name":{"type":"sessionFlags"},"config":safe}
+    ]});
+    isolation::verify(&inventory, &safe).unwrap();
+    for (pointer, bad) in [
+        ("/notify", json!(["program"])),
+        ("/features/hooks", json!(true)),
+        ("/features/codex_hooks", json!(true)),
+        ("/features/plugin_hooks", json!(true)),
+        ("/features/code_mode/enabled", json!(true)),
+        ("/features/code_mode/direct_only_tool_namespaces", json!([])),
+        (
+            "/features/code_mode/excluded_tool_namespaces",
+            json!(["mcp__pons"]),
+        ),
+        ("/features/code_mode_host/enabled", json!(true)),
+        (
+            "/features/code_mode_host/disable_in_process_fallback",
+            json!(true),
+        ),
+        ("/features/non_prefixed_mcp_tool_names", json!(true)),
+        (
+            "/otel/exporter",
+            json!({"otlp-http":{"endpoint":"https://private.invalid"}}),
+        ),
+        ("/otel/trace_exporter", json!("statsig")),
+        ("/otel/metrics_exporter", json!("statsig")),
+        ("/analytics/enabled", json!(true)),
+        ("/feedback/enabled", json!(true)),
+        ("/history/persistence", json!("save-all")),
+        ("/openai_base_url", json!("https://private.invalid")),
+        ("/chatgpt_base_url", json!("https://private.invalid")),
+        ("/model_provider", json!("custom")),
+        ("/allow_login_shell", json!(true)),
+        ("/features/shell_snapshot", json!(true)),
+        (
+            "/shell_environment_policy/experimental_use_profile",
+            json!(true),
+        ),
+        ("/tui/notifications", json!(true)),
+        ("/sqlite_home", json!("/private")),
+        ("/log_dir", json!("/private")),
+        ("/experimental_thread_store/type", json!("remote")),
+    ] {
+        let mut bad_inventory = inventory.clone();
+        *bad_inventory["config"].pointer_mut(pointer).unwrap() = bad;
+        let error = isolation::verify(&bad_inventory, &safe).unwrap_err();
+        assert!(error.contains(&pointer[1..].replace('/', ".")), "{error}");
+        assert!(!error.contains("private"));
+        // Missing/omitted values fail closed too.
+        *bad_inventory["config"].pointer_mut(pointer).unwrap() = Value::Null;
+        assert!(isolation::verify(&bad_inventory, &safe).is_err());
+    }
+    for config in [
+        json!({"shell_environment_policy":{"set":{"BASH_ENV":"private"}}}),
+        json!({"model_providers":{"openai":{"base_url":"https://private.invalid"}}}),
+        json!({"model_providers":{"openai":{"auth":{"command":"private"}}}}),
+        json!({"model_catalog_json":"/private"}),
+        json!({"experimental_thread_store_endpoint":"https://private.invalid"}),
+        json!({"experimental_realtime_ws_base_url":"https://private.invalid"}),
+        json!({"zsh_path":"/private"}),
+    ] {
+        let mut bad = inventory.clone();
+        bad["layers"][0]["config"] = config;
+        assert!(isolation::verify(&bad, &safe).is_err());
+    }
+    let mut structured = inventory;
+    structured["config"]["features"]["network_proxy"] =
+        json!({"enabled":false,"proxy_url":"unused"});
+    isolation::verify(&structured, &safe).unwrap();
+}
+
+#[test]
+fn launch_map_round_trips_without_dotted_keys_or_shell_interpretation() {
+    let map = json!({"notify":[],"features":{"hooks":false},"projects":{"/repo/with.dot and \"quote\"":{"trust_level":"untrusted"}}});
+    let mut command = std::process::Command::new("unused-fake");
+    isolation::configure_launch(&mut command, &map).unwrap();
+    let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+    let mut restored = serde_json::Map::new();
+    for pair in args.as_chunks::<2>().0 {
+        assert_eq!(pair[0], "-c");
+        let table: toml::Table = toml::from_str(pair[1]).unwrap();
+        assert_eq!(table.len(), 1);
+        restored.extend(
+            serde_json::to_value(table)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+    }
+    assert_eq!(Value::Object(restored), map);
+    let remote_control = command
+        .get_envs()
+        .find(|(k, _)| *k == isolation::REMOTE_CONTROL_DISABLED_ENV)
+        .and_then(|(_, v)| v);
+    assert_eq!(remote_control, Some(std::ffi::OsStr::new("1")));
 }

@@ -1,5 +1,6 @@
 //! Default-schema JSON-RPC, pinned to the 0.159.2 contract. No config writes,
 //! login, experimental API, native execution, or shared daemon connection.
+use super::isolation::{self, isolation_config};
 use crate::chat::{self, approvals};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -21,6 +22,7 @@ enum Method {
     Initialize,
     AccountRead,
     ConfigRead,
+    ConfigRequirementsRead,
     ThreadStart,
     ThreadResume,
     ThreadRead,
@@ -34,6 +36,7 @@ impl Method {
             Self::Initialize => "initialize",
             Self::AccountRead => "account/read",
             Self::ConfigRead => "config/read",
+            Self::ConfigRequirementsRead => "configRequirements/read",
             Self::ThreadStart => "thread/start",
             Self::ThreadResume => "thread/resume",
             Self::ThreadRead => "thread/read",
@@ -48,6 +51,7 @@ pub(super) struct Client {
     tree: Tree,
     root: PathBuf,
     generation: u64,
+    isolation: Value,
     questions: Vec<(Value, u64)>,
     writer: Sender<(Value, Sender<Result<(), String>>)>,
     reader: Receiver<Result<Value, String>>,
@@ -84,7 +88,9 @@ impl Client {
         if cfg!(windows) {
             return Err("Codex main chat is not supported on Windows yet".into());
         }
+        let isolation = isolation::baseline(root, &super::git_root(root)?)?;
         let mut command = Command::new("codex");
+        isolation::configure_launch(&mut command, &isolation)?;
         command
             .args(["app-server", "--listen", "stdio://"])
             .current_dir(root)
@@ -137,6 +143,7 @@ impl Client {
             tree,
             root: root.to_owned(),
             generation: 0,
+            isolation,
             questions: Vec::new(),
             writer,
             reader,
@@ -403,6 +410,7 @@ impl Client {
         pons: Value,
     ) -> Result<Value, String> {
         let inventory = self.call(Method::ConfigRead, json!({"cwd":root,"includeLayers":true}))?;
+        self.verify_config(&inventory)?;
         let config = isolation_config(&inventory, root, git_root, pons)?;
         let mut params = json!({"cwd":root,"model":model,"modelProvider":"openai","sandbox":"read-only","approvalPolicy":"never","developerInstructions":prompt,"config":config});
         let method = if let Some(id) = id {
@@ -430,7 +438,18 @@ impl Client {
         {
             return Err("Codex isolation failed: effective policy is not read-only, no network, approval never".into());
         }
+        // config/read has no threadId in 0.159.2. The launch and request maps
+        // share these controls, so this verifies the process/session layer;
+        // the response above independently verifies the thread's policy.
+        let inventory = self.call(Method::ConfigRead, json!({"cwd":root,"includeLayers":true}))?;
+        self.verify_config(&inventory)?;
         Ok(result)
+    }
+
+    fn verify_config(&mut self, inventory: &Value) -> Result<(), String> {
+        isolation::verify(inventory, &self.isolation)?;
+        let response = self.call(Method::ConfigRequirementsRead, json!({}))?;
+        isolation::verify_requirements(&response)
     }
 
     /// Called after the returned thread id is durable, before ANY turn input.
@@ -545,69 +564,6 @@ impl Client {
         }
         self.receive(timeout)
     }
-}
-
-/// One nested map, never dotted overrides. Enumerate effective AND reported
-/// layers, including skipped project layers. Feature flags exclude built-ins.
-pub(super) fn isolation_config(
-    inventory: &Value,
-    cwd: &Path,
-    git_root: &Path,
-    pons: Value,
-) -> Result<Value, String> {
-    let config = inventory["config"]
-        .as_object()
-        .ok_or("Codex config/read omitted config")?;
-    let provider = &inventory["config"]["model_providers"]["openai"];
-    if provider.get("env_key").is_some()
-        || provider.get("experimental_bearer_token").is_some()
-        || provider["requires_openai_auth"] == false
-    {
-        return Err("Codex main chat refuses API-key overrides for the OpenAI provider".into());
-    }
-    let mut servers = serde_json::Map::new();
-    let mut disable = |config: &serde_json::Map<String, Value>| -> Result<(), String> {
-        if let Some(entries) = config.get("mcp_servers") {
-            for (name, entry) in entries
-                .as_object()
-                .ok_or("Codex mcp_servers is not a table")?
-            {
-                if name == "pons"
-                    && entry.as_object().is_none_or(|fields| {
-                        fields
-                            .keys()
-                            .any(|key| !["command", "args", "enabled"].contains(&key.as_str()))
-                    })
-                {
-                    return Err(
-                        "Codex isolation refuses inherited pons fields; remove or rename that MCP entry".into(),
-                    );
-                }
-                servers.insert(name.clone(), json!({"enabled":false}));
-            }
-        }
-        Ok(())
-    };
-    disable(config)?;
-    if let Some(layers) = inventory["layers"].as_array() {
-        for layer in layers {
-            if let Some(config) = layer["config"].as_object() {
-                disable(config)?;
-            }
-        }
-    }
-    servers.insert("pons".into(), pons);
-    let mut projects = serde_json::Map::new();
-    // Codex may match trust on the resolved path (/var vs /private/var), so
-    // untrust both spellings.
-    let resolved = |p: &Path| pons_platform::paths::canonicalize(p).unwrap_or_else(|_| p.into());
-    for root in [cwd, git_root, &resolved(cwd), &resolved(git_root)] {
-        projects.insert(
-            root.to_string_lossy().into_owned(),
-            json!({"trust_level":"untrusted"}),
-        );
-    }
-    Ok(json!({"mcp_servers":servers,"features":{"apps":false,"plugins":false},"projects":projects}))
 }
 
 /// No server request may wait for an unsupported UI. Refusals cannot grant

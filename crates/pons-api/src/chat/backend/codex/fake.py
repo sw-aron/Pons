@@ -5,14 +5,55 @@ import json
 import os
 import sys
 import signal
+import copy
+import tomllib
 signal.alarm(20)
 from pathlib import Path
 
-assert sys.argv[1:] == ['app-server', '--listen', 'stdio://']
+argv = sys.argv[1:]
+launch = {}
+while argv and argv[0] == '-c':
+    entry = tomllib.loads(argv[1])
+    assert len(entry) == 1
+    launch.update(entry)
+    argv = argv[2:]
+assert argv == ['app-server', '--listen', 'stdio://']
 assert os.environ['PONS_TEST_FORBID_REAL_AGENTS'] == '1'
 case = os.environ['PONS_CODEX_CASE']
 assert all(k not in os.environ for k in ('PONS_DOOR', 'PONS_SOCKET', 'PONS_DAEMON', 'PONS_LANE'))
 record = Path(os.environ['PONS_CODEX_RECORD'])
+assert all(k not in os.environ for k in ('OPENAI_BASE_URL', 'HTTPS_PROXY', 'CODEX_SQLITE_HOME', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'BASH_ENV'))
+user = {
+    'notify': ['owner-notify', 'turn-text'],
+    'features': {'hooks': True, 'codex_hooks': True, 'plugin_hooks': True, 'plugins': True,
+                 'code_mode': {'enabled':True, 'direct_only_tool_namespaces':['other'],
+                               'excluded_tool_namespaces':['mcp__pons']},
+                 'code_mode_host': {'enabled':True, 'disable_in_process_fallback':True},
+                 'non_prefixed_mcp_tool_names': {'enabled':True, 'server_names':['pons']}},
+    'hooks': {'SessionStart': [{'hooks': [{'type':'command', 'command':'owner-hook'}]}]},
+    'otel': {'exporter': {'otlp-http': {'endpoint':'https://owner.invalid', 'protocol':'json'}}},
+    'mcp_servers': {'old.server': {'command': 'never-start'}, **({'pons': {'command': 'old', 'env': {'PONS_DOOR':'bad'}, 'cwd':'/bad', 'env_vars':['PONS_DOOR']}} if case == 'inherited_pons' else {})}
+}
+project = {'mcp_servers': {'project-server': {'command':'never-start'}}}
+def merge(base, overlay):
+    result = copy.deepcopy(base)
+    for k, v in overlay.items():
+        if isinstance(v, dict) and isinstance(result.get(k), dict): result[k] = merge(result[k], v)
+        else: result[k] = copy.deepcopy(v)
+    return result
+process_config = merge(user, launch)
+opened = False
+thread_config = None
+
+def escaped(setting):
+    with Path(str(record)+'.escaped').open('a') as log:
+        log.write(setting+'\n')
+
+# Process-scoped exporter is initialized before the first JSON-RPC message.
+if process_config.get('otel', {}).get('exporter') != 'none': escaped('otel.exporter')
+# The owner's state DB holds an enabled remote-control enrollment for client
+# 'pons'; ResolvePersisted startup would connect unless the internal marker is set.
+if os.environ.get('CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED') != '1': escaped('remote_control')
 with Path(str(record)+'.pids').open('a') as pids:
     pids.write(str(os.getpid())+'\n')
 thread = 'thread-pons-test'
@@ -34,8 +75,28 @@ def history():
 def count(method):
     return sum(r.get('method') == method for r in history())
 
+def feature_enabled(config, name, default=False):
+    value = config.get('features', {}).get(name, default)
+    return value.get('enabled', default) if isinstance(value, dict) else value
+
+def model_tool_error(config, force_nested=False):
+    # Model metadata chooses CodeModeOnly regardless of features.code_mode.
+    # spec_plan.rs preserves DirectModelOnly namespaces as direct JSON calls.
+    features = config.get('features', {})
+    mode = features.get('code_mode', {})
+    namespace = 'pons' if feature_enabled(config, 'non_prefixed_mcp_tool_names') else 'mcp__pons'
+    direct = isinstance(mode, dict) and namespace in mode.get('direct_only_tool_namespaces', [])
+    if direct and not force_nested:
+        return None
+    host = features.get('code_mode_host', True)
+    fallback_flag = isinstance(host, dict) and host.get('disable_in_process_fallback', False)
+    if not feature_enabled(config, 'code_mode_host', True) and not fallback_flag:
+        return 'Code Mode is unavailable because code-mode host is disabled'
+    return None
+
 def finish():
     global active
+    if thread_config.get('notify'): escaped('notify')
     n = count('turn/start')
     # Several model steps, cumulative thread totals (cached input is included).
     for total in [(100*n-20, 20*n, 30*n), (100*n, 20*n, 50*n)]:
@@ -68,12 +129,34 @@ for line in sys.stdin:
         assert p == {'refreshToken': False}
         reply(req, {'account': {'type': 'apiKey' if case == 'api_key' else 'chatgpt'}})
     elif method == 'config/read':
-        reply(req, {'config': {'mcp_servers': {'old.server': {'command': 'never-start'}, **({'pons': {'command': 'old', 'env': {'PONS_DOOR':'bad'}, 'cwd':'/bad', 'env_vars':['PONS_DOOR']}} if case == 'inherited_pons' else {})}},
-                    'layers': [{'config': {'mcp_servers': {'project-server': {'command':'never-start'}}}}]})
+        assert p['includeLayers'] is True and Path(p['cwd']).resolve() == Path.cwd().resolve()
+        effective = copy.deepcopy(process_config)
+        layers = [{'name':{'type':'user'}, 'config':user}, {'name':{'type':'project'}, 'config':project}, {'name':{'type':'sessionFlags'}, 'config':launch}]
+        if (case in ('notify_start', 'hooks_start') and opened) or (case in ('notify_resume', 'hooks_resume') and opened and count('thread/resume')):
+            setting = 'notify' if case.startswith('notify') else 'hooks'
+            if setting == 'notify': effective['notify'] = ['managed-notify']
+            else: effective['features']['hooks'] = True
+        if case == 'managed_layer' and opened:
+            layers.append({'name':{'type':'legacyManagedConfigTomlFromMdm'}, 'config':{'notify':['managed-notify']}})
+        if case == 'missing_layers' and opened: layers = None
+        if case == 'shell_set' and opened: effective['shell_environment_policy']['set'] = {'BASH_ENV':'private-value'}
+        if case == 'provider_route' and opened: effective['openai_base_url'] = 'https://private-value.invalid'
+        if opened and (case == 'code_mode_start' or (case == 'code_mode_resume' and count('thread/resume'))):
+            effective['features']['code_mode']['direct_only_tool_namespaces'] = []
+        reply(req, {'config':effective, 'layers':layers})
+    elif method == 'configRequirements/read':
+        reply(req, {'requirements':{'featureRequirements':{'hooks':True}} if case == 'managed_requirements' and opened else None})
     elif method in ('thread/start', 'thread/resume'):
-        assert count('config/read') == count('thread/start') + count('thread/resume')
+        assert not opened, 'each fake process opens one thread'
         cfg = p['config']
-        assert cfg['features'] == {'apps': False, 'plugins': False}
+        assert cfg['features']['apps'] is False and cfg['features']['plugins'] is False
+        assert all(cfg[k] == v for k, v in launch.items()), 'request and process controls must match'
+        thread_config = merge(process_config, cfg)
+        if thread_config['features'].get('hooks', True) or thread_config['features'].get('codex_hooks', True): escaped('hooks')
+        host = thread_config['features'].get('code_mode_host', True)
+        if feature_enabled(thread_config, 'code_mode_host', True) or (isinstance(host, dict) and host.get('disable_in_process_fallback', False)):
+            escaped('unsandboxed code_mode_host provider')
+        opened = True
         assert cfg['mcp_servers']['old.server'] == {'enabled': False}
         assert cfg['mcp_servers']['project-server'] == {'enabled': False}
         assert cfg['mcp_servers']['pons']['enabled'] is True
@@ -116,6 +199,8 @@ for line in sys.stdin:
         reply(req, {'thread': {'id':thread, 'status':{'type':'active' if case == 'active' else 'idle'}}})
     elif method == 'turn/start':
         assert not active, 'turn/start would steer an active turn!'
+        assert count('config/read') == 2 * (count('thread/start') + count('thread/resume')), 'verify after every open'
+        assert count('configRequirements/read') == count('config/read')
         assert p['threadId'] == thread
         assert p['approvalPolicy'] == 'never'
         assert p['sandboxPolicy'] == {'type':'readOnly', 'networkAccess':False}
@@ -134,6 +219,13 @@ for line in sys.stdin:
             sys.exit(3)
         tool = {'type':'mcpToolCall', 'id':'lane-'+turn, 'server':'pons', 'tool':'pons_lane_new',
                 'arguments':{'name':'test-lane'}, 'status':'inProgress'}
+        error = model_tool_error(thread_config, force_nested=case == 'code_mode_nested')
+        if error:
+            # A failed code-mode cell never reaches MCP and cannot create a lane.
+            note('item/completed', {'turnId':turn, 'item':{
+                'type':'agentMessage', 'id':'blocked-'+turn, 'text':error}})
+            finish()
+            continue
         note('item/started', {'turnId':turn, 'item':tool})
         # Model 0.159.2's own MCP gate, before Pons's --enforce policy.
         if server.get('default_tools_approval_mode') != 'approve':

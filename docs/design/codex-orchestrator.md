@@ -221,6 +221,68 @@ Before enabling the adapter, establish all of these:
    restriction cannot be established, refuse startup. If Codex ever runs in
    Pons's sandbox, first extend its `CODEX_HOME` protection to skills,
    plugins and profile files.
+
+   **F10 implementation (#274, 0.159.2):** `codex/isolation.rs` defines a
+   shared nested launch/thread map. `notify = []` is independent of the hooks
+   feature gate. Disable `features.hooks`, its `codex_hooks` alias, plugin
+   hooks and plugins; `[hooks]` and `hooks.json` are additive and cannot be
+   cleared with an empty table. Disable all OTEL exporters, analytics and
+   feedback before process bootstrap as well as at thread open. Disable
+   shared input-history persistence (retain native resumable rollouts), pin
+   SQLite/log paths to the existing home, disable shell snapshots/login/profile
+   loading, and disable the audited native export/host-execution capabilities.
+   Pin the built-in OpenAI provider and standard ChatGPT route; strip inherited
+   endpoint/proxy/telemetry/shell-startup environment overrides. Set the
+   internal `CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1` marker: a
+   persisted remote-control enrollment lives in the state DB, not config, and
+   `features.remote_control` is a removed no-op in 0.159.2. Refuse settings
+   that cannot safely be cleared by deep merge, including OpenAI provider
+   definitions/command auth, shell `set`, model catalogs and custom realtime
+   or retired remote-store endpoints.
+
+   The implementation checks `config/read {includeLayers:true,cwd}` and
+   `configRequirements/read` before and after every start/resume, plus the
+   thread response's provider/sandbox/approval fields. Missing verification,
+   unsafe effective values and active managed config fail before turn input
+   with setting names only. 0.159.2 `config/read` does **not** read a thread's
+   request overrides; applying the same controls via launch `-c` values is
+   essential. Each CLI key is top-level, with nested TOML values, never a
+   dotted path. Fake tests retain hostile user notify/hooks entries, flag
+   execution unless disabled, model process-scoped exporters, and reject
+   post-start/resume conflicts and managed requirements. This proves the
+   adapter contract only. The owner's F10 re-check passed notify isolation
+   but found F11: the disabled code-mode host blocked Pons calls. Release
+   checks and the no-managed-config prerequisite remain in force.
+
+   **F11 direct-tool path (#274, pinned 0.159.2 source audit):** the local
+   host is spawned with ordinary `Command::spawn`, outside the native OS
+   sandbox. Its bare V8 runtime has no OS APIs or imports; nested calls return
+   through Codex's tool dispatcher and the MCP policy gate. This is not the
+   required OS boundary, so do not enable it. Instead set
+   `features.code_mode = { enabled = false, direct_only_tool_namespaces = ["mcp__pons"], excluded_tool_namespaces = [] }`.
+   `core/src/tools/spec_plan.rs` keeps these tools `DirectModelOnly`, skips
+   deferral and code-mode-only hiding, and excludes them from nested exec.
+   Model metadata takes precedence over the code-mode boolean flags, but
+   does not remove this direct namespace exception. Direct calls use the
+   same MCP handler and Pons's `--enforce` on every call.
+
+   Pin `non_prefixed_mcp_tool_names=false` and the host table to
+   `{ enabled = false, disable_in_process_fallback = false }`. Surprisingly,
+   `core/src/thread_manager.rs` selects the process host if **either** host
+   field is true; the latter is not an OS sandbox switch. No remote-host CLI
+   option is passed (transport is CLI-only, not a config/read attestation).
+   Preserve all other F10 controls. Apply these leaves at launch and on
+   start/resume, and verify them with `config/read` before and after each
+   start/resume; the fake models code-mode-only tool failure with the host
+   off unless Pons has the explicit direct route, plus hostile inherited
+   namespace/host settings and post-open routing conflicts. Repeat real
+   lane creation, cold resume/restart, provider settle and the F10 process
+   watch before release. Native code-mode cells still fail closed: with a
+   code-mode-only model, Codex's own shell and file tools are reachable only
+   through `exec`, so such a chat works through Pons tools alone. Audit:
+   `.pons-private/code-mode.md` in lane codex-code-mode-host; F10 evidence:
+   its `.pons-private/f10/` (copied from lane codex-config-exec-isolation).
+
 7. A repo's own project config layer (`config/read` with `cwd`) is input
    from whoever can commit to the repo. It must not add MCP servers, hooks or
    tools to the orchestrator. Round 2 showed a trusted repo's

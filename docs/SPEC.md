@@ -2378,6 +2378,80 @@ sandbox/approval settings are checked too: read-only, network disabled,
 same fresh config and verification path. This is enumerate-and-disable with
 a post-start check, not a guarantee that an unwanted process never starts.
 
+**Host execution and exports (#274, F10).** The 0.159.2 isolation map also
+sets `notify = []` and disables lifecycle hooks (including the `codex_hooks`
+alias and plugin hooks). Empty hook tables are insufficient: Codex discovers
+inline hooks and `hooks.json` additively across layers. Both hook features and
+plugins must be off. All three OTEL exporters are `none`; prompt/response/
+guardian and tool-result logging, analytics and feedback are disabled.
+`history.persistence = "none"` disables the shared input-history file;
+resumable rollouts still remain in the owner's existing `CODEX_HOME/sessions`.
+SQLite and logs are pinned to that home, with no alternate export directory.
+
+The same nested controls are supplied as top-level `-c` TOML values **before
+app-server bootstrap** and in every thread start/resume map. This matters
+because telemetry initializes at process startup, and 0.159.2 `config/read`
+has no thread selector: a thread-only override cannot establish the process's
+policy. No dotted override keys or owner config edits are used. The model
+provider stays `openai`, `openai_base_url` is empty (normal ChatGPT routing),
+and `chatgpt_base_url` is the standard ChatGPT backend. Inherited OpenAI
+provider definitions, command-backed auth, shell environment `set` entries,
+custom model catalogs, realtime endpoints and retired remote thread-store
+endpoints are refused where they cannot be reliably cleared by deep merge.
+Unused non-OpenAI provider definitions cannot be selected. API-key, endpoint,
+proxy, telemetry, shell-startup and other `CODEX_*` environment overrides are
+removed from the child, preserving `CODEX_HOME` and the owner's sign-in.
+ChatGPT remote control is not a config setting: a stdio app-server looks up a
+persisted enrollment for its client name in the owner's state database and
+would connect if one were enabled. Pons sets 0.159.2's internal
+`CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1` marker so the chat's
+app-server never enrolls, and never calls remote-control methods.
+
+Login shells, shell snapshots/profile loading, proxy features, native
+subagents, memory generation, browser/computer use, realtime, image generation,
+web search, code-mode hosts/prewarming and automatic dependency installation
+are disabled by their versioned config controls. Ordinary native commands
+remain subject to the checked read-only/no-network sandbox and never approval.
+TUI notifications and update checks are disabled too. Skills/instructions
+are not executable authority; Pons's tool policy and sandbox still apply.
+
+**Direct Pons tools (#274, F11).** Codex 0.159.2's stable, default-on
+code-mode host is a separate local process running model JavaScript in V8;
+it is not launched inside the native read-only/no-network OS sandbox. V8
+exposes tool callbacks but no filesystem, network, process or environment
+APIs. That runtime boundary is not a substitute for the required OS sandbox,
+so Pons keeps the host off. Model metadata can still select code-mode-only
+despite `features.code_mode=false`, which made F10 block Pons tool calls.
+The narrower supported path is
+`features.code_mode = { enabled = false, direct_only_tool_namespaces = ["mcp__pons"], excluded_tool_namespaces = [] }`:
+Pons tools remain direct JSON calls even in code-mode-only mode, without
+deferral or JavaScript execution. They still traverse the same MCP handler
+and every call reaches Pons's session-bound `--enforce` check.
+
+Pin `features.non_prefixed_mcp_tool_names=false` to keep that namespace
+stable, and `features.code_mode_host = { enabled = false, disable_in_process_fallback = false }`.
+In 0.159.2 either host field being true selects the standalone host provider;
+the fallback flag does not sandbox it. Both fields and the direct-tool lists
+are verified before and after every start/resume. No remote host CLI argument
+is passed. Native code-mode cells remain unavailable; no model catalog is
+rewritten to force direct mode. Fake tests require this direct path for Pons
+calls with the host off, and reject lost routing on start/resume. Real lane
+creation, cold resume, provider settle and process-tree checks must be
+repeated before release; this source audit and fake coverage do not clear #274.
+
+Before **and after** each thread start/resume, `config/read` with layers must
+report the pinned controls, and `configRequirements/read` must report no
+managed requirements. Any conflicting effective value, unreadable/missing
+verification field, active nonempty managed/unknown layer, or un-clearable
+execution/export setting refuses the chat before a turn and names the
+setting without printing its value. Overridden user notify/hook entries are
+permitted only with the disabling controls verified. The thread response
+separately confirms OpenAI/read-only/no-network/never. These checks do not
+prove that managed startup code could never run before the first response;
+managed configuration remains unsupported and the real-machine release gate
+still applies. Repeat the F10 turn-end, resume and provider-switch checks
+before release. Claude remains the default.
+
 Pons saves the returned native thread id before sending any turn input.
 Queued messages wait until completion; each subsequent turn cold-resumes the
 saved thread and verifies it is idle. `chat.json` records connection generation,
@@ -2481,7 +2555,7 @@ Automated tests use only a scripted fake with isolated homes and
 `codex sandbox` must deny writes and AF_UNIX access to ponsd; one real chat
 turn creates a lane; resume isolation must hold on a saved real thread; and
 managed configuration must be absent. The real-machine L161 checks (#274)
-found the MCP approval blocker above; the fixes use fake agents only and do not
+found the MCP approval blocker and inherited notify execution (F10); the fixes use fake agents only and do not
 clear the release gate. Repeat real lane creation, resume and provider-switch
 checks with these fixes, plus the outstanding desktop/phone checks, before
 shipping Codex selection. Claude remains the default.
@@ -7536,3 +7610,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-14 | Progress heartbeats (L159, #272): deterministic local facts on existing status responses, with a separate daemon status tick, so silent delegated work stays visible without paid periodic turns. Stall transitions use the existing Pons event queue; recovery and queue handoffs are UI-only under `progress.notify = "changes"` pending the owner's wake-policy decision (default `stalled`). Deduplication lives beside the receiving chat's queue and unflushed transcript entries in one atomic state update, rather than a daemon-local set or a separately saved cursor that could repeat or lose a notice on restart. |
 | 2026-12-14 | Codex repo main chats (#268, L155 step 4; owner decisions 29–36): expose the app-server adapter for repo chats, leaving General on Claude. Provider changes settle and archive the old session before applying the new choice and briefing; a failed settle holds the switch and its queued messages. Bind door-less MCP enforcement to a Pons session id created before Codex returns its thread id, reject inherited Pons server fields, and require the old connection's child to be gone before resuming. Retain the defensive native-question handler with question IDs and show unknown dollar coverage explicitly; #274 below corrects the release-1 question capability claim. The first release selects Ask, delegates all edits, accepts text and file paths without images and has no steering; real-machine sandbox/resume checks remain release gates. |
 | 2026-12-14 | Codex real-machine findings (#274, L161): approve tools only on the enforced Pons MCP entry so Codex's redundant approval gate does not reject them; explicitly use the running daemon's socket. Release 1 asks questions in prose or Pons decisions, without experimental tools. Keep the full MCP inventory check despite 0.159.2's extra discovery child. Interrupted input can remain in native history; warn before resending, and display absent context usage as unavailable. Fake-only fixes do not clear the real-machine release gates. |
+| 2026-12-14 | Codex code-mode routing (#274 F11): retain the F10 host disable because the standalone V8 host is outside the native OS sandbox. Use 0.159.2's `direct_only_tool_namespaces` for `mcp__pons` so model metadata selecting code-mode-only cannot hide Pons tools. Pin namespace spelling and both host fields false (either true selects the host), and verify them on every open. Direct calls retain the enforced MCP policy. Fake coverage is not release clearance. |

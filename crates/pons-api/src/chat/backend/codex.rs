@@ -1,6 +1,7 @@
 //! Codex repo-chat transport. The runner owns stdio; it never replays uncertain
 //! input, falls back to exec, or reconnects to a shared Codex daemon.
 mod client;
+mod isolation;
 mod parser;
 #[cfg(test)]
 mod tests;
