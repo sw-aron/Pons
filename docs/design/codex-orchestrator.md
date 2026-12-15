@@ -527,9 +527,10 @@ existing `CODEX_HOME`. A required managed server that conflicts with
 Pons-only must refuse startup. This is narrower than moving credentials or
 replacing the entire Codex home. Exposing the existing user/project loader
 switches helps, but alone it does not exclude bundled, plugin or built-in
-servers. Neither interface exists in 0.159.2. Ready-to-file text is in
-`.pons-private/isolation/upstream-request.md`. Decision 30 still gates the
-release unless the owner accepts the round-2 recipe as an interim step.
+servers. Neither interface exists in 0.159.2. Decision 37 (2026-12-14): the
+owner chose not to file this upstream, publicly or privately. Pons keeps the
+fail-closed workaround (decision 36). The draft, updated with findings F1–F12,
+is kept for reference in `codex-strict-config-request.md`.
 
 When that interface exists, a fake-Codex regression should require it in the
 spawn argv before `initialize`. Seed user, project and plugin server fixtures.
