@@ -198,6 +198,17 @@ pub fn decide(
 /// wait. Reading damaged/missing state yields no session and fails closed.
 pub fn check(root: &Path, session: &str, tool: &str, input: &Value) -> Result<Decision, String> {
     let state = super::read_state(&super::chat_dir(root), root);
+    require_session(&state, session)?;
+    Ok(decide(
+        root,
+        tool,
+        input,
+        &state.always_allow,
+        super::effective_approval_mode(&state),
+    ))
+}
+
+pub(super) fn require_session(state: &super::ChatState, session: &str) -> Result<(), String> {
     let binding = if state.backend == super::ChatBackend::Codex {
         state
             .codex
@@ -209,13 +220,7 @@ pub fn check(root: &Path, session: &str, tool: &str, input: &Value) -> Result<De
     if session.is_empty() || binding != Some(session) {
         return Err("Pons doesn't know this chat session (it may have ended or reset)".into());
     }
-    Ok(decide(
-        root,
-        tool,
-        input,
-        &state.always_allow,
-        super::effective_approval_mode(&state),
-    ))
+    Ok(())
 }
 
 /// Captured once by the trusted MCP launcher, never from tool arguments.
@@ -226,6 +231,16 @@ pub struct Enforcement {
     root: PathBuf,
     session: String,
     actor: String,
+}
+
+tokio::task_local! {
+    // Each tools/call has its own scope, including handler-specific cards
+    // (protected paths/secrets) raised after the initial policy gate.
+    static CALL_WAITER: (Enforcement, tokio::sync::watch::Receiver<bool>);
+}
+
+pub(super) fn current_waiter() -> Option<(Enforcement, tokio::sync::watch::Receiver<bool>)> {
+    CALL_WAITER.try_with(Clone::clone).ok()
 }
 
 impl Enforcement {
@@ -253,6 +268,52 @@ impl Enforcement {
         })
     }
 
+    pub async fn with_cancellation<T>(
+        &self,
+        cancelled: impl std::future::Future<Output = ()> + Send,
+        operation: impl std::future::Future<Output = T> + Send,
+    ) -> T {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let operation = CALL_WAITER.scope((self.clone(), receiver), operation);
+        tokio::pin!(operation, cancelled);
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => {
+                sender.send_replace(true);
+                // Keep polling so a card being created can return its id and
+                // close. Do not attempt to undo an already dispatched action.
+                operation.await
+            }
+            result = &mut operation => result,
+        }
+    }
+
+    pub(super) async fn ask_from_tool(
+        &self,
+        root: &Path,
+        mut request: ApprovalRequest,
+        mut cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Approval, String> {
+        if *cancelled.borrow() {
+            return Err("Codex stopped waiting".into());
+        }
+        if root != self.root {
+            return Err("this approval belongs to another chat than the enforced session".into());
+        }
+        let tool = request
+            .tool
+            .strip_prefix("mcp__pons__")
+            .unwrap_or(&request.tool)
+            .to_owned();
+        request.timeout_secs = Some(approvals::timeout().as_secs_f64());
+        let input = request.input.clone();
+        self.request_approval(request, &tool, &input, async move {
+            // A dropped sender also means the call is no longer waiting.
+            let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+        })
+        .await
+    }
+
     async fn decision(
         &self,
         client: &mut crate::Client,
@@ -275,7 +336,12 @@ impl Enforcement {
 
     /// No `dispatch`: neither daemon-off nor a dropped connection can fall
     /// back to local policy/approval state. Even allowed reads contact ponsd.
-    pub async fn enforce(&self, tool: &str, input: &Value) -> Result<(), String> {
+    pub async fn enforce(
+        &self,
+        tool: &str,
+        input: &Value,
+        cancelled: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<(), String> {
         let mut client = crate::Client::connect(&crate::socket_path())
             .await
             .map_err(|e| format!("Pons enforcement requires ponsd: {e}"))?;
@@ -300,30 +366,70 @@ impl Enforcement {
             timeout_secs: Some(approvals::timeout().as_secs_f64()),
             ..Default::default()
         };
+        let approval = self
+            .request_approval(request, tool, input, cancelled)
+            .await?;
+        if approval.status == ApprovalStatus::Allowed {
+            Ok(())
+        } else {
+            Err(approvals::refused_message(&approval))
+        }
+    }
+
+    async fn request_approval(
+        &self,
+        request: ApprovalRequest,
+        tool: &str,
+        input: &Value,
+        cancelled: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<Approval, String> {
+        let mut client = crate::Client::connect(&crate::socket_path())
+            .await
+            .map_err(|e| e.to_string())?;
         let approval: Approval = crate::decode(
             client
                 .call(&self.root, crate::Request::ChatApprovalRequest { request })
                 .await?,
         )?;
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            if let Decision::Deny(why) = self.decision(&mut client, tool, input).await? {
-                return Err(why);
+        // Do not drop approval creation on cancellation: it could already be
+        // persisted with its reply in flight. Obtain its identity, then cancel.
+        let waiting = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if let Decision::Deny(why) = self.decision(&mut client, tool, input).await? {
+                    return Err(why);
+                }
+                let approvals: Vec<Approval> = crate::decode(
+                    client
+                        .call(&self.root, crate::Request::ChatApprovals { all: true })
+                        .await?,
+                )?;
+                let current = approvals
+                    .iter()
+                    .find(|a| a.id == approval.id && a.created_at == approval.created_at)
+                    .ok_or("the approval disappeared")?;
+                match current.status {
+                    ApprovalStatus::Pending => {}
+                    _ => return Ok(current.clone()),
+                }
             }
-            let approvals: Vec<Approval> = crate::decode(
-                client
-                    .call(&self.root, crate::Request::ChatApprovals { all: true })
-                    .await?,
-            )?;
-            let current = approvals
-                .iter()
-                .find(|a| a.id == approval.id && a.created_at == approval.created_at)
-                .ok_or("the approval disappeared")?;
-            match current.status {
-                ApprovalStatus::Pending => {}
-                ApprovalStatus::Allowed => return Ok(()),
-                _ => return Err(approvals::refused_message(current)),
+        };
+        tokio::pin!(cancelled);
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => {
+                // A partially read polling RPC cannot share this connection.
+                let mut cleanup = crate::Client::connect(&crate::socket_path()).await.map_err(|e| e.to_string())?;
+                let reply = cleanup.call(&self.root, crate::Request::ChatApprovalCancel {
+                    session_id: self.session.clone(),
+                    id: approval.id,
+                    created_at: approval.created_at,
+                    waiter_pid: std::process::id(),
+                }).await?;
+                let _: Option<Approval> = crate::decode(reply)?;
+                Err("Codex stopped waiting".into())
             }
+            result = waiting => result,
         }
     }
 }

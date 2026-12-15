@@ -84,11 +84,15 @@ impl Drop for Client {
 }
 
 impl Client {
-    pub(super) fn spawn(root: &Path, stderr: &Path) -> Result<Self, String> {
+    pub(super) fn spawn(root: &Path, stderr: &Path, pons: &Value) -> Result<Self, String> {
         if cfg!(windows) {
             return Err("Codex main chat is not supported on Windows yet".into());
         }
-        let isolation = isolation::baseline(root, &super::git_root(root)?)?;
+        let mut isolation = isolation::baseline(root, &super::git_root(root)?)?;
+        // config/read is process-scoped in 0.159.2. Pin the enforced server
+        // before bootstrap as well as on thread/start and thread/resume so
+        // its timeout (and identity) can actually be verified on each open.
+        isolation["mcp_servers"] = json!({"pons":pons});
         let mut command = Command::new("codex");
         isolation::configure_launch(&mut command, &isolation)?;
         command

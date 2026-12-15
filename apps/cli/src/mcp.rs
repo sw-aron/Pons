@@ -6157,51 +6157,67 @@ impl ServerHandler for PonsMcp {
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        // An MCP connection's tool (L127): its arguments are the server's.
-        let connection_tool = connections::split_tool(&request.name).is_some();
-        if approvals::in_run()
-            && !connection_tool
-            && let Some(args) = request.arguments.as_mut()
-        {
-            approvals::own_actor(args);
-        }
-        let tool = request.name.as_ref();
-        let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
-        if approvals::in_run()
-            && let Some(why) = approvals::owner_only_refusal(tool, &input)
-        {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
-        }
-        let door = pons_api::door::served();
-        let checked = if door {
-            approvals::door_check(&self.default_repo, tool, &input).await
-        } else if let Some(enforcement) = &self.enforcement {
-            match enforcement {
-                // An unknown name never reaches the owner as a card.
-                Ok(_) if !connection_tool && !self.tool_router.has_route(tool) => {
-                    Err(format!("{tool} isn't a Pons tool"))
-                }
-                Ok(policy) => policy.enforce(tool, &input).await,
-                Err(why) => Err(why.clone()),
+        let cancellation = context.ct.clone();
+        let operation = async {
+            // An MCP connection's tool (L127): its arguments are the server's.
+            let connection_tool = connections::split_tool(&request.name).is_some();
+            if approvals::in_run()
+                && !connection_tool
+                && let Some(args) = request.arguments.as_mut()
+            {
+                approvals::own_actor(args);
             }
-        } else {
-            Ok(())
+            let tool = request.name.as_ref();
+            let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
+            if approvals::in_run()
+                && let Some(why) = approvals::owner_only_refusal(tool, &input)
+            {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+            }
+            let door = pons_api::door::served();
+            let checked = if door {
+                approvals::door_check(&self.default_repo, tool, &input).await
+            } else if let Some(enforcement) = &self.enforcement {
+                match enforcement {
+                    // An unknown name never reaches the owner as a card.
+                    Ok(_) if !connection_tool && !self.tool_router.has_route(tool) => {
+                        Err(format!("{tool} isn't a Pons tool"))
+                    }
+                    Ok(policy) => policy.enforce(tool, &input, context.ct.cancelled()).await,
+                    Err(why) => Err(why.clone()),
+                }
+            } else {
+                Ok(())
+            };
+            if let Err(why) = checked {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+            }
+            if self.enforcement.is_some() && context.ct.is_cancelled() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "Codex stopped waiting",
+                )])
+                .into());
+            }
+            if connection_tool {
+                return Ok(self.call_connection_tool(tool, input).await.into());
+            }
+            // Enforcement already includes owner questions. The door and legacy
+            // paths retain their existing separate owner check.
+            if (door || self.enforcement.is_none())
+                && let Err(why) = approvals::ask_owner_first(&self.default_repo, tool, &input).await
+            {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+            }
+            let call = ToolCallContext::new(self, request, context);
+            self.tool_router.call(call).await
         };
-        if let Err(why) = checked {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+        if let Some(Ok(policy)) = &self.enforcement {
+            policy
+                .with_cancellation(cancellation.cancelled(), operation)
+                .await
+        } else {
+            operation.await
         }
-        if connection_tool {
-            return Ok(self.call_connection_tool(tool, input).await.into());
-        }
-        // Enforcement already includes owner questions. The door and legacy
-        // paths retain their existing separate owner check.
-        if (door || self.enforcement.is_none())
-            && let Err(why) = approvals::ask_owner_first(&self.default_repo, tool, &input).await
-        {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
-        }
-        let call = ToolCallContext::new(self, request, context);
-        self.tool_router.call(call).await
     }
 }
 

@@ -136,6 +136,49 @@ fn only_enforced_pons_tools_bypass_codex_approval() {
         json!(["mcp", "--enforce", "chat-binding"])
     );
     assert_eq!(config["mcp_servers"]["other"], json!({"enabled":false}));
+    let timeout = chat::approvals::mcp_tool_timeout().as_secs_f64();
+    assert_eq!(config["mcp_servers"]["pons"]["tool_timeout_sec"], timeout);
+    let inventory = json!({"config":config,"layers":[]});
+    isolation::verify(&inventory, &config).unwrap();
+    let mut normalized = inventory.clone();
+    normalized["config"]["mcp_servers"]["pons"]
+        .as_object_mut()
+        .unwrap()
+        .remove("env_vars");
+    isolation::verify(&normalized, &config).unwrap();
+    for value in [json!(300), json!("1920"), Value::Null, json!(timeout + 1.0)] {
+        let mut bad = inventory.clone();
+        bad["config"]["mcp_servers"]["pons"]["tool_timeout_sec"] = value;
+        assert!(
+            isolation::verify(&bad, &config)
+                .unwrap_err()
+                .contains("mcp_servers.pons.tool_timeout_sec")
+        );
+    }
+}
+
+#[test]
+fn launch_pins_do_not_hide_inherited_pons_fields() {
+    chat::tests::temp_home();
+    let root = Path::new("/repo");
+    let pons = pons_server(root, None, "session");
+    let own = json!({"mcp_servers":{"pons":pons}});
+    let mut inventory = json!({"config":own,"layers":[
+        {"name":{"type":"sessionFlags"},"config":own}
+    ]});
+    isolation::isolation_config(&inventory, root, root, pons.clone()).unwrap();
+    // Even an identical timeout in the owner's original entry is refused:
+    // only the exact server supplied in our launch layer gets the exception.
+    inventory["layers"].as_array_mut().unwrap().push(json!({
+        "name":{"type":"user"}, "config":{"mcp_servers":{"pons":{
+            "tool_timeout_sec":pons["tool_timeout_sec"]
+        }}}
+    }));
+    assert!(
+        isolation::isolation_config(&inventory, root, root, pons)
+            .unwrap_err()
+            .contains("inherited pons")
+    );
 }
 
 #[test]
@@ -184,6 +227,9 @@ fn fake_app_server_contract() {
         "shell_set",
         "provider_route",
         "code_mode_start",
+        "tool_timeout_start",
+        "tool_timeout_resume",
+        "tool_timeout_missing_resume",
         "code_mode_resume",
         "code_mode_nested",
         "inherited_pons",
@@ -434,6 +480,8 @@ fn fake_driver() {
             | "notify_resume"
             | "hooks_resume"
             | "code_mode_resume"
+            | "tool_timeout_resume"
+            | "tool_timeout_missing_resume"
             | "crash"
             | "runner_recovery"
             | "completed_recovery"
@@ -510,7 +558,8 @@ fn fake_driver() {
         | "missing_layers"
         | "shell_set"
         | "provider_route"
-        | "code_mode_start" => {
+        | "code_mode_start"
+        | "tool_timeout_start" => {
             assert_eq!(starts, 0);
             let error = ended[0].0.as_ref().expect("expected refusal");
             // Refused before input: say so, rather than "delivery uncertain".
@@ -524,7 +573,9 @@ fn fake_driver() {
         | "extra_resume_status"
         | "notify_resume"
         | "hooks_resume"
-        | "code_mode_resume" => {
+        | "code_mode_resume"
+        | "tool_timeout_resume"
+        | "tool_timeout_missing_resume" => {
             assert_eq!(starts, 1);
             assert!(ended[0].0.is_none());
             assert!(ended[1].0.as_ref().unwrap().contains("isolation"));
@@ -585,6 +636,9 @@ fn fake_driver() {
         "missing_layers" => Some("config/read.layers"),
         "shell_set" => Some("shell_environment_policy.set"),
         "provider_route" => Some("openai_base_url"),
+        "tool_timeout_start" | "tool_timeout_resume" | "tool_timeout_missing_resume" => {
+            Some("mcp_servers.pons.tool_timeout_sec")
+        }
         "code_mode_start" | "code_mode_resume" => {
             Some("features.code_mode.direct_only_tool_namespaces")
         }
@@ -656,6 +710,7 @@ fn inherited_pons_fields_are_never_merged() {
         "enabled_tools",
         "disabled_tools",
         "startup_timeout_sec",
+        "tool_timeout_sec",
         "default_tools_approval_mode",
         "tools",
         "type",

@@ -658,6 +658,13 @@ pub enum Request {
         #[serde(flatten)]
         request: chat::approvals::ApprovalRequest,
     },
+    /// Host-only cancellation from an enforced MCP call's original waiter.
+    ChatApprovalCancel {
+        session_id: String,
+        id: u64,
+        created_at: i64,
+        waiter_pid: u32,
+    },
     /// Host-only policy check for an MCP server bound to a chat session.
     ChatToolPolicy {
         session_id: String,
@@ -1032,6 +1039,7 @@ impl Request {
                 | Request::ChatApprovals { .. }
                 | Request::ChatAnswer { .. }
                 | Request::ChatApprovalRequest { .. }
+                | Request::ChatApprovalCancel { .. }
                 | Request::ChatToolPolicy { .. }
                 | Request::ExitQueue { .. }
                 | Request::ExitCancel
@@ -1284,6 +1292,18 @@ pub fn execute_chat(
             tool,
             input,
         } => json(&chat::tool_policy::check(root, &session_id, &tool, &input)?),
+        Request::ChatApprovalCancel {
+            session_id,
+            id,
+            created_at,
+            waiter_pid,
+        } => json(&chat::approvals::cancel_waiter(
+            root,
+            &session_id,
+            id,
+            created_at,
+            waiter_pid,
+        )?),
         Request::ChatApprovalRequest { request } => {
             json(&chat::approvals::request(root, &request)?)
         }
@@ -1974,6 +1994,7 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatApprovals { .. }
         | Request::ChatAnswer { .. }
         | Request::ChatApprovalRequest { .. }
+        | Request::ChatApprovalCancel { .. }
         | Request::ChatToolPolicy { .. }
         | Request::ExitQueue { .. }
         | Request::ExitCancel

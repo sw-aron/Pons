@@ -1023,7 +1023,9 @@ impl Remote {
         // Approval requests come from runs on this machine (`pons mcp`).
         if matches!(
             envelope.request,
-            Request::ChatApprovalRequest { .. } | Request::ChatToolPolicy { .. }
+            Request::ChatApprovalRequest { .. }
+                | Request::ChatApprovalCancel { .. }
+                | Request::ChatToolPolicy { .. }
         ) {
             return error(
                 StatusCode::FORBIDDEN,

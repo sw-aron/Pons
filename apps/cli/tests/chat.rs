@@ -364,6 +364,7 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     let mcp: Value = serde_json::from_str(&env.arg_after(0, "--mcp-config").unwrap()).unwrap();
     let server = &mcp["mcpServers"]["pons"];
     assert_eq!(server["args"], json!(["mcp"]));
+    assert_eq!(server["timeout"], 1_920_000);
     assert!(server["command"].as_str().unwrap().ends_with("pons"));
     assert_eq!(server["env"]["PONS_ACTOR"], "agent:main-chat@haiku");
     assert_eq!(server["env"]["PONS_THREAD"], "pons:chat/repo");

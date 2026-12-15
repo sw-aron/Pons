@@ -148,7 +148,9 @@ impl Daemon {
         // transcript poll.
         let approval_event = match &request {
             Request::ChatApprovalRequest { .. } => Some("approval_request"),
-            Request::ChatAnswer { .. } => Some("approval_answer"),
+            Request::ChatAnswer { .. } | Request::ChatApprovalCancel { .. } => {
+                Some("approval_answer")
+            }
             _ => None,
         };
         // Queueing, cancelling or dismissing an exit shows at once.
@@ -198,7 +200,9 @@ impl Daemon {
         })
         .await
         .map_err(|e| e.to_string())?;
-        if let (Some(event), Ok(approval)) = (approval_event, &result) {
+        if let (Some(event), Ok(approval)) = (approval_event, &result)
+            && !approval.is_null()
+        {
             events::emit(serde_json::json!({
                 "type": "chat",
                 "event": event,

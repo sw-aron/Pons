@@ -22,13 +22,20 @@ pub(super) fn isolation_config(
         return Err("Codex main chat refuses API-key overrides for the OpenAI provider".into());
     }
     let mut servers = serde_json::Map::new();
-    let mut disable = |config: &serde_json::Map<String, Value>| -> Result<(), String> {
+    let mut disable = |config: &serde_json::Map<String, Value>,
+                       own_launch: bool|
+     -> Result<(), String> {
         if let Some(entries) = config.get("mcp_servers") {
             for (name, entry) in entries
                 .as_object()
                 .ok_or("Codex mcp_servers is not a table")?
             {
+                // The effective config and our own sessionFlags layer now
+                // contain the pinned Pons server from bootstrap. Original
+                // owner/project layers are still checked without this exception.
+                let pinned = own_launch && check_leaves(entry, &pons, "mcp_servers.pons").is_ok();
                 if name == "pons"
+                    && !pinned
                     && entry.as_object().is_none_or(|fields| {
                         fields
                             .keys()
@@ -44,11 +51,20 @@ pub(super) fn isolation_config(
         }
         Ok(())
     };
-    disable(config)?;
+    let launched_pons = inventory["layers"].as_array().is_some_and(|layers| {
+        layers.iter().any(|layer| {
+            layer["name"]["type"] == "sessionFlags"
+                && layer["config"]["mcp_servers"]["pons"] == pons
+        })
+    });
+    disable(config, launched_pons)?;
     if let Some(layers) = inventory["layers"].as_array() {
         for layer in layers {
             if let Some(config) = layer["config"].as_object() {
-                disable(config)?;
+                disable(
+                    config,
+                    launched_pons && layer["name"]["type"] == "sessionFlags",
+                )?;
             }
         }
     }
@@ -250,6 +266,13 @@ fn check_leaves(actual: &Value, expected: &Value, path: &str) -> Result<(), Stri
             };
             check_leaves(&actual[key], value, &path)?;
         }
+    } else if path == "mcp_servers.pons.env_vars"
+        && expected.as_array().is_some_and(Vec::is_empty)
+        && actual.is_null()
+    {
+        // 0.159.2 McpServerTransportConfig skips serializing an empty Vec.
+        // Original layers still reject inherited env_vars, even an empty one.
+        // This is NOT a missing-value exception for the required timeout.
     } else if actual != expected
         && !(path.starts_with("features.") && expected == false && actual["enabled"] == false)
     {

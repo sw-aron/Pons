@@ -2518,6 +2518,48 @@ explicit Pons MCP entry receives the trusted runner's socket. It never copies
 than command/args/enabled is refused in every reported layer, so owner/project
 env, cwd, tool filters and timeouts cannot survive a deep merge.
 
+**MCP call lifetime (#274, F12).** The launch/start/resume isolation map pins
+`mcp_servers.pons.tool_timeout_sec` to the approval lifetime plus 120 seconds
+(default **1920 seconds**). In the pinned 0.159.2 schema it is a JSON number
+(`double`, seconds); `config/src/mcp_types.rs` deserializes it as a duration.
+The same map is checked by `config/read` before and after each start/resume:
+a missing, shortened or otherwise different timeout refuses the turn. The
+server is pinned before process bootstrap too: `config/read` cannot inspect
+thread-only overrides. Verification recognizes 0.159.2's omission of empty
+`env_vars` when serializing its typed config; the timeout has no such omission
+exception. Original user/project layers still refuse inherited Pons fields. The
+explicit MCP env also pins `PONS_APPROVAL_TIMEOUT_SECS` to that same lifetime,
+including a configured override; Codex does not inherit arbitrary env into
+its MCP children.
+
+Source audit of 0.159.2: `codex-mcp/src/rmcp_client.rs` defaults tool calls to
+300 seconds. `rmcp-client/src/rmcp_client.rs` wraps `tools/call` in
+`active_time_timeout`, using RMCP `PeerRequestOptions::no_options()`. Expiry
+drops the response future without a `notifications/cancelled` notification:
+its pinned RMCP 3.2.0 has no request-handle Drop cancellation, and only sends
+that notification for its own configured timeout or explicit cancel. Pons
+cards are ordinary pending calls, not MCP elicitation, so they do not pause
+Codex's timer. The pinned longer timeout is therefore required, independently
+of cancellation support.
+
+As a second guard, an MCP `notifications/cancelled` for a call waiting in
+`--enforce` closes its card as **cancelled**, with **Codex stopped waiting**.
+A per-call cancellation scope also covers handler-specific protected-path
+and secret cards raised after the initial policy gate; other simultaneous
+calls have independent scopes. These waits use the same daemon-only path
+and pinned card lifetime. The request's cancellation token is checked before
+dispatch; that call never runs after cancellation while waiting, even if
+Allow raced with it. Cleanup
+waits for an in-flight card creation reply so it cannot lose the card's id,
+and uses a new ponsd connection if polling was interrupted. The host-only
+`chat_approval_cancel` RPC checks the session, card id, creation time and
+waiter PID under the same state lock as Allow. A late Allow fails; duplicate
+or unknown notifications cannot cancel a retry's card. Cancellation cannot
+undo an action already dispatched. If ponsd is unreachable, the handler still
+refuses execution; normal expiry/turn cleanup closes any unreachable card.
+Cancellation emits the usual approval-answer event. There is no remote or
+model-facing tool for this internal waiter cleanup.
+
 The app-server PID and OS birth token are saved with its connection generation
 before initialization (a reused PID is never treated as the old child).
 Before a cold resume the runner waits for the old child to exit, kills it if
@@ -3755,10 +3797,21 @@ ask, it calls that tool, which `pons mcp` serves only inside a run
    `{"behavior":"deny","message":...}`. `always` adds the tool to the chat's
    `always_allow` (cleared when the session ends) or, for an agent, that
    lane's `lane_always`. Requests expire as denied after
-   `PONS_APPROVAL_TIMEOUT_SECS` (default 1800; Claude Code's
-   `MCP_TOOL_TIMEOUT` is set above it) or when the waiting process is gone;
+   `PONS_APPROVAL_TIMEOUT_SECS` (default 1800) or when the waiting process is gone;
    they're cancelled when the turn ends or is stopped, the session is reset,
    or the agent is stopped.
+- **Client deadlines.** Both providers get the card lifetime plus a two-minute
+  margin. Claude's generated Pons MCP entry pins `timeout` in milliseconds
+  (default 1,920,000), which overrides `MCP_TOOL_TIMEOUT` and also floors the
+  per-server idle limit. Its launcher sets `MCP_TOOL_TIMEOUT` and
+  `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` to the same duration, replacing inherited
+  shorter values; this shared setup covers chats and approval-enabled lane
+  agents. [Claude's documented limits](https://code.claude.com/docs/en/mcp#time-limits-on-mcp-tool-calls)
+  are about 28 hours overall by default but **30 minutes idle for stdio**,
+  which otherwise races the card. The per-server idle floor is documented
+  for Claude Code 2.1.203 and later. This change is fake-tested, not a fresh
+  real-Claude check. Codex's numeric seconds field and cancellation handling
+  are described above under F12; real-machine release checks remain required.
 - **Pons's own approvals** surface the same way. `pons_land` from a run, when
   it fails for protected paths, asks (`category: protected_paths`) and on
   allow records an approval by the person who answered, then lands again;
@@ -7628,3 +7681,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-14 | Codex real-machine findings (#274, L161): approve tools only on the enforced Pons MCP entry so Codex's redundant approval gate does not reject them; explicitly use the running daemon's socket. Release 1 asks questions in prose or Pons decisions, without experimental tools. Keep the full MCP inventory check despite 0.159.2's extra discovery child. Interrupted input can remain in native history; warn before resending, and display absent context usage as unavailable. Fake-only fixes do not clear the real-machine release gates. |
 | 2026-12-14 | Codex code-mode routing (#274 F11): retain the F10 host disable because the standalone V8 host is outside the native OS sandbox. Use 0.159.2's `direct_only_tool_namespaces` for `mcp__pons` so model metadata selecting code-mode-only cannot hide Pons tools. Pin namespace spelling and both host fields false (either true selects the host), and verify them on every open. Direct calls retain the enforced MCP policy. Fake coverage is not release clearance. |
 | 2026-12-14 | Agent completion latency (L162): split file-only exit polling and its bounded one-second batches from the full repository notification loop. A slow repository snapshot or review previously held up completions for every repo and prevented due batches from flushing. Keep notification switches, self-cause filtering and live-input semantics; queued steps and their recent history use the same exit-file path. |
+| 2026-12-14 | MCP approval lifetimes (#274 F12): pin Codex's per-Pons tool timeout to the card lifetime plus 120 seconds and verify it on every start/resume, since 0.159.2's outer timeout drops the request without notifying the server. Also cancel an enforced call's card on MCP cancellation and refuse dispatch after the waiter stops. Keep Claude's per-Pons total and idle deadlines beyond the card too. Fake clients cover timeout/retry, late Allow and cold-resume drift; no real agents were run and the release gates stay open. |

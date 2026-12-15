@@ -117,9 +117,16 @@ fn pons_server(root: &Path, model: Option<&str>, session: &str) -> Value {
         crate::socket_path().to_string_lossy().into_owned().into(),
     );
     env.insert("PONS_DAEMON".into(), "require".into());
+    // Codex does not inherit arbitrary env into MCP children. Keep the card
+    // lifetime and the checked client timeout on the same launch policy.
+    env.insert(
+        "PONS_APPROVAL_TIMEOUT_SECS".into(),
+        chat::approvals::timeout().as_secs_f64().to_string().into(),
+    );
     // Only this server delegates approval to Pons (decision 33). Without this,
     // Codex rejects MCP calls under approvalPolicy=never before --enforce runs.
-    serde_json::json!({"default_tools_approval_mode":"approve", "command":chat::pons_bin(), "args":["mcp", "--enforce", session], "enabled":true, "env":env, "env_vars":[]})
+    // 0.159.2 config/schema: tool_timeout_sec is a number (f64 seconds).
+    serde_json::json!({"default_tools_approval_mode":"approve", "tool_timeout_sec":chat::approvals::mcp_tool_timeout().as_secs_f64(), "command":chat::pons_bin(), "args":["mcp", "--enforce", session], "enabled":true, "env":env, "env_vars":[]})
 }
 
 /// Called under the runner lock, before any cold resume. EOF normally stops
@@ -286,14 +293,15 @@ fn execute(
             .get_or_insert_with(chat::new_session_id)
             .clone())
     })?;
-    let mut client = Client::spawn(root, &chat::turn_file(&dir, turn.turn, "stderr"))?;
+    let pons = pons_server(root, turn.model.as_deref(), &binding);
+    let mut client = Client::spawn(root, &chat::turn_file(&dir, turn.turn, "stderr"), &pons)?;
     let result = client.open_thread(
         root,
         &git_root(root)?,
         turn.resumed.then_some(turn.session_id.as_str()),
         &developer_prompt(root),
         turn.model.as_deref(),
-        pons_server(root, turn.model.as_deref(), &binding),
+        pons,
     )?;
     let id = result["thread"]["id"]
         .as_str()

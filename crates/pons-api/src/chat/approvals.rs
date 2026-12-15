@@ -59,6 +59,11 @@ pub fn timeout() -> std::time::Duration {
     std::time::Duration::from_secs_f64(secs)
 }
 
+/// Give the card time to expire and its refusal time to reach the model.
+pub fn mcp_tool_timeout() -> std::time::Duration {
+    timeout() + std::time::Duration::from_secs(120)
+}
+
 /// Where an approval stands.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -475,6 +480,39 @@ pub fn expire(root: &Path, id: u64, why: &str) -> Option<Approval> {
     })
     .ok()
     .and_then(|(a, _)| a)
+}
+
+/// Close only the card belonging to this enforced call. Match the session,
+/// creation time and waiter under the same lock as Allow; a stale cancellation
+/// cannot close a later session's card. This RPC can never grant permission.
+pub fn cancel_waiter(
+    root: &Path,
+    session: &str,
+    id: u64,
+    created_at: i64,
+    waiter_pid: u32,
+) -> Result<Option<Approval>, String> {
+    update(root, |chat| {
+        super::tool_policy::require_session(&chat.state, session)?;
+        if !chat.state.approvals.iter().any(|a| {
+            a.id == id
+                && a.created_at == created_at
+                && a.waiter_pid == waiter_pid
+                && a.requester == "chat"
+        }) {
+            return Err("the approval does not belong to this waiter".into());
+        }
+        Ok(close(
+            chat,
+            id,
+            ApprovalStatus::Cancelled,
+            None,
+            Some("Codex stopped waiting".into()),
+            false,
+            None,
+        ))
+    })
+    .map(|(approval, _)| approval)
 }
 
 /// Cancel the pending approvals of the chat (`lane: None`) or of a lane's
@@ -1428,12 +1466,11 @@ pub fn prompt_tool_args() -> Vec<String> {
 }
 
 /// Environment for a `claude` process that may wait on approvals: its MCP
-/// tool calls must outlive [`timeout`] (`MCP_TOOL_TIMEOUT`, unless set).
+/// tool calls must outlive [`timeout`], including inherited shorter limits.
 pub fn claude_env(command: &mut std::process::Command) {
-    if std::env::var_os("MCP_TOOL_TIMEOUT").is_none() {
-        let ms = timeout().as_millis() + 120_000;
-        command.env("MCP_TOOL_TIMEOUT", ms.to_string());
-    }
+    let ms = mcp_tool_timeout().as_millis().to_string();
+    command.env("MCP_TOOL_TIMEOUT", &ms);
+    command.env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", &ms);
 }
 
 /// An MCP config (`--mcp-config`) that runs this machine's `pons mcp` as
@@ -1453,6 +1490,9 @@ pub fn pons_mcp_config(env: &[(&str, String)]) -> Value {
         "mcpServers": {
             "pons": {
                 "type": "stdio",
+                // Claude's per-server limit also floors its idle timeout,
+                // even if settings override the process environment.
+                "timeout": mcp_tool_timeout().as_millis() as u64,
                 "command": super::pons_bin(),
                 "args": ["mcp"],
                 "env": vars,
@@ -1658,6 +1698,9 @@ pub async fn ask(ctx: &RunContext, mut req: ApprovalRequest) -> Result<Approval,
     }
     req.waiter_pid = std::process::id();
     let root = ctx.root();
+    if let Some((policy, cancelled)) = super::tool_policy::current_waiter() {
+        return policy.ask_from_tool(root, req, cancelled).await;
+    }
     let approval: Approval = crate::decode(
         crate::dispatch(root, crate::Request::ChatApprovalRequest { request: req }).await?,
     )?;
@@ -2154,6 +2197,78 @@ mod tests {
         Requester::Chat {
             lanes_dir: PathBuf::from("/nowhere/lanes"),
         }
+    }
+
+    #[test]
+    fn claude_mcp_deadlines_cover_the_whole_card_lifetime() {
+        let expected = mcp_tool_timeout().as_millis().to_string();
+        assert!(mcp_tool_timeout() >= timeout() + std::time::Duration::from_secs(120));
+        let mut command = std::process::Command::new("unused-fake-claude");
+        command.env("MCP_TOOL_TIMEOUT", "1");
+        command.env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "1");
+        claude_env(&mut command);
+        for key in ["MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] {
+            assert_eq!(
+                command
+                    .get_envs()
+                    .find(|(k, _)| *k == key)
+                    .unwrap()
+                    .1
+                    .unwrap(),
+                expected.as_str()
+            );
+        }
+        let config = pons_mcp_config(&[]);
+        assert_eq!(
+            config["mcpServers"]["pons"]["timeout"],
+            mcp_tool_timeout().as_millis() as u64
+        );
+    }
+
+    #[test]
+    fn cancelled_waiter_is_bound_to_its_session_and_card() {
+        let root = super::super::tests::temp_home().join("cancel-bound-waiter");
+        update(&root, |chat| {
+            chat.state.session_id = Some("session".into());
+            Ok(())
+        })
+        .unwrap();
+        let a = request(
+            &root,
+            &ApprovalRequest {
+                tool: "mcp__pons__pons_lane_rm".into(),
+                requester: "chat".into(),
+                waiter_pid: std::process::id(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cancel_waiter(&root, "old-session", a.id, a.created_at, a.waiter_pid).is_err());
+        assert!(cancel_waiter(&root, "session", a.id, a.created_at + 1, a.waiter_pid).is_err());
+        assert!(cancel_waiter(&root, "session", a.id, a.created_at, a.waiter_pid + 1).is_err());
+        assert_eq!(get(&root, a.id).unwrap().status, ApprovalStatus::Pending);
+        let closed = cancel_waiter(&root, "session", a.id, a.created_at, a.waiter_pid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.status, ApprovalStatus::Cancelled);
+        assert_eq!(closed.message.as_deref(), Some("Codex stopped waiting"));
+        assert!(
+            answer(
+                &root,
+                &ApprovalAnswer {
+                    id: a.id,
+                    allow: true,
+                    by: Some("human:owner".into()),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            cancel_waiter(&root, "session", a.id, a.created_at, a.waiter_pid)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

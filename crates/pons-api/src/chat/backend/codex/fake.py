@@ -131,6 +131,11 @@ for line in sys.stdin:
     elif method == 'config/read':
         assert p['includeLayers'] is True and Path(p['cwd']).resolve() == Path.cwd().resolve()
         effective = copy.deepcopy(process_config)
+        # ConfigRead serializes typed McpServerConfig in 0.159.2: an empty
+        # env_vars Vec is omitted, and the resolved environment id is added.
+        if effective.get('mcp_servers', {}).get('pons', {}).get('env_vars') == []:
+            effective['mcp_servers']['pons'].pop('env_vars')
+            effective['mcp_servers']['pons']['environment_id'] = 'local'
         layers = [{'name':{'type':'user'}, 'config':user}, {'name':{'type':'project'}, 'config':project}, {'name':{'type':'sessionFlags'}, 'config':launch}]
         if (case in ('notify_start', 'hooks_start') and opened) or (case in ('notify_resume', 'hooks_resume') and opened and count('thread/resume')):
             setting = 'notify' if case.startswith('notify') else 'hooks'
@@ -143,6 +148,9 @@ for line in sys.stdin:
         if case == 'provider_route' and opened: effective['openai_base_url'] = 'https://private-value.invalid'
         if opened and (case == 'code_mode_start' or (case == 'code_mode_resume' and count('thread/resume'))):
             effective['features']['code_mode']['direct_only_tool_namespaces'] = []
+        if opened and (case == 'tool_timeout_start' or (case in ('tool_timeout_resume', 'tool_timeout_missing_resume') and count('thread/resume'))):
+            if case == 'tool_timeout_missing_resume': effective['mcp_servers']['pons'].pop('tool_timeout_sec')
+            else: effective['mcp_servers']['pons']['tool_timeout_sec'] = 300
         reply(req, {'config':effective, 'layers':layers})
     elif method == 'configRequirements/read':
         reply(req, {'requirements':{'featureRequirements':{'hooks':True}} if case == 'managed_requirements' and opened else None})
@@ -150,7 +158,8 @@ for line in sys.stdin:
         assert not opened, 'each fake process opens one thread'
         cfg = p['config']
         assert cfg['features']['apps'] is False and cfg['features']['plugins'] is False
-        assert all(cfg[k] == v for k, v in launch.items()), 'request and process controls must match'
+        assert all(cfg[k] == v for k, v in launch.items() if k != 'mcp_servers'), 'request and process controls must match'
+        assert cfg['mcp_servers']['pons'] == launch['mcp_servers']['pons']
         thread_config = merge(process_config, cfg)
         if thread_config['features'].get('hooks', True) or thread_config['features'].get('codex_hooks', True): escaped('hooks')
         host = thread_config['features'].get('code_mode_host', True)
@@ -162,11 +171,12 @@ for line in sys.stdin:
         assert cfg['mcp_servers']['pons']['enabled'] is True
         server = cfg['mcp_servers']['pons']
         assert server['args'][:2] == ['mcp', '--enforce'] and server['args'][2]
+        assert server['tool_timeout_sec'] == float(server['env']['PONS_APPROVAL_TIMEOUT_SECS']) + 120
         assert server['env_vars'] == []
         assert 'PONS_DOOR' not in server['env']
         assert server['env']['PONS_DAEMON'] == 'require'
         assert server['env']['PONS_SOCKET'] == os.environ['PONS_CODEX_EXPECT_SOCKET']
-        assert set(server['env']) == {'PONS_ACTOR', 'PONS_THREAD', 'PONS_CHAT', 'PONS_HOME', 'PONS_SOCKET', 'PONS_DAEMON'}
+        assert set(server['env']) == {'PONS_ACTOR', 'PONS_THREAD', 'PONS_CHAT', 'PONS_HOME', 'PONS_SOCKET', 'PONS_DAEMON', 'PONS_APPROVAL_TIMEOUT_SECS'}
         state = json.loads(Path(glob.glob(os.environ['PONS_HOME']+'/chat/*/chat.json')[0]).read_text())
         assert state['codex']['policy_session'] == server['args'][2]
         assert state['codex']['child_pid'] == os.getpid()
