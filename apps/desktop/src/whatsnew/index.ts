@@ -22,13 +22,31 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.21",
+    date: "2026-12-14",
+    items: [
+      {
+        title: "Experimental: Codex as a project's main chat",
+        text: "You can now pick Codex (GPT) for a project's main chat in its model picker; it's marked Experimental and Claude stays the default. Codex chats run in Ask mode, hand all edits to lane agents, can only reach Pons's own tools (your other Codex MCP servers, plugins, hooks and notify program are switched off for them), and show tokens with unknown cost. Switching settles the old session and starts a new one with a briefing. General stays on Claude; images, steering and native question cards aren't available in Codex chats yet.",
+      },
+      {
+        title: "Progress while work runs",
+        text: "While a chat waits on agents or a task, its status line shows what's happening, built from Pons's own state at no model cost. The chat is only woken if the work looks stalled.",
+      },
+      {
+        title: "Finished agents report back within seconds",
+        text: "\"Agent finished\" messages used to reach the main chat a few minutes late. They now arrive within seconds.",
+      },
+      {
+        title: "Chats can end their own session",
+        text: "Ask a chat (or ask General to ask it) to write a handoff and end its session, and it can now do it itself: the next message starts a fresh session from the briefing. Open decisions carry over to the new session, which withdraws the ones that no longer apply.",
+      },
+    ],
+  },
+  {
     version: "0.2.20",
     date: "2026-12-11",
     items: [
-      {
-        title: "Codex in repo main chats",
-        text: "Choose Codex in a project's model picker or agent settings. Release 1 uses Ask mode, delegates all edits to lane agents, and reports tokens with unknown cost. Switching settles the old session and starts a new one with a briefing. General stays on Claude; native writes, network, steering and images are not available in Codex chats yet.",
-      },
       {
         title: "Connectors: sign in to MCP servers without Terminal",
         text: "Shared assets › Connectors lists the MCP servers your Claude Code and Codex use, shows which need signing in, and signs you in, out or removes them with a click. You can also add one by URL. Pons runs the CLIs' own sign-in, so tokens stay where they keep them and Pons never sees one. When an agent needs a server signed in, you get a card, not a message.",

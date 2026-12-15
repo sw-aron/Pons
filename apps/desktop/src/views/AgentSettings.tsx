@@ -216,7 +216,7 @@ function OrchestratorRow({ draft, efforts, edit }: { draft: AgentSettings; effor
       </div>
       <div className="small-text faint">{CODEX_RELEASE_ONE}</div>
       <select className="select" aria-label="Orchestrator provider" value={orch.subscription} onChange={(e) => edit((d) => { d.orchestrator.subscription = e.target.value; d.orchestrator.model = null; d.orchestrator.effort = null; })}>
-        {["claude", "codex"].map((s) => <option key={s} value={s} disabled={!draft.subscriptions[s]?.enabled || !draft.subscriptions[s]?.roles.includes("orchestrator")}>{s}</option>)}
+        {["claude", "codex"].map((s) => <option key={s} value={s} disabled={!draft.subscriptions[s]?.enabled || !draft.subscriptions[s]?.roles.includes("orchestrator")}>{s === "codex" ? "codex (Experimental)" : s}</option>)}
       </select>
       <select className="select" aria-label="Orchestrator model" value={orch.model ?? ""} onChange={(e) => edit((d) => { d.orchestrator.model = e.target.value || null; })}>
         <option value="">CLI default</option>

@@ -25,7 +25,7 @@ export const EFFORT_LABELS: Record<string, string> = {
   max: "Max",
 };
 
-const SUB_LABELS: Record<string, string> = { claude: "Claude", codex: "Codex" };
+const SUB_LABELS: Record<string, string> = { claude: "Claude", codex: "Codex (Experimental)" };
 
 /** A readable model name: `claude-opus-5-5` → "Opus 5.5", `sonnet` → "Sonnet". */
 export function modelLabel(model: string | null | undefined): string {
@@ -220,7 +220,7 @@ function PickerPopover(props: {
   const pick = async (m: string, sub: SubInfo) => {
     if (sub.disabled) return;
     const switching = sub.name !== (props.subscription ?? subscriptionOf(model));
-    if (switching && sub.name === "codex" && !(await confirmDialog(CODEX_RELEASE_ONE, "Use Codex"))) return;
+    if (switching && sub.name === "codex" && !(await confirmDialog(CODEX_RELEASE_ONE, "Use Codex (Experimental)"))) return;
     onPick({ model: m, ...(props.codex ? { subscription: sub.name } : {}), ...(switching ? { effort: "" } : {}) });
   };
 

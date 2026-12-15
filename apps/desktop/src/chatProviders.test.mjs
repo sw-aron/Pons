@@ -13,7 +13,7 @@ for (const [surface, rules, questions] of [['desktop', desktop, desktopQuestions
     assert.equal(rules.chatCost(1.25, 0), 'est. $1.25');
   });
   test(`${surface}: release limits and provider efforts`, () => {
-    for (const phrase of ['Ask only', 'no native writes or network', 'no steering', 'no images', 'General stays on Claude']) assert.ok(rules.CODEX_RELEASE_ONE.includes(phrase));
+    for (const phrase of ['Experimental', 'Ask only', 'no native writes or network', 'no steering', 'no images', 'General stays on Claude']) assert.ok(rules.CODEX_RELEASE_ONE.includes(phrase));
     assert.ok(!rules.chatEfforts('codex').includes('max'));
     assert.ok(rules.chatEfforts('claude').includes('max'));
   });
