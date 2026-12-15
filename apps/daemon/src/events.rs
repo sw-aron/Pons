@@ -79,7 +79,14 @@ pub async fn watch_notifications(interval: std::time::Duration, daemon: crate::D
         // chat wants events.
         chats.follow_agents(&chat_repos);
         let started = now_ms();
-        let all = watcher.poll_all().await;
+        let all: Vec<_> = watcher
+            .poll_all()
+            .await
+            .into_iter()
+            // The file-only watcher owns completion delivery, including OS
+            // notifications and General. Never emit a second, late copy here.
+            .filter(|n| n.kind != pons_core::notify::NotifyKind::AgentFinished)
+            .collect();
         if listening {
             let shown = match pons_core::notify::read_settings() {
                 Ok(settings) => settings.filter(all.clone()),
@@ -102,6 +109,64 @@ pub async fn watch_notifications(interval: std::time::Duration, daemon: crate::D
         }
         prev_start = Some(started);
         chats.flush_due(&daemon);
+    }
+}
+
+/// Agent exits must be observed and delivered independently of repository
+/// actors, failure-log ingestion, and the full notification poll. Idle chats
+/// count as interested too. File reads run off the async executor.
+pub async fn watch_agent_notifications(interval: std::time::Duration, daemon: crate::Daemon) {
+    let mut watcher = pons_api::AgentNotifyWatcher::default();
+    let mut chats = crate::chat_events::Batcher::for_agents();
+    let mut previous = now_ms();
+    let mut tick = tokio::time::interval(interval.min(std::time::Duration::from_secs(1)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let deadline = chats.deadline();
+        let poll = tokio::select! {
+            _ = tick.tick() => true,
+            _ = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => false,
+        };
+        let daemon = daemon.clone();
+        (watcher, chats, previous) = tokio::task::spawn_blocking(move || {
+            let started = if poll { now_ms() } else { previous };
+            if poll {
+                let listening = has_subscribers();
+                let pushing = crate::push::has_devices();
+                let repos = crate::chat_events::Batcher::wanted_repos();
+                let general = crate::chat_events::general_wants();
+                if !listening && !pushing && repos.is_empty() && !general {
+                    watcher.reset();
+                } else {
+                    let all = watcher.poll();
+                    if listening {
+                        let shown = pons_core::notify::read_settings()
+                            .map(|settings| settings.filter(all.clone()))
+                            .unwrap_or_else(|_| all.clone());
+                        for notification in shown {
+                            let mut event = serde_json::to_value(&notification).unwrap_or_default();
+                            event["type"] = "notification".into();
+                            emit(event);
+                        }
+                    }
+                    if pushing {
+                        for notification in &all {
+                            crate::push::notify(notification.clone());
+                        }
+                    }
+                    chats.add(&repos, &all, previous);
+                }
+            }
+            chats.flush_due(&daemon);
+            (watcher, chats, started)
+        })
+        .await
+        .expect("agent notification watcher panicked");
     }
 }
 

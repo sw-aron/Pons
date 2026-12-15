@@ -4142,7 +4142,23 @@ way CI results wake an agent.
   fields it only reads. CLI `pons chat events [--on|--off] [--enable KIND]...
   [--disable KIND]...`, MCP `pons_chat_events` (the chat itself may read but
   not change them).
-- **Batching.** A repo's events are collected for 5 s from the first one
+- **Agent completion latency (L162).** `ponsd` checks detached runs' exit
+  files every second, independently of repository snapshots, reviews,
+  failure-log ingestion and progress heartbeats. The check is two folder
+  stats: a wrapper renames its exit file into `~/.pons/agents`, and a queue
+  handoff moves the run into `history/`, so the run records are read only
+  when either folder changed (or changed in the last 2 s, for file systems
+  with whole-second times), and in full at least every 10 s for a wrapper
+  that died before writing its exit file. One read serves every repo. Queued steps use the same
+  check, including steps already archived when the next one starts. Finish
+  events have a separate batch of at most 1 s from the first event (a shorter
+  `PONS_CHAT_EVENT_BATCH_MS` still applies), so detection and enqueueing
+  normally take at most 2 s, plus local file I/O and scheduling. The normal
+  notification poll never emits a second completion. An idle chat wakes;
+  a live chat gets the input through its usual queue and takes it in at its next model
+  step. A per-turn backend waits for its current turn to end. Delivery to
+  the process cannot force a model or a foreground tool to finish sooner.
+- **Batching.** Other repo events are collected for 5 s from the first one
   (`PONS_CHAT_EVENT_BATCH_MS`), then sent as one message from `pons` with
   `source` = the kinds, comma-separated, and text = `<title>: <body>`, or
   "N things happened:" and one `- <title>: <body>` line each. It's queued like
@@ -7611,3 +7627,4 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-14 | Codex repo main chats (#268, L155 step 4; owner decisions 29–36): expose the app-server adapter for repo chats, leaving General on Claude. Provider changes settle and archive the old session before applying the new choice and briefing; a failed settle holds the switch and its queued messages. Bind door-less MCP enforcement to a Pons session id created before Codex returns its thread id, reject inherited Pons server fields, and require the old connection's child to be gone before resuming. Retain the defensive native-question handler with question IDs and show unknown dollar coverage explicitly; #274 below corrects the release-1 question capability claim. The first release selects Ask, delegates all edits, accepts text and file paths without images and has no steering; real-machine sandbox/resume checks remain release gates. |
 | 2026-12-14 | Codex real-machine findings (#274, L161): approve tools only on the enforced Pons MCP entry so Codex's redundant approval gate does not reject them; explicitly use the running daemon's socket. Release 1 asks questions in prose or Pons decisions, without experimental tools. Keep the full MCP inventory check despite 0.159.2's extra discovery child. Interrupted input can remain in native history; warn before resending, and display absent context usage as unavailable. Fake-only fixes do not clear the real-machine release gates. |
 | 2026-12-14 | Codex code-mode routing (#274 F11): retain the F10 host disable because the standalone V8 host is outside the native OS sandbox. Use 0.159.2's `direct_only_tool_namespaces` for `mcp__pons` so model metadata selecting code-mode-only cannot hide Pons tools. Pin namespace spelling and both host fields false (either true selects the host), and verify them on every open. Direct calls retain the enforced MCP policy. Fake coverage is not release clearance. |
+| 2026-12-14 | Agent completion latency (L162): split file-only exit polling and its bounded one-second batches from the full repository notification loop. A slow repository snapshot or review previously held up completions for every repo and prevented due batches from flushing. Keep notification switches, self-cause filtering and live-input semantics; queued steps and their recent history use the same exit-file path. |

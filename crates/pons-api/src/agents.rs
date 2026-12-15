@@ -155,11 +155,11 @@ fn task_kind() -> String {
     "task".to_owned()
 }
 
-fn agents_dir() -> PathBuf {
+pub(crate) fn agents_dir() -> PathBuf {
     pons_core::registry::pons_home().join("agents")
 }
 
-fn history_dir() -> PathBuf {
+pub(crate) fn history_dir() -> PathBuf {
     agents_dir().join("history")
 }
 
@@ -1101,6 +1101,15 @@ pub(crate) fn recent_history(repo: &Path, window_secs: i64) -> Vec<AgentRun> {
     let Ok(root) = repo_root_string(repo) else {
         return Vec::new();
     };
+    recent_history_in(Some(&root), window_secs)
+}
+
+/// [`recent_history`] for every repo, in one pass over the history folder.
+pub(crate) fn recent_history_all(window_secs: i64) -> Vec<AgentRun> {
+    recent_history_in(None, window_secs)
+}
+
+fn recent_history_in(root: Option<&str>, window_secs: i64) -> Vec<AgentRun> {
     let since = now() - window_secs;
     let cutoff =
         std::time::SystemTime::now() - std::time::Duration::from_secs(window_secs.max(0) as u64);
@@ -1117,7 +1126,9 @@ pub(crate) fn recent_history(repo: &Path, window_secs: i64) -> Vec<AgentRun> {
                     .is_ok_and(|t| t >= cutoff)
         })
         .filter_map(|e| read_state(&e.path()))
-        .filter(|r| r.repo == root && r.ended_at.is_some_and(|t| t >= since))
+        .filter(|r| {
+            root.is_none_or(|root| r.repo == root) && r.ended_at.is_some_and(|t| t >= since)
+        })
         .map(with_live_state)
         .filter(|r| !r.running)
         .collect()

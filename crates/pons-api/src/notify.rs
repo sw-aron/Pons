@@ -6,7 +6,9 @@
 //! processes; checks and queue runs happen in callers' processes), so
 //! notifications are derived by polling: [`NotifyWatcher::poll`] snapshots
 //! each registered repo and compares it with the previous snapshot. The app
-//! and `ponsd` (for `/v1/events`) both run one.
+//! and `ponsd` (for `/v1/events`) both run one. The daemon delivers agent
+//! completions through [`AgentNotifyWatcher`] independently, so full repository
+//! snapshots cannot hold up their delivery.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -19,7 +21,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::chat::{now_ms, waiting::Expiring};
-use crate::{Request, agent_list, dispatch};
+use crate::{Request, dispatch};
 
 fn strings(value: &Value) -> Vec<String> {
     value
@@ -110,32 +112,7 @@ pub async fn snapshot(repo: &Path) -> Result<RepoSnapshot, String> {
         })
         .collect();
 
-    // Runs that just moved to history count too: a queued step (#80) that
-    // starts right after one finishes moves it there before a poll sees it.
-    let root_s = pons_engine::find_root(repo)
-        .map(|r| r.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| repo.to_string_lossy().into_owned());
-    let agents = agent_list(Some(repo))
-        .unwrap_or_default()
-        .into_iter()
-        .chain(crate::agents::recent_history(repo, 600))
-        .map(|a| {
-            let queued = crate::agent_queue::queued_count(&root_s, &a.lane);
-            AgentState {
-                id: a.id,
-                lane: a.lane,
-                agent: a.agent,
-                kind: a.kind,
-                running: a.running,
-                exit_code: a.exit_code,
-                cost_usd: a.usage.and_then(|u| u.cost_usd),
-                duration_ms: a.duration_ms,
-                role: a.role,
-                queued,
-                continue_on_failure: a.continue_on_failure,
-            }
-        })
-        .collect();
+    let agents = agent_states(repo);
 
     let root = repo.display().to_string();
     let name = repo_display_name(repo);
@@ -149,6 +126,143 @@ pub async fn snapshot(repo: &Path) -> Result<RepoSnapshot, String> {
         landings,
         tasks,
     })
+}
+
+/// Agent completion reads must not wait for snapshots, reviews, queue advancement
+/// or progress transcript rendering. The wrapper's exit file is authoritative.
+fn agent_states(repo: &Path) -> Vec<AgentState> {
+    // Runs that just moved to history count too: a queued step (#80) that
+    // starts right after one finishes moves it there before a poll sees it.
+    let current = crate::agents::agent_list_facts(Some(repo)).unwrap_or_default();
+    let recent = crate::agents::recent_history(repo, 600);
+    agent_states_of(&root_string(repo), current.iter().chain(&recent))
+}
+
+fn root_string(repo: &Path) -> String {
+    pons_engine::find_root(repo)
+        .map(|r| r.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| repo.to_string_lossy().into_owned())
+}
+
+/// `root`'s runs among `runs` (current first, then recent history).
+fn agent_states_of<'a>(
+    root: &str,
+    runs: impl Iterator<Item = &'a crate::agents::AgentRun>,
+) -> Vec<AgentState> {
+    let mut seen = BTreeSet::new();
+    runs.filter(|run| run.repo == root)
+        // A queue handoff can archive the run between the two reads.
+        .filter(|run| seen.insert(run.id.clone()))
+        .map(|a| AgentState {
+            id: a.id.clone(),
+            lane: a.lane.clone(),
+            agent: a.agent.clone(),
+            kind: a.kind.clone(),
+            running: a.running,
+            exit_code: a.exit_code,
+            cost_usd: a.usage.as_ref().and_then(|u| u.cost_usd),
+            duration_ms: a.duration_ms,
+            role: a.role.clone(),
+            queued: crate::agent_queue::queued_count(root, &a.lane),
+            continue_on_failure: a.continue_on_failure,
+        })
+        .collect()
+}
+
+/// The daemon's independent, file-only completion watcher (L162). Full repo
+/// snapshots can wait minutes for an actor; that must not hold up these events.
+#[derive(Default)]
+pub struct AgentNotifyWatcher {
+    prev: HashMap<String, RepoSnapshot>,
+    /// The agent folders and registered repos at the last full read, and
+    /// when that was.
+    read: Option<(AgentStamp, std::time::Instant)>,
+}
+
+/// What changes when a run's state does: a wrapper renames its exit file
+/// into the agents folder, a queue handoff moves a run into history, and
+/// starting a run writes its record there. Appending to a log doesn't.
+#[derive(PartialEq)]
+struct AgentStamp {
+    agents: Option<std::time::SystemTime>,
+    history: Option<std::time::SystemTime>,
+    repos: Vec<String>,
+}
+
+impl AgentStamp {
+    fn now(repos: &[pons_core::registry::RepoEntry]) -> Self {
+        let modified =
+            |dir: std::path::PathBuf| std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+        Self {
+            agents: modified(crate::agents::agents_dir()),
+            history: modified(crate::agents::history_dir()),
+            repos: repos.iter().map(|r| r.path.clone()).collect(),
+        }
+    }
+
+    /// Changed within the last couple of seconds: on file systems with
+    /// whole-second times, a second change in the same second keeps the
+    /// stamp, so keep reading until the folders have been quiet.
+    fn recent(&self) -> bool {
+        let fresh = |t: Option<std::time::SystemTime>| {
+            t.is_some_and(|t| {
+                !t.elapsed()
+                    .is_ok_and(|age| age >= std::time::Duration::from_secs(2))
+            })
+        };
+        fresh(self.agents) || fresh(self.history)
+    }
+}
+
+impl AgentNotifyWatcher {
+    /// A full read at least this often, for what leaves the folders alone
+    /// (a wrapper killed before it wrote its exit file).
+    const FULL_READ: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Like `NotifyWatcher`, first observations only establish a baseline.
+    /// Retain it while a repo is registered, even when its chat is idle.
+    /// Cheap when nothing changed: two folder stats and the registry.
+    pub fn poll(&mut self) -> Vec<Notification> {
+        let repos = pons_core::registry::list().unwrap_or_default();
+        let mut out = Vec::new();
+        // Taken before reading, so a change during the read shows next time.
+        let stamp = AgentStamp::now(&repos);
+        let unchanged = self.read.as_ref().is_some_and(|(seen, at)| {
+            *seen == stamp && !stamp.recent() && at.elapsed() < Self::FULL_READ
+        });
+        if unchanged {
+            return out;
+        }
+        self.read = Some((stamp, std::time::Instant::now()));
+        self.prev
+            .retain(|root, _| repos.iter().any(|r| &r.path == root));
+        if repos.is_empty() {
+            return out;
+        }
+        // Read the agent folders once per poll, not once per repo: this runs
+        // every second, and history holds every run ever archived.
+        let current = crate::agents::agent_list_facts(None).unwrap_or_default();
+        let recent = crate::agents::recent_history_all(600);
+        for repo in repos {
+            let root = root_string(Path::new(&repo.path));
+            let next = RepoSnapshot {
+                agents: agent_states_of(&root, current.iter().chain(&recent)),
+                repo: repo.path.clone(),
+                name: repo.name,
+                ..Default::default()
+            };
+            if let Some(prev) = self.prev.get(&repo.path) {
+                out.extend(notify::derive(prev, &next));
+            }
+            self.prev.insert(repo.path, next);
+        }
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.prev.clear();
+        self.read = None;
+    }
 }
 
 /// A repo's display name: the registry's name, else the folder name.

@@ -106,7 +106,7 @@ pub use github_app::{
 };
 pub use issues::{IssueCreated, IssueSyncOutcome, github_repo, issue_sync, sync_landed_issue};
 pub use notify::{
-    NotifyTest, NotifyWatcher, notify_list, notify_set, notify_test, show_os,
+    AgentNotifyWatcher, NotifyTest, NotifyWatcher, notify_list, notify_set, notify_test, show_os,
     snapshot as notify_snapshot,
 };
 pub use pons_core::github_app::SetupOptions as GithubAppSetupOptions;
