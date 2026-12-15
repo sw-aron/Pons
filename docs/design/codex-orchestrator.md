@@ -334,12 +334,12 @@ here), plus project when a repo config exists.
 
 | Case | Servers started |
 |---|---|
-| 1. No config map | `flowform-harness`, `node_repl` (user), `cua_repl` (bundled plugin), `codex_apps` (built-in ChatGPT apps server: 248 tools, including GitHub write tools). `codex_app` listed, disabled. |
+| 1. No config map | `user-mcp`, `node_repl` (user), `cua_repl` (bundled plugin), `codex_apps` (built-in ChatGPT apps server: 248 tools, including GitHub write tools). `codex_app` listed, disabled. |
 | 2. `config = {"mcp_servers":{"pons":P}}` | The four above plus `pons`. The table merges. |
 | 3. 2 plus `enabled=false` for both user servers and the 11 plugin ids, as one nested map | `pons` and `codex_apps`. Round 1's snapshot missed `codex_apps`: it is neither a config entry nor a plugin. |
 | 3 plus `features = {apps = false}` | `pons` only. |
 | User servers off plus `features = {apps = false, plugins = false}` (no plugin ids) | `pons` only. The feature flag replaces the plugin id list. |
-| 3 plus apps off, with dotted keys (`"mcp_servers.node_repl.enabled": false`) next to the `mcp_servers` key | Unstable over 5 runs: `pons` only twice; `flowform-harness` came back 3 times, and `node_repl` once. The request map's key order is not stable, so the table key can overwrite the dotted keys. Use one nested map. |
+| 3 plus apps off, with dotted keys (`"mcp_servers.node_repl.enabled": false`) next to the `mcp_servers` key | Unstable over 5 runs: `pons` only twice; `user-mcp` came back 3 times, and `node_repl` once. The request map's key order is not stable, so the table key can overwrite the dotted keys. Use one nested map. |
 | 4. Each of the above as `-c` on the app-server command line | Same servers as the request-map rows. `-c` keeps its order. |
 | 5. `thread/resume` of the threads from 2 and 3, with and without the map | Not testable. Ephemeral threads return `no rollout found for thread id …`, whether unsubscribed or still subscribed. A persisted `thread/start` needs writes under `~/.codex/sessions`, which were denied. |
 | 6. Trusted repo `.codex/config.toml` with a second fake server (trust set by `-c projects=…`, not by editing the owner's config) | It joined in 2, in 3, in 3 with apps off, and in the `-c` form. |
@@ -415,7 +415,7 @@ evidence links above belong to that earlier lane; this follow-up does not
 recreate its private artifacts.
 
 **Probe boundary.** Each case uses a throwaway git repo under the evidence
-directory. `CODEX_HOME` remains `/Users/aron/.codex`. `pons` is a fake stdio
+directory. `CODEX_HOME` remains `~/.codex`. `pons` is a fake stdio
 MCP entry, never the real `pons mcp`. Its Python script answers `initialize`,
 `tools/list`, resource lists and ping. It cannot execute tools. The planned
 thread is ephemeral, `sandbox: "read-only"`, `approvalPolicy: "never"`.
@@ -462,9 +462,9 @@ contains the resolved Python path and absolute script path:
 | Candidate | Exact result on the installed CLI |
 |---|---|
 | `thread/start.config = {"mcp_servers":{"pons":P}}` | Prepared in `rpc-table-protected`. App-server exited 1 before initialization; the request was not sent. Source routes this map through the same config merge as CLI overrides. |
-| The same map plus `"mcp_servers.flowform-harness.enabled":false` and `"mcp_servers.node_repl.enabled":false` | Prepared in `rpc-disable-protected`. Same pre-handshake failure. Runtime disable behavior and startup events remain untested. |
-| App-server `-c 'mcp_servers={pons=P}'` | `cli-table-protected` exited 1 at the protected installation-ID open. The separate installed `codex mcp list --json` inventory kept `flowform-harness`, `node_repl`, `cua_repl` and fake `pons` enabled. `codex_app` was listed disabled. |
-| App-server table plus `-c mcp_servers.flowform-harness.enabled=false -c mcp_servers.node_repl.enabled=false` | `cli-disable-protected` had the same startup failure. CLI inventory marked those two disabled, but kept `cua_repl` and `pons` enabled. |
+| The same map plus `"mcp_servers.user-mcp.enabled":false` and `"mcp_servers.node_repl.enabled":false` | Prepared in `rpc-disable-protected`. Same pre-handshake failure. Runtime disable behavior and startup events remain untested. |
+| App-server `-c 'mcp_servers={pons=P}'` | `cli-table-protected` exited 1 at the protected installation-ID open. The separate installed `codex mcp list --json` inventory kept `user-mcp`, `node_repl`, `cua_repl` and fake `pons` enabled. `codex_app` was listed disabled. |
+| App-server table plus `-c mcp_servers.user-mcp.enabled=false -c mcp_servers.node_repl.enabled=false` | `cli-disable-protected` had the same startup failure. CLI inventory marked those two disabled, but kept `cua_repl` and `pons` enabled. |
 | `-c 'mcp_servers={}'` | CLI inventory still listed the four inherited entries above. Empty tables do not clear inherited servers. |
 | Also disable effective inventory names through `mcp_servers.<name>.enabled=false` | Adding `cua_repl.enabled=false` failed configuration loading with `invalid transport` in `mcp_servers.cua_repl`. A plugin server name is not necessarily a global config entry. |
 | Disable the two user servers and set `plugins={"<id>"={enabled=false}, …}` for the 11 plugin ids listed in the owner's user config (all `@openai-bundled` or `@openai-primary-runtime`) | CLI inventory exited 0 with just `pons` enabled and the two user servers disabled; `cua_repl` and `codex_app` no longer appear. This covers the current enumerated snapshot only. It is not an app-server startup or auth test. |
