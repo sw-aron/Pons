@@ -173,12 +173,14 @@ async fn chat_state(mini: &Machine, project: &str) -> Value {
         "decisions": decisions,
         "exit": exit,
         // What people (or agents) said and Pons's notices: the chat's own
-        // replies may still be arriving.
+        // replies, and the notices its turns write as they start (like
+        // "session 1 starts with a briefing"), may still be arriving.
         "said": log["entries"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|e| matches!(e["kind"].as_str(), Some("user" | "notice" | "message_unsent")))
+            .filter(|e| !(e["kind"] == "notice" && e["turn"].is_u64()))
             .cloned()
             .collect::<Vec<_>>(),
     })
