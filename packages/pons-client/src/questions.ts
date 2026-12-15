@@ -9,6 +9,9 @@ export interface AskOption {
 }
 
 export interface AskQuestion {
+  id?: string;
+  isSecret?: boolean;
+  isOther?: boolean;
   question: string;
   header?: string;
   options: AskOption[];
@@ -37,7 +40,7 @@ export function askQuestions(input: unknown): AskQuestion[] {
             : [];
         })
       : [];
-    return [{ question: q.question, header: typeof q.header === "string" ? q.header : undefined, options, multiSelect: !!q.multiSelect }];
+    return [{ id: typeof q.id === "string" ? q.id : undefined, isSecret: !!q.isSecret, isOther: q.isOther, question: q.question, header: typeof q.header === "string" ? q.header : undefined, options, multiSelect: !!q.multiSelect }];
   });
 }
 
@@ -72,7 +75,7 @@ export function questionAnswers(qs: AskQuestion[], picks: QuestionPick[]): Recor
   for (let i = 0; i < qs.length; i++) {
     const a = questionAnswer(qs[i], picks[i]);
     if (!a) return null;
-    out[qs[i].question] = a;
+    out[qs[i].id ?? qs[i].question] = a;
   }
   return out;
 }

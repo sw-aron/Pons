@@ -87,6 +87,8 @@ pub use agents::{
 pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
 pub use chat::approvals::{Approval, ApprovalAnswer, ApprovalRequest, ApprovalStatus};
 pub use chat::live::BackgroundTask;
+/// Locally computed progress for pending work (L159).
+pub use chat::progress;
 pub use chat::{
     AttachmentInput, ChatAttachment, ChatBriefing, ChatEnded, ChatEntry, ChatEntryKind, ChatLog,
     ChatOpened, ChatSendOptions, ChatSent, ChatSession, ChatSessionView, ChatStatus, ChatUnsent,
@@ -104,7 +106,7 @@ pub use github_app::{
 };
 pub use issues::{IssueCreated, IssueSyncOutcome, github_repo, issue_sync, sync_landed_issue};
 pub use notify::{
-    NotifyTest, NotifyWatcher, notify_list, notify_set, notify_test, show_os,
+    AgentNotifyWatcher, NotifyTest, NotifyWatcher, notify_list, notify_set, notify_test, show_os,
     snapshot as notify_snapshot,
 };
 pub use pons_core::github_app::SetupOptions as GithubAppSetupOptions;
@@ -504,6 +506,8 @@ pub enum Request {
     /// behind a running one (see `chat`). Never handled by the repo's owner
     /// thread: `ponsd` runs chat turns itself, else a `pons chat worker`.
     ChatSend {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription: Option<String>,
         text: String,
         /// Who sends it, `kind:name`; defaults to the local user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -625,6 +629,8 @@ pub enum Request {
     /// the session is archived and the next message starts a fresh one with
     /// a briefing.
     ChatEnd,
+    /// Archive the calling chat after its current handoff turn.
+    ChatHandoffEnd,
     /// The main chat's sessions, archived and current.
     ChatSessions,
     /// One chat session with its transcript.
@@ -653,6 +659,19 @@ pub enum Request {
     ChatApprovalRequest {
         #[serde(flatten)]
         request: chat::approvals::ApprovalRequest,
+    },
+    /// Host-only cancellation from an enforced MCP call's original waiter.
+    ChatApprovalCancel {
+        session_id: String,
+        id: u64,
+        created_at: i64,
+        waiter_pid: u32,
+    },
+    /// Host-only policy check for an MCP server bound to a chat session.
+    ChatToolPolicy {
+        session_id: String,
+        tool: String,
+        input: Value,
     },
     /// Queue an exit (#129): once running agents are done, the main chat
     /// finishes (lands, updates docs, pushes, deploys) or pauses (handoff
@@ -1016,12 +1035,15 @@ impl Request {
                 | Request::ChatReset
                 | Request::ChatEvents { .. }
                 | Request::ChatEnd
+                | Request::ChatHandoffEnd
                 | Request::ChatSessions
                 | Request::ChatShow { .. }
                 | Request::ChatDelete { .. }
                 | Request::ChatApprovals { .. }
                 | Request::ChatAnswer { .. }
                 | Request::ChatApprovalRequest { .. }
+                | Request::ChatApprovalCancel { .. }
+                | Request::ChatToolPolicy { .. }
                 | Request::ExitQueue { .. }
                 | Request::ExitCancel
                 | Request::ExitStatus
@@ -1168,6 +1190,7 @@ pub fn execute_chat(
     }
     match request {
         Request::ChatSend {
+            subscription,
             text,
             from,
             model,
@@ -1178,6 +1201,7 @@ pub fn execute_chat(
             let sent = chat::send(
                 root,
                 &ChatSendOptions {
+                    subscription,
                     text,
                     from,
                     model,
@@ -1256,6 +1280,7 @@ pub fn execute_chat(
                 json(&chat::events::set(root, on, &enable, &disable, &failures)?)
             }
         }
+        Request::ChatHandoffEnd => json(&chat::handoff_end(root)?),
         Request::ChatEnd => {
             let ended = chat::end(root)?;
             ensure_runner(root)?;
@@ -1266,6 +1291,23 @@ pub fn execute_chat(
         Request::ChatDelete { id } => json(&chat::delete(root, id)?),
         Request::ChatApprovals { all } => json(&chat::approvals::list(root, all)),
         Request::ChatAnswer { answer } => json(&chat::approvals::answer(root, &answer)?),
+        Request::ChatToolPolicy {
+            session_id,
+            tool,
+            input,
+        } => json(&chat::tool_policy::check(root, &session_id, &tool, &input)?),
+        Request::ChatApprovalCancel {
+            session_id,
+            id,
+            created_at,
+            waiter_pid,
+        } => json(&chat::approvals::cancel_waiter(
+            root,
+            &session_id,
+            id,
+            created_at,
+            waiter_pid,
+        )?),
         Request::ChatApprovalRequest { request } => {
             json(&chat::approvals::request(root, &request)?)
         }
@@ -1566,6 +1608,7 @@ impl Request {
                 | Request::ChatAttachment { .. }
                 | Request::ChatBriefing
                 | Request::ChatApprovals { .. }
+                | Request::ChatToolPolicy { .. }
                 | Request::ExitStatus
                 | Request::Deploy {
                     set: None,
@@ -1659,6 +1702,8 @@ impl Request {
         match self {
             r if !r.is_write() => Action::Read,
             Request::Approve { .. } => Action::Approve,
+            Request::ChatSend { subscription, model, effort, .. }
+                if subscription.is_some() || model.is_some() || effort.is_some() => Action::Settings,
             Request::Init { .. }
             | Request::Authority { .. }
             | Request::AddRemote { .. }
@@ -1705,7 +1750,7 @@ impl Request {
             | Request::ChatDecisionMark { .. }
             | Request::ChatDecisionAnswer { .. }
             | Request::ChatDecisionDismiss { .. } => Action::AgentStart,
-            Request::ChatEnd => Action::AgentStart,
+            Request::ChatEnd | Request::ChatHandoffEnd => Action::AgentStart,
             // Deleting a transcript is like removing history: maintainer.
             Request::ChatDelete { .. } => Action::Land,
             // Answering lets a run do what it asked (run commands, land):
@@ -1947,12 +1992,15 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
         | Request::ChatReset
         | Request::ChatEvents { .. }
         | Request::ChatEnd
+        | Request::ChatHandoffEnd
         | Request::ChatSessions
         | Request::ChatShow { .. }
         | Request::ChatDelete { .. }
         | Request::ChatApprovals { .. }
         | Request::ChatAnswer { .. }
         | Request::ChatApprovalRequest { .. }
+        | Request::ChatApprovalCancel { .. }
+        | Request::ChatToolPolicy { .. }
         | Request::ExitQueue { .. }
         | Request::ExitCancel
         | Request::ExitStatus
@@ -3073,6 +3121,13 @@ impl Client {
 pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
     pons_core::peers::refuse_remote_repo(repo)?;
     request.refuse_in_runs()?;
+    let own;
+    let repo = if matches!(request, Request::ChatHandoffEnd) {
+        own = chat::handoff_root(repo)?;
+        own.as_path()
+    } else {
+        repo
+    };
     let mode = DaemonMode::from_env();
     if mode != DaemonMode::Off && !matches!(request, Request::Init { .. }) {
         match Client::connect(&socket_path()).await {
@@ -3093,6 +3148,11 @@ pub async fn dispatch(repo: &Path, request: Request) -> Result<Value, String> {
 pub async fn run_local(repo: PathBuf, mut request: Request) -> Result<Value, String> {
     pons_core::peers::refuse_remote_repo(&repo)?;
     request.refuse_in_runs()?;
+    let repo = if matches!(request, Request::ChatHandoffEnd) {
+        chat::handoff_root(&repo)?
+    } else {
+        repo
+    };
     // No ponsd between: the client is this process.
     request.arrived_locally(Some(std::process::id()));
     let handle = std::thread::spawn(move || {
@@ -3413,6 +3473,8 @@ mod tests {
             Role::Maintainer
         );
         assert_eq!(Request::ChatEnd.action(), Action::AgentStart);
+        assert_eq!(Request::ChatHandoffEnd.action(), Action::AgentStart);
+        assert!(Request::ChatHandoffEnd.is_chat() && Request::ChatHandoffEnd.is_write());
         assert!(Request::ChatEnd.is_chat() && Request::ChatDelete { id: 1 }.is_chat());
         assert!(
             !Request::ChatBriefing.is_chat(),

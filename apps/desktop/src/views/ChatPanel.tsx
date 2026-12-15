@@ -26,6 +26,7 @@ import { useWaiting } from "../waiting";
 import { WaitingList } from "./WaitingList";
 import { SecretRequestCard, type SecretActions } from "./SecretCards";
 import { ConnectorSignInCard } from "./ConnectorCards";
+import { ProgressRows } from "./ProgressRows";
 import { RunningRows } from "./RunningRows";
 
 const HISTORY = 200;
@@ -107,7 +108,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   const defaults = useMemo(() => {
     const s = agentOptions?.settings;
     if (!s) return { model: null, effort: null };
-    if (kind === "main") return { model: s.orchestrator.model ?? null, effort: s.orchestrator.effort ?? null };
+    if (kind === "main" && !(isGeneral(repo) && s.orchestrator.subscription !== "claude")) return { model: s.orchestrator.model ?? null, effort: s.orchestrator.effort ?? null };
     const claude = s.subscriptions.claude;
     return { model: claude?.default_model ?? null, effort: claude?.default_effort ?? null };
   }, [agentOptions, kind]);
@@ -300,6 +301,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           <ErrorBox error={error ?? (connError && !away ? `Can't reach the chat: ${connError}` : null)} />
           <AwayLine machine={machine} tail="Your draft stays here." />
           {away && whileAway}
+          {!away && <ProgressRows items={status?.progress} />}
           {!away && (
             <RunningRows status={status} entries={entries} setError={setError}
               onStop={locked ? undefined : source.taskStop} onStopAll={locked ? undefined : source.stopAllTasks} />

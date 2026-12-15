@@ -474,13 +474,13 @@ pub async fn check_reply(reference: &str, id: u64) -> Result<Option<WatchEvent>,
     )
     .await?;
     let turn = turn_from_log(id, &log);
-    if turn == MessageTurn::Pending {
-        return Ok(None);
-    }
     let reference = reference.to_owned();
-    tokio::task::spawn_blocking(move || general::answered_elsewhere(&reference, id, turn))
-        .await
-        .map_err(err)?
+    tokio::task::spawn_blocking(move || {
+        crate::progress::remember_remote_reply(&reference, id, &log)?;
+        general::answered_elsewhere(&reference, id, turn)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// How the turn that took in message `id` went, from a `chat_log` reply

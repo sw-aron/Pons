@@ -982,7 +982,7 @@ fn a_fresh_start_between_looks_keeps_the_previous_runs_tail() {
     let (repo, now_secs) = agent_repo("fresh-tail-agent-repo");
     let log = repo.join("first.log");
     append(&log, &[]);
-    let first = fake_agent(&repo, "same", &log, now_secs);
+    let first = fake_agent(&repo, "fresh-tail", &log, now_secs);
     let mut alerts = Alerts::new((now_secs - 60) * 1000);
     let repos = vec![repo.clone()];
     assert!(alerts.follow_agents(&repos, 0).is_empty());

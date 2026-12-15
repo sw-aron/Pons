@@ -1,3 +1,17 @@
+export interface Progress {
+  id: string;
+  kind: "chat_turn" | "lane_agent" | "agent_queue" | "project_reply";
+  what: string;
+  started_at: number;
+  elapsed: number;
+  last_activity_at: number;
+  last_activity: string;
+  state: "active" | "quiet" | "stalled";
+  observed_at: number;
+  show_after_secs: number;
+  stalled_after_secs: number;
+}
+
 // API types. Copied from apps/desktop/src/api.ts, which mirrors pons-api's
 // JSON. Keep the two in sync until the desktop app imports this package.
 
@@ -128,6 +142,7 @@ export interface RepoEntry {
   added_at: number;
 }
 export interface AgentRun {
+  progress?: Progress[];
   repo: string;
   lane: string;
   lane_path: string;
@@ -487,6 +502,10 @@ export interface SecretFillInput {
 }
 
 export interface ChatStatus {
+  progress?: Progress[];
+  backend?: "claude" | "codex";
+  cost_unknown_turns?: number;
+  session_cost_unknown_turns?: number;
   /** The repo root, or the general chat's workspace on the host. */
   repo: string;
   /** Secrets the chat (or the lane's agent) asked for (L120): open, saved and the latest closed. */
@@ -508,6 +527,7 @@ export interface ChatStatus {
   queue: ChatQueued[];
   session_id: string | null;
   model: string | null;
+  effort?: string | null;
   turns: number;
   cost_usd: number;
   total_tokens: number;
@@ -727,7 +747,10 @@ export interface DecisionSent extends ChatSent {
 }
 /** An ended main-chat session (#69). */
 export interface ChatSession {
+  backend?: "claude" | "codex";
+  cost_unknown_turns?: number;
   id: number;
+  /** The backend's native session id. */
   session_id: string | null;
   started_at: number;
   ended_at: number | null;
@@ -964,3 +987,14 @@ export interface StorageSummary {
   /** This project's removed lanes' private notes. */
   archive?: StorageSize;
 }
+
+/** Agent inventory used by the repo chat's model picker. */
+export interface ChatAgentOptions {
+  settings: {
+    orchestrator: { subscription: string; model?: string | null; effort?: string | null };
+    subscriptions: Record<string, { enabled: boolean; roles: string[]; models: string[]; default_model?: string | null }>;
+  };
+  status: { name: string; installed: boolean; detected_models: string[] }[];
+  efforts: string[];
+}
+export interface ChatChoice { subscription?: string; model?: string; effort?: string }

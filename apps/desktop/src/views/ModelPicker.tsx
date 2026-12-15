@@ -5,9 +5,12 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type AgentOptions } from "../api";
+import { CODEX_RELEASE_ONE, chatEfforts } from "../chatProviders";
+import { confirmDialog } from "../ui";
 import { useRepoMachine } from "../machines";
 
 export interface ModelChoice {
+  subscription?: string;
   /** null: the chat's current model (or the settings' default). */
   model: string | null;
   /** null: unchanged; "": the default. */
@@ -22,7 +25,7 @@ export const EFFORT_LABELS: Record<string, string> = {
   max: "Max",
 };
 
-const SUB_LABELS: Record<string, string> = { claude: "Claude", codex: "Codex" };
+const SUB_LABELS: Record<string, string> = { claude: "Claude", codex: "Codex (Experimental)" };
 
 /** A readable model name: `claude-opus-5-5` → "Opus 5.5", `sonnet` → "Sonnet". */
 export function modelLabel(model: string | null | undefined): string {
@@ -88,13 +91,14 @@ function writeFavorites(list: string[]) {
 // Agent options run CLI detection; load them once per app session and computer.
 const optionsPromises = new Map<string, Promise<AgentOptions>>();
 function loadAgentOptions(machine: string, repo: string): Promise<AgentOptions> {
-  let promise = optionsPromises.get(machine);
+  const key = `${machine}\0${repo}`;
+  let promise = optionsPromises.get(key);
   if (!promise) {
     promise = api.agentOptions(repo).catch((e) => {
-      optionsPromises.delete(machine);
+      optionsPromises.delete(key);
       throw e;
     });
-    optionsPromises.set(machine, promise);
+    optionsPromises.set(key, promise);
   }
   return promise;
 }
@@ -109,7 +113,7 @@ export function useAgentOptions(repo: string): AgentOptions | null {
     let live = true;
     if (up) loadAgentOptions(machine, repo).then((o) => { if (live) setOpts(o); }, () => {});
     return () => { live = false; };
-  }, [machine, up]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [machine, up, repo]);
   return opts;
 }
 
@@ -121,7 +125,7 @@ interface SubInfo {
   disabled: string | null;
 }
 
-function subscriptions(opts: AgentOptions | null, current: string | null): SubInfo[] {
+function subscriptions(opts: AgentOptions | null, current: string | null, codex: boolean): SubInfo[] {
   const names = ["claude", "codex"];
   return names.map((name) => {
     const sub = opts?.settings.subscriptions[name];
@@ -130,9 +134,10 @@ function subscriptions(opts: AgentOptions | null, current: string | null): SubIn
     if (name === "claude" && current && subscriptionOf(current) === "claude" && !models.includes(current)) models.unshift(current);
     if (name === "claude" && !models.length) models.push("opus", "sonnet", "haiku");
     let disabled: string | null = null;
-    if (name !== "claude") disabled = "This chat runs Claude Code, so it can only use Claude models.";
-    else if (sub && !sub.enabled) disabled = "Claude is turned off in Settings › Agents.";
-    else if (st && !st.installed) disabled = "Claude Code isn't installed.";
+    if (name === "codex" && !codex) disabled = "General and lane follow-ups stay on Claude; Codex is available for repo main chats.";
+    else if (sub && !sub.enabled) disabled = `${SUB_LABELS[name]} is turned off in Settings › Agents.`;
+    else if (codex && sub && !sub.roles.includes("orchestrator")) disabled = "Enable the orchestrator role in Settings › Agents.";
+    else if (st && !st.installed) disabled = `${SUB_LABELS[name]} is not installed.`;
     return { name, label: SUB_LABELS[name] ?? name, models, disabled };
   });
 }
@@ -140,10 +145,12 @@ function subscriptions(opts: AgentOptions | null, current: string | null): SubIn
 export function ModelPicker(props: {
   /** The chat's project: its computer says which models there are. */
   repo: string;
+  codex?: boolean;
+  subscription?: string;
   /** The model and effort in effect (what the button shows). */
   model: string | null;
   effort: string | null;
-  onChange: (choice: { model?: string; effort?: string }) => void;
+  onChange: (choice: { subscription?: string; model?: string; effort?: string }) => void;
   disabled?: boolean;
 }) {
   const { model, effort, onChange, disabled } = props;
@@ -166,12 +173,12 @@ export function ModelPicker(props: {
       <button type="button" className="composer-tool model-button" disabled={disabled}
         title="Model and reasoning effort for the next turns" aria-haspopup="dialog" aria-expanded={open}
         onClick={() => setOpen(!open)}>
-        <ProviderMark sub={subscriptionOf(model)} />
+        <ProviderMark sub={props.subscription ?? subscriptionOf(model)} />
         <span className="ellipsis">{modelLabel(model)} · {effortLabel}</span>
         <span className="caret" aria-hidden="true">▾</span>
       </button>
       {open && (
-        <PickerPopover opts={opts} model={model} effort={effort}
+        <PickerPopover opts={opts} model={model} effort={effort} codex={!!props.codex} subscription={props.subscription}
           onPick={(c) => onChange(c)} onClose={() => setOpen(false)} />
       )}
     </div>
@@ -180,14 +187,16 @@ export function ModelPicker(props: {
 
 function PickerPopover(props: {
   opts: AgentOptions | null;
+  codex: boolean;
+  subscription?: string;
   model: string | null;
   effort: string | null;
-  onPick: (choice: { model?: string; effort?: string }) => void;
+  onPick: (choice: { subscription?: string; model?: string; effort?: string }) => void;
   onClose: () => void;
 }) {
   const { opts, model, effort, onPick, onClose } = props;
-  const subs = useMemo(() => subscriptions(opts, model), [opts, model]);
-  const [rail, setRail] = useState<string>(() => subscriptionOf(model));
+  const subs = useMemo(() => subscriptions(opts, model, props.codex), [opts, model, props.codex]);
+  const [rail, setRail] = useState<string>(() => props.subscription ?? subscriptionOf(model));
   const [query, setQuery] = useState("");
   const [favorites, setFavorites] = useState<string[]>(readFavorites);
   const search = useRef<HTMLInputElement>(null);
@@ -208,9 +217,11 @@ function PickerPopover(props: {
     return q ? base.filter((r) => r.model.toLowerCase().includes(q) || modelLabel(r.model).toLowerCase().includes(q)) : base;
   }, [subs, rail, query, favorites]);
 
-  const pick = (m: string, sub: SubInfo) => {
+  const pick = async (m: string, sub: SubInfo) => {
     if (sub.disabled) return;
-    onPick({ model: m });
+    const switching = sub.name !== (props.subscription ?? subscriptionOf(model));
+    if (switching && sub.name === "codex" && !(await confirmDialog(CODEX_RELEASE_ONE, "Use Codex (Experimental)"))) return;
+    onPick({ model: m, ...(props.codex ? { subscription: sub.name } : {}), ...(switching ? { effort: "" } : {}) });
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -229,8 +240,8 @@ function PickerPopover(props: {
     }
   };
 
-  const efforts = opts?.efforts ?? ["low", "medium", "high", "xhigh", "max"];
-  const currentSub = subs.find((s) => s.name === subscriptionOf(model));
+  const efforts = chatEfforts(props.subscription ?? subscriptionOf(model), opts?.efforts);
+  const currentSub = subs.find((s) => s.name === (props.subscription ?? subscriptionOf(model)));
   return (
     <div className="model-popover" role="dialog" aria-label="Model and reasoning" onKeyDown={onKeyDown}>
       <div className="model-rail">
@@ -247,6 +258,7 @@ function PickerPopover(props: {
         <input ref={search} className="model-search" placeholder="Search models" value={query}
           onChange={(e) => setQuery(e.target.value)} />
         <div className="model-list">
+          {rail === "codex" && <div className="faint small-text model-empty">{props.codex ? CODEX_RELEASE_ONE : "General and lane follow-ups stay on Claude."}</div>}
           {rows.length === 0 && (
             <div className="faint small-text model-empty">
               {rail === "favorites" && !query ? "Star a model to keep it here." : opts ? "No models match." : "Loading models…"}

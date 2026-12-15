@@ -59,6 +59,11 @@ pub fn timeout() -> std::time::Duration {
     std::time::Duration::from_secs_f64(secs)
 }
 
+/// Give the card time to expire and its refusal time to reach the model.
+pub fn mcp_tool_timeout() -> std::time::Duration {
+    timeout() + std::time::Duration::from_secs(120)
+}
+
 /// Where an approval stands.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -477,6 +482,39 @@ pub fn expire(root: &Path, id: u64, why: &str) -> Option<Approval> {
     .and_then(|(a, _)| a)
 }
 
+/// Close only the card belonging to this enforced call. Match the session,
+/// creation time and waiter under the same lock as Allow; a stale cancellation
+/// cannot close a later session's card. This RPC can never grant permission.
+pub fn cancel_waiter(
+    root: &Path,
+    session: &str,
+    id: u64,
+    created_at: i64,
+    waiter_pid: u32,
+) -> Result<Option<Approval>, String> {
+    update(root, |chat| {
+        super::tool_policy::require_session(&chat.state, session)?;
+        if !chat.state.approvals.iter().any(|a| {
+            a.id == id
+                && a.created_at == created_at
+                && a.waiter_pid == waiter_pid
+                && a.requester == "chat"
+        }) {
+            return Err("the approval does not belong to this waiter".into());
+        }
+        Ok(close(
+            chat,
+            id,
+            ApprovalStatus::Cancelled,
+            None,
+            Some("Codex stopped waiting".into()),
+            false,
+            None,
+        ))
+    })
+    .map(|(approval, _)| approval)
+}
+
 /// Cancel the pending approvals of the chat (`lane: None`) or of a lane's
 /// agent, inside an update.
 pub(crate) fn cancel_in(chat: &mut Chat, lane: Option<&str>, why: &str) {
@@ -555,6 +593,7 @@ pub fn always_allowed(root: &Path, lane: Option<&str>) -> Vec<String> {
 /// One question of an `AskUserQuestion` input.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Question {
+    pub id: Option<String>,
     pub question: String,
     pub header: String,
     pub labels: Vec<String>,
@@ -571,6 +610,7 @@ pub fn questions(input: &Value) -> Vec<Question> {
                 .filter_map(|q| {
                     let question = q.get("question")?.as_str()?.to_owned();
                     Some(Question {
+                        id: q.get("id").and_then(Value::as_str).map(str::to_owned),
                         header: q
                             .get("header")
                             .and_then(Value::as_str)
@@ -615,7 +655,8 @@ pub fn question_answers(
         let found = qs
             .iter()
             .enumerate()
-            .find(|(_, q)| q.question == key)
+            .find(|(_, q)| q.id.as_deref() == Some(key))
+            .or_else(|| qs.iter().enumerate().find(|(_, q)| q.question == key))
             .or_else(|| {
                 qs.iter()
                     .enumerate()
@@ -633,9 +674,15 @@ pub fn question_answers(
         if value.is_empty() {
             return Err(format!("the answer to {:?} is empty", q.question));
         }
-        out.insert(q.question.clone(), value.to_owned());
+        out.insert(
+            q.id.as_ref().unwrap_or(&q.question).clone(),
+            value.to_owned(),
+        );
     }
-    if let Some(missing) = qs.iter().find(|q| !out.contains_key(&q.question)) {
+    if let Some(missing) = qs
+        .iter()
+        .find(|q| !out.contains_key(q.id.as_ref().unwrap_or(&q.question)))
+    {
         return Err(format!(
             "answer every question; {:?} has no answer",
             missing.question
@@ -709,13 +756,8 @@ async fn ask_question(ctx: &RunContext, input: &Value, tool_use_id: Option<Strin
 /// Allow with the input plus `answers`, how Claude Code's permission prompt
 /// fills in `AskUserQuestion` (question text -> answer).
 pub fn question_reply(input: &Value, answers: &BTreeMap<String, String>) -> Value {
-    let mut updated = input.clone();
-    if let Some(obj) = updated.as_object_mut() {
-        obj.insert("answers".into(), json!(answers));
-    } else {
-        updated = json!({ "answers": answers });
-    }
-    json!({ "behavior": "allow", "updatedInput": updated })
+    super::ChatBackend::Claude
+        .answer_request(super::backend::RequestAnswer::Question { input, answers })
 }
 
 // ---------- policy ----------
@@ -860,6 +902,10 @@ pub const DECISION_TOOLS: &[&str] = &[
     "pons_decision_withdraw",
     "pons_decision_mark",
 ];
+
+/// Self-only session workflow. Pons checks the running turn's triggering
+/// messages before scheduling an end; lane agents cannot use these.
+pub const CHAT_SESSION_TOOLS: &[&str] = &["pons_chat_handoff_end"];
 
 /// Pons MCP tools that are the owner's: no chat or agent run may use them.
 /// The policy ([`decide`]), the deny rules of chats and agents, and `pons
@@ -1160,7 +1206,7 @@ pub async fn ask_owner_first(cwd: &Path, tool: &str, input: &Value) -> Result<()
 }
 
 /// What a run is told about an approval it didn't get.
-fn refused_message(a: &Approval) -> String {
+pub(super) fn refused_message(a: &Approval) -> String {
     match (a.status, &a.message) {
         (ApprovalStatus::Denied, Some(m)) => format!("A person denied this: {m}"),
         (ApprovalStatus::Denied, None) => {
@@ -1226,7 +1272,7 @@ pub enum Requester {
 }
 
 /// What the policy says about a tool use.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Decision {
     Allow,
     Deny(String),
@@ -1249,80 +1295,7 @@ pub fn decide(
         return Decision::Ask;
     }
     if let Some(pons) = tool.strip_prefix("mcp__pons__") {
-        // An MCP connection's tool (L127): Pons can't tell what it does, so
-        // a person says unless they always allowed it.
-        if crate::mcp_connections::split_tool(pons).is_some() {
-            return if always.iter().any(|a| a == tool) {
-                Decision::Allow
-            } else {
-                Decision::Ask
-            };
-        }
-        // A read tool used to change or reach what's the owner's (the build
-        // cache's settings, checking a connection's server): refused, even
-        // if a person once allowed the tool for good.
-        if !OWNER_ONLY.contains(&pons)
-            && let Some(why) = owner_only_refusal(pons, input)
-        {
-            return Decision::Deny(why);
-        }
-        let chat = matches!(requester, Requester::Chat { .. });
-        // The general chat's tools (L112): its own, never a repo chat's or
-        // an agent's. It messages a watched repo's chat without asking;
-        // any other repo's chat only with the owner's yes.
-        if GENERAL_TOOLS.contains(&pons) {
-            if !(chat && super::general::is_general(root)) {
-                return Decision::Deny(format!(
-                    "{pons} is the general chat's; repo chats and agents don't direct other chats"
-                ));
-            }
-            let unwatched = pons == "pons_general_send"
-                && !input
-                    .get("repo")
-                    .and_then(Value::as_str)
-                    .is_some_and(super::general::is_watched);
-            if !unwatched {
-                return Decision::Allow;
-            }
-        } else if OWNER_ONLY.contains(&pons)
-            || PROMPT_TOOLS.contains(&pons)
-            || (chat && CHAT_SELF_TOOLS.contains(&pons))
-        {
-            return Decision::Deny(format!(
-                "{pons} isn't available to {}; a person does that",
-                if chat { "the main chat" } else { "agents" }
-            ));
-        }
-        if DECISION_TOOLS.contains(&pons) {
-            return if chat {
-                Decision::Allow
-            } else {
-                Decision::Deny(format!(
-                    "{pons} is the chat's; say what needs deciding in your answer"
-                ))
-            };
-        }
-        // `pons mcp` asks the owner itself, once, in every mode.
-        if ASK_OWNER.contains(&pons) && asks_owner(pons, input) {
-            return Decision::Allow;
-        }
-        // Without a lane, sync and snapshot act on the main checkout.
-        let lane_given = input.get("lane").is_some_and(|l| l.is_string());
-        let lane_tool = PONS_LANE_TOOLS.contains(&pons)
-            && (lane_given || !matches!(pons, "pons_sync" | "pons_snapshot"))
-            && !another_lane(requester, pons, input);
-        if PONS_READ_TOOLS.contains(&pons) || lane_tool {
-            return Decision::Allow;
-        }
-        // The main chat's small-task loop is lane -> edit -> land, so landing
-        // and messaging its agents don't ask (checks, protected paths and
-        // secret scanning still gate a landing). Agents still ask to land.
-        if chat && CHAT_ONLY_TOOLS.contains(&pons) {
-            return Decision::Allow;
-        }
-        if chat && EXIT_WRAP_UP_TOOLS.contains(&pons) && crate::exit::wrapping_up(root) {
-            return Decision::Allow;
-        }
+        return super::tool_policy::prompt_decision(root, requester, pons, input, always);
     } else if READ_TOOLS.contains(&tool) {
         return Decision::Allow;
     } else if EDIT_TOOLS.contains(&tool) {
@@ -1408,7 +1381,7 @@ pub const OWN_LANE_TOOLS: &[&str] = &[
 
 /// Whether a lane agent's use of a lane tool changes a lane other than its
 /// own. Reading another lane's note or scope doesn't.
-fn another_lane(requester: &Requester, tool: &str, input: &Value) -> bool {
+pub(super) fn another_lane(requester: &Requester, tool: &str, input: &Value) -> bool {
     let Requester::Agent { lane: own, .. } = requester else {
         return false;
     };
@@ -1497,12 +1470,11 @@ pub fn prompt_tool_args() -> Vec<String> {
 }
 
 /// Environment for a `claude` process that may wait on approvals: its MCP
-/// tool calls must outlive [`timeout`] (`MCP_TOOL_TIMEOUT`, unless set).
+/// tool calls must outlive [`timeout`], including inherited shorter limits.
 pub fn claude_env(command: &mut std::process::Command) {
-    if std::env::var_os("MCP_TOOL_TIMEOUT").is_none() {
-        let ms = timeout().as_millis() + 120_000;
-        command.env("MCP_TOOL_TIMEOUT", ms.to_string());
-    }
+    let ms = mcp_tool_timeout().as_millis().to_string();
+    command.env("MCP_TOOL_TIMEOUT", &ms);
+    command.env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", &ms);
 }
 
 /// An MCP config (`--mcp-config`) that runs this machine's `pons mcp` as
@@ -1522,6 +1494,9 @@ pub fn pons_mcp_config(env: &[(&str, String)]) -> Value {
         "mcpServers": {
             "pons": {
                 "type": "stdio",
+                // Claude's per-server limit also floors its idle timeout,
+                // even if settings override the process environment.
+                "timeout": mcp_tool_timeout().as_millis() as u64,
                 "command": super::pons_bin(),
                 "args": ["mcp"],
                 "env": vars,
@@ -1727,6 +1702,9 @@ pub async fn ask(ctx: &RunContext, mut req: ApprovalRequest) -> Result<Approval,
     }
     req.waiter_pid = std::process::id();
     let root = ctx.root();
+    if let Some((policy, cancelled)) = super::tool_policy::current_waiter() {
+        return policy.ask_from_tool(root, req, cancelled).await;
+    }
     let approval: Approval = crate::decode(
         crate::dispatch(root, crate::Request::ChatApprovalRequest { request: req }).await?,
     )?;
@@ -2208,11 +2186,11 @@ where
 
 /// What Claude Code expects back from the permission prompt tool.
 pub fn prompt_reply(allow: bool, input: &Value, message: &str) -> Value {
-    if allow {
-        json!({ "behavior": "allow", "updatedInput": input })
-    } else {
-        json!({ "behavior": "deny", "message": message })
-    }
+    super::ChatBackend::Claude.answer_request(super::backend::RequestAnswer::Permission {
+        allow,
+        input,
+        message,
+    })
 }
 
 #[cfg(test)]
@@ -2223,6 +2201,78 @@ mod tests {
         Requester::Chat {
             lanes_dir: PathBuf::from("/nowhere/lanes"),
         }
+    }
+
+    #[test]
+    fn claude_mcp_deadlines_cover_the_whole_card_lifetime() {
+        let expected = mcp_tool_timeout().as_millis().to_string();
+        assert!(mcp_tool_timeout() >= timeout() + std::time::Duration::from_secs(120));
+        let mut command = std::process::Command::new("unused-fake-claude");
+        command.env("MCP_TOOL_TIMEOUT", "1");
+        command.env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "1");
+        claude_env(&mut command);
+        for key in ["MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] {
+            assert_eq!(
+                command
+                    .get_envs()
+                    .find(|(k, _)| *k == key)
+                    .unwrap()
+                    .1
+                    .unwrap(),
+                expected.as_str()
+            );
+        }
+        let config = pons_mcp_config(&[]);
+        assert_eq!(
+            config["mcpServers"]["pons"]["timeout"],
+            mcp_tool_timeout().as_millis() as u64
+        );
+    }
+
+    #[test]
+    fn cancelled_waiter_is_bound_to_its_session_and_card() {
+        let root = super::super::tests::temp_home().join("cancel-bound-waiter");
+        update(&root, |chat| {
+            chat.state.session_id = Some("session".into());
+            Ok(())
+        })
+        .unwrap();
+        let a = request(
+            &root,
+            &ApprovalRequest {
+                tool: "mcp__pons__pons_lane_rm".into(),
+                requester: "chat".into(),
+                waiter_pid: std::process::id(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cancel_waiter(&root, "old-session", a.id, a.created_at, a.waiter_pid).is_err());
+        assert!(cancel_waiter(&root, "session", a.id, a.created_at + 1, a.waiter_pid).is_err());
+        assert!(cancel_waiter(&root, "session", a.id, a.created_at, a.waiter_pid + 1).is_err());
+        assert_eq!(get(&root, a.id).unwrap().status, ApprovalStatus::Pending);
+        let closed = cancel_waiter(&root, "session", a.id, a.created_at, a.waiter_pid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.status, ApprovalStatus::Cancelled);
+        assert_eq!(closed.message.as_deref(), Some("Codex stopped waiting"));
+        assert!(
+            answer(
+                &root,
+                &ApprovalAnswer {
+                    id: a.id,
+                    allow: true,
+                    by: Some("human:owner".into()),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            cancel_waiter(&root, "session", a.id, a.created_at, a.waiter_pid)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

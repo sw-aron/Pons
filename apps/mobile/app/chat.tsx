@@ -7,10 +7,11 @@
 // agent only starts when the first message is sent (#128). The header shows
 // the approval mode (#144), which the owner can change here. The general
 // chat (L112, repo = GENERAL_CHAT) is this screen without the queued exit.
-import { approvalModeLabel, GENERAL_CHAT, type ApprovalMode } from "@pons/client";
+import { chatCost, type ChatChoice, approvalModeLabel, GENERAL_CHAT, type ApprovalMode } from "@pons/client";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { ChatModelPicker } from "../components/ChatModelPicker";
 import { ChatView } from "../components/Chat";
 import { secretActions } from "../components/Secrets";
 import { Decisions } from "../components/Decisions";
@@ -45,6 +46,9 @@ export default function MainChat() {
     repo,
   );
   const st = chat.status;
+  const options = usePoll(() => client.chatAgentOptions(repo), [repo], 60000);
+  const [choice, setChoice] = useState<ChatChoice>({});
+  const provider = choice.subscription ?? st?.backend ?? (general ? "claude" : options.data?.settings?.orchestrator.subscription) ?? "claude";
   // Running agents, for Queue exit (#129).
   const agents = usePoll(() => (general ? Promise.resolve([]) : client.agents(repo)), [repo], 5000);
   const [modeError, setModeError] = useState<string | null>(null);
@@ -138,10 +142,11 @@ export default function MainChat() {
         error={chat.error ?? modeError}
         canAnswer={canAdmin(me, demo)}
         cantSend={canWrite(me, demo) ? null : "Talking to the chat needs a write token (it starts agents and lands)."}
-        canAttach
+        canAttach={provider !== "codex"}
         chatKey={JSON.stringify([demo ? "demo" : host?.id, "main", repo])}
         onSend={async (text, attachments) => {
-          const sent = await client.chatSend(repo, text, attachments);
+          const sent = await client.chatSend(repo, text, attachments, choice);
+          setChoice({});
           chat.setStatus(sent.status);
           await chat.refresh();
           return sent.id;
@@ -214,6 +219,9 @@ export default function MainChat() {
         header={
           st ? (
             <>
+            <ChatModelPicker options={options.data} general={general} owner={owner} provider={provider}
+              model={choice.model ?? st.model} effort={choice.effort ?? st.effort}
+              onChange={(c) => setChoice((old) => ({ ...old, ...c }))} />
             {general && (st.watches ?? []).map((w) => (
               <View key={w.id} style={[s.head, { borderBottomColor: t.border }]}>
                 <Text style={{ color: t.text2, fontSize: 12, flex: 1, marginRight: space.sm }} numberOfLines={2}>
@@ -232,16 +240,16 @@ export default function MainChat() {
             )}
             <View style={[s.head, { borderBottomColor: t.border }]}>
               <Text style={{ color: t.text3, fontSize: 12, flex: 1 }}>
-                Session {st.session ?? 1}
+                {st.backend === "codex" ? "Codex · tokens only · " : ""}Session {st.session ?? 1}
                 {st.model ? ` · ${st.model}` : ""}
-                {typeof st.session_cost_usd === "number" ? ` · est. $${st.session_cost_usd.toFixed(2)}` : ""}
+                {typeof st.session_cost_usd === "number" ? ` · cost ${chatCost(st.session_cost_usd, st.session_cost_unknown_turns, st.backend === "codex")}` : ""}
                 {contextPct !== null ? ` · context ${contextPct}%` : ""}
                 {st.agent_started === false ? " · ready" : ""}
               </Text>
               {st.approval_mode && (
                 <Pressable
                   onPress={owner ? () => void pickMode() : undefined}
-                  disabled={!owner}
+                  disabled={!owner || st.backend === "codex"}
                   hitSlop={8}
                   accessibilityRole="button"
                   accessibilityLabel={`Approval mode: ${approvalModeLabel(st.approval_mode)}`}

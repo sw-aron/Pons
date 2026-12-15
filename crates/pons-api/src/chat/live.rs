@@ -50,20 +50,27 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::Duration;
 
 use pons_platform::process;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+
+#[cfg(test)]
+use super::StreamParser;
+pub(crate) use super::backend::claude::live::fifo_path;
+pub use super::backend::claude::live::{DEFAULT_WRITE_SECS, write_timeout};
+#[cfg(test)]
+use super::backend::claude::live::{Patience, track_tasks, user_line, write_line};
+use super::backend::claude::live::{exit_path, log_path, write_lock_path};
+use super::backend::{EventParser, Started, WriteError};
 
 use super::{
     ApprovalMode, Chat, ChatEntryKind, ChatState, END_SOURCE, POLL, QueuedMessage, RunningTurn,
-    StreamParser, agents, approvals, attachments, chat_actor, chat_dir, chat_thread, claude_args,
-    emit_entries, emit_status, finish_in, new_session_id, next_turn_briefing, now_ms, read_state,
-    settle_prompt, turn_prompt, turn_prompt_with, update,
+    agents, attachments, chat_dir, emit_entries, emit_status, finish_in, new_session_id,
+    next_turn_briefing, now_ms, read_state, settle_prompt, turn_prompt, turn_prompt_with, update,
 };
 
 /// How long a stopped turn gets to end after the interrupt before its
@@ -215,157 +222,6 @@ fn silence(d: Duration) -> String {
 /// Track background (and foreground) tasks from a `system` stream line
 /// (`parser` has seen it already, so it knows the commands). Returns whether
 /// either set changed.
-fn track_tasks(p: &mut LiveProcess, event: &Value, parser: &StreamParser) -> bool {
-    if event.get("type").and_then(Value::as_str) != Some("system") {
-        return false;
-    }
-    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-    let before = (p.tasks.clone(), p.foreground.clone());
-    let id = text(event, "task_id");
-    let task = |id: String, description: String, task_type: String| BackgroundTask {
-        command: parser.task_command(&id),
-        tool_use_id: parser.task_tool_use(&id),
-        started_at: now_ms(),
-        description,
-        task_type,
-        stopping: false,
-        id,
-    };
-    match event.get("subtype").and_then(Value::as_str).unwrap_or("") {
-        "background_tasks_changed" => {
-            let Some(tasks) = event.get("tasks").and_then(Value::as_array) else {
-                return false;
-            };
-            let now = now_ms();
-            let known = |id: &str| {
-                before
-                    .0
-                    .iter()
-                    .chain(&before.1)
-                    .find(|b| b.id == id)
-                    .cloned()
-            };
-            p.tasks = tasks
-                .iter()
-                .filter_map(|t| {
-                    let id = text(t, "task_id");
-                    if id.is_empty() {
-                        return None;
-                    }
-                    let seen = known(&id);
-                    Some(BackgroundTask {
-                        description: text(t, "description"),
-                        task_type: text(t, "task_type"),
-                        command: seen
-                            .as_ref()
-                            .and_then(|b| b.command.clone())
-                            .or_else(|| parser.task_command(&id)),
-                        tool_use_id: seen
-                            .as_ref()
-                            .and_then(|b| b.tool_use_id.clone())
-                            .or_else(|| parser.task_tool_use(&id)),
-                        started_at: seen.map_or(now, |b| b.started_at),
-                        stopping: false,
-                        id,
-                    })
-                })
-                .collect();
-            let tasks = p.tasks.clone();
-            p.foreground.retain(|f| !tasks.iter().any(|t| t.id == f.id));
-        }
-        "task_started" if !id.is_empty() => {
-            let backgrounded = event["is_backgrounded"] == true;
-            let new = task(
-                id.clone(),
-                text(event, "description"),
-                text(event, "task_type"),
-            );
-            let list = if backgrounded {
-                &mut p.tasks
-            } else {
-                &mut p.foreground
-            };
-            if !list.iter().any(|t| t.id == id) {
-                list.push(new);
-            }
-        }
-        "task_updated" | "task_notification" if !id.is_empty() => {
-            let status = event
-                .get("patch")
-                .and_then(|patch| patch.get("status"))
-                .or_else(|| event.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !status.is_empty() && !matches!(status, "running" | "pending") {
-                p.tasks.retain(|t| t.id != id);
-                p.foreground.retain(|t| t.id != id);
-            } else if event["patch"]["is_backgrounded"] == true {
-                to_background(p, &id);
-            }
-        }
-        _ => return false,
-    }
-    (p.tasks.clone(), p.foreground.clone()) != before
-}
-
-/// Move foreground task `id` to the background tasks.
-fn to_background(p: &mut LiveProcess, id: &str) {
-    if let Some(i) = p.foreground.iter().position(|t| t.id == id) {
-        let task = p.foreground.remove(i);
-        if !p.tasks.iter().any(|t| t.id == id) {
-            p.tasks.push(task);
-        }
-    }
-}
-
-/// A foreground task whose call got its result has ended, or went to the
-/// background (the result says so). Returns whether anything changed.
-fn results_end_foreground(
-    p: &mut LiveProcess,
-    kinds: &[ChatEntryKind],
-    parser: &StreamParser,
-) -> bool {
-    let mut changed = false;
-    for kind in kinds {
-        let ChatEntryKind::ToolResult { id: call, .. } = kind else {
-            continue;
-        };
-        let ended: Vec<String> = p
-            .foreground
-            .iter()
-            .filter(|t| t.tool_use_id.as_deref() == Some(call.as_str()))
-            .map(|t| t.id.clone())
-            .collect();
-        for id in ended {
-            changed = true;
-            if parser.task_backgrounded(&id) {
-                to_background(p, &id);
-            } else {
-                p.foreground.retain(|t| t.id != id);
-            }
-        }
-    }
-    changed
-}
-
-/// Give tasks the shell command (and call) that started them once the
-/// parser knows it (a result saying the command went to the background can
-/// come after the task did). Returns whether any changed.
-fn fill_commands(p: &mut LiveProcess, parser: &StreamParser) -> bool {
-    let mut changed = false;
-    for task in p.tasks.iter_mut().chain(p.foreground.iter_mut()) {
-        if task.command.is_none() {
-            task.command = parser.task_command(&task.id);
-            changed |= task.command.is_some();
-        }
-        if task.tool_use_id.is_none() {
-            task.tool_use_id = parser.task_tool_use(&task.id);
-            changed |= task.tool_use_id.is_some();
-        }
-    }
-    changed
-}
-
 fn started_in_ask() -> ApprovalMode {
     ApprovalMode::Ask
 }
@@ -392,7 +248,7 @@ pub(crate) fn enabled(state: &ChatState) -> bool {
     let off = std::env::var("PONS_CHAT_LIVE")
         .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
     // Live turns need a FIFO, which Windows doesn't have.
-    !cfg!(windows) && !off && state.live_unsupported.is_none()
+    state.backend.capabilities().live_input && !off && state.live_unsupported.is_none()
 }
 
 /// How long an idle process stays: `$PONS_CHAT_IDLE_SECS` (fractions
@@ -406,50 +262,13 @@ pub fn idle_timeout() -> Duration {
         .unwrap_or(Duration::from_secs(DEFAULT_IDLE_SECS))
 }
 
-fn log_path(dir: &Path, n: u64) -> PathBuf {
-    dir.join("turns").join(format!("p{n}.log"))
-}
-
-fn live_dir(dir: &Path) -> PathBuf {
-    dir.join("live")
-}
-
-pub(super) fn fifo_path(dir: &Path, n: u64) -> PathBuf {
-    live_dir(dir).join(format!("{n}.in"))
-}
-
-fn exit_path(dir: &Path, n: u64) -> PathBuf {
-    live_dir(dir).join(format!("{n}.exit"))
-}
-
-fn write_lock_path(dir: &Path, n: u64) -> PathBuf {
-    live_dir(dir).join(format!("{n}.in.lock"))
-}
-
-/// Start closing the live process (TERM to its group).
-pub(crate) fn close(dir: &Path, p: &mut LiveProcess, why: &str) -> Result<(), String> {
-    let exit = exit_path(dir, p.n);
-    crate::stopping::stop(WHAT, p.pid, &exit, process::terminate)?;
-    if p.closing.is_none() {
-        p.closing = Some((why.to_owned(), now_ms()));
-    }
-    Ok(())
-}
-
-/// The live process, in errors.
-const WHAT: &str = "the chat's agent";
-
-fn kill(p: &LiveProcess) -> Result<(), String> {
-    process::kill(p.pid).map_err(|e| crate::stopping::failed(WHAT, &e))
-}
-
 /// Close the live process right away (the session is being archived): the
 /// runner sees it gone and drops it. Returns the notice about background
 /// tasks it stopped, if any.
 pub(crate) fn discard(dir: &Path, state: &mut ChatState) -> Result<Option<String>, String> {
     let mut stopped = None;
     if let Some(p) = &mut state.live {
-        close(dir, p, "the session ended")?;
+        state.backend.close(dir, p, "the session ended")?;
         stopped = tasks_stopped_notice(p);
         let _ = std::fs::remove_file(fifo_path(dir, p.n));
         // Unsent marks go; their messages run in the next session.
@@ -461,212 +280,20 @@ pub(crate) fn discard(dir: &Path, state: &mut ChatState) -> Result<Option<String
     Ok(stopped)
 }
 
-/// How long the live process may go without taking in any of a line being
-/// written before it's presumed stuck (it stopped reading its input):
-/// `$PONS_CHAT_WRITE_SECS` (fractions allowed), else [`DEFAULT_WRITE_SECS`].
-/// The clock restarts whenever it takes some in, so a process that's slow
-/// to read a big message (a busy computer) isn't mistaken for a stuck one
-/// (#227).
-pub fn write_timeout() -> Duration {
-    std::env::var("PONS_CHAT_WRITE_SECS")
-        .ok()
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|s| *s >= 0.0)
-        .map(Duration::from_secs_f64)
-        .unwrap_or(Duration::from_secs(DEFAULT_WRITE_SECS))
-}
-
-/// The default [`write_timeout`].
-pub const DEFAULT_WRITE_SECS: u64 = 30;
-/// How long `stop` (under the chat's lock) waits to write its interrupt.
-const INTERRUPT_WRITE: Duration = Duration::from_secs(1);
-
-/// How [`write_line`]'s timeout counts.
-#[derive(Clone, Copy, Debug)]
-enum Patience {
-    /// Give up once the process has taken in nothing for this long: neither
-    /// this line nor, while waiting for our turn, another writer's (#227).
-    Progress(Duration),
-    /// Give up this long after starting, however it's going (for writes
-    /// under the chat's lock, which must not wait long).
-    Total(Duration),
-}
-
-/// Why a line couldn't be written to the live process.
-#[derive(Debug)]
-enum WriteError {
-    /// The process stopped taking in the line before it was all in (see
-    /// [`Patience`]): it isn't reading its input, and part of the line may
-    /// be in the pipe.
-    Timeout,
-    Failed(String),
-}
-
-impl std::fmt::Display for WriteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Timeout => f.write_str("the chat's process stopped reading its input"),
-            Self::Failed(e) => f.write_str(e),
-        }
-    }
-}
-
-/// Write one line to the live process's stdin, giving up as `patience`
-/// says. Never blocks past that (#159): the FIFO is written non-blocking,
-/// and writers take turns through `live/<n>.in.lock` so lines don't
-/// interleave. The writer holding it bumps the lock file's modified time
-/// whenever the process takes some in, so a writer waiting its turn behind
-/// a big message that's going in slowly doesn't take the process for stuck.
-/// Must not be called with [`Patience::Progress`] or a long timeout under
-/// the chat's lock.
-fn write_line(dir: &Path, n: u64, line: &str, patience: Patience) -> Result<(), WriteError> {
-    use std::time::{Instant, SystemTime};
-    let (timeout, progress) = match patience {
-        Patience::Progress(t) => (t, true),
-        Patience::Total(t) => (t, false),
-    };
-    // When it last took something in (as far as this writer knows).
-    let mut moved = Instant::now();
-    let fifo = fifo_path(dir, n);
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(write_lock_path(dir, n))
-        .map_err(|e| WriteError::Failed(format!("opening the chat's input lock: {e}")))?;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(e)) => {
-                return Err(WriteError::Failed(format!("locking the chat's input: {e}")));
-            }
-        }
-        if progress {
-            // The writer ahead of us got some in since we last looked.
-            let bumped = lock
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| SystemTime::now().duration_since(t).ok())
-                .and_then(|ago| Instant::now().checked_sub(ago));
-            if let Some(t) = bumped.filter(|t| *t > moved) {
-                moved = t;
-            }
-        }
-        if moved.elapsed() >= timeout {
-            return Err(WriteError::Timeout);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // Read+write never blocks on opening a FIFO, and the wrapper holds it
-    // open for reading through the process.
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let mut file = options
-        .open(&fifo)
-        .map_err(|e| WriteError::Failed(format!("opening the chat's input: {e}")))?;
-    let data = format!("{line}\n");
-    let mut rest = data.as_bytes();
-    while !rest.is_empty() {
-        match file.write(rest) {
-            Ok(0) => {
-                return Err(WriteError::Failed(
-                    "writing to the chat: no progress".into(),
-                ));
-            }
-            Ok(k) => {
-                rest = &rest[k..];
-                if progress {
-                    moved = Instant::now();
-                    let _ = lock.set_modified(SystemTime::now());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if moved.elapsed() >= timeout {
-                    return Err(WriteError::Timeout);
-                }
-                // The process went away (closed or discarded meanwhile).
-                if !fifo.exists() || exit_path(dir, n).exists() {
-                    return Err(WriteError::Failed("the chat's process went away".into()));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => return Err(WriteError::Failed(format!("writing to the chat: {e}"))),
-        }
-    }
-    Ok(())
-}
-
-/// A stream-json user message, its fields in a fixed order (the content
-/// last): plain text, or image blocks then the text when there are images.
-fn user_line(uuid: &str, text: &str, images: &[attachments::ChatAttachment]) -> String {
-    let content = if images.iter().any(|a| attachments::is_image(&a.mime)) {
-        attachments::content_blocks(text, images)
-    } else {
-        Value::from(text)
-    };
-    format!(
-        r#"{{"type":"user","uuid":{},"session_id":"","parent_tool_use_id":null,"message":{{"role":"user","content":{}}}}}"#,
-        Value::from(uuid),
-        content
-    )
-}
-
-/// Ask the live process to interrupt its turn. Called from `stop` (under the
-/// chat's lock), so it waits only briefly: if the line can't go in (the
-/// process isn't reading, or a big message is still being written), the
-/// caller closes the process instead.
-pub(crate) fn interrupt(dir: &Path, p: &LiveProcess) -> Result<(), String> {
-    let line = json!({
-        "type": "control_request",
-        "request_id": format!("pons-stop-{}", now_ms()),
-        "request": { "subtype": "interrupt" },
-    });
-    write_line(
-        dir,
-        p.n,
-        &line.to_string(),
-        Patience::Total(INTERRUPT_WRITE),
-    )
-    .map_err(|e| e.to_string())
-}
-
-/// Ask the live process to stop one task (Claude Code's `stop_task`
-/// control request, L136 part 2b, decision 22): it ends the command and
-/// reports it `killed`, and the turn (if any) carries on. Waits only
-/// briefly, like [`interrupt`].
-pub(crate) fn stop_task(
-    dir: &Path,
-    p: &LiveProcess,
-    task_id: &str,
-    request_id: &str,
-) -> Result<(), String> {
-    let line = json!({
-        "type": "control_request",
-        "request_id": request_id,
-        "request": { "subtype": "stop_task", "task_id": task_id },
-    });
-    write_line(
-        dir,
-        p.n,
-        &line.to_string(),
-        Patience::Total(INTERRUPT_WRITE),
-    )
-    .map_err(|e| e.to_string())
-}
-
 /// Messages that can go to the live process now, and whether it's the settle
 /// turn. A settle turn (`end`) goes alone once nothing else is in flight, and
 /// messages after it wait for it; nothing goes while a stop is pending.
 fn sendable(state: &ChatState) -> Option<Vec<QueuedMessage>> {
+    if state.pending_selection.is_some() && state.ending.is_none() {
+        return None;
+    }
     if state.running.as_ref().is_some_and(|r| r.stop_requested) {
+        return None;
+    }
+    // A scheduled handoff end (L163) closes the session when this turn
+    // finishes: nothing else joins the closing turn (its answer is the
+    // summary), so what's queued starts the next session with a briefing.
+    if state.handoff_end.is_some() {
         return None;
     }
     let settling = state.running.as_ref().is_some_and(|r| r.task == END_TASK);
@@ -708,7 +335,7 @@ struct Tail {
     offset: u64,
     line_no: u64,
     pending: Vec<u8>,
-    parser: StreamParser,
+    parser: EventParser,
     /// The running turn's raw lines.
     turn_raw: String,
     /// Whether any line was JSON.
@@ -718,13 +345,13 @@ struct Tail {
 }
 
 impl Tail {
-    fn new(n: u64) -> Self {
+    fn new(n: u64, backend: super::ChatBackend) -> Self {
         Self {
             n,
             offset: 0,
             line_no: 0,
             pending: Vec::new(),
-            parser: StreamParser::default(),
+            parser: EventParser::new(backend),
             turn_raw: String::new(),
             any_json: false,
             stderr: Vec::new(),
@@ -755,9 +382,7 @@ impl Tail {
     /// Forget the finished turn's per-turn data.
     fn end_turn(&mut self) {
         self.turn_raw.clear();
-        self.parser.created_lanes.clear();
-        self.parser.context_tokens = None;
-        self.parser.context_window = None;
+        self.parser.end_turn();
     }
 }
 
@@ -775,13 +400,15 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
         // Reap processes that are no longer the chat's.
         children.retain(|_, c| c.child.try_wait().ok().flatten().is_none());
         let state = read_state(&dir, root);
-        if !enabled(&state) && state.live.is_none() {
+        if (state.pending_selection.is_some() && state.ending.is_none() && state.running.is_none())
+            || (!enabled(&state) && state.live.is_none())
+        {
             return Ok(());
         }
         match &state.live {
             Some(p) => {
                 if tail.as_ref().is_none_or(|t| t.n != p.n) {
-                    tail = Some(Tail::new(p.n));
+                    tail = Some(Tail::new(p.n, state.backend));
                 }
                 let t = tail.as_mut().unwrap();
                 let finished = exit_path(&dir, p.n).exists()
@@ -834,7 +461,11 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
                     update(root, |chat| {
                         let dir = chat.dir.clone();
                         if let Some(p) = &mut chat.state.live {
-                            close(&dir, p, &format!("the {} changed", changed.join(" and ")))?;
+                            chat.state.backend.close(
+                                &dir,
+                                p,
+                                &format!("the {} changed", changed.join(" and ")),
+                            )?;
                         }
                         Ok(())
                     })?;
@@ -891,13 +522,13 @@ fn timers(root: &Path, state: &ChatState) -> Result<(), String> {
         super::tasks::overdue(root, p)?;
     }
     if close_late {
-        return kill(p);
+        return state.backend.kill(p);
     }
     if stop_late || idle_out || stuck {
         update(root, |chat| {
             let dir = chat.dir.clone();
             if let Some(p) = &mut chat.state.live {
-                close(
+                chat.state.backend.close(
                     &dir,
                     p,
                     if stop_late {
@@ -957,18 +588,15 @@ fn line_in(
     no: u64,
     replaying: bool,
 ) -> Result<bool, String> {
-    let event: Option<Value> = serde_json::from_str(line.trim()).ok();
-    match &event {
-        Some(_) => t.any_json = true,
-        None if !line.trim().is_empty() => {
-            t.stderr.push(line.trim_end().to_owned());
-            if t.stderr.len() > 20 {
-                t.stderr.remove(0);
-            }
+    let mut event = chat.state.backend.normalize_event(&mut t.parser, line);
+    if event.is_json {
+        t.any_json = true;
+    } else if !line.trim().is_empty() {
+        t.stderr.push(line.trim_end().to_owned());
+        if t.stderr.len() > 20 {
+            t.stderr.remove(0);
         }
-        None => {}
     }
-    let mut kinds = t.parser.line(line);
     let live_turn = chat
         .state
         .running
@@ -979,26 +607,16 @@ fn line_in(
         t.turn_raw.push_str(line);
         t.turn_raw.push('\n');
     }
-    let kind = event
-        .as_ref()
-        .and_then(|e| e.get("type"))
-        .and_then(Value::as_str);
-    if kind == Some("user") && event.as_ref().is_some_and(|e| e["isReplay"] == true) {
-        let uuid = event
-            .as_ref()
-            .and_then(|e| e.get("uuid"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+    if let Some(uuid) = &event.acknowledgement {
         if replaying {
             if live_turn.is_none() {
                 t.turn_raw = format!("{line}\n");
             }
             return Ok(false);
         }
-        return Ok(taken_in(chat, t, &uuid, line, no));
+        return Ok(taken_in(chat, t, uuid, line, no));
     }
-    if kind == Some("result") {
+    if let Some(completion) = &event.completion {
         if replaying {
             t.end_turn();
             return Ok(false);
@@ -1006,27 +624,15 @@ fn line_in(
         let Some(turn) = live_turn else {
             return Ok(false);
         };
-        let event = event.unwrap_or_default();
-        let total = event.get("total_cost_usd").and_then(Value::as_f64);
+        let total = completion.cumulative_cost;
         let p = chat.state.live.clone().unwrap();
-        let subtype = event.get("subtype").and_then(Value::as_str).unwrap_or("");
-        let (exit_code, error) = if subtype == "success" {
-            (Some(0), None)
-        } else {
-            (
-                Some(1),
-                Some(format!("Claude Code ended the turn: {subtype}")),
-            )
-        };
+        let exit_code = completion.exit_code;
+        let error = completion.error.clone();
         let raw = std::mem::take(&mut t.turn_raw);
         finish_in(
             chat,
             &turn,
-            &t.parser,
-            &raw,
-            exit_code,
-            error,
-            Some(p.cost_seen),
+            t.parser.outcome(&raw, exit_code, error, Some(p.cost_seen)),
         )?;
         if let Some(p) = &mut chat.state.live {
             if let Some(total) = total {
@@ -1047,27 +653,19 @@ fn line_in(
     // command ended while no turn ran, #247): the model speaks with no
     // batch taken in. Record it as a turn, so its entries carry a turn
     // number, its `result` ends it and its cost is counted.
-    let wakes = live_turn.is_none()
-        && kind == Some("assistant")
-        && event
-            .as_ref()
-            .is_some_and(|e| e.get("parent_tool_use_id").is_none_or(Value::is_null));
+    let wakes = live_turn.is_none() && event.starts_turn;
     let woke = wakes.then(|| self_started(chat, t, line, no)).flatten();
     let live_turn = woke.clone().or(live_turn);
     let woke = woke.is_some();
     // Background tasks coming and going change the status, not the idle
     // timer: a finished task doesn't keep the process up longer.
-    let tasks_changed = match (&event, chat.state.live.as_mut().filter(|p| p.n == t.n)) {
-        (Some(event), Some(p)) => {
-            let changed = track_tasks(p, event, &t.parser);
-            let ended = results_end_foreground(p, &kinds, &t.parser);
-            // The owner's stops (L136 part 2b): Claude Code refusing one,
-            // and the task's end saying who stopped it.
-            super::tasks::line_in(p, event, &mut kinds);
-            fill_commands(p, &t.parser) || changed || ended
-        }
-        _ => false,
-    };
+    let tasks_changed = chat
+        .state
+        .live
+        .as_mut()
+        .filter(|p| p.n == t.n)
+        .is_some_and(|p| t.parser.update_tasks(p, &mut event));
+    let kinds = event.entries;
     // The running turn's step ended (L103): messages held for it go now,
     // in time for its next step.
     let step_ended = live_turn.is_some() && kinds.iter().any(ends_step);
@@ -1103,6 +701,7 @@ fn self_started(chat: &mut Chat, t: &mut Tail, line: &str, no: u64) -> Option<Ru
     let n = chat.state.turns;
     let resumed = p.resumed || p.turns > 0;
     let turn = RunningTurn {
+        backend: chat.state.backend,
         turn: n,
         pid: p.pid,
         started_at: now_ms(),
@@ -1178,6 +777,7 @@ fn taken_in(chat: &mut Chat, t: &mut Tail, uuid: &str, line: &str, no: u64) -> b
     let n = chat.state.turns;
     let resumed = p.resumed || p.turns > 0;
     let turn = RunningTurn {
+        backend: chat.state.backend,
         turn: n,
         pid: p.pid,
         started_at: now_ms(),
@@ -1239,23 +839,26 @@ fn exited(root: &Path, t: &mut Tail, emit: &dyn Fn(Value)) -> Result<(), String>
         if let Some(turn) = chat.state.running.clone().filter(|r| r.live == Some(p.n)) {
             let error = (!turn.stop_requested).then(|| match &closed {
                 Some(why) => format!("the turn's process was closed ({why})"),
-                None => tail_error(t, exit_code),
+                None => chat.state.backend.tail_error(&t.stderr, exit_code),
             });
             let raw = std::mem::take(&mut t.turn_raw);
             finish_in(
                 chat,
                 &turn,
-                &t.parser,
-                &raw,
-                exit_code.filter(|c| *c != 0).or(Some(1)),
-                error,
-                Some(p.cost_seen),
+                t.parser.outcome(
+                    &raw,
+                    exit_code.filter(|c| *c != 0).or(Some(1)),
+                    error,
+                    Some(p.cost_seen),
+                ),
             )?;
         }
         if !p.sent.is_empty() {
             let ids: Vec<u64> = p.sent.iter().flat_map(|b| b.messages.clone()).collect();
             let unsupported = if !p.consumed && closed.is_none() {
-                unsupported(t, exit_code)
+                chat.state
+                    .backend
+                    .unsupported(t.any_json, &t.stderr, exit_code)
             } else {
                 None
             };
@@ -1292,6 +895,7 @@ fn exited(root: &Path, t: &mut Tail, emit: &dyn Fn(Value)) -> Result<(), String>
                 chat.state.turns += 1;
                 let n = chat.state.turns;
                 let turn = RunningTurn {
+                    backend: chat.state.backend,
                     turn: n,
                     pid: p.pid,
                     started_at: p.started_at,
@@ -1319,16 +923,13 @@ fn exited(root: &Path, t: &mut Tail, emit: &dyn Fn(Value)) -> Result<(), String>
                     },
                 );
                 chat.state.running = Some(turn.clone());
-                let error = tail_error(t, exit_code);
+                let error = chat.state.backend.tail_error(&t.stderr, exit_code);
                 let raw = std::mem::take(&mut t.turn_raw);
                 finish_in(
                     chat,
                     &turn,
-                    &t.parser,
-                    &raw,
-                    exit_code.or(Some(1)),
-                    Some(error),
-                    Some(p.cost_seen),
+                    t.parser
+                        .outcome(&raw, exit_code.or(Some(1)), Some(error), Some(p.cost_seen)),
                 )?;
             }
         }
@@ -1340,30 +941,6 @@ fn exited(root: &Path, t: &mut Tail, emit: &dyn Fn(Value)) -> Result<(), String>
     emit_entries(root, &entries, emit);
     emit_status(root, emit);
     Ok(())
-}
-
-/// Why the process ended, from its last stderr lines.
-fn tail_error(t: &Tail, exit_code: Option<i32>) -> String {
-    let tail = t.stderr[t.stderr.len().saturating_sub(5)..].join("\n");
-    match (exit_code, tail.is_empty()) {
-        (Some(c), true) => format!("claude exited with code {c}"),
-        (None, true) => "the turn's process went away".to_owned(),
-        (_, false) => tail,
-    }
-}
-
-/// Whether the process died because this `claude` doesn't know the live
-/// flags (no JSON at all, an error naming them).
-fn unsupported(t: &Tail, exit_code: Option<i32>) -> Option<String> {
-    if t.any_json || exit_code == Some(0) {
-        return None;
-    }
-    let text = t.stderr.join("\n");
-    let lower = text.to_lowercase();
-    ["input-format", "replay-user-messages", "unknown option"]
-        .iter()
-        .any(|flag| lower.contains(flag))
-        .then(|| text.trim().to_owned())
 }
 
 /// Write `batch` to the live process, starting one first if there's none.
@@ -1391,7 +968,7 @@ fn send(
         let dir = chat.dir.clone();
         let mut child = None;
         if chat.state.live.is_none() {
-            match spawn(root, chat) {
+            match chat.state.backend.start_resume(root, chat) {
                 Ok(c) => child = Some(c),
                 Err(e) => {
                     // Couldn't start: answer the batch with a failed turn.
@@ -1424,7 +1001,7 @@ fn send(
         }
         let uuid = new_session_id();
         // Marked sent now, written after the lock is let go (#159).
-        let line = user_line(&uuid, &prompt, &images);
+        let input = chat.state.backend.prepare_input(&uuid, &prompt, &images);
         for m in &mut chat.state.queue {
             if ids.contains(&m.id) {
                 m.sent = Some(uuid.clone());
@@ -1442,22 +1019,20 @@ fn send(
             },
             sent_at: now_ms(),
         });
-        Ok((child.map(|c| (p.n, c)), Some((p.n, line))))
+        Ok((
+            child.map(|c| (p.n, c)),
+            Some((chat.state.backend, p.n, input)),
+        ))
     })?;
     let (child, write) = out;
     emit_entries(root, &entries, emit);
     emit_status(root, emit);
-    let Some((n, line)) = write else {
+    let Some((backend, n, input)) = write else {
         return Ok(child);
     };
     // The process may be slow to read (or not reading at all): never block
     // on it while holding the chat's lock, and not past the deadline.
-    if let Err(e) = write_line(
-        &chat_dir(root),
-        n,
-        &line,
-        Patience::Progress(write_timeout()),
-    ) {
+    if let Err(e) = backend.steer(&chat_dir(root), n, &input) {
         written_badly(root, n, &e, emit)?;
     }
     Ok(child)
@@ -1473,7 +1048,7 @@ fn written_badly(root: &Path, n: u64, e: &WriteError, emit: &dyn Fn(Value)) -> R
         if let Some(p) = chat.state.live.as_mut().filter(|p| p.n == n)
             && p.closing.is_none()
         {
-            close(
+            chat.state.backend.close(
                 &dir,
                 p,
                 match e {
@@ -1481,7 +1056,7 @@ fn written_badly(root: &Path, n: u64, e: &WriteError, emit: &dyn Fn(Value)) -> R
                     WriteError::Failed(_) => "a message couldn't be written to it",
                 },
             )?;
-            kill(p)?;
+            chat.state.backend.kill(p)?;
             chat.push(
                 None,
                 None,
@@ -1504,6 +1079,7 @@ fn spawn_failed(chat: &mut Chat, batch: &[QueuedMessage], error: &str) -> Result
     chat.state.turns += 1;
     let n = chat.state.turns;
     let turn = RunningTurn {
+        backend: chat.state.backend,
         turn: n,
         pid: 0,
         started_at: now_ms(),
@@ -1534,159 +1110,17 @@ fn spawn_failed(chat: &mut Chat, batch: &[QueuedMessage], error: &str) -> Result
     finish_in(
         chat,
         &turn,
-        &StreamParser::default(),
-        "",
-        Some(127),
-        None,
-        None,
+        EventParser::new(turn.backend).outcome("", Some(127), None, None),
     )
-}
-
-/// Start the live process (under the chat's lock): a FIFO for stdin, the
-/// log for stdout and stderr.
-fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
-    if cfg!(windows) {
-        return Err("the chat can't keep its agent running between turns on Windows".into());
-    }
-    let dir = chat.dir.clone();
-    std::fs::create_dir_all(live_dir(&dir)).map_err(|e| e.to_string())?;
-    chat.state.procs += 1;
-    let n = chat.state.procs;
-    let resumed = chat.state.session_started && chat.state.session_id.is_some();
-    let session_id = match (&chat.state.session_id, resumed) {
-        (Some(id), true) => id.clone(),
-        _ => new_session_id(),
-    };
-    chat.state.session_id = Some(session_id.clone());
-    let fifo = fifo_path(&dir, n);
-    let exit = exit_path(&dir, n);
-    let _ = std::fs::remove_file(&fifo);
-    let _ = std::fs::remove_file(&exit);
-    let made = Command::new("mkfifo")
-        .arg("-m")
-        .arg("600")
-        .arg(&fifo)
-        .status()
-        .map_err(|e| format!("could not run mkfifo: {e}"))?;
-    if !made.success() {
-        return Err(format!("could not create {}", fifo.display()));
-    }
-    let hold = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&fifo)
-        .map_err(|e| format!("opening {}: {e}", fifo.display()))?;
-    let log = log_path(&dir, n);
-    let out = pons_platform::private::create(&log)
-        .map_err(|e| format!("creating the chat's log: {e}"))?;
-    let err = out.try_clone().map_err(|e| e.to_string())?;
-    let model = chat.state.model.clone();
-    let effort = chat.state.effort.clone();
-    let mode = super::effective_approval_mode(&chat.state);
-    let turn = RunningTurn {
-        turn: 0,
-        pid: 0,
-        started_at: now_ms(),
-        messages: Vec::new(),
-        session_id: session_id.clone(),
-        resumed,
-        model: model.clone(),
-        effort: effort.clone(),
-        stop_requested: false,
-        spawn_error: None,
-        task: String::new(),
-        live: Some(n),
-        first_line: 0,
-        stop_at: None,
-        sandboxed: false,
-    };
-    let sandboxed = super::chat_sandbox(root, model.as_deref())?;
-    let mut run: Vec<std::ffi::OsString> = vec![super::claude_program()];
-    run.extend(
-        claude_args(root, &turn, mode, sandboxed.as_ref())?
-            .into_iter()
-            .map(Into::into),
-    );
-    // In the sandbox, Pons's wrapper runs it: its input is the FIFO, read
-    // only, as for claude itself.
-    let run = match &sandboxed {
-        Some(sandboxed) => sandboxed.argv(&run)?,
-        None => run,
-    };
-    let mut command = Command::new("sh");
-    command
-        .arg("-c")
-        .arg(WRAPPER)
-        .arg("sh")
-        .args(&run)
-        .current_dir(root)
-        .env("PONS_CHAT_FIFO", &fifo)
-        .env("PONS_AGENT_EXIT", &exit)
-        .env("PONS_ACTOR", chat_actor(root, model.as_deref()))
-        .env("PONS_THREAD", chat_thread(root))
-        .env("PONS_CHAT", root)
-        .env_remove("CLAUDECODE")
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err);
-    pons_platform::run_env::clear(&mut command);
-    approvals::claude_env(&mut command);
-    super::bash_hook::env(&mut command);
-    agents::guard_api_billing(&mut command);
-    crate::agent_guard::check_command(&command, &super::claude_program())?;
-    let child = process::spawn_detached(&mut command)
-        .map_err(|e| format!("could not start claude: {e}"))?;
-    chat.state.live = Some(LiveProcess {
-        n,
-        pid: child.id(),
-        started_at: now_ms(),
-        session_id,
-        resumed,
-        model,
-        effort,
-        approval_mode: mode,
-        lines: 0,
-        cost_seen: 0.0,
-        idle_since: now_ms(),
-        sent: Vec::new(),
-        consumed: false,
-        turns: 0,
-        closing: None,
-        tasks: Vec::new(),
-        foreground: Vec::new(),
-        stopping: Vec::new(),
-        sandboxed: sandboxed.is_some(),
-    });
-    Ok(Started { child, _fifo: hold })
-}
-
-/// The `sh` script that runs a live process. fd 3 holds the FIFO open, so
-/// claude never sees end of input when a runner goes away; claude itself
-/// doesn't get fd 3 or the wrapper's variables. Holding it open also means
-/// nothing would ever end the process once no runner comes back, so a
-/// watcher stops the wrapper's process group (claude, a sandbox's `pons
-/// door`, background tasks) once the FIFO is gone: the chat or its home was
-/// deleted, e.g. a test's temp dir (#249); it checks every 2 s. The wrapper leads its own group
-/// (`spawn_detached`), so `kill 0` reaches only the process's own. Once
-/// claude has ended the wrapper's stderr goes, so the shell's notice that the
-/// watcher was stopped doesn't end up in the log.
-const WRAPPER: &str = concat!(
-    "pons_fifo=\"$PONS_CHAT_FIFO\"; pons_exit=\"$PONS_AGENT_EXIT\"; unset PONS_CHAT_FIFO PONS_AGENT_EXIT; ",
-    "exec 3<>\"$pons_fifo\"; ",
-    "(while [ -p \"$pons_fifo\" ]; do sleep 2; done; kill -TERM 0) 3<&- </dev/null >/dev/null 2>&1 & pons_watch=$!; ",
-    "\"$@\" < \"$pons_fifo\" 3<&-; pons_status=$?; exec 2>/dev/null; kill \"$pons_watch\"; ",
-    "echo $pons_status > \"$pons_exit.tmp\" && mv \"$pons_exit.tmp\" \"$pons_exit\"",
-);
-
-/// A live process this runner started.
-struct Started {
-    child: Child,
-    _fifo: File,
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::backend::claude::live::live_dir;
     use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::process::Command;
 
     fn q(id: u64, source: &str, sent: bool) -> QueuedMessage {
         QueuedMessage {
@@ -1729,6 +1163,7 @@ mod tests {
         let state = ChatState {
             queue: vec![q(4, "user", false), q(5, "event", false)],
             running: Some(RunningTurn {
+                backend: crate::chat::ChatBackend::Claude,
                 turn: 1,
                 pid: 1,
                 started_at: 0,
@@ -1751,6 +1186,17 @@ mod tests {
         let mut stopping = state.clone();
         stopping.running.as_mut().unwrap().stop_requested = true;
         assert_eq!(ids(sendable(&stopping)), None);
+        // A scheduled handoff end (L163) takes nothing more into the
+        // closing turn, events included: they wait for the next session.
+        let mut handing_off = state.clone();
+        handing_off.handoff_end = Some(crate::chat::HandoffEnd {
+            turn: 1,
+            requested_by: crate::chat::HandoffRequester {
+                seq: 1,
+                from: "human:owner".into(),
+            },
+        });
+        assert_eq!(ids(sendable(&handing_off)), None);
         // One held for the step holds what's after it too (L103).
         let mut held = state.clone();
         held.queue[1].next_step = true;
@@ -1764,6 +1210,7 @@ mod tests {
 
     fn live_turn() -> RunningTurn {
         RunningTurn {
+            backend: crate::chat::ChatBackend::Claude,
             turn: 1,
             pid: 1,
             started_at: 0,
@@ -1822,7 +1269,7 @@ mod tests {
 
         // Lines that don't end a step (system events, thinking, subagent
         // traffic) don't release it.
-        let mut t = Tail::new(1);
+        let mut t = Tail::new(1, crate::chat::ChatBackend::Claude);
         let quiet = [
             json!({"type":"system","subtype":"status"}),
             json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm"}]}}),
@@ -1902,7 +1349,7 @@ mod tests {
     fn boundary_delivery_rechecks_unsend_and_reserves_each_message_once() {
         let root = super::super::tests::temp_home().join("boundary-unsend");
         let dir = chat_dir(&root);
-        let mut tail = Tail::new(1);
+        let mut tail = Tail::new(1, crate::chat::ChatBackend::Claude);
         let (batch, _) = update(&root, |chat| {
             chat.state.running = Some(live_turn());
             chat.state.live = Some(process());
@@ -1960,7 +1407,7 @@ mod tests {
     fn held_messages_start_a_followup_when_the_turn_has_no_more_steps() {
         let root = super::super::tests::temp_home().join("held-followup");
         let dir = chat_dir(&root);
-        let mut tail = Tail::new(1);
+        let mut tail = Tail::new(1, crate::chat::ChatBackend::Claude);
         let (batch, _) = update(&root, |chat| {
             chat.state.running = Some(live_turn());
             chat.state.live = Some(process());
@@ -2255,7 +1702,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let mut t = Tail::new(1);
+        let mut t = Tail::new(1, crate::chat::ChatBackend::Claude);
         let mut feed = |line: Value| {
             let no = t.line_no;
             t.line_no += 1;
@@ -2376,7 +1823,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let mut t = Tail::new(1);
+        let mut t = Tail::new(1, crate::chat::ChatBackend::Claude);
         let mut feed = |line: Value| {
             let no = t.line_no;
             t.line_no += 1;
@@ -2504,7 +1951,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let mut t = Tail::new(1);
+        let mut t = Tail::new(1, crate::chat::ChatBackend::Claude);
         let line = json!({"type":"assistant","message":{"content":[{"type":"text","text":"noted"}]},"parent_tool_use_id":null});
         update(&root, |chat| {
             line_in(chat, &mut t, &line.to_string(), 0, false)

@@ -373,3 +373,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&exit).unwrap().trim(), "7");
     }
 }
+
+mod identity;
+
+/// OS birth identity for a persisted process record. None means unavailable,
+/// not proof that the process is gone. Supported on macOS and Linux.
+pub fn birth_token(pid: u32) -> Option<String> {
+    identity::birth_token(pid)
+}

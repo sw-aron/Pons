@@ -42,7 +42,6 @@
 //!   are the session's context size; past [`CONTEXT_NOTICE_PERCENT`] of the
 //!   model's window a notice offers to end the session.
 
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -50,13 +49,22 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use pons_core::runs::{AgentRunRecord, RunUsage};
-use pons_platform::process::{self, Background, Run, pid_alive};
+use pons_platform::process::{self, pid_alive};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::agents::{self, parse_usage};
+use crate::agents;
 pub use attachments::{AttachmentInput, ChatAttachment};
 pub use pons_core::agent_settings::ApprovalMode;
+
+pub mod backend;
+mod selection;
+pub use backend::ChatBackend;
+use backend::{EventParser, TurnOutcome};
+// Lane-agent Claude transcripts share the same parser.
+pub(crate) use backend::claude::StreamParser;
+#[cfg(test)]
+use backend::claude::{claude_args, claude_settings};
 
 pub mod approvals;
 pub mod attachments;
@@ -67,9 +75,11 @@ pub mod events;
 pub mod failures;
 pub mod general;
 pub mod live;
+pub mod progress;
 pub mod secrets;
 pub mod shell;
 pub mod tasks;
+pub mod tool_policy;
 pub mod waiting;
 
 /// The orchestrator system prompt, appended to Claude Code's own.
@@ -137,6 +147,9 @@ fn is_false(b: &bool) -> bool {
 /// The turn in progress.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunningTurn {
+    /// Native chat backend; old records are Claude Code.
+    #[serde(default)]
+    pub backend: ChatBackend,
     pub turn: u64,
     /// The `sh` wrapper's pid, which is also the process group (0 if the
     /// process couldn't be started).
@@ -178,8 +191,24 @@ pub struct RunningTurn {
 /// `chat.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatState {
+    #[serde(default)]
+    pub progress_marks: std::collections::BTreeMap<String, progress::Mark>,
+    #[serde(default)]
+    pub progress_steps: std::collections::BTreeMap<String, progress::LaneStep>,
+    #[serde(default)]
+    pub progress_awaited: std::collections::BTreeMap<String, progress::Awaited>,
+    /// Explicit owner choice; otherwise follow orchestrator settings.
+    #[serde(default)]
+    pub subscription: Option<String>,
+    #[serde(default)]
+    pub pending_selection: Option<selection::Selection>,
+    /// Native chat backend; old records are Claude Code.
+    #[serde(default)]
+    pub backend: ChatBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<backend::CodexState>,
     pub repo: String,
-    /// The Claude Code session the chat resumes.
+    /// The native session the chat resumes.
     #[serde(default)]
     pub session_id: Option<String>,
     /// Whether a turn got far enough to create the session (Claude Code
@@ -214,6 +243,9 @@ pub struct ChatState {
     pub recorded_turns: usize,
     #[serde(default)]
     pub cost_usd: f64,
+    /// Turns with no dollar cost; numeric totals cover only known costs.
+    #[serde(default)]
+    pub cost_unknown_turns: u64,
     #[serde(default)]
     pub total_tokens: u64,
     /// Unix seconds.
@@ -237,9 +269,14 @@ pub struct ChatState {
     /// Estimated API-equivalent cost of the current session's turns.
     #[serde(default)]
     pub session_cost_usd: f64,
+    #[serde(default)]
+    pub session_cost_unknown_turns: u64,
     /// The queued settle turn's message id while the session is ending.
     #[serde(default)]
     pub ending: Option<u64>,
+    /// Archive after this running turn completes successfully (L163).
+    #[serde(default)]
+    pub handoff_end: Option<HandoffEnd>,
     /// The session's current context size in tokens (input + cache tokens
     /// of the latest assistant message).
     #[serde(default)]
@@ -516,6 +553,11 @@ pub enum ChatEntryKind {
 /// `pons chat status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatStatus {
+    /// Local progress facts for running and delegated work (L159).
+    #[serde(default)]
+    pub progress: Vec<progress::Progress>,
+    #[serde(default)]
+    pub backend: ChatBackend,
     pub repo: String,
     pub running: bool,
     /// The running turn's number.
@@ -534,6 +576,9 @@ pub struct ChatStatus {
     /// `total_cost_usd`, priced at API rates. Not a charge when Claude Code
     /// is logged in with a subscription.
     pub cost_usd: f64,
+    /// Turns with no dollar cost; numeric totals cover only known costs.
+    #[serde(default)]
+    pub cost_unknown_turns: u64,
     pub total_tokens: u64,
     /// The newest entry's `seq` (0 for an empty chat).
     pub last_seq: u64,
@@ -543,8 +588,8 @@ pub struct ChatStatus {
     /// Lanes the current session created (the lanes `end` settles).
     #[serde(default)]
     pub session_lanes: Vec<String>,
-    /// Whether `end` is settling the session (its settle turn is queued or
-    /// running).
+    /// Whether an owner settle is queued/running or this turn has scheduled
+    /// a handoff end.
     #[serde(default)]
     pub ending: bool,
     /// The session's current context size in tokens.
@@ -553,6 +598,8 @@ pub struct ChatStatus {
     /// The model's context window in tokens.
     #[serde(default)]
     pub context_limit: u64,
+    #[serde(default)]
+    pub context_approximate: bool,
     /// Whether a live Claude Code process is up (it takes messages mid-turn).
     #[serde(default)]
     pub live: bool,
@@ -630,6 +677,9 @@ pub struct ChatStatus {
 /// A chat session, archived or current (`pons chat sessions`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatSession {
+    /// Native chat backend; old records are Claude Code.
+    #[serde(default)]
+    pub backend: ChatBackend,
     /// The session's number.
     pub id: u64,
     /// The Claude Code session it resumed.
@@ -640,20 +690,39 @@ pub struct ChatSession {
     /// Unix milliseconds; None for the current session.
     #[serde(default)]
     pub ended_at: Option<i64>,
-    /// `end` (settled and summarized) or `reset`; None for the current one.
+    /// `end`, `handoff` (settled and summarized) or `reset`; None when current.
     #[serde(default)]
     pub ended_by: Option<String>,
+    /// Who asked for a handoff end; absent on older sessions and owner ends.
+    #[serde(default)]
+    pub requested_by: Option<HandoffRequester>,
     pub turns: u64,
     /// Estimated API-equivalent cost of its turns (not a charge on a
     /// subscription).
     pub cost_usd: f64,
+    /// Turns with no dollar cost; numeric totals cover only known costs.
+    #[serde(default)]
+    pub cost_unknown_turns: u64,
     /// Lanes it created.
     #[serde(default)]
     pub lanes: Vec<String>,
-    /// The summary its settle turn wrote (`end` only).
+    /// The final answer of its settle or handoff turn.
     #[serde(default)]
     pub summary: Option<String>,
     pub current: bool,
+}
+
+/// The triggering message that authorized a handoff end, read from Pons state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HandoffRequester {
+    pub seq: u64,
+    pub from: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffEnd {
+    pub turn: u64,
+    pub requested_by: HandoffRequester,
 }
 
 /// `pons chat show <id>`.
@@ -721,6 +790,9 @@ pub struct ChatOpened {
 /// What to send.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatSendOptions {
+    /// Owner's provider selection for repo main chats; switches settle first.
+    #[serde(default)]
+    pub subscription: Option<String>,
     pub text: String,
     /// Who sends it, `kind:name`; defaults to the local user.
     pub from: Option<String>,
@@ -938,9 +1010,14 @@ fn status_of(state: &ChatState) -> ChatStatus {
     };
     let background_tasks = tasks(|p| &p.tasks);
     let foreground_tasks = tasks(|p| &p.foreground);
-    let tick =
-        !approvals.is_empty() || !background_tasks.is_empty() || !foreground_tasks.is_empty();
+    let progress = progress::collect(state, &progress::settings(), now_ms());
+    let tick = !progress.is_empty()
+        || !approvals.is_empty()
+        || !background_tasks.is_empty()
+        || !foreground_tasks.is_empty();
     ChatStatus {
+        progress,
+        backend: state.backend,
         repo: state.repo.clone(),
         running: state.running.is_some(),
         turn: state.running.as_ref().map(|r| r.turn),
@@ -952,13 +1029,15 @@ fn status_of(state: &ChatState) -> ChatStatus {
         effort: state.effort.clone(),
         turns: state.turns,
         cost_usd: state.cost_usd,
+        cost_unknown_turns: state.cost_unknown_turns,
         total_tokens: state.total_tokens,
         last_seq: state.last_seq,
         session: state.session_number(),
         session_lanes: state.session_lanes.clone(),
-        ending: state.ending.is_some(),
+        ending: state.ending.is_some() || state.handoff_end.is_some(),
         context_tokens: state.context_tokens,
         context_limit: context_limit(state),
+        context_approximate: state.backend == ChatBackend::Codex,
         live: state.live.is_some(),
         background_tasks,
         foreground_tasks,
@@ -991,6 +1070,9 @@ pub fn default_approval_mode() -> ApprovalMode {
 }
 
 fn effective_approval_mode(state: &ChatState) -> ApprovalMode {
+    if state.backend == ChatBackend::Codex {
+        return ApprovalMode::Ask;
+    }
     state.approval_mode.unwrap_or_else(default_approval_mode)
 }
 
@@ -1019,6 +1101,10 @@ pub fn set_approval_mode(
         ));
     }
     let (status, _) = update(root, |chat| {
+        if chat.state.backend == ChatBackend::Codex && mode.is_some_and(|m| m != ApprovalMode::Ask)
+        {
+            return Err("Codex main chat supports Ask only in release 1".into());
+        }
         let before = effective_approval_mode(&chat.state);
         chat.state.approval_mode = mode;
         let after = effective_approval_mode(&chat.state);
@@ -1055,13 +1141,9 @@ pub fn approval_mode_label(mode: ApprovalMode) -> &'static str {
 /// The context window for the chat's model: what Claude Code reported, else
 /// 1M for `[1m]` models, else [`DEFAULT_CONTEXT_LIMIT`].
 fn context_limit(state: &ChatState) -> u64 {
-    state.context_limit.unwrap_or_else(|| {
-        if state.model.as_deref().is_some_and(|m| m.contains("[1m]")) {
-            1_000_000
-        } else {
-            DEFAULT_CONTEXT_LIMIT
-        }
-    })
+    state
+        .context_limit
+        .unwrap_or_else(|| state.backend.context_limit(state.model.as_deref()))
 }
 
 /// The chat's state now.
@@ -1107,7 +1189,6 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
     if options.event.is_some() && !options.attachments.is_empty() {
         return Err("Pons events can't have attachments".into());
     }
-    let effort = check_effort(options.effort.as_deref())?;
     let loaded = attachments::load(&options.attachments)?;
     let from = options
         .from
@@ -1116,10 +1197,8 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
     // Before anything is queued.
     let grant = general::check_message(root, &from, options)?;
     let ((id, queued), _) = update(root, |chat| {
+        selection::select(chat, root, options, &from, &loaded)?;
         let sent = send_in(chat, options, &from, loaded)?;
-        if let Some(effort) = &effort {
-            chat.state.effort = Some(effort.clone()).filter(|e| !e.is_empty());
-        }
         Ok(sent)
     })
     .inspect_err(|_| general::give_back(grant))?;
@@ -1186,9 +1265,6 @@ fn send_in(
         context,
         next_step,
     });
-    if let Some(model) = &options.model {
-        chat.state.model = Some(model.clone()).filter(|m| !m.is_empty());
-    }
     Ok((id, queued))
 }
 
@@ -1378,7 +1454,7 @@ fn stop_with(
                 .is_some_and(|p| !p.tasks.is_empty() && p.closing.is_none());
         if stop_tasks && let Some(p) = &mut chat.state.live {
             let what: Vec<String> = p.tasks.iter().map(|t| t.description.clone()).collect();
-            live::close(&dir, p, live::STOP_TASKS)?;
+            chat.state.backend.close(&dir, p, live::STOP_TASKS)?;
             chat.push(
                 None,
                 None,
@@ -1394,12 +1470,14 @@ fn stop_with(
             turn.stop_requested = true;
             turn.stop_at = Some(now_ms());
             if let Some(p) = &mut chat.state.live
-                && (drop_sent || stop_tasks || live::interrupt(&dir, p).is_err())
+                && (drop_sent || stop_tasks || chat.state.backend.interrupt(&dir, p).is_err())
             {
-                live::close(&dir, p, "stopped")?;
+                chat.state.backend.close(&dir, p, "stopped")?;
             }
         } else if drop_sent && let Some(p) = &mut chat.state.live {
-            live::close(&dir, p, "its queued messages were dropped")?;
+            chat.state
+                .backend
+                .close(&dir, p, "its queued messages were dropped")?;
         }
         if let Some(p) = &mut chat.state.live
             && drop_sent
@@ -1411,7 +1489,14 @@ fn stop_with(
         {
             turn.stop_requested = true;
             let exit = turn_file(&dir, turn.turn, "exit");
-            crate::stopping::stop("the chat's turn", turn.pid, &exit, end)?;
+            if turn.backend == ChatBackend::Codex {
+                turn.stop_at = Some(now_ms()); // The stdio owner sends turn/interrupt.
+            } else {
+                crate::stopping::stop("the chat's turn", turn.pid, &exit, end)?;
+            }
+        }
+        if clear_queue && chat.state.pending_selection.take().is_some() {
+            chat.state.ending = None;
         }
         if clear_queue && !chat.state.queue.is_empty() {
             let n = chat.state.queue.len();
@@ -1574,7 +1659,9 @@ workspace and across projects, decisions, and next steps. Name the repo for ever
 you mention, and pass an explicit repo to any Pons tool. Leave handoff notes on unfinished lanes \
 you created directly; do not settle other orchestrators' lanes. Don't start new work or agents. \
 Watches and pending replies end with this session; mention any watching the person may want to \
-restart. Running repo chats and agents continue. Answer with the session summary only, under \
+restart. Running repo chats and agents continue. Review your open decisions (`pons_decisions`): \
+withdraw any that no longer apply with `pons_decision_withdraw` and a reason; the rest carry over \
+to the next session, so list them under Decisions. Answer with the session summary only, under \
 40 lines; Pons stores it for the next session."
             .to_owned();
     }
@@ -1591,6 +1678,8 @@ Settle the lanes this session owns: {owned}.\n\
 - No changes: remove it (`pons_lane_rm`).\n\
 - Unfinished: leave it and write a `pons_note` handoff on it (what's done, what's next, gotchas).\n\
 Don't start new work or agents; running agents keep going, so mention them.\n\n\
+Review the open decisions (`pons_decisions`): withdraw any that no longer apply with `pons_decision_withdraw` \
+and a reason. The rest carry over to the next session, which owns them; list them under Decisions.\n\n\
 Then answer with the session summary only, in markdown, under these headings: Done, Landed, Still open \
 (lane: state, next step), Decisions, Next action. Keep it under 40 lines; Pons stores it and gives it to the next session."
     )
@@ -1602,7 +1691,7 @@ Then answer with the session summary only, in markdown, under these headings: Do
 /// started, nothing queued) is archived at once.
 pub fn end(root: &Path) -> Result<ChatEnded, String> {
     let ((id, archived), _) = update(root, |chat| {
-        if chat.state.ending.is_some() {
+        if chat.state.ending.is_some() || chat.state.handoff_end.is_some() {
             return Err("the session is already ending".into());
         }
         let idle = chat.state.running.is_none() && chat.state.queue.is_empty();
@@ -1642,6 +1731,10 @@ pub fn end(root: &Path) -> Result<ChatEnded, String> {
             context: None,
             next_step: false,
         });
+        if chat.state.pending_selection.is_some() {
+            let settle = chat.state.queue.pop().unwrap();
+            chat.state.queue.insert(0, settle);
+        }
         chat.state.ending = Some(id);
         Ok((Some(id), None))
     })?;
@@ -1650,6 +1743,82 @@ pub fn end(root: &Path) -> Result<ChatEnded, String> {
         archived,
         status: status(root),
     })
+}
+
+/// Resolve a self-only call from the launch environment, never tool arguments.
+/// Lane identity takes precedence over an inherited chat identity.
+pub(crate) fn handoff_root(cwd: &Path) -> Result<PathBuf, String> {
+    match approvals::RunContext::current(cwd)? {
+        Some(approvals::RunContext::Chat { root }) => Ok(root),
+        _ => Err("handoff end is only available inside a main chat turn, not lane agents; use `pons chat end` as the owner".into()),
+    }
+}
+
+/// Schedule the current turn's already-written handoff for archival. No
+/// requester, summary, session or message id comes from the caller.
+pub fn handoff_end(root: &Path) -> Result<ChatStatus, String> {
+    update(root, |chat| {
+        let turn = chat
+            .state
+            .running
+            .as_ref()
+            .ok_or("handoff end needs a running chat turn")?;
+        if turn.stop_requested || turn.spawn_error.is_some() {
+            return Err(
+                "the current turn is stopping or failed; handoff end was not scheduled".into(),
+            );
+        }
+        if chat.state.ending.is_some() {
+            return Err("the session already has an owner-requested settle turn".into());
+        }
+        if chat
+            .state
+            .handoff_end
+            .as_ref()
+            .is_some_and(|h| h.turn == turn.turn)
+        {
+            return Ok(());
+        }
+        // Only messages this turn actually answers count. In particular a
+        // person queued behind an event-only turn cannot authorize that turn.
+        // Messages carried across an end can live in the preceding archive.
+        let since = turn
+            .messages
+            .iter()
+            .min()
+            .copied()
+            .unwrap_or(1)
+            .saturating_sub(1);
+        let requested_by = archived_since(&chat.dir, since)
+            .into_iter()
+            .chain(read_entries(&chat.dir))
+            .find_map(|entry| {
+                if !turn.messages.contains(&entry.seq) {
+                    return None;
+                }
+                match entry.entry {
+                    ChatEntryKind::User { from, .. }
+                        if from.starts_with("human:")
+                            || (!general::is_general(root) && general::is_general_agent(&from)) =>
+                    {
+                        Some(HandoffRequester {
+                            seq: entry.seq,
+                            from,
+                        })
+                    }
+                    _ => None,
+                }
+            });
+        let requested_by = requested_by.ok_or(
+            "handoff end requires a triggering message from a person (human:) or General's checked send; Pons events and agent-only turns cannot end the session"
+        )?;
+        chat.state.handoff_end = Some(HandoffEnd {
+            turn: turn.turn,
+            requested_by,
+        });
+        Ok(())
+    })?;
+    Ok(status(root))
 }
 
 fn sessions_dir(dir: &Path) -> PathBuf {
@@ -1664,6 +1833,7 @@ fn read_session(dir: &Path) -> Option<ChatSession> {
 
 fn current_session(state: &ChatState) -> ChatSession {
     ChatSession {
+        backend: state.backend,
         id: state.session_number(),
         session_id: state.session_id.clone(),
         started_at: if state.session_started_at > 0 {
@@ -1673,8 +1843,10 @@ fn current_session(state: &ChatState) -> ChatSession {
         },
         ended_at: None,
         ended_by: None,
+        requested_by: None,
         turns: state.session_turns,
         cost_usd: state.session_cost_usd,
+        cost_unknown_turns: state.session_cost_unknown_turns,
         lanes: state.session_lanes.clone(),
         summary: None,
         current: true,
@@ -1700,12 +1872,22 @@ fn archive_session(
     summary: Option<String>,
 ) -> Result<ChatSession, String> {
     // First: if it can't be stopped, the session goes on.
+    if let Some(durable) = &chat.state.codex {
+        backend::codex::ensure_child_gone(durable)?;
+    }
     let discarded = live::discard(&chat.dir, &mut chat.state)?;
     chat.flush()?;
     let mut session = current_session(&chat.state);
     session.current = false;
     session.ended_at = Some(now_ms());
     session.ended_by = Some(ended_by.to_owned());
+    if ended_by == "handoff" {
+        session.requested_by = chat
+            .state
+            .handoff_end
+            .as_ref()
+            .map(|h| h.requested_by.clone());
+    }
     session.summary = summary.filter(|s| !s.trim().is_empty());
     let archive = sessions_dir(&chat.dir).join(session.id.to_string());
     if archive.exists() {
@@ -1747,12 +1929,21 @@ fn archive_session(
     state.session_lanes.clear();
     state.session_turns = 0;
     state.session_cost_usd = 0.0;
+    state.session_cost_unknown_turns = 0;
     state.ending = None;
+    state.handoff_end = None;
     state.context_tokens = 0;
     state.context_limit = None;
+    state.codex = None;
+    if let Some(selection) = state.pending_selection.take() {
+        selection.apply(state);
+    }
     state.context_noticed = false;
     // Replies belong to this session even when it has no watches (L112).
     state.awaiting.clear();
+    state.progress_awaited.clear();
+    state.progress_marks.clear();
+    state.progress_steps.clear();
     if general::is_general(Path::new(&state.repo)) {
         // Reset carries people's queued messages forward, but the old
         // session's watch instructions must not start new event turns.
@@ -1883,7 +2074,12 @@ pub fn log(
     decisions_rev: Option<u64>,
 ) -> ChatLog {
     let dir = chat_dir(root);
-    let deadline = wait.map(|w| std::time::Instant::now() + w);
+    let deadline = wait.map(|w| {
+        std::time::Instant::now()
+            + w.min(Duration::from_secs(u64::from(
+                progress::settings().refresh_secs,
+            )))
+    });
     let target = shell::Target::Main(root.to_owned());
     // A change to the decisions adds no entry (a dismissal, a withdrawal)
     // but the chat's card must show it at once, like the Decisions page and
@@ -1942,6 +2138,9 @@ pub fn needs_runner(root: &Path) -> bool {
         return false;
     }
     let state = read_state(&dir, root);
+    if state.pending_selection.is_some() && state.ending.is_none() && state.running.is_none() {
+        return false;
+    }
     if state.queue.is_empty() && state.running.is_none() && state.live.is_none() {
         return false;
     }
@@ -1964,30 +2163,41 @@ pub fn drain(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
             Err(std::fs::TryLockError::Error(e)) => return Err(format!("locking runner: {e}")),
         }
-        // A per-turn process left behind by a runner that went away.
-        if let Some(turn) = read_state(&dir, root).running
-            && turn.live.is_none()
-        {
-            follow(root, turn, emit)?;
-        }
-        let state = read_state(&dir, root);
-        if live::enabled(&state) || state.live.is_some() {
-            live::run(root, emit)?;
-        }
-        if !live::enabled(&read_state(&dir, root)) {
-            loop {
-                let briefing = next_turn_briefing(root);
-                let Some(turn) = start_turn(root, briefing, emit)? else {
-                    break;
-                };
+        if read_state(&dir, root).backend == ChatBackend::Codex {
+            backend::codex::run(root, emit)?;
+        } else {
+            // A per-turn process left behind by a runner that went away.
+            if let Some(turn) = read_state(&dir, root).running
+                && turn.live.is_none()
+            {
                 follow(root, turn, emit)?;
+            }
+            let state = read_state(&dir, root);
+            if live::enabled(&state) || state.live.is_some() {
+                live::run(root, emit)?;
+            }
+            if !live::enabled(&read_state(&dir, root)) {
+                loop {
+                    if read_state(&dir, root).backend != ChatBackend::Claude {
+                        break;
+                    }
+                    let briefing = next_turn_briefing(root);
+                    let Some(turn) = start_turn(root, briefing, emit)? else {
+                        break;
+                    };
+                    follow(root, turn, emit)?;
+                }
             }
         }
         drop(lock);
         // Something queued while the lock was being released goes round again
         // (the sender's own attempt to start a runner saw the lock held).
         let state = read_state(&dir, root);
-        if state.queue.is_empty() && state.running.is_none() && state.live.is_none() {
+        if (state.queue.is_empty() && state.running.is_none() && state.live.is_none())
+            || (state.pending_selection.is_some()
+                && state.ending.is_none()
+                && state.running.is_none())
+        {
             return Ok(());
         }
     }
@@ -2126,7 +2336,10 @@ fn start_turn(
     emit: &dyn Fn(Value),
 ) -> Result<Option<RunningTurn>, String> {
     let (turn, entries) = update(root, |chat| {
-        if chat.state.running.is_some() || chat.state.queue.is_empty() {
+        if chat.state.running.is_some()
+            || chat.state.queue.is_empty()
+            || (chat.state.pending_selection.is_some() && chat.state.ending.is_none())
+        {
             return Ok(None);
         }
         let messages = take_turn_messages(&mut chat.state.queue);
@@ -2135,9 +2348,12 @@ fn start_turn(
         let resumed = chat.state.session_started && chat.state.session_id.is_some();
         let session_id = match (&chat.state.session_id, resumed) {
             (Some(id), true) => id.clone(),
+            _ if chat.state.backend == ChatBackend::Codex => String::new(),
             _ => new_session_id(),
         };
-        chat.state.session_id = Some(session_id.clone());
+        if chat.state.backend == ChatBackend::Claude {
+            chat.state.session_id = Some(session_id.clone());
+        }
         let settling = messages.iter().any(|m| m.source == END_SOURCE);
         let mut prompt = if settling {
             settle_prompt(root, &chat.state.session_lanes)
@@ -2151,8 +2367,17 @@ fn start_turn(
                 "{briefing}\n\n---\n\nThe person's message (this is the first turn of a fresh session):\n\n{prompt}"
             );
         }
-        let model = chat.state.model.clone();
+        let mut model = chat.state.model.clone();
+        let mut effort = chat.state.effort.clone();
+        if chat.state.backend == ChatBackend::Codex {
+            let (provider, default_model, default_effort) = crate::orchestrator_default(root);
+            if provider == "codex" {
+                model = model.or(default_model);
+                effort = effort.or(default_effort);
+            }
+        }
         let mut turn = RunningTurn {
+            backend: chat.state.backend,
             turn: n,
             pid: 0,
             started_at: now_ms(),
@@ -2160,7 +2385,7 @@ fn start_turn(
             session_id: session_id.clone(),
             resumed,
             model: model.clone(),
-            effort: chat.state.effort.clone(),
+            effort,
             stop_requested: false,
             spawn_error: None,
             task: agents::clip(&prompt, 120),
@@ -2170,7 +2395,10 @@ fn start_turn(
             sandboxed: false,
         };
         let mode = effective_approval_mode(&chat.state);
-        match spawn_turn(root, &chat.dir, &turn, &prompt, mode) {
+        match turn
+            .backend
+            .start_turn(root, &chat.dir, &turn, &prompt, mode)
+        {
             Ok((pid, sandboxed)) => {
                 turn.pid = pid;
                 turn.sandboxed = sandboxed;
@@ -2192,16 +2420,18 @@ fn start_turn(
                 },
             );
         }
-        chat.push(
-            Some(n),
-            None,
-            ChatEntryKind::TurnStart {
-                messages: turn.messages.clone(),
-                session_id,
-                resumed,
-                model,
-            },
-        );
+        if turn.backend == ChatBackend::Claude {
+            chat.push(
+                Some(n),
+                None,
+                ChatEntryKind::TurnStart {
+                    messages: turn.messages.clone(),
+                    session_id,
+                    resumed,
+                    model,
+                },
+            );
+        }
         chat.state.running = Some(turn.clone());
         Ok(Some(turn))
     })?;
@@ -2272,109 +2502,6 @@ pub(crate) fn chat_thread(root: &Path) -> String {
     format!("pons:chat/{name}")
 }
 
-/// A Claude Code permission rule path for an absolute directory (`//abs`).
-fn rule_path(dir: &Path) -> Result<String, String> {
-    Ok(format!("{}/**", pons_platform::paths::claude_rule(dir)?))
-}
-
-/// Claude Code settings for a turn, mirroring the default approval policy
-/// ([`approvals::decide`]): Pons read and lane tools, reading anywhere and
-/// editing inside the lanes directory are allowed; edits to the main
-/// checkout and the chat's self-tools are denied outright (so allow rules in
-/// the user's own settings can't re-enable them); everything else (Bash,
-/// web, other Pons tools) goes to the permission prompt tool, which asks a
-/// person. In Auto mode Claude Code's classifier decides those first and
-/// asks only about risky ones; in Full access nothing asks, but the deny
-/// rules still hold (#144).
-///
-/// An error where Claude Code isn't known to obey the rules for paths
-/// (Windows): the turn must not run without them.
-pub(crate) fn claude_settings(
-    root: &Path,
-    lanes: &Path,
-    mode: ApprovalMode,
-) -> Result<Value, String> {
-    let mut allow: Vec<String> = ["Read", "Glob", "Grep", "LS", "TodoWrite"]
-        .map(str::to_owned)
-        .to_vec();
-    for tool in approvals::PONS_READ_TOOLS {
-        allow.push(format!("mcp__pons__{tool}"));
-    }
-    for tool in approvals::PONS_LANE_TOOLS {
-        // Without a lane these act on the main checkout: ask.
-        if !matches!(*tool, "pons_sync" | "pons_snapshot") {
-            allow.push(format!("mcp__pons__{tool}"));
-        }
-    }
-    for tool in approvals::DECISION_TOOLS {
-        allow.push(format!("mcp__pons__{tool}"));
-    }
-    // The general chat (L112) edits in its workspace and any registered
-    // repo's lanes, never a registered main checkout.
-    let in_general = general::is_general(root);
-    let edit_dirs = if in_general {
-        general::edit_dirs(root)
-    } else {
-        vec![lanes.to_owned()]
-    };
-    for dir in &edit_dirs {
-        let path = rule_path(dir)?;
-        for tool in approvals::EDIT_TOOLS {
-            allow.push(format!("{tool}({path})"));
-        }
-    }
-    let mut deny: Vec<String> = approvals::CHAT_SELF_TOOLS
-        .iter()
-        .chain(approvals::OWNER_ONLY)
-        .chain(approvals::PROMPT_TOOLS)
-        .map(|t| format!("mcp__pons__{t}"))
-        .collect();
-    // The general chat's tools (L112): only it uses them. Its messages to
-    // repo chats always reach the prompt tool, which allows watched repos
-    // and asks the owner about the rest, whatever the mode.
-    let mut ask = vec![approvals::QUESTION_TOOL.to_owned()];
-    for tool in approvals::GENERAL_TOOLS {
-        let rule = format!("mcp__pons__{tool}");
-        if !in_general {
-            deny.push(rule);
-        } else if approvals::ASK_IN_EVERY_MODE.contains(tool) {
-            ask.push(rule);
-        } else {
-            allow.push(rule);
-        }
-    }
-    let checkouts = if in_general {
-        general::main_checkouts()
-    } else if !lanes.starts_with(root) {
-        vec![root.to_owned()]
-    } else {
-        Vec::new()
-    };
-    for checkout in &checkouts {
-        let path = rule_path(checkout)?;
-        for tool in approvals::EDIT_TOOLS {
-            deny.push(format!("{tool}({path})"));
-        }
-    }
-    // Pons's own state (the approval mode, chats' approvals, permissions)
-    // is never the chat's to edit, in any mode.
-    deny.extend(approvals::pons_state_denies()?);
-    Ok(json!({
-        "permissions": {
-            "defaultMode": mode.claude_permission_mode(),
-            "allow": allow,
-            "deny": deny,
-            // AskUserQuestion always reaches the prompt tool, so the owner
-            // answers it in the chat whatever the mode (#157).
-            "ask": ask,
-            "additionalDirectories": edit_dirs,
-        },
-        // Long Bash commands go to the background, so the chat keeps taking
-        // messages while they run (#247).
-        "hooks": bash_hook::settings(),
-    }))
-}
-
 /// Who the chat's runs are: its actor, thread and repo.
 fn chat_identity(root: &Path, model: Option<&str>) -> [(&'static str, String); 3] {
     [
@@ -2402,145 +2529,6 @@ pub(crate) fn chat_sandbox(
     )
 }
 
-/// The `claude` arguments for a turn (the prompt goes on stdin). In
-/// `sandboxed`, its Pons tools use that run's own connection.
-pub(crate) fn claude_args(
-    root: &Path,
-    turn: &RunningTurn,
-    mode: ApprovalMode,
-    sandboxed: Option<&crate::sandbox::Sandboxed>,
-) -> Result<Vec<String>, String> {
-    let lanes = lanes_dir(root);
-    let mut prompt = if general::is_general(root) {
-        general::prompt(root)
-    } else {
-        PROMPT
-            .replace("{{repo}}", &root_string(root))
-            .replace("{{lanes_dir}}", &lanes.to_string_lossy())
-            .replace(
-                "{{repo_name}}",
-                &root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            )
-    };
-    let mut args: Vec<String> = [
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--permission-mode",
-        mode.claude_permission_mode(),
-        "--permission-prompt-tool",
-        approvals::PROMPT_TOOL,
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    if turn.live.is_some() {
-        args.extend(["--input-format", "stream-json", "--replay-user-messages"].map(str::to_owned));
-    }
-    args.push("--settings".into());
-    args.push(claude_settings(root, &lanes, mode)?.to_string());
-    if sandboxed.is_some() {
-        prompt.push_str("\n\n");
-        prompt.push_str(crate::sandbox::CHAT_NOTE);
-    }
-    args.push("--append-system-prompt".into());
-    args.push(prompt);
-    // The chat's own model and effort win (#104); otherwise the orchestrator
-    // defaults from the agent settings (#90).
-    let (default_model, default_effort) = crate::agent_options::orchestrator_default(root);
-    if let Some(model) = turn.model.clone().or(default_model) {
-        args.push("--model".into());
-        args.push(model);
-    }
-    if let Some(effort) = turn.effort.clone().or(default_effort) {
-        args.push("--effort".into());
-        args.push(effort);
-    }
-    args.push(if turn.resumed {
-        "--resume".into()
-    } else {
-        "--session-id".into()
-    });
-    args.push(turn.session_id.clone());
-    // Variadic, so it goes last: nothing after it can be taken for a config.
-    args.push("--strict-mcp-config".into());
-    args.push("--mcp-config".into());
-    args.push(match sandboxed {
-        Some(sandboxed) => sandboxed.mcp_config().to_string(),
-        None => mcp_config(root, turn.model.as_deref()).to_string(),
-    });
-    Ok(args)
-}
-
-/// `$PONS_CLAUDE`, else `claude`.
-pub(crate) fn claude_program() -> std::ffi::OsString {
-    std::env::var_os("PONS_CLAUDE").unwrap_or_else(|| "claude".into())
-}
-
-/// Start `claude` (or `$PONS_CLAUDE`) for a turn in the background, writing
-/// to the turn's log.
-/// Returns the wrapper's pid (its own process group), and whether it's in
-/// the sandbox.
-fn spawn_turn(
-    root: &Path,
-    dir: &Path,
-    turn: &RunningTurn,
-    prompt: &str,
-    mode: ApprovalMode,
-) -> Result<(u32, bool), String> {
-    let n = turn.turn;
-    let log = turn_file(dir, n, "log");
-    let exit = turn_file(dir, n, "exit");
-    let prompt_file = turn_file(dir, n, "prompt");
-    let _ = std::fs::remove_file(&exit);
-    let sandboxed = chat_sandbox(root, turn.model.as_deref())?;
-    // First: where Claude's rules don't work, it's refused.
-    let mut run: Vec<std::ffi::OsString> = vec![claude_program()];
-    run.extend(
-        claude_args(root, turn, mode, sandboxed.as_ref())?
-            .into_iter()
-            .map(Into::into),
-    );
-    let run = match &sandboxed {
-        Some(sandboxed) => sandboxed.argv(&run)?,
-        None => run,
-    };
-    pons_platform::private::write(&prompt_file, prompt)
-        .map_err(|e| format!("writing prompt: {e}"))?;
-    let out =
-        pons_platform::private::create(&log).map_err(|e| format!("creating turn log: {e}"))?;
-    let err = out.try_clone().map_err(|e| e.to_string())?;
-    let mut command = Background {
-        run: Run::Program(&run[0], &run[1..]),
-        exit: &exit,
-        exit_var: "PONS_AGENT_EXIT",
-        stdin: Some(("PONS_CHAT_PROMPT", &prompt_file)),
-    }
-    .command(&pons_bin())?;
-    command
-        .current_dir(root)
-        .env("PONS_ACTOR", chat_actor(root, turn.model.as_deref()))
-        .env("PONS_THREAD", chat_thread(root))
-        .env("PONS_CHAT", root)
-        // Started from inside a Claude Code session (the CLI run by an
-        // agent), claude would otherwise think it's nested.
-        .env_remove("CLAUDECODE")
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err);
-    pons_platform::run_env::clear(&mut command);
-    approvals::claude_env(&mut command);
-    bash_hook::env(&mut command);
-    agents::guard_api_billing(&mut command);
-    crate::agent_guard::check_command(&command, &claude_program())?;
-    let child = process::spawn_detached(&mut command)
-        .map_err(|e| format!("could not start claude: {e}"))?;
-    Ok((child.id(), sandboxed.is_some()))
-}
-
 /// Follow a turn's raw log into the transcript until the process exits, then
 /// record how it ended. Resumes where an earlier runner left off.
 fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), String> {
@@ -2554,7 +2542,7 @@ fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), St
         .filter(|e| e.turn == Some(n))
         .filter_map(|e| e.line)
         .max();
-    let mut parser = StreamParser::default();
+    let mut parser = EventParser::new(turn.backend);
     let mut offset = 0u64;
     let mut line_no = 0u64;
     let mut pending: Vec<u8> = Vec::new();
@@ -2580,7 +2568,7 @@ fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), St
         }
         let mut batch: Vec<(u64, ChatEntryKind)> = Vec::new();
         for line in lines {
-            let kinds = parser.line(&line);
+            let kinds = turn.backend.normalize_event(&mut parser, &line).entries;
             if done.is_none_or(|d| line_no > d) {
                 batch.extend(kinds.into_iter().map(|k| (line_no, k)));
             }
@@ -2607,7 +2595,7 @@ fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), St
 fn finish(
     root: &Path,
     turn: &RunningTurn,
-    parser: &StreamParser,
+    parser: &EventParser,
     emit: &dyn Fn(Value),
 ) -> Result<(), String> {
     let dir = chat_dir(root);
@@ -2618,40 +2606,25 @@ fn finish(
         .ok()
         .and_then(|c| c.trim().parse().ok());
     let (_, entries) = update(root, |chat| {
-        finish_in(chat, turn, parser, &raw, exit_code, None, None)
+        finish_in(chat, turn, parser.outcome(&raw, exit_code, None, None))
     })?;
     emit_entries(root, &entries, emit);
     emit_status(root, emit);
     Ok(())
 }
 
-/// Record a finished turn (under the chat's lock): its end entry, cost
-/// record and the session. `raw` is the turn's stream-json; `error` says
-/// why it failed when the output doesn't; `cost_base` is a live process's
-/// cumulative cost before this turn (its `total_cost_usd` counts every turn
-/// the process ran).
+/// Record a normalized finished turn under the chat lock. Vendor parsing,
+/// error text and cumulative accounting belong to the backend.
 pub(crate) fn finish_in(
     chat: &mut Chat,
     turn: &RunningTurn,
-    parser: &StreamParser,
-    raw: &str,
-    exit_code: Option<i32>,
-    error: Option<String>,
-    cost_base: Option<f64>,
+    outcome: TurnOutcome,
 ) -> Result<(), String> {
     let n = turn.turn;
-    let mut parsed = parse_usage(raw);
-    if let (Some(base), Some(cost)) = (cost_base, parsed.usage.cost_usd) {
-        parsed.usage.cost_usd = Some((cost - base).max(0.0));
-    }
+    let exit_code = outcome.exit_code;
     let ended = now_ms();
     let duration_ms = (ended - turn.started_at).max(0) as u64;
-    let model = parser
-        .model
-        .clone()
-        .or(parsed.model.clone())
-        .or(turn.model.clone());
-    let error_hint = error;
+    let model = outcome.model.clone().or(turn.model.clone());
     {
         let stopped = chat
             .state
@@ -2660,53 +2633,32 @@ pub(crate) fn finish_in(
             .is_some_and(|r| r.turn == n && r.stop_requested);
         let error = if stopped {
             None
-        } else if let Some(e) = &turn.spawn_error {
-            Some(e.clone())
-        } else if parsed.is_error && parsed.answer.is_some() {
-            parsed.answer.clone()
-        } else if let Some(e) = &error_hint {
-            Some(e.clone())
-        } else if parsed.is_error {
-            Some(
-                parsed
-                    .answer
-                    .clone()
-                    .unwrap_or_else(|| "Claude Code reported an error".into()),
-            )
-        } else if exit_code != Some(0) {
-            let stderr: Vec<&str> = raw
-                .lines()
-                .filter(|l| serde_json::from_str::<Value>(l.trim()).is_err())
-                .filter(|l| !l.trim().is_empty())
-                .collect();
-            let tail = stderr[stderr.len().saturating_sub(5)..].join("\n");
-            Some(match (exit_code, tail.is_empty()) {
-                (Some(c), true) => format!("claude exited with code {c}"),
-                (None, true) => "the turn's process went away".to_owned(),
-                (_, false) => tail,
-            })
         } else {
-            None
+            turn.spawn_error.clone().or(outcome.error.clone())
         };
-        if parser.session_id.is_some() {
+        if outcome.session_id.is_some() {
             chat.state.session_started = true;
-            if let Some(id) = &parser.session_id {
+            if let Some(id) = &outcome.session_id {
                 chat.state.session_id = Some(id.clone());
             }
         }
-        chat.state.cost_usd += parsed.usage.cost_usd.unwrap_or(0.0);
-        chat.state.total_tokens += parsed.usage.total_tokens().unwrap_or(0);
-        chat.state.session_cost_usd += parsed.usage.cost_usd.unwrap_or(0.0);
+        if outcome.usage.cost_usd.is_none() {
+            chat.state.cost_unknown_turns += 1;
+            chat.state.session_cost_unknown_turns += 1;
+        }
+        chat.state.cost_usd += outcome.usage.cost_usd.unwrap_or(0.0);
+        chat.state.total_tokens += outcome.usage.total_tokens().unwrap_or(0);
+        chat.state.session_cost_usd += outcome.usage.cost_usd.unwrap_or(0.0);
         chat.state.session_turns += 1;
-        for lane in &parser.created_lanes {
+        for lane in &outcome.created_lanes {
             if !chat.state.session_lanes.contains(lane) {
                 chat.state.session_lanes.push(lane.clone());
             }
         }
-        if let Some(tokens) = parser.context_tokens {
+        if let Some(tokens) = outcome.context_tokens {
             chat.state.context_tokens = tokens;
         }
-        if let Some(window) = parser.context_window {
+        if let Some(window) = outcome.context_window {
             chat.state.context_limit = Some(window);
         }
         chat.state.running = None;
@@ -2714,30 +2666,37 @@ pub(crate) fn finish_in(
         for m in &mut chat.state.queue {
             m.next_step = false;
         }
-        let record = AgentRunRecord {
-            id: format!(
-                "chat-{}-{n}",
-                chat.dir
-                    .file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ),
-            lane: CHAT_LANE.to_owned(),
-            change_id: String::new(),
-            agent: CHAT_AGENT.to_owned(),
-            model: model.clone(),
-            kind: "chat".to_owned(),
-            task: turn.task.clone(),
-            started_at: turn.started_at / 1000,
-            ended_at: Some(ended / 1000),
-            duration_ms: Some(duration_ms),
-            exit_code,
-            usage: parsed.usage.clone(),
+        let record = ChatCostRecord {
+            backend: turn.backend,
+            run: AgentRunRecord {
+                id: format!(
+                    "chat-{}-{n}",
+                    chat.dir
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ),
+                lane: CHAT_LANE.to_owned(),
+                change_id: String::new(),
+                agent: CHAT_AGENT.to_owned(),
+                model: model.clone(),
+                kind: "chat".to_owned(),
+                task: turn.task.clone(),
+                started_at: turn.started_at / 1000,
+                ended_at: Some(ended / 1000),
+                duration_ms: Some(duration_ms),
+                exit_code,
+                usage: outcome.usage.clone(),
+            },
         };
-        let mut file = pons_platform::private::append(&chat.dir.join("turns.jsonl"))
-            .map_err(|e| format!("opening turns.jsonl: {e}"))?;
-        writeln!(file, "{}", serde_json::to_string(&record).unwrap())
-            .map_err(|e| format!("writing turns.jsonl: {e}"))?;
+        if turn.backend == ChatBackend::Codex {
+            backend::codex::append_cost(&chat.dir.join("turns.jsonl"), &record)?;
+        } else {
+            let mut file = pons_platform::private::append(&chat.dir.join("turns.jsonl"))
+                .map_err(|e| format!("opening turns.jsonl: {e}"))?;
+            writeln!(file, "{}", serde_json::to_string(&record).unwrap())
+                .map_err(|e| format!("writing turns.jsonl: {e}"))?;
+        }
         let failed = error.is_some();
         approvals::cancel_in(chat, None, "the turn ended");
         chat.push(
@@ -2748,29 +2707,35 @@ pub(crate) fn finish_in(
                 stopped,
                 error,
                 duration_ms,
-                usage: parsed.usage.clone(),
+                usage: outcome.usage.clone(),
                 model: model.clone(),
-                result: parsed.answer.clone(),
+                result: outcome.answer.clone(),
             },
         );
         let settled = chat
             .state
             .ending
             .is_some_and(|id| turn.messages.contains(&id));
-        if settled && (stopped || failed) {
+        let handoff = chat.state.handoff_end.as_ref().is_some_and(|h| h.turn == n);
+        if (settled || handoff) && (stopped || failed) {
             chat.state.ending = None;
+            chat.state.handoff_end = None;
             chat.push(
                 None,
                 None,
                 ChatEntryKind::Notice {
                     text: format!(
                         "the session wasn't ended ({}); it continues. Try `pons chat end` again, or `pons chat reset` to start fresh without settling",
-                        if stopped { "the settle turn was stopped" } else { "the settle turn failed" }
+                        if stopped { "the closing turn was stopped" } else { "the closing turn failed" }
                     ),
                 },
             );
-        } else if settled {
-            let archived = archive_session(chat, "end", parsed.answer.clone())?;
+        } else if settled || handoff {
+            let archived = archive_session(
+                chat,
+                if handoff { "handoff" } else { "end" },
+                outcome.answer.clone(),
+            )?;
             chat.push(
                 None,
                 None,
@@ -2807,6 +2772,15 @@ write a handoff summary and start fresh with a briefing: `pons chat end`",
     Ok(())
 }
 
+/// Chat cost journal row. Flattening preserves every existing run JSON key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCostRecord {
+    #[serde(default)]
+    pub backend: ChatBackend,
+    #[serde(flatten)]
+    pub run: AgentRunRecord,
+}
+
 /// Store finished turns' cost in the repo's metadata, as agent `main-chat`
 /// (so `pons cost` counts them). Best effort.
 pub(crate) fn sync_runs(repo: &pons_engine::PonsRepo) {
@@ -2819,8 +2793,8 @@ pub(crate) fn sync_runs(repo: &pons_engine::PonsRepo) {
         let records: Vec<&str> = text.lines().collect();
         while chat.state.recorded_turns < records.len() {
             let line = records[chat.state.recorded_turns];
-            if let Ok(record) = serde_json::from_str::<AgentRunRecord>(line)
-                && repo.record_run(&record).is_err()
+            if let Ok(record) = serde_json::from_str::<ChatCostRecord>(line)
+                && repo.record_run(&record.run).is_err()
             {
                 break;
             }
@@ -2828,156 +2802,6 @@ pub(crate) fn sync_runs(repo: &pons_engine::PonsRepo) {
         }
         Ok(())
     });
-}
-
-/// Turns Claude Code's stream-json into transcript entries, line by line.
-#[derive(Debug, Default)]
-pub(crate) struct StreamParser {
-    /// tool_use id -> tool name, to name results.
-    tools: HashMap<String, String>,
-    /// From the `system`/`init` event: the session actually used.
-    pub session_id: Option<String>,
-    pub model: Option<String>,
-    /// tool_use id -> lane, for `pons_lane_new` / `pons_agent_start` calls
-    /// waiting for their result.
-    lane_calls: HashMap<String, String>,
-    /// Lanes created by this turn's successful `pons_lane_new` and
-    /// `pons_agent_start` calls.
-    pub created_lanes: Vec<String>,
-    /// Input + cache tokens of the latest assistant message: the context size.
-    pub context_tokens: Option<u64>,
-    /// The model's context window, from the result's `modelUsage`.
-    pub context_window: Option<u64>,
-    /// tool_use id -> shell command, for Bash calls.
-    commands: HashMap<String, String>,
-    /// Background tasks by Claude Code's task id (#247): those that went to
-    /// the background get a `TaskEnd` entry when they end.
-    tasks: HashMap<String, StreamTask>,
-}
-
-/// A task Claude Code reported (`task_started`), or a command whose result
-/// said it went to the background.
-#[derive(Debug, Default, Clone)]
-struct StreamTask {
-    tool_use_id: Option<String>,
-    /// The shell command, else Claude Code's description.
-    command: String,
-    backgrounded: bool,
-    ended: bool,
-}
-
-/// The task id in a Bash result saying the command went to the background:
-/// `Command running in background with ID: X.` or `... was moved to the
-/// background (ID: X).`
-fn backgrounded_task(text: &str) -> Option<String> {
-    let head = text.get(..text.len().min(400)).unwrap_or(text);
-    let rest = head
-        .split_once("background with ID: ")
-        .or_else(|| head.split_once("background (ID: "))?
-        .1;
-    let id: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    (!id.is_empty()).then_some(id)
-}
-
-/// `... failed with exit code N` / `(exit code N)` in a task summary.
-fn summary_exit_code(summary: &str) -> Option<i32> {
-    let rest = summary.rsplit_once("exit code ")?.1;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
-impl StreamParser {
-    /// The shell command (else description) of background task `id`.
-    pub(crate) fn task_command(&self, id: &str) -> Option<String> {
-        self.tasks
-            .get(id)
-            .map(|t| t.command.clone())
-            .filter(|c| !c.is_empty())
-    }
-
-    /// The `tool_use` id that started task `id`, when known.
-    pub(crate) fn task_tool_use(&self, id: &str) -> Option<String> {
-        self.tasks.get(id).and_then(|t| t.tool_use_id.clone())
-    }
-
-    /// Whether task `id` went to the background.
-    pub(crate) fn task_backgrounded(&self, id: &str) -> bool {
-        self.tasks.get(id).is_some_and(|t| t.backgrounded)
-    }
-
-    /// Track a `system` task event; a backgrounded task ending comes back
-    /// as a `TaskEnd` entry (once).
-    fn task_event(&mut self, event: &Value) -> Option<ChatEntryKind> {
-        let str_at = |k: &str| {
-            event
-                .get(k)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        };
-        let id = str_at("task_id");
-        if id.is_empty() {
-            return None;
-        }
-        let tool_use_id = Some(str_at("tool_use_id")).filter(|t| !t.is_empty());
-        let command_of = |tool: &Option<String>, commands: &HashMap<String, String>| {
-            tool.as_ref().and_then(|t| commands.get(t)).cloned()
-        };
-        match event.get("subtype").and_then(Value::as_str).unwrap_or("") {
-            "task_started" => {
-                let command = command_of(&tool_use_id, &self.commands)
-                    .unwrap_or_else(|| str_at("description"));
-                let task = self.tasks.entry(id).or_default();
-                task.tool_use_id = task.tool_use_id.take().or(tool_use_id);
-                if task.command.is_empty() {
-                    task.command = command;
-                }
-                task.backgrounded |= event["is_backgrounded"] == true;
-                None
-            }
-            "task_updated" => {
-                if event["patch"]["is_backgrounded"] == true {
-                    self.tasks.entry(id).or_default().backgrounded = true;
-                }
-                None
-            }
-            "task_notification" => {
-                let status = str_at("status");
-                if matches!(status.as_str(), "" | "running" | "pending") {
-                    return None;
-                }
-                let task = self.tasks.get_mut(&id)?;
-                if !task.backgrounded || task.ended {
-                    return None;
-                }
-                task.ended = true;
-                let tool_use_id = task.tool_use_id.clone().or(tool_use_id);
-                let command = match &task.command {
-                    c if !c.is_empty() => c.clone(),
-                    _ => command_of(&tool_use_id, &self.commands).unwrap_or_default(),
-                };
-                let summary = str_at("summary");
-                let text = if summary.trim().is_empty() {
-                    format!("Background command {status}")
-                } else {
-                    summary.clone()
-                };
-                let (text, _) = truncate(&text, RESULT_MAX);
-                Some(ChatEntryKind::TaskEnd {
-                    task_id: id,
-                    tool_use_id,
-                    command,
-                    exit_code: summary_exit_code(&summary),
-                    status,
-                    text,
-                })
-            }
-            _ => None,
-        }
-    }
 }
 
 fn truncate(text: &str, max: usize) -> (String, bool) {
@@ -2989,149 +2813,6 @@ fn truncate(text: &str, max: usize) -> (String, bool) {
         .find(|&i| text.is_char_boundary(i))
         .unwrap_or(0);
     (text[..cut].to_owned(), true)
-}
-
-impl StreamParser {
-    pub fn line(&mut self, line: &str) -> Vec<ChatEntryKind> {
-        let trimmed = line.trim();
-        let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
-            if trimmed.is_empty() {
-                return Vec::new();
-            }
-            return vec![ChatEntryKind::Stderr {
-                text: line.trim_end().to_owned(),
-            }];
-        };
-        let str_at = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
-        // Subagent traffic (not allowed by default, but be safe) stays out.
-        if event
-            .get("parent_tool_use_id")
-            .is_some_and(|p| !p.is_null())
-        {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        match event.get("type").and_then(Value::as_str) {
-            Some("system") if event.get("subtype").and_then(Value::as_str) == Some("init") => {
-                if let Some(id) = str_at(&event, "session_id") {
-                    self.session_id = Some(id);
-                }
-                if let Some(m) = str_at(&event, "model") {
-                    self.model = Some(m);
-                }
-            }
-            Some("system") => out.extend(self.task_event(&event)),
-            Some("assistant") => {
-                let usage = &event["message"]["usage"];
-                if usage.is_object() {
-                    let n = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    let tokens = n("input_tokens")
-                        + n("cache_read_input_tokens")
-                        + n("cache_creation_input_tokens");
-                    if tokens > 0 {
-                        self.context_tokens = Some(tokens);
-                    }
-                }
-                for item in event["message"]["content"].as_array().into_iter().flatten() {
-                    match item.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(t) = str_at(item, "text")
-                                && !t.trim().is_empty()
-                            {
-                                out.push(ChatEntryKind::Assistant { text: t });
-                            }
-                        }
-                        Some("tool_use") => {
-                            let id = str_at(item, "id").unwrap_or_default();
-                            let name = str_at(item, "name").unwrap_or_else(|| "tool".into());
-                            self.tools.insert(id.clone(), name.clone());
-                            if name == "Bash"
-                                && let Some(command) =
-                                    item["input"].get("command").and_then(Value::as_str)
-                            {
-                                self.commands.insert(id.clone(), command.to_owned());
-                            }
-                            let lane_key = match name.strip_prefix("mcp__pons__") {
-                                Some("pons_lane_new") => Some("name"),
-                                Some("pons_agent_start") => Some("lane"),
-                                _ => None,
-                            };
-                            if let Some(lane) = lane_key
-                                .and_then(|k| item["input"].get(k))
-                                .and_then(Value::as_str)
-                            {
-                                self.lane_calls.insert(id.clone(), lane.to_owned());
-                            }
-                            let mut input = item.get("input").cloned().unwrap_or(Value::Null);
-                            let serialized = input.to_string();
-                            if serialized.len() > INPUT_MAX {
-                                input = json!({
-                                    "_truncated": truncate(&serialized, INPUT_MAX).0,
-                                });
-                            }
-                            out.push(ChatEntryKind::ToolCall { id, name, input });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("user") => {
-                for item in event["message"]["content"].as_array().into_iter().flatten() {
-                    if item.get("type").and_then(Value::as_str) != Some("tool_result") {
-                        continue;
-                    }
-                    let id = str_at(item, "tool_use_id").unwrap_or_default();
-                    let is_error = item.get("is_error").and_then(Value::as_bool) == Some(true);
-                    if let Some(lane) = self.lane_calls.remove(&id)
-                        && !is_error
-                        && !self.created_lanes.contains(&lane)
-                    {
-                        self.created_lanes.push(lane);
-                    }
-                    let text = match &item["content"] {
-                        Value::String(s) => s.clone(),
-                        Value::Array(parts) => parts
-                            .iter()
-                            .filter_map(|p| p.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        Value::Null => String::new(),
-                        other => other.to_string(),
-                    };
-                    if !is_error && let Some(task) = backgrounded_task(&text) {
-                        let command = self.commands.get(&id).cloned().unwrap_or_default();
-                        let entry = self.tasks.entry(task).or_default();
-                        entry.backgrounded = true;
-                        entry.tool_use_id.get_or_insert_with(|| id.clone());
-                        if entry.command.is_empty() || !command.is_empty() {
-                            entry.command = command;
-                        }
-                    }
-                    let (text, truncated) = truncate(&text, RESULT_MAX);
-                    out.push(ChatEntryKind::ToolResult {
-                        name: self.tools.get(&id).cloned(),
-                        id,
-                        is_error,
-                        text,
-                        truncated,
-                    });
-                }
-            }
-            Some("result") => {
-                let window = event["modelUsage"]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|m| m.values())
-                    .filter_map(|u| u.get("contextWindow").and_then(Value::as_u64))
-                    .max();
-                if window.is_some() {
-                    self.context_window = window;
-                }
-            }
-            _ => {}
-        }
-        out
-    }
 }
 
 /// One entry as readable text (empty for entries not worth a line).
@@ -3527,12 +3208,94 @@ pub fn ensure_local_runner(root: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::agents::parse_usage;
     #[cfg(unix)]
     pub(crate) fn assert_private(path: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(path).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "{} is readable by others", path.display());
     }
+    /// Old `chat.json` (no `backend`) loads as Claude, running turn too,
+    /// and keeps its native session id.
+    #[test]
+    fn old_chat_json_defaults_sessions_and_running_turns_to_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("chat.json"),
+            r#"{
+            "repo":"/old-repo", "session_id":"native-session", "session_started":true,
+            "session":3, "last_seq":17,
+            "running":{"turn":4,"pid":123,"started_at":1000,"messages":[17],
+                       "session_id":"native-session","resumed":true}
+        }"#,
+        )
+        .unwrap();
+        let state = read_state(dir.path(), Path::new("/old-repo"));
+        assert_eq!(state.backend, ChatBackend::Claude);
+        assert_eq!(state.session_id.as_deref(), Some("native-session"));
+        assert_eq!(state.session, 3);
+        let turn = state.running.as_ref().unwrap();
+        assert_eq!(turn.backend, ChatBackend::Claude);
+        assert_eq!(turn.session_id, "native-session");
+        assert_eq!(turn.messages, vec![17]);
+        assert_eq!(current_session(&state).backend, ChatBackend::Claude);
+        write_state(dir.path(), &state).unwrap();
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("chat.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["backend"], "claude");
+        assert_eq!(saved["running"]["backend"], "claude");
+        assert_eq!(saved["session_id"], "native-session");
+    }
+
+    #[test]
+    fn old_session_json_defaults_to_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("session.json"),
+            r#"{
+            "id":2,"session_id":"archived-native","started_at":1000,"ended_at":2000,
+            "ended_by":"end","turns":3,"cost_usd":0.25,"current":false,
+            "summary":"Done","lanes":["one"]
+        }"#,
+        )
+        .unwrap();
+        let session = read_session(dir.path()).unwrap();
+        assert_eq!(session.backend, ChatBackend::Claude);
+        assert_eq!(session.session_id.as_deref(), Some("archived-native"));
+        assert_eq!(session.summary.as_deref(), Some("Done"));
+        let saved = serde_json::to_value(&session).unwrap();
+        assert_eq!(saved["backend"], "claude");
+        assert_eq!(saved["session_id"], "archived-native");
+    }
+
+    #[test]
+    fn old_cost_records_default_to_claude_and_keep_run_keys() {
+        let old = r#"{"id":"chat-old-1","lane":"(main chat)","change_id":"",
+            "agent":"main-chat","kind":"chat","task":"hello","started_at":1,
+            "ended_at":2,"duration_ms":1000,"exit_code":0,"model":"claude-haiku",
+            "input_tokens":12,"output_tokens":30,"cost_usd":0.25}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turns.jsonl");
+        std::fs::write(&path, format!("{old}\n")).unwrap();
+        let record: ChatCostRecord =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(record.backend, ChatBackend::Claude);
+        let original: AgentRunRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(record.run, original);
+        let saved = serde_json::to_value(&record).unwrap();
+        assert_eq!(saved["backend"], "claude");
+        assert_eq!(saved["cost_usd"], 0.25);
+        assert!(saved.get("run").is_none());
+        let round_trip: ChatCostRecord = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(round_trip.backend, ChatBackend::Claude);
+        assert_eq!(round_trip.run, original);
+        assert_eq!(
+            serde_json::from_value::<AgentRunRecord>(saved).unwrap(),
+            original
+        );
+    }
+
     /// The orchestrator prompt carries the sizing recipe and guardrails
     /// (#82), naming tools that exist.
     #[test]
@@ -3808,6 +3571,7 @@ warning: something on stderr
     #[test]
     fn approval_modes_map_to_permission_modes() {
         let turn = RunningTurn {
+            backend: crate::chat::ChatBackend::Claude,
             turn: 1,
             pid: 0,
             started_at: 0,
@@ -3906,6 +3670,7 @@ warning: something on stderr
             let messages: Vec<u64> = chat.state.queue.drain(..).map(|m| m.id).collect();
             chat.state.turns = 1;
             chat.state.running = Some(RunningTurn {
+                backend: crate::chat::ChatBackend::Claude,
                 turn: 1,
                 pid: 0,
                 started_at: now_ms(),
@@ -4052,6 +3817,7 @@ warning: something on stderr
             let messages: Vec<u64> = chat.state.queue.drain(..).map(|m| m.id).collect();
             chat.state.turns = 1;
             chat.state.running = Some(RunningTurn {
+                backend: crate::chat::ChatBackend::Claude,
                 turn: 1,
                 pid: child.id(),
                 started_at: now_ms(),
@@ -4378,15 +4144,29 @@ warning: something on stderr
         let prompt = settle_prompt(Path::new("/repo"), &["a".into(), "b".into()]);
         assert!(prompt.contains("owns: a, b."), "{prompt}");
         assert!(prompt.contains("pons_note"));
+        // Every chat kind with decisions reviews them before it hands off
+        // (L156): the repo chat and General.
+        assert!(prompt.contains("pons_decision_withdraw"), "{prompt}");
+        let general = settle_prompt(&general::dir(), &[]);
+        assert!(general.contains("pons_decision_withdraw"), "{general}");
     }
 
     /// Run a fake finished turn for the queued messages: write `stream` as
     /// its raw log with exit 0 and record it the way the runner does.
     fn fake_turn(root: &Path, stream: &str) {
+        let turn = fake_running_turn(root, ChatBackend::Claude);
+        let dir = chat_dir(root);
+        std::fs::write(turn_file(&dir, turn.turn, "log"), stream).unwrap();
+        std::fs::write(turn_file(&dir, turn.turn, "exit"), "0\n").unwrap();
+        follow(root, turn, &|_| {}).unwrap();
+    }
+
+    fn fake_running_turn(root: &Path, backend: ChatBackend) -> RunningTurn {
         let (turn, _) = update(root, |chat| {
             let messages = take_turn_messages(&mut chat.state.queue);
             chat.state.turns += 1;
             let turn = RunningTurn {
+                backend,
                 turn: chat.state.turns,
                 pid: 0,
                 started_at: now_ms(),
@@ -4403,13 +4183,228 @@ warning: something on stderr
                 stop_at: None,
                 sandboxed: false,
             };
-            std::fs::write(turn_file(&chat.dir, turn.turn, "log"), stream).unwrap();
-            std::fs::write(turn_file(&chat.dir, turn.turn, "exit"), "0\n").unwrap();
+            chat.state.backend = backend;
+            chat.state.subscription = Some(
+                match backend {
+                    ChatBackend::Claude => "claude",
+                    ChatBackend::Codex => "codex",
+                }
+                .into(),
+            );
             chat.state.running = Some(turn.clone());
             Ok(turn)
         })
         .unwrap();
-        follow(root, turn, &|_| {}).unwrap();
+        turn
+    }
+
+    fn handoff_message(from: &str) -> ChatSendOptions {
+        ChatSendOptions {
+            text: "Write a handoff and end this session".into(),
+            from: Some(from.into()),
+            ..Default::default()
+        }
+    }
+
+    fn fake_finish(root: &Path, turn: &RunningTurn, error: Option<String>) {
+        update(root, |chat| {
+            finish_in(
+                chat,
+                turn,
+                TurnOutcome {
+                    answer: Some(
+                        "## Done\nHandoff written.\n## Next action\nResume the work.".into(),
+                    ),
+                    session_id: Some("native-session".into()),
+                    exit_code: Some(if error.is_some() { 1 } else { 0 }),
+                    error,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn handoff_archives_only_after_completion_for_both_backends() {
+        for backend in [ChatBackend::Claude, ChatBackend::Codex] {
+            let root = temp_home().join(format!("handoff-{backend:?}"));
+            let sent = send(&root, &handoff_message("human:owner")).unwrap();
+            let turn = fake_running_turn(&root, backend);
+            let scheduled = handoff_end(&root).unwrap();
+            assert!(scheduled.ending);
+            assert_eq!(scheduled.queued, 0, "no extra settle turn");
+            assert_eq!(scheduled.session, 1);
+            assert!(show(&root, 1).unwrap().session.current);
+            assert!(end(&root).is_err(), "no duplicate settle");
+            handoff_end(&root).unwrap(); // retry is idempotent
+            let next = send(&root, &handoff_message("human:next")).unwrap();
+            fake_finish(&root, &turn, None);
+            let archived = show(&root, 1).unwrap();
+            assert_eq!(archived.session.backend, backend);
+            assert_eq!(archived.session.ended_by.as_deref(), Some("handoff"));
+            assert_eq!(
+                archived.session.requested_by,
+                Some(HandoffRequester {
+                    seq: sent.id,
+                    from: "human:owner".into()
+                })
+            );
+            assert_eq!(archived.session.turns, 1);
+            assert!(
+                archived
+                    .session
+                    .summary
+                    .as_ref()
+                    .unwrap()
+                    .contains("Handoff written")
+            );
+            assert!(archived.entries.iter().any(|e| matches!(&e.entry,
+                ChatEntryKind::TurnEnd { result, .. } if result == &archived.session.summary)));
+            assert_eq!(
+                std::fs::read_to_string(sessions_dir(&chat_dir(&root)).join("1/summary.md"))
+                    .unwrap(),
+                archived.session.summary.unwrap()
+            );
+            let state = read_state(&chat_dir(&root), &root);
+            assert_eq!(state.session, 2);
+            assert!(!state.session_started);
+            assert!(state.session_id.is_none());
+            assert!(state.handoff_end.is_none());
+            assert_eq!(state.queue[0].id, next.id);
+            let next_turn = fake_running_turn(&root, backend);
+            handoff_end(&root).unwrap();
+            fake_finish(&root, &next_turn, None);
+            assert_eq!(
+                show(&root, 2).unwrap().session.requested_by.unwrap().seq,
+                next.id
+            );
+        }
+    }
+
+    #[test]
+    fn handoff_provider_change_does_not_queue_a_second_settle() {
+        let root = temp_home().join("handoff-provider-switch");
+        send(&root, &handoff_message("human:owner")).unwrap();
+        let turn = fake_running_turn(&root, ChatBackend::Claude);
+        handoff_end(&root).unwrap();
+        let mut next = handoff_message("human:owner");
+        next.subscription = Some("codex".into());
+        let sent = send(&root, &next).unwrap();
+        assert_eq!(sent.status.queued, 1);
+        fake_finish(&root, &turn, None);
+        let state = read_state(&chat_dir(&root), &root);
+        assert_eq!(state.backend, ChatBackend::Codex);
+        assert!(state.pending_selection.is_none());
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue[0].id, sent.id);
+        assert_eq!(state.queue[0].source, "user");
+    }
+
+    #[test]
+    fn handoff_refuses_events_agents_old_and_queued_human_messages() {
+        for (i, from) in [
+            "pons",
+            "agent:worker",
+            "agent:lane-worker",
+            "human:owner",
+            "agent:general-chat",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let root = temp_home().join(format!("handoff-refused-{i}"));
+            send(&root, &handoff_message("human:old")).unwrap();
+            fake_turn(&root, STREAM);
+            let mut message = handoff_message(from);
+            if i == 0 || i >= 3 {
+                message.event = Some("checks_failed".into());
+            }
+            send(&root, &message).unwrap();
+            let turn = fake_running_turn(&root, ChatBackend::Claude);
+            send(&root, &handoff_message("human:queued")).unwrap();
+            let error = handoff_end(&root).unwrap_err();
+            assert!(error.contains("triggering message"), "{error}");
+            assert!(!status(&root).ending);
+            fake_finish(&root, &turn, None);
+            assert_eq!(status(&root).session, 1);
+        }
+    }
+
+    #[test]
+    fn handoff_failure_or_stop_keeps_session_and_clears_request() {
+        for stopped in [false, true] {
+            let root = temp_home().join(format!("handoff-failure-{stopped}"));
+            assert!(handoff_end(&root).unwrap_err().contains("running"));
+            send(&root, &handoff_message("human:owner")).unwrap();
+            let turn = fake_running_turn(&root, ChatBackend::Claude);
+            handoff_end(&root).unwrap();
+            update(&root, |chat| {
+                chat.state.running.as_mut().unwrap().stop_requested = stopped;
+                Ok(())
+            })
+            .unwrap();
+            fake_finish(&root, &turn, (!stopped).then(|| "failed".into()));
+            assert_eq!(status(&root).session, 1);
+            assert!(!status(&root).ending);
+            reset(&root).unwrap();
+            assert!(show(&root, 1).unwrap().session.requested_by.is_none());
+        }
+    }
+
+    #[test]
+    fn handoff_general_checked_send_and_owner_in_general() {
+        let _lock = general_lock();
+        temp_home();
+        let general = general::ensure().unwrap();
+        reset(&general).unwrap();
+        let repo = temp_home().join("handoff-general-project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = pons_platform::paths::canonicalize(&repo).unwrap();
+        register(&repo, "handoff-project");
+        assert!(general::send(&general, "handoff-project", "hand off", None).is_err());
+        general::watch(
+            &general,
+            &["handoff-project".into()],
+            "manage handoffs",
+            Some("human:owner"),
+        )
+        .unwrap();
+        let sent = general::send(&general, "handoff-project", "hand off", None).unwrap();
+        let turn = fake_running_turn(&repo, ChatBackend::Claude);
+        handoff_end(&repo).unwrap();
+        fake_finish(&repo, &turn, None);
+        let requester = show(&repo, 1).unwrap().session.requested_by.unwrap();
+        assert!(general::is_general_agent(&requester.from));
+        // The message was delivered by General's checked path.
+        assert_eq!(requester.seq, sent.sent.id);
+
+        let id = status(&general).session;
+        send(&general, &handoff_message("human:owner")).unwrap();
+        let turn = fake_running_turn(&general, ChatBackend::Claude);
+        handoff_end(&general).unwrap();
+        fake_finish(&general, &turn, None);
+        assert_eq!(
+            show(&general, id).unwrap().session.ended_by.as_deref(),
+            Some("handoff")
+        );
+        send(&general, &handoff_message("human:next")).unwrap();
+        assert!(
+            next_turn_briefing(&general)
+                .unwrap()
+                .contains("Handoff written")
+        );
+        // General cannot authorize itself by messaging itself as an agent.
+        update(&general, |chat| {
+            chat.state.queue.clear();
+            Ok(())
+        })
+        .unwrap();
+        send(&general, &handoff_message("agent:general-chat")).unwrap();
+        let turn = fake_running_turn(&general, ChatBackend::Claude);
+        assert!(handoff_end(&general).is_err());
+        fake_finish(&general, &turn, None);
+        reset(&general).unwrap();
     }
 
     #[test]

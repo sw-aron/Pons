@@ -364,6 +364,7 @@ fn first_turn_starts_a_session_and_the_next_resumes_it() {
     let mcp: Value = serde_json::from_str(&env.arg_after(0, "--mcp-config").unwrap()).unwrap();
     let server = &mcp["mcpServers"]["pons"];
     assert_eq!(server["args"], json!(["mcp"]));
+    assert_eq!(server["timeout"], 1_920_000);
     assert!(server["command"].as_str().unwrap().ends_with("pons"));
     assert_eq!(server["env"]["PONS_ACTOR"], "agent:main-chat@haiku");
     assert_eq!(server["env"]["PONS_THREAD"], "pons:chat/repo");
@@ -3224,4 +3225,88 @@ fn general_lands_a_projects_review_after_the_owner_answers() {
     });
     assert_eq!(git(&env.root, &["show", "main:safe/file"]), "review me");
     child.kill().unwrap();
+}
+
+/// L163: the MCP caller cannot choose the chat, authorizing message or summary.
+/// Its running turn ends once, and the next real runner input gets a briefing.
+#[test]
+fn handoff_end_is_self_only_and_next_turn_is_briefed() {
+    let env = Env::new();
+    std::fs::write(env.out.join("hold-turn"), "").unwrap();
+    let sent = env
+        .command()
+        .env("FAKE_SLOW_SECS", "0")
+        .args([
+            "--json",
+            "chat",
+            "send",
+            "SLOW hand off and end",
+            "--actor",
+            "human:owner",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let sent: Value = serde_json::from_slice(&sent.stdout).unwrap();
+    env.wait_until("running handoff", |s| s["running"] == true);
+    let root = env.root.to_string_lossy().into_owned();
+    // Lane identity wins even when PONS_CHAT is inherited. Both entry points
+    // refuse before consulting or changing the main chat's active request.
+    let vars = [
+        ("PONS_CHAT", root.as_str()),
+        ("PONS_LANE", "worker"),
+        ("PONS_AGENT_REPO", root.as_str()),
+    ];
+    let (mut child, mut mcp) = start_mcp(&env, &vars);
+    let (error, text) = mcp.call_tool("pons_chat_handoff_end", json!({"from":"human:owner"}));
+    assert!(error && text.contains("lane agents"), "{text}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let output = env
+        .command()
+        .envs(vars)
+        .args(["chat", "handoff-end", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        refused["error"].as_str().unwrap().contains("lane agents"),
+        "{refused}"
+    );
+
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    let (error, text) = mcp.call_tool(
+        "pons_chat_handoff_end",
+        json!({
+            "repo": "/not-the-calling-chat", "from": "human:spoofed",
+            "requested_by": {"seq": 99999, "from": "human:spoofed"},
+            "summary": "spoofed summary"
+        }),
+    );
+    assert!(!error, "{text}");
+    let scheduled: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(scheduled["session"], 1);
+    assert_eq!(scheduled["ending"], true);
+    assert_eq!(scheduled["queued"], 0);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_file(env.out.join("hold-turn")).unwrap();
+    env.wait_until("handoff archive", |s| s["session"] == 2);
+    let archived = env.json(&["chat", "show", "1"]);
+    assert_eq!(archived["session"]["ended_by"], "handoff");
+    assert_eq!(
+        archived["session"]["requested_by"],
+        json!({"seq": sent["id"], "from":"human:owner"})
+    );
+    assert_eq!(archived["session"]["summary"], "done");
+    assert_eq!(archived["session"]["turns"], 1);
+    env.ok(&["chat", "send", "continue", "--wait"]);
+    assert!(env.prompt(1).contains("# Briefing"));
+    assert!(env.prompt(1).contains("done"));
+    assert!(!env.args(1).contains(&"--resume".to_owned()));
 }

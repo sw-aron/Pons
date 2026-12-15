@@ -294,12 +294,22 @@ pub(crate) fn resolve_agent_with(
     settings::resolve(&s, request, &load)
 }
 
-/// The main chat's model and effort (`None`: Claude Code's default).
-pub fn orchestrator_default(root: &Path) -> (Option<String>, Option<String>) {
-    match settings::load(Some(root)) {
-        Ok(s) => (s.orchestrator.model, s.orchestrator.effort),
-        Err(_) => (None, None),
+/// The configured subscription, model and effort. General always uses Claude.
+pub fn orchestrator_default(root: &Path) -> (String, Option<String>, Option<String>) {
+    let s = settings::load(Some(root)).unwrap_or_default();
+    if crate::chat::general::is_general(root) && s.orchestrator.subscription != "claude" {
+        let sub = s.subscriptions.get("claude");
+        return (
+            "claude".into(),
+            sub.and_then(|s| s.default_model.clone()),
+            sub.and_then(|s| s.default_effort.clone()),
+        );
     }
+    (
+        s.orchestrator.subscription,
+        s.orchestrator.model,
+        s.orchestrator.effort,
+    )
 }
 
 /// Settings, availability and load: `pons agent config show`, the
@@ -349,6 +359,9 @@ pub fn agent_config_set(
     key: &str,
     value: &str,
 ) -> Result<AgentSettings, String> {
+    if settings::is_owner_only_key(key) {
+        crate::chat::approvals::refuse_owner_only_in_runs(settings::owner_only_key_name(key))?;
+    }
     let root = layer_root(repo)?;
     settings::set(
         root.as_deref().map_or(Layer::Global, Layer::Repo),
@@ -359,12 +372,18 @@ pub fn agent_config_set(
 
 /// Remove a key (back to the default); `presets.<name>` removes a preset.
 pub fn agent_config_unset(repo: Option<&Path>, key: &str) -> Result<AgentSettings, String> {
+    if settings::is_owner_only_key(key) {
+        crate::chat::approvals::refuse_owner_only_in_runs(settings::owner_only_key_name(key))?;
+    }
     let root = layer_root(repo)?;
     settings::unset(root.as_deref().map_or(Layer::Global, Layer::Repo), key)
 }
 
 /// Replace the global settings (Settings › Agents saves the whole form).
 pub fn agent_config_save(new: &AgentSettings) -> Result<AgentSettings, String> {
+    if new.progress != settings::load(None)?.progress {
+        crate::chat::approvals::refuse_owner_only_in_runs("progress heartbeats")?;
+    }
     settings::save(new)
 }
 

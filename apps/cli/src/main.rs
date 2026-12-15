@@ -545,6 +545,9 @@ enum Command {
         /// Use this run's connection to Pons (for agents in a sandbox).
         #[arg(long, value_name = "SOCKET", hide = true)]
         door: Option<PathBuf>,
+        /// Enforce the chat policy through ponsd, bound to this session by Pons.
+        #[arg(long, value_name = "SESSION_ID")]
+        enforce: Option<String>,
     },
     /// Manage ponsd, the background daemon.
     #[command(subcommand)]
@@ -1789,9 +1792,15 @@ enum ChatCommand {
         /// Follow the transcript until the turn answering this message ends.
         #[arg(long)]
         wait: bool,
-        /// Claude model for this and later turns (e.g. `sonnet`, `haiku`).
+        /// Provider model for this and later turns (e.g. `sonnet`, `gpt-6-sol`).
         #[arg(long)]
         model: Option<String>,
+        /// Provider: claude (default) or codex (repo chats). Switches settle first.
+        /// Codex release 1: Ask only, no native writes or network, no steering,
+        /// no images or native question cards. Questions use chat or Pons decisions.
+        /// General stays on Claude.
+        #[arg(long)]
+        subscription: Option<String>,
         /// Effort for this and later turns: low, medium, high, xhigh or max
         /// (an empty value goes back to the agent settings' default).
         #[arg(long)]
@@ -1909,6 +1918,8 @@ enum ChatCommand {
         #[arg(long)]
         wait: bool,
     },
+    /// End your own chat session after this handoff turn finishes (chat only).
+    HandoffEnd,
     /// List the chat's sessions (archived and current).
     Sessions,
     /// Show a session's transcript and summary.
@@ -4031,8 +4042,13 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Connector(cmd) => run_connector(&cwd, &out, cmd).await,
         Command::Account(cmd) => run_account(&cwd, &out, cmd).await,
         Command::GithubApp(cmd) => run_github_app(&cwd, &out, cmd).await,
-        Command::Mcp { door: None } => mcp::serve(cwd).await,
-        Command::Mcp { door: Some(socket) } => {
+        Command::Mcp {
+            door: None,
+            enforce,
+        } => mcp::serve(cwd, enforce).await,
+        Command::Mcp {
+            door: Some(socket), ..
+        } => {
             let said = pons_api::door::connect(&socket).await;
             said.map_err(anyhow::Error::msg)?;
             std::process::exit(0)
@@ -8230,9 +8246,18 @@ fn parse_on_off(value: &str) -> Result<bool, String> {
     }
 }
 
+fn chat_cost(cost: f64, unknown: u64) -> String {
+    match (cost > 0.0, unknown > 0) {
+        (false, true) => "unknown".into(),
+        (true, true) => format!("est. ${cost:.2} + unknown"),
+        (_, false) => format!("est. ${cost:.2} at API prices; not billed on a subscription"),
+    }
+}
+
 async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<()> {
     match command {
         ChatCommand::Send {
+            subscription,
             message,
             wait,
             model,
@@ -8244,6 +8269,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             let sent: pons_api::ChatSent = call(
                 cwd,
                 Request::ChatSend {
+                    subscription,
                     text: message,
                     from: Some(from),
                     model,
@@ -8341,17 +8367,17 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     None => "idle".to_owned(),
                 };
                 format!(
-                    "{state}{}, {} queued\n  session: {} ({})\n  context: {}\n  model:   {}\n  mode:    {}\n  turns:   {} ({} tokens, est. ${:.2} at API prices; not billed on a subscription)",
+                    "{state}{}, {} queued\n  session: {} ({})\n  context: {}\n  model:   {}\n  mode:    {}\n  turns:   {} ({} tokens, cost: {})",
                     if status.ending { ", ending the session" } else { "" },
                     status.queued,
                     status.session,
                     status.session_id.as_deref().unwrap_or("not started"),
                     context_line(&status),
-                    status.model.as_deref().unwrap_or("(Claude Code's default)"),
+                    status.model.as_deref().unwrap_or(if status.backend == pons_api::chat::ChatBackend::Codex { "Codex · tokens only" } else { "(Claude Code's default)" }),
                     pons_api::chat::approval_mode_label(status.approval_mode),
                     status.turns,
                     pons_core::runs::human_count(status.total_tokens),
-                    status.cost_usd,
+                    chat_cost(status.cost_usd, status.cost_unknown_turns.max(u64::from(status.backend == pons_api::chat::ChatBackend::Codex))),
                 ) + &background_lines(&status)
             })
         }
@@ -8514,6 +8540,10 @@ risky commands always ({}).",
                 None => Ok(()),
             }
         }
+        ChatCommand::HandoffEnd => {
+            let status: pons_api::ChatStatus = call(cwd, Request::ChatHandoffEnd).await?;
+            out.print(&status, || format!("Session {} will be archived after this turn finishes, with its final answer as the summary.", status.session))
+        }
         ChatCommand::Sessions => {
             let sessions: Vec<pons_api::ChatSession> = call(cwd, Request::ChatSessions).await?;
             out.print(&sessions, || {
@@ -8528,11 +8558,16 @@ risky commands always ({}).",
                             (false, None) => "archived".to_owned(),
                         };
                         let mut line = format!(
-                            "{:>4}  {:<16} {:>3} turn(s)  est. ${:.2}  started {}",
+                            "{:>4}  {:<16} {:>3} turn(s)  cost: {}  started {}",
                             s.id,
                             how,
                             s.turns,
-                            s.cost_usd,
+                            chat_cost(
+                                s.cost_usd,
+                                s.cost_unknown_turns.max(u64::from(
+                                    s.backend == pons_api::chat::ChatBackend::Codex
+                                ))
+                            ),
                             ago(s.started_at / 1000)
                         );
                         if !s.lanes.is_empty() {
@@ -8552,11 +8587,15 @@ risky commands always ({}).",
             out.print(&view, || {
                 let s = &view.session;
                 let mut text = format!(
-                    "Session {}{} ({} turn(s), est. ${:.2} at API prices)\n",
+                    "Session {}{} ({} turn(s), cost: {})\n",
                     s.id,
                     if s.current { " (current)" } else { "" },
                     s.turns,
-                    s.cost_usd
+                    chat_cost(
+                        s.cost_usd,
+                        s.cost_unknown_turns
+                            .max(u64::from(s.backend == pons_api::chat::ChatBackend::Codex))
+                    )
                 );
                 if !s.lanes.is_empty() {
                     text.push_str(&format!("lanes: {}\n", s.lanes.join(", ")));
@@ -9281,7 +9320,20 @@ fn short_duration(secs: i64) -> String {
 /// "42k of 200k tokens (21%)".
 fn context_line(status: &pons_api::ChatStatus) -> String {
     if status.context_tokens == 0 {
-        return "(no turns yet this session)".to_owned();
+        // A first turn still in flight hasn't reported usage yet; a started,
+        // idle session with none (a recovered interruption) is unknown.
+        return if status.agent_started && !status.running {
+            "(context usage unavailable)"
+        } else {
+            "(no turns yet this session)"
+        }
+        .to_owned();
+    }
+    if status.context_limit == 0 {
+        return format!(
+            "{} tokens (context window unavailable)",
+            pons_core::runs::human_count(status.context_tokens)
+        );
     }
     format!(
         "{} of {} tokens ({}%)",
@@ -9724,6 +9776,57 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    #[test]
+    fn codex_chat_selection_and_unknown_cost() {
+        let parsed = Cli::try_parse_from([
+            "pons",
+            "chat",
+            "send",
+            "hello",
+            "--subscription",
+            "codex",
+            "--model",
+            "gpt-6-sol",
+            "--effort",
+            "xhigh",
+        ]);
+        assert!(parsed.is_ok());
+        assert_eq!(chat_cost(0.0, 1), "unknown");
+        assert_eq!(chat_cost(1.25, 2), "est. $1.25 + unknown");
+        let request: Request = serde_json::from_value(serde_json::json!({"method":"chat_send", "params":{"text":"hello", "subscription":"codex"}})).unwrap();
+        assert_eq!(request.action(), pons_core::permissions::Action::Settings);
+        let request: Request = serde_json::from_value(
+            serde_json::json!({"method":"chat_send", "params":{"text":"hello"}}),
+        )
+        .unwrap();
+        assert_eq!(request.action(), pons_core::permissions::Action::AgentStart);
+    }
+
+    #[test]
+    fn chat_context_distinguishes_unknown_usage_from_an_empty_session() {
+        let mut status: pons_api::ChatStatus = serde_json::from_value(serde_json::json!({
+            "backend":"codex", "repo":"/test", "running":false, "turn":null,
+            "turn_started_at":null, "queued":0, "queue":[], "session_id":null,
+            "model":null, "turns":0, "cost_usd":0.0, "total_tokens":0, "last_seq":0
+        }))
+        .unwrap();
+        assert_eq!(context_line(&status), "(no turns yet this session)");
+        status.agent_started = true;
+        status.running = true; // a first turn in flight, as before
+        assert_eq!(context_line(&status), "(no turns yet this session)");
+        status.running = false;
+        status.turns = 3;
+        status.session_id = Some("recovered-thread".into());
+        assert_eq!(context_line(&status), "(context usage unavailable)");
+        status.context_tokens = 70;
+        assert_eq!(
+            context_line(&status),
+            "70 tokens (context window unavailable)"
+        );
+        status.context_limit = 2000;
+        assert_eq!(context_line(&status), "70 of 2k tokens (3%)");
+    }
+
     /// A tool nobody classified would have no rule for chats and agents.
     #[test]
     fn every_mcp_tool_says_who_may_use_it() {
@@ -9735,6 +9838,7 @@ mod tests {
             CHAT_ONLY_TOOLS,
             CHAT_SELF_TOOLS,
             DECISION_TOOLS,
+            CHAT_SESSION_TOOLS,
             OWNER_ONLY,
             ASK_OWNER,
             PROMPT_TOOLS,
@@ -9751,6 +9855,38 @@ mod tests {
         for tool in lists.concat() {
             assert!(tools.iter().any(|t| t == tool), "{tool} isn't an MCP tool");
         }
+    }
+
+    #[test]
+    fn every_tool_matches_the_claude_policy_table() {
+        use pons_api::chat::tool_policy::{Rule, rule};
+        let table = include_str!("../../../crates/pons-api/tests/fixtures/chat_tool_policy.tsv");
+        let mut names = Vec::new();
+        for line in table.lines().filter(|l| !l.starts_with('#')) {
+            let columns: Vec<_> = line.split('\t').collect();
+            names.push(columns[0].to_owned());
+            for (general, expected) in [(false, columns[1]), (true, columns[2])] {
+                let expected = match expected {
+                    "allow" => Rule::Allow,
+                    "deny" => Rule::Deny,
+                    "ask" => Rule::Ask,
+                    "prompt" => Rule::Prompt,
+                    _ => panic!("bad table"),
+                };
+                assert_eq!(
+                    rule(columns[0], general),
+                    expected,
+                    "{} general={general}",
+                    columns[0]
+                );
+            }
+        }
+        let mut tools = mcp::tool_names();
+        tools.sort();
+        assert_eq!(
+            names, tools,
+            "update the reviewed policy table for new tools"
+        );
     }
 
     /// Baseline rule: everything a user can do is also an MCP tool. Every
@@ -9839,6 +9975,7 @@ mod tests {
             ("chat reset", "pons_chat_reset"),
             ("chat events", "pons_chat_events"),
             ("chat end", "pons_chat_end"),
+            ("chat handoff-end", "pons_chat_handoff_end"),
             ("chat sessions", "pons_chat_sessions"),
             ("chat show", "pons_chat_show"),
             ("chat delete", "pons_chat_delete"),

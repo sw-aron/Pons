@@ -131,6 +131,14 @@ impl Batcher {
         }
     }
 
+    /// Completions have their own bounded batch so a slow repository poll
+    /// cannot hold either detection or delivery hostage (L162).
+    pub fn for_agents() -> Self {
+        let mut batcher = Self::from_env();
+        batcher.window = batcher.window.min(Duration::from_secs(1));
+        batcher
+    }
+
     /// Registered repos whose chat wants events.
     pub fn wanted_repos() -> Vec<PathBuf> {
         pons_api::registered_repos()

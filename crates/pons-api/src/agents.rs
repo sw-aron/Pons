@@ -33,6 +33,9 @@ use crate::{Request, dispatch};
 /// A coding agent run, as recorded when it started plus its live state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRun {
+    /// Read-time progress, including queued steps; never persisted in run records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub progress: Vec<crate::progress::Progress>,
     /// The repo root.
     pub repo: String,
     pub lane: String,
@@ -152,11 +155,11 @@ fn task_kind() -> String {
     "task".to_owned()
 }
 
-fn agents_dir() -> PathBuf {
+pub(crate) fn agents_dir() -> PathBuf {
     pons_core::registry::pons_home().join("agents")
 }
 
-fn history_dir() -> PathBuf {
+pub(crate) fn history_dir() -> PathBuf {
     agents_dir().join("history")
 }
 
@@ -229,6 +232,7 @@ fn claude_scope_settings(scope: &[String]) -> Result<String, String> {
         .iter()
         .chain(crate::chat::approvals::PROMPT_TOOLS)
         .chain(crate::chat::approvals::DECISION_TOOLS)
+        .chain(crate::chat::approvals::CHAT_SESSION_TOOLS)
         .map(|t| format!("mcp__pons__{t}"))
         .collect();
     deny.extend(crate::chat::approvals::pons_state_denies()?);
@@ -837,6 +841,7 @@ pub(crate) fn spawn_with(
 
     let started_at = now();
     let run = AgentRun {
+        progress: Vec::new(),
         id: format!("{key}-{started_at}-{}", child.id()),
         repo: repo_str,
         lane: lane.to_owned(),
@@ -889,7 +894,9 @@ fn codex_mcp_args(sandboxed: &crate::sandbox::Sandboxed) -> Vec<String> {
 }
 
 fn write_state(path: &Path, run: &AgentRun) -> Result<(), String> {
-    pons_platform::private::write(path, serde_json::to_string_pretty(run).unwrap())
+    let mut saved = run.clone();
+    saved.progress.clear();
+    pons_platform::private::write(path, serde_json::to_string_pretty(&saved).unwrap())
         .map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
@@ -1036,6 +1043,16 @@ fn states_in(dir: &Path) -> Vec<(PathBuf, AgentRun)> {
 /// Agent runs, newest first; only for one repo if given. Lists each lane's
 /// latest run (earlier ones are in [`agent_history`]).
 pub fn agent_list(repo: Option<&Path>) -> Result<Vec<AgentRun>, String> {
+    let settings = crate::progress::settings();
+    let now = crate::chat::now_ms();
+    let mut runs = agent_list_facts(repo)?;
+    for run in &mut runs {
+        run.progress = crate::progress::for_run(run, &settings, now);
+    }
+    Ok(runs)
+}
+
+pub(crate) fn agent_list_facts(repo: Option<&Path>) -> Result<Vec<AgentRun>, String> {
     let root = repo.map(repo_root_string).transpose()?;
     let mut runs: Vec<AgentRun> = states_in(&agents_dir())
         .into_iter()
@@ -1085,6 +1102,15 @@ pub(crate) fn recent_history(repo: &Path, window_secs: i64) -> Vec<AgentRun> {
     let Ok(root) = repo_root_string(repo) else {
         return Vec::new();
     };
+    recent_history_in(Some(&root), window_secs)
+}
+
+/// [`recent_history`] for every repo, in one pass over the history folder.
+pub(crate) fn recent_history_all(window_secs: i64) -> Vec<AgentRun> {
+    recent_history_in(None, window_secs)
+}
+
+fn recent_history_in(root: Option<&str>, window_secs: i64) -> Vec<AgentRun> {
     let since = now() - window_secs;
     let cutoff =
         std::time::SystemTime::now() - std::time::Duration::from_secs(window_secs.max(0) as u64);
@@ -1101,7 +1127,9 @@ pub(crate) fn recent_history(repo: &Path, window_secs: i64) -> Vec<AgentRun> {
                     .is_ok_and(|t| t >= cutoff)
         })
         .filter_map(|e| read_state(&e.path()))
-        .filter(|r| r.repo == root && r.ended_at.is_some_and(|t| t >= since))
+        .filter(|r| {
+            root.is_none_or(|root| r.repo == root) && r.ended_at.is_some_and(|t| t >= since)
+        })
         .map(with_live_state)
         .filter(|r| !r.running)
         .collect()

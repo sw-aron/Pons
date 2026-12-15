@@ -1,3 +1,4 @@
+import { CODEX_RELEASE_ONE, chatEfforts } from "../chatProviders";
 // Settings › Agents (#90): which subscriptions agents may run on, for which
 // roles, with which models, defaults and limits. The orchestrator (main
 // chat) and coordinators pick a model and effort per job from this; presets
@@ -211,13 +212,17 @@ function OrchestratorRow({ draft, efforts, edit }: { draft: AgentSettings; effor
     <div className="setting-row" style={{ flexWrap: "wrap" }}>
       <div className="grow">
         <div>Orchestrator (main chat)</div>
-        <div className="small-text faint">Runs on Claude Code. Its default model and effort; a model picked in the chat wins.</div>
+        <div className="small-text faint">Repo chats can use Claude or Codex; General stays on Claude. A choice in the chat wins.</div>
       </div>
+      <div className="small-text faint">{CODEX_RELEASE_ONE}</div>
+      <select className="select" aria-label="Orchestrator provider" value={orch.subscription} onChange={(e) => edit((d) => { d.orchestrator.subscription = e.target.value; d.orchestrator.model = null; d.orchestrator.effort = null; })}>
+        {["claude", "codex"].map((s) => <option key={s} value={s} disabled={!draft.subscriptions[s]?.enabled || !draft.subscriptions[s]?.roles.includes("orchestrator")}>{s === "codex" ? "codex (Experimental)" : s}</option>)}
+      </select>
       <select className="select" aria-label="Orchestrator model" value={orch.model ?? ""} onChange={(e) => edit((d) => { d.orchestrator.model = e.target.value || null; })}>
         <option value="">CLI default</option>
         {models.map((m) => <option key={m} value={m}>{m}</option>)}
       </select>
-      <EffortSelect value={orch.effort} efforts={efforts} onChange={(v) => edit((d) => { d.orchestrator.effort = v; })} />
+      <EffortSelect value={orch.effort} efforts={chatEfforts(orch.subscription, efforts)} onChange={(v) => edit((d) => { d.orchestrator.effort = v; })} />
     </div>
   );
 }

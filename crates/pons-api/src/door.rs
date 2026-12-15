@@ -106,7 +106,8 @@ impl Door {
     /// The same as an MCP config for Claude Code (`--mcp-config`).
     pub fn mcp_config(&self) -> Value {
         let (command, args) = self.mcp_command();
-        json!({ "mcpServers": { "pons": { "type": "stdio", "command": command, "args": args } } })
+        json!({ "mcpServers": { "pons": { "type": "stdio", "command": command, "args": args,
+            "timeout": crate::chat::approvals::mcp_tool_timeout().as_millis() as u64 } } })
     }
 
     /// The command line of the wrapper that runs `run`, the agent's command
@@ -550,6 +551,10 @@ mod tests {
             json!(["mcp", "--door", "/h/.pons/run/1.sock"])
         );
         assert_eq!(server.get("env"), None);
+        assert_eq!(
+            server["timeout"],
+            crate::chat::approvals::mcp_tool_timeout().as_millis() as u64
+        );
     }
 
     /// Not one it knows only in part: the wrapper may be another version.

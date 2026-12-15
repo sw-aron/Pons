@@ -33,6 +33,7 @@ use serde::Deserialize;
 #[derive(Clone)]
 pub struct PonsMcp {
     default_repo: PathBuf,
+    enforcement: Option<Result<pons_api::chat::tool_policy::Enforcement, String>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -170,9 +171,12 @@ pub struct DaemonInstallArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatSendArgs {
+    /// Owner-only provider choice: claude or codex; settles the old session.
+    /// Codex release 1: Ask only, no native writes or network, no steering, no images or native question cards. Questions use chat or Pons decisions. General stays on Claude.
+    pub subscription: Option<String>,
     /// The message for the repo's main chat.
     pub message: String,
-    /// Claude model for this and later turns (e.g. "sonnet").
+    /// Provider model for this and later turns (e.g. "sonnet" or "gpt-6-sol").
     pub model: Option<String>,
     /// Effort for this and later turns: low, medium, high, xhigh or max ("" goes back to the default).
     pub effort: Option<String>,
@@ -701,7 +705,8 @@ pub struct AgentOptionsArgs {
 pub struct AgentConfigSetArgs {
     /// Dotted key: soft_cap, soft_cap_mode, orchestrator.{subscription,model,effort},
     /// subscriptions.<claude|codex>.{enabled,roles,models,default_model,default_effort,max_concurrent},
-    /// presets.<name>.{subscription,model,effort,description}. approval_mode and sandbox
+    /// presets.<name>.{subscription,model,effort,description},
+    /// progress.{show_after_secs,refresh_secs,stalled_after_secs,notify}. approval_mode, progress and sandbox
     /// are the owner's: refused from a chat or an agent.
     pub key: String,
     /// The value. Lists (roles, models) are comma-separated; empty clears a model or effort.
@@ -1884,6 +1889,7 @@ impl PonsMcp {
     pub fn new(default_repo: PathBuf) -> Self {
         Self {
             default_repo,
+            enforcement: None,
             tool_router: Self::tool_router(),
         }
     }
@@ -4021,6 +4027,7 @@ repo through Pons); every pons_chat_* tool takes it."
         self.run(
             args.repo,
             Request::ChatSend {
+                subscription: args.subscription,
                 text: args.message,
                 from,
                 model: args.model,
@@ -4054,7 +4061,7 @@ repo through Pons); every pons_chat_* tool takes it."
 
     #[tool(
         description = "Open the main chat: creates its current session if there isn't one (created=true) and returns the \
-session's last `limit` entries (default 200) and status. Doesn't start the agent or cost anything: Claude Code runs when the \
+session's last `limit` entries (default 200) and status. Doesn't start the agent or cost anything: the selected provider runs when the \
 first message is sent with pons_chat_send (status.agent_started says whether it has run this session). repo=\"@general\" \
 opens the general chat (status.general is true)."
     )]
@@ -4251,6 +4258,13 @@ transcript. Returns the settle turn's message id (follow it with pons_chat_log s
             return Ok(refused);
         }
         self.run(args.repo, Request::ChatEnd).await
+    }
+
+    #[tool(
+        description = "End your own session after the requested handoff. Write handoff notes and review open decisions, call this tool, then make your final message the session summary (Done, Landed, Still open, Decisions, Next action) with nothing after it. Pons archives only when this turn finishes successfully, using that final answer as the summary; no second settle turn. Requires a triggering message from a person or General. Event-only turns and lane agents are refused. No arguments: the chat and requester come from Pons state."
+    )]
+    async fn pons_chat_handoff_end(&self) -> Result<CallToolResult, McpError> {
+        self.run(None, Request::ChatHandoffEnd).await
     }
 
     #[tool(
@@ -5698,7 +5712,7 @@ default model and effort, max_concurrent; the orchestrator default; presets; sof
 
     #[tool(
         description = "Change one agent setting (a person's preference: only when asked), e.g. subscriptions.codex.enabled=false, \
-subscriptions.claude.models=opus,sonnet,haiku, orchestrator.model=opus, presets.quick.model=haiku, soft_cap=8. \
+subscriptions.claude.models=opus,sonnet,haiku, orchestrator.model=opus, presets.quick.model=haiku, soft_cap=8, progress.refresh_secs=30 (global, owner-only). \
 Validated before it's written; returns the settings in effect."
     )]
     async fn pons_agent_config_set(
@@ -6143,40 +6157,74 @@ impl ServerHandler for PonsMcp {
     /// Every tool call: in a run, what it does is the run's (it can't sign
     /// as a person), the owner's tools are refused and some others ask the
     /// owner first. Behind a run's door, the run's policy and approval mode
-    /// are applied here too, whoever is on the other end.
+    /// are applied here too, whoever is on the other end. A server launched
+    /// with `--enforce` applies the chat policy through ponsd without a door.
     async fn call_tool(
         &self,
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        // An MCP connection's tool (L127): its arguments are the server's.
-        let connection_tool = connections::split_tool(&request.name).is_some();
-        if approvals::in_run()
-            && !connection_tool
-            && let Some(args) = request.arguments.as_mut()
-        {
-            approvals::own_actor(args);
+        let cancellation = context.ct.clone();
+        let operation = async {
+            // An MCP connection's tool (L127): its arguments are the server's.
+            let connection_tool = connections::split_tool(&request.name).is_some();
+            if approvals::in_run()
+                && !connection_tool
+                && let Some(args) = request.arguments.as_mut()
+            {
+                approvals::own_actor(args);
+            }
+            let tool = request.name.as_ref();
+            let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
+            if approvals::in_run()
+                && let Some(why) = approvals::owner_only_refusal(tool, &input)
+            {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+            }
+            let door = pons_api::door::served();
+            let checked = if door {
+                approvals::door_check(&self.default_repo, tool, &input).await
+            } else if let Some(enforcement) = &self.enforcement {
+                match enforcement {
+                    // An unknown name never reaches the owner as a card.
+                    Ok(_) if !connection_tool && !self.tool_router.has_route(tool) => {
+                        Err(format!("{tool} isn't a Pons tool"))
+                    }
+                    Ok(policy) => policy.enforce(tool, &input, context.ct.cancelled()).await,
+                    Err(why) => Err(why.clone()),
+                }
+            } else {
+                Ok(())
+            };
+            if let Err(why) = checked {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+            }
+            if self.enforcement.is_some() && context.ct.is_cancelled() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "Codex stopped waiting",
+                )])
+                .into());
+            }
+            if connection_tool {
+                return Ok(self.call_connection_tool(tool, input).await.into());
+            }
+            // Enforcement already includes owner questions. The door and legacy
+            // paths retain their existing separate owner check.
+            if (door || self.enforcement.is_none())
+                && let Err(why) = approvals::ask_owner_first(&self.default_repo, tool, &input).await
+            {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+            }
+            let call = ToolCallContext::new(self, request, context);
+            self.tool_router.call(call).await
+        };
+        if let Some(Ok(policy)) = &self.enforcement {
+            policy
+                .with_cancellation(cancellation.cancelled(), operation)
+                .await
+        } else {
+            operation.await
         }
-        let tool = request.name.as_ref();
-        let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
-        if approvals::in_run()
-            && let Some(why) = approvals::owner_only_refusal(tool, &input)
-        {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
-        }
-        if pons_api::door::served()
-            && let Err(why) = approvals::door_check(&self.default_repo, tool, &input).await
-        {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
-        }
-        if connection_tool {
-            return Ok(self.call_connection_tool(tool, input).await.into());
-        }
-        if let Err(why) = approvals::ask_owner_first(&self.default_repo, tool, &input).await {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
-        }
-        let call = ToolCallContext::new(self, request, context);
-        self.tool_router.call(call).await
     }
 }
 
@@ -6230,8 +6278,14 @@ pub fn tool_names() -> Vec<String> {
         .collect()
 }
 
-pub async fn serve(cwd: PathBuf) -> Result<()> {
-    let service = PonsMcp::new(cwd).serve(rmcp::transport::stdio()).await?;
+pub async fn serve(cwd: PathBuf, enforce: Option<String>) -> Result<()> {
+    if enforce.is_some() && std::env::var_os("PONS_DOOR").is_some() {
+        anyhow::bail!("--enforce cannot be combined with PONS_DOOR");
+    }
+    let mut server = PonsMcp::new(cwd.clone());
+    server.enforcement =
+        enforce.map(|session| pons_api::chat::tool_policy::Enforcement::from_env(&cwd, session));
+    let service = server.serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
 }

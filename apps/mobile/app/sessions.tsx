@@ -1,3 +1,4 @@
+import { chatCost } from "@pons/client";
 import { timeAgo } from "@pons/client";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { Text, View } from "react-native";
@@ -63,7 +64,7 @@ export default function Sessions() {
                 </Text>
               ) : null}
               <Text style={{ color: t.text3, fontSize: 12 }}>
-                {s.turns} turn{s.turns === 1 ? "" : "s"} · est. ${s.cost_usd.toFixed(2)}
+                {s.turns} turn{s.turns === 1 ? "" : "s"} · cost {chatCost(s.cost_usd, s.cost_unknown_turns, s.backend === "codex")}
                 {s.lanes.length ? ` · ${s.lanes.join(", ")}` : ""} · {timeAgo((s.ended_at ?? s.started_at) / 1000)}
               </Text>
             </View>

@@ -147,6 +147,21 @@ async fn approvals_are_answered_over_remote_with_the_right_role() {
     )
     .await;
     assert_eq!(status, 403, "{body}");
+    // Door-less policy checks are host-only too, even for an owner token.
+    let (status, body) = rpc(
+        &addr,
+        &owner.token,
+        &root,
+        "chat_tool_policy",
+        json!({ "session_id": "unknown", "tool": "pons_status", "input": {} }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = rpc(
+        &addr, &owner.token, &root, "chat_approval_cancel",
+        json!({"session_id":"unknown", "id":1, "created_at":tool["created_at"], "waiter_pid":std::process::id()}),
+    ).await;
+    assert_eq!(status, 403, "{body}");
     // So do MCP connections' tools (L127): their servers and tokens aren't
     // reached over remote access, not even by the owner's device.
     for (method, params) in [

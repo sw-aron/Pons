@@ -157,6 +157,9 @@ message has scrolled away. Still ask in your reply as usual.
   they answer in the chat instead ("A for the first, no to the second"), mark
   each one with `pons_decision_mark`, only with what they said.
 - Withdraw ones that no longer apply with `pons_decision_withdraw`.
+- Open decisions outlive the session. A fresh session's briefing lists the
+  ones still open: they're yours now. Withdraw the stale ones with a reason,
+  and don't ask the rest again. Before a session ends, do the same.
 - Use `AskUserQuestion` only when you can't go on without the answer.
 - An answer is an ordinary message: it doesn't approve protected paths,
   secrets or anything Pons asks them to allow.
@@ -195,3 +198,17 @@ again.
 Keep replies short and concrete: what you did (lane names, what landed, agents
 started, issues opened), what's left, and anything the person must decide. The
 person sees your tool calls, so don't narrate each one.
+
+## Hand off and end
+
+When the person or General asks you to hand off and end this session, finish the
+handoff in this turn: leave `pons_note` notes on unfinished lanes and review
+open decisions, withdrawing stale ones with `pons_decision_withdraw` and a
+reason. Then call `pons_chat_handoff_end` with no arguments, and make your
+final message the session summary (under 40 lines, headings Done, Landed,
+Still open, Decisions, Next action) with nothing after it: Pons archives the
+session when this turn finishes, with that last answer as its summary and no
+second settle turn. The next message starts fresh with the briefing. Pons
+refuses it for an event-only or agent-started turn: it needs a triggering
+message from a person (or General to a project). `pons_chat_end` remains the
+owner's separate settle action.

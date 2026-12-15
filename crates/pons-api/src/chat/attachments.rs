@@ -58,6 +58,12 @@ pub(crate) struct Loaded {
     bytes: Vec<u8>,
 }
 
+impl Loaded {
+    pub(super) fn is_image(&self) -> bool {
+        is_image(&self.mime)
+    }
+}
+
 fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }

@@ -119,9 +119,60 @@ impl std::str::FromStr for ApprovalMode {
     }
 }
 
+/// Progress is computed locally, never by asking a model. Global, owner-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProgressSettings {
+    pub show_after_secs: u32,
+    pub refresh_secs: u32,
+    pub stalled_after_secs: u32,
+    pub notify: ProgressNotify,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressNotify {
+    #[default]
+    Stalled,
+    Changes,
+    Off,
+}
+
+impl Default for ProgressSettings {
+    fn default() -> Self {
+        Self {
+            show_after_secs: 120,
+            refresh_secs: 30,
+            stalled_after_secs: 600,
+            notify: ProgressNotify::Stalled,
+        }
+    }
+}
+
+impl ProgressSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.refresh_secs == 0 || self.refresh_secs > 3600 {
+            return Err("progress.refresh_secs must be between 1 and 3600".into());
+        }
+        if self.stalled_after_secs < self.refresh_secs || self.stalled_after_secs == 0 {
+            return Err(
+                "progress.stalled_after_secs must be at least progress.refresh_secs".into(),
+            );
+        }
+        if self.show_after_secs > self.stalled_after_secs {
+            return Err(
+                "progress.show_after_secs must not exceed progress.stalled_after_secs".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Everything in `agents.toml`, after merging over the defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSettings {
+    #[serde(default)]
+    pub progress: ProgressSettings,
     /// Running agents (across Pons) above which starts warn or slow down;
     /// 0 is off. Never refuses a start.
     #[serde(default)]
@@ -235,11 +286,7 @@ impl Default for AgentSettings {
         let subscriptions = SUBSCRIPTIONS
             .iter()
             .map(|s| {
-                let roles: &[&str] = match *s {
-                    "claude" => &ROLES,
-                    // The main chat runs Claude Code.
-                    _ => &["coordinator", "worker"],
-                };
+                let roles: &[&str] = &ROLES;
                 (
                     (*s).to_owned(),
                     Subscription {
@@ -259,6 +306,7 @@ impl Default for AgentSettings {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             approval_mode: ApprovalMode::default(),
             sandbox: false,
+            progress: ProgressSettings::default(),
             orchestrator: OrchestratorDefault::default(),
             subscriptions,
             presets: BTreeMap::new(),
@@ -280,6 +328,29 @@ fn one_of(what: &str, value: &str, allowed: &[&str]) -> Result<(), String> {
 /// Check an effort level.
 pub fn check_effort(effort: &str) -> Result<(), String> {
     one_of("effort", effort, &EFFORTS)
+}
+
+/// Main-chat efforts supported by the pinned provider contract.
+pub fn check_chat_effort(subscription: &str, effort: &str) -> Result<(), String> {
+    let allowed: &[&str] = if subscription == "codex" {
+        &["low", "medium", "high", "xhigh"]
+    } else {
+        &EFFORTS
+    };
+    one_of(&format!("{subscription} chat effort"), effort, allowed)
+}
+
+/// Reject another provider's model names even when its configured list is open.
+pub fn check_chat_model(subscription: &str, model: &str) -> Result<(), String> {
+    let codex_name = model.starts_with("gpt-")
+        || model.starts_with("codex")
+        || model.starts_with("o1")
+        || model.starts_with("o3")
+        || model.starts_with("o4");
+    if codex_name != (subscription == "codex") {
+        return Err(format!("Model {model:?} does not belong to {subscription}"));
+    }
+    Ok(())
 }
 
 /// Check a role.
@@ -313,6 +384,7 @@ impl AgentSettings {
     /// Everything consistent: known names, defaults among the listed
     /// models, the orchestrator on a subscription that may orchestrate.
     pub fn validate(&self) -> Result<(), String> {
+        self.progress.validate()?;
         one_of("soft_cap_mode", &self.soft_cap_mode, &SOFT_CAP_MODES)?;
         if self.max_attempts == 0 {
             return Err("max_attempts must be at least 1".into());
@@ -331,12 +403,6 @@ impl AgentSettings {
             }
         }
         let orch = &self.orchestrator;
-        if orch.subscription != "claude" {
-            return Err(format!(
-                "orchestrator.subscription: the main chat runs Claude Code, so it must be \"claude\" (not {:?})",
-                orch.subscription
-            ));
-        }
         let sub = self.subscription(&orch.subscription)?;
         if !sub.roles.iter().any(|r| r == "orchestrator") {
             return Err(format!(
@@ -345,11 +411,13 @@ impl AgentSettings {
             ));
         }
         if let Some(m) = &orch.model {
+            check_chat_model(&orch.subscription, m)?;
             self.check_model(&orch.subscription, m)
                 .map_err(|e| format!("orchestrator.model: {e}"))?;
         }
         if let Some(e) = &orch.effort {
-            check_effort(e).map_err(|e| format!("orchestrator.effort: {e}"))?;
+            check_chat_effort(&orch.subscription, e)
+                .map_err(|e| format!("orchestrator.effort: {e}"))?;
         }
         for (name, preset) in &self.presets {
             if name.trim().is_empty() {
@@ -423,7 +491,7 @@ fn defaults_table() -> toml::Table {
 
 /// Keys only the global file may set (a repo's file is in the repo, where
 /// an agent could write it). Only the owner changes them.
-const GLOBAL_ONLY_KEYS: [&str; 2] = ["approval_mode", "sandbox"];
+const GLOBAL_ONLY_KEYS: [&str; 3] = ["approval_mode", "sandbox", "progress"];
 
 fn from_layers(layers: &[toml::Table]) -> Result<AgentSettings, String> {
     let mut table = defaults_table();
@@ -435,12 +503,21 @@ fn from_layers(layers: &[toml::Table]) -> Result<AgentSettings, String> {
             for key in GLOBAL_ONLY_KEYS {
                 layer.remove(key);
             }
+            // The main chat's provider is the owner's choice (#268): a repo's
+            // file could switch it. Its model/effort stay per-repo as before.
+            if let Some(orchestrator) = layer
+                .get_mut("orchestrator")
+                .and_then(toml::Value::as_table_mut)
+            {
+                orchestrator.remove("subscription");
+            }
             merge(&mut table, &layer);
         }
     }
     let settings: AgentSettings = toml::Value::Table(table)
         .try_into()
         .map_err(|e| format!("agents.toml: {e}"))?;
+    settings.progress.validate()?;
     Ok(normalize(settings))
 }
 
@@ -483,14 +560,22 @@ fn write_table(path: &Path, table: &toml::Table) -> Result<(), String> {
     }
     let text = toml::to_string(table).map_err(|e| e.to_string())?;
     let tmp = path.with_extension(format!("toml.{}", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    pons_platform::private::write(&tmp, text)
+        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
 /// Keys whose value is a list (a comma-separated value is split).
 const LIST_KEYS: [&str; 2] = ["roles", "models"];
 /// Keys whose value is a number.
-const NUMBER_KEYS: [&str; 3] = ["soft_cap", "max_concurrent", "max_attempts"];
+const NUMBER_KEYS: [&str; 6] = [
+    "soft_cap",
+    "max_concurrent",
+    "max_attempts",
+    "show_after_secs",
+    "refresh_secs",
+    "stalled_after_secs",
+];
 /// Keys whose value is true or false.
 const BOOL_KEYS: [&str; 2] = ["enabled", "sandbox"];
 
@@ -527,13 +612,17 @@ fn parse_value(field: &str, value: &str) -> Result<toml::Value, String> {
 }
 
 /// The keys `set`/`unset` accept, for help and errors.
-pub const KEYS_HELP: &str = "soft_cap, soft_cap_mode, max_attempts, approval_mode (global only), sandbox (global only), orchestrator.{subscription,model,effort}, \
+pub const KEYS_HELP: &str = "soft_cap, soft_cap_mode, max_attempts, approval_mode (global only), sandbox (global only), progress.{show_after_secs,refresh_secs,stalled_after_secs,notify} (global only), orchestrator.{subscription,model,effort}, \
 subscriptions.<claude|codex>.{enabled,roles,models,default_model,default_effort,max_concurrent}, \
 presets.<name>.{subscription,model,effort,description}";
 
 fn check_key(parts: &[&str]) -> Result<(), String> {
     let ok = match parts {
         ["soft_cap" | "soft_cap_mode" | "max_attempts" | "approval_mode" | "sandbox"] => true,
+        [
+            "progress",
+            "show_after_secs" | "refresh_secs" | "stalled_after_secs" | "notify",
+        ] => true,
         ["orchestrator", "subscription" | "model" | "effort"] => true,
         ["subscriptions", _, f] => [
             "enabled",
@@ -564,23 +653,29 @@ fn check_key(parts: &[&str]) -> Result<(), String> {
 
 fn check_layer(layer: Layer, parts: &[&str]) -> Result<(), String> {
     match (layer, parts) {
-        (Layer::Repo(_), [key]) if GLOBAL_ONLY_KEYS.contains(key) => Err(format!(
+        (Layer::Repo(_), [key, ..]) if GLOBAL_ONLY_KEYS.contains(key) => Err(format!(
             "{key} is a global setting (~/.pons/agents.toml); a repo's file can't set it"
         )),
+        (Layer::Repo(_), ["orchestrator", "subscription"]) => Err(
+            "orchestrator.subscription is a global setting (~/.pons/agents.toml); a repo's file can't set it".into(),
+        ),
         _ => Ok(()),
     }
 }
 
-/// Whether changing `key` changes the approval mode (#144) or whether agents
-/// run in a sandbox, which only the owner (a person) may do.
+/// Settings only the owner (a person) may change: approval mode, sandbox,
+/// progress heartbeats and the main chat's provider/model/effort.
 pub fn is_owner_only_key(key: &str) -> bool {
-    GLOBAL_ONLY_KEYS.contains(&key.trim())
+    GLOBAL_ONLY_KEYS.contains(&key.trim().split('.').next().unwrap_or(""))
+        || key.trim().starts_with("orchestrator.")
 }
 
 /// What an owner-only key is, for messages: "the approval mode".
 pub fn owner_only_key_name(key: &str) -> &'static str {
     match key.trim() {
         "sandbox" => "whether agents run in a sandbox",
+        key if key == "progress" || key.starts_with("progress.") => "progress heartbeats",
+        key if key.starts_with("orchestrator.") => "the main chat provider, model or effort",
         _ => "the approval mode",
     }
 }
@@ -618,6 +713,8 @@ pub fn set(layer: Layer, key: &str, value: &str) -> Result<AgentSettings, String
         ));
     }
     let (mut layers, index) = other_layers(layer)?;
+    let switching_provider = key == "orchestrator.subscription"
+        && from_layers(&layers)?.orchestrator.subscription != value;
     let field = parts.last().expect("non-empty");
     let mut node = &mut layers[index];
     for part in &parts[..parts.len() - 1] {
@@ -627,6 +724,11 @@ pub fn set(layer: Layer, key: &str, value: &str) -> Result<AgentSettings, String
         node = entry
             .as_table_mut()
             .ok_or_else(|| format!("{key}: {part} isn't a table"))?;
+    }
+    if switching_provider {
+        // Empty values override inherited Claude names too.
+        node.insert("model".into(), toml::Value::String(String::new()));
+        node.insert("effort".into(), toml::Value::String(String::new()));
     }
     node.insert((*field).to_owned(), parse_value(field, value)?);
     let settings = from_layers(&layers)?;
@@ -935,7 +1037,7 @@ mod tests {
                 .contains(&"orchestrator".to_owned())
         );
         assert!(
-            !d.subscriptions["codex"]
+            d.subscriptions["codex"]
                 .roles
                 .contains(&"orchestrator".to_owned())
         );
@@ -957,7 +1059,7 @@ mod tests {
         assert!(s.validate().unwrap_err().contains("unknown model"));
         let mut s = AgentSettings::default();
         s.orchestrator.subscription = "codex".into();
-        assert!(s.validate().unwrap_err().contains("Claude Code"));
+        assert!(s.validate().is_ok());
         let mut s = AgentSettings::default();
         s.subscriptions.get_mut("claude").unwrap().roles = vec!["boss".into()];
         assert!(s.validate().unwrap_err().contains("unknown role"));
@@ -1018,6 +1120,20 @@ mod tests {
             ),
             ("claude", Some("haiku"), Some("high"))
         );
+        assert!(
+            resolve(
+                &s,
+                &AgentRequest {
+                    subscription: Some("codex".into()),
+                    role: Some("orchestrator".into()),
+                    ..Default::default()
+                },
+                &none
+            )
+            .is_ok()
+        );
+        s.subscriptions.get_mut("codex").unwrap().roles =
+            vec!["coordinator".into(), "worker".into()];
         let err = |r: AgentRequest| resolve(&s, &r, &none).unwrap_err();
         assert!(
             err(AgentRequest {
@@ -1091,7 +1207,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.subscription, "codex");
-        // Coordinators/workers only: orchestrator goes to claude.
+        // Both subscriptions allow orchestrators; load still decides.
         let c = resolve(
             &s,
             &AgentRequest {
@@ -1101,7 +1217,7 @@ mod tests {
             &load(&[("claude", 9)], &[]),
         )
         .unwrap();
-        assert_eq!(c.subscription, "claude");
+        assert_eq!(c.subscription, "codex");
         // At max_concurrent: prefer the other.
         s.subscriptions.get_mut("codex").unwrap().max_concurrent = 1;
         let c = resolve(&s, &any, &load(&[("claude", 2), ("codex", 1)], &[])).unwrap();
@@ -1125,6 +1241,91 @@ mod tests {
         s.soft_cap_mode = "slow".into();
         let c = resolve(&s, &AgentRequest::default(), &busy).unwrap();
         assert_eq!(c.delay_ms, 5_000);
+    }
+
+    #[test]
+    fn progress_defaults_validation_and_owner_only_layer() {
+        let defaults = ProgressSettings::default();
+        assert_eq!(
+            (
+                defaults.show_after_secs,
+                defaults.refresh_secs,
+                defaults.stalled_after_secs
+            ),
+            (120, 30, 600)
+        );
+        assert_eq!(defaults.notify, ProgressNotify::Stalled);
+        for text in [
+            "refresh_secs = 0",
+            "refresh_secs = 3601",
+            "stalled_after_secs = 0",
+            "stalled_after_secs = 29",
+            "show_after_secs = 601",
+            "notify = 'everything'",
+        ] {
+            let parsed = from_layers(&[toml::from_str(&format!("[progress]\n{text}")).unwrap()]);
+            assert!(
+                parsed.is_err() || parsed.unwrap().validate().is_err(),
+                "{text}"
+            );
+        }
+        let global = toml::from_str("[progress]\nrefresh_secs = 15\nnotify = 'changes'").unwrap();
+        let repo = toml::from_str("[progress]\nrefresh_secs = 1\nnotify = 'off'").unwrap();
+        let settings = from_layers(&[global, repo]).unwrap();
+        assert_eq!(settings.progress.refresh_secs, 15);
+        assert_eq!(settings.progress.notify, ProgressNotify::Changes);
+        for field in [
+            "show_after_secs",
+            "refresh_secs",
+            "stalled_after_secs",
+            "notify",
+        ] {
+            let key = format!("progress.{field}");
+            assert!(is_owner_only_key(&key));
+            assert!(check_key(&["progress", field]).is_ok());
+            assert!(check_layer(Layer::Repo(Path::new("/r")), &["progress", field]).is_err());
+        }
+        assert!(check_key(&["progress", "unknown"]).is_err());
+        assert_eq!(
+            parse_value("refresh_secs", "30").unwrap().as_integer(),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn a_repo_file_cannot_choose_the_main_chat_provider() {
+        let global: toml::Table = toml::from_str("").unwrap();
+        let repo: toml::Table =
+            toml::from_str("[orchestrator]\nsubscription = \"codex\"\nmodel = \"haiku\"\n")
+                .unwrap();
+        let s = from_layers(&[global, repo]).unwrap();
+        assert_eq!(s.orchestrator.subscription, "claude");
+        assert_eq!(s.orchestrator.model.as_deref(), Some("haiku"));
+        let repo = Layer::Repo(std::path::Path::new("/r"));
+        assert!(
+            check_layer(repo, &["orchestrator", "subscription"])
+                .unwrap_err()
+                .contains("global")
+        );
+        assert!(check_layer(repo, &["orchestrator", "model"]).is_ok());
+    }
+
+    #[test]
+    fn progress_and_orchestrator_settings_remain_owner_only() {
+        for key in [
+            "progress.show_after_secs",
+            "progress.refresh_secs",
+            "progress.stalled_after_secs",
+            "progress.notify",
+            "orchestrator.subscription",
+            "orchestrator.model",
+            "orchestrator.effort",
+        ] {
+            assert!(is_owner_only_key(key), "{key}");
+            assert!(is_owner_only_key(&format!(" {key} ")), "{key}");
+            assert_ne!(owner_only_key_name(key), "the approval mode", "{key}");
+        }
+        assert!(!is_owner_only_key("subscriptions.codex.models"));
     }
 
     #[test]

@@ -146,3 +146,13 @@ test("paired devices are ops; removing one names it", async () => {
   assert.equal((await c.pairedDeviceRemove("a1")).pushes_removed, 1);
   assert.equal(calls[3].url, "https://h.example/v1/op/paired_device_remove");
 });
+
+test("repo chat selection sends provider, model and effort explicitly", async () => {
+  const { f, calls } = fakeFetch(() => ({ status: 200, body: { result: {} } }));
+  const c = remoteClient("https://h.example", "pons_t", { fetch: f });
+  await c.chatAgentOptions("/r");
+  assert.equal(calls[0].url, "https://h.example/v1/op/agent_options");
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), { repo: "/r" });
+  await c.chatSend("/r", "work", [], { subscription: "codex", model: "gpt-6-sol", effort: "" });
+  assert.deepEqual(JSON.parse(String(calls[1].init.body)).params, { text: "work", from: "human:remote", subscription: "codex", model: "gpt-6-sol", effort: "" });
+});

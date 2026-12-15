@@ -773,7 +773,11 @@ pub(crate) fn briefing(root: &Path) -> String {
         return String::new();
     }
     let mut out = String::from(
-        "\n## Open decisions (asked in earlier sessions; the person hasn't answered)\n\n",
+        "\n## Open decisions (asked in earlier sessions; the person hasn't answered)\n\n\
+These are this session's now: they stay on the person's Decisions page until someone closes them. \
+Check each against live state before your first answer. Withdraw any that no longer apply \
+(already done, overtaken, or answered some other way) with `pons_decision_withdraw` and a short \
+reason. Keep the rest: don't ask them again, and mark them when the person answers.\n\n",
     );
     for d in &open {
         let labels: Vec<String> = d
@@ -1153,6 +1157,7 @@ mod tests {
         add(&root, &[ask("Pay?"), ask("Rename?")], None).unwrap();
         update(&root, |chat| {
             chat.state.running = Some(super::super::RunningTurn {
+                backend: crate::chat::ChatBackend::Claude,
                 turn: 1,
                 pid: 0,
                 started_at: now_ms(),
@@ -1225,6 +1230,12 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Rename Y?"), "{text}");
+        // The new session owns them: it's told to withdraw stale ones and not
+        // ask again (L156).
+        assert!(
+            text.contains("this session's now") && text.contains("pons_decision_withdraw"),
+            "{text}"
+        );
         // One asked in an earlier session can be answered in this one.
         let m = say(&root, "yes to X", "human:me");
         let d = mark(&root, 1, "yes", None, Some("agent:main-chat"), None).unwrap();
