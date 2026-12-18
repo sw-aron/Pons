@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { remoteClient, RemoteError } from "../src/remote";
-import type { Review } from "../src/types";
+import { GENERAL_CHAT, type Review } from "../src/types";
 
 function fakeFetch(reply: (url: string, init: RequestInit) => { status: number; body: unknown }) {
   const calls: { url: string; init: RequestInit }[] = [];
@@ -155,4 +155,17 @@ test("repo chat selection sends provider, model and effort explicitly", async ()
   assert.deepEqual(JSON.parse(String(calls[0].init.body)), { repo: "/r" });
   await c.chatSend("/r", "work", [], { subscription: "codex", model: "gpt-6-sol", effort: "" });
   assert.deepEqual(JSON.parse(String(calls[1].init.body)).params, { text: "work", from: "human:remote", subscription: "codex", model: "gpt-6-sol", effort: "" });
+});
+
+test("General loads host models but sends the choice to the General chat", async () => {
+  const { f, calls } = fakeFetch(() => ({ status: 200, body: { result: {} } }));
+  const c = remoteClient("https://h.example", "pons_t", { fetch: f });
+  await c.chatAgentOptions(GENERAL_CHAT);
+  assert.equal(calls[0].url, "https://h.example/v1/op/agent_options");
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), {});
+  await c.chatSend(GENERAL_CHAT, "hello", [], { subscription: "codex", model: "gpt-6-sol" });
+  const sent = JSON.parse(String(calls[1].init.body));
+  assert.equal(sent.repo, GENERAL_CHAT);
+  assert.equal(sent.params.subscription, "codex");
+  assert.equal(sent.params.model, "gpt-6-sol");
 });

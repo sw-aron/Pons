@@ -175,7 +175,8 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
       }
     },
     chatStatus: (repo) => request<ChatStatus>(repo, "chat_status"),
-    chatAgentOptions: (repo) => op<ChatAgentOptions>("agent_options", { repo }),
+    // General uses host defaults. Only registered projects have repo overrides.
+    chatAgentOptions: (repo) => op<ChatAgentOptions>("agent_options", repo === GENERAL_CHAT ? {} : { repo }),
     chatSend: (repo, text, attachments = [], choice = {}) =>
       request<ChatSent>(repo, "chat_send", { text, from: actor, ...choice, ...(attachments.length ? { attachments } : {}) }),
     chatUnsend: (repo, id) => request<ChatUnsent>(repo, "chat_unsend", { id, by: actor }),
