@@ -1,10 +1,11 @@
 import { CODEX_RELEASE_ONE, chatEfforts, type ChatAgentOptions, type ChatChoice } from "@pons/client";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { confirm } from "../lib/confirm";
 import { useTheme } from "../lib/theme";
 
-export function ChatModelPicker({ options, general, owner, provider, model, effort, onChange }: {
+export function ChatModelPicker({ options, general, owner, provider, model, effort, onChange, controls }: {
+  controls?: ReactNode;
   options: ChatAgentOptions | null; general: boolean; owner: boolean; provider: string;
   model: string | null; effort?: string | null; onChange(choice: ChatChoice): void;
 }) {
@@ -16,9 +17,15 @@ export function ChatModelPicker({ options, general, owner, provider, model, effo
     setOpen(false);
   };
   return <View>
-    <Pressable disabled={!owner} onPress={() => setOpen(!open)} accessibilityRole="button">
-      <Text style={{ color: t.accText }}>{model ?? provider} · {effort || "Default effort"}{owner ? " ▾" : ""}</Text>
-    </Pressable>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, borderBottomWidth: 0.5, borderBottomColor: t.border, marginBottom: 8 }}>
+      <Pressable style={{ flex: 1, minHeight: 44, justifyContent: "center" }} disabled={!owner} onPress={() => setOpen(!open)}
+        accessibilityRole="button" accessibilityState={{ expanded: open }}>
+        <Text numberOfLines={1} style={{ color: t.text, fontSize: 14, fontWeight: "600" }}>
+          {model ?? provider}{effort ? " · " + effort : ""}{owner ? " ▾" : ""}
+        </Text>
+      </Pressable>
+      {controls}
+    </View>
     {open && <View>
       <Text style={{ color: t.text2, marginVertical: 8 }}>{CODEX_RELEASE_ONE}</Text>
       {["claude", "codex"].map((name) => {

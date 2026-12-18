@@ -156,6 +156,11 @@ export interface AgentRun {
   exit_code: number | null;
 }
 export interface AgentLog extends AgentRun {
+  /** Older hosts may only return combined output. */
+  activity?: string;
+  activity_truncated?: boolean;
+  stderr?: string;
+  answer?: string | null;
   output: string;
   truncated: boolean;
 }

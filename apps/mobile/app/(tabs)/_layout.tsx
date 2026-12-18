@@ -59,7 +59,7 @@ export default function TabsLayout() {
         headerLeft: () => <HostButton />,
       }}
     >
-      <Tabs.Screen name="index" options={{ title: "Projects", tabBarIcon: ({ color }) => <Icon kind="projects" color={color} /> }} />
+      <Tabs.Screen name="index" options={{ title: "Chats", tabBarIcon: ({ color }) => <Icon kind="projects" color={color} /> }} />
       <Tabs.Screen
         name="inbox"
         options={{

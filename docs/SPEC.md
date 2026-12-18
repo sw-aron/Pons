@@ -6964,6 +6964,21 @@ Why not Tauri's mobile target: a desk-sized UI isn't what a phone needs,
 and push notifications are easier in Expo. The desktop stays on Tauri
 because it needs the Rust engine in-process; the phone never runs it.
 
+### Phone chat navigation and activity
+
+In Chats, General stays above a divider and the scrolling project threads.
+Idle chats show only their names. A project name opens its main chat and
+Overview opens the project details. Running agents are nested under
+their project, with previous agent threads available on demand. Duplicate
+project names show paths. The chat header keeps the model and approval mode
+visible. Details contains watches, session controls, cost and context.
+
+The phone summarizes tool activity from transcript fields locally. Successful
+agent turns fold intermediate progress and keep the reply visible. Project
+updates fold repeated watch instructions. Reports show the final answer when
+available, separate activity from warnings and support older combined logs.
+Pending questions, approvals, errors and running command controls stay visible.
+
 ## Devices (#134)
 
 The owner's other machines (a Mac Studio, a Windows laptop, ...) join the

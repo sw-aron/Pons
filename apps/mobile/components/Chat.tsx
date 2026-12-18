@@ -22,6 +22,7 @@
 // or is too big to send from the phone, is left out (after asking) and its
 // token removed.
 import {
+  chatCost,
   waitingMessages,
   askQuestions,
   emptyPick,
@@ -49,15 +50,17 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { choose, confirm } from "../lib/confirm";
+import { activity, brief, eventSummary, stepSummary, type Activity } from "../lib/chatActivity";
 import { mono, space, useTheme } from "../lib/theme";
 import { Markdown, type CodeActions } from "./Markdown";
 import { SecretRequestCard, type SecretActions, type SecretRequestEntry } from "./Secrets";
 import { Button, ErrorBox } from "./ui";
 
+type Step = { key: string; kind: "assistant"; text: string } | { key: string; kind: "tools"; calls: Activity[] };
 type Item =
   | { key: string; kind: "user"; text: string; from: string; ts: number; attachments: ChatAttachment[] }
-  | { key: string; kind: "assistant"; text: string }
-  | { key: string; kind: "tools"; calls: { name: string; error: boolean; detail: string }[] }
+  | Step
+  | { key: string; kind: "progress"; steps: Step[]; title: string }
   | { key: string; kind: "line"; text: string; strong?: boolean }
   | { key: string; kind: "event"; text: string; source: string }
   | { key: string; kind: "approval"; approval: ChatApproval }
@@ -66,6 +69,7 @@ type Item =
 
 /** A `!` command: its start, streamed output and end, as one row. */
 export interface ShellItem {
+  agent?: boolean;
   id: number;
   command: string;
   cwd: string;
@@ -80,27 +84,40 @@ export function toolLabel(name: string): string {
   return name.replace(/^mcp__pons__/, "").replace(/^mcp__[^_]+__/, "");
 }
 
-function toolDetail(input: unknown): string {
-  if (!input || typeof input !== "object") return "";
-  const o = input as Record<string, unknown>;
-  for (const k of ["file_path", "path", "lane", "command", "pattern", "query", "issue", "url"]) {
-    if (typeof o[k] === "string") return String(o[k]).split("\n")[0].slice(0, 80);
-  }
-  return "";
-}
-
-const money = (n: number | null | undefined) => (typeof n === "number" ? `est. $${n.toFixed(2)}` : null);
+const money = (n: number | null | undefined) => (typeof n === "number" ? chatCost(n) : null);
 const secs = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`);
 
+/** Leave the final reply visible. Never fold past a message, card, error or command. */
+function foldAgentSteps(items: Item[]) {
+  const final = items.at(-1);
+  if (final?.kind !== "assistant") return;
+  let start = items.length - 1;
+  while (start > 0) {
+    const step = items[start - 1];
+    if (step.kind !== "assistant" && step.kind !== "tools") break;
+    if (step.kind === "tools" && step.calls.some(c => c.failed || c.agent)) break;
+    start--;
+  }
+  const steps = items.slice(start, -1) as Step[];
+  if (steps.length < 2) return;
+  const calls = steps.flatMap(step => step.kind === "tools" ? step.calls : []);
+  const title = stepSummary(calls, steps.flatMap(step => step.kind === "assistant" ? [step.text] : []));
+  items.splice(start, steps.length, { key: steps[0].key + "-progress", kind: "progress", steps, title });
+}
+
 /** Turn entries into display items. Approvals take their latest status. */
-export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[] {
+export function chatItems(entries: ChatEntry[], pending: ChatApproval[], agent = false): Item[] {
   const answers = new Map<number, { status: ApprovalStatus; by?: string | null; always?: boolean; answers?: Record<string, string> | null; message?: string | null }>();
-  const results = new Map<string, boolean>();
+  const results = new Map<string, Extract<ChatEntry, { kind: "tool_result" }>>();
+  const calls = new Set<string>();
+  const spoken = new Set<number>();
   // Messages taken back before the chat saw them (#183).
   const unsent = new Set<number>();
   for (const e of entries) {
     if (e.kind === "approval_answer") answers.set(e.id, { status: e.status, by: e.by, always: e.always, answers: e.answers, message: e.message });
-    if (e.kind === "tool_result") results.set(e.id, e.is_error);
+    if (e.kind === "tool_result") results.set(e.id, e);
+    if (e.kind === "tool_call") calls.add(e.id);
+    if (e.kind === "assistant" && e.turn !== undefined && e.text.trim()) spoken.add(e.turn);
     if (e.kind === "message_unsent") unsent.add(e.id);
   }
   const out: Item[] = [];
@@ -120,9 +137,9 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
     switch (e.kind) {
       case "shell": {
         const sh = shells.get(e.id);
-        if (sh) Object.assign(sh, { command: e.command, cwd: e.cwd });
+        if (sh) Object.assign(sh, { command: e.command, cwd: e.cwd, agent: e.by?.startsWith("agent:") });
         else {
-          const item: ShellItem = { id: e.id, command: e.command, cwd: e.cwd, output: "", capped: false, end: null };
+          const item: ShellItem = { id: e.id, command: e.command, cwd: e.cwd, agent: e.by?.startsWith("agent:"), output: "", capped: false, end: null };
           shells.set(e.id, item);
           out.push({ key, kind: "shell", shell: item });
         }
@@ -144,10 +161,12 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
       case "assistant":
         if (e.text.trim()) out.push({ key, kind: "assistant", text: e.text });
         break;
+      case "tool_result":
       case "tool_call": {
+        if (e.kind === "tool_result" && calls.has(e.id)) break;
         const last = out[out.length - 1];
-        const call = { name: toolLabel(e.name), error: results.get(e.id) === true, detail: toolDetail(e.input) };
-        if (last?.kind === "tools") last.calls.push(call);
+        const call = activity(toolLabel(e.name ?? "Tool"), e.kind === "tool_call" ? e.input : undefined, results.get(e.id));
+        if (!call.agent && last?.kind === "tools" && !last.calls[0].agent) last.calls.push(call);
         else out.push({ key, kind: "tools", calls: [call] });
         break;
       }
@@ -158,6 +177,8 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[]): Item[]
         out.push({ key, kind: "line", text: e.text });
         break;
       case "turn_end": {
+        if ((e.turn === undefined || !spoken.has(e.turn)) && e.result?.trim()) out.push({ key: key + "-result", kind: "assistant", text: e.result });
+        if (agent && !e.stopped && !e.error && e.exit_code === 0) foldAgentSteps(out);
         const parts: string[] = [];
         if (e.stopped) parts.push("Stopped");
         else if (e.error || (e.exit_code !== null && e.exit_code !== 0)) parts.push(`Failed${e.error ? `: ${e.error}` : ` (exit ${e.exit_code})`}`);
@@ -400,6 +421,7 @@ function ShellRow({ shell: sh, running, onStop, onRun, onOutput }: {
 }) {
   const t = useTheme();
   const [all, setAll] = useState<ShellOutput | null>(null);
+  const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState<"stop" | "all" | "again" | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const act = async (name: "stop" | "all" | "again", f: () => Promise<void>) => {
@@ -422,12 +444,13 @@ function ShellRow({ shell: sh, running, onStop, onRun, onOutput }: {
   const LIMIT = 200_000;
   const allText = all ? all.output.slice(-LIMIT) : "";
   const shown = all ? (all.truncated || all.output.length > LIMIT ? "… (earlier output cut)\n" : "") + allText.replace(/\n$/, "") : text;
+  const fold = !running && sh.end?.exit_code === 0 && !sh.end.stopped && (more || lines.length > 3 || shown.length > 240);
   const how = running ? "running" : !sh.end ? "ended" : sh.end.stopped ? "stopped" : sh.end.exit_code === null ? "ended" : `exit ${sh.end.exit_code}`;
   return (
     <View style={[s.shell, { borderColor: t.border }]}>
       <View style={s.shellHead}>
         <Text selectable numberOfLines={2} style={[s.shellCommand, { color: t.text }]}>
-          <Text style={{ color: t.text3 }}>$ </Text>
+          <Text style={{ color: t.text3 }}>{sh.agent ? "GPT $ " : "$ "}</Text>
           {sh.command || `command ${sh.id}`}
         </Text>
         <Text style={[s.meta, { color: how === "running" ? t.accText : how === "exit 0" ? t.text3 : t.text }]}>
@@ -435,7 +458,7 @@ function ShellRow({ shell: sh, running, onStop, onRun, onOutput }: {
           {sh.end ? ` · ${secs(sh.end.duration_ms)}` : ""}
         </Text>
       </View>
-      {(shown || running) && (
+      {(!fold || expanded) && (shown || running) && (
         <ScrollView horizontal style={[s.shellOut, { backgroundColor: t.raised }]}>
           <Text selectable style={[s.shellText, { color: t.text2 }]}>
             {shown || " "}
@@ -443,15 +466,16 @@ function ShellRow({ shell: sh, running, onStop, onRun, onOutput }: {
         </ScrollView>
       )}
       <View style={s.shellActions}>
-        {more && !all && <Text style={[s.meta, { color: t.text3, flex: 1 }]}>Showing the end of its output.</Text>}
-        {(more || all) && onOutput && (
+        {fold && <Button kind="ghost" title={expanded ? "Hide output" : "Show output"} onPress={() => setExpanded(!expanded)} />}
+        {(!fold || expanded) && more && !all && <Text style={[s.meta, { color: t.text3, flex: 1 }]}>Showing the end of its output.</Text>}
+        {(!fold || expanded) && (more || all) && onOutput && (
           <Button title={all ? "Show less" : "Show all"} kind="ghost" busy={busy === "all"} disabled={!!busy}
             onPress={() => void act("all", async () => setAll(all ? null : await onOutput(sh.id)))} />
         )}
         {running && onStop && (
           <Button title="Stop" kind="ghost" busy={busy === "stop"} disabled={!!busy} onPress={() => void act("stop", () => onStop(sh.id))} />
         )}
-        {!running && sh.command && onRun && (
+        {!running && !sh.agent && sh.command && onRun && (
           <Button title="Run again" kind="ghost" busy={busy === "again"} disabled={!!busy} onPress={() => void act("again", () => onRun(sh.command))} />
         )}
       </View>
@@ -461,26 +485,54 @@ function ShellRow({ shell: sh, running, onStop, onRun, onOutput }: {
   );
 }
 
-function ToolLine({ calls }: { calls: { name: string; error: boolean; detail: string }[] }) {
+function Disclosure({ title, children, strong = false }: { title: string; children: ReactNode; strong?: boolean }) {
   const t = useTheme();
   const [open, setOpen] = useState(false);
-  const names = [...new Set(calls.map((c) => c.name))];
   return (
-    <Pressable onPress={() => setOpen(!open)} style={s.tools} accessibilityRole="button">
-      <Text style={[s.toolsText, { color: t.text3 }]}>
-        {open ? "▾" : "▸"} {calls.length === 1 ? "Used" : `${calls.length} tool calls:`} {names.slice(0, 4).join(", ")}
-        {names.length > 4 ? "…" : ""}
-        {calls.some((c) => c.error) ? "  ! error" : ""}
-      </Text>
-      {open &&
-        calls.map((c, i) => (
-          <Text key={i} numberOfLines={1} style={[s.toolDetail, { color: c.error ? t.text : t.text2 }]}>
-            {c.error ? "! " : "· "}
-            {c.name}
-            {c.detail ? `  ${c.detail}` : ""}
-          </Text>
-        ))}
-    </Pressable>
+    <View style={s.tools}>
+      <Pressable onPress={() => setOpen(!open)} accessibilityRole="button" accessibilityState={{ expanded: open }}
+        style={{ paddingVertical: 5, flexDirection: "row", gap: 7 }} hitSlop={5}>
+        <Text style={{ color: t.text2 }}>{open ? "▾" : "▸"}</Text>
+        <Text numberOfLines={open ? undefined : 2} style={[s.toolsText, { flex: 1, lineHeight: 18, color: strong ? t.text : t.text2, fontWeight: strong ? "600" : "400" }]}>
+          {title}
+        </Text>
+      </Pressable>
+      {open && <View style={{ paddingLeft: 16, gap: 8 }}>{children}</View>}
+    </View>
+  );
+}
+
+function ToolLine({ calls }: { calls: Activity[] }) {
+  const t = useTheme();
+  const failed = calls.filter(c => c.failed).length;
+  const title = calls.length === 1 ? calls[0].title :
+    calls.length + " steps · " + [...new Set(calls.map(c => c.title.split(" · ")[0]))].slice(0, 3).join(", ");
+  if (calls.length === 1 && !calls[0].detail && !failed) return <Text style={[s.toolsText, { color: t.text2 }]}>{title}</Text>;
+  return (
+    <Disclosure title={(failed ? "! " + failed + " failed · " : "") + title} strong={failed > 0 || calls[0].agent}>
+      {calls.map((c, i) => (
+        <View key={i}>
+          {(calls.length > 1 || !c.detail) && <Text selectable style={{ color: t.text, fontSize: 14 }}>{c.failed ? "! " : ""}{c.title}</Text>}
+          {!!c.detail && <Text selectable style={{ color: t.text2, fontSize: 14, lineHeight: 20 }}>{c.detail}</Text>}
+        </View>
+      ))}
+    </Disclosure>
+  );
+}
+
+function EventRow({ text, source }: { text: string; source: string }) {
+  const t = useTheme();
+  const event = eventSummary(text, source);
+  const summary = event.title + " · " + event.line;
+  return (
+    <View style={[s.event, { borderColor: t.border }]}>
+      {event.details || event.instructions || summary.length > 120 ? (
+        <Disclosure title={summary} strong={/fail|error/i.test(text)}>
+          <Text selectable style={{ color: t.text2 }}>{event.details || event.line}</Text>
+          {!!event.instructions && <Text selectable style={{ color: t.text2 }}>Your instructions{"\n"}{event.instructions}</Text>}
+        </Disclosure>
+      ) : <Text selectable style={{ color: t.text2, fontSize: 14 }}>{summary}</Text>}
+    </View>
   );
 }
 
@@ -641,7 +693,7 @@ export function ChatView(p: ChatViewProps) {
   const input = useRef<TextInputInstance>(null);
   const focused = useRef(false);
   const pending = useMemo(() => (p.status?.approvals ?? []).filter((a) => a.status === "pending"), [p.status]);
-  const items = useMemo(() => chatItems(p.entries, pending), [p.entries, pending]);
+  const items = useMemo(() => chatItems(p.entries, pending, !!p.lane), [p.entries, pending, p.lane]);
   useEffect(() => { if (atBottom.current) seen.current = items.length; }, [items.length]);
   useEffect(() => () => { if (settleTimer.current) clearTimeout(settleTimer.current); }, []);
   const unseen = away ? Math.max(0, items.length - seen.current) : 0;
@@ -872,6 +924,11 @@ export function ChatView(p: ChatViewProps) {
     switch (item.kind) {
       case "user": {
         const mine = item.from.startsWith("human:");
+        if (item.from.startsWith("agent:") && !item.attachments.length && (item.text.includes("\n") || item.text.length > 110)) {
+          return <Disclosure title={item.from.slice(6) + " · " + brief(item.text)}>
+            <Markdown text={item.text} actions={actions} />
+          </Disclosure>;
+        }
         const id = Number(item.key);
         const canTake = !!p.onUnsend && !p.cantSend && mine && takeable.has(id);
         const busy = takingBack === id;
@@ -946,17 +1003,16 @@ export function ChatView(p: ChatViewProps) {
             <Markdown text={item.text} actions={actions} />
           </View>
         );
+      case "progress":
+        return <Disclosure title={item.title}>
+          {item.steps.map(step => step.kind === "tools"
+            ? <ToolLine key={step.key} calls={step.calls} />
+            : <Markdown key={step.key} text={step.text} actions={actions} />)}
+        </Disclosure>;
       case "tools":
         return <ToolLine calls={item.calls} />;
       case "event":
-        return (
-          <View style={[s.event, { borderColor: t.border }]}>
-            <Text style={[s.meta, { color: t.text3 }]}>Pons event · {item.source}</Text>
-            <Text selectable style={{ color: t.text2, fontSize: 14, lineHeight: 20 }}>
-              {item.text}
-            </Text>
-          </View>
-        );
+        return <EventRow text={item.text} source={item.source} />;
       case "line":
         return <Text style={[s.line, { color: item.strong ? t.text : t.text3, fontWeight: item.strong ? "600" : "400" }]}>{item.text}</Text>;
       case "shell":
@@ -970,8 +1026,8 @@ export function ChatView(p: ChatViewProps) {
             onOutput={p.onRunOutput}
           />
         );
-      case "approval":
-        return (
+      case "approval": {
+        const card = (
           <ApprovalCard
             approval={item.approval}
             canAnswer={p.canAnswer}
@@ -979,6 +1035,10 @@ export function ChatView(p: ChatViewProps) {
             onReply={p.onReply ? (answers) => p.onReply!(item.approval.id, answers) : undefined}
           />
         );
+        if (item.approval.status === "pending" || item.approval.category === "question") return card;
+        return <Disclosure title={item.approval.status + " · " + (brief(item.approval.summary) || toolLabel(item.approval.tool))}
+          strong={item.approval.status !== "allowed"}>{card}</Disclosure>;
+      }
       case "secret":
         return (
           <SecretRequestCard
@@ -1140,7 +1200,6 @@ const s = StyleSheet.create({
   assistant: { paddingRight: space.lg },
   tools: { gap: 3 },
   toolsText: { fontSize: 13 },
-  toolDetail: { fontFamily: mono, fontSize: 12, paddingLeft: space.md },
   event: { borderLeftWidth: 2, paddingLeft: space.md, gap: 2 },
   line: { fontSize: 12, textAlign: "center" },
   working: { fontSize: 13, fontWeight: "600", marginTop: space.sm },
