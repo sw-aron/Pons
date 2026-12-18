@@ -721,13 +721,17 @@ async fn a_failed_rename_leaves_the_entry_in_place() {
         return; // running as root: permissions don't stop the rename
     }
     assert_eq!(paths(&out.taken), vec!["web/node_modules/dep"], "{out:?}");
-    let stuck: Vec<&str> = out.left.iter().map(|l| l.path.as_str()).collect();
+    // Directory enumeration order varies by filesystem.
+    let mut stuck: Vec<&str> = out.left.iter().map(|l| l.path.as_str()).collect();
+    stuck.sort_unstable();
     assert_eq!(
         stuck,
         vec!["target/CACHEDIR.TAG", "target/debug"],
         "{out:?}"
     );
-    assert!(out.left[0].reason.contains("couldn't be moved"), "{out:?}");
+    for entry in &out.left {
+        assert!(entry.reason.contains("couldn't be moved"), "{out:?}");
+    }
     assert!(lane.join("target/debug/app").exists());
     assert!(lane.join("target/CACHEDIR.TAG").exists());
     assert!(pons_engine::empty_trash(&repo.lanes_dir(), "stuck").is_empty());
