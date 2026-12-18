@@ -26,6 +26,7 @@ import { space, useTheme } from "../lib/theme";
 
 export default function MainChat() {
   const t = useTheme();
+  const [details, setDetails] = useState(false);
   const router = useRouter();
   const client = useClient();
   const { me, demo, host } = useSession();
@@ -214,17 +215,37 @@ export default function MainChat() {
         initialText={draft}
         autoFocus
         empty={general
-          ? "Ask about anything that isn't tied to one project: general questions, what's running across your projects, or work to start in a named repo. The agent starts when you send your first message."
-          : "Ask the chat to do something in this project. It works in its own lanes and lands through Pons. The agent starts when you send your first message."}
+          ? "Ask a question or start work across your projects."
+          : "What would you like to work on in this project?"}
         header={
           st ? (
             <>
             <ChatModelPicker options={options.data} general={general} owner={owner} provider={provider}
               model={choice.model ?? st.model} effort={choice.effort ?? st.effort}
-              onChange={(c) => setChoice((old) => ({ ...old, ...c }))} />
-            {general && (st.watches ?? []).map((w) => (
+              onChange={(c) => setChoice((old) => ({ ...old, ...c }))}
+              controls={<>
+                {st.approval_mode && (
+                  <Pressable
+                    onPress={owner ? () => void pickMode() : undefined}
+                    disabled={!owner || st.backend === "codex"}
+                    hitSlop={8}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Approval mode: ${approvalModeLabel(st.approval_mode)}`}
+                    style={[s.mode, { borderColor: st.approval_mode === "full" ? t.accBorder : t.border, backgroundColor: st.approval_mode === "full" ? t.accSoft : "transparent" }]}
+                  >
+                    <Text style={{ color: st.approval_mode === "full" ? t.accText : t.text2, fontSize: 12, fontWeight: "500" }}>
+                      {approvalModeLabel(st.approval_mode)}{owner && st.backend !== "codex" ? " ▾" : ""}
+                    </Text>
+                  </Pressable>
+                )}
+                <Pressable accessibilityRole="button" accessibilityState={{ expanded: details }} hitSlop={6}
+                  style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setDetails(!details)}>
+                  <Text style={{ color: t.accText, fontWeight: "500", fontSize: 14 }}>{details ? "Less ▴" : "Details ▾"}</Text>
+                </Pressable>
+              </>} />
+            {details && general && (st.watches ?? []).map((w) => (
               <View key={w.id} style={[s.head, { borderBottomColor: t.border }]}>
-                <Text style={{ color: t.text2, fontSize: 12, flex: 1, marginRight: space.sm }} numberOfLines={2}>
+                <Text style={{ color: t.text2, fontSize: 12, flex: 1, marginRight: space.sm }}>
                   Watching: {w.repos.map((r) => r.name).join(", ")} · {w.instructions}
                 </Text>
                 {canWrite(me, demo) && (
@@ -238,28 +259,14 @@ export default function MainChat() {
               <ExitRow compact repo={repo} exit={st.exit} running={runningAgents}
                 canAct={canWrite(me, demo)} onChanged={() => void chat.refresh()} />
             )}
-            <View style={[s.head, { borderBottomColor: t.border }]}>
-              <Text style={{ color: t.text3, fontSize: 12, flex: 1 }}>
+            {details && <View style={[s.head, { borderBottomColor: t.border }]}>
+              <Text style={{ color: t.text2, fontSize: 12, lineHeight: 18, flex: 1 }}>
                 {st.backend === "codex" ? "Codex · tokens only · " : ""}Session {st.session ?? 1}
                 {st.model ? ` · ${st.model}` : ""}
                 {typeof st.session_cost_usd === "number" ? ` · cost ${chatCost(st.session_cost_usd, st.session_cost_unknown_turns, st.backend === "codex")}` : ""}
                 {contextPct !== null ? ` · context ${contextPct}%` : ""}
                 {st.agent_started === false ? " · ready" : ""}
               </Text>
-              {st.approval_mode && (
-                <Pressable
-                  onPress={owner ? () => void pickMode() : undefined}
-                  disabled={!owner || st.backend === "codex"}
-                  hitSlop={8}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Approval mode: ${approvalModeLabel(st.approval_mode)}`}
-                  style={[s.mode, { borderColor: st.approval_mode === "full" ? t.accBorder : t.border, backgroundColor: st.approval_mode === "full" ? t.accSoft : "transparent" }]}
-                >
-                  <Text style={{ color: st.approval_mode === "full" ? t.accText : t.text2, fontSize: 12, fontWeight: "500" }}>
-                    {approvalModeLabel(st.approval_mode)}{owner ? " ▾" : ""}
-                  </Text>
-                </Pressable>
-              )}
               {exitButton && (
                 <Pressable onPress={openSessions} hitSlop={8} accessibilityRole="button">
                   <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>Sessions</Text>
@@ -270,7 +277,7 @@ export default function MainChat() {
                   <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>End session</Text>
                 </Pressable>
               )}
-            </View>
+            </View>}
             </>
           ) : null
         }

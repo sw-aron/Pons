@@ -10,11 +10,13 @@ import { space, useTheme } from "../lib/theme";
  */
 export function Screen({
   children,
+  pinned,
   footer,
   onRefresh,
   contentStyle,
 }: {
   children: ReactNode;
+  pinned?: ReactNode;
   footer?: ReactNode;
   onRefresh?: () => Promise<void>;
   contentStyle?: StyleProp<ViewStyle>;
@@ -23,6 +25,7 @@ export function Screen({
   const insets = useSafeAreaInsets();
   return (
     <View style={[s.fill, { backgroundColor: t.bg }]}>
+      {pinned}
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
