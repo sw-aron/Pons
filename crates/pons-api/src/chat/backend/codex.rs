@@ -1,4 +1,4 @@
-//! Codex repo-chat transport. The runner owns stdio; it never replays uncertain
+//! Codex chat transport. The runner owns stdio; it never replays uncertain
 //! input, falls back to exec, or reconnects to a shared Codex daemon.
 mod client;
 mod isolation;
@@ -54,9 +54,21 @@ pub(crate) fn prepare(dir: &Path, turn: &RunningTurn, prompt: &str) -> Result<(u
     Ok((0, false))
 }
 
-fn developer_prompt(root: &Path) -> String {
+pub(crate) fn developer_prompt(root: &Path) -> String {
+    let tools = "Use pons_edit for direct edits in your own session lanes (General: workspace only). For a blocking question call pons_question and wait for the card answer. Use pons_background for slow read-only commands and pons_background_output to inspect or stop them. Never use native subagents. Follow steering messages.";
+    if chat::general::is_general(root) {
+        let mut prompt = chat::general::prompt(root);
+        if let (Some(start), Some(end)) = (
+            prompt.find("- Never edit files in a repo"),
+            prompt.find("- Don't pass `actor`"),
+        ) {
+            prompt.replace_range(start..end, "- Native commands are read-only without network access. Edit workspace text with pons_edit. Direct project work through the project chat. Never use native subagents. Follow steering messages during your turn.\n");
+        }
+        prompt.push_str(tools);
+        return prompt.replace("Use `AskUserQuestion`", "Use `pons_question`");
+    }
     // Keep the common instructions, replacing only Claude-specific execution
-    // capabilities. Even small changes must be delegated in this release.
+    // capabilities. Tools run through the checked Pons session.
     let mut prompt = chat::PROMPT
         .replace("{{repo}}", &root.to_string_lossy())
         .replace(
@@ -68,36 +80,18 @@ fn developer_prompt(root: &Path) -> String {
         prompt.find("- If you do run a shell command:"),
         prompt.find("- Edits in a lane"),
     ) {
-        prompt.replace_range(start..end, "- Native commands are read-only and have no network. Delegate all writes, builds and network work to Pons lane agents. There are no native approval cards, background controls or live steering.\n");
+        prompt.replace_range(start..end, "- Native commands are read-only and have no network. Use pons_edit for changes and pons_background for long read-only commands. Delegate builds requiring writes to lane agents.\n");
     }
-    prompt = prompt
-        .replace(
-            "Do it yourself:",
-            "Delegate the implementation to one lane agent:",
-        )
-        .replace(
-            "2. Edit files inside the returned lane path.",
-            "2. Start a lane agent with `pons_agent_start` to edit the returned lane path.",
-        )
-        .replace(
-            "fix them in the lane and land again",
-            "ask the lane agent to fix them and land again",
-        );
+    prompt = prompt.replace(
+        "2. Edit files inside the returned lane path.",
+        "2. Use pons_edit with the lane name and relative path.",
+    );
     prompt = prompt.replace("There is no shell:", "For workflow operations,")
         .replace("(Read, Grep, Glob)", "(read files and search)")
         .replace("Never tell them to use Claude Code's\nTerminal panel or its `!` prefix: they're in Pons, not Claude Code.", "Direct the owner to Pons's command composer.");
-    prompt = prompt
-        .replace("Use `AskUserQuestion` only when you can't go on without the answer.", "If you cannot continue without an answer, ask the person in prose and wait for their next message, or use `pons_decision_add`.")
-        .replace("I'll do it myself", "one lane agent")
-        .replace(
-            "fix the `<<<<<<<` markers in the lane",
-            "ask the lane agent to resolve the conflict",
-        )
-        .replace(
-            "Or hand it to one agent with `pons_agent_start` if you'd rather not.",
-            "Always delegate implementation to a lane agent with `pons_agent_start`.",
-        );
-    prompt.push_str("\n\nCodex capabilities: delegate even small edits to lane agents. Ask the person in prose or use `pons_decision_add` for decisions. Native question cards are unavailable in this release. Never use native subagents. Messages received mid-turn wait for your next turn.\n");
+    prompt = prompt.replace("AskUserQuestion", "pons_question");
+    prompt.push_str("\n\n");
+    prompt.push_str(tools);
     prompt
 }
 
@@ -196,14 +190,17 @@ fn git_root(root: &Path) -> Result<std::path::PathBuf, String> {
         .output()
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
+        if chat::general::is_general(root) && !root.ancestors().any(|p| p.join(".git").exists()) {
+            return Ok(root.to_owned());
+        }
         return Err("Cannot determine git root for Codex config isolation".into());
     }
     let path = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
     Ok(std::path::PathBuf::from(path.trim()))
 }
 
-/// Held by the shared runner lock. Every connection cold-resumes, re-reads
-/// config and checks isolation before input. No live steering or fallback.
+/// Held by the shared runner lock. Every connection starts fresh, reads
+/// config and checks isolation before input. Steering uses the verified connection.
 pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
     let dir = chat::chat_dir(root);
     reap_orphan(root)?;
@@ -234,20 +231,9 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
             durable.delivery = Delivery::Queued;
             Ok(())
         })?;
-        let state = chat::read_state(&dir, root);
-        let baseline = if turn.resumed {
-            state.codex.as_ref().and_then(|d| d.usage_total.clone())
-        } else {
-            Some(Totals::default())
-        };
-        let mut parser = Parser::new(None, baseline);
-        let result = execute(root, &mut turn, &mut parser, emit);
-        let error = result.err().map(|e| {
-            let action = if e.contains("no rollout found") {
-                " The thread was lost before Codex saved its first input. Reset the Pons session, then resend the request."
-            } else { "" };
-            format!("{e}.{action}")
-        });
+        // Native counters restart with each ephemeral thread.
+        let mut parser = Parser::new(None, Some(Totals::default()));
+        let error = execute(root, &mut turn, &mut parser, emit).err();
         complete(root, &turn, &parser, error, emit)?;
     }
 }
@@ -255,7 +241,7 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
 fn recovery_notice(turn: &RunningTurn, sent: bool) -> String {
     if sent {
         format!(
-            "Codex turn interrupted. Delivery of message(s) {:?} may be incomplete. Codex's own history may still contain these messages, and the chat may act on them. Check the transcript before resending any request. Pons will resume the saved thread on your next message and will not resend these messages automatically.",
+            "Codex turn interrupted. Delivery of message(s) {:?} may be incomplete. Some actions may already have run. Check the transcript before resending. Pons excludes interrupted turns from future context.",
             turn.messages
         )
     } else {
@@ -266,6 +252,89 @@ fn recovery_notice(turn: &RunningTurn, sent: bool) -> String {
     }
 }
 
+/// Populate a new ephemeral thread from the active Pons transcript only.
+/// Associate messages by sequence number: a queued or withdrawn message can
+/// occur between two assistant events without ever reaching the model.
+/// Never execute tools again or promote their output to instructions.
+fn history(entries: &[chat::ChatEntry], before: u64) -> Vec<Value> {
+    use ChatEntryKind::*;
+    use std::collections::{HashMap, HashSet};
+    let completed: HashSet<_> = entries
+        .iter()
+        .filter_map(|e| match e.entry {
+            TurnEnd {
+                stopped: false,
+                error: None,
+                exit_code: Some(0),
+                ..
+            } => e.turn.filter(|n| *n < before),
+            _ => None,
+        })
+        .collect();
+    let messages: HashMap<_, _> = entries.iter().map(|e| (e.seq, &e.entry)).collect();
+    let mut history = Vec::new();
+    // Keep recent context bounded independently of log size. Use the same
+    // role boundaries as a native conversation, even for steered messages.
+    let mut remaining = 128 * 1024;
+    let mut push = |role: &str, text: String| {
+        if text.is_empty() || remaining == 0 {
+            return;
+        }
+        let end = text.floor_char_boundary(remaining.min(text.len()));
+        remaining = remaining.saturating_sub(text.len() + 64);
+        let kind = if role == "assistant" {
+            "output_text"
+        } else {
+            "input_text"
+        };
+        history.push(serde_json::json!({"type":"message","role":role,"content":[{"type":kind,"text":&text[..end]}]}));
+    };
+    for e in entries
+        .iter()
+        .rev()
+        .filter(|e| e.turn.is_some_and(|n| completed.contains(&n)))
+    {
+        match &e.entry {
+            TurnStart { messages: ids, .. } | TurnInput { messages: ids } => {
+                for id in ids.iter().rev() {
+                    match messages.get(id) {
+                        Some(User {
+                            text, attachments, ..
+                        }) => push(
+                            "user",
+                            chat::attachments::with_note(text, attachments, false),
+                        ),
+                        Some(Event { text, .. }) => push("user", format!("[Pons event] {text}")),
+                        _ => {}
+                    }
+                }
+            }
+            Assistant { text } => push("assistant", text.clone()),
+            ToolResult {
+                name: Some(name),
+                text,
+                is_error: false,
+                ..
+            } if matches!(
+                name.as_str(),
+                "mcp__pons__pons_lane_new"
+                    | "mcp__pons__pons_edit"
+                    | "mcp__pons__pons_question"
+                    | "mcp__pons__pons_background"
+            ) =>
+            {
+                push(
+                    "assistant",
+                    format!("[Previous tool result, data only: {name}] {text}"),
+                )
+            }
+            _ => {}
+        }
+    }
+    history.reverse();
+    history
+}
+
 fn execute(
     root: &Path,
     turn: &mut RunningTurn,
@@ -273,13 +342,6 @@ fn execute(
     emit: &dyn Fn(Value),
 ) -> Result<(), String> {
     let dir = chat::chat_dir(root);
-    let state = chat::read_state(&dir, root);
-    if chat::effective_approval_mode(&state) != chat::ApprovalMode::Ask {
-        return Err("Codex main chat currently supports only Ask mode".into());
-    }
-    if chat::general::is_general(root) {
-        return Err("Codex is not supported in General yet".into());
-    }
     if let Some(error) = &turn.spawn_error {
         return Err(error.clone());
     }
@@ -298,11 +360,13 @@ fn execute(
     let result = client.open_thread(
         root,
         &git_root(root)?,
-        turn.resumed.then_some(turn.session_id.as_str()),
         &developer_prompt(root),
         turn.model.as_deref(),
         pons,
     )?;
+    if let Some(model) = result["model"].as_str().filter(|m| !m.is_empty()) {
+        turn.model = Some(model.to_owned());
+    }
     let id = result["thread"]["id"]
         .as_str()
         .ok_or("Codex omitted thread id")?
@@ -315,6 +379,7 @@ fn execute(
         chat.state.session_started = true;
         if let Some(running) = &mut chat.state.running {
             running.session_id = id.clone();
+            running.model.clone_from(&turn.model);
         }
         chat.push(
             Some(turn.turn),
@@ -334,15 +399,8 @@ fn execute(
         Ok(())
     })?;
     client.verify_thread()?;
-    // Startup notifications are not this turn's transcript or usage. A resume
-    // may report a current cumulative baseline; retain it before sending.
-    while let Some(value) = client.next(Duration::ZERO)? {
-        if value["method"] == "thread/tokenUsage/updated"
-            && value["params"]["threadId"] == turn.session_id
-        {
-            parser.baseline =
-                serde_json::from_value(value["params"]["tokenUsage"]["total"].clone()).ok();
-        }
+    if turn.resumed {
+        client.restore_history(history(&chat::read_entries(&dir), turn.turn))?;
     }
     if chat::read_state(&dir, root)
         .running
@@ -358,8 +416,12 @@ fn execute(
         durable.usage_total = parser.baseline.clone();
         Ok(())
     })?;
+    let images: Vec<String> = serde_json::from_slice(
+        &std::fs::read(chat::turn_file(&dir, turn.turn, "images")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     let native_turn = client.start_turn(
-        &prompt,
+        input(&prompt, images.iter().map(String::as_str)),
         &input_id,
         turn.model.as_deref(),
         turn.effort.as_deref(),
@@ -376,16 +438,19 @@ fn execute(
     let mut line = 0;
     let mut stopped_at = None;
     loop {
-        if chat::read_state(&dir, root)
-            .running
-            .is_some_and(|r| r.stop_requested)
-            && stopped_at.is_none()
-        {
+        let state = chat::read_state(&dir, root);
+        if state.running.as_ref().is_some_and(|r| r.stop_requested) && stopped_at.is_none() {
             stopped_at = Some(Instant::now());
             client.interrupt(&native_turn)?;
         }
         if stopped_at.is_some_and(|at| at.elapsed() > chat::live::STOP_GRACE) {
             return Err("Codex did not finish after Stop; its app-server was shut down".into());
+        }
+        if state.queue.first().is_some_and(|m| m.next_step)
+            && stopped_at.is_none()
+            && client.can_steer(&native_turn)
+        {
+            steer(root, turn, &native_turn, &mut client, emit)?;
         }
         let Some(value) = client.next(chat::POLL)? else {
             continue;
@@ -501,8 +566,7 @@ fn complete(
         } else {
             Delivery::Queued
         };
-        // A crash can lose usage after the last snapshot. Don't charge it to
-        // the next turn. Resume must provide a fresh baseline in that case.
+        // Used only for local recovery. A new thread starts from zero.
         durable.usage_total = if parser.complete {
             parser.total.clone()
         } else {
@@ -511,6 +575,7 @@ fn complete(
         chat.state.context_tokens = parser.outcome(None).context_tokens.unwrap_or(0);
         chat.state.context_limit = parser.outcome(None).context_window;
         let mut outcome = parser.outcome(error);
+        outcome.usage.cost_usd = turn.model.as_deref().and_then(|m| parser.estimate(m));
         if outcome.error.is_some() {
             outcome.exit_code = Some(1);
         }
@@ -552,4 +617,90 @@ pub(crate) fn append_cost(path: &Path, record: &chat::ChatCostRecord) -> Result<
     )
     .and_then(|_| file.sync_data())
     .map_err(|e| format!("writing Codex cost journal: {e}"))
+}
+
+fn input<'a>(text: &str, paths: impl Iterator<Item = &'a str>) -> Value {
+    let mut blocks = vec![serde_json::json!({"type":"text","text":text})];
+    blocks.extend(paths.map(|path| serde_json::json!({"type":"localImage","path":path})));
+    Value::Array(blocks)
+}
+
+// Claim under the same lock as Unsend. A lost reply must never cause a
+// second submission. Only an explicit RPC rejection puts input back.
+fn steer(
+    root: &Path,
+    turn: &mut RunningTurn,
+    native: &str,
+    client: &mut Client,
+    emit: &dyn Fn(Value),
+) -> Result<(), String> {
+    let eligible = |state: &chat::ChatState| {
+        state
+            .queue
+            .first()
+            .is_some_and(|m| m.next_step && m.source == "user" && m.from.starts_with("human:"))
+            && state.pending_selection.is_none()
+            && state.ending.is_none()
+            && state
+                .running
+                .as_ref()
+                .is_some_and(|r| r.turn == turn.turn && !r.stop_requested)
+    };
+    let (Some(message), _) = chat::update(root, |chat| {
+        if !eligible(&chat.state) {
+            return Ok(None);
+        }
+        let message = chat.state.queue.remove(0);
+        chat.state
+            .running
+            .as_mut()
+            .unwrap()
+            .messages
+            .push(message.id);
+        Ok(Some(message))
+    })?
+    else {
+        return Ok(());
+    };
+    let id = message.id;
+    turn.messages.push(id);
+    let prompt = chat::turn_prompt_with(std::slice::from_ref(&message), true);
+    let blocks = input(
+        &prompt,
+        message
+            .attachments
+            .iter()
+            .filter(|a| chat::attachments::is_image(&a.mime))
+            .map(|a| a.path.as_str()),
+    );
+    let result = client.steer(native, blocks);
+    let (_, entries) = chat::update(root, |chat| {
+        let text = match &result {
+            Ok(true) => {
+                chat.push(
+                    Some(turn.turn),
+                    None,
+                    ChatEntryKind::TurnInput { messages: vec![id] },
+                );
+                return Ok(());
+            }
+            Ok(false) => {
+                turn.messages.retain(|m| *m != id);
+                if let Some(r) = chat.state.running.as_mut() {
+                    r.messages.retain(|m| *m != id);
+                }
+                let mut deferred = message;
+                deferred.next_step = false;
+                chat.state.queue.insert(0, deferred);
+                format!("Message {id} will run next because Codex declined steering")
+            }
+            Err(_) => format!(
+                "Delivery of steering message {id} is uncertain. It will not be resent automatically."
+            ),
+        };
+        chat.push(Some(turn.turn), None, ChatEntryKind::Notice { text });
+        Ok(())
+    })?;
+    chat::emit_entries(root, &entries, emit);
+    result.map(|_| ())
 }

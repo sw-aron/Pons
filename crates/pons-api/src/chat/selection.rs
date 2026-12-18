@@ -11,11 +11,12 @@ pub struct Selection {
 }
 impl Selection {
     pub(super) fn apply(self, state: &mut ChatState) {
+        let switching = state.backend != self.backend;
         state.backend = self.backend;
         state.model = self.model;
         state.effort = self.effort;
         state.subscription = self.subscription;
-        if self.backend == ChatBackend::Codex {
+        if self.backend == ChatBackend::Codex && switching {
             state.approval_mode = Some(ApprovalMode::Ask);
         }
     }
@@ -26,7 +27,6 @@ pub(super) fn select(
     root: &Path,
     options: &ChatSendOptions,
     from: &str,
-    loaded: &[attachments::Loaded],
 ) -> Result<(), String> {
     let explicit =
         options.subscription.is_some() || options.model.is_some() || options.effort.is_some();
@@ -47,12 +47,7 @@ pub(super) fn select(
     let subscription = selected.as_deref().unwrap_or(&default_sub);
     let backend = match subscription {
         "claude" => ChatBackend::Claude,
-        "codex" if !general::is_general(root) => ChatBackend::Codex,
-        "codex" => {
-            return Err(
-                "General stays on Claude; Codex is available only for repo main chats".into(),
-            );
-        }
+        "codex" => ChatBackend::Codex,
         _ => {
             return Err(format!(
                 "Unknown orchestrator subscription {subscription:?}"
@@ -103,11 +98,6 @@ pub(super) fn select(
         .or(default_effort.as_ref().filter(|_| defaults_match))
     {
         pons_core::agent_settings::check_chat_effort(subscription, effort)?;
-    }
-    if backend == ChatBackend::Codex && loaded.iter().any(attachments::Loaded::is_image) {
-        return Err(
-            "Codex release 1 does not support images; other attachments are passed as paths".into(),
-        );
     }
     let choice = Selection {
         backend,
@@ -176,12 +166,21 @@ mod tests {
     fn selection_validates_general_models_efforts_and_owner() {
         crate::chat::tests::temp_home();
         let _general = crate::chat::tests::general_lock();
-        // No General state is written on a refusal.
-        assert!(
-            send(&general::dir(), &message(Some("codex"), None, None))
-                .unwrap_err()
-                .contains("General")
-        );
+        let general = general::ensure().unwrap();
+        let prompt = backend::codex::developer_prompt(&general);
+        assert!(prompt.contains("pons_general_send") && !prompt.contains("run_in_background"));
+        let sandbox = tempfile::tempdir().unwrap();
+        update(sandbox.path(), |chat| {
+            select(
+                chat,
+                &general,
+                &message(Some("codex"), None, None),
+                "human:tester",
+            )?;
+            assert_eq!(chat.state.backend, ChatBackend::Codex);
+            Ok(())
+        })
+        .unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         for options in [
@@ -207,11 +206,11 @@ mod tests {
         }];
         assert!(send(root, &with_file).is_ok());
         with_file.attachments[0].name = Some("photo.png".into());
-        assert!(send(root, &with_file).unwrap_err().contains("images"));
+        assert!(send(root, &with_file).is_ok());
         assert_eq!(sent.status.backend, ChatBackend::Codex);
         assert_eq!(sent.status.approval_mode, ApprovalMode::Ask);
-        assert!(set_approval_mode(root, Some(ApprovalMode::Auto), Some("human:owner")).is_err());
-        assert!(set_approval_mode(root, Some(ApprovalMode::Full), Some("human:owner")).is_err());
+        assert!(set_approval_mode(root, Some(ApprovalMode::Auto), Some("human:owner")).is_ok());
+        assert!(set_approval_mode(root, Some(ApprovalMode::Full), Some("human:owner")).is_ok());
     }
 
     // Finish a scripted settle turn. No process, CLI, or model is launched.

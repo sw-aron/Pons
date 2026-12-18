@@ -43,7 +43,7 @@ export function CostTab({ repo, go }: { repo: string; go: Go }) {
         <>
           <div className="stat-row">
             <Stat label="Est. API cost" value={c.total.cost_usd === null ? "–" : `$${c.total.cost_usd.toFixed(2)}${c.total.runs_without_cost ? "+" : ""}`}
-              hint={`Claude Code's estimate at API prices, not a charge on a subscription login${c.total.runs_without_cost ? `; ${c.total.runs_without_cost} runs reported tokens only (Codex)` : ""}`} />
+              hint={`Estimated at API prices. Subscription billing may differ.${c.total.runs_without_cost ? ` ${c.total.runs_without_cost} runs reported tokens only.` : ""}`} />
             <Stat label="Tokens" value={tokens(c.total.total_tokens)}
               hint={`${tokens(c.total.input_tokens)} in · ${tokens(c.total.output_tokens)} out · ${tokens(c.total.cache_read_tokens)} cache read`} />
             <Stat label="Runs" value={String(c.total.runs)} hint={c.total.fix_runs ? `${c.total.fix_runs} auto-fix` : undefined} />

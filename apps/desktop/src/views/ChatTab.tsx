@@ -223,7 +223,7 @@ function ChatHeader({ status, label, onReset, connections }: {
   connections?: ReactNode;
 }) {
   const parts: string[] = [];
-  if (status?.backend === "codex") parts.push("Codex · tokens only");
+  if (status?.backend === "codex") parts.push("GPT via Codex");
   if (status?.model) parts.push(status.model);
   if (status?.turns) parts.push(`${status.turns} turn${status.turns === 1 ? "" : "s"}`);
   if (status?.context_tokens && status.context_limit)

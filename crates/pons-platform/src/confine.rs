@@ -618,8 +618,52 @@ fn resolve(path: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
     Ok((real, links))
 }
 
+/// Only the command is inside the sandbox. The fixed outer wrapper owns
+/// the exit record, and never evaluates model text itself.
+pub fn readonly_background(command: &str, exit: &Path) -> Result<Command, String> {
+    if !SUPPORTED {
+        return Err(UNSUPPORTED.into());
+    }
+    let mut child = Command::new("/bin/sh");
+    child
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
+        )
+        .arg("-c")
+        .arg(r#""$0" -p "$1" -- /bin/sh -c "$2"; echo $? > "$3.tmp" && /bin/mv "$3.tmp" "$3""#)
+        .arg(SANDBOX_EXEC)
+        .arg(
+            r#"(version 1)
+            (deny default)
+            (allow process-fork process-exec file-read* sysctl-read mach-lookup)
+            (allow signal (target same-sandbox))
+            (allow file-write-data (literal "/dev/null"))
+            (deny network*)"#,
+        )
+        .arg(command)
+        .arg(exit);
+    Ok(child)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn background_blocks_writes_and_clears_inherited_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exit = tmp.path().join("exit");
+        let result = readonly_background("echo $HOME; echo blocked > should-not-exist", &exit)
+            .unwrap()
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert_eq!(result.stdout, b"\n");
+        assert!(!tmp.path().join("should-not-exist").exists());
+        assert_ne!(std::fs::read_to_string(exit).unwrap().trim(), "0");
+    }
+
     use super::*;
 
     fn profile(sandbox: &Sandbox) -> (String, Vec<PathBuf>) {

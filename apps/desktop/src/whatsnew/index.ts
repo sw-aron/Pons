@@ -22,6 +22,44 @@ export interface WhatsNewEntry {
 
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: "0.2.24",
+    date: "2026-12-17",
+    items: [
+      {
+        title: "Keep Pons chats out of Recents",
+        text: "GPT chats now use temporary Codex threads. Pons keeps the transcript and restores recent context for follow-ups. Built-in Codex lane agents, Ask and test runs also use temporary sessions.",
+      },
+    ],
+  },
+  {
+    version: "0.2.23",
+    date: "2026-12-17",
+    items: [
+      {
+        title: "Direct GPT edits and questions",
+        text: "GPT can create and edit text files in its own lanes or General workspace. Choose an answer on a question card or type your own to continue the turn.",
+      },
+      {
+        title: "Background commands and GPT costs",
+        text: "Follow output and stop GPT’s read-only background commands on Mac. Chat totals now include API price estimates for supported GPT models.",
+      },
+    ],
+  },
+  {
+    version: "0.2.22",
+    date: "2026-12-17",
+    items: [
+      {
+        title: "GPT in General and project chats",
+        text: "Open the model picker and choose GPT. Switch providers in one chat or choose a default in Settings › Agents. Switching starts a fresh session with a briefing. GPT starts in Ask mode and uses lane agents for edits.",
+      },
+      {
+        title: "Steer GPT and share attachments",
+        text: "Send a correction while GPT works. Pons delivers it to the active turn when possible. Paste an image or attach files in General or a project chat.",
+      },
+    ],
+  },
+  {
     version: "0.2.21",
     date: "2026-12-14",
     items: [

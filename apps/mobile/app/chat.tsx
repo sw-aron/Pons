@@ -49,7 +49,7 @@ export default function MainChat() {
   const st = chat.status;
   const options = usePoll(() => client.chatAgentOptions(repo), [repo], 60000);
   const [choice, setChoice] = useState<ChatChoice>({});
-  const provider = choice.subscription ?? st?.backend ?? (general ? "claude" : options.data?.settings?.orchestrator.subscription) ?? "claude";
+  const provider = choice.subscription ?? st?.backend ?? options.data?.settings?.orchestrator.subscription ?? "claude";
   // Running agents, for Queue exit (#129).
   const agents = usePoll(() => (general ? Promise.resolve([]) : client.agents(repo)), [repo], 5000);
   const [modeError, setModeError] = useState<string | null>(null);
@@ -143,7 +143,7 @@ export default function MainChat() {
         error={chat.error ?? modeError}
         canAnswer={canAdmin(me, demo)}
         cantSend={canWrite(me, demo) ? null : "Talking to the chat needs a write token (it starts agents and lands)."}
-        canAttach={provider !== "codex"}
+        canAttach
         chatKey={JSON.stringify([demo ? "demo" : host?.id, "main", repo])}
         onSend={async (text, attachments) => {
           const sent = await client.chatSend(repo, text, attachments, choice);
@@ -220,24 +220,24 @@ export default function MainChat() {
         header={
           st ? (
             <>
-            <ChatModelPicker options={options.data} general={general} owner={owner} provider={provider}
+            <ChatModelPicker options={options.data} owner={owner} provider={provider}
               model={choice.model ?? st.model} effort={choice.effort ?? st.effort}
               onChange={(c) => setChoice((old) => ({ ...old, ...c }))}
               controls={<>
-                {st.approval_mode && (
-                  <Pressable
-                    onPress={owner ? () => void pickMode() : undefined}
-                    disabled={!owner || st.backend === "codex"}
-                    hitSlop={8}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Approval mode: ${approvalModeLabel(st.approval_mode)}`}
-                    style={[s.mode, { borderColor: st.approval_mode === "full" ? t.accBorder : t.border, backgroundColor: st.approval_mode === "full" ? t.accSoft : "transparent" }]}
-                  >
-                    <Text style={{ color: st.approval_mode === "full" ? t.accText : t.text2, fontSize: 12, fontWeight: "500" }}>
-                      {approvalModeLabel(st.approval_mode)}{owner && st.backend !== "codex" ? " ▾" : ""}
-                    </Text>
-                  </Pressable>
-                )}
+              {st.approval_mode && (
+                <Pressable
+                  onPress={owner ? () => void pickMode() : undefined}
+                  disabled={!owner}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Approval mode: ${approvalModeLabel(st.approval_mode)}`}
+                  style={[s.mode, { borderColor: st.approval_mode === "full" ? t.accBorder : t.border, backgroundColor: st.approval_mode === "full" ? t.accSoft : "transparent" }]}
+                >
+                  <Text style={{ color: st.approval_mode === "full" ? t.accText : t.text2, fontSize: 12, fontWeight: "500" }}>
+                    {approvalModeLabel(st.approval_mode)}{owner ? " ▾" : ""}
+                  </Text>
+                </Pressable>
+              )}
                 <Pressable accessibilityRole="button" accessibilityState={{ expanded: details }} hitSlop={6}
                   style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setDetails(!details)}>
                   <Text style={{ color: t.accText, fontWeight: "500", fontSize: 14 }}>{details ? "Less ▴" : "Details ▾"}</Text>
@@ -245,7 +245,7 @@ export default function MainChat() {
               </>} />
             {details && general && (st.watches ?? []).map((w) => (
               <View key={w.id} style={[s.head, { borderBottomColor: t.border }]}>
-                <Text style={{ color: t.text2, fontSize: 12, flex: 1, marginRight: space.sm }}>
+                <Text style={{ color: t.text2, fontSize: 12, flex: 1, marginRight: space.sm }} >
                   Watching: {w.repos.map((r) => r.name).join(", ")} · {w.instructions}
                 </Text>
                 {canWrite(me, demo) && (
@@ -261,9 +261,9 @@ export default function MainChat() {
             )}
             {details && <View style={[s.head, { borderBottomColor: t.border }]}>
               <Text style={{ color: t.text2, fontSize: 12, lineHeight: 18, flex: 1 }}>
-                {st.backend === "codex" ? "Codex · tokens only · " : ""}Session {st.session ?? 1}
+                {st.backend === "codex" ? "GPT via Codex · " : ""}Session {st.session ?? 1}
                 {st.model ? ` · ${st.model}` : ""}
-                {typeof st.session_cost_usd === "number" ? ` · cost ${chatCost(st.session_cost_usd, st.session_cost_unknown_turns, st.backend === "codex")}` : ""}
+                {typeof st.cost_usd === "number" ? ` · chat total ${chatCost(st.cost_usd, st.cost_unknown_turns, st.backend === "codex")}` : ""}
                 {contextPct !== null ? ` · context ${contextPct}%` : ""}
                 {st.agent_started === false ? " · ready" : ""}
               </Text>

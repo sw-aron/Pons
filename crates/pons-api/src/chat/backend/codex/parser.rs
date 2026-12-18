@@ -55,6 +55,7 @@ pub(crate) struct Parser {
     completed: HashSet<String>,
     lanes: Vec<String>,
     usage_incomplete: bool,
+    steps: Vec<RunUsage>,
 }
 
 impl Parser {
@@ -111,6 +112,16 @@ impl Parser {
                     .is_some_and(|(next, previous)| next.difference(previous).is_none())
                 {
                     self.usage_incomplete = true;
+                }
+                // Price each request separately. A long conversation is not
+                // necessarily a long-context request. Ignore repeated totals.
+                if let Some(step) = totals
+                    .as_ref()
+                    .zip(self.total.as_ref().or(self.baseline.as_ref()))
+                    .and_then(|(next, prev)| next.difference(prev))
+                    && step.total_tokens().unwrap_or(0) > 0
+                {
+                    self.steps.push(step);
                 }
                 self.total = totals;
                 self.context = usage["last"]["inputTokens"].as_u64();
@@ -252,6 +263,14 @@ impl Parser {
         event
     }
 
+    pub(super) fn estimate(&self, model: &str) -> Option<f64> {
+        if !self.complete || self.usage_incomplete || self.total.is_none() || self.steps.is_empty()
+        {
+            return None;
+        }
+        self.steps.iter().map(|step| price(model, step)).sum()
+    }
+
     pub(crate) fn outcome(&self, error: Option<String>) -> TurnOutcome {
         let usage = if self.complete && !self.usage_incomplete {
             self.total
@@ -282,4 +301,47 @@ fn clip(text: &str, max: usize) -> String {
         end -= 1;
     }
     text[..end].into()
+}
+
+// Standard API-equivalent USD per million tokens, 30-minute cache writes.
+// https://developers.openai.com/api/docs/models/ (checked 2026-12-17).
+// app-server input includes cache hits and writes, difference() removes both.
+fn price(model: &str, step: &RunUsage) -> Option<f64> {
+    let (input, read, write, output) = match model {
+        "gpt-6-sol" => (2., 0.2, 2.5, 10.),
+        "gpt-6-astra" => (10., 1., 12.5, 50.),
+        "gpt-6-luna" => (0.1, 0.01, 0.125, 0.5),
+        "gpt-6.1-sol" => (2., 0.1, 2.5, 10.),
+        "gpt-6.1-terra" => (1., 0.05, 1.25, 5.),
+        "gpt-5.6-luna" if step.cache_write_tokens == Some(0) => (0.2, 0.02, 0., 1.2),
+        _ => return None,
+    };
+    let i = step.input_tokens?;
+    let r = step.cache_read_tokens?;
+    let w = step.cache_write_tokens?;
+    let long = i.checked_add(r)?.checked_add(w)? > 272_000;
+    let incoming = i as f64 * input + r as f64 * read + w as f64 * write;
+    let outgoing = step.output_tokens? as f64 * output;
+    Some(
+        (if long {
+            incoming * 2. + outgoing * 1.5
+        } else {
+            incoming + outgoing
+        }) / 1_000_000.,
+    )
+}
+
+#[test]
+fn prices_per_request_and_preserves_unknowns() {
+    let mut step = RunUsage {
+        input_tokens: Some(1000),
+        cache_read_tokens: Some(2000),
+        cache_write_tokens: Some(100),
+        output_tokens: Some(50),
+        ..Default::default()
+    };
+    assert_eq!(price("gpt-6-sol", &step), Some(3150. / 1_000_000.));
+    assert_eq!(price("unlisted", &step), None);
+    step.input_tokens = Some(270000);
+    assert_eq!(price("gpt-6-sol", &step), Some(1082050. / 1_000_000.));
 }

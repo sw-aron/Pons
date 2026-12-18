@@ -89,6 +89,18 @@ pub(super) fn prompt_decision(
         return Decision::Deny(why);
     }
     let chat = matches!(requester, Requester::Chat { .. });
+    if matches!(
+        pons,
+        "pons_edit" | "pons_question" | "pons_background" | "pons_background_output"
+    ) {
+        if !chat {
+            return Decision::Deny("Orchestrator tools require a chat".into());
+        }
+        if pons == "pons_background" && !always.contains(&name) {
+            return Decision::Ask;
+        }
+        return Decision::Allow;
+    }
     // The general chat's tools (L112): its own, never a repo chat's or
     // an agent's. It messages a watched repo's chat without asking;
     // any other repo's chat only with the owner's yes.
@@ -254,7 +266,206 @@ pub(super) fn current_waiter() -> Option<(Enforcement, tokio::sync::watch::Recei
     CALL_WAITER.try_with(Clone::clone).ok()
 }
 
+fn edit_at(root: &Path, path: &str, old: Option<&str>, text: &str) -> Result<(), String> {
+    let mut parts = path.split('/').collect::<Vec<_>>();
+    if parts.iter().any(|s| {
+        s.is_empty()
+            || s.contains(['\\', '\0'])
+            || matches!(
+                s.to_ascii_lowercase().as_str(),
+                "." | ".."
+                    | ".git"
+                    | ".jj"
+                    | ".pons"
+                    | ".pons-private"
+                    | ".codex"
+                    | ".claude"
+                    | ".agents"
+            )
+    }) {
+        return Err("Use a relative file path outside protected metadata".into());
+    }
+    let name = parts.pop().ok_or("Missing file name")?;
+    let mut dir = pons_platform::fs::Dir::open(root).map_err(|e| e.to_string())?;
+    for part in parts {
+        dir = if old.is_none() {
+            dir.make_child(part.as_ref())
+        } else {
+            dir.open_child(part.as_ref())
+        }
+        .map_err(|e| e.to_string())?;
+    }
+    dir.edit_text(name.as_ref(), old, text)
+        .map_err(|e| e.to_string())
+}
+
 impl Enforcement {
+    /// The tools below are bound to a live orchestrator session. They take
+    /// neither a caller-supplied repo root nor a caller-supplied actor.
+    fn active(&self) -> Result<(), String> {
+        let state = super::read_state(&super::chat_dir(&self.root), &self.root);
+        require_session(&state, &self.session)?;
+        if state.backend != super::ChatBackend::Codex
+            || !state.running.is_some_and(|r| !r.stop_requested)
+        {
+            return Err("This tool needs an active GPT turn".into());
+        }
+        Ok(())
+    }
+
+    pub async fn question(
+        &self,
+        question: String,
+        options: Vec<String>,
+        multiple: bool,
+    ) -> Result<Value, String> {
+        self.active()?;
+        if question.trim().is_empty()
+            || options.len() > 12
+            || options.iter().any(|s| s.trim().is_empty())
+        {
+            return Err("Supply one question and up to 12 non-empty choices".into());
+        }
+        let choices = options
+            .into_iter()
+            .map(|label| serde_json::json!({"label":label}))
+            .collect::<Vec<_>>();
+        let input = serde_json::json!({"questions":[{"id":"answer","header":"GPT","question":question,"options":choices,"multiSelect":multiple}]});
+        let card = approvals::ask(
+            &approvals::RunContext::Chat {
+                root: self.root.clone(),
+            },
+            ApprovalRequest {
+                category: approvals::QUESTION.into(),
+                tool: "pons_question".into(),
+                summary: question,
+                input,
+                ..Default::default()
+            },
+        )
+        .await?;
+        match (card.status, card.answers) {
+            (ApprovalStatus::Allowed, Some(answers)) => Ok(serde_json::json!({"answers":answers})),
+            _ => Err("The question was not answered. Do not assume an answer.".into()),
+        }
+    }
+
+    async fn work_dir(
+        &self,
+        lane: Option<&str>,
+    ) -> Result<(PathBuf, Option<pons_core::scope::LaneScope>), String> {
+        self.active()?;
+        let Some(name) = lane else {
+            if super::general::is_general(&self.root) {
+                return Ok((self.root.clone(), None));
+            }
+            return Err("Create a lane with pons_lane_new and pass its name".into());
+        };
+        if super::general::is_general(&self.root) {
+            return Err("For project work, use its project chat".into());
+        }
+        let view: pons_engine::LaneView = crate::decode(
+            crate::dispatch(
+                &self.root,
+                crate::Request::Status {
+                    lane: name.to_owned(),
+                },
+            )
+            .await?,
+        )?;
+        let lane = view.lane;
+        let path = PathBuf::from(&lane.path);
+        if lane.status != pons_core::LaneStatus::Open
+            || lane.name != name
+            || path.parent() != Some(super::lanes_dir(&self.root).as_path())
+            || path == self.root
+            || self.root.starts_with(&path)
+        {
+            return Err("Expected an open lane in this project's lanes directory".into());
+        }
+        // A name can be recycled. Require the successful creation receipt for
+        // this change in this chat, never a human or worker's lane.
+        let owned = super::read_entries(&super::chat_dir(&self.root))
+            .iter()
+            .any(|e| {
+                if let super::ChatEntryKind::ToolResult {
+                    name: Some(tool),
+                    is_error: false,
+                    text,
+                    ..
+                } = &e.entry
+                    && tool == "mcp__pons__pons_lane_new"
+                    && let Ok(v) = serde_json::from_str::<Value>(text)
+                {
+                    v["change_id"] == lane.change_id
+                        && v["name"] == lane.name
+                        && v["path"] == lane.path
+                } else {
+                    false
+                }
+            });
+        if !owned {
+            return Err("This session did not create that lane".into());
+        }
+        Ok((path, view.scope))
+    }
+
+    pub async fn edit(
+        &self,
+        lane: Option<&str>,
+        path: &str,
+        old: Option<&str>,
+        text: &str,
+    ) -> Result<Value, String> {
+        let (root, scope) = self.work_dir(lane).await?;
+        if scope.is_some_and(|s| !s.allows(path)) {
+            return Err("Outside lane scope".into());
+        }
+        self.active()?;
+        edit_at(&root, path, old, text)?;
+        Ok(serde_json::json!({"edited":path,"lane":lane}))
+    }
+
+    pub async fn background(
+        &self,
+        lane: Option<&str>,
+        command: &str,
+    ) -> Result<super::shell::ShellCommand, String> {
+        let cwd = match lane {
+            Some(_) => self.work_dir(lane).await?.0,
+            None => self.root.clone(),
+        };
+        self.active()?;
+        let task = super::shell::background(&self.root, &cwd, command, &self.actor)?;
+        // The daemon follows commands for a chat on its next RPC.
+        let _ = crate::dispatch(&self.root, crate::Request::ChatStatus).await;
+        Ok(task)
+    }
+
+    pub fn background_output(
+        &self,
+        id: u64,
+        stop: bool,
+    ) -> Result<super::shell::ShellOutput, String> {
+        self.active()?;
+        let target = super::shell::Target::new(&self.root, None);
+        // A new session can use the same model and actor. Only the
+        // active transcript can authorize access to a command.
+        if !super::read_entries(&target.dir()).iter().any(|e| matches!(
+            &e.entry, super::ChatEntryKind::Shell { id: seq, by, .. } if *seq == id && by == &self.actor
+        )) {
+            return Err("Expected a command from this GPT session".into());
+        }
+        let cmd = super::shell::list(&target.dir())
+            .into_iter()
+            .find(|c| c.id == id && c.by == self.actor)
+            .ok_or("Only GPT's own background commands are accessible")?;
+        if stop && cmd.running {
+            super::shell::stop(&target, id)?;
+        }
+        super::shell::output(&target, id, None)
+    }
+
     pub fn from_env(cwd: &Path, session: String) -> Result<Self, String> {
         if std::env::var_os("PONS_DOOR").is_some() {
             return Err("--enforce cannot be combined with PONS_DOOR".into());
@@ -447,6 +658,32 @@ impl Enforcement {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn direct_edits_require_unique_text_and_stay_inside_the_root() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        edit_at(&root, "src/a", None, "two two").unwrap();
+        assert!(edit_at(&root, "src/a", None, "overwrite").is_err());
+        assert!(edit_at(&root, "src/a", Some("two"), "one").is_err());
+        edit_at(&root, "src/a", Some("two two"), "one").unwrap();
+        symlink(root.join("src"), root.join("link")).unwrap();
+        symlink(root.join("src/a"), root.join("alias")).unwrap();
+        for path in [
+            "link/a",
+            "alias",
+            "../a",
+            "/a",
+            ".Git/config",
+            "src/.pons/info",
+        ] {
+            assert!(edit_at(&root, path, Some("one"), "bad").is_err());
+            assert!(edit_at(&root, path, None, "bad").is_err());
+        }
+        assert_eq!(std::fs::read_to_string(root.join("src/a")).unwrap(), "one");
+    }
+
     use super::*;
     use serde_json::json;
 

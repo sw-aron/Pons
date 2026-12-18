@@ -217,6 +217,7 @@ fn usage_differences_and_reset_are_not_lifetime_costs() {
 fn fake_app_server_contract() {
     for case in [
         "normal",
+        "persistent",
         "notify_start",
         "hooks_start",
         "notify_resume",
@@ -238,6 +239,9 @@ fn fake_app_server_contract() {
         "question_expired",
         "question_resolved",
         "queue",
+        "steer",
+        "stale",
+        "lost_steer",
         "requests",
         "extra_start",
         "extra_resume",
@@ -455,7 +459,30 @@ fn fake_driver() {
             && !queued.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             if case == "queue" {
-                send();
+                chat::send(
+                    root,
+                    &chat::ChatSendOptions {
+                        text: "event".into(),
+                        event: Some("checks".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            if matches!(case.as_str(), "steer" | "stale" | "lost_steer") {
+                chat::send(
+                    root,
+                    &chat::ChatSendOptions {
+                        text: "Change direction".into(),
+                        attachments: vec![chat::AttachmentInput {
+                            name: Some("blue.png".into()),
+                            data: Some(chat::attachments::base64_encode(b"test")),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
             }
             if case == "stop" {
                 chat::stop(root, false, false).unwrap();
@@ -520,7 +547,39 @@ fn fake_driver() {
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
+    assert!(!calls.iter().any(|c| c["method"] == "thread/resume"));
+    if case == "normal" {
+        let injected = calls
+            .iter()
+            .find(|c| c["method"] == "thread/inject_items")
+            .unwrap();
+        let items = &injected["params"]["items"];
+        assert_eq!(items[0]["content"][0]["text"], "Please orchestrate");
+        assert_eq!(items[0]["role"], "user");
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["role"] == "assistant" && i["content"][0]["text"] == "Done.")
+        );
+    }
     let starts = calls.iter().filter(|c| c["method"] == "turn/start").count();
+    if matches!(case.as_str(), "steer" | "stale" | "lost_steer") {
+        assert_eq!(starts, if case == "stale" { 2 } else { 1 });
+        assert_eq!(
+            calls.iter().filter(|c| c["method"] == "turn/steer").count(),
+            1
+        );
+        assert!(state.queue.is_empty());
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| matches!(e.entry, ChatEntryKind::TurnInput { .. }))
+                .count(),
+            usize::from(case == "steer")
+        );
+    }
     let pid_file = format!("{}.pids", std::env::var("PONS_CODEX_RECORD").unwrap());
     for pid in std::fs::read_to_string(pid_file)
         .unwrap_or_default()
@@ -549,6 +608,7 @@ fn fake_driver() {
         | "extra_status"
         | "api_key"
         | "active"
+        | "persistent"
         | "unsafe"
         | "version"
         | "notify_start"
@@ -580,13 +640,17 @@ fn fake_driver() {
             assert!(ended[0].0.is_none());
             assert!(ended[1].0.as_ref().unwrap().contains("isolation"));
         }
+        "lost_steer" => {
+            assert!(ended[0].0.as_ref().unwrap().contains("interrupted"));
+            assert!(entries.iter().any(|e|matches!(&e.entry,ChatEntryKind::Notice{text} if text.contains("steering message"))));
+        }
         "crash" | "runner_recovery" => {
             let notice = ended[0].0.as_ref().unwrap();
             assert!(notice.contains("interrupted"));
-            assert!(notice.contains("Codex's own history"));
-            assert!(notice.contains("chat may act on them"));
+            assert!(notice.contains("excludes interrupted turns"));
+
             assert!(ended[1].0.is_none(), "{:?}", ended[1].0);
-            assert!(calls.iter().any(|c| c["method"] == "thread/resume"));
+            assert!(!calls.iter().any(|c| c["method"] == "thread/inject_items"));
         }
         "stop" => {
             assert!(*ended[0].2);
@@ -624,7 +688,7 @@ fn fake_driver() {
                         ))
                         .count(),
                     2,
-                    "Pons tools must work on both start and cold resume"
+                    "Pons tools must work on successive ephemeral threads"
                 );
             }
         }
@@ -862,4 +926,27 @@ fn launch_map_round_trips_without_dotted_keys_or_shell_interpretation() {
         .find(|(k, _)| *k == isolation::REMOTE_CONTROL_DISABLED_ENV)
         .and_then(|(_, v)| v);
     assert_eq!(remote_control, Some(std::ffi::OsStr::new("1")));
+}
+
+#[test]
+fn restores_only_delivered_messages_from_successful_turns() {
+    let entries: Vec<chat::ChatEntry> = serde_json::from_value(json!([
+        {"seq":1,"ts":1,"kind":"user","text":"first","from":"human:a"},
+        {"seq":2,"ts":2,"kind":"turn_start","turn":1,"messages":[1],"session_id":"old","resumed":false},
+        {"seq":3,"ts":3,"kind":"user","text":"withdrawn","from":"human:a"},
+        {"seq":4,"ts":4,"kind":"user","text":"correction","from":"human:a"},
+        {"seq":5,"ts":5,"kind":"turn_input","turn":1,"messages":[4]},
+        {"seq":6,"ts":6,"kind":"assistant","turn":1,"text":"done"},
+        {"seq":7,"ts":7,"kind":"turn_end","turn":1,"stopped":false,"exit_code":0,"duration_ms":5,"usage":{}},
+        {"seq":8,"ts":8,"kind":"assistant","turn":2,"text":"partial"},
+        {"seq":9,"ts":9,"kind":"turn_end","turn":2,"stopped":true,"exit_code":0,"duration_ms":5,"usage":{}},
+        {"seq":10,"ts":10,"kind":"user","text":"queued","from":"human:a"}
+    ])).unwrap();
+    let restored = history(&entries, 3);
+    let texts: Vec<_> = restored
+        .iter()
+        .map(|v| v["content"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["first", "correction", "done"]);
+    assert!(history(&entries, 1).is_empty());
 }

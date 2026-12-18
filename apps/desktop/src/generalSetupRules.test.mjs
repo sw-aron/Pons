@@ -7,10 +7,10 @@ const ready = cli(true, true), out = cli(true, false), gone = cli(false);
 const agents = (o = {}) => ({ os: 'macos', agents_run: true, used: false, home: '/', claude: ready, codex: gone, ...o });
 const view = (a, o = {}) => setupView({ agents: a, tailscale: 'ready', skipped: false, done: false, open: false, ...o });
 
-test('a new computer gets the page until Claude Code is ready', () => {
+test('a new computer gets the page until a chat provider is ready', () => {
   assert.equal(view(agents({ claude: gone })), 'setup');
   assert.equal(view(agents({ claude: out })), 'setup');
-  assert.equal(view(agents({ claude: gone, codex: ready })), 'setup');
+  assert.equal(view(agents({ claude: gone, codex: ready })), 'chat');
   assert.equal(view(agents()), 'chat');
   assert.equal(view(agents({ codex: out })), 'chat');
 });

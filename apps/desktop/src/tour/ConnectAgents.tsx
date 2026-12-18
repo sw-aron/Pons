@@ -133,7 +133,7 @@ function HeadlessTab() {
       <div className="section-title">Start an agent in its own lane</div>
       <Copyable text={`pons agent start fix-login -t "Fix the login redirect loop"\npons agent start docs --agent codex --issue 42\npons agent list\npons agent log fix-login`} />
       <div className="section-title">Headless Claude Code or Codex with the Pons tools</div>
-      <Copyable text={`claude -p "Open a Pons lane, fix the flaky test, and land it" --allowedTools "mcp__pons"\ncodex exec "Open a Pons lane, fix the flaky test, and land it"`} />
+      <Copyable text={`claude -p "Open a Pons lane, fix the flaky test, and land it" --allowedTools "mcp__pons"\ncodex exec --ephemeral "Open a Pons lane, fix the flaky test, and land it"`} />
       <div className="section-title">Test and land without the app</div>
       <Copyable text={`pons test fix-login\npons land fix-login --test\npons queue run`} />
       <div className="section-title">Reach ponsd from your phone or another machine</div>

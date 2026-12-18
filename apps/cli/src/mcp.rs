@@ -30,6 +30,34 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DirectEdit {
+    /// Lane created in this session. Omit only for the General workspace.
+    lane: Option<String>,
+    /// Relative UTF-8 file path.
+    path: String,
+    /// Replace this unique exact text. Omit to create a new file.
+    old: Option<String>,
+    /// New text. May be empty to remove a matching section.
+    text: String,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct QuestionCard {
+    question: String,
+    options: Option<Vec<String>>,
+    multiple: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BackgroundCommand {
+    command: String,
+    lane: Option<String>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BackgroundControl {
+    id: u64,
+    stop: Option<bool>,
+}
+
 #[derive(Clone)]
 pub struct PonsMcp {
     default_repo: PathBuf,
@@ -172,7 +200,7 @@ pub struct DaemonInstallArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatSendArgs {
     /// Owner-only provider choice: claude or codex; settles the old session.
-    /// Codex release 1: Ask only, no native writes or network, no steering, no images or native question cards. Questions use chat or Pons decisions. General stays on Claude.
+    /// General and project chats support images, files and live steering.
     pub subscription: Option<String>,
     /// The message for the repo's main chat.
     pub message: String,
@@ -1920,6 +1948,74 @@ impl PonsMcp {
             // Errors a model can act on (conflicts, bad names) are tool errors, not protocol errors.
             Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         }
+    }
+
+    fn orchestrator(&self) -> Result<&pons_api::chat::tool_policy::Enforcement, McpError> {
+        self.enforcement
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .ok_or_else(|| {
+                McpError::invalid_params("Available only to Pons GPT orchestrators", None)
+            })
+    }
+
+    #[tool(
+        description = "GPT orchestrator: directly create or edit a text file in a lane you created this session, or in General's own workspace. No worker required. For edits, old must match once."
+    )]
+    async fn pons_edit(
+        &self,
+        Parameters(a): Parameters<DirectEdit>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            self.orchestrator()?
+                .edit(a.lane.as_deref(), &a.path, a.old.as_deref(), &a.text)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "GPT orchestrator: ask the person a blocking question on a Pons card. Supply choices or leave options empty for free text. Do not request secrets."
+    )]
+    async fn pons_question(
+        &self,
+        Parameters(a): Parameters<QuestionCard>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            self.orchestrator()?
+                .question(
+                    a.question,
+                    a.options.unwrap_or_default(),
+                    a.multiple.unwrap_or(false),
+                )
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "GPT orchestrator: start a read-only, offline background shell command on macOS. Returns its id immediately. Output streams in chat. Use pons_background_output to inspect or stop it."
+    )]
+    async fn pons_background(
+        &self,
+        Parameters(a): Parameters<BackgroundCommand>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            self.orchestrator()?
+                .background(a.lane.as_deref(), &a.command)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "GPT orchestrator: read output and status of your own background command by id, or stop it with stop=true."
+    )]
+    async fn pons_background_output(
+        &self,
+        Parameters(a): Parameters<BackgroundControl>,
+    ) -> Result<CallToolResult, McpError> {
+        Self::reply(
+            self.orchestrator()?
+                .background_output(a.id, a.stop.unwrap_or(false)),
+        )
     }
 
     #[tool(
@@ -6143,6 +6239,16 @@ impl ServerHandler for PonsMcp {
             .protocol_version()
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
         let mut tools = self.tool_router.list_all();
+        // Only a bound GPT chat can use these tools. Keep the ordinary
+        // MCP catalog unchanged for humans, Claude and worker agents.
+        if !matches!(&self.enforcement, Some(Ok(_))) {
+            tools.retain(|t| {
+                !matches!(
+                    t.name.as_ref(),
+                    "pons_edit" | "pons_question" | "pons_background" | "pons_background_output"
+                )
+            });
+        }
         tools.extend(self.connection_tools().await);
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),

@@ -91,7 +91,7 @@ impl ChatBackend {
     pub fn capabilities(self) -> Capabilities {
         match self {
             Self::Codex => Capabilities {
-                live_input: false,
+                live_input: !cfg!(windows),
                 background_stop: false,
                 active_turn_settings: false,
             },
@@ -129,13 +129,15 @@ impl ChatBackend {
     pub(crate) fn prepare_input(self, id: &str, text: &str, images: &[ChatAttachment]) -> Input {
         match self {
             Self::Claude => Input::Claude(claude::live::user_line(id, text, images)),
-            Self::Codex => unreachable!("Codex uses queued text input in its drain runner"),
+            Self::Codex => unreachable!("Codex prepares multimodal input in its drain runner"),
         }
     }
 
     pub(crate) fn steer(self, dir: &Path, process: u64, input: &Input) -> Result<(), WriteError> {
         match (self, input) {
-            (Self::Codex, _) => Err(WriteError::Failed("Codex does not support steering".into())),
+            (Self::Codex, _) => Err(WriteError::Failed(
+                "Codex steering is handled by its drain runner".into(),
+            )),
             (Self::Claude, Input::Claude(line)) => claude::live::write_line(
                 dir,
                 process,

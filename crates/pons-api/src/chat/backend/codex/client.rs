@@ -24,10 +24,11 @@ enum Method {
     ConfigRead,
     ConfigRequirementsRead,
     ThreadStart,
-    ThreadResume,
+    ThreadInjectItems,
     ThreadRead,
     McpStatus,
     TurnStart,
+    TurnSteer,
     TurnInterrupt,
 }
 impl Method {
@@ -38,10 +39,11 @@ impl Method {
             Self::ConfigRead => "config/read",
             Self::ConfigRequirementsRead => "configRequirements/read",
             Self::ThreadStart => "thread/start",
-            Self::ThreadResume => "thread/resume",
+            Self::ThreadInjectItems => "thread/inject_items",
             Self::ThreadRead => "thread/read",
             Self::McpStatus => "mcpServerStatus/list",
             Self::TurnStart => "turn/start",
+            Self::TurnSteer => "turn/steer",
             Self::TurnInterrupt => "turn/interrupt",
         }
     }
@@ -90,7 +92,7 @@ impl Client {
         }
         let mut isolation = isolation::baseline(root, &super::git_root(root)?)?;
         // config/read is process-scoped in 0.159.2. Pin the enforced server
-        // before bootstrap as well as on thread/start and thread/resume so
+        // before bootstrap as well as on thread/start so
         // its timeout (and identity) can actually be verified on each open.
         isolation["mcp_servers"] = json!({"pons":pons});
         let mut command = Command::new("codex");
@@ -373,6 +375,17 @@ impl Client {
     }
 
     fn call(&mut self, method: Method, params: Value) -> Result<Value, String> {
+        self.request(method, params)?.map_err(|error| {
+            format!(
+                "Codex {} failed: {}",
+                method.name(),
+                error["message"].as_str().unwrap_or("protocol error")
+            )
+        })
+    }
+
+    // Keep a server rejection distinct from an unknown transport outcome.
+    fn request(&mut self, method: Method, params: Value) -> Result<Result<Value, Value>, String> {
         self.next_id += 1;
         let id = self.next_id;
         self.write(json!({"id":id, "method":method.name(), "params":params}))?;
@@ -387,15 +400,12 @@ impl Client {
             };
             if value["id"] == id && value.get("method").is_none() {
                 if let Some(error) = value.get("error") {
-                    return Err(format!(
-                        "Codex {} failed: {}",
-                        method.name(),
-                        error["message"].as_str().unwrap_or("protocol error")
-                    ));
+                    return Ok(Err(error.clone()));
                 }
                 return value
                     .get("result")
                     .cloned()
+                    .map(Ok)
                     .ok_or_else(|| "Codex response omitted result".into());
             }
             if value.get("method").is_some() {
@@ -408,7 +418,6 @@ impl Client {
         &mut self,
         root: &Path,
         git_root: &Path,
-        id: Option<&str>,
         prompt: &str,
         model: Option<&str>,
         pons: Value,
@@ -416,20 +425,17 @@ impl Client {
         let inventory = self.call(Method::ConfigRead, json!({"cwd":root,"includeLayers":true}))?;
         self.verify_config(&inventory)?;
         let config = isolation_config(&inventory, root, git_root, pons)?;
-        let mut params = json!({"cwd":root,"model":model,"modelProvider":"openai","sandbox":"read-only","approvalPolicy":"never","developerInstructions":prompt,"config":config});
-        let method = if let Some(id) = id {
-            params["threadId"] = id.into();
-            Method::ThreadResume
-        } else {
-            params["ephemeral"] = false.into();
-            Method::ThreadStart
-        };
-        let result = self.call(method, params)?;
+        // This must be part of the initial request. Archiving afterwards
+        // would still expose a title in Recents and leak it on a crash.
+        let params = json!({"ephemeral":true,"cwd":root,"model":model,"modelProvider":"openai","sandbox":"read-only","approvalPolicy":"never","developerInstructions":prompt,"config":config});
+        let result = self.call(Method::ThreadStart, params)?;
         let thread = result["thread"]["id"]
             .as_str()
             .ok_or("Codex omitted thread id")?;
-        if id.is_some_and(|id| id != thread) {
-            return Err("Codex resumed a different thread".into());
+        if result["thread"]["ephemeral"] != true || !result["thread"]["path"].is_null() {
+            return Err(
+                "Codex isolation failed: expected an ephemeral thread without a saved path".into(),
+            );
         }
         self.thread = Some(thread.into());
         // Validate the effective policy too: managed layers can beat overrides.
@@ -527,9 +533,22 @@ impl Client {
         Ok(())
     }
 
+    pub(super) fn restore_history(&mut self, items: Vec<Value>) -> Result<(), String> {
+        if !self.idle {
+            return Err("Codex history requires a verified idle thread".into());
+        }
+        if !items.is_empty() {
+            self.call(
+                Method::ThreadInjectItems,
+                json!({"threadId":self.thread, "items":items}),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn start_turn(
         &mut self,
-        text: &str,
+        input: Value,
         input_id: &str,
         model: Option<&str>,
         effort: Option<&str>,
@@ -543,7 +562,7 @@ impl Client {
             Method::TurnStart,
             json!({
                 "threadId":self.thread,"clientUserMessageId":input_id,
-                "input":[{"type":"text","text":text}],
+                "input":input,
                 "model":model,"effort":effort,"approvalPolicy":"never",
                 "sandboxPolicy":{"type":"readOnly","networkAccess":false}
             }),
@@ -552,6 +571,22 @@ impl Client {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| "Codex omitted turn id; delivery is uncertain".into())
+    }
+
+    pub(super) fn can_steer(&self, turn: &str) -> bool {
+        self.active_turn.as_deref() == Some(turn) && self.pending.is_empty()
+    }
+
+    pub(super) fn steer(&mut self, turn: &str, input: Value) -> Result<bool, String> {
+        match self.request(
+            Method::TurnSteer,
+            json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}),
+        )? {
+            Ok(result) if result["turnId"] == turn => Ok(true),
+            Ok(_) => Err("Codex returned a different steering turn id".into()),
+            Err(error) if error["code"] == -32602 => Ok(false),
+            Err(_) => Err("Codex could not confirm steering delivery".into()),
+        }
     }
 
     pub(super) fn interrupt(&mut self, turn: &str) -> Result<(), String> {

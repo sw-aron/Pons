@@ -276,8 +276,7 @@ enum Command {
         model: Option<String>,
     },
     /// What the agents Pons started used: tokens, time and the estimated
-    /// API-equivalent cost (Claude Code's estimate at API prices; not a
-    /// charge when it's logged in with a subscription), per lane and per
+    /// API-equivalent cost, per lane and per
     /// agent and model.
     Cost {
         /// Only this lane.
@@ -1795,10 +1794,8 @@ enum ChatCommand {
         /// Provider model for this and later turns (e.g. `sonnet`, `gpt-6-sol`).
         #[arg(long)]
         model: Option<String>,
-        /// Provider: claude (default) or codex (repo chats). Switches settle first.
-        /// Codex release 1: Ask only, no native writes or network, no steering,
-        /// no images or native question cards. Questions use chat or Pons decisions.
-        /// General stays on Claude.
+        /// Claude or Codex for General and project chats. A switch settles
+        /// the old session first. GPT starts in Ask mode.
         #[arg(long)]
         subscription: Option<String>,
         /// Effort for this and later turns: low, medium, high, xhigh or max
@@ -1806,7 +1803,7 @@ enum ChatCommand {
         #[arg(long)]
         effort: Option<String>,
         /// Attach a file (repeatable; at most 10 MB each). Images go to
-        /// Claude as images; other files by path.
+        /// the model as images, other files by path.
         #[arg(long = "attach", value_name = "PATH")]
         attach: Vec<PathBuf>,
         /// Who is sending, `kind:name` (default: you).
@@ -8049,8 +8046,7 @@ fn render_cost(report: &pons_api::CostReport) -> String {
     }
     out.push_str(&format!("\nTotal: {}", report.total.summary()));
     out.push_str(
-        "\n\n~$ is Claude Code's estimate at API prices (total_cost_usd), not a bill: with a Claude subscription \
-login these runs use your plan. Pons strips ANTHROPIC_API_KEY from agent runs unless PONS_ALLOW_API_BILLING=1.",
+        "\n\n~$ estimates usage at API prices. Subscription billing may differ. Pons strips ANTHROPIC_API_KEY from agent runs unless PONS_ALLOW_API_BILLING=1.",
     );
     if report.total.runs_without_cost > 0 {
         out.push_str("\n(+ means some runs reported tokens but no cost, e.g. Codex)");
@@ -8373,7 +8369,7 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                     status.session,
                     status.session_id.as_deref().unwrap_or("not started"),
                     context_line(&status),
-                    status.model.as_deref().unwrap_or(if status.backend == pons_api::chat::ChatBackend::Codex { "Codex · tokens only" } else { "(Claude Code's default)" }),
+                    status.model.as_deref().unwrap_or(if status.backend == pons_api::chat::ChatBackend::Codex { "GPT via Codex" } else { "(Claude Code's default)" }),
                     pons_api::chat::approval_mode_label(status.approval_mode),
                     status.turns,
                     pons_core::runs::human_count(status.total_tokens),

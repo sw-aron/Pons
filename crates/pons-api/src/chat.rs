@@ -1038,7 +1038,11 @@ fn status_of(state: &ChatState) -> ChatStatus {
         context_tokens: state.context_tokens,
         context_limit: context_limit(state),
         context_approximate: state.backend == ChatBackend::Codex,
-        live: state.live.is_some(),
+        live: state.live.is_some()
+            || state
+                .running
+                .as_ref()
+                .is_some_and(|r| r.backend == ChatBackend::Codex && live::enabled(state)),
         background_tasks,
         foreground_tasks,
         host_now: tick.then(now_ms),
@@ -1070,9 +1074,6 @@ pub fn default_approval_mode() -> ApprovalMode {
 }
 
 fn effective_approval_mode(state: &ChatState) -> ApprovalMode {
-    if state.backend == ChatBackend::Codex {
-        return ApprovalMode::Ask;
-    }
     state.approval_mode.unwrap_or_else(default_approval_mode)
 }
 
@@ -1101,10 +1102,6 @@ pub fn set_approval_mode(
         ));
     }
     let (status, _) = update(root, |chat| {
-        if chat.state.backend == ChatBackend::Codex && mode.is_some_and(|m| m != ApprovalMode::Ask)
-        {
-            return Err("Codex main chat supports Ask only in release 1".into());
-        }
         let before = effective_approval_mode(&chat.state);
         chat.state.approval_mode = mode;
         let after = effective_approval_mode(&chat.state);
@@ -1197,7 +1194,7 @@ pub fn send(root: &Path, options: &ChatSendOptions) -> Result<ChatSent, String> 
     // Before anything is queued.
     let grant = general::check_message(root, &from, options)?;
     let ((id, queued), _) = update(root, |chat| {
-        selection::select(chat, root, options, &from, &loaded)?;
+        selection::select(chat, root, options, &from)?;
         let sent = send_in(chat, options, &from, loaded)?;
         Ok(sent)
     })
@@ -1248,11 +1245,23 @@ fn send_in(
     // A person's message sent while a live turn runs waits for the
     // turn's step to end (L103), so it can be unsent until then.
     let next_step = source == "user"
-        && chat
-            .state
-            .running
-            .as_ref()
-            .is_some_and(|r| r.live.is_some());
+        && chat.state.running.as_ref().is_some_and(|r| {
+            r.live.is_some()
+                || (r.backend == ChatBackend::Codex
+                    && live::enabled(&chat.state)
+                    && from.starts_with("human:")
+                    && !r.stop_requested
+                    && chat.state.ending.is_none()
+                    && chat.state.pending_selection.is_none()
+                    && options
+                        .model
+                        .as_ref()
+                        .is_none_or(|m| Some(m) == r.model.as_ref())
+                    && options
+                        .effort
+                        .as_ref()
+                        .is_none_or(|e| Some(e) == r.effort.as_ref()))
+        });
     let context = join_context(chat.state.held_context.take(), shell::context_in(&chat.dir));
     chat.state.queue.push(QueuedMessage {
         id,
@@ -2358,7 +2367,7 @@ fn start_turn(
         let mut prompt = if settling {
             settle_prompt(root, &chat.state.session_lanes)
         } else {
-            turn_prompt(&messages)
+            turn_prompt_with(&messages, chat.state.backend == ChatBackend::Codex)
         };
         let briefed = briefing.is_some() && !resumed && !settling;
         if let (Some(briefing), true) = (&briefing, briefed) {
@@ -2394,6 +2403,19 @@ fn start_turn(
             stop_at: None,
             sandboxed: false,
         };
+        if turn.backend == ChatBackend::Codex {
+            let images: Vec<_> = messages
+                .iter()
+                .flat_map(|m| &m.attachments)
+                .filter(|a| attachments::is_image(&a.mime))
+                .map(|a| &a.path)
+                .collect();
+            pons_platform::private::write(
+                &turn_file(&chat.dir, n, "images"),
+                serde_json::to_string(&images).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        }
         let mode = effective_approval_mode(&chat.state);
         match turn
             .backend
