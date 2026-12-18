@@ -978,7 +978,7 @@ button.attachment-chip:hover { color: var(--text); border-color: var(--text-3, v
 .model-picker-wrap { position: relative; min-width: 0; }
 .model-popover { right: -46px; display: flex; width: 520px; max-width: calc(100vw - 32px); height: 300px; overflow: hidden; font-size: 13px; }
 .model-rail { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 8px 6px; border-right: 1px solid var(--border-strong); background: var(--bg-side); }
-.rail-btn { display: grid; place-items: center; width: 30px; height: 30px; border: 0; border-radius: 8px; background: none; color: var(--text-2); }
+.rail-btn { display: flex; align-items: center; gap: 6px; padding: 0 6px; font-size: 12px; height: 30px; border: 0; border-radius: 8px; background: none; color: var(--text-2); }
 .rail-btn:hover { background: var(--bg-hover); color: var(--text); }
 .rail-btn.active { background: var(--bg-active); color: var(--text); }
 .rail-btn.off { color: var(--text-3); }
@@ -997,6 +997,11 @@ button.attachment-chip:hover { color: var(--text); border-color: var(--text-3, v
 .model-row:hover .star, .model-row .star.on { opacity: 1; }
 .model-row .star.on { color: var(--acc); }
 .model-efforts { flex: none; width: 128px; display: flex; flex-direction: column; gap: 2px; padding: 8px 6px; border-left: 1px solid var(--border-strong); }
+@media (max-width: 500px) {
+  .rail-btn { flex-direction: column; justify-content: center; gap: 3px; height: 46px; font-size: 10px; padding: 0 2px; }
+  .model-efforts { width: 92px; padding: 8px 2px; }
+  .model-row kbd { display: none; }
+}
 .model-col-head { padding: 2px 8px 6px; }
 .effort-row { height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: none; text-align: left; color: var(--text); }
 .effort-row:hover:not(:disabled) { background: var(--bg-hover); }

@@ -33,7 +33,7 @@ const HISTORY = 200;
 const WAIT_MS = 25000;
 /** Between one answer about a chat on another computer and asking for the next: each takes a check of that computer. */
 const REMOTE_GAP_MS = 1000;
-export const COST_NOTE = "An estimate at API prices. With a Claude subscription you aren't billed per turn.";
+export const COST_NOTE = "Estimated at API prices. Your subscription billing may differ.";
 
 type ResultEntry = Extract<ChatEntry, { kind: "tool_result" }>;
 
@@ -108,7 +108,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   const defaults = useMemo(() => {
     const s = agentOptions?.settings;
     if (!s) return { model: null, effort: null };
-    if (kind === "main" && !(isGeneral(repo) && s.orchestrator.subscription !== "claude")) return { model: s.orchestrator.model ?? null, effort: s.orchestrator.effort ?? null };
+    if (kind === "main") return { model: s.orchestrator.model ?? null, effort: s.orchestrator.effort ?? null };
     const claude = s.subscriptions.claude;
     return { model: claude?.default_model ?? null, effort: claude?.default_effort ?? null };
   }, [agentOptions, kind]);
@@ -403,7 +403,7 @@ function Transcript(props: {
       return s;
     };
     for (const e of entries) {
-      if (e.kind === "shell") Object.assign(of(e.id), { command: e.command, cwd: e.cwd });
+      if (e.kind === "shell") Object.assign(of(e.id), { command: e.command, cwd: e.cwd, agent: e.by?.startsWith("agent:") });
       else if (e.kind === "shell_output") {
         const s = of(e.id);
         s.chunks.push(e.text);
@@ -743,7 +743,7 @@ function TurnEnd({ entry: e }: { entry: Extract<ChatEntry, { kind: "turn_end" }>
     <div className="chat-turn-end small-text">
       <span className={e.stopped || e.error || e.exit_code !== 0 ? "" : "faint"}>{how}</span>
       <span className="faint">· {duration(e.duration_ms)}</span>
-      {typeof cost === "number" && <span className="faint" title={COST_NOTE}>· ${cost.toFixed(2)} est.</span>}
+      {typeof cost === "number" && <span className="faint" title={COST_NOTE}>· {cost > 0 && cost < 0.01 ? "<$0.01" : `$${cost.toFixed(2)}`} est.</span>}
       {e.error && <span className="muted ellipsis selectable" title={e.error}>· {e.error}</span>}
     </div>
   );
@@ -751,6 +751,7 @@ function TurnEnd({ entry: e }: { entry: Extract<ChatEntry, { kind: "turn_end" }>
 
 type ShellEnd = Extract<ChatEntry, { kind: "shell_end" }>;
 interface ShellState {
+  agent?: boolean;
   id: number;
   /** Null when its start is outside the loaded history. */
   command: string | null;
@@ -807,7 +808,7 @@ function ShellRow(props: {
   return (
     <div className="chat-shell">
       <div className="chat-shell-head">
-        <span className="chat-shell-label small-text">{running ? "You're running" : "You ran"}</span>
+        <span className="chat-shell-label small-text">{s.agent ? (running ? "GPT is running" : "GPT ran") : (running ? "You're running" : "You ran")}</span>
         <span className="grow" />
         {running ? <span className="faint small-text row"><Spinner /> running</span> : (
           <span className={`small-text ${how === "exit 0" ? "faint" : ""}`}>
@@ -822,10 +823,10 @@ function ShellRow(props: {
         {running && source.runStop && (
           <button type="button" className="btn ghost small" disabled={busy === "stop"} onClick={() => void stop()}>Stop</button>
         )}
-        {!running && s.command && actions.run && (
+        {!running && !s.agent && s.command && actions.run && (
           <button type="button" className="btn ghost small" title={actions.runOn ? `Run it again on ${actions.runOn}` : "Run it again"} onClick={() => actions.run!(s.command!)}>Run again</button>
         )}
-        {s.command && actions.openInTerminal && (
+        {!s.agent && s.command && actions.openInTerminal && (
           <button type="button" className="btn ghost small" title="Open your terminal here and run it there (best for servers)"
             onClick={() => actions.openInTerminal!(s.command!)}>Open in Terminal</button>
         )}

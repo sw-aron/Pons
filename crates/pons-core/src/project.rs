@@ -289,7 +289,14 @@ impl CheckSpec {
                 "--permission-mode",
                 "bypassPermissions",
             ],
-            "codex" => &["codex", "exec", "--sandbox", "workspace-write", "{prompt}"],
+            "codex" => &[
+                "codex",
+                "exec",
+                "--ephemeral",
+                "--sandbox",
+                "workspace-write",
+                "{prompt}",
+            ],
             _ => return None,
         };
         Some(argv.iter().map(|s| (*s).to_owned()).collect())
@@ -388,6 +395,12 @@ mod tests {
         assert_eq!(config.checks[0].kind(), "command");
         assert_eq!(config.checks[1].kind(), "agent");
         assert_eq!(config.checks[1].agent_argv().unwrap()[0], "claude");
+        let mut check = config.checks[1].clone();
+        check.agent = Some("codex".into());
+        assert_eq!(
+            &check.agent_argv().unwrap()[..3],
+            ["codex", "exec", "--ephemeral"]
+        );
         assert_eq!(config.fix, FixPolicy::default());
         let fix = ProjectConfig::parse("[fix]\nagent = \"codex\"\nmax_attempts = 2\n").unwrap();
         assert_eq!(fix.fix.agent.as_deref(), Some("codex"));

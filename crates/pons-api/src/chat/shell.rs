@@ -350,14 +350,41 @@ pub fn run(target: &Target, command: &str, by: Option<&str>) -> Result<ShellComm
         .map(str::to_owned)
         .unwrap_or_else(local_user);
     check_person(&by)?;
+    launch(target, command, by, target.cwd()?, false)
+}
+
+pub(super) fn background(
+    root: &Path,
+    cwd: &Path,
+    command: &str,
+    actor: &str,
+) -> Result<ShellCommand, String> {
+    if command.trim().is_empty() || !actor.starts_with("agent:") {
+        return Err("Expected an agent command".into());
+    }
+    launch(
+        &Target::new(root, None),
+        command,
+        actor.to_owned(),
+        cwd.to_owned(),
+        true,
+    )
+}
+
+fn launch(
+    target: &Target,
+    command: &str,
+    by: String,
+    cwd: PathBuf,
+    restricted: bool,
+) -> Result<ShellCommand, String> {
     if needs_password(command) {
         return Err(NEEDS_PASSWORD.into());
     }
-    let cwd = target.cwd()?;
     let (cmd, _) = target.update(|chat, dir| {
         let id = chat.next_seq();
         std::fs::create_dir_all(shell_dir(dir)).map_err(|e| format!("creating shell dir: {e}"))?;
-        let pid = spawn(dir, id, command, &cwd, &by)?;
+        let pid = spawn(dir, id, command, &cwd, &by, restricted)?;
         let cmd = ShellCommand {
             id,
             command: command.to_owned(),
@@ -431,13 +458,24 @@ fn wrapper(command: &str, exit: &Path) -> Result<Command, String> {
     .command(&super::pons_bin())
 }
 
-fn spawn(dir: &Path, id: u64, command: &str, cwd: &Path, by: &str) -> Result<u32, String> {
+fn spawn(
+    dir: &Path,
+    id: u64,
+    command: &str,
+    cwd: &Path,
+    by: &str,
+    restricted: bool,
+) -> Result<u32, String> {
     let log = pons_platform::private::create(&log_path(dir, id))
         .map_err(|e| format!("creating log: {e}"))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
     let exit = exit_path(dir, id);
     let _ = std::fs::remove_file(&exit);
-    let mut child = wrapper(command, &exit)?;
+    let mut child = if restricted {
+        pons_platform::confine::readonly_background(command, &exit)?
+    } else {
+        wrapper(command, &exit)?
+    };
     child
         .current_dir(cwd)
         // It runs as the person, not as a chat turn or an agent.

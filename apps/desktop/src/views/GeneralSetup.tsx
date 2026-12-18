@@ -45,7 +45,7 @@ export function GeneralSetup({ bar, line }: { bar?: ReactNode; line?: ReactNode 
               <Step title="Claude Code" mark={1} done={claude === "ready"}>
                 {claude === "install" && (
                   <p>
-                    {cliState(a.codex) === "ready" ? "You have Codex, but chats need Claude Code. Install it to continue." : "Runs your chats. Install it to continue."}
+                    Choose Claude Code or Codex to run General.
                   </p>
                 )}
                 {claude === "sign-in" && <p>Installed. Sign in to continue.</p>}
@@ -54,8 +54,8 @@ export function GeneralSetup({ bar, line }: { bar?: ReactNode; line?: ReactNode 
             )}
             {(!setup.done || !a.agents_run) && <TailscaleStep setup={setup} os={a.os} mark={a.agents_run ? 2 : 1} />}
             {a.agents_run && (
-              <Step title="Codex" tag="Optional" mark="" done={cliState(a.codex) === "ready"}>
-                {cliState(a.codex) === "install" && <p>A second agent, for work in lanes.</p>}
+              <Step title="GPT via Codex" tag="Alternative" mark="" done={cliState(a.codex) === "ready"}>
+                {cliState(a.codex) === "install" && <p>Use GPT for General and project chats.</p>}
                 {cliState(a.codex) === "sign-in" && <p>Installed, but signed out.</p>}
                 <CliAction agent="codex" cli={a.codex} setup={a} />
               </Step>
@@ -76,11 +76,10 @@ export function SetupNotice() {
     <div className="banner setup-notice" role="status">
       <div className="setup-main">
         <div>
-          {cliState(a.claude) === "install"
-            ? "Claude Code isn't installed on this computer. Install it to keep chatting."
-            : "Claude Code is signed out. Sign in to keep chatting."}
+          Install or sign in to Claude Code or Codex to continue.
         </div>
         <CliAction agent="claude" cli={a.claude} setup={a} primary />
+        <CliAction agent="codex" cli={a.codex} setup={a} />
       </div>
     </div>
   );
@@ -170,7 +169,7 @@ function TailscaleAction({ kind, os, setup }: { kind: SetupState["tailscale"]; o
   const action = useAction();
   const url = tailscaleDownload(os);
   // The next thing to do, once Claude Code is.
-  const button = `btn small ${cliState(setup.claude) === "ready" ? "primary" : ""}`;
+  const button = `btn small ${cliState(setup.claude) === "ready" || cliState(setup.codex) === "ready" ? "primary" : ""}`;
   const text =
     kind === "missing" ? "Lets this computer see your other machines. Free for personal use."
     : kind === "signed_out" ? "Installed. Sign in with the account your other machines use."

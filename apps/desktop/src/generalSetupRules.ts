@@ -68,7 +68,7 @@ export function setupView(f: SetupFacts): SetupView {
   if (!f.agents) return "chat";
   // Chats can't work there, so there's no chat to turn into.
   if (!f.agents.agents_run) return "setup";
-  const ready = cliState(f.agents.claude) === "ready";
+  const ready = cliState(f.agents.claude) === "ready" || cliState(f.agents.codex) === "ready";
   if (f.agents.used || f.done) return ready ? "chat" : "notice";
   return !ready || tailscaleLeft(f) ? "setup" : "chat";
 }

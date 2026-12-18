@@ -20,7 +20,7 @@ const mocks = {
   '../ui': 'export const confirmDialog = async () => true; export const ErrorBox = "error"; export const Spinner = "spinner";',
   '../waiting': 'export const justMoved = () => false; export const moved = () => {}; export const reloadWaiting = async repo => globalThis.reloaded.push(repo);',
   '../approvals.css': '',
-  '@pons/client': 'export const waitingMessages = () => []; export const askQuestions = () => []; export const emptyPick = () => ({}); export const questionAnswers = () => ({}); export const togglePick = () => {}; export const typeOther = () => {}; export const insertTokens = () => {}; export const removeAttachmentToken = () => {}; export const splitAttachmentTokens = () => []; export const syncAttachmentTokens = () => {}; export const renumberAttachmentTokens = () => {};',
+  '@pons/client': 'export const chatCost = () => null; export const waitingMessages = () => []; export const askQuestions = () => []; export const emptyPick = () => ({}); export const questionAnswers = () => ({}); export const togglePick = () => {}; export const typeOther = () => {}; export const insertTokens = () => {}; export const removeAttachmentToken = () => {}; export const splitAttachmentTokens = () => []; export const syncAttachmentTokens = () => {}; export const renumberAttachmentTokens = () => {};',
   'expo-image-picker': '',
   'react-native': 'export const ActivityIndicator = "spinner", FlatList = "list", Image = "image", KeyboardAvoidingView = "view", Modal = "modal", Platform = {}, Pressable = "button", ScrollView = "scroll", Text = "text", TextInput = "input", View = "view", StyleSheet = { create: x => x, hairlineWidth: 1 };',
   'react-native-safe-area-context': 'export const useSafeAreaInsets = () => ({});',
@@ -37,6 +37,9 @@ const hooks = registerHooks({
     }
     if (context.parentURL === desktop && specifier === '../waitingRules') {
       return { url: new URL('./waitingRules.ts', import.meta.url).href, shortCircuit: true };
+    }
+    if (context.parentURL === mobile && specifier === '../lib/chatActivity') {
+      return { url: new URL('../lib/chatActivity.ts', mobile).href, shortCircuit: true };
     }
     return next(specifier, context);
   },

@@ -29,6 +29,8 @@ pons_assets_apply	prompt	prompt
 pons_assets_drift	allow	allow
 pons_assets_inherit	prompt	prompt
 pons_authority	prompt	prompt
+pons_background	prompt	prompt
+pons_background_output	prompt	prompt
 pons_build_cache	allow	allow
 pons_chat_answer	deny	deny
 pons_chat_approvals	allow	allow
@@ -94,6 +96,7 @@ pons_devices	prompt	prompt
 pons_disk_guard	allow	allow
 pons_disk_guard_clean	prompt	prompt
 pons_disk_guard_set	deny	deny
+pons_edit	prompt	prompt
 pons_exit_cancel	deny	deny
 pons_exit_queue	deny	deny
 pons_exit_status	allow	allow
@@ -155,6 +158,7 @@ pons_preview_stop	allow	allow
 pons_previews	allow	allow
 pons_publish	prompt	prompt
 pons_push	prompt	prompt
+pons_question	prompt	prompt
 pons_queue_add	prompt	prompt
 pons_queue_list	allow	allow
 pons_queue_remove	prompt	prompt

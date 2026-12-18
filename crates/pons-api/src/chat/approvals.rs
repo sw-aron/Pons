@@ -1015,6 +1015,10 @@ pub const PROMPT_TOOLS: &[&str] = &["pons_permission_prompt"];
 /// Every other Pons MCP tool: a run's use of it goes by the approval mode
 /// (a person is asked in Ask). A new tool belongs in one of these lists.
 pub const MODE_TOOLS: &[&str] = &[
+    "pons_background",
+    "pons_background_output",
+    "pons_edit",
+    "pons_question",
     "pons_account_gh_logins",
     "pons_account_list",
     "pons_account_login_poll",
@@ -1446,7 +1450,9 @@ pub fn summarize(tool: &str, input: &Value) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
     let name = tool.strip_prefix("mcp__pons__").unwrap_or(tool);
     let detail = match tool {
-        "Bash" => s("command").map(|c| format!("run `{}`", crate::agents::clip(c, 200))),
+        "Bash" | "mcp__pons__pons_background" => {
+            s("command").map(|c| format!("run `{}`", crate::agents::clip(c, 200)))
+        }
         "WebFetch" => s("url").map(|u| format!("fetch {u}")),
         "WebSearch" => s("query").map(|q| format!("search the web for {q:?}")),
         t if EDIT_TOOLS.contains(&t) => s("file_path")
@@ -2663,6 +2669,8 @@ mod tests {
     /// every mode.
     #[test]
     fn behind_a_door_the_run_gets_no_more_than_its_prompt_would_allow() {
+        // Registering repos also changes General's derived permission paths.
+        let _general = crate::chat::tests::general_lock();
         use pons_core::agent_settings::ApprovalMode::{Ask, Auto, Full};
         let home = crate::chat::tests::temp_home();
         let repo = |name: &str, register: bool| {

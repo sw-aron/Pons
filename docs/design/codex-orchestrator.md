@@ -837,3 +837,51 @@ replacement unrestricted servers. The first release remains Ask-only; the
 generic enforcement path conservatively treats Auto as Ask and preserves
 Full's exceptions for owner questions. General remains out of the first
 Codex release even though its policy is covered by the shared settings table.
+
+## 0.2.22 verification on macOS arm64, 2026-12-17
+
+The implementation now covers General, project chats, steering, images and
+file attachments. The historical release 1 constraints above describe
+0.2.21. The current contract is in SPEC.md under Codex main chats.
+
+Local checks used GPT-6 Sol, Codex CLI 0.159.2 and disposable Pons homes.
+
+- A fresh project answered a single turn. A seeded project created an empty
+  lane through Pons and listed it on a resumed turn.
+- General ran outside Git, identified the color in an attached PNG and read
+  a text attachment through the Pons approval flow.
+- The stdio runner accepted a correction in the active turn. A second test
+  sent an image while the model was answering, recorded one turn_input,
+  and returned the image color before turn_end. Steering can take effect
+  after the current generation step finishes.
+- A scripted Claude session settled and archived, then a real GPT session
+  answered with a fresh briefing. GPT then settled and returned control to the
+  scripted Claude client. Neither switch used a live Claude subscription.
+- A local Codex read-only sandbox denied both a file write and connection
+  to a disposable Unix socket. The scripted transport suite also covers
+  stale turns, lost replies and isolation on cold resume.
+
+Native execution remains read-only without network. Pons policies control
+tool approvals and lane agents. GPT does not have Claude's native question
+tool, background command controls, or price estimates. The mobile client
+was typechecked, without a device run. No release was published.
+
+### Local 0.2.23 acceptance, December 17, 2026
+
+Stable GPT-6 Sol created a lane, waited for a Pons question card, created a
+file from the reply, then replaced the text. A resumed turn launched a timed
+command, read its marker and requested Stop. General wrote its own file and
+observed a second command exit successfully. Both chats recorded nonzero
+API-equivalent estimates with no unknown turns. The seed checkout stayed
+clean. The CLI drove the approvals and reply through a disposable daemon.
+This exercises the Pons operations without enabling Codex experimental APIs.
+See the main chat specification for limits and remaining device checks.
+
+### 0.2.24 supersedes native resume, December 17, 2026
+
+Persistent app-server sessions appeared in Recents with briefing titles.
+Use an explicitly ephemeral thread for each turn, restore bounded history
+from Pons after all isolation checks, and refuse persistence before input.
+The stable 0.159.2 app-server accepted ephemeral start, idle read and
+message injection in an isolated home with no account or model turn.
+The offline contract suite checks the refusal path and successful follow-ups.

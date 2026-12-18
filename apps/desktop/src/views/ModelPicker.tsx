@@ -5,7 +5,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type AgentOptions } from "../api";
-import { CODEX_RELEASE_ONE, chatEfforts } from "../chatProviders";
+import { CODEX_SWITCH, chatModels, chatEfforts, codexPickerHint } from "../chatProviders";
 import { confirmDialog } from "../ui";
 import { useRepoMachine } from "../machines";
 
@@ -25,7 +25,7 @@ export const EFFORT_LABELS: Record<string, string> = {
   max: "Max",
 };
 
-const SUB_LABELS: Record<string, string> = { claude: "Claude", codex: "Codex (Experimental)" };
+const SUB_LABELS: Record<string, string> = { claude: "Claude", codex: "GPT · Codex" };
 
 /** A readable model name: `claude-opus-5-5` → "Opus 5.5", `sonnet` → "Sonnet". */
 export function modelLabel(model: string | null | undefined): string {
@@ -88,14 +88,14 @@ function writeFavorites(list: string[]) {
   try { localStorage.setItem(FAV_KEY, JSON.stringify(list)); } catch { /* not remembered */ }
 }
 
-// Agent options run CLI detection; load them once per app session and computer.
+// Agent options run CLI detection; share initial detection and refresh on picker open.
 const optionsPromises = new Map<string, Promise<AgentOptions>>();
-function loadAgentOptions(machine: string, repo: string): Promise<AgentOptions> {
+function loadAgentOptions(machine: string, repo: string, refresh: boolean): Promise<AgentOptions> {
   const key = `${machine}\0${repo}`;
   let promise = optionsPromises.get(key);
-  if (!promise) {
+  if (!promise || refresh) {
     promise = api.agentOptions(repo).catch((e) => {
-      optionsPromises.delete(key);
+      if (optionsPromises.get(key) === promise) optionsPromises.delete(key);
       throw e;
     });
     optionsPromises.set(key, promise);
@@ -104,16 +104,16 @@ function loadAgentOptions(machine: string, repo: string): Promise<AgentOptions> 
 }
 
 /** The options of the computer `repo` is on. */
-export function useAgentOptions(repo: string): AgentOptions | null {
+export function useAgentOptions(repo: string, refresh = false): AgentOptions | null {
   const [opts, setOpts] = useState<AgentOptions | null>(null);
   const on = useRepoMachine(repo);
   const machine = on?.id ?? "";
   const up = on?.up ?? true;
   useEffect(() => {
     let live = true;
-    if (up) loadAgentOptions(machine, repo).then((o) => { if (live) setOpts(o); }, () => {});
+    if (up) loadAgentOptions(machine, repo, refresh).then((o) => { if (live) setOpts(o); }, () => {});
     return () => { live = false; };
-  }, [machine, up, repo]);
+  }, [machine, up, repo, refresh]);
   return opts;
 }
 
@@ -130,14 +130,15 @@ function subscriptions(opts: AgentOptions | null, current: string | null, codex:
   return names.map((name) => {
     const sub = opts?.settings.subscriptions[name];
     const st = opts?.status.find((s) => s.name === name);
-    const models = [...new Set([...(sub?.models ?? []), ...(st?.detected_models ?? []), ...(sub?.default_model ? [sub.default_model] : [])])];
-    if (name === "claude" && current && subscriptionOf(current) === "claude" && !models.includes(current)) models.unshift(current);
+    const models = chatModels(sub?.models, st?.detected_models, sub?.default_model);
+    if (!sub?.models.length && name === "claude" && current && subscriptionOf(current) === "claude" && !models.includes(current)) models.unshift(current);
     if (name === "claude" && !models.length) models.push("opus", "sonnet", "haiku");
     let disabled: string | null = null;
-    if (name === "codex" && !codex) disabled = "General and lane follow-ups stay on Claude; Codex is available for repo main chats.";
+    if (name === "codex" && !codex) disabled = codexPickerHint(false);
     else if (sub && !sub.enabled) disabled = `${SUB_LABELS[name]} is turned off in Settings › Agents.`;
     else if (codex && sub && !sub.roles.includes("orchestrator")) disabled = "Enable the orchestrator role in Settings › Agents.";
     else if (st && !st.installed) disabled = `${SUB_LABELS[name]} is not installed.`;
+    else if (name === "codex" && st?.signed_in === false) disabled = "Sign in with ChatGPT using codex login, then reopen this picker.";
     return { name, label: SUB_LABELS[name] ?? name, models, disabled };
   });
 }
@@ -154,8 +155,8 @@ export function ModelPicker(props: {
   disabled?: boolean;
 }) {
   const { model, effort, onChange, disabled } = props;
-  const opts = useAgentOptions(props.repo);
   const [open, setOpen] = useState(false);
+  const opts = useAgentOptions(props.repo, open);
   const wrap = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -220,7 +221,7 @@ function PickerPopover(props: {
   const pick = async (m: string, sub: SubInfo) => {
     if (sub.disabled) return;
     const switching = sub.name !== (props.subscription ?? subscriptionOf(model));
-    if (switching && sub.name === "codex" && !(await confirmDialog(CODEX_RELEASE_ONE, "Use Codex (Experimental)"))) return;
+    if (switching && sub.name === "codex" && !(await confirmDialog(CODEX_SWITCH, "Use GPT · Codex"))) return;
     onPick({ model: m, ...(props.codex ? { subscription: sub.name } : {}), ...(switching ? { effort: "" } : {}) });
   };
 
@@ -241,16 +242,17 @@ function PickerPopover(props: {
   };
 
   const efforts = chatEfforts(props.subscription ?? subscriptionOf(model), opts?.efforts);
+  const codexSub = subs.find((s) => s.name === "codex");
   const currentSub = subs.find((s) => s.name === (props.subscription ?? subscriptionOf(model)));
   return (
     <div className="model-popover" role="dialog" aria-label="Model and reasoning" onKeyDown={onKeyDown}>
       <div className="model-rail">
         <button type="button" className={`rail-btn ${rail === "favorites" ? "active" : ""}`} title="Favourites"
-          onClick={() => setRail("favorites")}><StarIcon filled={rail === "favorites"} /></button>
+          onClick={() => setRail("favorites")}><StarIcon filled={rail === "favorites"} />Favourites</button>
         {subs.map((s) => (
           <button key={s.name} type="button" className={`rail-btn ${rail === s.name ? "active" : ""} ${s.disabled ? "off" : ""}`}
             title={s.disabled ? `${s.label}: ${s.disabled}` : s.label} onClick={() => setRail(s.name)}>
-            <ProviderMark sub={s.name} size={15} />
+            <ProviderMark sub={s.name} size={15} />{s.name === "codex" ? "GPT" : s.label}
           </button>
         ))}
       </div>
@@ -258,8 +260,8 @@ function PickerPopover(props: {
         <input ref={search} className="model-search" placeholder="Search models" value={query}
           onChange={(e) => setQuery(e.target.value)} />
         <div className="model-list">
-          {rail === "codex" && <div className="faint small-text model-empty">{props.codex ? CODEX_RELEASE_ONE : "General and lane follow-ups stay on Claude."}</div>}
-          {rows.length === 0 && (
+          {rail === "codex" && <div className="faint small-text model-empty">{codexPickerHint(props.codex, codexSub?.disabled, !!opts && !codexSub?.models.length)}</div>}
+          {rows.length === 0 && !(rail === "codex" && opts && !query) && (
             <div className="faint small-text model-empty">
               {rail === "favorites" && !query ? "Star a model to keep it here." : opts ? "No models match." : "Loading models…"}
             </div>

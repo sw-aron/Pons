@@ -247,6 +247,10 @@ pub struct SentBatch {
 pub(crate) fn enabled(state: &ChatState) -> bool {
     let off = std::env::var("PONS_CHAT_LIVE")
         .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+    // Codex owns its own stdio connection, not Claude's live process.
+    if state.backend == super::ChatBackend::Codex {
+        return state.backend.capabilities().live_input && !off;
+    }
     // Live turns need a FIFO, which Windows doesn't have.
     state.backend.capabilities().live_input && !off && state.live_unsupported.is_none()
 }
@@ -284,6 +288,11 @@ pub(crate) fn discard(dir: &Path, state: &mut ChatState) -> Result<Option<String
 /// turn. A settle turn (`end`) goes alone once nothing else is in flight, and
 /// messages after it wait for it; nothing goes while a stop is pending.
 fn sendable(state: &ChatState) -> Option<Vec<QueuedMessage>> {
+    // follow() can finish a settle turn inside this loop iteration. Recheck
+    // here and under the send lock so Claude never takes a Codex message.
+    if state.backend != super::ChatBackend::Claude {
+        return None;
+    }
     if state.pending_selection.is_some() && state.ending.is_none() {
         return None;
     }
@@ -400,7 +409,11 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
         // Reap processes that are no longer the chat's.
         children.retain(|_, c| c.child.try_wait().ok().flatten().is_none());
         let state = read_state(&dir, root);
-        if (state.pending_selection.is_some() && state.ending.is_none() && state.running.is_none())
+        // A settle turn can transfer the chat to the Codex stdio runner.
+        if state.backend != super::ChatBackend::Claude
+            || (state.pending_selection.is_some()
+                && state.ending.is_none()
+                && state.running.is_none())
             || (!enabled(&state) && state.live.is_none())
         {
             return Ok(());
@@ -1232,6 +1245,16 @@ mod tests {
     /// L103: a person's message sent while a live turn runs is held in Pons
     /// until the stream shows the turn's step ended, can be unsent until
     /// then, and is written to the process after it.
+    #[test]
+    fn settled_codex_batch_stays_with_the_stdio_runner() {
+        let mut state: ChatState = serde_json::from_value(serde_json::json!({
+            "backend":"codex", "repo":"/test","queue":[{"id":42,"text":"first GPT message","from":"human:test","at":1}]
+        })).unwrap();
+        assert!(sendable(&state).is_none());
+        state.backend = super::super::ChatBackend::Claude;
+        assert_eq!(sendable(&state).unwrap()[0].id, 42);
+    }
+
     #[test]
     fn mid_turn_messages_wait_for_the_step_boundary() {
         let root = super::super::tests::temp_home().join("mid-turn-step");

@@ -106,6 +106,21 @@ pub type Keep<'a> = &'a dyn Fn(&OsStr) -> Option<String>;
 pub struct Dir(imp::Dir);
 
 impl Dir {
+    /// Create without clobbering, or replace one exact occurrence in a regular
+    /// text file. Operations stay relative to this held directory.
+    pub fn edit_text(&self, name: &OsStr, old: Option<&str>, new: &str) -> io::Result<()> {
+        plain(name)?;
+        #[cfg(unix)]
+        {
+            self.0.edit_text(name, old, new)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (old, new);
+            Err(invalid("direct edits unavailable on this platform"))
+        }
+    }
+
     /// Open the folder at the absolute `path` from `/`, one folder at a
     /// time, never following a link: a link anywhere on the path fails it.
     pub fn open(path: &Path) -> io::Result<Dir> {
@@ -347,6 +362,81 @@ mod imp {
             self.st.st_uid == unsafe { libc::geteuid() }
         }
 
+        pub fn edit_text(&self, name: &OsStr, old: Option<&str>, new: &str) -> io::Result<()> {
+            use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, renameat, unlinkat};
+            use std::fs::File;
+            use std::io::{Read, Write};
+            use std::os::unix::fs::PermissionsExt;
+            let dir = &self.fd;
+            let mut current = None;
+            let mut bytes = String::new();
+            if let Some(needle) = old {
+                if needle.is_empty() {
+                    return Err(invalid("old text must not be empty"));
+                }
+                let mut file = File::from(openat(
+                    dir,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?);
+                let meta = file.metadata()?;
+                if !meta.is_file()
+                    || meta.nlink() != 1
+                    || meta.len() > 4_194_304
+                    || meta.permissions().readonly()
+                {
+                    return Err(invalid(
+                        "expected a writable regular text file up to 4 MiB with one link",
+                    ));
+                }
+                Read::by_ref(&mut file)
+                    .take(4_194_305)
+                    .read_to_string(&mut bytes)?;
+                if bytes.len() > 4_194_304
+                    || bytes.contains('\0')
+                    || bytes.matches(needle).count() != 1
+                {
+                    return Err(invalid("old text must match exactly once in a text file"));
+                }
+                bytes = bytes.replacen(needle, new, 1);
+                current = Some(meta);
+            } else {
+                bytes.push_str(new);
+            }
+            if bytes.len() > 4_194_304 || bytes.contains('\0') {
+                return Err(invalid("expected text up to 4 MiB"));
+            }
+            let mut nonce = [0; 16];
+            crate::random(&mut nonce).map_err(io::Error::other)?;
+            let temp = format!(".pons-edit-{:032x}", u128::from_be_bytes(nonce));
+            let mut file = File::from(openat(
+                dir,
+                temp.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )?);
+            let result = (|| -> io::Result<()> {
+                file.write_all(bytes.as_bytes())?;
+                if let Some(meta) = current {
+                    file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
+                    let now = stat_at(dir, &c(name)?)?;
+                    if now.st_ino != meta.ino()
+                        || now.st_size as u64 != meta.len()
+                        || now.st_mtime != meta.mtime()
+                    {
+                        return Err(changed("file changed while editing"));
+                    }
+                    renameat(dir, temp.as_str(), dir, name)?;
+                } else {
+                    // linkat fails atomically if the destination now exists.
+                    linkat(dir, temp.as_str(), dir, name, AtFlags::empty())?;
+                }
+                Ok(())
+            })();
+            let _ = unlinkat(dir, temp.as_str(), AtFlags::empty());
+            result
+        }
         pub fn open_child(&self, name: &OsStr) -> io::Result<Dir> {
             let fd = open_dir(Some(&self.fd), &c(name)?)?;
             let st = stat_fd(&fd)?;

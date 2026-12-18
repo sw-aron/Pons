@@ -7,13 +7,16 @@ import * as phoneQuestions from '../../../packages/pons-client/src/questions.ts'
 
 for (const [surface, rules, questions] of [['desktop', desktop, desktopQuestions], ['phone', phone, phoneQuestions]]) {
   test(`${surface}: unknown cost never becomes a zero-dollar estimate`, () => {
+    assert.equal(rules.chatCost(0.001, 0, true), 'est. <$0.01');
     assert.equal(rules.chatCost(0, 2), 'unknown');
     assert.equal(rules.chatCost(0, 0, true), 'unknown');
     assert.equal(rules.chatCost(1.25, 2), 'est. $1.25 + unknown');
     assert.equal(rules.chatCost(1.25, 0), 'est. $1.25');
   });
   test(`${surface}: release limits and provider efforts`, () => {
-    for (const phrase of ['Experimental', 'Ask only', 'no native writes or network', 'no steering', 'no images', 'General stays on Claude']) assert.ok(rules.CODEX_RELEASE_ONE.includes(phrase));
+    for (const phrase of ['General and project chats', 'Ask mode', 'read-only']) assert.ok(rules.CODEX_SWITCH.includes(phrase));
+    assert.deepEqual(rules.chatModels(['gpt-6-sol'], ['gpt-6.1-sol']), ['gpt-6-sol']);
+    assert.deepEqual(rules.chatModels([], ['gpt-6.1-sol']), ['gpt-6.1-sol']);
     assert.ok(!rules.chatEfforts('codex').includes('max'));
     assert.ok(rules.chatEfforts('claude').includes('max'));
   });
@@ -29,3 +32,10 @@ for (const [surface, rules, questions] of [['desktop', desktop, desktopQuestions
     assert.deepEqual(questions.questionAnswers(claude, [{ labels: ['A'], other: '' }]), { 'Choose?': 'A' });
   });
 }
+
+test('desktop GPT picker explains availability and recovery', () => {
+  assert.match(desktop.codexPickerHint(false, null, true), /project’s main chat/);
+  assert.equal(desktop.codexPickerHint(true, 'Enable the orchestrator role', true), 'Enable the orchestrator role');
+  assert.match(desktop.codexPickerHint(true, null, true), /Settings › Agents/);
+  assert.match(desktop.codexPickerHint(true), /GPT via Codex/);
+});

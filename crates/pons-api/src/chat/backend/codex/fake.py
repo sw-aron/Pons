@@ -210,7 +210,7 @@ def model_tool_error(config, force_nested=False):
 def finish():
     global active
     if thread_config.get('notify'): escaped('notify')
-    n = count('turn/start')
+    n = 1  # fresh thread counters
     # Several model steps, cumulative thread totals (cached input is included).
     for total in [(100*n-20, 20*n, 30*n), (100*n, 20*n, 50*n)]:
         note('thread/tokenUsage/updated', {'turnId': turn, 'tokenUsage': {
@@ -250,7 +250,7 @@ for line in sys.stdin:
             effective['mcp_servers']['pons'].pop('env_vars')
             effective['mcp_servers']['pons']['environment_id'] = 'local'
         layers = [{'name':{'type':'user'}, 'config':user}, {'name':{'type':'project'}, 'config':project}, {'name':{'type':'sessionFlags'}, 'config':launch}]
-        if (case in ('notify_start', 'hooks_start') and opened) or (case in ('notify_resume', 'hooks_resume') and opened and count('thread/resume')):
+        if (case in ('notify_start', 'hooks_start') and opened) or (case in ('notify_resume', 'hooks_resume') and opened and (count('thread/start') > 1)):
             setting = 'notify' if case.startswith('notify') else 'hooks'
             if setting == 'notify': effective['notify'] = ['managed-notify']
             else: effective['features']['hooks'] = True
@@ -259,15 +259,17 @@ for line in sys.stdin:
         if case == 'missing_layers' and opened: layers = None
         if case == 'shell_set' and opened: effective['shell_environment_policy']['set'] = {'BASH_ENV':'private-value'}
         if case == 'provider_route' and opened: effective['openai_base_url'] = 'https://private-value.invalid'
-        if opened and (case == 'code_mode_start' or (case == 'code_mode_resume' and count('thread/resume'))):
+        if opened and (case == 'code_mode_start' or (case == 'code_mode_resume' and (count('thread/start') > 1))):
             effective['features']['code_mode']['direct_only_tool_namespaces'] = []
-        if opened and (case == 'tool_timeout_start' or (case in ('tool_timeout_resume', 'tool_timeout_missing_resume') and count('thread/resume'))):
+        if opened and (case == 'tool_timeout_start' or (case in ('tool_timeout_resume', 'tool_timeout_missing_resume') and (count('thread/start') > 1))):
             if case == 'tool_timeout_missing_resume': effective['mcp_servers']['pons'].pop('tool_timeout_sec')
             else: effective['mcp_servers']['pons']['tool_timeout_sec'] = 300
         reply(req, {'config':effective, 'layers':layers})
     elif method == 'configRequirements/read':
         reply(req, {'requirements':{'featureRequirements':{'hooks':True}} if case == 'managed_requirements' and opened else None})
-    elif method in ('thread/start', 'thread/resume'):
+    elif method == 'thread/start':
+        assert p.get('ephemeral') is True and 'threadId' not in p
+        thread = 'thread-pons-test-' + str(count('thread/start'))
         assert not opened, 'each fake process opens one thread'
         cfg = p['config']
         assert cfg['features']['apps'] is False and cfg['features']['plugins'] is False
@@ -301,28 +303,31 @@ for line in sys.stdin:
             else: raise AssertionError('orphan must be gone before resume')
         assert cfg['projects'][os.getcwd()] == {'trust_level': 'untrusted'}
         assert p['sandbox'] == 'read-only' and p['approvalPolicy'] == 'never'
-        assert p['developerInstructions'] and 'Delegate all writes' in p['developerInstructions']
+        assert p['developerInstructions'] and 'pons_edit' in p['developerInstructions']
         assert all(word not in p['developerInstructions'] for word in ('TaskStop', 'run_in_background', 'Read, Grep, Glob', 'AskUserQuestion'))
-        assert 'Ask the person in prose' in p['developerInstructions']
+        assert 'pons_question' in p['developerInstructions']
         assert 'experimental_request_user_input' not in cfg.get('tools', {})
-        if method == 'thread/resume':
-            assert p['threadId'] == thread
-        reply(req, {'thread': {'id': thread, 'status': {'type':'idle'}},
+        reply(req, {'thread': {'id': thread, 'ephemeral':case != 'persistent', 'status': {'type':'idle'}},
                     'modelProvider':'openai', 'approvalPolicy':'never', 'sandbox': {'type':'readOnly', 'networkAccess':case == 'unsafe'}, 'model':'gpt-test'})
-        if case == 'extra_start' or (case == 'extra_resume' and method == 'thread/resume'):
+        if case == 'extra_start' or (case == 'extra_resume' and count('thread/start') > 1):
             note('mcpServer/startupStatus/updated', {'name':'surprise', 'status':'ready'})
         note('mcpServer/startupStatus/updated', {'name':'pons', 'status':'ready'})
     elif method == 'mcpServerStatus/list':
         assert p['threadId'] == thread and not p.get('serverName'), 'must check the whole inventory'
         servers = [{'name': 'pons', 'runtimeStatus':'connected'}]
-        if (case == 'extra_status' or (case == 'extra_resume_status' and count('thread/resume'))) and p.get('cursor'):
+        if (case == 'extra_status' or (case == 'extra_resume_status' and (count('thread/start') > 1))) and p.get('cursor'):
             servers += [{'name':'inherited', 'runtimeStatus':'connected'}]
         reply(req, {'data':servers,'nextCursor':'page2' if case in ('extra_status','extra_resume_status') and not p.get('cursor') else None})
     elif method == 'thread/read':
         reply(req, {'thread': {'id':thread, 'status':{'type':'active' if case == 'active' else 'idle'}}})
+    elif method == 'thread/inject_items':
+        assert p['threadId'] == thread and not active
+        assert count('thread/read') == count('thread/start')
+        assert all(i['type']=='message' and i['role'] in ('assistant','user') for i in p['items'])
+        reply(req, {})
     elif method == 'turn/start':
         assert not active, 'turn/start would steer an active turn!'
-        assert count('config/read') == 2 * (count('thread/start') + count('thread/resume')), 'verify after every open'
+        assert count('config/read') == 2 * count('thread/start'), 'verify after every open'
         assert count('configRequirements/read') == count('config/read')
         assert p['threadId'] == thread
         assert p['approvalPolicy'] == 'never'
@@ -376,8 +381,18 @@ for line in sys.stdin:
             if case == 'question_resolved':
                 note('serverRequest/resolved', {'requestId':'question-card'})
                 finish()
-        elif case != 'stop':
+        elif case != 'stop' and (case not in ('steer','stale','lost_steer') or count('turn/start') > 1):
             finish()
+    elif method == 'turn/steer':
+        assert p['threadId'] == thread and p['expectedTurnId'] == turn
+        assert 'Change direction' in p['input'][0]['text']
+        assert p['input'][1]['type'] == 'localImage' and Path(p['input'][1]['path']).read_bytes() == b'test'
+        if case == 'lost_steer': sys.exit(3)
+        if case == 'stale':
+            send({'id':req['id'],'error':{'code':-32602,'message':'turn ended'}})
+        else:
+            reply(req, {'turnId':turn})
+        finish()
     elif method == 'turn/interrupt':
         assert active and p['turnId'] == turn
         reply(req, {})
