@@ -1,63 +1,112 @@
 import { CODEX_SWITCH, chatModels, chatEfforts, type ChatAgentOptions, type ChatChoice } from "@pons/client";
 import { useState, type ReactNode } from "react";
-import { Keyboard, Modal, Pressable, ScrollView, Text, View } from "react-native";
+import { Keyboard, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { confirm } from "../lib/confirm";
 import { useTheme } from "../lib/theme";
 
+function modelLabel(id: string) {
+  if (id === "codex") return "GPT";
+  if (/^gpt-/i.test(id)) return id.replace(/^gpt-/i, "GPT-").replace(/-([a-z])/gi, (_, c: string) => " " + c.toUpperCase());
+  const match = id.match(/^(?:claude-)?(opus|sonnet|haiku|fable)(?:-(\d+)(?:-(\d+))?)?$/i);
+  return match ? match[1][0].toUpperCase() + match[1].slice(1) + (match[2] ? " " + match.slice(2).filter(Boolean).join(".") : "") : id;
+}
+
+function effortLabel(value: string) {
+  if (!value) return "Default";
+  return value === "xhigh" ? "Extra high" : value[0].toUpperCase() + value.slice(1);
+}
+
 export function ChatModelPicker({ options, error, reload, owner, provider, model, effort, onChange, controls }: {
   controls?: ReactNode;
-  options: ChatAgentOptions | null; error: string | null; reload(): Promise<void>; owner: boolean; provider: string;
-  model: string | null; effort?: string | null; onChange(choice: ChatChoice): void;
+  options: ChatAgentOptions | null;
+  error: string | null;
+  reload(): Promise<void>;
+  owner: boolean;
+  provider: string;
+  model: string | null;
+  effort?: string | null;
+  onChange(choice: ChatChoice): void;
 }) {
   const t = useTheme();
-  const [open, setOpen] = useState(false);
-  const pick = async (subscription: string, model: string) => {
-    if (subscription === "codex" && provider !== "codex" && !(await confirm("Use Codex?", CODEX_SWITCH, "Use Codex"))) return;
-    onChange({ subscription, model, ...(subscription !== provider ? { effort: "" } : {}) });
-    setOpen(false);
+  const insets = useSafeAreaInsets();
+  const [page, setPage] = useState<"models" | "effort" | null>(null);
+  const label = modelLabel(model ?? provider);
+  const pick = async (subscription: string, id: string) => {
+    if (subscription === "codex" && provider !== "codex" && !(await confirm("Use GPT?", CODEX_SWITCH, "Use GPT"))) return;
+    onChange({ subscription, model: id, ...(subscription !== provider ? { effort: "" } : {}) });
+    setPage(null);
   };
+  const row = (key: string, title: string, selected: boolean, disabled: boolean, press: () => void) => (
+    <Pressable key={key} accessibilityRole="button" accessibilityLabel={title}
+      accessibilityState={{ selected, disabled }} disabled={disabled} onPress={press}
+      style={({ pressed }) => [s.row, { backgroundColor: pressed ? t.active : selected ? t.accSoft : "transparent" }]}>
+      <Text style={{ fontSize: 16, fontWeight: selected ? "600" : "400", color: disabled ? t.text3 : selected ? t.accText : t.text }}>{title}</Text>
+      {selected && <Text style={{ fontSize: 18, color: t.accText }}>✓</Text>}
+    </Pressable>
+  );
+
   return <View>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, borderBottomWidth: 0.5, borderBottomColor: t.border, marginBottom: 8 }}>
-      <Pressable style={{ flex: 1, minHeight: 44, justifyContent: "center" }} disabled={!owner} onPress={() => { Keyboard.dismiss(); setOpen(true); void reload(); }}
-        accessibilityRole="button" accessibilityLabel={owner ? `Change model, ${model ?? provider}` : `Model, ${model ?? provider}`} accessibilityState={{ expanded: open }}>
-        <Text numberOfLines={1} style={{ color: t.text, fontSize: 14, fontWeight: "600" }}>
-          {model ?? provider}{effort ? " · " + effort : ""}{owner ? " ▾" : ""}
+    <View style={[s.bar, { borderBottomColor: t.border }]}>
+      <Pressable style={s.trigger} disabled={!owner} onPress={() => { Keyboard.dismiss(); setPage("models"); void reload(); }}
+        accessibilityRole="button" accessibilityLabel={owner ? `Change model, ${label}` : `Model, ${label}`} accessibilityState={{ expanded: !!page }}>
+        <Text numberOfLines={1} style={{ color: t.text, fontSize: 15, fontWeight: "600" }}>
+          {label}{effort ? <Text style={{ color: t.text2, fontWeight: "400" }}> · {effortLabel(effort)}</Text> : null}{owner ? " ▾" : ""}
         </Text>
       </Pressable>
       {controls}
     </View>
-    {open && <Modal transparent animationType="fade" onRequestClose={() => setOpen(false)}>
-      <View style={{ flex: 1, justifyContent: "center", backgroundColor: "rgba(0,0,0,0.35)", padding: 16 }}>
-        <View style={{ maxHeight: "84%", padding: 16, borderRadius: 18, backgroundColor: t.bg }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <Text style={{ color: t.text, fontWeight: "600", fontSize: 18 }}>Choose model</Text>
-            <Pressable accessibilityRole="button" onPress={() => setOpen(false)} style={{ minHeight: 44, justifyContent: "center" }}>
-              <Text style={{ color: t.accText }}>Done</Text>
+    {page && <Modal transparent animationType="slide" onRequestClose={() => setPage(null)}>
+      <View style={s.overlay}>
+        <Pressable style={StyleSheet.absoluteFill} accessible={false} onPress={() => setPage(null)} />
+        <View style={[s.sheet, { backgroundColor: t.bg, paddingBottom: Math.max(16, insets.bottom) }]}>
+          <View style={s.row}>
+            <Text style={{ color: t.text, fontWeight: "600", fontSize: 19 }}>{page === "models" ? "Model" : "Reasoning"}</Text>
+            <Pressable accessibilityRole="button" hitSlop={10} onPress={() => setPage(null)}>
+              <Text style={{ color: t.accText, fontSize: 16 }}>Done</Text>
             </Pressable>
           </View>
-          <ScrollView keyboardShouldPersistTaps="handled">
-          {error && <Pressable onPress={() => void reload()}><Text style={{ color: t.text }}>{error} · Retry</Text></Pressable>}
-      {["claude", "codex"].map((name) => {
-        const sub = options?.settings?.subscriptions[name];
-        const installed = options?.status?.find((s) => s.name === name);
-        const reason = !sub ? "Loading models" : !sub.enabled ? "Disabled in agent settings" : !sub.roles.includes("orchestrator") ? "Orchestrator role not enabled" : installed && !installed.installed ? "CLI not installed" : null;
-        const models = chatModels(sub?.models, installed?.detected_models, sub?.default_model);
-        return <View key={name}>
-          <Text style={{ color: reason ? t.text3 : t.text }}>{name === "codex" ? "GPT via Codex" : "Claude"}{reason ? ` · ${reason}` : ""}</Text>
-          {models.map((m) => <Pressable key={m} disabled={!!reason} accessibilityRole="button" accessibilityState={{ disabled: !!reason }} onPress={() => void pick(name, m)}>
-            <Text style={{ color: reason ? t.text3 : t.accText, padding: 12, minHeight: 44 }}>{m}</Text>
-          </Pressable>)}
-        </View>;
-      })}
-      <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-        {["", ...chatEfforts(provider, options?.efforts)].map((e) => <Pressable key={e} onPress={() => onChange({ effort: e })}>
-          <Text style={{ color: t.accText, padding: 8 }}>{e || "Default"}</Text>
-        </Pressable>)}
-      </View>
-          <Text style={{ color: t.text2, marginVertical: 8 }}>{CODEX_SWITCH}</Text>
+          <ScrollView key={page} keyboardShouldPersistTaps="handled">
+            {page === "effort" ? ["", ...chatEfforts(provider, options?.efforts)].map(value =>
+              row(value, effortLabel(value), value === (effort ?? ""), false, () => {
+                onChange({ effort: value });
+                setPage("models");
+              })
+            ) : <>
+              {error && <Pressable onPress={() => void reload()} style={s.row}><Text style={{ color: t.text }}>{error} · Retry</Text></Pressable>}
+              {!options && !error && <Text style={[s.group, { color: t.text2 }]}>Loading models…</Text>}
+              {options && ["claude", "codex"].map(name => {
+                const sub = options.settings?.subscriptions[name];
+                const installed = options.status?.find(item => item.name === name);
+                const models = chatModels(sub?.models, installed?.detected_models, sub?.default_model);
+                const reason = !sub || !sub.enabled ? "Disabled in agent settings"
+                  : !sub.roles.includes("orchestrator") ? "Orchestrator role not enabled"
+                  : installed && !installed.installed ? "CLI not installed"
+                  : !models.length ? "No models configured" : null;
+                return <View key={name}>
+                  <Text style={[s.group, { color: t.text2 }]}>{name === "codex" ? "GPT via Codex" : "Claude"}</Text>
+                  {reason && <Text style={{ color: t.text2, paddingHorizontal: 12 }}>{reason}</Text>}
+                  {models.map(id => row(id, modelLabel(id), provider === name && model === id, !!reason, () => void pick(name, id)))}
+                </View>;
+              })}
+              <Pressable accessibilityRole="button" onPress={() => setPage("effort")}
+                style={[s.row, { marginTop: 12, borderRadius: 0, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: t.borderStrong }]}>
+                <Text style={{ color: t.text, fontSize: 16 }}>Reasoning</Text>
+                <Text style={{ color: t.text2, fontSize: 16 }}>{effortLabel(effort ?? "")}  ›</Text>
+              </Pressable>
+            </>}
           </ScrollView>
         </View>
       </View>
     </Modal>}
   </View>;
 }
+
+const s = StyleSheet.create({
+  bar: { flexDirection: "row", alignItems: "center", gap: 12, borderBottomWidth: StyleSheet.hairlineWidth },
+  trigger: { flex: 1, minHeight: 44, justifyContent: "center" },
+  overlay: { flex: 1, justifyContent: "flex-end", backgroundColor: "rgba(0,0,0,0.4)" },
+  sheet: { maxHeight: "88%", borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 12 },
+  row: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 12, minHeight: 46, borderRadius: 12 },
+  group: { marginTop: 14, marginBottom: 4, paddingHorizontal: 12, fontSize: 13, fontWeight: "600" },
+});
