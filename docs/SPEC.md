@@ -2349,7 +2349,8 @@ gates are described below and in the [design](design/codex-orchestrator.md).
 ### Codex main chats (#268, L155)
 
 The desktop model picker labels Codex as GPT and refreshes agent options
-when opened. General and project chats share the provider picker. A
+when opened. General and project chats share the provider picker. On iPhone, the
+model control stays above the transcript and opens a scrollable list (#285). A
 configured model list takes precedence over the CLI discovery cache. Lane
 follow-ups still use their own provider. Setup accepts either signed-in CLI.
 

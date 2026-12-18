@@ -10,7 +10,7 @@
 import { chatCost, type ChatChoice, approvalModeLabel, GENERAL_CHAT, type ApprovalMode } from "@pons/client";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { ChatModelPicker } from "../components/ChatModelPicker";
 import { ChatView } from "../components/Chat";
 import { secretActions } from "../components/Secrets";
@@ -137,6 +137,70 @@ export default function MainChat() {
           ...(exitButton ? headerAction(t, exitButton.label, exitButton.onPress) : headerAction(t, "Sessions", openSessions)),
         }}
       />
+      {st && (
+        <View style={{ paddingHorizontal: space.md, backgroundColor: t.bg, maxHeight: "42%" }}>
+            <ChatModelPicker options={options.data} error={options.error} reload={options.reload} owner={owner} provider={provider}
+              model={choice.model ?? st.model} effort={choice.effort ?? st.effort}
+              onChange={(c) => setChoice((old) => ({ ...old, ...c }))}
+              controls={<>
+              {st.approval_mode && (
+                <Pressable
+                  onPress={owner ? () => void pickMode() : undefined}
+                  disabled={!owner}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Approval mode: ${approvalModeLabel(st.approval_mode)}`}
+                  style={[s.mode, { borderColor: st.approval_mode === "full" ? t.accBorder : t.border, backgroundColor: st.approval_mode === "full" ? t.accSoft : "transparent" }]}
+                >
+                  <Text style={{ color: st.approval_mode === "full" ? t.accText : t.text2, fontSize: 12, fontWeight: "500" }}>
+                    {approvalModeLabel(st.approval_mode)}{owner ? " ▾" : ""}
+                  </Text>
+                </Pressable>
+              )}
+                <Pressable accessibilityRole="button" accessibilityState={{ expanded: details }} hitSlop={6}
+                  style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setDetails(!details)}>
+                  <Text style={{ color: t.accText, fontWeight: "500", fontSize: 14 }}>{details ? "Less ▴" : "Details ▾"}</Text>
+                </Pressable>
+              </>} />
+          <ScrollView keyboardShouldPersistTaps="handled" style={{ flexGrow: 0 }}>
+            {details && general && (st.watches ?? []).map((w) => (
+              <View key={w.id} style={[s.head, { borderBottomColor: t.border }]}>
+                <Text style={{ color: t.text2, fontSize: 12, flex: 1, marginRight: space.sm }} >
+                  Watching: {w.repos.map((r) => r.name).join(", ")} · {w.instructions}
+                </Text>
+                {canWrite(me, demo) && (
+                  <Pressable onPress={() => void stopWatch(w.id)} hitSlop={8} accessibilityRole="button">
+                    <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>Stop</Text>
+                  </Pressable>
+                )}
+              </View>
+            ))}
+            {!general && (
+              <ExitRow compact repo={repo} exit={st.exit} running={runningAgents}
+                canAct={canWrite(me, demo)} onChanged={() => void chat.refresh()} />
+            )}
+            {details && <View style={[s.head, { borderBottomColor: t.border }]}>
+              <Text style={{ color: t.text2, fontSize: 12, lineHeight: 18, flex: 1 }}>
+                {st.backend === "codex" ? "GPT via Codex · " : ""}Session {st.session ?? 1}
+                {st.model ? ` · ${st.model}` : ""}
+                {typeof st.cost_usd === "number" ? ` · chat total ${chatCost(st.cost_usd, st.cost_unknown_turns, st.backend === "codex")}` : ""}
+                {contextPct !== null ? ` · context ${contextPct}%` : ""}
+                {st.agent_started === false ? " · ready" : ""}
+              </Text>
+              {exitButton && (
+                <Pressable onPress={openSessions} hitSlop={8} accessibilityRole="button">
+                  <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>Sessions</Text>
+                </Pressable>
+              )}
+              {canWrite(me, demo) && (
+                <Pressable onPress={() => void menu()} hitSlop={8}>
+                  <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>End session</Text>
+                </Pressable>
+              )}
+            </View>}
+          </ScrollView>
+        </View>
+      )}
       <ChatView
         entries={chat.entries}
         status={st}
@@ -217,70 +281,6 @@ export default function MainChat() {
         empty={general
           ? "Ask a question or start work across your projects."
           : "What would you like to work on in this project?"}
-        header={
-          st ? (
-            <>
-            <ChatModelPicker options={options.data} owner={owner} provider={provider}
-              model={choice.model ?? st.model} effort={choice.effort ?? st.effort}
-              onChange={(c) => setChoice((old) => ({ ...old, ...c }))}
-              controls={<>
-              {st.approval_mode && (
-                <Pressable
-                  onPress={owner ? () => void pickMode() : undefined}
-                  disabled={!owner}
-                  hitSlop={8}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Approval mode: ${approvalModeLabel(st.approval_mode)}`}
-                  style={[s.mode, { borderColor: st.approval_mode === "full" ? t.accBorder : t.border, backgroundColor: st.approval_mode === "full" ? t.accSoft : "transparent" }]}
-                >
-                  <Text style={{ color: st.approval_mode === "full" ? t.accText : t.text2, fontSize: 12, fontWeight: "500" }}>
-                    {approvalModeLabel(st.approval_mode)}{owner ? " ▾" : ""}
-                  </Text>
-                </Pressable>
-              )}
-                <Pressable accessibilityRole="button" accessibilityState={{ expanded: details }} hitSlop={6}
-                  style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setDetails(!details)}>
-                  <Text style={{ color: t.accText, fontWeight: "500", fontSize: 14 }}>{details ? "Less ▴" : "Details ▾"}</Text>
-                </Pressable>
-              </>} />
-            {details && general && (st.watches ?? []).map((w) => (
-              <View key={w.id} style={[s.head, { borderBottomColor: t.border }]}>
-                <Text style={{ color: t.text2, fontSize: 12, flex: 1, marginRight: space.sm }} >
-                  Watching: {w.repos.map((r) => r.name).join(", ")} · {w.instructions}
-                </Text>
-                {canWrite(me, demo) && (
-                  <Pressable onPress={() => void stopWatch(w.id)} hitSlop={8} accessibilityRole="button">
-                    <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>Stop</Text>
-                  </Pressable>
-                )}
-              </View>
-            ))}
-            {!general && (
-              <ExitRow compact repo={repo} exit={st.exit} running={runningAgents}
-                canAct={canWrite(me, demo)} onChanged={() => void chat.refresh()} />
-            )}
-            {details && <View style={[s.head, { borderBottomColor: t.border }]}>
-              <Text style={{ color: t.text2, fontSize: 12, lineHeight: 18, flex: 1 }}>
-                {st.backend === "codex" ? "GPT via Codex · " : ""}Session {st.session ?? 1}
-                {st.model ? ` · ${st.model}` : ""}
-                {typeof st.cost_usd === "number" ? ` · chat total ${chatCost(st.cost_usd, st.cost_unknown_turns, st.backend === "codex")}` : ""}
-                {contextPct !== null ? ` · context ${contextPct}%` : ""}
-                {st.agent_started === false ? " · ready" : ""}
-              </Text>
-              {exitButton && (
-                <Pressable onPress={openSessions} hitSlop={8} accessibilityRole="button">
-                  <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>Sessions</Text>
-                </Pressable>
-              )}
-              {canWrite(me, demo) && (
-                <Pressable onPress={() => void menu()} hitSlop={8}>
-                  <Text style={{ color: t.accText, fontSize: 12, fontWeight: "600" }}>End session</Text>
-                </Pressable>
-              )}
-            </View>}
-            </>
-          ) : null
-        }
       />
     </>
   );
