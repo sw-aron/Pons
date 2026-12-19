@@ -43,6 +43,34 @@ Work is tracked in GitHub Issues (https://github.com/sw-aron/Pons/issues).
 - UI polish ideas go in as `type: ux` + `area: desktop` issues (they used to
   live in `apps/desktop/FIXES.md`).
 
+### Sizing and parallel work
+
+Start with the outcome and its acceptance checks. Explain the lane choice in
+one sentence. Follow the [task model](docs/SPEC.md#tasks-79) and the
+repository's review rules.
+
+- **Small:** one bounded fix with a clear check. Use one lane.
+- **Medium:** several coupled edits that make sense only together. Keep one
+  lane and queue review after implementation. A change spanning the CLI,
+  MCP and their parity test can still be medium.
+- **Big:** several outcomes that can each be checked independently and
+  need an integration pass. Track them under a parent issue. Give each
+  child a check, owned paths, shared contracts and prerequisites. When
+  the split is unclear, investigate in one lane first.
+
+Choose concurrency from the ready work. A shared schema must settle before
+its consumers can diverge. Once it does, independent clients can proceed
+together. One, four or ten lanes may be appropriate. Avoid a fixed target
+and respect the user's resource limits. Check scopes and overlaps before
+starting workers and again before landing. Separate paths can still share
+a migration sequence, generated file or test environment.
+
+Use the parent issue branch for integration. Optional child PRs target
+that branch. Keep dependent children blocked if a prerequisite fails.
+Test and review the combined result against the parent's checks, then
+open **one final PR to main** with the closing references for the issues
+it finishes. Squash that PR as usual.
+
 ## Rules
 
 - **Everything a user can do in Pons must also be an MCP tool** (baseline rule).
