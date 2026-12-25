@@ -57,6 +57,10 @@ pub enum Operation {
         request_id: String,
         message: String,
     },
+    StopWorker {
+        thread_id: String,
+        worker_id: String,
+    },
     Stop {
         thread_id: String,
     },
@@ -480,6 +484,7 @@ pub fn dispatch(
         | Operation::Preflight { thread_id, .. }
         | Operation::Snapshot { thread_id, .. }
         | Operation::Send { thread_id, .. }
+        | Operation::StopWorker { thread_id, .. }
         | Operation::Stop { thread_id }
         | Operation::Archive { thread_id }
         | Operation::Restore { thread_id }
@@ -554,6 +559,13 @@ pub fn dispatch(
                 candidates.as_deref(),
             )?;
             return Ok(report);
+        }
+        Operation::StopWorker { worker_id, .. } => {
+            let thread = record.thread.clone();
+            let root = record.root(&base);
+            // Stopping a process must not block the entire catalog.
+            drop(lock);
+            return stop_worker(&thread, &root, &worker_id, authorized);
         }
         Operation::Snapshot { cursor, .. } => {
             let thread = record.thread.clone();
@@ -844,6 +856,43 @@ fn checked_state(root: &Path) -> Result<ChatState, String> {
         return Err("conversation owner mismatch".into());
     }
     Ok(state)
+}
+
+fn stop_worker(
+    thread: &Thread,
+    root: &Path,
+    worker_id: &str,
+    authorized: &dyn Fn(&str) -> bool,
+) -> Result<Value, String> {
+    const UNAVAILABLE: &str = "Worker unavailable. Refresh this conversation’s status.";
+    let repo = thread
+        .repo
+        .as_deref()
+        .filter(|r| Path::new(r) == root && !workspace(root))
+        .ok_or(UNAVAILABLE)?;
+    let permitted = || authorized(repo) && registered(repo).as_deref() == Ok(repo);
+    if !permitted() || worker_id.len() != 64 || !worker_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(UNAVAILABLE.into());
+    }
+    let receipt = || {
+        checked_state(root)
+            .ok()?
+            .worker_receipts
+            .into_iter()
+            .take(16)
+            .find(|r| r.identity == worker_id)
+    };
+    let owner = receipt().ok_or(UNAVAILABLE)?;
+    let run = agents::observed_run(repo, &owner.lane, |run| {
+        run.lane == owner.lane && worker_identity(root, run).as_deref() == Some(worker_id)
+    })
+    .ok_or(UNAVAILABLE)?;
+    let stopped = agents::stop_observed(&run, || {
+        permitted() && receipt().is_some_and(|r| r.lane == owner.lane)
+    })
+    .map_err(|_| "Could not confirm the worker stopped. Refresh this conversation’s status.")?;
+    Ok(json!({"thread_id":thread.thread_id,"worker_id":worker_id,
+        "running":stopped.running,"exit_code":stopped.exit_code,"ended_at":stopped.ended_at}))
 }
 
 fn snapshot(
@@ -1255,6 +1304,19 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("worker.exit"), "3").unwrap();
         assert_eq!(workers()[0]["exit_code"], 3);
+        let id = result[0]["worker_id"].as_str().unwrap();
+        registry::add(&root, None).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let revoked = |_: &str| {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        };
+        assert!(stop_worker(&thread, &root, id, &revoked).is_err());
+        assert_eq!(calls.get(), 2);
+        assert!(stop_worker(&thread, &root, "shared", &|_| true).is_err());
+        assert!(stop_worker(&thread, &root, &fingerprint("wrong"), &|_| true).is_err());
+        let linked = registry::pons_home().join("threads").join("linked");
+        assert!(stop_worker(&thread, &linked, id, &|_| true).is_err());
         assert!(
             agents::observed_run(&repo, "shared", |_| true)
                 .unwrap()
@@ -1264,6 +1326,8 @@ mod tests {
         run.id = "replacement".into();
         agents::save_run(&run).unwrap();
         assert_eq!(workers(), json!([]));
+        assert!(stop_worker(&thread, &root, id, &|_| true).is_err());
+        registry::remove(&root).unwrap();
         assert!(queue_owner_active(&root, &owner));
         queued_worker_started(&root, "other", &run);
         assert_eq!(workers(), json!([]));

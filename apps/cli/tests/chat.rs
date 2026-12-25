@@ -986,6 +986,7 @@ fn independent_chat_can_only_read_its_own_active_snapshot() {
             json!({"op":"snapshot","thread_id":"other"}),
             json!({"op":"send"}),
             json!({"op":"release_hold"}),
+            json!({"op":"stop_worker","thread_id":"other","worker_id":"other"}),
         ] {
             assert!(mcp.call_tool(name, input).0);
         }

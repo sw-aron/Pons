@@ -2350,6 +2350,13 @@ mismatched observations leave checks unknown. Snapshot evidence names
 the source, commit, scope and observation time in Unix seconds. Expiry
 changes the cursor. A status read never triggers a network refresh.
 
+The owner can use `stop_worker` with the originating project conversation
+ID and a worker ID from its snapshot. Under the lane lock, Pons checks the
+same launch, receipt, registration and access again. Remote stops require
+both conversation ownership and the project permission used for agent
+stops. A repository link alone cannot control workers. Stopping reports
+only that run’s status and leaves the chat, sibling workers and edits intact.
+
 Worker launches serialize replacement of the current state, log and exit
 marker per repository and lane across processes. Different lanes can run
 in parallel. A stop or log read rechecks the exact launch under that lock.

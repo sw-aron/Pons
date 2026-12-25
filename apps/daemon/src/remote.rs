@@ -1079,6 +1079,12 @@ impl Remote {
                 operation: pons_api::chat::threads::Operation::Answer { .. }
             }
         );
+        let thread_stop_worker = matches!(
+            &envelope.request,
+            Request::ChatThreads {
+                operation: pons_api::chat::threads::Operation::StopWorker { .. }
+            }
+        );
         // Preserve the existing ChatAnswer permission in addition to catalog ownership.
         if thread_answer && let Err(response) = authorize(caller, None, Action::Land) {
             return response;
@@ -1260,6 +1266,12 @@ impl Remote {
                         authorize(&device, Some(Path::new(repo)), Action::Settings).is_ok()
                             && (!thread_answer
                                 || authorize(&device, Some(Path::new(repo)), Action::Land).is_ok())
+                            && (!thread_stop_worker
+                                || registered(Path::new(repo)).is_ok_and(|root| {
+                                    root == Path::new(repo)
+                                        && authorize(&device, Some(&root), Action::AgentStart)
+                                            .is_ok()
+                                }))
                     },
                 )
             })

@@ -1343,6 +1343,19 @@ pub fn agent_stop(repo: &Path, lane: &str) -> Result<AgentRun, String> {
     stop_run(with_live_state(current), process::terminate)
 }
 
+/// Stop the observed launch only. Revalidate the caller's receipt and
+/// project access after waiting for any concurrent lane replacement.
+pub(crate) fn stop_observed(
+    run: &AgentRun,
+    authorized: impl FnOnce() -> bool,
+) -> Result<AgentRun, String> {
+    let (_slot, current) = lock_current(run)?;
+    if !authorized() {
+        return Err("worker access changed".into());
+    }
+    stop_run(refresh_run(current, false), process::terminate)
+}
+
 /// [`agent_stop`] with `end` ending the run's processes. If that fails the
 /// run still counts as running, and its approvals stay.
 fn stop_run(
