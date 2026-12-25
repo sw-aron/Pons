@@ -399,7 +399,8 @@ pub fn list(root: &Path, all: bool) -> Vec<Decision> {
     if all { state.decisions } else { open(&state) }
 }
 
-/// Record decisions (all of them, or none if one is wrong).
+/// Record decisions atomically. A named caller retrying the same open
+/// request gets its original card, including its revision and evidence cutoff.
 pub fn add(root: &Path, new: &[NewDecision], by: Option<&str>) -> Result<Vec<Decision>, String> {
     if new.is_empty() {
         return Err("give at least one decision".into());
@@ -410,12 +411,26 @@ pub fn add(root: &Path, new: &[NewDecision], by: Option<&str>) -> Result<Vec<Dec
         .collect::<Result<_, _>>()?;
     let (added, _) = update(root, |chat| {
         let mut added = Vec::new();
+        let mut seen = HashSet::new();
         for ask in new {
+            if !seen.insert(ask.question.to_lowercase()) {
+                return Err(format!(
+                    "repeated question in one request: {}",
+                    ask.question
+                ));
+            }
             let waiting = open(&chat.state);
             if let Some(d) = waiting
                 .iter()
                 .find(|d| same(&d.ask.question, &ask.question))
             {
+                if by.is_some_and(|actor| !actor.trim().is_empty())
+                    && d.asked_by.as_deref() == by
+                    && d.ask == ask
+                {
+                    added.push(d.clone());
+                    continue;
+                }
                 return Err(format!(
                     "that question is already open as decision {}: {}",
                     d.id, d.ask.question
@@ -934,6 +949,61 @@ mod tests {
         assert_eq!(status(&root).decisions, added);
         let err = add(&root, &[ask("pay for x?")], None).unwrap_err();
         assert!(err.contains("already open as decision 1"), "{err}");
+    }
+
+    #[test]
+    fn retrying_a_retention_choice_keeps_one_card_in_its_own_chat() {
+        let a = root("retention-a");
+        let b = root("retention-b");
+        let actor = Some("agent:main-chat");
+        let choice = ask("Keep deployment logs for 30 days?");
+        let send = |root: &Path| add(root, std::slice::from_ref(&choice), actor).unwrap();
+        let first = send(&a);
+        let revision = rev(&a);
+        assert_eq!(send(&a), first);
+        assert_eq!(rev(&a), revision);
+        assert_eq!(list(&a, false), first);
+        assert_eq!(send(&b)[0].id, first[0].id);
+
+        let mut changed = choice.clone();
+        changed.recommended = Some("No".into());
+        assert!(add(&a, &[changed], actor).is_err());
+        assert!(add(&a, &[choice], Some("agent:other")).is_err());
+        assert_eq!(rev(&a), revision);
+        assert!(said(&a).is_empty());
+        dismiss(&a, first[0].id, Some("human:owner"), app().as_ref()).unwrap();
+        assert!(list(&a, false).is_empty());
+        assert_eq!(list(&b, false).len(), 1);
+    }
+
+    #[test]
+    fn prompts_distinguish_owner_choices_from_routine_work_and_quiet_events() {
+        use crate::chat::{self, backend::codex, general};
+        let project = root("prompt-guidance");
+        let _guard = chat::tests::general_lock();
+        let legacy = general::ensure().unwrap();
+        for prompt in [
+            chat::PROMPT.to_owned(),
+            general::prompt(&legacy),
+            codex::developer_prompt(&project),
+            codex::developer_prompt(&legacy),
+        ] {
+            let prose = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+            for instruction in [
+                "choose a reversible default yourself",
+                "Ask once on the card",
+                "A recommendation or an answer grants no tool permission",
+                "Lead with the answer",
+                "ordered steps with expected results",
+                "event-only turn",
+                "finish silently with an empty reply",
+                "Always answer a person's message",
+            ] {
+                assert!(prose.contains(instruction), "missing {instruction}");
+            }
+            assert!(!prose.contains("Still ask in your reply"));
+            assert!(!prose.contains("needs nothing, say so"));
+        }
     }
 
     #[test]
