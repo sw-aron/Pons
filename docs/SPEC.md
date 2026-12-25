@@ -2186,6 +2186,10 @@ The local owner can use `pons_chat_threads` or `pons chat threads` with
 `create`, `list`, `open`, `connect` and `rename`. The daemon's local socket
 and the offline fallback share a locked catalog under `$PONS_HOME/threads`.
 Create takes a unique request ID and optional registered repository and message.
+A blank chat shows Untitled conversation. The first message supplies a
+local title of up to nine words and 64 characters. An opening repository
+instruction followed by a task uses the task as its title. An explicit
+rename is preserved verbatim.
 Retrying the same request returns the current thread, even after a rename or
 connection. Reusing a key for different inputs fails. The daemon runs a queued opening message. Offline creation stores it
 without dispatch. Send requires the daemon and a per-message retry key.
@@ -2214,9 +2218,10 @@ Cursor reads stop at the last sequence already delivered. When a session
 ends between polls, the same scan includes newer entries in archived
 sessions and returns them in chronological order.
 
-A direct “work on NAME” instruction on create or send can associate an
+A direct “work on NAME”, “I want to work on NAME” or “connect repository
+NAME” instruction on create or send can associate an
 existing checkout by exact, case-insensitive registry name on that host.
-Only authorized entries participate. Offline duplicates count toward
+The daemon resolves the request for all clients. Only authorized entries participate. Offline duplicates count toward
 ambiguity. A missing checkout leaves planning available. Conflicts and
 multiple matches require explicit selection. A receipt retry never reroutes
 the original request. This association conveys no execution authority.

@@ -1,5 +1,3 @@
-import type { RepoEntry } from "./api";
-
 /** A thread is independent of a repository and provider session. */
 export interface Conversation {
   thread_id: string;
@@ -25,13 +23,6 @@ export type ThreadAction =
  * original conversation nor its repository accompanies that brief. */
 export function newBrief(text: string): string | undefined {
   return text.match(/^(?:please\s+)?(?:start|open|create) (?:a |a new |another |new )(?:thread|chat|conversation) (?:to|for) (\S[\s\S]*)$/i)?.[1];
-}
-
-export function requestedRepo(text: string, repos: Pick<RepoEntry, "name" | "path">[]) {
-  const target = text.match(/^(?:I want to work on|work on|connect (?:the )?(?:repository|repo)) (.+?)(?:[.!](?:\s|$)|$)/i)?.[1];
-  if (!target) return undefined;
-  const matches = repos.filter((r) => r.name.toLowerCase() === target.toLowerCase());
-  return matches.length === 1 ? matches[0].path : undefined;
 }
 
 /** Reuse a key only for a retry of the same unacknowledged request. */

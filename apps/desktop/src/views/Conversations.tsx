@@ -3,7 +3,7 @@ import type { Go, Route } from "../App";
 import { api, errorText, GENERAL_CHAT, type RepoEntry } from "../api";
 import { PlusIcon } from "../icons";
 import { matchesSearch } from "../sidebarAdd";
-import { acknowledge, newBrief, requestedRepo, requestKey, type Conversation } from "../threadRules";
+import { acknowledge, newBrief, requestKey, type Conversation } from "../threadRules";
 import { confirmDialog, ErrorBox } from "../ui";
 import { ChatPanel, type ChatSource } from "./ChatPanel";
 import { threadPolling, threadTimings } from "../threadPolling";
@@ -82,8 +82,8 @@ export function ConversationView({ thread, repos, reload, go }: {
     alive.current = true;
     return () => { alive.current = false; };
   }, []);
-  const state = useRef({ repos, thread, go });
-  state.current = { repos, thread, go };
+  const state = useRef({ go });
+  state.current = { go };
   const source = useMemo<ChatSource>(() => {
     const poll = threadPolling();
     const timings = threadTimings();
@@ -113,8 +113,8 @@ export function ConversationView({ thread, repos, reload, go }: {
           await reload();
           if (alive.current) state.current.go({ kind: "thread", id: child.thread_id });
         } else {
-          const repo = !state.current.thread.repo && requestedRepo(message, state.current.repos);
-          if (repo) await api.thread({ op: "connect", thread_id: id, repo });
+          // The daemon resolves intent against the current authorized registry
+          // in the same operation as send, including retries and handoffs.
           const receipt = await api.threadSend({ op: "send", request_id, thread_id: id, message });
           timings.acknowledged(receipt.message_id, started);
           acknowledge(id, request_id);

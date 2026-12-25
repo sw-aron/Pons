@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { acknowledge, newBrief, requestKey, requestedRepo } from './threadRules.ts';
+import { acknowledge, newBrief, requestKey } from './threadRules.ts';
 
 test('only explicit creation transfers a brief, never conversation context', () => {
   assert.equal(newBrief('Start a thread to investigate Pons startup time.'), 'investigate Pons startup time.');
@@ -8,15 +8,6 @@ test('only explicit creation transfers a brief, never conversation context', () 
   for (const prompt of ['What is Pons?', 'Should I start a thread to debug?', 'Continue here.', 'Start a chat']) {
     assert.equal(newBrief(prompt), undefined);
   }
-});
-
-test('only an exact unique existing repository is linked', () => {
-  const repos = [{ name: 'Pons', path: '/first' }];
-  const prompt = 'I want to work on Pons. Improve the layout.';
-  assert.equal(requestedRepo(prompt, repos), '/first');
-  assert.equal(requestedRepo('What is Pons?', repos), undefined);
-  assert.equal(requestedRepo('Work on Pons Cloud.', repos), undefined);
-  assert.equal(requestedRepo(prompt, [...repos, { name: 'pons', path: '/second' }]), undefined);
 });
 
 test('retries retain an id until acknowledged without affecting another thread', async () => {

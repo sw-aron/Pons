@@ -1862,7 +1862,7 @@ function previewThread(op: Record<string, unknown>) {
   if (op.op === "list") return [...previewThreads.values()].reverse().map(({ thread }) => ({ ...thread }));
   const id = String(op.op === "create" ? op.request_id : op.thread_id);
   if (op.op === "create" && !previewThreads.has(id)) {
-    previewThreads.set(id, { thread: { thread_id: id, title: "New chat", repo: null, archived: false, created_ms: Date.now() }, entries: [] });
+    previewThreads.set(id, { thread: { thread_id: id, title: "Untitled conversation", repo: null, archived: false, created_ms: Date.now() }, entries: [] });
   }
   const data = previewThreads.get(id);
   if (!data) throw new Error("No such conversation in this preview.");
@@ -1879,7 +1879,7 @@ function previewThread(op: Record<string, unknown>) {
     case "create": {
       if (!op.message || (op.op === "create" && entries.length)) break;
       const text = String(op.message);
-      if (!entries.length && thread.title === "New chat") thread.title = text.slice(0, 64);
+      if (!entries.length && thread.title === "Untitled conversation") thread.title = text.slice(0, 64);
       const message_id = entries.length + 1;
       entries.push({ kind: "user", seq: message_id, ts: Date.now(), from: "human:you", text },
         { kind: "assistant", seq: message_id + 1, ts: Date.now(), text: "This browser preview does not contact a model." });

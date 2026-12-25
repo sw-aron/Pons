@@ -137,6 +137,51 @@ fn registered(name: &str) -> Result<String, String> {
     Ok(root.path.clone())
 }
 
+/// Generate once, locally. Drop introductory routing language and keep
+/// the actual task if the person gave one after a project selection.
+fn automatic_title(message: &str) -> String {
+    let mut text = message.trim();
+    for prefix in [
+        "i want to work on ",
+        "work on ",
+        "connect the repository ",
+        "connect repository ",
+    ] {
+        if text
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        {
+            let rest = &text[prefix.len()..];
+            text = [". ", ": ", ", ", "\n"]
+                .iter()
+                .filter_map(|separator| {
+                    rest.split_once(separator).map(|(a, b)| (a.len(), b.trim()))
+                })
+                .filter(|(_, b)| !b.is_empty())
+                .min_by_key(|(n, _)| *n)
+                .map_or(rest, |(_, b)| b);
+            break;
+        }
+    }
+    let mut title = String::new();
+    for (n, word) in text.split_whitespace().enumerate() {
+        if n >= 9 || (!title.is_empty() && title.chars().count() + 1 + word.chars().count() > 64) {
+            break;
+        }
+        if !title.is_empty() {
+            title.push(' ');
+        }
+        title.extend(word.chars().take(64));
+    }
+    if title.is_empty() {
+        return "Untitled conversation".into();
+    }
+    if title.ends_with('.') && !title.ends_with("..") && title.len() > 1 {
+        title.pop();
+    }
+    title
+}
+
 /// Only a direct instruction can associate a registered checkout. A display
 /// name never proves an account, so a qualified reference must match in full.
 /// This selects metadata only and cannot authorize any subsequent tool call.
@@ -145,19 +190,34 @@ fn work_target(
     connected: Option<&str>,
     authorized: &dyn Fn(&str) -> bool,
 ) -> Result<Option<String>, String> {
-    let Some(prefix) = text.get(..8).filter(|s| s.eq_ignore_ascii_case("work on ")) else {
+    let prefixes = [
+        "i want to work on ",
+        "work on ",
+        "connect the repository ",
+        "connect the repo ",
+        "connect repository ",
+        "connect repo ",
+        "connect ",
+    ];
+    let Some(rest) = prefixes.iter().find_map(|p| {
+        text.get(..p.len())
+            .filter(|s| s.eq_ignore_ascii_case(p))
+            .map(|_| &text[p.len()..])
+    }) else {
         return Ok(None);
     };
-    let name = text[prefix.len()..]
-        .split([':', ',', '\n'])
-        .next()
-        .unwrap_or_default()
+    // Preserve dots inside names such as example.org. Questions and casual
+    // mentions never become a binding. No account or path suffix matching.
+    let name = rest.split([':', ',', '\n']).next().unwrap_or_default();
+    let name = name
+        .split_once(". ")
+        .map_or(name, |(head, _)| head)
         .trim()
-        .trim_end_matches('.');
+        .trim_end_matches(['.', '!']);
     if name.is_empty()
         || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_./ ".contains(c))
     {
         return Ok(None);
     }
@@ -340,17 +400,7 @@ pub fn dispatch(
         }
         let text = message.as_deref().unwrap_or("").trim();
         let repo = work_target(text, repo.as_deref(), authorized)?.or(repo);
-        let title = if text.is_empty() {
-            "New chat".into()
-        } else {
-            text.split_whitespace()
-                .take(9)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(64)
-                .collect()
-        };
+        let title = automatic_title(text);
         let record = Record {
             thread: Thread {
                 origin: request_id
@@ -496,15 +546,14 @@ pub fn dispatch(
             if let Some(path) = inferred {
                 record.thread.repo = Some(path);
             }
-            if !record.custom_title && record.thread.title == "New chat" && id == 1 {
-                record.thread.title = text
-                    .split_whitespace()
-                    .take(9)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(64)
-                    .collect();
+            if !record.custom_title
+                && id == 1
+                && matches!(
+                    record.thread.title.as_str(),
+                    "New chat" | "Untitled conversation"
+                )
+            {
+                record.thread.title = automatic_title(text);
             }
             record.activated = true;
             persist(&path, &records)?;
@@ -764,6 +813,18 @@ mod tests {
     }
 
     #[test]
+    fn generated_titles_preserve_the_task_and_manual_names_are_separate() {
+        assert_eq!(automatic_title(""), "Untitled conversation");
+        assert_eq!(
+            automatic_title("Work on example.org. Review the docs."),
+            "Review the docs"
+        );
+        assert_eq!(automatic_title("What is Pons?"), "What is Pons?");
+        assert_eq!(automatic_title("Chat: travel ideas"), "Chat: travel ideas");
+        assert_eq!(automatic_title(&"界".repeat(100)).chars().count(), 64);
+    }
+
+    #[test]
     fn explicit_work_uses_only_unique_authorized_checkouts() {
         let _guard = super::super::tests::general_lock();
         super::super::tests::temp_home();
@@ -774,6 +835,47 @@ mod tests {
         fs::create_dir(a_path.join(".git")).unwrap();
         let path = registry::add(&a_path, Some("UniqueFixture")).unwrap().path;
         let msg = "Work on uniquefixture: inspect the diff";
+        for input in [
+            "I want to work on UniqueFixture. Improve the chat layout.",
+            "CONNECT THE REPO uniquefixture",
+            "work on UniqueFixture!",
+        ] {
+            assert_eq!(
+                work_target(input, None, &|_| true).unwrap().as_deref(),
+                Some(path.as_str())
+            );
+        }
+        for input in [
+            "What is UniqueFixture?",
+            "Work on UniqueFixture Cloud.",
+            "Work on UniqueFixture?",
+        ] {
+            assert_eq!(work_target(input, None, &|_| true).unwrap(), None);
+        }
+        // Sending into an existing blank thread follows the same resolution
+        // as opening a new one. A retry must not dispatch the message twice.
+        let blank = serve(Operation::Create {
+            request_id: new_session_id(),
+            message: None,
+            repo: None,
+        })
+        .unwrap();
+        let id = blank["thread_id"].as_str().unwrap().to_owned();
+        let send = Operation::Send {
+            thread_id: id.clone(),
+            request_id: new_session_id(),
+            message: "I want to work on UniqueFixture. Improve the chat layout.".into(),
+        };
+        let enqueue = || dispatch(send.clone(), Some(&|_| {}), None, &|_| true).unwrap();
+        assert_eq!(enqueue(), enqueue());
+        let opened = serve(Operation::Open {
+            thread_id: id,
+            since: None,
+        })
+        .unwrap();
+        assert_eq!(opened["thread"]["repo"], path);
+        assert_eq!(opened["thread"]["title"], "Improve the chat layout");
+        assert_eq!(opened["log"]["entries"].as_array().unwrap().len(), 1);
         for text in [
             "Tell me about UniqueFixture",
             "work on other/UniqueFixture",
