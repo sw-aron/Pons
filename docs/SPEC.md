@@ -2290,7 +2290,13 @@ binding pauses the queue. Releasing a hold cannot revive an old request.
 After launch the exact run receipt goes to the original chat, even across
 provider session rotation. A queue read confers no ownership. Existing
 unbound entries remain unbound. A failed lane lookup preserves pending work.
-These checks convey no extra permission or tool access.
+Each queued launch reserves a unique run ID in the private queue before
+process creation. After a process crash, a matching recorded run consumes
+the step once without starting another worker. Recovery checks the item,
+repository, lane, change and run. An uncertain launch pauses the queue.
+Resume checks the evidence again without rerunning that step. A person
+can remove it after checking the worker. These checks convey no extra
+permission or tool access.
 
 The preflight operation reports the handling host’s tool discovery and
 local checkout evidence for an authorized thread. File presence establishes

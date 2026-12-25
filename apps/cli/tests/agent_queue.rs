@@ -288,6 +288,71 @@ fn queued_agents_run_in_order_after_follow_ups() {
     assert_eq!(env.count("args-"), 4);
 }
 
+fn queue_file(env: &Env) -> PathBuf {
+    std::fs::read_dir(env.home.join("agents/queues"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|e| e == "json"))
+        .unwrap()
+}
+
+#[test]
+fn recorded_launch_reconciles_once_and_uncertain_launch_cannot_be_retried() {
+    let env = Env::new();
+    env.ok(&["agent", "start", "replay", "-t", "SLOW first"]);
+    let queued = env.json(&["agent", "start", "replay", "-t", "second", "--queue"]);
+    assert_eq!(queued["queued"], true);
+    let path = queue_file(&env);
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    env.release();
+    env.wait_done(2);
+    let done = env.queue_until("replay", |q| {
+        q["current"]["queue_id"] == "q1"
+            && q["current"]["running"] == false
+            && q["items"] == json!([])
+    });
+    // Restore the exact state after recording the run but before removing
+    // the queue item. A different process opens the queue each time.
+    let mut restore = |id: Value| {
+        saved["items"][0]["binding"]["launch"] = id;
+        let tmp = path.with_extension("saved");
+        std::fs::write(&tmp, serde_json::to_vec(&saved).unwrap()).unwrap();
+        std::fs::rename(tmp, &path).unwrap();
+    };
+    let id = done["current"]["id"].clone();
+    assert!(id.as_str().is_some_and(|id| !id.is_empty()));
+    for _ in 0..2 {
+        restore(id.clone());
+        let q = env.json(&["agent", "queue", "replay"]);
+        assert_eq!(q["items"], json!([]));
+        assert_eq!(q["current"]["id"], id);
+        assert!(q["paused"].is_null());
+    }
+    let chat = env.json(&["agent", "chat-log", "replay"]);
+    let starts = chat["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "turn_start")
+        .count();
+    assert_eq!(starts, 2);
+    restore(json!("unverified-launch"));
+    for _ in 0..2 {
+        let q = env.json(&["agent", "queue", "replay", "--resume"]);
+        assert_eq!(q["items"][0]["id"], "q1");
+        assert!(
+            q["paused"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("could not be verified")
+        );
+        assert_eq!(q["current"]["id"], id);
+    }
+    assert_eq!(env.count("args-"), 2);
+    env.ok(&["agent", "unqueue", "replay", "q1"]);
+}
+
 #[test]
 fn a_changed_queue_binding_pauses_before_the_next_worker_sees_input() {
     let env = Env::new();
@@ -295,12 +360,7 @@ fn a_changed_queue_binding_pauses_before_the_next_worker_sees_input() {
     let queued = env.json(&["agent", "start", "bound", "-t", "follow-up", "--queue"]);
     assert_eq!(queued["queued"], true);
     assert!(queued["item"].get("binding").is_none());
-    let path = std::fs::read_dir(env.home.join("agents/queues"))
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|e| e == "json"))
-        .unwrap();
+    let path = queue_file(&env);
     let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert!(stored["items"][0]["binding"]["change"].is_string());
     stored["items"][0]["binding"]["change"] = json!("replacement");

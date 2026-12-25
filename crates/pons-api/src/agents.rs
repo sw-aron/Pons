@@ -663,6 +663,18 @@ pub(crate) fn spawn_with(
     spec: SpawnSpec,
     resume: Option<&str>,
 ) -> Result<AgentRun, String> {
+    spawn_reserved(view, needs, spec, resume, || Ok(None))
+}
+
+/// A queue reserves the run id under its lock at the last point before
+/// process creation. Other launches keep their existing id format.
+pub(crate) fn spawn_reserved(
+    view: &pons_engine::LaneView,
+    needs: &[String],
+    spec: SpawnSpec,
+    resume: Option<&str>,
+    reserve: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<AgentRun, String> {
     // Also check saved queues and follow-ups, before archiving an earlier run.
     check_agent(&spec.agent)?;
     // Whether it runs in the sandbox, read for every run, Codex's in its
@@ -844,13 +856,14 @@ pub(crate) fn spawn_with(
     }
     guard_api_billing(&mut command);
     crate::agent_guard::check_command(&command, OsStr::new(&argv[0]))?;
+    let reserved_id = reserve()?;
     let child = process::spawn_detached(&mut command)
         .map_err(|e| format!("could not start {}: {e}", spec.agent))?;
 
     let started_at = now();
     let run = AgentRun {
         progress: Vec::new(),
-        id: format!("{key}-{started_at}-{}", child.id()),
+        id: reserved_id.unwrap_or_else(|| format!("{key}-{started_at}-{}", child.id())),
         repo: repo_str,
         lane: lane.to_owned(),
         lane_path: view.lane.path.clone(),

@@ -663,6 +663,10 @@ fn record_start(run: &AgentRun, text: &str, fresh: bool, from: Option<&str>) -> 
         ..Default::default()
     };
     update(&dir, init, |c| {
+        // Restoring a recorded queued launch may race discovery by a reader.
+        if !fresh && c.state.turns.iter().any(|turn| turn.run_id == run.id) {
+            return Ok(());
+        }
         // The previous turn's tail goes in before the new turn starts.
         ingest(c);
         c.state.agent = run.agent.clone();

@@ -98,6 +98,9 @@ struct QueueBinding {
     change: String,
     owner: Option<String>,
     fingerprint: String,
+    /// Reserved before spawning. Never dispatch a marked step a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch: Option<String>,
 }
 
 fn fingerprint(
@@ -125,8 +128,27 @@ impl StoredStep {
                 change: change.into(),
                 owner,
                 fingerprint,
+                launch: None,
             }),
         }
+    }
+
+    fn launch(&self) -> Option<&str> {
+        self.binding.as_ref()?.launch.as_deref()
+    }
+
+    fn recover(&self, repo: &str, lane: &str, change: &str) -> Option<AgentRun> {
+        let id = self.launch()?;
+        if id.is_empty() || self.validate(repo, lane, change).is_err() {
+            return None;
+        }
+        agents::observed_run(repo, lane, |run| {
+            run.id == id
+                && run.repo == repo
+                && run.lane == lane
+                && run.change_id.as_deref() == Some(change)
+                && run.queue_id.as_deref() == Some(&self.item.id)
+        })
     }
 
     fn validate(&self, repo: &str, lane: &str, change: &str) -> Result<(), String> {
@@ -259,8 +281,8 @@ pub(crate) fn pending(repo: &str, lane: &str) -> bool {
     !f.items.is_empty() && f.paused.is_none()
 }
 
-/// Read-modify-write the lane's queue under its lock. Nothing is saved if
-/// `f` fails.
+/// Read-modify-write under the lane queue lock. A launch also checkpoints
+/// its reservation before spawning, which survives a failed final write.
 fn update<T>(
     repo: &str,
     lane: &str,
@@ -282,13 +304,19 @@ fn update<T>(
         .map_err(|e| format!("locking agent queue: {e}"))?;
     let mut file = load_queue(repo, lane)?;
     let out = f(&mut file)?;
-    let path = path_for(repo, lane);
+    save_queue(&file)?;
+    drop(lock);
+    Ok(out)
+}
+
+/// Called only with the queue lock held.
+fn save_queue(file: &QueueFile) -> Result<(), String> {
+    let path = path_for(&file.repo, &file.lane);
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
     pons_platform::private::write(&tmp, serde_json::to_string_pretty(&file).unwrap())
         .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("saving the agent queue: {e}"))?;
-    drop(lock);
-    Ok(out)
+    Ok(())
 }
 
 fn root_string(repo: &Path) -> Result<(PathBuf, String), String> {
@@ -657,15 +685,26 @@ fn decide(root_s: &str, lane: &str) -> Next {
     Next::Start
 }
 
+fn uncertain_launch() -> QueuePause {
+    QueuePause {
+        run_id: None,
+        reason: concat!(
+            "A queued launch could not be verified. Check the worker before ",
+            "removing this step. Resume will only check again."
+        )
+        .into(),
+        at: now_ms(),
+    }
+}
+
 /// Start the lane's next queued agent if the lane is idle (see the module
 /// docs). Returns the run it started. Best effort: problems pause the queue
 /// or drop it (lane gone) with a notice in the lane's agent chat.
 pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
     let root_s = root.to_string_lossy().into_owned();
-    if !pending(&root_s, lane) {
-        return None;
-    }
-    if let Next::Wait = decide(&root_s, lane) {
+    let queue = read_file(&root_s, lane);
+    let recovering = queue.items.first()?.launch().is_some();
+    if queue.paused.is_some() || (!recovering && matches!(decide(&root_s, lane), Next::Wait)) {
         return None;
     }
     // The lane must still be open.
@@ -693,6 +732,18 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
     // take the next agent and start it.
     let started = update(&root_s, lane, |f| {
         if f.items.is_empty() || f.paused.is_some() {
+            return Ok(None);
+        }
+        // Another reader may have reconciled this item or persisted a
+        // reservation since the unlocked read. Never follow it into a spawn.
+        if f.items[0].launch().is_some() {
+            if let Some(run) = f.items[0].recover(&root_s, lane, &view.lane.change_id) {
+                return Ok(Some((run, f.items.remove(0))));
+            }
+            f.paused = Some(uncertain_launch());
+            return Ok(None);
+        }
+        if recovering {
             return Ok(None);
         }
         let current = agents::current_run(&root_s, lane);
@@ -731,8 +782,7 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
             });
             return Ok(None);
         }
-        let step = f.items.remove(0);
-        let item = &step.item;
+        let item = &f.items[0].item;
         let spec = SpawnSpec {
             prompt: agents::lane_prompt(
                 &step_prompt(item),
@@ -752,11 +802,32 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
             },
             without_sandbox: false,
         };
-        match agents::spawn_with(&view, &needs, spec, None) {
+        let launch = agents::spawn_reserved(&view, &needs, spec, None, || {
+            let id = crate::chat::new_session_id();
+            let step = &mut f.items[0];
+            // Upgrade old items in place without assigning an owner.
+            if step.binding.is_none() {
+                *step =
+                    StoredStep::new(&root_s, lane, &view.lane.change_id, None, step.item.clone());
+            }
+            step.validate(&root_s, lane, &view.lane.change_id)?;
+            step.binding.as_mut().expect("bound step").launch = Some(id.clone());
+            if let Err(error) = save_queue(f) {
+                // Nothing reached the process launcher. Preserve the normal
+                // retry path for pre-launch failures.
+                if let Some(binding) = &mut f.items[0].binding {
+                    binding.launch = None;
+                }
+                return Err(error);
+            }
+            Ok(Some(id))
+        });
+        match launch {
             Ok(run) => {
-                let run = if item.picked.is_some() {
+                let step = f.items.remove(0);
+                let run = if step.item.picked.is_some() {
                     let run = AgentRun {
-                        picked: item.picked.clone(),
+                        picked: step.item.picked.clone(),
                         ..run
                     };
                     agents::save_run(&run)?;
@@ -767,12 +838,15 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
                 Ok(Some((run, step)))
             }
             Err(e) => {
-                f.paused = Some(QueuePause {
-                    run_id: None,
-                    reason: format!("couldn't start queued agent {}: {e}", item.id),
-                    at: now_ms(),
+                f.paused = Some(if f.items[0].launch().is_some() {
+                    uncertain_launch()
+                } else {
+                    QueuePause {
+                        run_id: None,
+                        reason: format!("couldn't start queued agent {}: {e}", f.items[0].item.id),
+                        at: now_ms(),
+                    }
                 });
-                f.items.insert(0, step);
                 Ok(None)
             }
         }
