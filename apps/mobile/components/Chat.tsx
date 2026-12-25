@@ -49,6 +49,7 @@ import * as ImagePicker from "expo-image-picker";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import type { ThreadMemory } from "../lib/threadMemory";
 import { choose, confirm } from "../lib/confirm";
 import { activity, brief, eventSummary, stepSummary, type Activity } from "../lib/chatActivity";
 import { mono, space, useTheme } from "../lib/theme";
@@ -555,7 +556,7 @@ export interface ChatViewProps {
   /** Show the photo button (the host takes attachments in this chat). */
   canAttach?: boolean;
   onStop?(): Promise<void>;
-  onAnswer(id: number, allow: boolean, always: boolean): Promise<void>;
+  onAnswer?(id: number, allow: boolean, always: boolean): Promise<void>;
   /** Answer a question (AskUserQuestion); null dismisses it. */
   onReply?(id: number, answers: Record<string, string> | null): Promise<void>;
   /** Above the transcript (session line, links). */
@@ -566,6 +567,7 @@ export interface ChatViewProps {
   empty?: string;
   /** Prefilled message (e.g. "Work on issue #12"). */
   initialText?: string;
+  memory?: ThreadMemory;
   /** Focus the composer once loaded when the transcript is empty (a fresh session). */
   autoFocus?: boolean;
   /** `!` commands (#147): run on the Mac in the chat's directory. Unset: no
@@ -671,7 +673,11 @@ export function ChatView(p: ChatViewProps) {
   const t = useTheme();
   const insets = useSafeAreaInsets();
   const list = useRef<FlatList<Item>>(null);
-  const [text, setText] = useState(p.initialText ?? "");
+  const [text, setText] = useState(p.memory?.text ?? p.initialText ?? "");
+  const restoreOffset = useRef(p.memory?.offset);
+  useEffect(() => {
+    if (p.memory) p.memory.text = text;
+  }, [text, p.memory]);
   const [files, setFiles] = useState<Picked[]>([]);
   const latest = useRef({ text, files });
   latest.current = { text, files };
@@ -699,6 +705,7 @@ export function ChatView(p: ChatViewProps) {
   const unseen = away ? Math.max(0, items.length - seen.current) : 0;
   const toBottom = () => {
     atBottom.current = true;
+    if (p.memory) delete p.memory.offset;
     seen.current = items.length;
     setAway(false);
     list.current?.scrollToEnd({ animated: true });
@@ -1030,8 +1037,8 @@ export function ChatView(p: ChatViewProps) {
         const card = (
           <ApprovalCard
             approval={item.approval}
-            canAnswer={p.canAnswer}
-            onAnswer={(allow, always) => p.onAnswer(item.approval.id, allow, always)}
+            canAnswer={p.canAnswer && !!p.onAnswer}
+            onAnswer={(allow, always) => p.onAnswer!(item.approval.id, allow, always)}
             onReply={p.onReply ? (answers) => p.onReply!(item.approval.id, answers) : undefined}
           />
         );
@@ -1073,6 +1080,7 @@ export function ChatView(p: ChatViewProps) {
           if (settling.current) return;
           const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
           const bottom = contentOffset.y + layoutMeasurement.height >= contentSize.height - 80;
+          if (p.memory) p.memory.offset = bottom ? undefined : Math.max(0, contentOffset.y);
           atBottom.current = bottom;
           if (bottom) seen.current = items.length;
           setAway(!bottom);
@@ -1083,7 +1091,12 @@ export function ChatView(p: ChatViewProps) {
         initialNumToRender={Math.min(Math.max(items.length, 10), 60)}
         onContentSizeChange={() => {
           if (!(settling.current || atBottom.current)) return;
-          list.current?.scrollToEnd({ animated: false });
+          if (settling.current && restoreOffset.current !== undefined) {
+            list.current?.scrollToOffset({ offset: restoreOffset.current, animated: false });
+            atBottom.current = false;
+          } else {
+            list.current?.scrollToEnd({ animated: false });
+          }
           if (settling.current && items.length) {
             if (settleTimer.current) clearTimeout(settleTimer.current);
             settleTimer.current = setTimeout(() => { settling.current = false; }, 600);

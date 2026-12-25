@@ -19,6 +19,7 @@ import { Running } from "../components/Running";
 import { active as exitActive, ask as askExit, ExitRow } from "../components/Exit";
 import { headerAction } from "../components/ui";
 import { choose, confirm } from "../lib/confirm";
+import { threadMemory } from "../lib/threadMemory";
 import { useFollowChat } from "../lib/chat";
 import { usePoll } from "../lib/hooks";
 import { canAdmin, canWrite, useClient, useSession } from "../lib/session";
@@ -30,9 +31,10 @@ export default function MainChat() {
   const router = useRouter();
   const client = useClient();
   const { me, demo, host } = useSession();
-  const { repo, draft } = useLocalSearchParams<{ repo: string; draft?: string }>();
+  const { repo, draft, legacyId } = useLocalSearchParams<{ repo: string; draft?: string; legacyId?: string }>();
+  const title = legacyId ? threadMemory(client, legacyId).title : undefined;
   const general = repo === GENERAL_CHAT;
-  const name = general ? "General" : (repo.split("/").pop() ?? repo);
+  const name = title ?? (general ? "Earlier conversations" : (repo.split("/").pop() ?? repo));
   // The first load opens the session; later ones (even before any entry) only read.
   const load = useMemo(() => {
     let opened = false;

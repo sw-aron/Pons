@@ -11,6 +11,7 @@ import type {
   ChatApproval,
   ChatEnded,
   ChatLog,
+  ChatThread,
   ChatOpened,
   ChatSent,
   ChatUnsent,
@@ -127,7 +128,27 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
   const defined = (o: Record<string, unknown>) =>
     Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null));
 
+  // Thread ids never enter the envelope's repository field, including
+  // after connecting a repo. Retry ids belong to the originating composer.
+  const thread = <T>(operation: Record<string, unknown>) =>
+    request<T>("", "chat_threads", { operation });
+
   return {
+    threads: {
+      list: () => thread<ChatThread[]>({ op: "list" }),
+      create: (request_id, options) => thread<ChatThread>({ op: "create", request_id, message: options?.message, repo: options?.repo }),
+      open: async (thread_id, since) => {
+        const result = await thread<{ thread: ChatThread; log: ChatLog }>({ op: "open", thread_id, since });
+        if (result.thread.thread_id !== thread_id) throw new Error("Host returned a different conversation");
+        return result;
+      },
+      send: (thread_id, request_id, message) => thread<{ message_id: number }>({ op: "send", thread_id, request_id, message }),
+      stop: (thread_id) => thread<ChatStatus>({ op: "stop", thread_id }),
+      rename: (thread_id, title) => thread<ChatThread>({ op: "rename", thread_id, title }),
+      connect: (thread_id, repo) => thread<ChatThread>({ op: "connect", thread_id, repo }),
+      archive: (thread_id) => thread<ChatThread>({ op: "archive", thread_id }),
+      restore: (thread_id) => thread<ChatThread>({ op: "restore", thread_id }),
+    },
     repos: () => op<RepoEntry[]>("repos"),
     remote: (repo) => request<RemoteStatus>(repo, "authority", { set: null, remote: null }),
     storage: (repo) => request<StorageSummary>(repo, "storage", {}),

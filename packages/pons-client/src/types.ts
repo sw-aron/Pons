@@ -727,6 +727,31 @@ export type ChatEntry = ChatEntryBase &
     /** An agent asks the owner for a secret (L120): a card; its state is in `status.secret_requests`. */
     | { kind: "secret_request"; id: number; name: string; reason: string; scope: "chat" | "lane" | "project"; asked_by: string }
   );
+/** A durable conversation. Only legacy_route names a repo-based chat endpoint. */
+export interface ChatThread {
+  thread_id: string;
+  title: string;
+  repo: string | null;
+  created_ms: number;
+  archived: boolean;
+  legacy_route?: string | null;
+  running?: boolean;
+  blocked?: boolean;
+  last_seq?: number;
+}
+
+export interface ChatThreads {
+  list(): Promise<ChatThread[]>;
+  create(requestId: string, options?: { message?: string; repo?: string }): Promise<ChatThread>;
+  open(id: string, since?: number): Promise<{ thread: ChatThread; log: ChatLog }>;
+  send(id: string, requestId: string, message: string): Promise<{ message_id: number }>;
+  stop(id: string): Promise<ChatStatus>;
+  rename(id: string, title: string): Promise<ChatThread>;
+  connect(id: string, repo: string): Promise<ChatThread>;
+  archive(id: string): Promise<ChatThread>;
+  restore(id: string): Promise<ChatThread>;
+}
+
 export interface ChatLog {
   entries: ChatEntry[];
   status: ChatStatus;

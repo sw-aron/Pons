@@ -169,3 +169,49 @@ test("General loads host models but sends the choice to the General chat", async
   assert.equal(sent.params.subscription, "codex");
   assert.equal(sent.params.model, "gpt-6-sol");
 });
+
+test("owner thread RPCs retain conversation identity across repo connection and lost replies", async () => {
+  const { f, calls } = fakeFetch((_url, init) => {
+    const { params: { operation } } = JSON.parse(String(init.body));
+    const result = operation.op === "open" ? { thread: { thread_id: operation.thread_id }, log: { entries: [] } } : {};
+    return { status: 200, body: { result } };
+  });
+  const api = remoteClient("https://paired.example", "test", { fetch: f }).threads!;
+  await api.list();
+  await api.create("create-1");
+  await api.open("a");
+  await api.connect("a", "/repo");
+  await api.send("a", "send-1", "hello");
+  await api.send("a", "send-1", "hello");
+  await api.open("b", 9);
+  await api.rename("a", "Chat: exact title ");
+  await api.stop("b");
+  await api.archive("b");
+  await api.restore("b");
+  const operations = calls.map(({ url, init }) => {
+    assert.equal(url, "https://paired.example/v1/rpc");
+    const rpc = JSON.parse(String(init.body));
+    assert.equal(rpc.repo, "");
+    assert.equal(rpc.method, "chat_threads");
+    return rpc.params.operation;
+  });
+  assert.deepEqual(operations, [
+    { op: "list" },
+    { op: "create", request_id: "create-1" },
+    { op: "open", thread_id: "a" },
+    { op: "connect", thread_id: "a", repo: "/repo" },
+    { op: "send", thread_id: "a", request_id: "send-1", message: "hello" },
+    { op: "send", thread_id: "a", request_id: "send-1", message: "hello" },
+    { op: "open", thread_id: "b", since: 9 },
+    { op: "rename", thread_id: "a", title: "Chat: exact title " },
+    { op: "stop", thread_id: "b" },
+    { op: "archive", thread_id: "b" },
+    { op: "restore", thread_id: "b" },
+  ]);
+});
+
+test("a mismatched thread reply never reaches the chat", async () => {
+  const { f } = fakeFetch(() => ({ status: 200, body: { result: { thread: { thread_id: "b" } } } }));
+  const api = remoteClient("https://paired.example", "test", { fetch: f }).threads!;
+  await assert.rejects(api.open("a"), /different conversation/);
+});

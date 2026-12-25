@@ -13,6 +13,7 @@ import type {
   ChatApproval,
   ChatEnded,
   ChatLog,
+  ChatThreads,
   ChatOpened,
   ChatSent,
   ChatUnsent,
@@ -61,6 +62,8 @@ import type {
  * (the key the daemon uses).
  */
 export interface PonsClient {
+  /** Owner-only conversation catalog, unavailable in the demo. */
+  threads?: ChatThreads;
   /** Projects this backend serves. */
   repos(): Promise<RepoEntry[]>;
   remote(repo: string): Promise<RemoteStatus>;

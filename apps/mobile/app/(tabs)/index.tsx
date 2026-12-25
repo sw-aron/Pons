@@ -1,12 +1,13 @@
-import { errorText, GENERAL_CHAT, type AgentRun, type ChatStatus, type LaneView, type RepoEntry } from "@pons/client";
-import { useRouter } from "expo-router";
-import { useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { errorText, GENERAL_CHAT, RemoteError, type ChatThread, type AgentRun, type ChatStatus, type LaneView, type RepoEntry } from "@pons/client";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useRef, useState } from "react";
+import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { ConnectionNote } from "../../components/HostBar";
 import { Screen } from "../../components/Screen";
-import { Empty, ErrorBox, Spinner } from "../../components/ui";
-import { anyChange, usePoll } from "../../lib/hooks";
-import { useClient } from "../../lib/session";
+import { Button, Empty, ErrorBox, Spinner } from "../../components/ui";
+import { anyChange, useAction, usePoll } from "../../lib/hooks";
+import { requestId, sessionKey, threadMemory } from "../../lib/threadMemory";
+import { useSession } from "../../lib/session";
 import { space, useTheme } from "../../lib/theme";
 
 interface Summary {
@@ -19,9 +20,23 @@ interface Summary {
 }
 
 export default function Projects() {
+  const { client, me } = useSession();
+  return <ChatList key={JSON.stringify([sessionKey(client), me?.id, me?.effective])} />;
+}
+
+function ChatList() {
   const t = useTheme();
   const router = useRouter();
-  const client = useClient();
+  const { client, me, host } = useSession();
+  const [query, setQuery] = useState("");
+  const [archived, setArchived] = useState(false);
+  const action = useAction();
+  const creation = useRef<string | null>(null);
+  const active = useRef(0);
+  useFocusEffect(useCallback(() => {
+    active.current++;
+    return () => { active.current++; };
+  }, []));
   const { data, error, loading, reload } = usePoll(
     async (): Promise<Summary[]> => {
       const repos = await client.repos();
@@ -48,23 +63,73 @@ export default function Projects() {
     5000,
     anyChange,
   );
-  // The general chat (L112), pinned above the projects. A host too old to
-  // have one answers with an error: then the row is omitted.
-  const general = usePoll(() => client.chatStatus(GENERAL_CHAT).catch(() => null), [], 5000, anyChange);
-  const status = general.data;
-  const generalState = chatState(status);
-  const pinned = status && (
-    <Pressable accessibilityRole="button" accessibilityHint="Open General chat"
-      onPress={() => router.push({ pathname: "/chat", params: { repo: GENERAL_CHAT } })}
-      style={({ pressed }) => [s.general, { borderColor: t.border, backgroundColor: pressed ? t.raised : t.bg }]}>
-      <Text style={[s.generalTitle, { color: t.text }]}>General</Text>
-      {!!generalState && <Text numberOfLines={2} style={[s.meta, { color: t.accText, flexShrink: 1 }]}>{generalState}</Text>}
-      <Text style={[s.arrow, { color: t.text3 }]}>›</Text>
-    </Pressable>
+  // Older hosts and restricted devices keep their previous chat routes.
+  const catalog = usePoll(async () => {
+    if (client.threads && me?.effective === "owner") {
+      try {
+        const threads = await client.threads.list();
+        // First sight of a conversation establishes this device's baseline.
+        for (const row of threads) threadMemory(client, row.thread_id).seen ??= row.last_seq;
+        return { threads, legacy: null };
+      } catch (e) {
+        if (!(e instanceof RemoteError) || (!/unknown variant/i.test(e.message) && e.status !== 403)) throw e;
+      }
+    }
+    return { threads: null, legacy: await client.chatStatus(GENERAL_CHAT).catch(() => null) };
+  }, [me?.effective], 5000);
+  const threads = catalog.data?.threads;
+  const open = (thread: ChatThread) => {
+    if (thread.legacy_route) {
+      const memory = threadMemory(client, thread.thread_id);
+      memory.seen = thread.last_seq;
+      memory.title = thread.title;
+      router.push({ pathname: "/chat", params: { repo: thread.legacy_route, legacyId: thread.thread_id } });
+    } else if (host) {
+      router.push({ pathname: "/thread", params: { id: thread.thread_id, hostId: host.id } });
+    }
+  };
+  const create = () => action.run("create", async () => {
+    if (!client.threads || !threads) return;
+    const generation = active.current;
+    const next = await client.threads.create(creation.current ??= requestId());
+    creation.current = null;
+    if (active.current === generation) open(next);
+  });
+  const visible = threads?.filter(row => row.archived === archived && row.title.toLowerCase().includes(query.trim().toLowerCase()));
+  const pinned = threads && (
+    <View style={{ paddingHorizontal: space.lg, paddingVertical: space.sm }}>
+      <Button title="New Chat" kind="primary" busy={!!action.busy} onPress={() => void create()} />
+    </View>
   );
   return (
-    <Screen pinned={pinned} onRefresh={async () => { await Promise.all([reload(), general.reload()]); }}>
+    <Screen pinned={pinned} onRefresh={async () => { await Promise.all([reload(), catalog.reload()]); }}>
       <ConnectionNote />
+      {catalog.error && <ErrorBox message={catalog.error} />}
+      {action.error && <ErrorBox message={action.error} />}
+      {catalog.data?.legacy && (
+        <Pressable accessibilityRole="button" style={s.row} onPress={() => router.push({ pathname: "/chat", params: { repo: GENERAL_CHAT } })}>
+          <Text style={[s.name, { color: t.text }]}>Earlier conversations</Text>
+          <Text style={[s.meta, { color: t.accText }]}>{chatState(catalog.data.legacy)}</Text>
+        </Pressable>
+      )}
+      {threads && <>
+        <View style={s.row}>
+          <TextInput placeholder="Search chats" accessibilityLabel="Search chats" value={query} onChangeText={setQuery}
+            placeholderTextColor={t.text3} style={{ flex: 1, backgroundColor: t.raised, color: t.text, borderRadius: 12, padding: 12, fontSize: 16 }} />
+          <Button title={archived ? "Recents" : "Archived"} onPress={() => setArchived(!archived)} />
+        </View>
+        {visible?.length === 0 && <Empty>{query ? "No matching chats" : archived ? "No archived chats" : "Start a conversation with New Chat."}</Empty>}
+        {visible?.map(row => {
+          const seen = threadMemory(client, row.thread_id).seen;
+          const state = [row.blocked ? "Needs attention" : row.running ? "Working" : "",
+            seen !== undefined && (row.last_seq ?? 0) > seen ? "Unread" : ""].filter(Boolean).join(" · ");
+          return <Pressable key={row.thread_id} accessibilityRole="button" onPress={() => open(row)}
+            style={({ pressed }) => [s.row, { backgroundColor: pressed ? t.raised : t.bg }]}>
+            <Text numberOfLines={2} style={[s.name, { flex: 1, color: t.text }]}>{row.title}</Text>
+            {!!state && <Text style={[s.meta, { color: t.accText }]}>{state}</Text>}
+          </Pressable>;
+        })}
+      </>}
       {error && <ErrorBox message={error} />}
       <Text accessibilityRole="header" style={[s.label, { color: t.text2 }]}>Projects</Text>
       {loading && !data && <Spinner />}
@@ -137,9 +202,6 @@ function ProjectThread({ project, showPath }: { project: Summary; showPath: bool
 }
 
 const s = StyleSheet.create({
-  general: { flexDirection: "row", alignItems: "center", minHeight: 66, gap: space.md, paddingHorizontal: space.lg, paddingVertical: space.lg, borderBottomWidth: StyleSheet.hairlineWidth },
-  generalTitle: { fontSize: 23, fontWeight: "600", letterSpacing: -0.5, flexGrow: 1 },
-  arrow: { fontSize: 24 },
   grow: { flex: 1, gap: 4, justifyContent: "center", minWidth: 0 },
   label: { fontSize: 14, fontWeight: "500", marginTop: 8, marginBottom: 6 },
   project: { borderBottomWidth: StyleSheet.hairlineWidth, paddingVertical: 6 },
