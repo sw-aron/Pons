@@ -1958,8 +1958,8 @@ function onMachineOf(repo: string | undefined): Record<string, unknown> {
 }
 
 export const api = {
-  threadEvidence: async (thread_id: string, op: "checkpoint" | "hold") =>
-    describeEvidence(thread_id, await request<ThreadEvidence>("", "chat_threads", { operation: { op, thread_id } })),
+  threadEvidence: async (thread_id: string, action: { op: "checkpoint" | "hold" } | { op: "release_reviewed"; cursor: string }) =>
+    describeEvidence(thread_id, await request<ThreadEvidence>("", "chat_threads", { operation: { ...action, thread_id } })),
   threads: () => request<Conversation[]>("", "chat_threads", { operation: { op: "list" } }),
   thread: (operation: Exclude<ThreadAction, { op: "send" }>) => request<Conversation>("", "chat_threads", { operation }),
   threadOpen: (thread_id: string, since?: number) =>

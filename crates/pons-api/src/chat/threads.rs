@@ -35,6 +35,10 @@ pub enum Operation {
     Hold {
         thread_id: String,
     },
+    ReleaseReviewed {
+        thread_id: String,
+        cursor: String,
+    },
     ReleaseHold {
         thread_id: String,
     },
@@ -471,6 +475,7 @@ pub fn dispatch(
         | Operation::Checkpoint { thread_id }
         | Operation::Observe { thread_id }
         | Operation::Hold { thread_id }
+        | Operation::ReleaseReviewed { thread_id, .. }
         | Operation::ReleaseHold { thread_id }
         | Operation::Preflight { thread_id, .. }
         | Operation::Snapshot { thread_id, .. }
@@ -502,6 +507,7 @@ pub fn dispatch(
         Operation::Checkpoint { .. }
         | Operation::Observe { .. }
         | Operation::Hold { .. }
+        | Operation::ReleaseReviewed { .. }
         | Operation::ReleaseHold { .. } => {
             let root = record.root(&base);
             let repo = record.thread.repo.as_deref();
@@ -512,6 +518,9 @@ pub fn dispatch(
                 Operation::Checkpoint { .. } => checkpoint::read(&root, repo),
                 Operation::Observe { .. } => checkpoint::observe(&root, repo),
                 Operation::Hold { .. } => checkpoint::hold(&root, repo),
+                Operation::ReleaseReviewed { cursor, .. } => {
+                    checkpoint::release_reviewed(&root, repo, &cursor)
+                }
                 Operation::ReleaseHold { .. } => checkpoint::release_hold(&root, repo),
                 _ => unreachable!(),
             }?;

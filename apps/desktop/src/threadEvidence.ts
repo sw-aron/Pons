@@ -8,6 +8,7 @@ interface Choice {
 
 export interface ThreadEvidence {
   thread_id: string;
+  release_cursor?: string | null;
   current: {
     held: boolean;
     observed_ms: number;
@@ -69,5 +70,7 @@ export function describeEvidence(id: string, evidence: ThreadEvidence) {
   for (const b of blockers) {
     if (b !== "owner_hold") lines.push(reasons.get(b) ?? "Unrecognized blocker");
   }
-  return { held: current.held, at: current.observed_ms, lines };
+  const cursor = evidence.release_cursor;
+  const release = current.held && typeof cursor === "string" && /^[0-9a-f]{64}$/.test(cursor) ? cursor : null;
+  return { held: current.held, at: current.observed_ms, lines, release };
 }

@@ -84,6 +84,8 @@ struct Snapshot {
     ci_checked_at: Option<i64>,
     decisions_rev: u64,
     decisions: Vec<Choice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_ids: Vec<u64>,
     pending_approvals: usize,
     held: bool,
 }
@@ -138,8 +140,10 @@ fn current(root: &Path, repo: Option<&str>) -> Result<Snapshot, String> {
     if state.landing_receipts.iter().any(|r| !r.valid(&scope)) {
         return Err("invalid landing evidence, preserve for recovery".into());
     }
+    let pending_ids: Vec<_> = approvals::pending(&state).iter().map(|a| a.id).collect();
     Ok(Snapshot {
-        pending_approvals: approvals::pending(&state).len(),
+        pending_approvals: pending_ids.len(),
+        pending_ids,
         landing_receipts: state.landing_receipts,
         landing_history_truncated: state.landing_history_truncated,
         version: 1,
@@ -169,15 +173,19 @@ pub(crate) fn held(root: &Path) -> Result<bool, String> {
 /// Detect holds placed and then released while a card was awaiting the
 /// owner. A fresh action still requires the normal policy and approval.
 pub(super) fn dispatch_generation(root: &Path) -> Result<Option<String>, String> {
-    let generation = match fs::read_to_string(chat_dir(root).join(GENERATION)) {
-        Ok(id) if id.len() == 64 && revision(&id) => Some(id),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        _ => return Err("cannot verify operation hold history".into()),
-    };
+    let generation = generation(root)?;
     if held(root)? {
         return Err("The owner put operations in this conversation on hold.".into());
     }
     Ok(generation)
+}
+
+fn generation(root: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(chat_dir(root).join(GENERATION)) {
+        Ok(id) if id.len() == 64 && revision(&id) => Ok(Some(id)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => Err("cannot verify operation hold history".into()),
+    }
 }
 
 fn previous(dir: &Path, current: &Snapshot) -> Result<Option<Snapshot>, String> {
@@ -219,14 +227,37 @@ fn save(dir: &Path, snapshot: &Snapshot) -> Result<(), String> {
     fs::rename(path, dir.join(FILE)).map_err(|_| "cannot publish checkpoint".into())
 }
 
-enum Action {
+// Rotate while the hold marker is present, including when another owner
+// reinforces an existing hold without changing any other evidence.
+fn rotate_generation(dir: &Path) -> Result<(), String> {
+    let mut file = pons_platform::private::create(&dir.join(GENERATION))
+        .map_err(|_| "hold retained: cannot record generation")?;
+    file.write_all(digest(&super::new_session_id()).as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "hold retained: cannot sync generation".into())
+}
+
+// Equality guard only. Authorization is always checked by catalog dispatch.
+fn review_facts(snapshot: &Snapshot) -> Value {
+    let mut facts = json!(snapshot);
+    facts["observed_ms"] = Value::Null;
+    facts
+}
+
+fn review_cursor(root: &Path, snapshot: &Snapshot) -> Result<String, String> {
+    Ok(digest(
+        &json!([generation(root)?, review_facts(snapshot)]).to_string(),
+    ))
+}
+
+enum Action<'a> {
     Read,
     Observe,
     Hold,
-    Release,
+    Release(Option<&'a str>),
 }
 
-fn project(root: &Path, repo: Option<&str>, action: Action) -> Result<Value, String> {
+fn project(root: &Path, repo: Option<&str>, action: Action<'_>) -> Result<Value, String> {
     let dir = chat_dir(root);
     // A lock separate from chat.json keeps catalog reads and turn delivery
     // independent. Read-only requests never replace pending recovery data.
@@ -242,6 +273,7 @@ fn project(root: &Path, repo: Option<&str>, action: Action) -> Result<Value, Str
         pons_platform::private::append(&dir.join(HOLD))
             .and_then(|f| f.sync_all())
             .map_err(|_| "cannot persist hold")?;
+        rotate_generation(&dir)?;
     }
     let mut now = current(root, repo)?;
     let prior = previous(&dir, &now)?;
@@ -257,18 +289,19 @@ fn project(root: &Path, repo: Option<&str>, action: Action) -> Result<Value, Str
     });
     // Release clears a manual stop only. Never consume an approval, alter a
     // queue or infer that any operational prerequisite has been satisfied.
-    let releasing = matches!(action, Action::Release) && now.held;
+    if let Action::Release(Some(expected)) = action
+        && (!now.held || review_cursor(root, &now)? != expected)
+    {
+        return Err("hold changed: review the current checkpoint".into());
+    }
+    let releasing = matches!(action, Action::Release(_)) && now.held;
     if releasing {
         if interrupted
             || mismatch
             || repo.is_some() && now.source_revision.is_none()
-            || prior.as_ref().is_none_or(|old| {
-                old.decisions_rev != now.decisions_rev
-                    || old.pending_approvals != now.pending_approvals
-                    || old.landing_receipts != now.landing_receipts
-                    || old.cached_ci != now.cached_ci
-                    || old.ci_checked_at != now.ci_checked_at
-            })
+            || prior
+                .as_ref()
+                .is_none_or(|old| review_facts(old) != review_facts(&now))
         {
             return Err("hold retained: review and refresh changed or incomplete evidence".into());
         }
@@ -332,20 +365,26 @@ fn project(root: &Path, repo: Option<&str>, action: Action) -> Result<Value, Str
         save(&dir, &now)?;
         if releasing {
             // Publish the new generation before clearing the stop marker.
-            let mut generation = pons_platform::private::create(&dir.join(GENERATION))
-                .map_err(|_| "hold retained: cannot record release")?;
-            generation
-                .write_all(digest(&super::new_session_id()).as_bytes())
-                .and_then(|_| generation.sync_all())
-                .map_err(|_| "hold retained: cannot sync release")?;
+            rotate_generation(&dir)?;
             fs::remove_file(dir.join(HOLD)).map_err(|_| "hold retained: could not clear marker")?;
         }
     }
     let saved = if persist { Some(&now) } else { prior.as_ref() };
+    let cursor = if now.held
+        && !interrupted
+        && !mismatch
+        && (repo.is_none() || now.source_revision.is_some())
+        && let Some(old) = saved
+        && review_facts(old) == review_facts(&now)
+    {
+        Some(review_cursor(root, &now)?)
+    } else {
+        None
+    };
     // Always report decisions from the canonical chat even on a historical
     // read. A stale selected option must not survive an unsend or dismissal.
     Ok(json!({
-        "current":now, "saved_at_ms":saved.map(|s|s.observed_ms),
+        "release_cursor":cursor,"current":now, "saved_at_ms":saved.map(|s|s.observed_ms),
         "saved_revision":saved.and_then(|s|s.source_revision.as_ref()),
         "blockers":blockers, "deployment_base":null,
         "can_resume":false,"requires_live_preflight":true,
@@ -366,7 +405,15 @@ pub(crate) fn hold(root: &Path, repo: Option<&str>) -> Result<Value, String> {
 
 /// Called only on an explicit owner action. Clearing a hold is not resuming.
 pub(crate) fn release_hold(root: &Path, repo: Option<&str>) -> Result<Value, String> {
-    project(root, repo, Action::Release)
+    project(root, repo, Action::Release(None))
+}
+
+pub(crate) fn release_reviewed(
+    root: &Path,
+    repo: Option<&str>,
+    cursor: &str,
+) -> Result<Value, String> {
+    project(root, repo, Action::Release(Some(cursor)))
 }
 
 #[cfg(test)]
@@ -383,6 +430,34 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         chat::open(&root, None).unwrap();
         root
+    }
+
+    #[test]
+    fn reviewed_release_is_bound_to_one_hold_and_its_evidence() {
+        let a = conversation("review-held");
+        let b = conversation("review-peer");
+        let first = hold(&a, None).unwrap()["release_cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        hold(&b, None).unwrap();
+        assert!(release_reviewed(&b, None, &first).is_err());
+        assert!(held(&b).unwrap());
+        assert_eq!(read(&a, None).unwrap()["release_cursor"], first);
+        hold(&a, None).unwrap();
+        assert!(release_reviewed(&a, None, &first).is_err());
+        assert!(held(&a).unwrap());
+        let second = read(&a, None).unwrap()["release_cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let result = release_reviewed(&a, None, &second).unwrap();
+        assert_eq!(result["can_resume"], false);
+        assert!(result["release_cursor"].is_null());
+        assert!(release_reviewed(&a, None, &second).is_err());
+        hold(&a, None).unwrap();
+        assert!(release_reviewed(&a, None, &second).is_err());
+        assert!(held(&a).unwrap());
     }
 
     #[test]
@@ -424,6 +499,10 @@ mod tests {
             assert_eq!(before["current"]["decisions"][0]["recommended_option"], 1);
             assert!(before["current"]["decisions"][0]["selected_option"].is_null());
         }
+        let stale = hold(&a, None).unwrap()["release_cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         decisions::answer(
             &a,
             &DecisionAnswer {
@@ -436,6 +515,10 @@ mod tests {
         )
         .unwrap();
         let updated = read(&a, None).unwrap();
+        assert!(updated["release_cursor"].is_null());
+        observe(&a, None).unwrap();
+        assert!(release_reviewed(&a, None, &stale).is_err());
+        assert!(held(&a).unwrap());
         assert_eq!(updated["current"]["decisions"][0]["selected_option"], 2);
         hold(&a, None).unwrap();
         chat::reset(&a).unwrap();

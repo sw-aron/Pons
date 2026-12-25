@@ -2390,8 +2390,15 @@ The desktop catalog reports holds separately from pending owner requests.
 Opening Operation details reads a timestamped checkpoint for that thread.
 Refresh reads again without saving or resuming. Each reply identifies its
 thread. The desktop shows only option numbers, local landing outcomes and
-known blocker descriptions. Placing a hold requires confirmation. Owner
-release remains available through CLI and MCP after reviewing evidence.
+known blocker descriptions. Both placing and releasing a hold require
+confirmation. The desktop uses only `release_reviewed` with the cursor
+returned by the held checkpoint. The same operation is available to the
+owner through CLI and MCP. A new hold, even while already held, changes
+the generation. Under the checkpoint lock the daemon compares the cursor
+with that generation and the current evidence, including pending approval
+IDs, then checks the saved evidence. Observation time alone can differ.
+The cursor grants no permission. A failed release requires fresh review
+and never falls back to an unconditional request or resumes work.
 
 The desktop Activity panel remembers visibility per chat and becomes a
 sheet below 850px. Events, reported workers, captured logs, checks and

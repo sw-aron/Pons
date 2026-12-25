@@ -266,7 +266,7 @@ pub struct ChatLogArgs {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadArgs {
-    /// create, list, open, waiting, snapshot, preflight, checkpoint, observe, hold, release_hold, send, stop, archive, restore, rename or connect.
+    /// create, list, open, waiting, snapshot, preflight, checkpoint, observe, hold, release_reviewed, release_hold, send, stop, archive, restore, rename or connect.
     op: String,
     /// Stable retry key for create or send. Use a fresh key per intentional chat.
     #[arg(long)]
@@ -300,7 +300,7 @@ pub struct ThreadArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     since: Option<u64>,
-    /// Opaque previous status cursor for snapshot.
+    /// Previous status cursor for snapshot. For release_reviewed, use the exact release_cursor from the reviewed checkpoint. Never retry with release_hold on failure.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     cursor: Option<String>,
@@ -4220,7 +4220,7 @@ repo through Pons); every pons_chat_* tool takes it."
     }
 
     #[tool(
-        description = "Local owner conversation catalog. Create, list, open, snapshot, preflight, checkpoint, observe, hold, release_hold, send, stop, archive, restore, rename or connect. Messages run on the local daemon. Archiving preserves work."
+        description = "Local owner conversation catalog. Create, list, open, snapshot, preflight, checkpoint, observe, hold, release_reviewed, release_hold, send, stop, archive, restore, rename or connect. Messages run on the local daemon. Archiving preserves work."
     )]
     async fn pons_chat_threads(
         &self,

@@ -9,7 +9,7 @@ const read = (overrides = {}) => describeEvidence("a", { thread_id: "a", current
 test("evidence belongs to the open thread and requires explicit hold state", () => {
   assert.throws(() => read({ thread_id: "b" }));
   assert.throws(() => read({ current: { ...current, held: null } }));
-  assert.deepEqual(read(), { held: true, at: 42, lines: ["Decision 7 · Selected option 2 · Suggested option 1"] });
+  assert.deepEqual(read(), { held: true, at: 42, release: null, lines: ["Decision 7 · Selected option 2 · Suggested option 1"] });
 });
 
 test("withdrawals and custom answers never inherit an option or disclose text", () => {
@@ -26,4 +26,14 @@ test("distinguish local evidence from incomplete work and unknown deployment", (
     blockers: ["unknown_deployment_base", "secret"] });
   assert.deepEqual(result.lines, ["Landed locally · aaaaaaaaaaaa", "Landing unverified", "Landing unverified",
     "Deployed revision unknown", "Unrecognized blocker"]);
+});
+
+test("release requires a held checkpoint and a valid review cursor", () => {
+  const release_cursor = "b".repeat(64);
+  assert.equal(read({ release_cursor }).release, release_cursor);
+  assert.equal(read({ release_cursor, current: { ...current, held: false } }).release, null);
+  for (const malformed of [null, "abc", 123, [release_cursor]]) {
+    assert.equal(read({ release_cursor: malformed }).release, null);
+  }
+  assert.ok(!read({ release_cursor }).lines.join().includes(release_cursor));
 });
