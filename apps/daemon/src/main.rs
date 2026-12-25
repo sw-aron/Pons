@@ -26,6 +26,7 @@ mod watch;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +62,7 @@ pub(crate) struct Daemon {
     remote: remote::Shared,
     /// Repos whose main chat this process is running turns for.
     chats: Arc<Mutex<HashSet<PathBuf>>>,
+    shutting_down: Arc<AtomicBool>,
     /// Chats whose `!` commands this process follows (#147).
     shells: Arc<Mutex<HashSet<pons_api::chat::shell::Target>>>,
 }
@@ -70,7 +72,7 @@ impl Daemon {
     /// chat's runner lock also keeps out other processes). Turn progress
     /// goes out as `chat` events on `/v1/events`.
     pub(crate) fn ensure_chat_runner(&self, runtime: &tokio::runtime::Handle, root: &Path) {
-        if !pons_api::chat::needs_runner(root) {
+        if self.shutting_down.load(Ordering::Relaxed) || !pons_api::chat::needs_runner(root) {
             return;
         }
         if !self
@@ -87,10 +89,11 @@ impl Daemon {
         runtime.spawn_blocking(move || {
             log(&format!("chat: running turns for {}", root.display()));
             // The shared event feed has no per-conversation authorization.
+            let stopping = || daemon.shutting_down.load(Ordering::Relaxed);
             let drained = if pons_api::chat::threads::workspace(&root) {
-                pons_api::chat::drain(&root, &|_| {})
+                pons_api::chat::drain_until_shutdown(&root, &stopping, &|_| {})
             } else {
-                pons_api::chat::drain(&root, &events::emit)
+                pons_api::chat::drain_until_shutdown(&root, &stopping, &events::emit)
             };
             if let Err(e) = &drained {
                 log(&format!("chat: {}: {e}", root.display()));
@@ -286,6 +289,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
         debounce: Duration::from_millis(args.debounce_ms),
         remote: Arc::new(Mutex::new(None)),
         chats: Arc::new(Mutex::new(HashSet::new())),
+        shutting_down: Arc::new(AtomicBool::new(false)),
         shells: Arc::new(Mutex::new(HashSet::new())),
     };
 
@@ -394,6 +398,7 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
             _ = shutdown.recv() => break,
         }
     }
+    daemon.shutting_down.store(true, Ordering::Relaxed);
     log("shutting down");
     listener.close();
     // `!` commands don't outlive the daemon that ran them (#147).

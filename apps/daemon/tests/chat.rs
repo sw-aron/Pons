@@ -395,6 +395,30 @@ async fn ponsd_runs_chat_turns_streams_them_and_survives_a_restart() {
     // The live process carried on through the restart: no new one.
     assert!(!setup.out.join("args-1.txt").exists());
 
+    // A graceful restart must also return while the detached turn is
+    // running. Signal only this test daemon, never the provider group.
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &daemon.id().unwrap().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), daemon.wait())
+            .await
+            .expect("daemon waited for the live turn")
+            .unwrap()
+            .success()
+    );
+    drop(client);
+    let (mut daemon, _) = setup.ponsd(false).await;
+    let mut client = Client::connect(&setup.socket).await.unwrap();
+    let status = client.call(&root, Request::ChatStatus).await.unwrap();
+    assert_eq!(status["running"], true, "{status}");
+    assert_eq!(status["turn"], 2);
+    assert!(!setup.out.join("args-1.txt").exists());
+
     // Stop interrupts it; the new daemon records the end.
     let stopped = client
         .call(

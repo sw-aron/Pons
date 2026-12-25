@@ -398,7 +398,11 @@ impl Tail {
 /// Run the chat with a live process until there's nothing left to do (no
 /// process, nothing queued, no turn), or live turns turn out unsupported.
 /// The caller holds the runner lock.
-pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
+pub(crate) fn run(
+    root: &Path,
+    stopping: &dyn Fn() -> bool,
+    emit: &dyn Fn(Value),
+) -> Result<(), String> {
     let dir = chat_dir(root);
     let mut tail: Option<Tail> = None;
     // Processes this runner started, with a handle on their FIFO: until the
@@ -440,6 +444,20 @@ pub(crate) fn run(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
             None => tail = None,
         }
         let state = read_state(&dir, root);
+        if stopping() {
+            // A new wrapper must have opened its FIFO before we can drop
+            // the original handle. Its first JSON output proves that.
+            if state
+                .live
+                .as_ref()
+                .is_some_and(|p| children.contains_key(&p.n))
+                && !tail.as_ref().is_some_and(|t| t.any_json)
+            {
+                std::thread::sleep(POLL);
+                continue;
+            }
+            return Ok(());
+        }
         timers(root, &state)?;
         if state.live.as_ref().is_some_and(|p| p.closing.is_some()) {
             std::thread::sleep(POLL);

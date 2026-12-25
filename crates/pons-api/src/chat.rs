@@ -2299,8 +2299,22 @@ pub fn needs_runner(root: &Path) -> bool {
 /// (`{"type":"chat","event":"entry",...}`) and status changes
 /// (`{"type":"chat","event":"status",...}`) as they happen. Blocking.
 pub fn drain(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
+    drain_until_shutdown(root, &|| false, emit)
+}
+
+/// A daemon can relinquish a file-backed turn between polls. The detached
+/// process, raw log, queue and turn identity survive for its successor.
+/// A Codex stdio session still owns its transport until its runner returns.
+pub fn drain_until_shutdown(
+    root: &Path,
+    stopping: &dyn Fn() -> bool,
+    emit: &dyn Fn(Value),
+) -> Result<(), String> {
     let dir = chat_dir(root);
     loop {
+        if stopping() {
+            return Ok(());
+        }
         let lock = runner_lock(&dir)?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -2314,22 +2328,25 @@ pub fn drain(root: &Path, emit: &dyn Fn(Value)) -> Result<(), String> {
             if let Some(turn) = read_state(&dir, root).running
                 && turn.live.is_none()
             {
-                follow(root, turn, emit)?;
+                follow(root, turn, stopping, emit)?;
             }
             let state = read_state(&dir, root);
+            if stopping() {
+                return Ok(());
+            }
             if live::enabled(&state) || state.live.is_some() {
-                live::run(root, emit)?;
+                live::run(root, stopping, emit)?;
             }
             if !live::enabled(&read_state(&dir, root)) {
                 loop {
-                    if read_state(&dir, root).backend != ChatBackend::Claude {
+                    if stopping() || read_state(&dir, root).backend != ChatBackend::Claude {
                         break;
                     }
                     let briefing = next_turn_briefing(root);
                     let Some(turn) = start_turn(root, briefing, emit)? else {
                         break;
                     };
-                    follow(root, turn, emit)?;
+                    follow(root, turn, stopping, emit)?;
                 }
             }
         }
@@ -2698,7 +2715,12 @@ pub(crate) fn chat_sandbox(
 
 /// Follow a turn's raw log into the transcript until the process exits, then
 /// record how it ended. Resumes where an earlier runner left off.
-fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), String> {
+fn follow(
+    root: &Path,
+    turn: RunningTurn,
+    stopping: &dyn Fn() -> bool,
+    emit: &dyn Fn(Value),
+) -> Result<(), String> {
     let dir = chat_dir(root);
     let n = turn.turn;
     let log_path = turn_file(&dir, n, "log");
@@ -2714,6 +2736,9 @@ fn follow(root: &Path, turn: RunningTurn, emit: &dyn Fn(Value)) -> Result<(), St
     let mut line_no = 0u64;
     let mut pending: Vec<u8> = Vec::new();
     loop {
+        if stopping() {
+            return Ok(());
+        }
         // Look before reading, so the last read sees everything written
         // before the exit.
         let finished = exit_path.exists() || turn.pid == 0 || !pid_alive(turn.pid);
@@ -4352,7 +4377,45 @@ warning: something on stderr
         let dir = chat_dir(root);
         std::fs::write(turn_file(&dir, turn.turn, "log"), stream).unwrap();
         std::fs::write(turn_file(&dir, turn.turn, "exit"), "0\n").unwrap();
-        follow(root, turn, &|_| {}).unwrap();
+        follow(root, turn, &|| false, &|_| {}).unwrap();
+    }
+
+    #[test]
+    fn graceful_shutdown_leaves_turn_and_queue_for_the_next_runner() {
+        let root = temp_home().join("shutdown-during-follow");
+        std::fs::create_dir_all(&root).unwrap();
+        let enqueue = |text: &str| {
+            send(
+                &root,
+                &ChatSendOptions {
+                    text: text.into(),
+                    from: Some("human:me".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        enqueue("first");
+        let turn = fake_running_turn(&root, ChatBackend::Claude);
+        enqueue("next");
+        let dir = chat_dir(&root);
+        let before = std::fs::read(dir.join("chat.json")).unwrap();
+        let polls = std::cell::Cell::new(0);
+        drain_until_shutdown(
+            &root,
+            &|| {
+                polls.set(polls.get() + 1);
+                polls.get() > 1
+            },
+            &|_| panic!("detaching must not finish a turn"),
+        )
+        .unwrap();
+        assert!(polls.get() >= 2);
+        assert_eq!(std::fs::read(dir.join("chat.json")).unwrap(), before);
+        assert!(needs_runner(&root));
+        let state = read_state(&dir, &root);
+        assert_eq!(state.running.unwrap().turn, turn.turn);
+        assert_eq!(state.queue[0].text, "next");
     }
 
     fn fake_running_turn(root: &Path, backend: ChatBackend) -> RunningTurn {

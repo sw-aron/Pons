@@ -2234,6 +2234,11 @@ Claude under the external sandbox retains an empty tool set until a
 dedicated sandbox channel can enforce this scope.
 Peer and phone callers require owner rights on the host and each connected
 repository. Legacy history still opens through its original authorized route.
+On graceful shutdown the daemon releases its file-backed Claude runner
+locks between polls. A newly started live wrapper must first produce JSON
+or exit so its FIFO input survives. The replacement daemon replays raw logs
+from the recorded cursor without completing the turn or clearing its queue.
+Codex stdio sessions retain their existing lifecycle.
 Thread entries never go to the shared event feed. New conversations use
 the selected provider with project tools withheld until scoped dispatch.
 A bounded open reads complete JSONL records backwards from a fixed EOF.
