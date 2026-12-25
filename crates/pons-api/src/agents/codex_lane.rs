@@ -3,6 +3,48 @@
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
+// Codex filters the environment of stdio servers. Forward names only,
+// keeping credentials and all other child variables out of MCP overrides.
+const RUN: [&str; 5] = [
+    "PONS_LANE",
+    "PONS_AGENT_REPO",
+    "PONS_ACTOR",
+    "PONS_THREAD",
+    "PONS_AGENT_KIND",
+];
+const ROUTE: [&str; 3] = ["PONS_HOME", "PONS_SOCKET", "PONS_DAEMON"];
+const MISMATCH: &str = "Codex lane MCP launch context missing or changed";
+
+pub(super) fn reserved(name: &str) -> bool {
+    RUN.contains(&name) || ROUTE.contains(&name) || matches!(name, "HOME" | "CODEX_HOME")
+}
+
+// A consistency check for lost or substituted launch fields, not a secret
+// or an authorization token. Tool access still follows the normal run policy.
+fn binding(cwd: &Path, read: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let path = pons_platform::paths::canonicalize(cwd).map_err(|_| MISMATCH)?;
+    let values = RUN.map(&read);
+    if values
+        .iter()
+        .any(|v| v.as_deref().is_none_or(|s| s.trim().is_empty()))
+    {
+        return Err(MISMATCH.into());
+    }
+    let bytes = serde_json::to_vec(&(path, values, ROUTE.map(read))).map_err(|_| MISMATCH)?;
+    Ok(Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+pub fn check_codex_lane_binding(cwd: &Path, expected: &str) -> Result<(), String> {
+    if binding(cwd, |k| std::env::var(k).ok())? != expected {
+        return Err(MISMATCH.into());
+    }
+    Ok(())
+}
+
 const INVALID: &str =
     "Cannot establish Codex lane MCP settings. Check the local Codex configuration.";
 const LIMIT: u64 = 2 * 1024 * 1024;
@@ -42,6 +84,7 @@ pub(super) fn args(
     lane: &Path,
     root: &Path,
     door: Option<(PathBuf, Vec<String>)>,
+    identity: &[(&str, String)],
 ) -> Result<Vec<String>, String> {
     let mut servers = Map::new();
     if let Some(table) = config.get("mcp_servers") {
@@ -93,7 +136,25 @@ pub(super) fn args(
             if command != "pons" && Path::new(command) != bin {
                 return Err(INVALID.into());
             }
-            servers.insert(name.clone(), json!({"command":bin,"args":["mcp"]}));
+            if door.is_none() {
+                let expected = binding(lane, |key| {
+                    if ROUTE.contains(&key) {
+                        return std::env::var(key).ok();
+                    }
+                    identity
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| v.clone())
+                })?;
+                let names: Vec<_> = RUN.into_iter().chain(ROUTE).collect();
+                servers.insert(
+                    name.clone(),
+                    json!({
+                        "command":bin,"args":["mcp","--lane-binding",expected],
+                        "env_vars":names,"required":true
+                    }),
+                );
+            }
         }
     }
     if let Some((command, args)) = door {
@@ -140,7 +201,14 @@ mod tests {
                 vec!["mcp".into(), "--door".into(), "test".into()],
             )
         });
-        let argv = args(&settings(tmp.path())?, tmp.path(), tmp.path(), door)?;
+        let identity = RUN.map(|key| (key, "private-value".to_owned()));
+        let argv = args(
+            &settings(tmp.path())?,
+            tmp.path(),
+            tmp.path(),
+            door,
+            &identity,
+        )?;
         assert!(!argv.join(" ").contains("private-value"));
         let values = argv
             .as_chunks::<2>()
@@ -184,6 +252,33 @@ plugins = true"#;
     }
 
     #[test]
+    fn lane_binding_covers_identity_route_and_directory() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let known = |k: &str| Some(k.to_owned());
+        let expected = binding(a.path(), known).unwrap();
+        assert_ne!(binding(b.path(), known).unwrap(), expected);
+        for name in RUN.into_iter().chain(ROUTE) {
+            assert!(reserved(name));
+            assert_ne!(
+                binding(a.path(), |k| (k != name).then(|| k.to_owned()))
+                    .ok()
+                    .as_ref(),
+                Some(&expected)
+            );
+            assert_ne!(
+                binding(a.path(), |k| if k == name {
+                    Some("changed".into())
+                } else {
+                    known(k)
+                })
+                .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn respects_disabled_pons_and_refuses_ambiguous_transports() {
         let disabled = "[mcp_servers.pons]\nenabled=false";
         assert_eq!(
@@ -192,7 +287,21 @@ plugins = true"#;
         );
         assert!(flags(disabled, true).is_err());
         let local = "[mcp_servers.pons]\ncommand='pons'\nargs=['mcp']";
-        assert!(flags(local, false).is_ok());
+        let ordinary = flags(local, false).unwrap();
+        let server = &ordinary["mcp_servers"]["pons"];
+        assert_eq!(server["args"][1].as_str(), Some("--lane-binding"));
+        assert_eq!(server["required"].as_bool(), Some(true));
+        assert_eq!(
+            server["env_vars"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            RUN.into_iter().chain(ROUTE).collect::<Vec<_>>()
+        );
+        let door = flags(local, true).unwrap();
+        assert!(door["mcp_servers"]["pons"].get("env_vars").is_none());
         for input in [
             format!("{local}\nenv={{TOKEN='private-value'}}"),
             "[mcp_servers.pons]\nurl='private-value'".into(),

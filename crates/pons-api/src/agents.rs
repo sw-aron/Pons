@@ -17,6 +17,7 @@
 
 mod codex_lane;
 use crate::titles::short_intent;
+pub use codex_lane::check_codex_lane_binding;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -809,6 +810,7 @@ pub(crate) fn spawn_reserved(
         ("PONS_THREAD", format!("pons:agent/{lane}")),
         ("PONS_LANE", lane.to_owned()),
         ("PONS_AGENT_REPO", repo_str.clone()),
+        ("PONS_AGENT_KIND", spec.kind.clone()),
     ];
     // In the sandbox when the owner says so; Codex keeps its own but in
     // Full access (one doesn't start inside another).
@@ -841,15 +843,16 @@ pub(crate) fn spawn_reserved(
             if injection
                 .names()
                 .iter()
-                .any(|key| matches!(key.as_str(), "HOME" | "CODEX_HOME"))
+                .any(|key| codex_lane::reserved(key))
             {
-                return Err("A lane secret cannot change the Codex configuration directory".into());
+                return Err("A lane secret cannot change Codex identity or routing".into());
             }
             argv.extend(codex_lane::args(
                 &codex_lane::inventory()?,
                 Path::new(&view.lane.path),
                 &root,
                 sandbox.as_ref().map(|s| s.mcp_command()),
+                &identity,
             )?);
             argv.push("--".into());
         }

@@ -547,6 +547,9 @@ enum Command {
         /// Enforce the chat policy through ponsd, bound to this session by Pons.
         #[arg(long, value_name = "SESSION_ID")]
         enforce: Option<String>,
+        /// Require the original Codex lane environment before serving tools.
+        #[arg(long, hide = true, conflicts_with_all = ["door", "enforce"])]
+        lane_binding: Option<String>,
     },
     /// Manage ponsd, the background daemon.
     #[command(subcommand)]
@@ -4052,7 +4055,13 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Mcp {
             door: None,
             enforce,
-        } => mcp::serve(cwd, enforce).await,
+            lane_binding,
+        } => {
+            if let Some(expected) = lane_binding {
+                pons_api::check_codex_lane_binding(&cwd, &expected).map_err(anyhow::Error::msg)?;
+            }
+            mcp::serve(cwd, enforce).await
+        }
         Command::Mcp {
             door: Some(socket), ..
         } => {

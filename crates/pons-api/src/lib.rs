@@ -82,7 +82,7 @@ pub use agent_queue::{
 pub use agent_setup::{AgentCli, AgentSetup, agent_setup, extend_process_path};
 pub use agents::{
     AgentLog, AgentRun, AgentStartOptions, Step, agent_list, agent_log, agent_start,
-    agent_start_scoped, agent_start_with, agent_stop, render_log,
+    agent_start_scoped, agent_start_with, agent_stop, check_codex_lane_binding, render_log,
 };
 pub use ask::{AskChange, AskContext, AskFile, AskMatch, AskOptions, AskOutcome, ask};
 pub use chat::approvals::{Approval, ApprovalAnswer, ApprovalRequest, ApprovalStatus};

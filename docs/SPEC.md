@@ -1864,6 +1864,14 @@ configuration stop launch before run archival. Config values and parse
 errors stay out of diagnostics. This narrows inheritance but does not
 attest the effective inventory of a running Codex process (#271).
 
+Codex filters the environment passed to stdio MCP servers. When the
+owner has enabled the standard Pons server, the lane launch requires it
+and names the lane, actor, thread, run kind, repository and Pons routing
+variables to forward. Before serving tools the child checks these values
+and its working directory against the launch fingerprint. Missing or
+changed context fails startup. This detects lost context and conveys no
+authority. Sandboxed workers continue to use their dedicated door.
+
 When a run ends, its start and end time, duration, exit code and usage are
 parsed from the log: for Claude Code the final `result` event's
 `total_cost_usd`, `usage` (input, output, cache read and cache write tokens)
