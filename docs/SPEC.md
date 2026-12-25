@@ -2201,6 +2201,12 @@ receipt for the displayed request and repository association. Ownership
 and answer permissions still apply. Holds and archived chats permit
 dismissal only. The MCP thread tool exposes no answer fields.
 
+The phone Inbox reads pending cards only for blocked independent chats.
+An owner can answer questions or deny requests there. Allowing a tool
+once requires opening that conversation and reviewing its arguments.
+The phone checks the receipt again after fetching details. A change of
+paired session invalidates the card, even for the same host.
+
 Open can take a sequence cursor. Stop interrupts only the selected turn.
 Archive hides a thread without stopping its work. Restore brings it back.
 The daemon recovers active workspaces under the existing runner lock.

@@ -7,7 +7,8 @@ import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { SecretRequestCard, secretActions } from "../../components/Secrets";
-import { hasEarlierChat, inboxRequests, requestExpiry, requestKey } from "../../lib/inboxRequests";
+import { ThreadRequest } from "../../components/ThreadRequest";
+import { conversationInbox, inboxRequests, requestExpiry, requestKey } from "../../lib/inboxRequests";
 import { Decisions } from "../../components/Decisions";
 import { sessionKey } from "../../lib/threadMemory";
 import { ApprovalCard } from "../../components/Chat";
@@ -21,6 +22,7 @@ import { space, useTheme } from "../../lib/theme";
 
 interface Waiting {
   generation: number;
+  chats: Awaited<ReturnType<typeof conversationInbox>>;
   decisions: { repo: RepoEntry; cards: Decision[] }[];
   approvals: { repo: RepoEntry; approval: ChatApproval; offset: number }[];
   secrets: { repo: RepoEntry; request: SecretRequest; offset: number }[];
@@ -59,12 +61,12 @@ function HostInbox() {
   const { data, error, loading, reload } = usePoll(
     async (): Promise<Waiting> => {
       const active = generation.current;
-      const [repos, earlier] = await Promise.all([
-        client.repos(), admin && hasEarlierChat(client, GENERAL_CHAT),
+      const [repos, chats] = await Promise.all([
+        client.repos(), admin ? conversationInbox(client, GENERAL_CHAT) : { rows: [], earlier: false, incomplete: false },
       ]);
       // The old host chat can still have pending cards. It has no lanes.
       const routes = repos.filter(repo => repo.path !== GENERAL_CHAT);
-      if (earlier) routes.push({ path: GENERAL_CHAT, name: "Earlier conversations", added_at: 0 });
+      if (chats.earlier) routes.push({ path: GENERAL_CHAT, name: "Earlier conversations", added_at: 0 });
       const per = await Promise.all(
         routes.map(async (repo) => {
           const legacy = repo.path === GENERAL_CHAT;
@@ -89,7 +91,7 @@ function HostInbox() {
         }),
       );
       return {
-        generation: active,
+        generation: active, chats,
         decisions: per.filter(p => p.decisions.length).map(p => ({ repo: p.repo, cards: p.decisions })),
         secrets: per.flatMap(p => p.secrets),
         approvals: per.flatMap((p) => p.approvals),
@@ -103,7 +105,7 @@ function HostInbox() {
   );
 
   const fresh = focused && !error && data?.generation === generation.current;
-  const timed = !!(data?.approvals.length || data?.secrets.length);
+  const timed = !!(data?.chats.rows.length || data?.approvals.length || data?.secrets.length);
   useEffect(() => {
     if (!focused || !timed) return;
     const timer = setInterval(() => setNow(Date.now()), 10_000);
@@ -111,6 +113,7 @@ function HostInbox() {
   }, [focused, timed]);
   const visible = (row: { offset: number }, expires?: number | null) =>
     !requestExpiry(expires, now + row.offset).expired;
+  const requests = data?.chats.rows.filter(row => visible(row, row.card.expires_at)) ?? [];
   const approvals = data?.approvals.filter(row => visible(row, row.approval.expires_at)) ?? [];
   const secrets = data?.secrets.filter(row => visible(row, row.request.expires_at)) ?? [];
   const origin = (repo: RepoEntry, lane: string | null | undefined, expiry: string) => (
@@ -135,7 +138,7 @@ function HostInbox() {
     await reload();
   };
 
-  const count = (data?.decisions.reduce((n, row) => n + row.cards.length, 0) ?? 0) + approvals.length + secrets.length + (data?.protectedLanes.length ?? 0);
+  const count = (data?.decisions.reduce((n, row) => n + row.cards.length, 0) ?? 0) + requests.length + approvals.length + secrets.length + (data?.protectedLanes.length ?? 0);
   return (
     <Screen onRefresh={reload}>
       <ConnectionNote />
@@ -143,9 +146,10 @@ function HostInbox() {
       {data && data.unavailable.length > 0 && (
         <Text style={{ color: t.text2, fontSize: 13 }}>Couldn't check {data.unavailable.map((r) => r.name).join(", ")}.</Text>
       )}
+      {data?.chats.incomplete && <Text style={{ color: t.text2 }}>Some chat requests could not be shown. Refresh after answering.</Text>}
       {loading && !data && <Spinner />}
       <Label>Waiting for you{count ? ` · ${count}` : ""}</Label>
-      {data && !error && !data.unavailable.length && count === 0 && <Empty>Nothing waiting for you.</Empty>}
+      {data && !error && !data.chats.incomplete && !data.unavailable.length && count === 0 && <Empty>Nothing waiting for you.</Empty>}
       <View style={{ gap: space.md }}>
         {data?.decisions.map(({ repo, cards }) => (
           <View key={repo.path} style={[s.card, { backgroundColor: t.raised, borderColor: t.border }]}>
@@ -174,6 +178,17 @@ function HostInbox() {
             <SecretRequestCard entry={request} request={request}
               chat={{ lane: request.lane ?? null, general: repo.path === GENERAL_CHAT }}
               actions={admin ? secretActions(client, repo.path, reload) : undefined} />
+          </View>
+        ))}
+        {fresh && host && client.threads && requests.map(({ thread, card, offset }) => (
+          <View key={card.receipt} style={{ gap: space.xs }}>
+            <View style={s.row}>
+              <Text style={{ flex: 1, color: t.text2 }}>{[host.label, thread.title, card.lane,
+                requestExpiry(card.expires_at, now + offset).label].filter(Boolean).join(" · ")}</Text>
+              <Button title="Open chat" onPress={() => router.push({ pathname: "/thread",
+                params: { hostId: host.id, id: thread.thread_id } })} />
+            </View>
+            <ThreadRequest card={card} api={client.threads!} reload={reload} />
           </View>
         ))}
         {fresh && approvals.map(({ repo, approval, offset }) => (

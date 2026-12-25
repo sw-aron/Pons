@@ -1,7 +1,8 @@
-import type { ChatStatus, ChatThread, ChatThreads, RepoEntry } from "@pons/client";
+import type { ChatStatus, ChatThread, ChatThreads, ThreadApproval, RepoEntry } from "@pons/client";
 import { Stack, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
 import { ScrollView, Text, TextInput, View } from "react-native";
+import { ThreadRequest } from "../components/ThreadRequest";
 import { ChatView } from "../components/Chat";
 import { Button, Empty, ErrorBox, Spinner, headerAction } from "../components/ui";
 import { useHandoff } from "../lib/useHandoff";
@@ -31,9 +32,11 @@ function Conversation({ api, id, memory }: { api: ChatThreads; id: string; memor
   const transfer = useHandoff(memory);
   // Repository events may belong to a different chat on the same project.
   // Follow only this thread's cursor and publish metadata with its log.
-  const chat = useFollowChat<ChatStatus & { thread: ChatThread }>(id, async since => {
+  const chat = useFollowChat<ChatStatus & { thread: ChatThread; requests?: ThreadApproval[] }>(id, async since => {
     const { thread, log } = await api.open(id, since);
-    return { entries: log.entries, status: { ...log.status, thread } };
+    const waiting = log.status.approvals?.some(a => a.status === "pending")
+      ? await api.waiting(id).catch(() => null) : null;
+    return { entries: log.entries, status: { ...log.status, thread, requests: waiting?.approvals } };
   }, null, 1500);
   const thread = chat.status?.thread;
   useEffect(() => {
@@ -83,6 +86,10 @@ function Conversation({ api, id, memory }: { api: ChatThreads; id: string; memor
     </ScrollView>}
     <ChatView entries={chat.entries} status={chat.status} error={chat.error}
       autoFocus memory={memory} canAnswer={false}
+      renderPending={approval => {
+        const card = chat.status?.requests?.find(a => a.id === approval.id && a.created_at === approval.created_at);
+        return card && !chat.error && <ThreadRequest key={card.receipt} card={card} api={api} inChat reload={chat.refresh} />;
+      }}
       aboveComposer={thread.origin === "discord" && (
         <Text style={{ color: t.text2, fontSize: 13, lineHeight: 18, paddingVertical: space.xs }}>
           Discord requests get private replies. Messages here aren’t automatically sent to Discord, but later Discord requests can use this chat’s context.

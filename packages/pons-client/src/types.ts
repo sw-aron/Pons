@@ -742,7 +742,24 @@ export interface ChatThread {
   last_seq?: number;
 }
 
+export interface ThreadApproval extends ChatApproval {
+  readonly thread_id: string;
+  readonly receipt: string;
+  readonly can_allow: boolean;
+}
+
+export interface ThreadWaiting {
+  thread_id: string;
+  host_now: number;
+  approvals: ThreadApproval[];
+  truncated: boolean;
+}
+
 export interface ChatThreads {
+  waiting(id: string): Promise<ThreadWaiting>;
+  /** Read tool details on demand and recheck the original receipt. */
+  review(card: ThreadApproval): Promise<unknown>;
+  answer(card: ThreadApproval, allow: boolean, answers?: Record<string, string>): Promise<void>;
   list(): Promise<ChatThread[]>;
   create(requestId: string, options?: { message?: string; repo?: string }): Promise<ChatThread>;
   open(id: string, since?: number): Promise<{ thread: ChatThread; log: ChatLog }>;

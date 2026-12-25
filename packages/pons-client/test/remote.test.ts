@@ -267,3 +267,47 @@ test("old permissions and dismissed questions cannot settle replacement cards", 
   await assert.rejects(client.chatAnswer(repo, tool, true), /already/);
   assert.deepEqual(await client.chatApprovals(repo), []);
 });
+
+test("thread answers stay with the issuing session and require a fresh tool review", async () => {
+  const thread_id = "one";
+  const card = { id: 7, created_at: 42, receipt: "a".repeat(64), category: "tool", can_allow: true };
+  let current = card;
+  const { f, calls } = fakeFetch((_, init) => {
+    const { repo, params: { operation } } = JSON.parse(String(init.body));
+    assert.equal(repo, "");
+    assert.equal(operation.thread_id, thread_id);
+    const result = operation.op === "waiting" ? { thread_id, approvals: [current] }
+      : operation.op === "open" ? { thread: { thread_id }, log: { status: { approvals: [
+        { ...card, status: "pending", input: { action: "test" } },
+      ] } } }
+      : { thread_id, id: 7, status: "allowed" };
+    return { status: 200, body: { result } };
+  });
+  const session = () => remoteClient("https://host", "test", { fetch: f, actor: "human:phone" }).threads!;
+  const api = session();
+  const [shown] = (await api.waiting(thread_id)).approvals;
+  await assert.rejects(session().answer(shown!, false), /originating/);
+  await assert.rejects(api.answer(shown!, true), /Review/);
+  assert.equal(calls.length, 1);
+  current = { ...card, receipt: "b".repeat(64) };
+  await assert.rejects(api.review(shown!), /changed/);
+  const [fresh] = (await api.waiting(thread_id)).approvals;
+  assert.deepEqual(await api.review(fresh!), { action: "test" });
+  await api.answer(fresh!, true);
+  assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)).params.operation, {
+    op: "answer", thread_id, id: 7, receipt: current.receipt, allow: true,
+  });
+  await assert.rejects(api.answer(fresh!, true), /originating/);
+});
+
+test("thread requests fail closed for wrong destinations and held questions", async () => {
+  const { f, calls } = fakeFetch(() => ({ status: 200, body: { result: {
+    thread_id: "one", approvals: [{ id: 5, category: "question", can_allow: false, receipt: "b".repeat(64) }],
+  } } }));
+  const api = remoteClient("https://host", "test", { fetch: f, actor: "human:phone" }).threads!;
+  await assert.rejects(api.waiting("two"), /different conversation/);
+  const [card] = (await api.waiting("one")).approvals;
+  await assert.rejects(api.answer(card!, true, { answer: "yes" }), /Review/);
+  assert.equal(calls.length, 2);
+  await assert.rejects(api.answer(card!, false), /Unexpected reply/);
+});

@@ -12,6 +12,8 @@ import type {
   ChatEnded,
   ChatLog,
   ChatThread,
+  ThreadApproval,
+  ThreadWaiting,
   ChatOpened,
   ChatSent,
   ChatUnsent,
@@ -142,8 +144,59 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
   const thread = <T>(operation: Record<string, unknown>) =>
     request<T>("", "chat_threads", { operation });
 
+  // A visible card belongs to one paired session. Never reconstruct a
+  // destination from a project, thread title, or the currently selected host.
+  const issued = new WeakSet<ThreadApproval>();
+  const reviewed = new WeakSet<ThreadApproval>();
+  const waiting = async (thread_id: string): Promise<ThreadWaiting> => {
+    const result = await thread<ThreadWaiting>({ op: "waiting", thread_id });
+    if (result.thread_id !== thread_id) throw new Error("Host returned a different conversation");
+    const approvals = result.approvals.map(row => {
+      if (!Number.isSafeInteger(row.id) || row.id <= 0 || !/^[a-f0-9]{64}$/.test(row.receipt)) {
+        throw new Error("Invalid conversation request");
+      }
+      const card = Object.freeze({ ...row, thread_id, status: "pending" as const });
+      issued.add(card);
+      return card;
+    });
+    return { ...result, approvals };
+  };
+  const requireCard = (card: ThreadApproval) => {
+    if (!issued.has(card)) throw new Error("Refresh requests on the originating host");
+  };
+
   return {
     threads: {
+      waiting,
+      review: async card => {
+        requireCard(card);
+        const { thread_id, id, receipt } = card;
+        const opened = await thread<{ thread: ChatThread; log: ChatLog }>({
+          op: "open", thread_id, since: Number.MAX_SAFE_INTEGER,
+        });
+        const full = opened.log.status.approvals?.find(a =>
+          a.id === id && a.created_at === card.created_at && a.status === "pending");
+        if (opened.thread.thread_id !== thread_id || !full ||
+            !(await waiting(thread_id)).approvals.some(a => a.receipt === receipt && a.can_allow)) {
+          throw new Error("Request changed. Refresh this conversation.");
+        }
+        reviewed.add(card);
+        return full.input;
+      },
+      answer: async (card, allow, answers) => {
+        requireCard(card);
+        if (allow && (!card.can_allow || (card.category !== "question" && !reviewed.has(card)))) {
+          throw new Error("Review this request in its conversation first");
+        }
+        const { thread_id, id, receipt } = card;
+        const result = await thread<{ thread_id: string; id: number; status: string }>({
+          op: "answer", thread_id, id, receipt, allow, answers,
+        });
+        if (result.thread_id !== thread_id || result.id !== id || result.status !== (allow ? "allowed" : "denied")) {
+          throw new Error("Unexpected reply. Refresh this conversation.");
+        }
+        issued.delete(card);
+      },
       list: () => thread<ChatThread[]>({ op: "list" }),
       create: (request_id, options) => thread<ChatThread>({ op: "create", request_id, message: options?.message, repo: options?.repo }),
       open: async (thread_id, since) => {

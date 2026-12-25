@@ -558,6 +558,7 @@ export interface ChatViewProps {
   /** Show the photo button (the host takes attachments in this chat). */
   canAttach?: boolean;
   onStop?(): Promise<void>;
+  renderPending?(approval: ChatApproval): ReactNode;
   onAnswer?(approval: ChatApproval, allow: boolean, always: boolean): Promise<void>;
   /** Answer a question (AskUserQuestion); null dismisses it. */
   onReply?(approval: ChatApproval, answers: Record<string, string> | null): Promise<void>;
@@ -703,7 +704,22 @@ export function ChatView(p: ChatViewProps) {
   const focused = useRef(false);
   const pending = useMemo(() => (p.status?.approvals ?? []).filter((a) => a.status === "pending"), [p.status]);
   const progress = useMemo(() => p.entries.filter((e): e is Extract<ChatEntry, { kind: "event" }> => taskProgress(e)), [p.entries]);
-  const items = useMemo(() => chatItems(p.entries, pending, !!p.lane), [p.entries, pending, p.lane]);
+  const independent = !!p.renderPending;
+  const items = useMemo(() => {
+    const rows = chatItems(p.entries, pending, !!p.lane);
+    if (independent && pending.length) {
+      // The entry can predate the loaded page. Never revive an answer
+      // already present in a newer transcript than our status.
+      const seen = new Set<number>();
+      for (const e of p.entries) {
+        if (e.kind === "approval_request" || e.kind === "approval_answer") seen.add(e.id);
+      }
+      for (const approval of pending) {
+        if (!seen.has(approval.id)) rows.push({ kind: "approval", key: "pending-" + approval.id, approval });
+      }
+    }
+    return rows;
+  }, [p.entries, pending, p.lane, independent]);
   useEffect(() => { if (atBottom.current) seen.current = items.length; }, [items.length]);
   useEffect(() => () => { if (settleTimer.current) clearTimeout(settleTimer.current); }, []);
   const unseen = away ? Math.max(0, items.length - seen.current) : 0;
@@ -1046,6 +1062,10 @@ export function ChatView(p: ChatViewProps) {
           />
         );
       case "approval": {
+        if (item.approval.status === "pending" && p.renderPending) {
+          const request = p.renderPending(item.approval);
+          if (request) return request;
+        }
         const card = (
           <ApprovalCard
             key={JSON.stringify([item.approval.id, item.approval.created_at])}

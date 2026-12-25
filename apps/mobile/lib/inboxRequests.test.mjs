@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hasEarlierChat, inboxRequests, requestKey, requestExpiry } from "./inboxRequests.ts";
+import { conversationInbox, inboxRequests, requestKey, requestExpiry } from "./inboxRequests.ts";
 
 const common = { id: 1, created_at: 1 };
 const open = { ...common, repo: "/host/local", lane: "agent", status: "open" };
@@ -69,9 +69,33 @@ test("expiry uses the host clock and warns for the last five minutes", async () 
 });
 
 test("a fresh host never needs a General workspace", async () => {
+  const hasEarlierChat = async (client, route) => (await conversationInbox(client, route)).earlier;
   const host = rows => ({ threads: { list: async () => rows } });
   assert.equal(await hasEarlierChat(host([]), "@general"), false);
   assert.equal(await hasEarlierChat(host([{ repo: "@general" }]), "@general"), false);
   assert.equal(await hasEarlierChat(host([{ legacy_route: "@general" }]), "@general"), true);
   assert.equal(await hasEarlierChat({}, "@general"), true);
+});
+
+test("phone Inbox reads blocked chats only, preserves origin and reports partial results", async () => {
+  const calls = [];
+  const rows = ["a","b","c","d","e","f"].map(thread_id => ({ thread_id, blocked: true, repo: "/same" }));
+  let active = 0, peak = 0;
+  const result = await conversationInbox({ threads: {
+    list: async () => [...rows, { blocked: false }, { legacy_route: "@general", blocked: true }],
+    waiting: async id => {
+      calls.push(id);
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      if (id === "b") throw new Error("access revoked");
+      return { host_now: Date.now(), approvals: [{ id: 1, receipt: id }] };
+    },
+  } }, "@general");
+  assert.deepEqual(calls, rows.map(row => row.thread_id));
+  assert.equal(peak, 4);
+  assert.equal(result.incomplete, true);
+  assert.equal(result.earlier, true);
+  assert.deepEqual(result.rows.map(row => row.card.receipt), ["a","c","d","e","f"]);
+  for (const row of result.rows) assert.equal(row.thread.thread_id, row.card.receipt);
 });
