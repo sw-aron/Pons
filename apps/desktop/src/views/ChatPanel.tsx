@@ -44,6 +44,8 @@ type ResultEntry = Extract<ChatEntry, { kind: "tool_result" }>;
 export interface ChatSource<S extends ChatStatus = ChatStatus> {
   /** `decisionsRev`: the decisions' revision shown (decision-sync), so a wait returns once they change. */
   log: (opts: { since?: number; limit?: number; waitMs?: number; decisionsRev?: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
+  /** Content-free timing of client commits for locally submitted turns. */
+  committed?: (entries: ChatEntry[]) => void;
   /** The first load, when opening also makes the session (the main chat's `chat_open`, #128). */
   open?: (opts: { limit: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
   send: (text: string, extras: SendExtras) => Promise<{ status: S } | void>;
@@ -117,6 +119,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   }, [agentOptions, kind]);
   const keeps = isRemote(repo) && isGeneral(repo);
   const [entries, setEntries] = useState<ChatEntry[]>(() => (keeps && lastSeen.get(repo)?.entries) || []);
+  useLayoutEffect(() => { source.committed?.(entries); }, [source, entries]);
   const [decisionStatus, setShown] = useState<DecisionStatus<S>>(() => ({
     status: ((keeps && lastSeen.get(repo)?.status) || null) as S | null,
     closed: new Map(),

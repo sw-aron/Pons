@@ -2211,6 +2211,12 @@ ambiguity. A missing checkout leaves planning available. Conflicts and
 multiple matches require explicit selection. A receipt retry never reroutes
 the original request. This association conveys no execution authority.
 
+Desktop remembers sends during an in-flight thread read and checks the
+new state immediately afterwards. The first four short polling intervals
+are 60, 100, 160 and 250 ms. Normal active and idle reads follow at 400
+and 2500 ms. Local User Timing measures submit to acknowledgement,
+first React prose commit and completion without storing conversation text.
+
 Desktop groups routine tools and successful events into one expandable
 row per turn. Failures and actionable cards stay visible. Local follow-ups
 can fill an empty draft without sending it. Approval waiters check the

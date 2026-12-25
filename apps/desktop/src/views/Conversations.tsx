@@ -6,6 +6,7 @@ import { matchesSearch } from "../sidebarAdd";
 import { acknowledge, newBrief, requestedRepo, requestKey, type Conversation } from "../threadRules";
 import { confirmDialog, ErrorBox } from "../ui";
 import { ChatPanel, type ChatSource } from "./ChatPanel";
+import { threadPolling, threadTimings } from "../threadPolling";
 import { TopBar } from "./LaneView";
 
 const readSeq = new Map<string, number>();
@@ -84,7 +85,8 @@ export function ConversationView({ thread, repos, reload, go }: {
   const state = useRef({ repos, thread, go });
   state.current = { repos, thread, go };
   const source = useMemo<ChatSource>(() => {
-    let wake: (() => void) | undefined;
+    const poll = threadPolling();
+    const timings = threadTimings();
     let active = !!thread.running;
     const read = async (since?: number) => {
       const next = await api.threadOpen(id, since);
@@ -94,16 +96,15 @@ export function ConversationView({ thread, repos, reload, go }: {
       return next.log;
     };
     return {
+      committed: timings.committed,
       open: () => read(),
       log: async ({ since }) => {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, active ? 400 : 2500);
-          wake = () => { clearTimeout(timer); resolve(); };
-        });
+        await poll.wait(active);
         if (!alive.current) throw new Error("Conversation closed");
         return read(since);
       },
       send: async (message) => {
+        const started = performance.now();
         const request_id = await requestKey(id, message);
         const brief = newBrief(message);
         if (brief) {
@@ -114,17 +115,18 @@ export function ConversationView({ thread, repos, reload, go }: {
         } else {
           const repo = !state.current.thread.repo && requestedRepo(message, state.current.repos);
           if (repo) await api.thread({ op: "connect", thread_id: id, repo });
-          await api.threadSend({ op: "send", request_id, thread_id: id, message });
+          const receipt = await api.threadSend({ op: "send", request_id, thread_id: id, message });
+          timings.acknowledged(receipt.message_id, started);
           acknowledge(id, request_id);
           active = true;
-          wake?.();
+          poll.wake();
           void reload();
         }
       },
       canClearQueue: false,
       stop: async () => {
         const status = await api.threadStop(id);
-        wake?.();
+        poll.wake();
         void reload();
         return status;
       },
