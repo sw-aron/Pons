@@ -2296,6 +2296,15 @@ from the write duration in microseconds. Queue time uses the host clock
 from enqueue to write start and includes any step holds. Client render
 time is measured separately.
 
+While an independent Codex turn runs, thread open returns the current
+assistant prefix as prose_preview in log status. A matching native thread,
+turn and started agent message are required. Clients replace the preview
+with each read and display it as plain text alongside the working indicator.
+The prefix stays in runner memory up to 64 KiB and disappears on an item
+boundary, cancellation or disconnect from the provider. Only completed
+items enter history. Reopening a running chat reads the latest prefix
+without replaying individual deltas.
+
 A running task transition that matches its local task, stage, repository,
 lane and notification body becomes a task_progress activity entry.
 A bounded replay cursor coalesces repeated activity without creating

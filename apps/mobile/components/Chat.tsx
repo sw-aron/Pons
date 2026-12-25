@@ -1111,7 +1111,11 @@ export function ChatView(p: ChatViewProps) {
           </>
         }
         ListEmptyComponent={<Text style={[s.line, { color: t.text3, marginTop: space.xl }]}>{p.empty ?? "No messages yet."}</Text>}
-        ListFooterComponent={working ? <Text style={[s.working, { color: t.accText }]}>● {working}</Text> : undefined}
+        ListFooterComponent={<>
+          {running && !p.error && p.status?.prose_preview && p.status.turn === p.status.prose_preview.turn &&
+            <Text selectable style={[s.line, { color: t.text }]}>{p.status.prose_preview.text}</Text>}
+          {working && <Text style={[s.working, { color: t.accText }]}>● {working}</Text>}
+        </>}
         onScroll={(e) => {
           if (settling.current) return;
           const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;

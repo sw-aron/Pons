@@ -78,3 +78,19 @@ test('failed or stopped turns without prose do not report a first answer', () =>
   ]);
   assert.deepEqual(marks, ['acknowledged', 'complete']);
 });
+
+test('a visible prefix counts once for its own starting message, never a steer', () => {
+  const samples = [];
+  const tracker = threadTimings((phase, start) => samples.push([phase, start]));
+  tracker.acknowledged(8, 10);
+  tracker.acknowledged(10, 20);
+  const entries = [{ kind: 'turn_start', turn: 3, messages: [8], seq: 9 },
+    { kind: 'turn_input', turn: 3, messages: [10], seq: 11 }];
+  tracker.committed(entries, 4);
+  assert.equal(samples.length, 2);
+  tracker.committed(entries, 3);
+  tracker.committed(entries, 3);
+  assert.deepEqual(samples.slice(2), [['first-text', 10]]);
+  tracker.committed([...entries, { kind: 'assistant', turn: 3, seq: 12, text: 'Final' }]);
+  assert.deepEqual(samples.slice(2), [['first-text', 10], ['first-text', 20]]);
+});

@@ -680,6 +680,14 @@ pub fn dispatch(
             let log = log(&root, since, None, None, None);
             let mut result = json!({"thread":thread,"log":log});
             if record.legacy_root.is_none()
+                && log.status.backend == ChatBackend::Codex
+                && let (Some(turn), Some(session)) =
+                    (log.status.turn, log.status.session_id.as_deref())
+                && let Some(text) = backend::codex::preview::read(&chat_dir(&root), turn, session)
+            {
+                result["log"]["status"]["prose_preview"] = json!({"turn":turn,"text":text});
+            }
+            if record.legacy_root.is_none()
                 && !log.status.approvals.is_empty()
                 && log.status.repo == root_string(&root)
             {

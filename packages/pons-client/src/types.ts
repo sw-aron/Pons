@@ -507,6 +507,8 @@ export interface SecretFillInput {
 }
 
 export interface ChatStatus {
+  /** Replaceable in-progress prose, never part of history. */
+  prose_preview?: { turn: number; text: string };
   progress?: Progress[];
   backend?: "claude" | "codex";
   cost_unknown_turns?: number;

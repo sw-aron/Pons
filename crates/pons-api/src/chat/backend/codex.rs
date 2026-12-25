@@ -3,6 +3,7 @@
 mod client;
 mod isolation;
 mod parser;
+pub(crate) mod preview;
 #[cfg(test)]
 mod tests;
 
@@ -442,9 +443,12 @@ fn execute(
         .map_err(|e| e.to_string())?;
     let mut line = 0;
     let mut stopped_at = None;
+    let session = turn.session_id.clone();
+    let mut preview = preview::Stream::new(&dir, turn.turn, &session, &native_turn);
     loop {
         let state = chat::read_state(&dir, root);
         if state.running.as_ref().is_some_and(|r| r.stop_requested) && stopped_at.is_none() {
+            preview.clear();
             stopped_at = Some(Instant::now());
             client.interrupt(&native_turn)?;
         }
@@ -463,6 +467,13 @@ fn execute(
         // Journal only default notifications for this thread. Config/account
         // responses and unsupported server request payloads can contain secrets.
         if value["params"]["threadId"] != turn.session_id {
+            continue;
+        }
+        if stopped_at.is_none() {
+            if preview.consume(&value) {
+                continue;
+            }
+        } else if value["method"] == "item/agentMessage/delta" {
             continue;
         }
         let text = value.to_string();

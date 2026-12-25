@@ -46,7 +46,7 @@ export interface ChatSource<S extends ChatStatus = ChatStatus> {
   /** `decisionsRev`: the decisions' revision shown (decision-sync), so a wait returns once they change. */
   log: (opts: { since?: number; limit?: number; waitMs?: number; decisionsRev?: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
   /** Content-free timing of client commits for locally submitted turns. */
-  committed?: (entries: ChatEntry[]) => void;
+  committed?: (entries: ChatEntry[], previewTurn?: number) => void;
   /** The first load, when opening also makes the session (the main chat's `chat_open`, #128). */
   open?: (opts: { limit: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
   send: (text: string, extras: SendExtras) => Promise<{ status: S } | void>;
@@ -120,7 +120,6 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   }, [agentOptions, kind]);
   const keeps = isRemote(repo) && isGeneral(repo);
   const [entries, setEntries] = useState<ChatEntry[]>(() => (keeps && lastSeen.get(repo)?.entries) || []);
-  useLayoutEffect(() => { source.committed?.(entries); }, [source, entries]);
   const [decisionStatus, setShown] = useState<DecisionStatus<S>>(() => ({
     status: ((keeps && lastSeen.get(repo)?.status) || null) as S | null,
     closed: new Map(),
@@ -141,6 +140,9 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [connError, setConnError] = useState<string | null>(null);
+  const preview = !connError && !away && status?.running && status.prose_preview?.turn === status.turn
+    ? status.prose_preview : undefined;
+  useLayoutEffect(() => { source.committed?.(entries, preview?.turn); }, [source, entries, preview?.turn]);
   const lastSeq = useRef(0);
   const composer = useRef<ComposerHandle | null>(null);
   // Unsent here; hidden before the `message_unsent` entry comes back.
@@ -181,7 +183,9 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           if (cancelled) return;
           setEntries([]);
           add(first.entries);
-          lastSeq.current = Math.max(lastSeq.current, first.status.last_seq);
+          // Thread status can advance between reading entries and building the
+          // response. Only advance through text this view actually received.
+          if (!src.thread) lastSeq.current = Math.max(lastSeq.current, first.status.last_seq);
           setStatus(first.status);
           setLoaded(true);
           setConnError(null);
@@ -300,7 +304,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
       project={kind === "main" && !isGeneral(repo) && !isRemote(repo) ? repo : undefined} entries={entries} unsent={unsentHere}>
       <div className="chat">
         {header?.({ status, setError, clear: () => setEntries([]) })}
-        <Transcript focusDecision={kind === "main" ? focusDecision : undefined} repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={machine && !status ? null : empty} historyHint={historyHint}
+        <Transcript preview={preview?.text} focusDecision={kind === "main" ? focusDecision : undefined} repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={machine && !status ? null : empty} historyHint={historyHint}
           away={!!away} actions={codeActions} source={source} setError={setError} unsentHere={unsentHere}
           takeBack={locked || away ? undefined : takeBack} onStop={() => void stop(false)} />
         <div className="chat-bottom">
@@ -358,6 +362,7 @@ function atEnd(el: HTMLElement) {
 }
 
 function Transcript(props: {
+  preview?: string;
   focusDecision?: (focus: { id: number }) => void;
   repo: string; go: Go; entries: ChatEntry[]; status: ChatStatus | null; loaded: boolean; empty: ReactNode; historyHint: string;
   /** The chat's computer is offline (L117). */
@@ -621,6 +626,9 @@ function Transcript(props: {
           <div className="chat-notice">Showing the latest {HISTORY} entries. {historyHint}</div>
         )}
         {rows}
+        {props.preview &&
+          <div className="chat-assistant selectable" aria-label="Reply in progress"
+            style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{props.preview}</div>}
         {running && !away && <Working status={status!} />}
         {waiting}
       </div>

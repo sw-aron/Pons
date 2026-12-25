@@ -151,7 +151,7 @@ export function ConversationView({ thread, repos, reload, go }: {
     const read = async (since?: number) => {
       const next = await api.threadOpen(id, since);
       if (next.thread.thread_id !== id) throw new Error("Unexpected conversation. Reopen the chat.");
-      if (alive.current) readSeq.set(id, next.log.status.last_seq);
+      if (alive.current) readSeq.set(id, next.log.entries.at(-1)?.seq ?? since ?? 0);
       active = next.log.status.running || next.log.status.queued > 0;
       return next.log;
     };

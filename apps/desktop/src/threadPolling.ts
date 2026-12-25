@@ -51,14 +51,14 @@ function measure(phase: Phase, start: number) {
  * necessarily visible. Track the React commit of the first assistant text
  * separately from the turn end. Never attribute an unrelated turn to a send. */
 export function threadTimings(record: Measure = measure) {
-  const pending = new Map<number, { start: number; turn?: number; inputSeq?: number; first?: boolean }>();
+  const pending = new Map<number, { start: number; turn?: number; inputSeq?: number; initial?: boolean; first?: boolean }>();
   return {
     acknowledged(message: number, start: number) {
       record("acknowledged", start);
       if (pending.size >= 100) pending.delete(pending.keys().next().value!);
       pending.set(message, { start });
     },
-    committed(entries: ChatEntry[]) {
+    committed(entries: ChatEntry[], previewTurn?: number) {
       if (!pending.size) return;
       for (const e of entries) {
         if (e.kind === "message_unsent") pending.delete(e.id);
@@ -69,6 +69,7 @@ export function threadTimings(record: Measure = measure) {
             if (sample) {
               sample.turn = e.turn;
               sample.inputSeq = e.seq;
+              sample.initial = e.kind === "turn_start";
             }
           }
         }
@@ -84,6 +85,14 @@ export function threadTimings(record: Measure = measure) {
             record("complete", sample.start);
             pending.delete(id);
           }
+        }
+      }
+      // Steering may join text already in flight. Attribute a preview only
+      // to messages that started its turn, once per message.
+      if (previewTurn !== undefined) for (const sample of pending.values()) {
+        if (sample.initial && sample.turn === previewTurn && !sample.first) {
+          record("first-text", sample.start);
+          sample.first = true;
         }
       }
     },
