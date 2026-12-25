@@ -18,8 +18,9 @@ export function callKey(entry: Call | Result): string {
 // agent_finished also covers nonzero exits. Only fold known successes.
 // Unknown kinds, mixed batches and requests for attention stay in place.
 function routine(e: Event): boolean {
-  return e.source.split(",").every((s) => ["agent_finished", "landed", "lane_ready"].includes(s))
-    && !/\b(fail(?:ed|ure)?|error|warning|blocked|denied|approval|unsafe)\b/i.test(e.text)
+  return e.source.split(",").every((s) => ["agent_finished", "landed", "lane_ready", "chat_reply"].includes(s))
+    && !/\b(fail(?:ed|ure)?|error|warning|blocked|denied|approval|unsafe|question|decision|secret|permission|sign in|action required)\b/i.test(e.text)
+    && (!e.source.includes("chat_reply") || !/[?？]/.test(e.text))
     && (!e.source.includes("agent_finished") || /\b(agent|fixer) finished in\b/i.test(e.text));
 }
 
@@ -44,7 +45,11 @@ export function turnActivity(entries: ChatEntry[]) {
   for (const e of entries) {
     if (e.kind === "tool_result") results.set(callKey(e), e);
     if (e.kind === "tool_call") calls.add(callKey(e));
-    if (e.kind === "event" && routine(e)) events.set(e.seq, e);
+    if (e.kind === "event" && routine(e)) {
+      events.set(e.seq, e);
+      // Panel-only entries never get turn_start or turn_input.
+      hidden.add(e.seq);
+    }
     if (e.turn === undefined) continue;
     if (e.kind === "turn_start" || e.kind === "turn_input") {
       const messages = inputs.get(e.turn) ?? [];
@@ -67,10 +72,7 @@ export function turnActivity(entries: ChatEntry[]) {
     if (e.kind === "turn_start" || e.kind === "turn_input") {
       for (const id of e.messages ?? []) {
         const event = events.get(id);
-        if (event) {
-          group.events.push(event);
-          hidden.add(id);
-        }
+        if (event) group.events.push(event);
       }
     } else if (e.kind === "tool_call" && !results.get(callKey(e))?.is_error) {
       group.calls.push(e);

@@ -28,6 +28,7 @@ import { WaitingList } from "./WaitingList";
 import { SecretRequestCard, type SecretActions } from "./SecretCards";
 import { ConnectorSignInCard } from "./ConnectorCards";
 import { ProgressRows } from "./ProgressRows";
+import { ActivityLayout } from "./ChatActivity";
 import { RunningRows } from "./RunningRows";
 
 const HISTORY = 200;
@@ -289,41 +290,43 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   const followUps = useMemo(() => loaded && !away && !connError ? suggestions(entries, status) : null, [loaded, away, connError, entries, status]);
   const locked = status && readOnly ? readOnly(status) : null;
   return (
-    <div className="chat">
-      {header?.({ status, setError, clear: () => setEntries([]) })}
-      <Transcript repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={machine && !status ? null : empty} historyHint={historyHint}
-        away={!!away} actions={codeActions} source={source} setError={setError} unsentHere={unsentHere}
-        takeBack={locked || away ? undefined : takeBack} onStop={() => void stop(false)} />
-      <div className="chat-bottom">
-        <div className="chat-column">
-          {isGeneral(repo) && <WaitingList go={go} chat={repo} />}
-          {kind === "main" && (
-            <ChatDecisions key={repo} repo={repo} decisions={status?.decisions ?? []}
-              onDone={(done, next) => {
-                if (next) setStatus(next as S);
-                else setShown((s) => closeDecisionStatus(s, done));
-              }} />
-          )}
-          <ErrorBox error={error ?? (connError && !away ? `Can't reach the chat: ${connError}` : null)} />
-          <AwayLine machine={machine} tail="Your draft stays here." />
-          {away && whileAway}
-          {!away && <ProgressRows items={status?.progress} />}
-          {!away && (
-            <RunningRows status={status} entries={entries} setError={setError}
-              onStop={locked ? undefined : source.taskStop} onStopAll={locked ? undefined : source.stopAllTasks} />
-          )}
-          {locked ? (
-            <div className="chat-notice">{locked}</div>
-          ) : (
-            <Composer thread={kind === "thread"} key={draftKey} followUps={followUps} repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
-              canClearQueue={source.canClearQueue} defaults={defaults} mode={mode}
-              onSend={send} onStop={(clear) => void stop(clear)}
-              onRun={source.run ? run : undefined} runDir={cwd} handle={composer}
-              machine={machine} textOnly={kind === "thread" || (!!machine && kind === "agent")} />
-          )}
+    <ActivityLayout key={draftKey} chat={draftKey} entries={entries} unsent={unsentHere}>
+      <div className="chat">
+        {header?.({ status, setError, clear: () => setEntries([]) })}
+        <Transcript repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={machine && !status ? null : empty} historyHint={historyHint}
+          away={!!away} actions={codeActions} source={source} setError={setError} unsentHere={unsentHere}
+          takeBack={locked || away ? undefined : takeBack} onStop={() => void stop(false)} />
+        <div className="chat-bottom">
+          <div className="chat-column">
+            {isGeneral(repo) && <WaitingList go={go} chat={repo} />}
+            {kind === "main" && (
+              <ChatDecisions key={repo} repo={repo} decisions={status?.decisions ?? []}
+                onDone={(done, next) => {
+                  if (next) setStatus(next as S);
+                  else setShown((s) => closeDecisionStatus(s, done));
+                }} />
+            )}
+            <ErrorBox error={error ?? (connError && !away ? `Can't reach the chat: ${connError}` : null)} />
+            <AwayLine machine={machine} tail="Your draft stays here." />
+            {away && whileAway}
+            {!away && <ProgressRows items={status?.progress} />}
+            {!away && (
+              <RunningRows status={status} entries={entries} setError={setError}
+                onStop={locked ? undefined : source.taskStop} onStopAll={locked ? undefined : source.stopAllTasks} />
+            )}
+            {locked ? (
+              <div className="chat-notice">{locked}</div>
+            ) : (
+              <Composer thread={kind === "thread"} key={draftKey} followUps={followUps} repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
+                canClearQueue={source.canClearQueue} defaults={defaults} mode={mode}
+                onSend={send} onStop={(clear) => void stop(clear)}
+                onRun={source.run ? run : undefined} runDir={cwd} handle={composer}
+                machine={machine} textOnly={kind === "thread" || (!!machine && kind === "agent")} />
+            )}
+          </div>
         </div>
       </div>
-    </div>
+    </ActivityLayout>
   );
 }
 
@@ -512,7 +515,7 @@ function Transcript(props: {
     }
     if (e.kind === "turn_start" || e.kind === "turn_input") rows.push(...(deferred.get(e.seq) ?? []));
     const activity = groups.get(e.seq);
-    if (activity) {
+    if (activity && (activity.calls.length || activity.quiet)) {
       rows.push(<WorkGroup key={`activity-${e.turn}`} repo={repo} go={go} activity={activity} results={results}
         live={liveTurn !== null && e.turn === liveTurn} />);
     }
