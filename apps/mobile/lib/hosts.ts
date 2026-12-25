@@ -54,8 +54,8 @@ export async function activeHostId(): Promise<string | null> {
 }
 
 export async function setActiveHostId(id: string | null): Promise<void> {
-  if (id) await setItem(ACTIVE, id);
-  else await deleteItem(ACTIVE);
+  // Missing means no prior choice. Empty means explicitly disconnected.
+  await setItem(ACTIVE, id ?? "");
 }
 
 function hostLabel(url: string): string {

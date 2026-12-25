@@ -2250,8 +2250,14 @@ Desktop and paired owner phones use New Chat, Recents, Search and Inbox.
 Opening another thread leaves the runner alone. Drafts and scroll positions
 are scoped to the conversation. The phone includes the selected client in
 that scope. Explicit requests to start another conversation in the desktop
-composer copy only the requested brief. Legacy entries keep their original
+and phone composers copy only the requested brief. Legacy entries keep their original
 controls. A linked repository is metadata until worker dispatch is enabled.
+
+On phone, host selection publishes the paired URL and its credentials
+together. An older read cannot overwrite a subsequent host choice. Missing
+credentials leave the app disconnected. An explicit disconnect stays in
+effect until another selection. A pending handoff can finish on the original
+host without changing the current screen.
 
 For short follow-ups, the active thread records a bounded set of categories
 for the topic, location, requested detail and known questions. No free-form

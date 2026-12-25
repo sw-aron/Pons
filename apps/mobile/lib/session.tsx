@@ -14,10 +14,11 @@ import {
   type PonsEvent,
   type WhoAmI,
 } from "@pons/client";
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AppState } from "react-native";
 import * as hosts from "./hosts";
 import type { Host } from "./hosts";
+import { hostSelection, type HostSelection } from "./hostSelection";
 
 export interface FeedItem extends NotificationEvent {
   id: string;
@@ -48,10 +49,9 @@ const demoClient = createMockClient();
 const SessionContext = createContext<Session | null>(null);
 
 export function SessionProvider({ children }: { children: ReactNode }) {
-  const [ready, setReady] = useState(false);
-  const [list, setList] = useState<Host[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [secrets, setSecrets] = useState<hosts.HostSecrets | null>(null);
+  const [selection, setSelection] = useState<HostSelection | null>(null);
+  const ready = selection !== null;
+  const { list, host, secrets } = selection ?? { list: [], host: null, secrets: null };
   const [me, setMe] = useState<WhoAmI | null>(null);
   const [meError, setMeError] = useState<string | null>(null);
   const [events, setEvents] = useState<EventsState>({ state: "closed" });
@@ -59,16 +59,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const listeners = useRef(new Set<(e: PonsEvent) => void>());
   const [foreground, setForeground] = useState(AppState.currentState !== "background");
 
-  const reloadHosts = useCallback(async () => {
-    const all = await hosts.loadHosts();
-    let id = await hosts.activeHostId();
-    if (id && !all.some((h) => h.id === id)) id = null;
-    if (!id && all.length) id = all[0].id;
-    setList(all);
-    setActiveId(id);
-    setSecrets(id ? await hosts.loadSecrets(id) : null);
-    setReady(true);
-  }, []);
+  const select = useMemo(() => hostSelection(hosts, setSelection), []);
+  const reloadHosts = useCallback(() => select(), [select]);
+  const switchHost = useCallback((id: string | null) => select(id), [select]);
 
   useEffect(() => {
     void reloadHosts();
@@ -79,7 +72,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return () => sub.remove();
   }, []);
 
-  const host = list.find((h) => h.id === activeId) ?? null;
   const demo = ready && (!host || !secrets);
 
   const client = useMemo<PonsClient>(() => {
@@ -90,7 +82,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     });
   }, [host, secrets]);
 
-  useEffect(() => {
+  useLayoutEffect(() => { setFeed([]); }, [host?.id]);
+
+  useLayoutEffect(() => {
     setMe(null);
     setMeError(null);
     let cancelled = false;
@@ -104,7 +98,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [client]);
 
   // The live stream, while the app is in the foreground (pushes cover the rest).
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!host || !secrets || !foreground) {
       setEvents({ state: "closed" });
       return;
@@ -132,15 +126,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const switchHost = useCallback(
-    async (id: string | null) => {
-      await hosts.setActiveHostId(id);
-      setFeed([]);
-      await reloadHosts();
-    },
-    [reloadHosts],
-  );
-
   const value: Session = {
     ready,
     demo,
@@ -148,7 +133,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     hosts: list,
     client,
     me,
-    meError,
+    meError: selection?.error ?? meError,
     events: demo ? { state: "closed" } : events,
     feed,
     markFeedRead: () => setFeed((f) => (f.some((x) => !x.read) ? f.map((x) => ({ ...x, read: true })) : f)),

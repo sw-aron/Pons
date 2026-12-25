@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { ScrollView, Text, TextInput, View } from "react-native";
 import { ChatView } from "../components/Chat";
 import { Button, Empty, ErrorBox, Spinner, headerAction } from "../components/ui";
+import { useHandoff } from "../lib/useHandoff";
 import { useFollowChat } from "../lib/chat";
 import { confirm } from "../lib/confirm";
 import { useAction } from "../lib/hooks";
@@ -27,6 +28,7 @@ function Conversation({ api, id, memory }: { api: ChatThreads; id: string; memor
   const [title, setTitle] = useState("");
   const [repos, setRepos] = useState<RepoEntry[] | null>(null);
   const action = useAction();
+  const transfer = useHandoff(memory);
   // Repository events may belong to a different chat on the same project.
   // Follow only this thread's cursor and publish metadata with its log.
   const chat = useFollowChat<ChatStatus & { thread: ChatThread }>(id, async since => {
@@ -89,6 +91,7 @@ function Conversation({ api, id, memory }: { api: ChatThreads; id: string; memor
       cantSend={thread.archived ? "Restore this chat in Options to send messages." : null}
       empty="What would you like to explore?"
       onSend={async text => {
+        if (await transfer(text)) return;
         const messageId = await sendOnce(memory, text, request => api.send(id, request, text));
         await chat.refresh();
         return messageId;

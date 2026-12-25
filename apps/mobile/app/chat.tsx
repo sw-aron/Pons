@@ -20,6 +20,7 @@ import { active as exitActive, ask as askExit, ExitRow } from "../components/Exi
 import { headerAction } from "../components/ui";
 import { choose, confirm } from "../lib/confirm";
 import { sessionKey, threadMemory } from "../lib/threadMemory";
+import { useHandoff } from "../lib/useHandoff";
 import { useFollowChat } from "../lib/chat";
 import { usePoll } from "../lib/hooks";
 import { canAdmin, canWrite, useClient, useSession } from "../lib/session";
@@ -34,6 +35,7 @@ export default function MainChat() {
   const { me, demo, host } = useSession();
   const { repo, draft, legacyId } = useLocalSearchParams<{ repo: string; draft?: string; legacyId?: string }>();
   const title = legacyId ? threadMemory(client, legacyId).title : undefined;
+  const transfer = useHandoff(threadMemory(client, JSON.stringify(["legacy", repo])));
   const general = repo === GENERAL_CHAT;
   const name = title ?? (general ? "Earlier conversations" : (repo.split("/").pop() ?? repo));
   // The first load opens the session; later ones (even before any entry) only read.
@@ -212,6 +214,7 @@ export default function MainChat() {
         canAttach
         chatKey={JSON.stringify([demo ? "demo" : host?.id, "main", repo])}
         onSend={async (text, attachments) => {
+          if (await transfer(text, attachments.length)) return;
           const sent = await client.chatSend(repo, text, attachments, choice);
           setChoice({});
           chat.setStatus(sent.status);

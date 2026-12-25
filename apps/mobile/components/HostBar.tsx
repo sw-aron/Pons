@@ -26,7 +26,7 @@ export function ConnectionNote() {
   const t = useTheme();
   const { events, demo, meError } = useSession();
   let text: string | null = null;
-  if (demo) text = "Demo data. Pair your Mac in Settings to see your projects.";
+  if (demo) text = meError ?? "Demo data. Pair your Mac in Settings to see your projects.";
   else if (events.state === "unauthorized") text = "The host refused this device's token (revoked?). Pair again in Settings.";
   else if (events.state === "retrying") text = `Reconnecting to the host… (${events.error})`;
   else if (meError) text = meError;
