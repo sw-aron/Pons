@@ -997,6 +997,7 @@ fn update<T>(
     lock.lock().map_err(|e| format!("locking chat: {e}"))?;
     let mut state = read_state(&dir, root);
     recover_unflushed(&dir, &mut state)?;
+    let prior_seq = state.last_seq;
     let decisions_then = state.decisions.clone();
     let next_decisions_rev = decisions::next_rev(&state);
     let mut chat = Chat {
@@ -1014,6 +1015,11 @@ fn update<T>(
     write_state(&dir, &chat.state)?;
     append_entries(&dir, &chat.new)?;
     drop(lock);
+    // Notify only after commit. Rechecks in live::send still decide whether
+    // the message is eligible, including step, settlement and approval gates.
+    if chat.state.queue.last().is_some_and(|m| m.id > prior_seq) {
+        live::wake(&dir);
+    }
     let mut entries = chat.written;
     entries.append(&mut chat.new);
     Ok((out, entries))

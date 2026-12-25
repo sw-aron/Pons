@@ -51,7 +51,8 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::Duration;
 
 use pons_platform::process;
@@ -72,6 +73,43 @@ use super::{
     agents, attachments, chat_dir, emit_entries, emit_status, finish_in, new_session_id,
     next_turn_briefing, now_ms, read_state, settle_prompt, turn_prompt, turn_prompt_with, update,
 };
+
+// The runner lock guarantees one reader per chat. A single buffered hint
+// closes the race between reading state and going to sleep. The queue on disk
+// remains authoritative, including writes from other processes.
+static WAITERS: LazyLock<Mutex<HashMap<PathBuf, mpsc::SyncSender<()>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct Waiter<'a> {
+    dir: &'a Path,
+    rx: mpsc::Receiver<()>,
+}
+
+impl<'a> Waiter<'a> {
+    fn register(dir: &'a Path) -> Self {
+        let (tx, rx) = mpsc::sync_channel(1);
+        WAITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dir.to_owned(), tx);
+        Self { dir, rx }
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        WAITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.dir);
+    }
+}
+
+pub(super) fn wake(dir: &Path) {
+    if let Some(tx) = WAITERS.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
+        let _ = tx.try_send(());
+    }
+}
 
 /// How long a stopped turn gets to end after the interrupt before its
 /// process is killed.
@@ -404,6 +442,7 @@ pub(crate) fn run(
     emit: &dyn Fn(Value),
 ) -> Result<(), String> {
     let dir = chat_dir(root);
+    let waiter = Waiter::register(&dir);
     let mut tail: Option<Tail> = None;
     // Processes this runner started, with a handle on their FIFO: until the
     // wrapper has opened it too, ours keeps what's written in it (a FIFO
@@ -518,7 +557,7 @@ pub(crate) fn run(
         if state.live.is_none() && state.queue.is_empty() && state.running.is_none() {
             return Ok(());
         }
-        std::thread::sleep(POLL);
+        let _ = waiter.rx.recv_timeout(POLL);
     }
 }
 
@@ -1065,8 +1104,29 @@ fn send(
     };
     // The process may be slow to read (or not reading at all): never block
     // on it while holding the chat's lock, and not past the deadline.
-    if let Err(e) = backend.steer(&chat_dir(root), n, &input) {
+    let dir = chat_dir(root);
+    let dispatch = std::time::Instant::now();
+    let at = now_ms();
+    if let Err(e) = backend.steer(&dir, n, &input) {
         written_badly(root, n, &e, emit)?;
+    } else if std::env::var_os("PONS_CHAT_TIMING").is_some_and(|v| v == "1") {
+        // Host clock only. Keep one sample per chat, without identifiers,
+        // absolute timestamps, arguments or any provider/user text.
+        let write_us = dispatch.elapsed().as_micros();
+        let delay = |m: &QueuedMessage| at.saturating_sub(m.at).max(0);
+        let timing = serde_json::json!({
+            "clock":"host",
+            "stage":"live_stdin",
+            "write_us":write_us,
+            "owner_queue_ms":batch.iter().filter(|m|m.from.starts_with("human:")).map(delay).max(),
+            "event_queue_ms":batch.iter().filter(|m|m.source=="event").map(delay).max(),
+        });
+        let _ = pons_platform::fs::replace_private(
+            &dir.join("dispatch-timing.json"),
+            &dir.join("dispatch-timing.tmp"),
+            timing.to_string().as_bytes(),
+            false,
+        );
     }
     Ok(child)
 }
@@ -1386,6 +1446,32 @@ mod tests {
         let state = read_state(&dir, &root);
         assert!(state.running.is_none());
         assert!(state.queue.iter().any(|m| m.id == after.id && !m.next_step));
+    }
+
+    #[test]
+    fn committed_input_wakes_only_its_runner_and_coalesces_before_sleep() {
+        let root = super::super::tests::temp_home().join("wake-own-runner");
+        let dir = chat_dir(&root);
+        let other_dir = chat_dir(&root.join("other"));
+        let waiter = Waiter::register(&dir);
+        let other = Waiter::register(&other_dir);
+        for message in ["one", "two"] {
+            super::super::send(
+                &root,
+                &super::super::ChatSendOptions {
+                    text: message.into(),
+                    from: Some("human:fixture".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(waiter.rx.try_recv(), Ok(()));
+        assert!(waiter.rx.try_recv().is_err());
+        assert!(other.rx.try_recv().is_err());
+        assert_eq!(read_state(&dir, &root).queue.len(), 2);
+        drop(waiter);
+        assert!(!WAITERS.lock().unwrap().contains_key(&dir));
     }
 
     #[test]

@@ -2286,6 +2286,16 @@ are 60, 100, 160 and 250 ms. Normal active and idle reads follow at 400
 and 2500 ms. Local User Timing measures submit to acknowledgement,
 first React prose commit and completion without storing conversation text.
 
+A committed queue addition wakes its own in-process Claude live runner.
+Hints coalesce, and the normal 150 ms poll still covers external writes
+and provider logs. The runner rechecks eligibility under the chat lock.
+With PONS_CHAT_TIMING=1 the host replaces a private dispatch-timing.json
+in that chat directory after a successful live stdin write. The latest
+sample separates the oldest owner and event queue waits in milliseconds
+from the write duration in microseconds. Queue time uses the host clock
+from enqueue to write start and includes any step holds. Client render
+time is measured separately.
+
 A running task transition that matches its local task, stage, repository,
 lane and notification body becomes a task_progress activity entry.
 A bounded replay cursor coalesces repeated activity without creating
