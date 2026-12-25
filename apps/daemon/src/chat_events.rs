@@ -37,6 +37,9 @@ use crate::{Daemon, log};
 const BATCH: Duration = Duration::from_secs(5);
 
 struct Batch {
+    /// Retain the previous active identities until this batch is durable
+    /// or delivered, even when saving the pending file fails.
+    unsaved: bool,
     /// When the first event came in.
     since: Instant,
     /// Each event with the start of the poll window that saw it.
@@ -48,6 +51,7 @@ struct Batch {
 impl Batch {
     fn new() -> Self {
         Self {
+            unsaved: false,
             since: Instant::now(),
             events: Vec::new(),
             alerts: Vec::new(),
@@ -57,6 +61,8 @@ impl Batch {
 
 pub struct Batcher {
     worker_batches: bool,
+    offline: HashMap<PathBuf, completions::Active>,
+    tracked: HashMap<PathBuf, Vec<String>>,
     window: Duration,
     pending: HashMap<PathBuf, Batch>,
     /// The general chat's batch: when it started, and its events.
@@ -128,6 +134,8 @@ impl Batcher {
             .unwrap_or(BATCH);
         Self {
             worker_batches: false,
+            offline: HashMap::new(),
+            tracked: HashMap::new(),
             window,
             pending: HashMap::new(),
             general: None,
@@ -147,6 +155,14 @@ impl Batcher {
             Ok(repos) => {
                 for repo in repos {
                     let root = PathBuf::from(repo.path);
+                    match completions::active(&root) {
+                        Ok(Some(active)) => {
+                            batcher.tracked.insert(root.clone(), active.ids.clone());
+                            batcher.offline.insert(root.clone(), active);
+                        }
+                        Ok(None) => {}
+                        Err(e) => log(&format!("chat: reading active worker identities: {e}")),
+                    }
                     match completions::load(&root) {
                         Ok(events) if !events.is_empty() => {
                             if events::wanted(&root)
@@ -244,6 +260,60 @@ impl Batcher {
 
     pub fn add(&mut self, repos: &[PathBuf], all: &[Notification], window_start: i64) {
         self.add_general(all.iter().filter_map(general::notification_event).collect());
+        self.add_projects(repos, all, window_start);
+    }
+
+    /// Run after the first baseline and each normal poll. Persist the
+    /// selected batch before retiring its active identities. A crash between
+    /// those writes is safe because delivery deduplicates by run.
+    pub fn reconcile_workers(
+        &mut self,
+        watcher: &pons_api::AgentNotifyWatcher,
+        repos: &[PathBuf],
+        now: i64,
+    ) {
+        for (root, active) in std::mem::take(&mut self.offline) {
+            if repos.contains(&root) {
+                let results = watcher.offline_results(&root, &active.ids);
+                self.add_projects(&[root], &results, active.window);
+            }
+        }
+        let mut current = HashMap::new();
+        for (repo, ids) in watcher.running_chats() {
+            let root = PathBuf::from(repo);
+            if repos.contains(&root)
+                && !pons_api::exit::suppresses_events(&root)
+                && events::settings(&root).wakes(pons_core::notify::NotifyKind::AgentFinished)
+            {
+                current.insert(root, ids.clone());
+            }
+        }
+        for (root, ids) in &current {
+            if self.pending.get(root).is_some_and(|b| b.unsaved) {
+                continue;
+            }
+            if self.tracked.get(root) != Some(ids) {
+                match completions::track(root, ids, now) {
+                    Ok(()) => {
+                        self.tracked.insert(root.clone(), ids.clone());
+                    }
+                    Err(e) => log(&format!("chat: saving active worker identities: {e}")),
+                }
+            }
+        }
+        self.tracked.retain(|root, _| {
+            if current.contains_key(root) || self.pending.get(root).is_some_and(|b| b.unsaved) {
+                return true;
+            }
+            if let Err(e) = completions::track(root, &[], now) {
+                log(&format!("chat: clearing active worker identities: {e}"));
+                return true;
+            }
+            false
+        });
+    }
+
+    fn add_projects(&mut self, repos: &[PathBuf], all: &[Notification], window_start: i64) {
         for root in repos {
             // A finishing or pausing exit (#129) lands, tests and pushes on
             // its own and then gives the chat one wrap-up turn; what it
@@ -264,9 +334,11 @@ impl Batcher {
             batch
                 .events
                 .extend(selected.into_iter().map(|n| (n, window_start)));
+            batch.unsaved = false;
             if self.worker_batches
                 && let Err(e) = completions::save(root, &batch.events)
             {
+                batch.unsaved = true;
                 log(&format!(
                     "chat: saving worker batch for {}: {e}",
                     root.display()

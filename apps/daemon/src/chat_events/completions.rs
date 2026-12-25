@@ -1,5 +1,5 @@
-//! Private outbox for the independent completion watcher. Only events that
-//! passed selection are stored. Never reconstruct a backlog from agent logs.
+//! Private outbox for the independent completion watcher. Only selected
+//! events and opaque identities of observed active launches are stored. Never reconstruct a backlog from agent logs.
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -74,6 +74,55 @@ pub(super) fn clear(root: &Path) {
             root.display()
         ));
     }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Active {
+    pub window: i64,
+    pub ids: Vec<String>,
+}
+
+fn active_path(root: &Path) -> PathBuf {
+    pons_api::chat::chat_dir(root).join("active-completions.json")
+}
+
+pub(super) fn active(root: &Path) -> io::Result<Option<Active>> {
+    let bytes = match std::fs::read(active_path(root)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let record: Active = serde_json::from_slice(&bytes)?;
+    if record.window <= 0
+        || record.window > super::now_ms()
+        || record.ids.len() > 17
+        || record
+            .ids
+            .iter()
+            .any(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(record))
+}
+
+pub(super) fn track(root: &Path, ids: &[String], window: i64) -> io::Result<()> {
+    let path = active_path(root);
+    if ids.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    pons_platform::fs::replace_private(
+        &path,
+        &path.with_extension(format!("tmp.{}", std::process::id())),
+        &serde_json::to_vec(&Active {
+            window,
+            ids: ids.to_vec(),
+        })?,
+        false,
+    )
 }
 
 #[cfg(test)]

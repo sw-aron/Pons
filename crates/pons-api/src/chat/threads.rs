@@ -757,6 +757,48 @@ fn worker_identity(root: &Path, run: &agents::AgentRun) -> Option<String> {
     ))
 }
 
+/// Intersect a watcher sample with the chat's bounded launch receipts.
+/// An attachment to the same repository never transfers worker ownership.
+pub(crate) fn running_receipts(root: &Path, runs: &[agents::AgentRun]) -> Vec<String> {
+    let Ok(state) = checked_state(root) else {
+        return Vec::new();
+    };
+    state
+        .worker_receipts
+        .iter()
+        .take(17)
+        .filter(|receipt| {
+            runs.iter().any(|run| {
+                run.running
+                    && run.lane == receipt.lane
+                    && worker_identity(root, run).as_ref() == Some(&receipt.identity)
+            })
+        })
+        .map(|receipt| receipt.identity.clone())
+        .collect()
+}
+
+/// Only the exact current lane slot qualifies for offline recovery. Never
+/// search history, substitute another run or parse the worker's output.
+pub(crate) fn finished_receipts(root: &Path, observed: &[String]) -> Vec<agents::AgentRun> {
+    let Ok(state) = checked_state(root) else {
+        return Vec::new();
+    };
+    state
+        .worker_receipts
+        .iter()
+        .take(17)
+        .filter(|receipt| observed.contains(&receipt.identity))
+        .filter_map(|receipt| {
+            agents::observed_run(&state.repo, &receipt.lane, |run| {
+                run.lane == receipt.lane
+                    && worker_identity(root, run).as_ref() == Some(&receipt.identity)
+            })
+        })
+        .filter(|run| !run.running)
+        .collect()
+}
+
 fn active_turn(state: &ChatState, session: &str) -> Result<u64, String> {
     tool_policy::require_session(state, session)?;
     let turn = state.running.as_ref().ok_or("no active turn")?;
@@ -1397,6 +1439,15 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        fs::create_dir_all(&root).unwrap();
+        registry::add(&root, None).unwrap();
+        let mut watcher = crate::AgentNotifyWatcher::default();
+        watcher.poll();
+        let active = agents::observed_run(&repo, "shared", |_| true).unwrap();
+        let observed = running_receipts(&root, &[active]);
+        assert_eq!(observed.len(), 1);
+        assert_eq!(watcher.running_chats().get(&repo), Some(&observed));
+        assert!(finished_receipts(&root, &observed).is_empty());
         let result = workers();
         assert_eq!(result.as_array().unwrap().len(), 1);
         assert_eq!(result[0]["running"], true);
@@ -1405,8 +1456,15 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("worker.exit"), "3").unwrap();
         assert_eq!(workers()[0]["exit_code"], 3);
+        assert!(finished_receipts(&root, &[]).is_empty());
+        assert_eq!(finished_receipts(&root, &observed)[0].exit_code, Some(3));
         let id = result[0]["worker_id"].as_str().unwrap();
-        registry::add(&root, None).unwrap();
+        let mut restarted = crate::AgentNotifyWatcher::default();
+        assert!(restarted.poll().is_empty());
+        assert!(restarted.offline_results(&root, &[]).is_empty());
+        let recovered = restarted.offline_results(&root, &observed);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].completion_id.as_deref(), Some("original"));
         let calls = std::cell::Cell::new(0);
         let revoked = |_: &str| {
             calls.set(calls.get() + 1);
@@ -1426,6 +1484,7 @@ mod tests {
         );
         run.id = "replacement".into();
         agents::save_run(&run).unwrap();
+        assert!(finished_receipts(&root, &observed).is_empty());
         assert_eq!(workers(), json!([]));
         assert!(stop_worker(&thread, &root, id, &|_| true).is_err());
         registry::remove(&root).unwrap();

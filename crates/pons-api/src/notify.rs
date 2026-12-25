@@ -173,6 +173,7 @@ fn agent_states_of<'a>(
 /// snapshots can wait minutes for an actor; that must not hold up these events.
 #[derive(Default)]
 pub struct AgentNotifyWatcher {
+    running: HashMap<String, Vec<String>>,
     prev: HashMap<String, RepoSnapshot>,
     /// The agent folders and registered repos at the last full read, and
     /// when that was.
@@ -234,6 +235,7 @@ impl AgentNotifyWatcher {
             return out;
         }
         self.read = Some((stamp, std::time::Instant::now()));
+        self.running.clear();
         self.prev
             .retain(|root, _| repos.iter().any(|r| &r.path == root));
         if repos.is_empty() {
@@ -251,6 +253,12 @@ impl AgentNotifyWatcher {
                 name: repo.name,
                 ..Default::default()
             };
+            if next.agents.iter().any(|a| a.running) {
+                let ids = crate::chat::threads::running_receipts(Path::new(&repo.path), &current);
+                if !ids.is_empty() {
+                    self.running.insert(repo.path.clone(), ids);
+                }
+            }
             if let Some(prev) = self.prev.get(&repo.path) {
                 out.extend(notify::derive(prev, &next));
             }
@@ -259,7 +267,29 @@ impl AgentNotifyWatcher {
         out
     }
 
+    /// Opaque launch identities only, from the same sample as the exit poll.
+    pub fn running_chats(&self) -> &HashMap<String, Vec<String>> {
+        &self.running
+    }
+
+    /// Derive local chat results separately from subscriber notifications.
+    /// Recheck the launch against the current slot after taking the baseline.
+    pub fn offline_results(&self, root: &Path, observed: &[String]) -> Vec<Notification> {
+        let Some(repo) = self.prev.get(root.to_string_lossy().as_ref()) else {
+            return Vec::new();
+        };
+        let finished = crate::chat::threads::finished_receipts(root, observed);
+        let next = RepoSnapshot {
+            name: repo.name.clone(),
+            repo: repo.repo.clone(),
+            agents: agent_states_of(&repo.repo, finished.iter()),
+            ..Default::default()
+        };
+        notify::derive(&RepoSnapshot::default(), &next)
+    }
+
     pub fn reset(&mut self) {
+        self.running.clear();
         self.prev.clear();
         self.read = None;
     }

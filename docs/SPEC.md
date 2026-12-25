@@ -2331,6 +2331,14 @@ Project chats retain the last 256 worker completion receipts by repository,
 lane and run in the same state write as the queued event or paused notice.
 Replaying a retained completion skips only that result. Other runs, alerts
 and notifications without local run identity remain eligible for delivery.
+While eligible project workers run, the daemon records up to 17 opaque
+launch identities and the observation window in a private
+active-completions.json beside chat.json. After restart the watcher takes
+its usual baseline, then reconciles only previously observed launches
+that still match both the owning chat receipt and current lane slot.
+This catches exits during downtime without replaying older work. Lane
+reuse, detached chats and disabled wakeups do not qualify. Recovered
+results only enter the owning project batch.
 During the batching window, the daemon saves selected worker results and
 their original poll times in a private pending-completions.json beside
 chat.json. On restart, only registered project chats can recover them.

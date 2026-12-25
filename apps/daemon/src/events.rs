@@ -163,6 +163,7 @@ pub async fn watch_agent_notifications(interval: std::time::Duration, daemon: cr
                     }
                     chats.add(&repos, &all, previous);
                 }
+                chats.reconcile_workers(&watcher, &repos, started);
             }
             chats.flush_due(&daemon);
             (watcher, chats, started)
