@@ -83,12 +83,80 @@ pub struct QueuePause {
     pub at: i64,
 }
 
+/// The public item remains unchanged. Old queues have no binding and
+/// never gain a chat owner merely because a lane name matches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredStep {
+    #[serde(flatten)]
+    item: QueuedAgent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<QueueBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QueueBinding {
+    change: String,
+    owner: Option<String>,
+    fingerprint: String,
+}
+
+fn fingerprint(
+    repo: &str,
+    lane: &str,
+    change: &str,
+    owner: &Option<String>,
+    item: &QueuedAgent,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes =
+        serde_json::to_vec(&(repo, lane, change, owner, item)).expect("serializable queue item");
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl StoredStep {
+    fn new(repo: &str, lane: &str, change: &str, owner: Option<String>, item: QueuedAgent) -> Self {
+        let fingerprint = fingerprint(repo, lane, change, &owner, &item);
+        Self {
+            item,
+            binding: Some(QueueBinding {
+                change: change.into(),
+                owner,
+                fingerprint,
+            }),
+        }
+    }
+
+    fn validate(&self, repo: &str, lane: &str, change: &str) -> Result<(), String> {
+        let Some(binding) = &self.binding else {
+            return Ok(());
+        };
+        if change.is_empty()
+            || binding.change != change
+            || binding.fingerprint != fingerprint(repo, lane, change, &binding.owner, &self.item)
+        {
+            return Err("The queued step or its lane changed. Review and requeue the step.".into());
+        }
+        if let Some(owner) = &binding.owner
+            && !crate::chat::threads::queue_owner_active(Path::new(repo), owner)
+        {
+            return Err(
+                "The originating conversation is unavailable or on hold. Check it before resuming."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct QueueFile {
     repo: String,
     lane: String,
     #[serde(default)]
-    items: Vec<QueuedAgent>,
+    items: Vec<StoredStep>,
     #[serde(default)]
     paused: Option<QueuePause>,
     /// The latest run already judged (pass/fail); it isn't judged again.
@@ -140,15 +208,37 @@ fn path_for(repo: &str, lane: &str) -> PathBuf {
     queues_dir().join(format!("{}.json", agents::key(repo, lane)))
 }
 
+fn load_queue(repo: &str, lane: &str) -> Result<QueueFile, String> {
+    let bytes = match std::fs::read(path_for(repo, lane)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(QueueFile {
+                repo: repo.into(),
+                lane: lane.into(),
+                ..Default::default()
+            });
+        }
+        Err(e) => return Err(format!("reading worker queue: {e}")),
+    };
+    let file: QueueFile = serde_json::from_slice(&bytes)
+        .map_err(|_| "Cannot read the worker queue. Preserving it for recovery.")?;
+    if file.repo != repo || file.lane != lane {
+        return Err("Worker queue belongs to another lane".into());
+    }
+    Ok(file)
+}
+
 fn read_file(repo: &str, lane: &str) -> QueueFile {
-    std::fs::read_to_string(path_for(repo, lane))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| QueueFile {
-            repo: repo.to_owned(),
-            lane: lane.to_owned(),
-            ..Default::default()
-        })
+    load_queue(repo, lane).unwrap_or_else(|reason| QueueFile {
+        repo: repo.into(),
+        lane: lane.into(),
+        paused: Some(QueuePause {
+            reason,
+            run_id: None,
+            at: 0,
+        }),
+        ..Default::default()
+    })
 }
 
 /// The lane's queue as stored (no advancing).
@@ -157,7 +247,7 @@ pub(crate) fn read(repo: &str, lane: &str) -> AgentQueue {
     AgentQueue {
         repo: f.repo,
         lane: f.lane,
-        items: f.items,
+        items: f.items.into_iter().map(|step| step.item).collect(),
         paused: f.paused,
         current: None,
     }
@@ -190,7 +280,7 @@ fn update<T>(
         .map_err(|e| format!("opening agent queue lock: {e}"))?;
     lock.lock()
         .map_err(|e| format!("locking agent queue: {e}"))?;
-    let mut file = read_file(repo, lane);
+    let mut file = load_queue(repo, lane)?;
     let out = f(&mut file)?;
     let path = path_for(repo, lane);
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
@@ -208,10 +298,9 @@ fn root_string(repo: &Path) -> Result<(PathBuf, String), String> {
 }
 
 /// The lane, if it exists (open or not).
-async fn lane_view(root: &Path, lane: &str) -> Option<pons_engine::LaneView> {
-    let lanes: Vec<pons_engine::LaneView> =
-        decode(dispatch(root, Request::Lanes).await.ok()?).ok()?;
-    lanes.into_iter().find(|l| l.lane.name == lane)
+async fn lane_view(root: &Path, lane: &str) -> Result<Option<pons_engine::LaneView>, String> {
+    let lanes: Vec<pons_engine::LaneView> = decode(dispatch(root, Request::Lanes).await?)?;
+    Ok(lanes.into_iter().find(|l| l.lane.name == lane))
 }
 
 /// The scope of an existing lane (None: no such lane). Remote callers check
@@ -219,6 +308,8 @@ async fn lane_view(root: &Path, lane: &str) -> Option<pons_engine::LaneView> {
 pub async fn existing_lane_scope(root: &Path, lane: &str) -> Option<Vec<String>> {
     lane_view(root, lane)
         .await
+        .ok()
+        .flatten()
         .map(|view| agents::lane_scope(&view))
 }
 
@@ -262,7 +353,7 @@ pub async fn agent_start_queued(
     }
     let (root, root_s) = root_string(repo)?;
     let lane = options.lane.as_str();
-    let Some(view) = lane_view(&root, lane).await else {
+    let Some(view) = lane_view(&root, lane).await? else {
         let run = agents::agent_start_with(&root, options).await?;
         return Ok(AgentStartResult {
             queued: false,
@@ -329,6 +420,7 @@ pub async fn agent_start_queued(
         // The "slow" soft cap, as for a direct start.
         tokio::time::sleep(std::time::Duration::from_millis(choice.delay_ms)).await;
     }
+    let owner = crate::chat::tool_policy::queue_owner(&root)?;
     let queued = update(&root_s, lane, |f| {
         if idle && f.items.is_empty() && f.paused.is_none() {
             // Asked for in an idle lane: it starts now, whatever the last
@@ -338,7 +430,13 @@ pub async fn agent_start_queued(
         let mut item = item.clone();
         f.next_id += 1;
         item.id = format!("q{}", f.next_id);
-        f.items.push(item.clone());
+        f.items.push(StoredStep::new(
+            &root_s,
+            lane,
+            &view.lane.change_id,
+            owner,
+            item.clone(),
+        ));
         Ok((item, f.items.len(), f.paused.clone()))
     })?;
     let (item, position, paused) = queued;
@@ -357,7 +455,7 @@ pub async fn agent_start_queued(
             let position = now
                 .items
                 .iter()
-                .position(|i| i.id == item.id)
+                .position(|i| i.item.id == item.id)
                 .map(|p| p + 1)
                 .or(Some(position));
             agents_chat_notice(
@@ -440,8 +538,12 @@ pub fn agent_unqueue(repo: &Path, lane: &str, id: &str) -> Result<AgentQueue, St
     };
     let removed = update(&root_s, lane, |f| {
         let before = f.items.len();
-        let removed = f.items.iter().find(|i| i.id == id).cloned();
-        f.items.retain(|i| i.id != id);
+        let removed = f
+            .items
+            .iter()
+            .find(|i| i.item.id == id)
+            .map(|step| step.item.clone());
+        f.items.retain(|i| i.item.id != id);
         if f.items.len() == before {
             return Err(format!(
                 "no agent {id} is queued in lane {lane:?} (see `pons agent queue {lane}`)"
@@ -477,13 +579,14 @@ pub fn queued_item(repo: &Path, lane: &str, id: &str) -> Option<QueuedAgent> {
     read_file(&root_s, lane)
         .items
         .into_iter()
+        .map(|step| step.item)
         .find(|i| i.id == id)
 }
 
 /// The agents waiting in a lane, next first (no advancing).
 pub fn agent_queue_items(repo: &Path, lane: &str) -> Vec<QueuedAgent> {
     match root_string(repo) {
-        Ok((_, root_s)) => read_file(&root_s, lane).items,
+        Ok((_, root_s)) => read(&root_s, lane).items,
         Err(_) => Vec::new(),
     }
 }
@@ -566,7 +669,7 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
         return None;
     }
     // The lane must still be open.
-    let view = match lane_view(root, lane).await {
+    let view = match lane_view(root, lane).await.ok()? {
         Some(view) if view.lane.status == pons_core::LaneStatus::Open => view,
         other => {
             let reason = if other.is_some() { "landed" } else { "removed" };
@@ -601,10 +704,38 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
         {
             return Ok(None);
         }
-        let item = f.items.remove(0);
+        // The view predates settings resolution. Check the recorded change
+        // again under the queue lock before any prompt is passed to a worker.
+        let current_lane = pons_engine::PonsRepo::open(root)
+            .and_then(|repo| repo.lane_records())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|entry| entry.name == lane);
+        if !current_lane.is_some_and(|entry| {
+            entry.status == pons_core::LaneStatus::Open
+                && entry.change_id == view.lane.change_id
+                && entry.path == view.lane.path
+        }) {
+            f.paused = Some(QueuePause {
+                run_id: None,
+                reason: "The lane changed before dispatch. Check the queue.".into(),
+                at: now_ms(),
+            });
+            return Ok(None);
+        }
+        if let Err(reason) = f.items[0].validate(&root_s, lane, &view.lane.change_id) {
+            f.paused = Some(QueuePause {
+                run_id: None,
+                reason,
+                at: now_ms(),
+            });
+            return Ok(None);
+        }
+        let step = f.items.remove(0);
+        let item = &step.item;
         let spec = SpawnSpec {
             prompt: agents::lane_prompt(
-                &step_prompt(&item),
+                &step_prompt(item),
                 &view.lane.path,
                 &agents::lane_scope(&view),
             ),
@@ -633,7 +764,7 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
                 } else {
                     run
                 };
-                Ok(Some((run, item)))
+                Ok(Some((run, step)))
             }
             Err(e) => {
                 f.paused = Some(QueuePause {
@@ -641,7 +772,7 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
                     reason: format!("couldn't start queued agent {}: {e}", item.id),
                     at: now_ms(),
                 });
-                f.items.insert(0, item);
+                f.items.insert(0, step);
                 Ok(None)
             }
         }
@@ -649,7 +780,15 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
     .ok()
     .flatten();
     match started {
-        Some((run, item)) => {
+        Some((run, step)) => {
+            let item = step.item;
+            if let Some(owner) = step.binding.and_then(|binding| binding.owner)
+                && run.queue_id.as_deref() == Some(&item.id)
+                && run.lane == lane
+                && run.change_id.as_deref() == Some(&view.lane.change_id)
+            {
+                crate::chat::threads::queued_worker_started(root, &owner, &run);
+            }
             crate::agent_chat::started_from(&run, &item.prompt, &item.from);
             Some(run)
         }
@@ -680,18 +819,67 @@ mod tests {
         let root = crate::chat::tests::temp_home().join("repo-private-queue");
         let repo = root.to_str().unwrap();
         update(repo, "lane", |queue| {
-            queue.items.push(QueuedAgent {
-                prompt: "private task instructions".into(),
-                ..Default::default()
+            queue.items.push(StoredStep {
+                binding: None,
+                item: QueuedAgent {
+                    prompt: "private task instructions".into(),
+                    ..Default::default()
+                },
             });
             Ok(())
         })
         .unwrap();
         assert_eq!(
-            read_file(repo, "lane").items[0].prompt,
+            read_file(repo, "lane").items[0].item.prompt,
             "private task instructions"
         );
         crate::chat::tests::assert_private(&path_for(repo, "lane"));
+    }
+
+    #[test]
+    fn queue_binding_survives_restart_and_rejects_reused_names() {
+        let root = crate::chat::tests::temp_home().join(crate::chat::new_session_id());
+        let repo = root.to_str().unwrap();
+        let item = QueuedAgent {
+            id: "q1".into(),
+            prompt: "private".into(),
+            ..Default::default()
+        };
+        let legacy: StoredStep =
+            serde_json::from_value(serde_json::to_value(&item).unwrap()).unwrap();
+        assert!(legacy.binding.is_none());
+        update(repo, "one", |f| {
+            f.items
+                .push(StoredStep::new(repo, "one", "change", None, item.clone()));
+            f.items.push(StoredStep::new(
+                repo,
+                "one",
+                "change",
+                Some("missing-chat".into()),
+                QueuedAgent {
+                    id: "q2".into(),
+                    ..item.clone()
+                },
+            ));
+            Ok(())
+        })
+        .unwrap();
+        let view = serde_json::to_string(&read(repo, "one")).unwrap();
+        assert!(!view.contains("binding") && !view.contains("missing-chat"));
+        let mut persisted = load_queue(repo, "one").unwrap();
+        assert!(persisted.items[1].validate(repo, "one", "change").is_err());
+        let step = &mut persisted.items[0];
+        step.validate(repo, "one", "change").unwrap();
+        assert!(step.validate(repo, "two", "change").is_err());
+        assert!(step.validate(repo, "one", "replacement").is_err());
+        assert!(step.validate("another", "one", "change").is_err());
+        step.item.prompt.push('!');
+        assert!(step.validate(repo, "one", "change").is_err());
+        let path = path_for(repo, "one");
+        std::fs::write(&path, b"partial").unwrap();
+        assert!(update(repo, "one", |_| Ok(())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"partial");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

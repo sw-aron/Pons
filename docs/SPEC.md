@@ -2276,12 +2276,21 @@ for the topic, location, requested detail and known questions. No free-form
 text enters those cues. They survive a handoff and clear on reset. Cues guide
 the reply only and convey no approval or evidence of current project state.
 
-The owner can request a thread snapshot by ID. It reads committed chat state and up to 16 recent direct worker launches. An enforced project MCP launch records
+The owner can request a thread snapshot by ID. It reads committed chat state and up to 16 recent worker launches. An enforced project MCP launch records
 the exact repository, lane, change and run as a fingerprint in the owning chat.
-The live session and turn must match both before and after dispatch. Receipts
-survive session rotation. A reused lane, unbound start, queued successor or
+Direct launches check the active session and turn before and after dispatch. Receipts
+survive session rotation. A reused lane, unbound start or
 historical lane name alone gives no status or control. Missing receipts never
 trigger a retry of a successful launch. The response contains no conversation text, tool inputs or provider session IDs. An unchanged cursor returns just identity and freshness. Unknown checks stay unknown.
+
+New queued steps retain a private fingerprint of the item, lane, repository
+and change. Enforced project calls also bind the originating chat and hold
+generation. The advancing process checks these before launch. A changed
+binding pauses the queue. Releasing a hold cannot revive an old request.
+After launch the exact run receipt goes to the original chat, even across
+provider session rotation. A queue read confers no ownership. Existing
+unbound entries remain unbound. A failed lane lookup preserves pending work.
+These checks convey no extra permission or tool access.
 
 The preflight operation reports the handling host’s tool discovery and
 local checkout evidence for an authorized thread. File presence establishes

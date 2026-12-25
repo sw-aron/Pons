@@ -278,6 +278,9 @@ pub struct ChatState {
     /// Direct launch receipts are observations only, never permission grants.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     worker_receipts: Vec<threads::WorkerReceipt>,
+    /// Internal identity for delayed launches. Never an authorization token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_owner: Option<String>,
     #[serde(default)]
     pub session_turns: u64,
     /// Estimated API-equivalent cost of the current session's turns.

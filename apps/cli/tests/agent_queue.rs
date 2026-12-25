@@ -289,6 +289,38 @@ fn queued_agents_run_in_order_after_follow_ups() {
 }
 
 #[test]
+fn a_changed_queue_binding_pauses_before_the_next_worker_sees_input() {
+    let env = Env::new();
+    env.ok(&["agent", "start", "bound", "-t", "SLOW first"]);
+    let queued = env.json(&["agent", "start", "bound", "-t", "follow-up", "--queue"]);
+    assert_eq!(queued["queued"], true);
+    assert!(queued["item"].get("binding").is_none());
+    let path = std::fs::read_dir(env.home.join("agents/queues"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(stored["items"][0]["binding"]["change"].is_string());
+    stored["items"][0]["binding"]["change"] = json!("replacement");
+    let tmp = path.with_extension("new");
+    std::fs::write(&tmp, serde_json::to_vec(&stored).unwrap()).unwrap();
+    std::fs::rename(tmp, path).unwrap();
+    env.release();
+    env.wait_done(1);
+    let q = env.queue_until("bound", |q| {
+        !q["paused"].is_null() || q["items"] == json!([])
+    });
+    assert_eq!(q["items"][0]["id"], "q1");
+    assert!(q["paused"]["reason"].as_str().unwrap().contains("changed"));
+    let again = env.json(&["agent", "queue", "bound", "--resume"]);
+    assert!(!again["paused"].is_null());
+    assert_eq!(env.count("args-"), 1);
+    env.ok(&["agent", "unqueue", "bound", "1"]);
+}
+
+#[test]
 fn a_failed_step_pauses_the_queue_until_resumed() {
     let env = Env::new();
     env.ok(&[

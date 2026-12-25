@@ -306,6 +306,17 @@ pub(crate) fn worker_launch() -> Option<impl FnOnce(&crate::agents::AgentRun)> {
     super::threads::worker_launch(policy.root, policy.session)
 }
 
+pub(crate) fn queue_owner(root: &Path) -> Result<Option<String>, String> {
+    let Some((policy, _)) = current_waiter() else {
+        return Ok(None);
+    };
+    if policy.root != root {
+        // A General or cross-project call cannot claim the target project chat.
+        return Ok(None);
+    }
+    super::threads::queue_owner(root, &policy.session).map(Some)
+}
+
 impl Enforcement {
     /// The independent chat has no repo authority. Its entire MCP surface is
     /// a read of its own currently bound state, with no caller-selected inputs.

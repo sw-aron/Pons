@@ -642,6 +642,78 @@ fn active_turn(state: &ChatState, session: &str) -> Result<u64, String> {
     Ok(turn.turn)
 }
 
+fn remember_worker(state: &mut ChatState, run: &agents::AgentRun, identity: String) {
+    let receipts = &mut state.worker_receipts;
+    receipts.retain(|item| item.lane != run.lane);
+    receipts.insert(
+        0,
+        WorkerReceipt {
+            lane: run.lane.clone(),
+            identity,
+        },
+    );
+    receipts.truncate(17);
+}
+
+fn owner_key(root: &Path, owner: &str) -> Result<String, String> {
+    let generation = checkpoint::dispatch_generation(root)?;
+    Ok(fingerprint(
+        &json!([root_string(root), owner, generation]).to_string(),
+    ))
+}
+
+pub(super) fn queue_owner(root: &Path, session: &str) -> Result<String, String> {
+    if workspace(root) {
+        return Err("independent chat cannot queue project work".into());
+    }
+    update(root, |chat| {
+        active_turn(&chat.state, session)?;
+        if chat.state.repo != root_string(root) {
+            return Err("conversation owner mismatch".into());
+        }
+        owner_key(
+            root,
+            chat.state.worker_owner.get_or_insert_with(new_session_id),
+        )
+    })
+    .map(|(owner, _)| owner)
+}
+
+/// Read the atomically committed state without acquiring the chat lock
+/// inside a queue transaction. A missing or replaced chat cannot adopt work.
+pub(crate) fn queue_owner_active(root: &Path, owner: &str) -> bool {
+    let state = read_state(&chat_dir(root), root);
+    !owner.is_empty()
+        && !workspace(root)
+        && state.repo == root_string(root)
+        && state
+            .worker_owner
+            .as_deref()
+            .is_some_and(|id| owner_key(root, id).as_deref() == Ok(owner))
+}
+
+/// Called after the queue lock is released, including in a restarted worker.
+pub(crate) fn queued_worker_started(root: &Path, owner: &str, run: &agents::AgentRun) {
+    let Some(identity) = worker_identity(root, run) else {
+        return;
+    };
+    let _ = update(root, |chat| {
+        if owner.is_empty()
+            || workspace(root)
+            || chat.state.repo != root_string(root)
+            || chat
+                .state
+                .worker_owner
+                .as_deref()
+                .is_none_or(|id| owner_key(root, id).as_deref() != Ok(owner))
+        {
+            return Err("queue owner changed".into());
+        }
+        remember_worker(&mut chat.state, run, identity);
+        Ok(())
+    });
+}
+
 pub(super) fn worker_launch(
     root: PathBuf,
     session: String,
@@ -664,16 +736,7 @@ pub(super) fn worker_launch(
             {
                 return Err("worker launch owner changed".into());
             }
-            let receipts = &mut chat.state.worker_receipts;
-            receipts.retain(|item| item.lane != run.lane);
-            receipts.insert(
-                0,
-                WorkerReceipt {
-                    lane: run.lane.clone(),
-                    identity,
-                },
-            );
-            receipts.truncate(17);
+            remember_worker(&mut chat.state, run, identity);
             Ok(())
         });
     })
@@ -1048,6 +1111,8 @@ mod tests {
         let launch = || worker_launch(root.clone(), "bound".into()).unwrap();
         assert!(worker_launch(root.clone(), "other".into()).is_none());
         assert_eq!(workers(), json!([]));
+        let owner = queue_owner(&root, "bound").unwrap();
+        assert!(queue_owner(&root, "other").is_err());
         let stale = launch();
         update(&root, |chat| {
             chat.state.running.as_mut().unwrap().turn += 1;
@@ -1081,6 +1146,15 @@ mod tests {
         run.id = "replacement".into();
         agents::save_run(&run).unwrap();
         assert_eq!(workers(), json!([]));
+        assert!(queue_owner_active(&root, &owner));
+        queued_worker_started(&root, "other", &run);
+        assert_eq!(workers(), json!([]));
+        queued_worker_started(&root, &owner, &run);
+        assert_eq!(workers().as_array().unwrap().len(), 1);
+        checkpoint::hold(&root, None).unwrap();
+        assert!(!queue_owner_active(&root, &owner));
+        checkpoint::release_hold(&root, None).unwrap();
+        assert!(!queue_owner_active(&root, &owner));
         run.id = "original".into();
         run.change_id = Some("change-b".into());
         agents::save_run(&run).unwrap();
