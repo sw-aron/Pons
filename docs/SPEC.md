@@ -2213,6 +2213,11 @@ the reply only and convey no approval or evidence of current project state.
 
 The owner can request a thread snapshot by ID. It reads committed chat state and at most 16 session lanes. The response contains no conversation text, tool inputs or provider session IDs. An unchanged cursor returns just identity and freshness. Unknown checks stay unknown.
 
+The preflight operation reports the handling host’s tool discovery and
+local checkout evidence for an authorized thread. File presence establishes
+neither authority nor a deployment baseline. Unknown visibility, access or
+state provenance blocks a change. Preflight reads no state contents.
+
 ## Pons chat (M8)
 
 Each registered repo has one **main chat**: a Claude Code or opt-in Codex conversation that

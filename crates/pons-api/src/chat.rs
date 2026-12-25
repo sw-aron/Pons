@@ -76,6 +76,7 @@ pub mod events;
 pub mod failures;
 pub mod general;
 pub mod live;
+mod preflight;
 pub mod progress;
 pub mod secrets;
 pub mod shell;

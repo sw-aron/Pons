@@ -14,6 +14,9 @@ pub enum Operation {
         message: Option<String>,
     },
     List,
+    Preflight {
+        thread_id: String,
+    },
     Snapshot {
         thread_id: String,
         cursor: Option<String>,
@@ -314,7 +317,8 @@ pub fn dispatch(
         return Ok(result);
     }
     let id = match &op {
-        Operation::Snapshot { thread_id, .. }
+        Operation::Preflight { thread_id }
+        | Operation::Snapshot { thread_id, .. }
         | Operation::Send { thread_id, .. }
         | Operation::Stop { thread_id }
         | Operation::Archive { thread_id }
@@ -329,6 +333,16 @@ pub fn dispatch(
         .find(|r| &r.thread.thread_id == id && allowed(r))
         .ok_or("unknown conversation")?;
     match op {
+        Operation::Preflight { .. } => {
+            let repo = record.thread.repo.clone();
+            drop(lock);
+            if let Some(path) = &repo
+                && registered(path)? != *path
+            {
+                return Err("repository is no longer registered".into());
+            }
+            return Ok(preflight::inspect(repo.as_deref().map(Path::new)));
+        }
         Operation::Snapshot { cursor, .. } => {
             let thread = record.thread.clone();
             let root = record.root(&base);
