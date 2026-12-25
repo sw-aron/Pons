@@ -117,7 +117,9 @@ pub async fn watch_notifications(interval: std::time::Duration, daemon: crate::D
 /// count as interested too. File reads run off the async executor.
 pub async fn watch_agent_notifications(interval: std::time::Duration, daemon: crate::Daemon) {
     let mut watcher = pons_api::AgentNotifyWatcher::default();
-    let mut chats = crate::chat_events::Batcher::for_agents();
+    let mut chats = tokio::task::spawn_blocking(crate::chat_events::Batcher::for_agents)
+        .await
+        .expect("worker batch recovery panicked");
     let mut previous = now_ms();
     let mut tick = tokio::time::interval(interval.min(std::time::Duration::from_secs(1)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

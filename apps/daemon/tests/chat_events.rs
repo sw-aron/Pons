@@ -72,6 +72,23 @@ fn script(dir: &Path, body: &str) {
         .unwrap();
 }
 
+async fn start_daemon(daemon: &mut tokio::process::Command) -> (tokio::process::Child, String) {
+    let mut daemon = daemon.spawn().expect("start ponsd");
+    let mut log = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    let addr = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(line) = log.next_line().await.unwrap() {
+            if let Some(a) = line.split("remote: listening on http://").nth(1) {
+                return a.trim().to_owned();
+            }
+        }
+        panic!("ponsd exited early");
+    })
+    .await
+    .expect("ponsd starts");
+    tokio::spawn(async move { while let Ok(Some(_)) = log.next_line().await {} });
+    (daemon, addr)
+}
+
 async fn rpc(addr: &str, token: &str, repo: &Path, method: &str, params: Value) -> (u16, Value) {
     let mut envelope = json!({ "id": 1, "repo": repo, "method": method });
     if !params.is_null() {
@@ -200,19 +217,8 @@ async fn pons_events_wake_the_main_chat() {
         .env_remove("PONS_CLAUDE")
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut daemon = daemon.spawn().expect("start ponsd");
-    let mut log = BufReader::new(daemon.stderr.take().unwrap()).lines();
-    let addr = tokio::time::timeout(Duration::from_secs(15), async {
-        while let Some(line) = log.next_line().await.unwrap() {
-            if let Some(a) = line.split("remote: listening on http://").nth(1) {
-                return a.trim().to_owned();
-            }
-        }
-        panic!("ponsd exited early");
-    })
-    .await
-    .expect("ponsd starts");
-    tokio::spawn(async move { while let Ok(Some(_)) = log.next_line().await {} });
+    let mut command = daemon;
+    let (mut daemon, _) = start_daemon(&mut command).await;
     let mut client = Client::connect(&socket).await.unwrap();
 
     // A chat nobody has used isn't woken: an agent finishing does nothing.
@@ -245,9 +251,25 @@ async fn pons_events_wake_the_main_chat() {
 
     // An agent finishing wakes the chat: one event message, one turn.
     start_agent(&root, "one").await;
+    // Crash after selection, before the batch deadline. The next watcher
+    // sees an already-finished worker in its baseline.
+    let pending = pons_api::chat::chat_dir(&root).join("pending-completions.json");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !pending.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("selected worker result persisted");
+    daemon.kill().await.unwrap();
+    assert!(pending.exists());
+    drop(client);
+    let (mut daemon, addr) = start_daemon(&mut command).await;
+    let mut client = Client::connect(&socket).await.unwrap();
     wait_for(&mut client, &root, "the event turn", turn_ended(2)).await;
     settle().await;
     let all = entries(&mut client, &root).await;
+    assert!(!pending.exists());
     let evs = events(&all);
     assert_eq!(evs.len(), 1, "{evs:?}");
     assert_eq!(evs[0]["source"], "agent_finished");

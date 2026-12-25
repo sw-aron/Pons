@@ -18,6 +18,8 @@
 //! receiving watcher (one budget for all the chats it watches); trailing
 //! alerts for held-back failures go out on later polls.
 
+mod completions;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -54,6 +56,7 @@ impl Batch {
 }
 
 pub struct Batcher {
+    worker_batches: bool,
     window: Duration,
     pending: HashMap<PathBuf, Batch>,
     /// The general chat's batch: when it started, and its events.
@@ -124,6 +127,7 @@ impl Batcher {
             .map(Duration::from_millis)
             .unwrap_or(BATCH);
         Self {
+            worker_batches: false,
             window,
             pending: HashMap::new(),
             general: None,
@@ -136,6 +140,41 @@ impl Batcher {
     pub fn for_agents() -> Self {
         let mut batcher = Self::from_env();
         batcher.window = batcher.window.min(Duration::from_secs(1));
+        batcher.worker_batches = true;
+        // Rebuild only the local project batches. Never replay to General,
+        // OS notifications, push devices or event stream subscribers.
+        match pons_api::registered_repos() {
+            Ok(repos) => {
+                for repo in repos {
+                    let root = PathBuf::from(repo.path);
+                    match completions::load(&root) {
+                        Ok(events) if !events.is_empty() => {
+                            if events::wanted(&root)
+                                && !pons_api::exit::suppresses_events(&root)
+                                && events::settings(&root)
+                                    .wakes(pons_core::notify::NotifyKind::AgentFinished)
+                            {
+                                batcher.pending.insert(
+                                    root,
+                                    Batch {
+                                        events,
+                                        ..Batch::new()
+                                    },
+                                );
+                            } else {
+                                completions::clear(&root);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => log(&format!(
+                            "chat: reading worker batch for {}: {e}",
+                            root.display()
+                        )),
+                    }
+                }
+            }
+            Err(e) => log(&format!("chat: recovering worker batches: {e}")),
+        }
         batcher
     }
 
@@ -221,11 +260,18 @@ impl Batcher {
             if selected.is_empty() {
                 continue;
             }
-            self.pending
-                .entry(root.clone())
-                .or_insert_with(Batch::new)
+            let batch = self.pending.entry(root.clone()).or_insert_with(Batch::new);
+            batch
                 .events
                 .extend(selected.into_iter().map(|n| (n, window_start)));
+            if self.worker_batches
+                && let Err(e) = completions::save(root, &batch.events)
+            {
+                log(&format!(
+                    "chat: saving worker batch for {}: {e}",
+                    root.display()
+                ));
+            }
         }
     }
 
@@ -267,20 +313,27 @@ impl Batcher {
             .map(|(root, _)| root.clone())
             .collect();
         for root in due {
-            let Some(batch) = self.pending.remove(&root) else {
+            let Some(mut batch) = self.pending.remove(&root) else {
                 continue;
             };
+            if self.worker_batches && pons_api::exit::suppresses_events(&root) {
+                completions::clear(&root);
+                continue;
+            }
             // Look again: the chat's record of a tool call can land in its
             // transcript just after the poll that saw the call's effect.
             let events: Vec<Notification> = batch
                 .events
-                .into_iter()
+                .iter()
                 .filter(|(n, window)| {
                     !events::caused_by_chat(&root, window - events::ATTRIBUTION_SLACK_MS, n)
                 })
-                .map(|(n, _)| n)
+                .map(|(n, _)| n.clone())
                 .collect();
             if events.is_empty() && batch.alerts.is_empty() {
+                if self.worker_batches {
+                    completions::clear(&root);
+                }
                 continue;
             }
             match events::deliver(&root, &events, &batch.alerts) {
@@ -294,7 +347,17 @@ impl Batcher {
                     daemon.ensure_chat_runner(&tokio::runtime::Handle::current(), &root);
                 }
                 Ok(None) => {}
-                Err(e) => log(&format!("chat: events for {}: {e}", root.display())),
+                Err(e) => {
+                    log(&format!("chat: events for {}: {e}", root.display()));
+                    if self.worker_batches {
+                        batch.since = Instant::now() + Duration::from_secs(5);
+                        self.pending.insert(root, batch);
+                    }
+                    continue;
+                }
+            }
+            if self.worker_batches {
+                completions::clear(&root);
             }
         }
     }

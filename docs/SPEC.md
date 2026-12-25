@@ -2295,6 +2295,13 @@ Project chats retain the last 256 worker completion receipts by repository,
 lane and run in the same state write as the queued event or paused notice.
 Replaying a retained completion skips only that result. Other runs, alerts
 and notifications without local run identity remain eligible for delivery.
+During the batching window, the daemon saves selected worker results and
+their original poll times in a private pending-completions.json beside
+chat.json. On restart, only registered project chats can recover them.
+The daemon rechecks attribution, exit suppression and wakeup settings,
+then removes the batch after delivery or suppression. Failed delivery
+retries after a delay. Recovery never scans historical runs for new work
+or rebroadcasts the batch to subscribers, push devices or General.
 
 For project chats, a hold vetoes new MCP landing, publication, push,
 queued exit, trunk revert, deployment configuration changes and external
