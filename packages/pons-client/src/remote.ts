@@ -1,3 +1,4 @@
+import { describeEvidence, type ThreadEvidence } from "./threadEvidence";
 import type { PonsClient } from "./client";
 import { GENERAL_CHAT } from "./types";
 import type {
@@ -169,6 +170,11 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
   const stoppable = new WeakSet<ThreadWorker>();
   return {
     threads: {
+      async checkpoint(thread_id) {
+        const reply = await thread<ThreadEvidence>({ op: "checkpoint", thread_id });
+        const { held, at, lines } = describeEvidence(thread_id, reply);
+        return { held, at, lines };
+      },
       async projectWorkers(repo) {
         if (!repo || repo === GENERAL_CHAT) return [];
         const catalog = await thread<ChatThread[]>({ op: "list" });

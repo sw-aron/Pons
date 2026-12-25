@@ -2,6 +2,7 @@ import type { ChatStatus, ChatThread, ChatThreads, ThreadApproval, RepoEntry } f
 import { Stack, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
 import { ScrollView, Text, TextInput, View } from "react-native";
+import { OperationDetails } from "../components/OperationDetails";
 import { ThreadRequest } from "../components/ThreadRequest";
 import { ChatView } from "../components/Chat";
 import { Button, Empty, ErrorBox, Spinner, headerAction } from "../components/ui";
@@ -81,6 +82,7 @@ function Conversation({ api, id, memory }: { api: ChatThreads; id: string; memor
         {repos.map(repo => <Button key={repo.path} title={repo.path} disabled={!!action.busy}
           onPress={() => void update(() => api.connect(id, repo.path))} />)}
       </>}
+      <OperationDetails api={api} id={id} />
       <Button title={thread.archived ? "Restore" : "Archive"} disabled={!!action.busy} onPress={() => void archive()} />
       {action.error && <ErrorBox message={action.error} />}
     </ScrollView>}

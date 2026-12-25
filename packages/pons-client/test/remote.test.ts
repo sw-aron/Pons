@@ -352,3 +352,25 @@ test("project workers require one active route and a one-use row from this paire
   view = { thread_id: "a", workers: [{ ...row, worker_id: "test" }] };
   await assert.rejects(a.projectWorkers("/r"), /status/);
 });
+
+test("phone checkpoints only expose display evidence for the requested conversation", async () => {
+  const current = {
+    observed_ms: 42, held: true, source_revision: null,
+    decisions: [{ id: 7, state: "answered", selected_option: 2, recommended_option: 1, answer: "PRIVATE" }],
+  };
+  let result = { thread_id: "one", current, blockers: ["owner_hold", "PRIVATE"], release_cursor: "c".repeat(64) };
+  const { f, calls } = fakeFetch((_, init) => {
+    const envelope = JSON.parse(String(init.body));
+    assert.equal(envelope.repo, "");
+    assert.equal(envelope.method, "chat_threads");
+    assert.deepEqual(envelope.params.operation, { op: "checkpoint", thread_id: "one" });
+    return { status: 200, body: { result } };
+  });
+  const api = remoteClient("https://host", "test", { fetch: f }).threads!;
+  assert.deepEqual(await api.checkpoint("one"), {
+    held: true, at: 42, lines: ["Decision 7 · Selected option 2 · Suggested option 1", "Unrecognized blocker"],
+  });
+  result = { ...result, thread_id: "other" };
+  await assert.rejects(api.checkpoint("one"), /verify/);
+  assert.equal(calls.length, 2);
+});

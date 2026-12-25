@@ -765,7 +765,15 @@ export interface ThreadWorker {
   readonly exit_code: number | null;
 }
 
+export interface ThreadCheckpoint {
+  held: boolean;
+  at: number;
+  lines: string[];
+}
+
 export interface ChatThreads {
+  /** Display-only checkpoint for this independent conversation. */
+  checkpoint(id: string): Promise<ThreadCheckpoint>;
   projectWorkers(repo: string): Promise<ThreadWorker[]>;
   stopWorker(worker: ThreadWorker): Promise<void>;
   waiting(id: string): Promise<ThreadWaiting>;

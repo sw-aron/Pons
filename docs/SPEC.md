@@ -2506,6 +2506,13 @@ Release requires explicit owner action and never resumes a job. Operations
 remain blocked when the deployed revision cannot be established. Proposal
 and answer indexes are separate. Free-text answers are never copied.
 
+On paired phones an owner can open Operation details in an independent
+chat’s Options. The phone reads the checkpoint on demand and on refocus
+while expanded. It shows the host observation time, hold, numbered
+decisions and blockers using the desktop projection. The paired client
+discards the release cursor. Failed refreshes hide old evidence. Reading
+never stores an observation, changes a hold or resumes work.
+
 The desktop catalog reports holds separately from pending owner requests.
 Opening Operation details reads a timestamped checkpoint for that thread.
 Refresh reads again without saving or resuming. Each reply identifies its

@@ -1,4 +1,4 @@
-import { describeEvidence, type ThreadEvidence } from "./threadEvidence";
+import { describeEvidence, type ThreadEvidence } from "../../../packages/pons-client/src/threadEvidence.ts";
 import { answerThread } from "./threadAnswers";
 import type { DecisionResponse } from "./decisionFollowUp";
 import type { Conversation, ThreadAction } from "./threadRules";

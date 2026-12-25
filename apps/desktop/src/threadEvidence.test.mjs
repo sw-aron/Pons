@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { describeEvidence } from './threadEvidence.ts';
+import { describeEvidence } from '../../../packages/pons-client/src/threadEvidence.ts';
 
 const choice = { id: 7, state: "answered", recommended_option: 1, selected_option: 2 };
 const current = { held: true, observed_ms: 42, decisions: [choice] };
