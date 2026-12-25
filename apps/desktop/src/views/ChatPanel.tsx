@@ -22,6 +22,7 @@ import { Composer, type ComposerHandle } from "./ChatComposer";
 import { useAgentOptions } from "./ModelPicker";
 import { ChatDecisions } from "./Decisions";
 import { ApprovalCard, QuestionCard, type AnswerEntry } from "./ApprovalCards";
+import { callKey, suggestions, turnActivity, type Activity } from "../chatTurns";
 import { useWaiting } from "../waiting";
 import { WaitingList } from "./WaitingList";
 import { SecretRequestCard, type SecretActions } from "./SecretCards";
@@ -157,7 +158,11 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
       setEntries((prev) => {
         if (reset) prev = prev.filter((e) => e.seq >= reset.seq);
         const seen = new Set(prev.map((e) => e.seq));
-        const fresh = incoming.filter((e) => !seen.has(e.seq));
+        const fresh = incoming.filter((e) => {
+          if (seen.has(e.seq) || (reset && e.seq < reset.seq)) return false;
+          seen.add(e.seq);
+          return true;
+        });
         return fresh.length ? [...prev, ...fresh].sort((a, b) => a.seq - b.seq) : prev;
       });
     };
@@ -281,6 +286,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     },
   } : null;
 
+  const followUps = useMemo(() => loaded && !away && !connError ? suggestions(entries, status) : null, [loaded, away, connError, entries, status]);
   const locked = status && readOnly ? readOnly(status) : null;
   return (
     <div className="chat">
@@ -309,7 +315,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           {locked ? (
             <div className="chat-notice">{locked}</div>
           ) : (
-            <Composer repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
+            <Composer key={draftKey} followUps={followUps} repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
               canClearQueue={source.canClearQueue} defaults={defaults} mode={mode}
               onSend={send} onStop={(clear) => void stop(clear)}
               onRun={source.run ? run : undefined} runDir={cwd} handle={composer}
@@ -351,13 +357,7 @@ function Transcript(props: {
   const stick = useRef(true);
   const lastTop = useRef(0);
 
-  const results = useMemo(() => {
-    const map = new Map<string, ResultEntry>();
-    for (const e of entries) if (e.kind === "tool_result") map.set(e.id, e);
-    return map;
-  }, [entries]);
-  const calls = useMemo(() => new Set(entries.flatMap((e) => (e.kind === "tool_call" ? [e.id] : []))), [entries]);
-  const spoke = useMemo(() => new Set(entries.flatMap((e) => (e.kind === "assistant" && e.turn !== undefined ? [e.turn] : []))), [entries]);
+  const { groups, results, spoke, hidden } = useMemo(() => turnActivity(entries), [entries]);
   const answeredBy = useMemo(() => {
     const map = new Map<number, number>();
     for (const e of entries) {
@@ -469,6 +469,7 @@ function Transcript(props: {
     const e = entries[i];
     if (e.kind === "message_unsent") continue;
     if (e.kind === "user" && unsent.has(e.seq)) continue;
+    if (e.kind === "event" && hidden.has(e.seq)) continue;
     if (e.kind === "user" || e.kind === "event") {
       // A person's message no turn has yet can be edited or unsent (#183);
       // one the running turn has can't be taken back, only stopped.
@@ -492,7 +493,12 @@ function Transcript(props: {
       }
     }
     if (e.kind === "turn_start" || e.kind === "turn_input") rows.push(...(deferred.get(e.seq) ?? []));
-    if (e.kind === "turn_input") continue;
+    const activity = groups.get(e.seq);
+    if (activity) {
+      rows.push(<WorkGroup key={`activity-${e.turn}`} repo={repo} go={go} activity={activity} results={results}
+        live={liveTurn !== null && e.turn === liveTurn} />);
+    }
+    if (hidden.has(e.seq) || e.kind === "turn_input") continue;
     if (e.kind === "approval_answer" && entries.some((x) => x.kind === "approval_request" && x.id === e.id)) continue;
     if (e.kind === "approval_request") {
       if (byComposer.has(e.id) && !answers.has(e.id)) continue;
@@ -528,28 +534,9 @@ function Transcript(props: {
       rows.push(<ShellRow key={e.seq} shell={shells.get(e.id)!} running={running} source={source} actions={actions} setError={setError} />);
       continue;
     }
-    if (e.kind === "tool_result" && calls.has(e.id)) continue;
-    // A run of calls to the same plain tool (Bash, Read…) folds into one row,
-    // "Bash (3/5)"; Pons actions, which say what changed and link to it, stay
-    // on their own.
-    if (e.kind === "tool_call" && !isPonsTool(e.name)) {
-      const group: Extract<ChatEntry, { kind: "tool_call" }>[] = [e];
-      let j = i + 1;
-      for (; j < entries.length; j++) {
-        const x = entries[j];
-        if (x.kind === "tool_call" && x.name === e.name) group.push(x);
-        else if (!(x.kind === "tool_result" && calls.has(x.id))) break;
-      }
-      if (group.length > 1) {
-        i = j - 1;
-        const live = liveTurn !== null && e.turn === liveTurn;
-        rows.push(<WorkGroup key={e.seq} repo={repo} go={go} calls={group} results={results} live={live} />);
-        continue;
-      }
-    }
     rows.push(
       <Fragment key={e.seq}>
-        <EntryRow repo={repo} go={go} entry={e} result={e.kind === "tool_call" ? results.get(e.id) : undefined}
+        <EntryRow repo={repo} go={go} entry={e} result={e.kind === "tool_call" ? results.get(callKey(e)) : undefined}
           live={liveTurn !== null && e.turn === liveTurn} queued={queued.has(e.seq)} starting={false}
           spoke={e.turn !== undefined && spoke.has(e.turn)} actions={actions} />
       </Fragment>,
@@ -711,7 +698,7 @@ function EntryRow(props: {
     case "turn_start":
       return e.resumed ? null : <div className="chat-notice">New session{e.model ? ` · ${e.model}` : ""}</div>;
     case "assistant":
-      return <Markdown text={e.text} className="chat-assistant selectable" actions={actions} />;
+      return e.text.trim() ? <Markdown text={e.text} className="chat-assistant selectable" actions={actions} /> : null;
     case "tool_call":
       return <ToolRow repo={repo} go={go} name={e.name} input={e.input} result={result} live={live} />;
     case "tool_result":
@@ -858,33 +845,33 @@ function StderrRow({ lines }: { lines: string[] }) {
   );
 }
 
-const isPonsTool = (name: string) => toolName(name).startsWith("pons_");
-
-/** Several calls to one plain tool in a row, as one row: "Bash (3/5)" counts
- * the finished ones. Open it for each call. */
+/** One stable disclosure per turn, even with interleaved calls and events. */
 function WorkGroup(props: {
-  repo: string; go: Go; calls: Extract<ChatEntry, { kind: "tool_call" }>[]; results: Map<string, ResultEntry>; live: boolean;
+  repo: string; go: Go; activity: Activity; results: Map<string, ResultEntry>; live: boolean;
 }) {
-  const { repo, go, calls, results, live } = props;
+  const { repo, go, activity: { calls, events, quiet }, results, live } = props;
   const [open, setOpen] = useState(false);
-  const done = calls.filter((c) => results.has(c.id)).length;
-  const running = live && done < calls.length;
-  const failed = calls.filter((c) => results.get(c.id)?.is_error).length;
-  const verb = describeTool(repo, calls[0].name, calls[0].input, undefined, false).verb;
+  const done = calls.filter((c) => results.has(callKey(c))).length;
+  const labels = [];
+  if (events.length) labels.push(`${events.length} event${events.length === 1 ? "" : "s"}${quiet ? " handled quietly" : ""}`);
+  if (calls.length) labels.push(`${live ? done + "/" : ""}${calls.length} tool call${calls.length === 1 ? "" : "s"}`);
   return (
     <div className={`chat-tool ${open ? "open" : ""}`}>
-      <div className="chat-tool-head" onClick={() => setOpen(!open)} title={toolName(calls[0].name)}>
-        {running ? <Spinner /> : failed ? <span className="status fail">✕</span> : <span className="status none">·</span>}
-        <span className="muted">{verb} <span className="faint">({live ? done : calls.length}/{calls.length})</span></span>
-        <span className="grow" />
-        {failed > 0 && <span className="faint small-text">{failed} failed</span>}
-        <span className="faint caret">{open ? "▾" : "▸"}</span>
-      </div>
+      <button type="button" aria-expanded={open} className="chat-tool-head muted" onClick={() => setOpen(!open)}
+        style={{ width: "100%", border: 0, background: "transparent" }}>
+        {live && done < calls.length && <Spinner />}
+        Activity · {labels.join(" · ")}
+        <span className="faint caret" aria-hidden>{open ? "▾" : "▸"}</span>
+      </button>
       {open && (
         <div className="chat-work-body">
-          {calls.map((c) => (
-            <ToolRow key={c.seq} repo={repo} go={go} name={c.name} input={c.input} result={results.get(c.id)} live={live} />
+          {events.map((e) => (
+            <div key={e.seq} className="chat-event"><EventText text={e.text} general={isGeneral(repo)} /></div>
           ))}
+          {calls.map((c) => (
+            <ToolRow key={c.seq} repo={repo} go={go} name={c.name} input={c.input} result={results.get(callKey(c))} live={live} />
+          ))}
+          {quiet && <TurnEnd entry={quiet} />}
         </div>
       )}
     </div>
@@ -902,14 +889,17 @@ function ToolRow(props: { repo: string; go: Go; name: string; input: unknown; re
   const inputText = input === undefined ? null : typeof input === "string" ? input : JSON.stringify(input, null, 2);
   return (
     <div className={`chat-tool ${act.pons ? "pons" : ""} ${open ? "open" : ""}`}>
-      <div className="chat-tool-head" onClick={() => setOpen(!open)} title={toolName(name)}>
-        {mark}
-        <span className={act.pons ? "" : "muted"}>{act.verb}</span>
-        {act.object && <span className="mono ellipsis chat-tool-object">{act.object}</span>}
+      <div className="chat-tool-head" title={toolName(name)}>
+        <button type="button" className="btn ghost small" aria-expanded={open} onClick={() => setOpen(!open)}
+          style={{ display: "flex", gap: 7, alignItems: "center", minWidth: 0 }}>
+          {mark}
+          <span className={act.pons ? "" : "muted"}>{act.verb}</span>
+          {act.object && <span className="mono ellipsis chat-tool-object">{act.object}</span>}
+          <span className="faint caret" aria-hidden>{open ? "▾" : "▸"}</span>
+        </button>
         {act.links.map((l, i) => <LinkChip key={i} link={l} go={go} />)}
         <span className="grow" />
         {result?.is_error && <span className="faint small-text">error</span>}
-        <span className="faint caret">{open ? "▾" : "▸"}</span>
       </div>
       {open && (
         <div className="chat-tool-body">

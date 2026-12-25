@@ -152,7 +152,7 @@ test('phone: dismiss acknowledges its reply even while an older poll is in fligh
   });
   globalThis.decisionSurfacePhone = { react: h.react, session };
   const hooks = useModules({
-    react: 'export const { useState, useRef, useCallback, useEffect } = globalThis.decisionSurfacePhone.react;',
+    react: 'export const { useState, useRef, useCallback, useEffect, useMemo, useLayoutEffect } = globalThis.decisionSurfacePhone.react;',
     'expo-router': 'export const useFocusEffect = fn => globalThis.decisionSurfacePhone.react.useEffect(fn, [fn]);',
     '@pons/client': 'export const errorText = String; export const GENERAL_CHAT = "@general";',
     './session': 'export const useSession = () => globalThis.decisionSurfacePhone.session;',

@@ -21,6 +21,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefO
 import {
   api, errorText, inTauri, type ApprovalMode, type AttachmentInput, type ChatAttachment, type ChatStatus, type SendExtras,
 } from "../api";
+import type { Suggestions } from "../chatTurns";
 import type { RepoMachine } from "../machines";
 import { Spinner } from "../ui";
 import { ModelPicker, type ModelChoice } from "./ModelPicker";
@@ -49,6 +50,7 @@ interface Pending {
 }
 
 export interface ComposerProps {
+  followUps?: Suggestions | null;
   repo: string;
   /** The lane whose files `@` completes (null: the repo's trunk). */
   lane: string | null;
@@ -365,6 +367,18 @@ export function Composer(props: ComposerProps) {
     }
   };
 
+  const { followUps } = props;
+  const dismissalKey = `pons.chat.suggestions:${draftKey}`;
+  const [dismissedReply, setDismissedReply] = useState(() => {
+    try { return sessionStorage.getItem(dismissalKey); } catch { return null; }
+  });
+  const reply = followUps && `${status?.session_id}:${followUps.seq}`;
+  const dismissSuggestions = () => {
+    if (!reply) return;
+    setDismissedReply(reply);
+    try { sessionStorage.setItem(dismissalKey, reply); } catch { /* this mount only */ }
+    area.current?.focus();
+  };
   const canSend = (shell ? text.trim().length > 1 : !!text.trim() || files.length > 0) && !sending && !away;
   const placeholder = running && status?.live
     ? `Message ${noun} (it sees this at its next step)`
@@ -381,6 +395,18 @@ export function Composer(props: ComposerProps) {
         if (textOnly) setNote(TEXT_ONLY);
         else void addFileObjects(Array.from(e.dataTransfer.files));
       }}>
+      {followUps && reply !== dismissedReply && !text && !files.length && !sending && (
+        <div role="group" aria-label="Suggested follow-ups" className="row" style={{ flexWrap: "wrap", marginBottom: 8 }}>
+          {followUps.items.map((item) => (
+            <button type="button" key={item} className="btn small" onClick={() => {
+              if (latest.current.text || latest.current.files.length) return;
+              setText(item);
+              dismissSuggestions();
+            }}>{item}</button>
+          ))}
+          <button type="button" className="btn ghost small" onClick={dismissSuggestions}>Dismiss suggestions</button>
+        </div>
+      )}
       {mention && (repoFiles === null || mention.list.length > 0) && (
         <div className="mention-menu" role="listbox">
           {repoFiles === null && <div className="faint small-text mention-empty"><Spinner /> Loading files…</div>}

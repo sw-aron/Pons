@@ -19,6 +19,11 @@ test('phone: a delayed poll cannot reopen a decision closed by a live event', as
       const i = cursor++;
       return slots[i] ??= { current: value };
     },
+    useMemo(fn, deps) {
+      const i = cursor++;
+      if (!same(slots[i]?.deps, deps)) slots[i] = { value: fn(), deps };
+      return slots[i].value;
+    },
     useCallback(fn, deps) {
       const i = cursor++;
       if (!same(slots[i]?.deps, deps)) slots[i] = { fn, deps };
@@ -32,13 +37,14 @@ test('phone: a delayed poll cannot reopen a decision closed by a live event', as
       }
     },
   };
+  react.useLayoutEffect = react.useEffect;
   const session = {
     client: {}, events: { state: 'open' },
     subscribe(fn) { listener = fn; return () => { listener = undefined; }; },
   };
   globalThis.decisionPhoneTest = { react, session };
   const hooks = useModules({
-    react: 'export const { useState, useRef, useCallback, useEffect } = globalThis.decisionPhoneTest.react;',
+    react: 'export const { useState, useRef, useCallback, useEffect, useMemo, useLayoutEffect } = globalThis.decisionPhoneTest.react;',
     'expo-router': 'export const useFocusEffect = fn => globalThis.decisionPhoneTest.react.useEffect(fn, [fn]);',
     '@pons/client': 'export const errorText = String; export const GENERAL_CHAT = "@general";',
     './session': 'export const useSession = () => globalThis.decisionPhoneTest.session;',
