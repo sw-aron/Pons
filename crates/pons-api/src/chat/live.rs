@@ -995,7 +995,9 @@ fn send(
         let mut prompt = if settling {
             settle_prompt(root, &chat.state.session_lanes)
         } else {
-            turn_prompt_with(&batch, true)
+            chat.state
+                .focus
+                .prompt(&batch, turn_prompt_with(&batch, true))
         };
         let images: Vec<attachments::ChatAttachment> = batch
             .iter()

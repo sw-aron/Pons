@@ -2199,6 +2199,18 @@ can fill an empty draft without sending it. Approval waiters check the
 original caller, action and target before accepting an answer. One-use
 sandbox grants bind the run, actor, working directory, tool and input digest.
 
+Desktop and paired owner phones use New Chat, Recents, Search and Inbox.
+Opening another thread leaves the runner alone. Drafts and scroll positions
+are scoped to the conversation. The phone includes the selected client in
+that scope. Explicit requests to start another conversation in the desktop
+composer copy only the requested brief. Legacy entries keep their original
+controls. A linked repository is metadata until worker dispatch is enabled.
+
+For short follow-ups, the active thread records a bounded set of categories
+for the topic, location, requested detail and known questions. No free-form
+text enters those cues. They survive a handoff and clear on reset. Cues guide
+the reply only and convey no approval or evidence of current project state.
+
 ## Pons chat (M8)
 
 Each registered repo has one **main chat**: a Claude Code or opt-in Codex conversation that

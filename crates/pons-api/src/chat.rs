@@ -70,6 +70,7 @@ pub mod approvals;
 pub mod attachments;
 pub mod bash_hook;
 pub mod connector_requests;
+mod context;
 pub mod decisions;
 pub mod events;
 pub mod failures;
@@ -192,6 +193,8 @@ pub struct RunningTurn {
 /// `chat.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatState {
+    #[serde(default)]
+    pub(crate) focus: context::Focus,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub thread_receipts: std::collections::BTreeMap<String, (String, u64)>,
     #[serde(default)]
@@ -888,6 +891,7 @@ impl shell::Entries for Chat {
 impl Chat {
     fn push(&mut self, turn: Option<u64>, line: Option<u64>, entry: ChatEntryKind) -> u64 {
         self.state.last_seq += 1;
+        self.state.focus.observe(self.state.last_seq, turn, &entry);
         self.new.push(ChatEntry {
             seq: self.state.last_seq,
             ts: now_ms(),
@@ -1933,6 +1937,9 @@ fn archive_session(
     }
     approvals::cancel_in(chat, None, "the session ended");
     let state = &mut chat.state;
+    if ended_by == "reset" {
+        state.focus = Default::default();
+    }
     state.always_allow.clear();
     state.session = session.id + 1;
     state.session_started_at = now_ms();
@@ -2447,7 +2454,10 @@ fn start_turn(
         let mut prompt = if settling {
             settle_prompt(root, &chat.state.session_lanes)
         } else {
-            turn_prompt_with(&messages, chat.state.backend == ChatBackend::Codex)
+            chat.state.focus.prompt(
+                &messages,
+                turn_prompt_with(&messages, chat.state.backend == ChatBackend::Codex),
+            )
         };
         let briefed = briefing.is_some() && !resumed && !settling;
         if let (Some(briefing), true) = (&briefing, briefed) {
