@@ -129,6 +129,14 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
   const defined = (o: Record<string, unknown>) =>
     Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null));
 
+  // Never fall back to an id-only answer. A reset can reuse a local id.
+  const approvalRef = ({ id, created_at }: Pick<ChatApproval, "id" | "created_at">) => {
+    if (!Number.isSafeInteger(id) || id < 1 || !Number.isSafeInteger(created_at) || created_at < 1) {
+      throw new Error("Refresh the request before answering.");
+    }
+    return { id, asked_at: created_at };
+  };
+
   // Thread ids never enter the envelope's repository field, including
   // after connecting a repo. Retry ids belong to the originating composer.
   const thread = <T>(operation: Record<string, unknown>) =>
@@ -217,8 +225,8 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     chatSessions: (repo) => request<ChatSession[]>(repo, "chat_sessions"),
     chatShow: (repo, id) => request<ChatSessionView>(repo, "chat_show", { id }),
     chatApprovals: (repo, all = false) => request<ChatApproval[]>(repo, "chat_approvals", all ? { all: true } : {}),
-    chatAnswer: (repo, id, allow, always = false) =>
-      request<ChatApproval>(repo, "chat_answer", { id, allow, ...(always ? { always: true } : {}) }),
+    chatAnswer: async (repo, card, allow, always = false) =>
+      request<ChatApproval>(repo, "chat_answer", { ...approvalRef(card), allow, ...(always ? { always: true } : {}) }),
     // `!` commands (#147); the host runs them as `human:<this device>`.
     chatRun: (repo, command, lane = null) => request<ShellCommand>(repo, "chat_run", defined({ command, lane, by: actor })),
     chatRunStop: (repo, id, lane = null) => request<ShellCommand>(repo, "chat_run_stop", defined({ id, lane })),
@@ -241,8 +249,8 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     chatSecretDecline: (repo, id) => request<SecretAnswered>(repo, "chat_secret_decline", { id, by: actor }),
     chatSecretDelete: (repo, id) => request<SecretAnswered>(repo, "chat_secret_delete", { id, by: actor }),
     generalUnwatch: (opts) => request<GeneralWatch[]>(GENERAL_CHAT, "general_unwatch", opts),
-    chatReply: (repo, id, answers) =>
-      request<ChatApproval>(repo, "chat_answer", answers ? { id, allow: true, answers } : { id, allow: false }),
+    chatReply: async (repo, card, answers) =>
+      request<ChatApproval>(repo, "chat_answer", { ...approvalRef(card), ...(answers ? { allow: true, answers } : { allow: false }) }),
 
     issues: (repo, state) => request<Issue[]>(repo, "issue_list", { state, label: null, milestone: null }),
     issue: (repo, key) => request<Issue>(repo, "issue_show", { issue: key }),

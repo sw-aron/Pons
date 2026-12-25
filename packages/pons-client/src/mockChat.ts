@@ -613,11 +613,11 @@ export function createMockChats(ctx: Ctx): Extras {
       const c = chat(repo);
       return c.approvals.filter((a) => all || a.status === "pending").map((a) => ({ ...a }));
     },
-    async chatAnswer(repo, id, allow, always = false) {
+    async chatAnswer(repo, { id, created_at }, allow, always = false) {
       await delay(150);
       const c = chat(repo);
       const a = c.approvals.find((x) => x.id === id);
-      if (!a) throw new Error(`no approval ${id}`);
+      if (!a || a.created_at !== created_at || a.expires_at <= Date.now()) throw new Error("Request changed or expired.");
       if (a.status !== "pending") throw new Error(`approval ${id} is already ${a.status}`);
       a.status = allow ? "allowed" : "denied";
       a.always = always;
@@ -727,11 +727,11 @@ export function createMockChats(ctx: Ctx): Extras {
       add(c, { kind: "notice", text: `approval mode: ${approvalModeLabel(c.mode ?? "auto")}, set by phone (applies from the next message)` });
       return status(repo);
     },
-    async chatReply(repo, id, answers) {
+    async chatReply(repo, { id, created_at }, answers) {
       await delay(150);
       const c = chat(repo);
       const a = c.approvals.find((x) => x.id === id);
-      if (!a) throw new Error(`no approval ${id}`);
+      if (!a || a.created_at !== created_at || a.expires_at <= Date.now()) throw new Error("Request changed or expired.");
       if (a.status !== "pending") throw new Error(`approval ${id} is already ${a.status}`);
       a.status = answers ? "allowed" : "denied";
       a.answers = answers;

@@ -147,7 +147,7 @@ export interface PonsClient {
   /** Pending approvals (or all kept), from the chat and lane agents. */
   chatApprovals(repo: string, all?: boolean): Promise<ChatApproval[]>;
   /** A person's answer. Recorded as `human:<device>` by the host, whatever the client says. */
-  chatAnswer(repo: string, id: number, allow: boolean, always?: boolean): Promise<ChatApproval>;
+  chatAnswer(repo: string, request: Pick<ChatApproval, "id" | "created_at">, allow: boolean, always?: boolean): Promise<ChatApproval>;
   /**
    * Run a shell command on the host as the person (`!`, a code block's Run here; #147), in the repo root, or the
    * lane for `lane`'s agent chat. Its output streams into that chat's transcript. Needs an admin token (owner).
@@ -189,7 +189,7 @@ export interface PonsClient {
   /** Cancel an exit that's still waiting, or dismiss one that ended (null). */
   exitCancel(repo: string): Promise<ExitState | null>;
   /** Answer a question (AskUserQuestion, #157): question text -> answer; null dismisses it unanswered. */
-  chatReply(repo: string, id: number, answers: Record<string, string> | null): Promise<ChatApproval>;
+  chatReply(repo: string, request: Pick<ChatApproval, "id" | "created_at">, answers: Record<string, string> | null): Promise<ChatApproval>;
 
   issues(repo: string, state: IssueState | null): Promise<Issue[]>;
   issue(repo: string, key: string): Promise<Issue>;

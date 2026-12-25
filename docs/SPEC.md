@@ -2269,7 +2269,10 @@ The phone owner Inbox reads secret request metadata for each authorized
 project, including lane requests. Earlier host chat cards use the existing
 host route. The asking route stays with each card across refreshes. Secret
 values use the masked form and dedicated fill request only. Leaving the
-Inbox unmounts secret fields. A partial read leaves other requests usable.
+Inbox unmounts secret fields. Inbox, project and lane cards send the
+displayed approval ID and creation time for every permission answer,
+question reply and dismissal. Missing identity blocks submission. A reused
+ID gets fresh form state and cannot accept an earlier card’s answer. A partial read leaves other requests usable.
 
 On phone, host selection publishes the paired URL and its credentials
 together. An older read cannot overwrite a subsequent host choice. Missing

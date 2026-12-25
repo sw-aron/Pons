@@ -558,9 +558,9 @@ export interface ChatViewProps {
   /** Show the photo button (the host takes attachments in this chat). */
   canAttach?: boolean;
   onStop?(): Promise<void>;
-  onAnswer?(id: number, allow: boolean, always: boolean): Promise<void>;
+  onAnswer?(approval: ChatApproval, allow: boolean, always: boolean): Promise<void>;
   /** Answer a question (AskUserQuestion); null dismisses it. */
-  onReply?(id: number, answers: Record<string, string> | null): Promise<void>;
+  onReply?(approval: ChatApproval, answers: Record<string, string> | null): Promise<void>;
   /** Above the transcript (session line, links). */
   header?: ReactNode;
   /** Above the composer, whatever the scroll position (decisions, L116). */
@@ -1048,10 +1048,11 @@ export function ChatView(p: ChatViewProps) {
       case "approval": {
         const card = (
           <ApprovalCard
+            key={JSON.stringify([item.approval.id, item.approval.created_at])}
             approval={item.approval}
             canAnswer={p.canAnswer && !!p.onAnswer}
-            onAnswer={(allow, always) => p.onAnswer!(item.approval.id, allow, always)}
-            onReply={p.onReply ? (answers) => p.onReply!(item.approval.id, answers) : undefined}
+            onAnswer={(allow, always) => p.onAnswer!(item.approval, allow, always)}
+            onReply={p.onReply ? (answers) => p.onReply!(item.approval, answers) : undefined}
           />
         );
         if (item.approval.status === "pending" || item.approval.category === "question") return card;

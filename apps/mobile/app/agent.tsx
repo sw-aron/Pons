@@ -124,8 +124,8 @@ export default function AgentChat() {
             await chat.refresh();
           }}
           onStop={canWrite(me, demo) ? stop : undefined}
-          onAnswer={async (id, allow, always) => {
-            await client.chatAnswer(repo, id, allow, always);
+          onAnswer={async (approval, allow, always) => {
+            await client.chatAnswer(repo, approval, allow, always);
             await chat.refresh();
           }}
           {...(canAdmin(me, demo) && !st?.archived
@@ -142,8 +142,8 @@ export default function AgentChat() {
                 runWhere: "the lane",
               }
             : {})}
-          onReply={async (id, answers) => {
-            await client.chatReply(repo, id, answers);
+          onReply={async (approval, answers) => {
+            await client.chatReply(repo, approval, answers);
             await chat.refresh();
           }}
           secrets={canAdmin(me, demo) ? secretActions(client, repo, chat.refresh) : undefined}

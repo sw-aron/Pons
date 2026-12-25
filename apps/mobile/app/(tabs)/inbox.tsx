@@ -184,11 +184,11 @@ function HostInbox() {
               canAnswer={admin}
               cantWhy="Answering needs an admin token. Pair again with Admin access."
               onAnswer={async (allow, always) => {
-                await client.chatAnswer(repo.path, approval.id, allow, always);
+                await client.chatAnswer(repo.path, approval, allow, always);
                 await reload();
               }}
               onReply={async (answers) => {
-                await client.chatReply(repo.path, approval.id, answers);
+                await client.chatReply(repo.path, approval, answers);
                 await reload();
               }}
             />

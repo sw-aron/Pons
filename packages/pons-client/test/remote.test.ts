@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createMockClient } from "../src/mock";
 import { remoteClient, RemoteError } from "../src/remote";
 import { GENERAL_CHAT, type Review } from "../src/types";
 
@@ -27,8 +28,8 @@ test("chat requests go to /v1/rpc with the envelope; ops to /v1/op", async () =>
   assert.equal(calls[1].url, "https://h.example/v1/op/push_register");
   assert.deepEqual(JSON.parse(String(calls[1].init.body)), { expo_token: "ExponentPushToken[x]", platform: "ios" });
 
-  await c.chatAnswer("/r", 4, true);
-  assert.deepEqual(JSON.parse(String(calls[2].init.body)).params, { id: 4, allow: true });
+  await c.chatAnswer("/r", { id: 4, created_at: 400 }, true);
+  assert.deepEqual(JSON.parse(String(calls[2].init.body)).params, { id: 4, asked_at: 400, allow: true });
 
   await c.devices();
   assert.equal(calls[3].url, "https://h.example/v1/op/devices");
@@ -41,15 +42,15 @@ test("chat requests go to /v1/rpc with the envelope; ops to /v1/op", async () =>
     text: "look at [Image #1]", from: "human:phone", attachments: [{ name: "photo.jpg", mime: "image/jpeg", data: "UE5H" }],
   });
   // Questions (#157): answers ride on chat_answer; null dismisses.
-  await c.chatReply("/r", 5, { "Which database?": "Postgres" });
+  await c.chatReply("/r", { id: 5, created_at: 500 }, { "Which database?": "Postgres" });
   assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)), {
     id: JSON.parse(String(calls.at(-1)!.init.body)).id,
     method: "chat_answer",
     repo: "/r",
-    params: { id: 5, allow: true, answers: { "Which database?": "Postgres" } },
+    params: { id: 5, asked_at: 500, allow: true, answers: { "Which database?": "Postgres" } },
   });
-  await c.chatReply("/r", 6, null);
-  assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)).params, { id: 6, allow: false });
+  await c.chatReply("/r", { id: 6, created_at: 600 }, null);
+  assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)).params, { id: 6, asked_at: 600, allow: false });
   // The GitHub App's status is a read-only op (#135).
   await c.githubAppStatus();
   assert.equal(calls.at(-1)!.url, "https://h.example/v1/op/github_app_status");
@@ -235,4 +236,34 @@ test("Discord origin is host metadata, never a title prefix or a send instructio
   await api.send("d", "request", "A note in the app");
   assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)).params.operation,
     { op: "send", thread_id: "d", request_id: "request", message: "A note in the app" });
+});
+
+test("a phone never submits approval input or an incomplete request identity", async () => {
+  const { f, calls } = fakeFetch(() => ({ status: 200, body: { result: {} } }));
+  const client = remoteClient("https://fixture.example", "pons_t", { fetch: f });
+  const bad = { id: 1, created_at: NaN };
+  await assert.rejects(client.chatAnswer("/project", bad, true), /Refresh/);
+  await assert.rejects(client.chatReply("/project", bad, null), /Refresh/);
+  assert.equal(calls.length, 0);
+  const request = { id: 1, created_at: 100, input: { private: "marker" } };
+  await client.chatAnswer(GENERAL_CHAT, request, true, true);
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), {
+    id: 1, repo: GENERAL_CHAT, method: "chat_answer",
+    params: { id: 1, asked_at: 100, allow: true, always: true },
+  });
+});
+
+test("old permissions and dismissed questions cannot settle replacement cards", async () => {
+  const client = createMockClient();
+  const repo = (await client.repos())[0].path;
+  const pending = await client.chatApprovals(repo);
+  const tool = pending.find(a => a.category === "tool")!;
+  const question = pending.find(a => a.category === "question")!;
+  await assert.rejects(client.chatAnswer(repo, { ...tool, created_at: tool.created_at - 1 }, true), /changed/);
+  await assert.rejects(client.chatReply(repo, { ...question, created_at: question.created_at - 1 }, null), /changed/);
+  assert.deepEqual(await client.chatApprovals(repo), pending);
+  await client.chatAnswer(repo, tool, false);
+  await client.chatReply(repo, question, null);
+  await assert.rejects(client.chatAnswer(repo, tool, true), /already/);
+  assert.deepEqual(await client.chatApprovals(repo), []);
 });
