@@ -54,7 +54,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pons_platform::process;
 use serde::{Deserialize, Serialize};
@@ -444,7 +444,7 @@ pub(crate) fn run(
 ) -> Result<(), String> {
     let dir = chat_dir(root);
     let waiter = Waiter::register(&dir);
-    let mut probes = 0;
+    let mut poll = JournalPoll::new(Instant::now());
     let mut tail: Option<Tail> = None;
     // Processes this runner started, with a handle on their FIFO: until the
     // wrapper has opened it too, ours keeps what's written in it (a FIFO
@@ -550,10 +550,10 @@ pub(crate) fn run(
                 } else {
                     None
                 };
-                probes = 3;
                 if let Some(child) = send(root, batch, briefing, emit)? {
                     children.insert(child.0, child.1);
                 }
+                poll.dispatched(Instant::now());
             }
         }
         let state = read_state(&dir, root);
@@ -562,24 +562,48 @@ pub(crate) fn run(
         }
         let awaiting =
             state.running.is_none() && state.live.as_ref().is_some_and(|p| !p.sent.is_empty());
-        let _ = waiter.rx.recv_timeout(ack_wait(&mut probes, awaiting));
+        let _ = waiter.rx.recv_timeout(poll.wait(Instant::now(), awaiting));
     }
 }
 
-// A warm provider can already have acknowledged input and started
-// writing prose before the next regular poll. Bound extra reads per
-// dispatch even if the child never acknowledges or the clock changes.
-fn ack_wait(probes: &mut u8, awaiting: bool) -> Duration {
-    if !awaiting || *probes == 0 {
-        *probes = 0;
-        return POLL;
+// Early acknowledgement checks and queue hints must not postpone the
+// regular journal read. Use a monotonic deadline and skip missed ticks
+// after a slow read or suspend, so there is no catch-up loop.
+struct JournalPoll {
+    due: Instant,
+    probes: u8,
+}
+
+impl JournalPoll {
+    fn new(now: Instant) -> Self {
+        Self {
+            due: now + POLL,
+            probes: 0,
+        }
     }
-    *probes -= 1;
-    Duration::from_millis(match *probes {
-        2 => 10,
-        1 => 30,
-        _ => 110,
-    })
+
+    fn dispatched(&mut self, now: Instant) {
+        self.due = now + POLL;
+        self.probes = 2;
+    }
+
+    fn wait(&mut self, now: Instant, awaiting: bool) -> Duration {
+        if now >= self.due {
+            self.due = now + POLL;
+            self.probes = 0;
+        }
+        if !awaiting {
+            self.probes = 0;
+        }
+        let remaining = self.due.duration_since(now);
+        let early = match self.probes {
+            2 => 10,
+            1 => 30,
+            _ => return remaining,
+        };
+        self.probes -= 1;
+        remaining.min(Duration::from_millis(early))
+    }
 }
 
 /// Idle exit, the stop deadline, and killing a process that won't close.
@@ -1238,16 +1262,28 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn prompt_ack_checks_stop_on_acceptance_or_after_three_probes() {
-        let mut probes = 3;
-        for ms in [10, 30, 110] {
-            assert_eq!(ack_wait(&mut probes, true), Duration::from_millis(ms));
-        }
-        assert_eq!(ack_wait(&mut probes, true), POLL);
-        probes = 3;
-        assert!(ack_wait(&mut probes, true) < POLL);
-        assert_eq!(ack_wait(&mut probes, false), POLL);
-        assert_eq!(ack_wait(&mut probes, true), POLL);
+    fn early_ack_and_wake_hints_preserve_the_regular_deadline() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut poll = JournalPoll::new(start);
+        assert_eq!(poll.wait(start, false), POLL);
+        poll.dispatched(start);
+        assert_eq!(poll.wait(start, true), ms(10));
+        assert_eq!(poll.wait(start + ms(14), false), POLL - ms(14));
+        assert_eq!(poll.wait(start + ms(51), false), POLL - ms(51));
+        assert_eq!(poll.wait(start + POLL, false), POLL);
+    }
+
+    #[test]
+    fn slow_ack_is_bounded_and_suspension_skips_missed_ticks() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut poll = JournalPoll::new(start);
+        poll.dispatched(start);
+        assert_eq!(poll.wait(start, true), ms(10));
+        assert_eq!(poll.wait(start + ms(11), true), ms(30));
+        assert_eq!(poll.wait(start + ms(46), true), POLL - ms(46));
+        assert_eq!(poll.wait(start + Duration::from_secs(300), true), POLL);
     }
 
     fn q(id: u64, source: &str, sent: bool) -> QueuedMessage {
