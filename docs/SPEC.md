@@ -2211,6 +2211,8 @@ for the topic, location, requested detail and known questions. No free-form
 text enters those cues. They survive a handoff and clear on reset. Cues guide
 the reply only and convey no approval or evidence of current project state.
 
+The owner can request a thread snapshot by ID. It reads committed chat state and at most 16 session lanes. The response contains no conversation text, tool inputs or provider session IDs. An unchanged cursor returns just identity and freshness. Unknown checks stay unknown.
+
 ## Pons chat (M8)
 
 Each registered repo has one **main chat**: a Claude Code or opt-in Codex conversation that

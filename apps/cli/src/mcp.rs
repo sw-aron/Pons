@@ -266,7 +266,7 @@ pub struct ChatLogArgs {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadArgs {
-    /// create, list, open, send, stop, archive, restore, rename or connect.
+    /// create, list, open, snapshot, send, stop, archive, restore, rename or connect.
     op: String,
     /// Stable retry key for create or send. Use a fresh key per intentional chat.
     #[arg(long)]
@@ -288,6 +288,10 @@ pub struct ThreadArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     since: Option<u64>,
+    /// Opaque previous status cursor for snapshot.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
     /// Exact replacement title for rename.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4193,7 +4197,7 @@ repo through Pons); every pons_chat_* tool takes it."
     }
 
     #[tool(
-        description = "Local owner conversation catalog. Create, list, open, send, stop, archive, restore, rename or connect. Messages run on the local daemon. Archiving preserves work."
+        description = "Local owner conversation catalog. Create, list, open, snapshot, send, stop, archive, restore, rename or connect. Messages run on the local daemon. Archiving preserves work."
     )]
     async fn pons_chat_threads(
         &self,

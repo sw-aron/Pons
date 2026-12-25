@@ -14,6 +14,10 @@ pub enum Operation {
         message: Option<String>,
     },
     List,
+    Snapshot {
+        thread_id: String,
+        cursor: Option<String>,
+    },
     Send {
         thread_id: String,
         request_id: String,
@@ -310,7 +314,8 @@ pub fn dispatch(
         return Ok(result);
     }
     let id = match &op {
-        Operation::Send { thread_id, .. }
+        Operation::Snapshot { thread_id, .. }
+        | Operation::Send { thread_id, .. }
         | Operation::Stop { thread_id }
         | Operation::Archive { thread_id }
         | Operation::Restore { thread_id }
@@ -324,6 +329,12 @@ pub fn dispatch(
         .find(|r| &r.thread.thread_id == id && allowed(r))
         .ok_or("unknown conversation")?;
     match op {
+        Operation::Snapshot { cursor, .. } => {
+            let thread = record.thread.clone();
+            let root = record.root(&base);
+            drop(lock);
+            return snapshot(&thread, &root, cursor.as_deref());
+        }
         Operation::Send {
             message,
             request_id,
@@ -424,6 +435,65 @@ pub fn dispatch(
     let result = json!(record.thread);
     persist(&path, &records)?;
     Ok(result)
+}
+
+/// Bounded status projection from committed state. No transcript, provider
+/// session identifier, approval inputs, lane names or worker output.
+fn snapshot(thread: &Thread, root: &Path, cursor: Option<&str>) -> Result<Value, String> {
+    let state: ChatState = serde_json::from_slice(
+        &fs::read(chat_dir(root).join("chat.json"))
+            .map_err(|_| "conversation state unavailable")?,
+    )
+    .map_err(|_| "conversation state unreadable")?;
+    if state.repo != root_string(root) {
+        return Err("conversation owner mismatch".into());
+    }
+    let approvals = approvals::pending(&state);
+    let decisions = decisions::open(&state);
+    let blocked = !approvals.is_empty()
+        || !decisions.is_empty()
+        || !secrets::for_chat(root, None).is_empty()
+        || !connector_requests::for_chat(root, None).is_empty();
+    let phase = if blocked {
+        "blocked"
+    } else if state.running.is_some() {
+        "running"
+    } else if !state.queue.is_empty() {
+        "queued"
+    } else {
+        "idle"
+    };
+    let mut workers = Vec::new();
+    if let Some(repo) = thread.repo.as_deref() {
+        // Do not enumerate unrelated lanes, even in the same repository.
+        for lane in state.session_lanes.iter().take(16) {
+            if let Some(run) = agents::current_run(repo, lane)
+                && run.repo == repo
+                && &run.lane == lane
+                && !run.id.is_empty()
+            {
+                workers.push(
+                    json!({"worker_id":fingerprint(&run.id),"running":run.running,
+                    "exit_code":run.exit_code,"ended_at":run.ended_at}),
+                );
+            }
+        }
+    }
+    let mut view = json!({"thread_id":thread.thread_id,"project":thread.repo.as_deref().map(fingerprint),
+        "source":"chat_state","phase":phase,"archived":thread.archived,
+        "turn":state.running.as_ref().map(|t|t.turn),"last_seq":state.last_seq,
+        "queued":state.queue.len(),"decisions_rev":state.decisions_rev,
+        "decision_ids":decisions.iter().take(16).map(|d|d.id).collect::<Vec<_>>(),
+        "approval_ids":approvals.iter().take(16).map(|a|a.id).collect::<Vec<_>>(),
+        "workers":workers,"truncated":state.session_lanes.len()>16||decisions.len()>16||approvals.len()>16,
+        "checks":"unknown","last_verified_result":null});
+    let next = fingerprint(&view.to_string());
+    if cursor == Some(next.as_str()) {
+        view = json!({"thread_id":thread.thread_id,"unchanged":true});
+    }
+    view["cursor"] = json!(next);
+    view["observed_at_ms"] = json!(now_ms());
+    Ok(view)
 }
 
 #[cfg(test)]
@@ -540,5 +610,39 @@ mod tests {
         );
         assert_eq!(before, fs::read(file).unwrap());
         registry::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_is_scoped_and_independent_of_transcript_length() {
+        let _guard = super::super::tests::general_lock();
+        super::super::tests::temp_home();
+        let thread = serve(Operation::Create {
+            request_id: new_session_id(),
+            repo: None,
+            message: Some("private-marker".into()),
+        })
+        .unwrap();
+        let id = thread["thread_id"].as_str().unwrap().to_owned();
+        let query = |cursor| {
+            serve(Operation::Snapshot {
+                thread_id: id.clone(),
+                cursor,
+            })
+            .unwrap()
+        };
+        let first = query(None);
+        assert_eq!(first["phase"], "queued");
+        assert!(first["project"].is_null());
+        assert!(!first.to_string().contains("private-marker"));
+        let root = registry::pons_home().join("threads").join(&id);
+        let path = chat_dir(&root).join("transcript.jsonl");
+        fs::rename(&path, path.with_extension("hidden")).unwrap();
+        let cursor = first["cursor"].as_str().unwrap().to_owned();
+        assert_eq!(query(Some(cursor.clone()))["unchanged"], true);
+        serve(Operation::Archive {
+            thread_id: id.clone(),
+        })
+        .unwrap();
+        assert_ne!(first["cursor"], query(Some(cursor))["cursor"]);
     }
 }
