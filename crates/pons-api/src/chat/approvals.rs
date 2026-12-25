@@ -182,6 +182,24 @@ pub struct ApprovalAnswer {
 }
 
 impl Approval {
+    /// A local id can be reused after a reset. Only the answer fields may
+    /// change between opening the card and dispatching its operation.
+    pub(super) fn same_request(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.expires_at == other.expires_at
+            && self.waiter_pid == other.waiter_pid
+            && self.requester == other.requester
+            && self.actor == other.actor
+            && self.lane == other.lane
+            && self.turn == other.turn
+            && self.tool_use_id == other.tool_use_id
+            && self.category == other.category
+            && self.tool == other.tool
+            && self.input == other.input
+            && self.summary == other.summary
+    }
+
     /// Whether a pending approval can't be answered any more: past its
     /// deadline, or its waiter is gone.
     fn stale(&self, now: i64) -> Option<&'static str> {
@@ -1717,15 +1735,13 @@ pub async fn ask(ctx: &RunContext, mut req: ApprovalRequest) -> Result<Approval,
     )?;
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let current = get(root, approval.id);
-        match current {
-            Some(a) if a.status == ApprovalStatus::Pending => {
-                if now_ms() >= a.expires_at {
-                    return Ok(expire(root, a.id, "nobody answered in time").unwrap_or(a));
-                }
-            }
-            Some(a) => return Ok(a),
-            None => return Err(format!("approval {} disappeared", approval.id)),
+        // get() already reports stale requests as expired. Do not race a
+        // reset by writing an expiry back to a possibly recycled id.
+        let current = get(root, approval.id)
+            .filter(|card| approval.same_request(card))
+            .ok_or_else(|| format!("approval {} disappeared or changed", approval.id))?;
+        if current.status != ApprovalStatus::Pending {
+            return Ok(current);
         }
     }
 }
@@ -1766,7 +1782,7 @@ pub async fn permission_prompt(
                     // Behind a door, the tool use itself is checked again:
                     // this answer is for that one use.
                     if allowed && crate::door::served() && tool.starts_with("mcp__pons__") {
-                        grant(tool, input);
+                        grant(DoorGrant::new(ctx, cwd, tool, input));
                     }
                     prompt_reply(allowed, input, &message)
                 }
@@ -1961,7 +1977,7 @@ pub async fn door_check(cwd: &Path, tool: &str, input: &Value) -> Result<(), Str
         Decision::Allow => Ok(()),
         Decision::Deny(why) => Err(why),
         Decision::Ask => {
-            if take_grant(&name, input) {
+            if take_grant(&DoorGrant::new(&ctx, cwd, &name, input)) {
                 return Ok(());
             }
             // A secret's value isn't for the approval card.
@@ -1991,24 +2007,48 @@ pub async fn door_check(cwd: &Path, tool: &str, input: &Value) -> Result<(), Str
 
 /// Tool uses a person just allowed through the permission prompt, which the
 /// door's check of that use then finds (each once, for a while).
-static GRANTS: std::sync::Mutex<Vec<(String, Value, std::time::Instant)>> =
+#[derive(PartialEq)]
+struct DoorGrant {
+    run: RunContext,
+    actor: Option<String>,
+    cwd: PathBuf,
+    tool: String,
+    // Bind the original arguments, including any value hidden on a card,
+    // without keeping that value alive in the cache.
+    input_digest: [u8; 32],
+}
+
+impl DoorGrant {
+    fn new(ctx: &RunContext, cwd: &Path, tool: &str, input: &Value) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            run: ctx.clone(),
+            actor: run_actor(),
+            cwd: cwd.to_owned(),
+            tool: tool.to_owned(),
+            input_digest: Sha256::digest(input.to_string().as_bytes()).into(),
+        }
+    }
+}
+
+static GRANTS: std::sync::Mutex<Vec<(DoorGrant, std::time::Instant)>> =
     std::sync::Mutex::new(Vec::new());
 /// How long such an answer waits for its tool use.
 const GRANT_FOR: std::time::Duration = std::time::Duration::from_secs(600);
 
-fn grant(tool: &str, input: &Value) {
+fn grant(key: DoorGrant) {
     let mut grants = GRANTS.lock().unwrap_or_else(|e| e.into_inner());
-    grants.retain(|(_, _, at)| at.elapsed() < GRANT_FOR);
+    grants.retain(|(_, at)| at.elapsed() < GRANT_FOR);
     if grants.len() >= 64 {
         grants.remove(0);
     }
-    grants.push((tool.to_owned(), input.clone(), std::time::Instant::now()));
+    grants.push((key, std::time::Instant::now()));
 }
 
-fn take_grant(tool: &str, input: &Value) -> bool {
+fn take_grant(key: &DoorGrant) -> bool {
     let mut grants = GRANTS.lock().unwrap_or_else(|e| e.into_inner());
-    grants.retain(|(_, _, at)| at.elapsed() < GRANT_FOR);
-    match grants.iter().position(|(t, i, _)| t == tool && i == input) {
+    grants.retain(|(_, at)| at.elapsed() < GRANT_FOR);
+    match grants.iter().position(|(stored, _)| stored == key) {
         Some(at) => {
             grants.remove(at);
             true
@@ -2868,14 +2908,105 @@ mod tests {
     #[test]
     fn a_prompts_answer_is_for_one_use() {
         let input = json!({"lane": "grant-test", "n": 1});
-        grant("mcp__pons__pons_land", &input);
-        assert!(!take_grant(
+        let root = Path::new("/repo");
+        let run = RunContext::Agent {
+            root: root.into(),
+            lane: "one".into(),
+        };
+        let key = || DoorGrant::new(&run, root, "mcp__pons__pons_land", &input);
+        grant(key());
+        assert!(!take_grant(&DoorGrant::new(
+            &run,
+            root,
             "mcp__pons__pons_land",
             &json!({"lane": "grant-test", "n": 2})
-        ));
-        assert!(!take_grant("mcp__pons__pons_publish", &input));
-        assert!(take_grant("mcp__pons__pons_land", &input));
-        assert!(!take_grant("mcp__pons__pons_land", &input));
+        )));
+        assert!(!take_grant(&DoorGrant {
+            tool: "mcp__pons__pons_publish".into(),
+            ..key()
+        }));
+        assert!(!take_grant(&DoorGrant {
+            cwd: "/elsewhere".into(),
+            ..key()
+        }));
+        let mut other_actor = key();
+        other_actor.actor = Some(format!("{}-other", other_actor.actor.unwrap_or_default()));
+        assert!(!take_grant(&other_actor));
+        for other in [
+            RunContext::Chat { root: root.into() },
+            RunContext::Agent {
+                root: "/other".into(),
+                lane: "one".into(),
+            },
+            RunContext::Agent {
+                root: root.into(),
+                lane: "two".into(),
+            },
+        ] {
+            assert!(!take_grant(&DoorGrant {
+                run: other,
+                ..key()
+            }));
+        }
+        assert!(take_grant(&key()));
+        assert!(!take_grant(&key()));
+    }
+
+    #[test]
+    fn an_answer_must_belong_to_the_original_operation() {
+        let root = super::super::tests::temp_home().join("approval-identity");
+        let pending = request(
+            &root,
+            &ApprovalRequest {
+                tool: "mcp__pons__pons_publish".into(),
+                input: json!({"repo":"/repo","lane":"one"}),
+                requester: "agent".into(),
+                actor: Some("agent:worker".into()),
+                lane: Some("one".into()),
+                waiter_pid: std::process::id(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let allowed = answer(
+            &root,
+            &ApprovalAnswer {
+                id: pending.id,
+                allow: true,
+                by: Some("human:owner".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(pending.same_request(&allowed));
+        for changed in [
+            Approval {
+                actor: Some("agent:other".into()),
+                ..allowed.clone()
+            },
+            Approval {
+                lane: Some("two".into()),
+                ..allowed.clone()
+            },
+            Approval {
+                input: json!({"repo":"/other","lane":"one"}),
+                ..allowed.clone()
+            },
+            Approval {
+                tool: "mcp__pons__pons_land".into(),
+                ..allowed.clone()
+            },
+            Approval {
+                created_at: pending.created_at + 1,
+                ..allowed.clone()
+            },
+            Approval {
+                waiter_pid: pending.waiter_pid + 1,
+                ..allowed
+            },
+        ] {
+            assert!(!pending.same_request(&changed));
+        }
     }
 
     #[test]

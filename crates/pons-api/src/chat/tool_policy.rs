@@ -628,8 +628,8 @@ impl Enforcement {
                 )?;
                 let current = approvals
                     .iter()
-                    .find(|a| a.id == approval.id && a.created_at == approval.created_at)
-                    .ok_or("the approval disappeared")?;
+                    .find(|a| approval.same_request(a))
+                    .ok_or("the approval disappeared or changed")?;
                 match current.status {
                     ApprovalStatus::Pending => {}
                     _ => return Ok(current.clone()),
@@ -738,6 +738,45 @@ mod tests {
             ),
             Decision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn routine_checks_and_owner_gates_agree_for_chats_and_lane_agents() {
+        let root = Path::new("/nowhere/policy-repo");
+        let input = json!({"lane":"mine"});
+        let cases = [
+            ("pons_status", Decision::Allow),
+            ("pons_test", Decision::Allow),
+            ("pons_publish", Decision::Ask),
+        ];
+        for mode in [ApprovalMode::Ask, ApprovalMode::Auto] {
+            for (tool, expected) in &cases {
+                assert_eq!(&decide(root, tool, &input, &[], mode), expected);
+            }
+        }
+        for requester in [
+            Requester::Chat {
+                lanes_dir: root.join("lanes"),
+            },
+            Requester::Agent {
+                lane: "mine".into(),
+                lane_path: root.join("lanes/mine"),
+                scope: vec![],
+            },
+        ] {
+            for (tool, expected) in &cases {
+                let name = format!("mcp__pons__{tool}");
+                assert_eq!(
+                    &approvals::decide(root, &requester, &name, &input, &[]),
+                    expected
+                );
+            }
+            let answer = "mcp__pons__pons_chat_answer";
+            assert!(matches!(
+                approvals::decide(root, &requester, answer, &input, &[answer.into()]),
+                Decision::Deny(_)
+            ));
+        }
     }
 
     #[test]
