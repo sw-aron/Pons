@@ -2218,6 +2218,19 @@ local checkout evidence for an authorized thread. File presence establishes
 neither authority nor a deployment baseline. Unknown visibility, access or
 state provenance blocks a change. Preflight reads no state contents.
 
+Checkpoint reads reconcile the current thread’s canonical decisions and
+cached check evidence. Observe persists a redacted record. Hold records
+a stop on future operational work. It does not interrupt active processes.
+Release requires explicit owner action and never resumes a job. Operations
+remain blocked when the deployed revision cannot be established. Proposal
+and answer indexes are separate. Free-text answers are never copied.
+
+The desktop Activity panel remembers visibility per chat and becomes a
+sheet below 850px. Events, reported workers, captured logs, checks and
+sources come only from the loaded conversation. Routine events move to
+Activity. Failures, requests and unfamiliar events stay in the transcript.
+Worker labels show the last report, which can be older than live state.
+
 ## Pons chat (M8)
 
 Each registered repo has one **main chat**: a Claude Code or opt-in Codex conversation that

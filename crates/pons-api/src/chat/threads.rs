@@ -14,6 +14,18 @@ pub enum Operation {
         message: Option<String>,
     },
     List,
+    Checkpoint {
+        thread_id: String,
+    },
+    Observe {
+        thread_id: String,
+    },
+    Hold {
+        thread_id: String,
+    },
+    ReleaseHold {
+        thread_id: String,
+    },
     Preflight {
         thread_id: String,
     },
@@ -317,7 +329,11 @@ pub fn dispatch(
         return Ok(result);
     }
     let id = match &op {
-        Operation::Preflight { thread_id }
+        Operation::Checkpoint { thread_id }
+        | Operation::Observe { thread_id }
+        | Operation::Hold { thread_id }
+        | Operation::ReleaseHold { thread_id }
+        | Operation::Preflight { thread_id }
         | Operation::Snapshot { thread_id, .. }
         | Operation::Send { thread_id, .. }
         | Operation::Stop { thread_id }
@@ -333,6 +349,23 @@ pub fn dispatch(
         .find(|r| &r.thread.thread_id == id && allowed(r))
         .ok_or("unknown conversation")?;
     match op {
+        Operation::Checkpoint { .. }
+        | Operation::Observe { .. }
+        | Operation::Hold { .. }
+        | Operation::ReleaseHold { .. } => {
+            let root = record.root(&base);
+            let repo = record.thread.repo.as_deref();
+            if actor.is_some() && record.legacy_root.is_some() {
+                return Err("legacy decisions require the original project route".into());
+            }
+            return match op {
+                Operation::Checkpoint { .. } => checkpoint::read(&root, repo),
+                Operation::Observe { .. } => checkpoint::observe(&root, repo),
+                Operation::Hold { .. } => checkpoint::hold(&root, repo),
+                Operation::ReleaseHold { .. } => checkpoint::release_hold(&root, repo),
+                _ => unreachable!(),
+            };
+        }
         Operation::Preflight { .. } => {
             let repo = record.thread.repo.clone();
             drop(lock);
@@ -464,7 +497,9 @@ fn snapshot(thread: &Thread, root: &Path, cursor: Option<&str>) -> Result<Value,
     }
     let approvals = approvals::pending(&state);
     let decisions = decisions::open(&state);
-    let blocked = !approvals.is_empty()
+    let held = checkpoint::held(root)?;
+    let blocked = held
+        || !approvals.is_empty()
         || !decisions.is_empty()
         || !secrets::for_chat(root, None).is_empty()
         || !connector_requests::for_chat(root, None).is_empty();
@@ -494,7 +529,7 @@ fn snapshot(thread: &Thread, root: &Path, cursor: Option<&str>) -> Result<Value,
         }
     }
     let mut view = json!({"thread_id":thread.thread_id,"project":thread.repo.as_deref().map(fingerprint),
-        "source":"chat_state","phase":phase,"archived":thread.archived,
+        "held":held,"source":"chat_state","phase":phase,"archived":thread.archived,
         "turn":state.running.as_ref().map(|t|t.turn),"last_seq":state.last_seq,
         "queued":state.queue.len(),"decisions_rev":state.decisions_rev,
         "decision_ids":decisions.iter().take(16).map(|d|d.id).collect::<Vec<_>>(),

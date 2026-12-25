@@ -69,6 +69,7 @@ use backend::claude::{claude_args, claude_settings};
 pub mod approvals;
 pub mod attachments;
 pub mod bash_hook;
+mod checkpoint;
 pub mod connector_requests;
 mod context;
 pub mod decisions;
