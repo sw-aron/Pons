@@ -275,6 +275,9 @@ pub struct ChatState {
     /// `pons_agent_start` calls that succeeded): the lanes it owns.
     #[serde(default)]
     pub session_lanes: Vec<String>,
+    /// Direct launch receipts are observations only, never permission grants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    worker_receipts: Vec<threads::WorkerReceipt>,
     #[serde(default)]
     pub session_turns: u64,
     /// Estimated API-equivalent cost of the current session's turns.

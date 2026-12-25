@@ -299,6 +299,13 @@ fn edit_at(root: &Path, path: &str, old: Option<&str>, text: &str) -> Result<(),
         .map_err(|e| e.to_string())
 }
 
+/// Capture only an enforced MCP call. A provider transcript or an unbound
+/// terminal invocation cannot establish ownership of a worker.
+pub(crate) fn worker_launch() -> Option<impl FnOnce(&crate::agents::AgentRun)> {
+    let (policy, _) = current_waiter()?;
+    super::threads::worker_launch(policy.root, policy.session)
+}
+
 impl Enforcement {
     /// The independent chat has no repo authority. Its entire MCP surface is
     /// a read of its own currently bound state, with no caller-selected inputs.

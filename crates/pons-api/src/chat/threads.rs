@@ -607,8 +607,78 @@ pub fn dispatch(
     Ok(result)
 }
 
-/// Bounded status projection from committed state. No transcript, provider
-/// session identifier, approval inputs, lane names or worker output.
+/// Bound to a single launch, even when another worker later reuses the lane.
+/// The enclosing chat file owns the receipt across provider session changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct WorkerReceipt {
+    lane: String,
+    identity: String,
+}
+
+fn worker_identity(root: &Path, run: &agents::AgentRun) -> Option<String> {
+    let change = run.change_id.as_deref()?;
+    if change.is_empty()
+        || run.repo != root_string(root)
+        || run.id.is_empty()
+        || run.lane.is_empty()
+    {
+        return None;
+    }
+    Some(fingerprint(
+        &json!([run.repo, run.lane, change, run.id]).to_string(),
+    ))
+}
+
+fn active_turn(state: &ChatState, session: &str) -> Result<u64, String> {
+    tool_policy::require_session(state, session)?;
+    let turn = state.running.as_ref().ok_or("no active turn")?;
+    if turn.stop_requested
+        || turn.spawn_error.is_some()
+        || turn.backend != state.backend
+        || (turn.backend == ChatBackend::Claude && turn.session_id != session)
+    {
+        return Err("turn no longer active".into());
+    }
+    Ok(turn.turn)
+}
+
+pub(super) fn worker_launch(
+    root: PathBuf,
+    session: String,
+) -> Option<impl FnOnce(&agents::AgentRun)> {
+    // Independent threads have no dispatch authority. A project path alone
+    // must never let their snapshot inherit project workers.
+    if workspace(&root) {
+        return None;
+    }
+    let state = read_state(&chat_dir(&root), &root);
+    let turn = active_turn(&state, &session).ok()?;
+    Some(move |run: &agents::AgentRun| {
+        let Some(identity) = worker_identity(&root, run) else {
+            return;
+        };
+        // Failure to attach status must not turn a successful launch into
+        // a failed tool response that invites a second execution.
+        let _ = update(&root, |chat| {
+            if chat.state.repo != root_string(&root) || active_turn(&chat.state, &session)? != turn
+            {
+                return Err("worker launch owner changed".into());
+            }
+            let receipts = &mut chat.state.worker_receipts;
+            receipts.retain(|item| item.lane != run.lane);
+            receipts.insert(
+                0,
+                WorkerReceipt {
+                    lane: run.lane.clone(),
+                    identity,
+                },
+            );
+            receipts.truncate(17);
+            Ok(())
+        });
+    })
+}
+
 /// A model may only inspect the currently running chat. Resolve the
 /// thread from the trusted launch directory, never from model input.
 pub(super) fn own_snapshot(root: &Path, binding: &str) -> Result<Value, String> {
@@ -642,15 +712,7 @@ fn snapshot(
         return Err("conversation owner mismatch".into());
     }
     if let Some(session) = binding {
-        tool_policy::require_session(&state, session)?;
-        let turn = state.running.as_ref().ok_or("no active turn")?;
-        if turn.stop_requested
-            || turn.spawn_error.is_some()
-            || turn.backend != state.backend
-            || (turn.backend == ChatBackend::Claude && turn.session_id != session)
-        {
-            return Err("turn no longer active".into());
-        }
+        active_turn(&state, session)?;
     }
     let approvals = approvals::pending(&state);
     let decisions = decisions::open(&state);
@@ -673,18 +735,17 @@ fn snapshot(
     // A linked checkout alone does not confer access to its agent records.
     if binding.is_none()
         && let Some(repo) = thread.repo.as_deref()
+        && repo == state.repo
+        && !workspace(root)
     {
         // Do not enumerate unrelated lanes, even in the same repository.
-        for lane in state.session_lanes.iter().take(16) {
-            if let Some(run) = agents::current_run(repo, lane)
-                && run.repo == repo
-                && &run.lane == lane
-                && !run.id.is_empty()
-            {
-                workers.push(
-                    json!({"worker_id":fingerprint(&run.id),"running":run.running,
-                    "exit_code":run.exit_code,"ended_at":run.ended_at}),
-                );
+        for receipt in state.worker_receipts.iter().take(16) {
+            if let Some(run) = agents::observed_run(repo, &receipt.lane, |run| {
+                run.lane == receipt.lane
+                    && worker_identity(root, run).as_ref() == Some(&receipt.identity)
+            }) {
+                workers.push(json!({"worker_id":receipt.identity,"running":run.running,
+                    "exit_code":run.exit_code,"ended_at":run.ended_at}));
             }
         }
     }
@@ -694,7 +755,7 @@ fn snapshot(
         "queued":state.queue.len(),"decisions_rev":state.decisions_rev,
         "decision_ids":decisions.iter().take(16).map(|d|d.id).collect::<Vec<_>>(),
         "approval_ids":approvals.iter().take(16).map(|a|a.id).collect::<Vec<_>>(),
-        "workers":workers,"truncated":state.session_lanes.len()>16||decisions.len()>16||approvals.len()>16,
+        "workers":workers,"truncated":state.worker_receipts.len()>16||decisions.len()>16||approvals.len()>16,
         "checks":"unknown","last_verified_result":null});
     if binding.is_some() {
         // Do not return cross-thread correlation keys or approval handles.
@@ -949,6 +1010,85 @@ mod tests {
         );
         assert_eq!(before, fs::read(file).unwrap());
         registry::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn only_the_exact_dispatch_survives_a_reopen_and_lane_reuse_is_private() {
+        let _guard = super::super::tests::general_lock();
+        let root = super::super::tests::temp_home().join(new_session_id());
+        let repo = root_string(&root);
+        let thread = Thread {
+            origin: None,
+            thread_id: new_session_id(),
+            title: "Example".into(),
+            repo: Some(repo.clone()),
+            archived: false,
+            created_ms: 0,
+        };
+        update(&root, |chat| {
+            chat.state.session_id = Some("bound".into());
+            chat.state.session_lanes.push("shared".into());
+            chat.state.running = Some(
+                serde_json::from_value(json!({"turn":1,"pid":1,
+                "started_at":1,"messages":[1],"session_id":"bound","resumed":false}))
+                .unwrap(),
+            );
+            Ok(())
+        })
+        .unwrap();
+        let mut run: agents::AgentRun = serde_json::from_value(json!({
+            "repo":repo,"lane":"shared","lane_path":"private","agent":"claude","task":"private",
+            "log":root.join("worker.log"),"pid":std::process::id(),"started_at":1,
+            "id":"original","change_id":"change-a"
+        }))
+        .unwrap();
+        fs::create_dir_all(agents::agents_dir()).unwrap();
+        agents::save_run(&run).unwrap();
+        let workers = || snapshot(&thread, &root, None, None).unwrap()["workers"].clone();
+        let launch = || worker_launch(root.clone(), "bound".into()).unwrap();
+        assert!(worker_launch(root.clone(), "other".into()).is_none());
+        assert_eq!(workers(), json!([]));
+        let stale = launch();
+        update(&root, |chat| {
+            chat.state.running.as_mut().unwrap().turn += 1;
+            Ok(())
+        })
+        .unwrap();
+        stale(&run);
+        assert_eq!(workers(), json!([]));
+        launch()(&run);
+        launch()(&run);
+        update(&root, |chat| {
+            chat.state.running = None;
+            chat.state.session_id = None;
+            chat.state.session_lanes.clear();
+            Ok(())
+        })
+        .unwrap();
+        let result = workers();
+        assert_eq!(result.as_array().unwrap().len(), 1);
+        assert_eq!(result[0]["running"], true);
+        assert!(!result.to_string().contains("private"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("worker.exit"), "3").unwrap();
+        assert_eq!(workers()[0]["exit_code"], 3);
+        assert!(
+            agents::observed_run(&repo, "shared", |_| true)
+                .unwrap()
+                .usage
+                .is_none()
+        );
+        run.id = "replacement".into();
+        agents::save_run(&run).unwrap();
+        assert_eq!(workers(), json!([]));
+        run.id = "original".into();
+        run.change_id = Some("change-b".into());
+        agents::save_run(&run).unwrap();
+        assert_eq!(workers(), json!([]));
+        fs::remove_file(
+            agents::agents_dir().join(format!("{}.json", agents::key(&repo, "shared"))),
+        )
+        .unwrap();
     }
 
     #[test]

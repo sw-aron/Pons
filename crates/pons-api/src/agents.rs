@@ -433,6 +433,7 @@ pub async fn agent_start_with(
     repo: &Path,
     options: &AgentStartOptions,
 ) -> Result<AgentRun, String> {
+    let receipt = crate::chat::tool_policy::worker_launch();
     let task = options.task.trim();
     let issue: Option<pons_core::issues::Issue> = match &options.issue {
         Some(i) => Some(crate::decode(
@@ -517,6 +518,9 @@ pub async fn agent_start_with(
     // A new agent in the lane starts a new chat (an older one, from a lane
     // of the same name, moves to history).
     crate::agent_chat::started(&run, &body, true);
+    if let Some(record) = receipt {
+        record(&run);
+    }
     Ok(run)
 }
 
@@ -953,7 +957,23 @@ fn read_state(path: &Path) -> Option<AgentRun> {
     Some(run)
 }
 
-fn with_live_state(mut run: AgentRun) -> AgentRun {
+/// Validate ownership before touching the process or exit file. Status polls
+/// never parse the worker output, even for finished runs.
+pub(crate) fn observed_run(
+    repo: &str,
+    lane: &str,
+    owns: impl FnOnce(&AgentRun) -> bool,
+) -> Option<AgentRun> {
+    read_state(&agents_dir().join(format!("{}.json", key(repo, lane))))
+        .filter(owns)
+        .map(|run| refresh_run(run, false))
+}
+
+fn with_live_state(run: AgentRun) -> AgentRun {
+    refresh_run(run, true)
+}
+
+fn refresh_run(mut run: AgentRun, include_usage: bool) -> AgentRun {
     let exit_file = Path::new(&run.log).with_extension("exit");
     // An empty file is a write still in progress (older wrappers wrote it in
     // place), so it counts as no exit file yet.
@@ -989,7 +1009,7 @@ fn with_live_state(mut run: AgentRun) -> AgentRun {
         run.ended_at = Some(ended_ms / 1000);
         run.duration_ms = Some((ended_ms - run.started_at * 1000).max(0) as u64);
     }
-    if run.usage.is_none() {
+    if include_usage && run.usage.is_none() {
         let text = std::fs::read(&run.log).unwrap_or_default();
         let parsed = parse_usage(&String::from_utf8_lossy(&text));
         run.usage = Some(parsed.usage);
