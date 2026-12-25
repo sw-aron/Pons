@@ -81,6 +81,11 @@ function Conversation({ api, id, memory }: { api: ChatThreads; id: string; memor
     </ScrollView>}
     <ChatView entries={chat.entries} status={chat.status} error={chat.error}
       autoFocus memory={memory} canAnswer={false}
+      aboveComposer={thread.origin === "discord" && (
+        <Text style={{ color: t.text2, fontSize: 13, lineHeight: 18, paddingVertical: space.xs }}>
+          Discord requests get private replies. Messages here aren’t automatically sent to Discord, but later Discord requests can use this chat’s context.
+        </Text>
+      )}
       cantSend={thread.archived ? "Restore this chat in Options to send messages." : null}
       empty="What would you like to explore?"
       onSend={async text => {

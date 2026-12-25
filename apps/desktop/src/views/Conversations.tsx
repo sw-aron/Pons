@@ -155,6 +155,13 @@ export function ConversationView({ thread, repos, reload, go }: {
           onClick={() => update(thread.archived ? "restore" : "archive")}>{thread.archived ? "Restore" : "Archive"}</button>
       </TopBar>
       <div className="thread-actions chat-column">
+        {thread.origin === "discord" && (
+          <details className="muted small-text">
+            <summary>Started in Discord · Private replies</summary>
+            Discord requests can use this conversation’s history. Only replies to those requests go back to you in Discord.
+            Messages you send here stay in Pons.
+          </details>
+        )}
         {editing && (
           <form className="row" onSubmit={(e) => { e.preventDefault(); void update("rename"); }}>
             <input className="grow" aria-label="Chat title" autoFocus value={name} onChange={(e) => setName(e.target.value)}

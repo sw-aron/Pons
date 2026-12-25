@@ -730,6 +730,8 @@ export type ChatEntry = ChatEntryBase &
 /** A durable conversation. Only legacy_route names a repo-based chat endpoint. */
 export interface ChatThread {
   thread_id: string;
+  /** Informational only. Never use the origin to authorize or route a message. */
+  origin?: "discord";
   title: string;
   repo: string | null;
   created_ms: number;

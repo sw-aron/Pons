@@ -3,6 +3,7 @@ import type { RepoEntry } from "./api";
 /** A thread is independent of a repository and provider session. */
 export interface Conversation {
   thread_id: string;
+  origin?: "discord";
   title: string;
   repo: string | null;
   legacy_route?: string | null;

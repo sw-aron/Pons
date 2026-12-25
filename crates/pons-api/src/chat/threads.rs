@@ -63,6 +63,9 @@ pub enum Operation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Thread {
+    /// Informational provenance only. Never a permission or a delivery route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     thread_id: String,
     title: String,
     repo: Option<String>,
@@ -211,6 +214,7 @@ fn import(records: &mut Vec<Record>, root: PathBuf, title: String, repo: Option<
     }
     records.push(Record {
         thread: Thread {
+            origin: None,
             thread_id: new_session_id(),
             title,
             repo,
@@ -349,6 +353,10 @@ pub fn dispatch(
         };
         let record = Record {
             thread: Thread {
+                origin: request_id
+                    .strip_prefix("discord:v1:")
+                    .filter(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(|_| "discord".to_owned()),
                 thread_id: new_session_id(),
                 title,
                 repo,
@@ -679,6 +687,36 @@ mod tests {
             .is_err()
         );
         registry::remove(repo.path()).unwrap();
+    }
+
+    #[test]
+    fn origin_survives_reopen_without_disclosing_a_channel_or_grant() {
+        let _guard = super::super::tests::general_lock();
+        super::super::tests::temp_home();
+        let key = fingerprint("private channel");
+        let op = Operation::Create {
+            request_id: format!("discord:v1:{key}"),
+            repo: None,
+            message: None,
+        };
+        let a = serve(op.clone()).unwrap();
+        assert_eq!(a["origin"], "discord");
+        assert!(a["repo"].is_null());
+        assert_eq!(serve(op).unwrap(), a);
+        let view = serve(Operation::Open {
+            thread_id: a["thread_id"].as_str().unwrap().into(),
+            since: None,
+        })
+        .unwrap();
+        assert_eq!(view["thread"]["origin"], "discord");
+        assert!(!view.to_string().contains(&key));
+        let b = serve(Operation::Create {
+            request_id: new_session_id(),
+            repo: None,
+            message: Some("Discord".into()),
+        })
+        .unwrap();
+        assert!(b.get("origin").is_none());
     }
 
     #[test]

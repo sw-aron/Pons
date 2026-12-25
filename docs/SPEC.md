@@ -2230,6 +2230,13 @@ approval. Releasing a hold invalidates calls still waiting for approval.
 Local status reads remain available. This check does not cancel work
 already dispatched or grant authority to a worker.
 
+A private Discord thread uses a stable creation request ID with the
+`discord:v1:` prefix and a 64-digit hex digest. The catalog exposes only
+`origin: "discord"` for display. This owner-supplied hint does not verify
+identity, authorize reads, mirror activity or grant tools. The bridge
+correlates the answer to a single submitted message and suppresses mixed
+turns. Later requests can use conversation history. Archive stops sends.
+
 Desktop groups routine tools and successful events into one expandable
 row per turn. Failures and actionable cards stay visible. Local follow-ups
 can fill an empty draft without sending it. Approval waiters check the

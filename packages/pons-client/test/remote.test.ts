@@ -215,3 +215,24 @@ test("a mismatched thread reply never reaches the chat", async () => {
   const api = remoteClient("https://paired.example", "test", { fetch: f }).threads!;
   await assert.rejects(api.open("a"), /different conversation/);
 });
+
+test("Discord origin is host metadata, never a title prefix or a send instruction", async () => {
+  const discord = { thread_id: "d", title: "Release notes", origin: "discord" };
+  const app = { thread_id: "a", title: "Discord" };
+  const { f, calls } = fakeFetch((_url, init) => {
+    const { params: { operation } } = JSON.parse(String(init.body));
+    const result = operation.op === "list" ? [discord, app]
+      : operation.op === "open" ? { thread: operation.thread_id === "d" ? discord : app, log: { entries: [] } }
+      : { message_id: 7 };
+    return { status: 200, body: { result } };
+  });
+  const api = remoteClient("https://paired.example", "test", { fetch: f }).threads!;
+  const threads = await api.list();
+  assert.equal(threads[0].title, "Release notes");
+  assert.equal(threads[0].origin, "discord");
+  assert.equal((await api.open("d")).thread.origin, "discord");
+  assert.equal((await api.open("a")).thread.origin, undefined);
+  await api.send("d", "request", "A note in the app");
+  assert.deepEqual(JSON.parse(String(calls.at(-1)!.init.body)).params.operation,
+    { op: "send", thread_id: "d", request_id: "request", message: "A note in the app" });
+});
