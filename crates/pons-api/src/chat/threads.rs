@@ -872,7 +872,11 @@ pub(super) fn worker_launch(
 
 /// A model may only inspect the currently running chat. Resolve the
 /// thread from the trusted launch directory, never from model input.
-pub(super) fn own_snapshot(root: &Path, binding: &str) -> Result<Value, String> {
+pub(super) fn own_snapshot(
+    root: &Path,
+    binding: &str,
+    cursor: Option<&str>,
+) -> Result<Value, String> {
     if !workspace(root) || root.file_name().is_none() {
         return Err("not an independent chat".into());
     }
@@ -885,7 +889,7 @@ pub(super) fn own_snapshot(root: &Path, binding: &str) -> Result<Value, String> 
         .iter()
         .find(|r| r.legacy_root.is_none() && r.root(&base) == root)
         .ok_or("conversation unavailable")?;
-    snapshot(&record.thread, root, None, Some(binding))
+    snapshot(&record.thread, root, cursor, Some(binding))
 }
 
 fn checked_state(root: &Path) -> Result<ChatState, String> {
@@ -937,6 +941,17 @@ fn stop_worker(
         "running":stopped.running,"exit_code":stopped.exit_code,"ended_at":stopped.ended_at}))
 }
 
+fn bound_status(thread: &str, turn: u64, mut visible: Value, cursor: Option<&str>) -> Value {
+    // Keep timestamps out of the comparison and scope reuse to this turn.
+    let next = fingerprint(&json!([thread, turn, visible]).to_string());
+    if cursor == Some(next.as_str()) {
+        visible = json!({"unchanged":true});
+    }
+    visible["cursor"] = json!(next);
+    visible["observed_at_ms"] = json!(now_ms());
+    visible
+}
+
 fn snapshot(
     thread: &Thread,
     root: &Path,
@@ -944,9 +959,9 @@ fn snapshot(
     binding: Option<&str>,
 ) -> Result<Value, String> {
     let state = checked_state(root)?;
-    if let Some(session) = binding {
-        active_turn(&state, session)?;
-    }
+    let bound_turn = binding
+        .map(|session| active_turn(&state, session))
+        .transpose()?;
     let approvals = approvals::pending(&state);
     let decisions = decisions::open(&state);
     let held = checkpoint::held(root)?;
@@ -995,12 +1010,13 @@ fn snapshot(
         "approval_ids":approvals.iter().take(16).map(|a|a.id).collect::<Vec<_>>(),
         "workers":workers,"truncated":state.worker_receipts.len()>16||decisions.len()>16||approvals.len()>16,
         "checks":"unknown","last_verified_result":null});
-    if binding.is_some() {
-        // Do not return cross-thread correlation keys or approval handles.
-        return Ok(json!({"source":"chat_state","phase":phase,"held":held,
+    if let Some(turn) = bound_turn {
+        // Compare only the projection the active chat is allowed to see.
+        let visible = json!({"source":"chat_state","phase":phase,"held":held,
             "queued":state.queue.len(),"pending_approvals":approvals.len(),
             "pending_decisions":decisions.len(),"connected":thread.repo.is_some(),"checkout":checkout,
-            "worker_status":"unknown", "observed_at_ms":now_ms()}));
+            "worker_status":"unknown"});
+        return Ok(bound_status(&thread.thread_id, turn, visible, cursor));
     }
     if let Some(summary) = landings {
         if summary.history_truncated {
@@ -1034,6 +1050,25 @@ fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_cursor_is_bound_to_the_turn_and_visible_state() {
+        let view = json!({"held":false});
+        let first = bound_status("a", 1, view.clone(), None);
+        let cursor = first["cursor"].as_str();
+        let same = bound_status("a", 1, view.clone(), cursor);
+        assert_eq!(same["unchanged"], true);
+        assert!(same.get("held").is_none());
+        assert!(same["observed_at_ms"].is_number());
+        for changed in [
+            bound_status("b", 1, view.clone(), cursor),
+            bound_status("a", 2, view, cursor),
+            bound_status("a", 1, json!({"held":true}), cursor),
+        ] {
+            assert_ne!(first["cursor"], changed["cursor"]);
+            assert!(changed["held"].is_boolean());
+        }
+    }
+
     #[test]
     fn concurrent_retries_and_same_repo_isolation() {
         let _guard = super::super::tests::general_lock();

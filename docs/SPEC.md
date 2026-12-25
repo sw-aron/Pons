@@ -2254,8 +2254,11 @@ from local checkout availability. The checkout field reports
 resolves to itself is probed. A regular .git file or directory suffices
 for presence. No pointer contents are read. This never establishes
 repository identity, permissions or a clean tree. Changes invalidate the
-owner snapshot cursor.
-It omits transcript, identifiers, paths, approval handles and worker data.
+owner snapshot cursor. The active chat projection omits transcript,
+identifiers, paths, approval handles and worker data. Its optional cursor
+compares that redacted view within one turn. Every call rechecks the
+session and state. A match returns only unchanged, cursor and observation
+time. A different turn or chat receives its own full redacted view.
 Claude under the external sandbox retains an empty tool set until a
 dedicated sandbox channel can enforce this scope.
 Peer and phone callers require owner rights on the host and each connected

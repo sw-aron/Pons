@@ -319,9 +319,14 @@ pub(crate) fn queue_owner(root: &Path) -> Result<Option<String>, String> {
 
 impl Enforcement {
     /// The independent chat has no repo authority. Its entire MCP surface is
-    /// a read of its own currently bound state, with no caller-selected inputs.
+    /// a read of its own currently bound state, with no caller-selected scope.
     pub fn own_snapshot(&self) -> Result<Value, String> {
-        super::threads::own_snapshot(&self.root, &self.session)
+        self.own_snapshot_since(None)
+    }
+
+    /// A cursor compares a fresh projection. It never selects a conversation.
+    pub fn own_snapshot_since(&self, cursor: Option<&str>) -> Result<Value, String> {
+        super::threads::own_snapshot(&self.root, &self.session, cursor)
     }
 
     /// The tools below are bound to a live orchestrator session. They take

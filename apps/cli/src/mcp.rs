@@ -1980,6 +1980,51 @@ fn independent_chat() -> bool {
         .is_some_and(|root| pons_api::chat::threads::workspace(Path::new(&root)))
 }
 
+// Enforce the narrow independent-chat schema even for clients that
+// bypass tools/list. A cursor is only an equality hint, never a selector.
+fn snapshot_cursor(
+    args: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<Option<&str>, String> {
+    let args = args.ok_or("expected a snapshot request")?;
+    if args.get("op").and_then(|v| v.as_str()) != Some("snapshot")
+        || args.keys().any(|k| !matches!(k.as_str(), "op" | "cursor"))
+    {
+        return Err("only the current conversation snapshot is available".into());
+    }
+    let Some(cursor) = args.get("cursor") else {
+        return Ok(None);
+    };
+    let cursor = cursor
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or("invalid snapshot cursor")?;
+    Ok(Some(cursor))
+}
+
+#[test]
+fn snapshot_cursor_rejects_scope_overrides_and_malformed_values() {
+    use serde_json::json;
+    let valid = "a".repeat(64);
+    assert_eq!(
+        snapshot_cursor(json!({"op":"snapshot"}).as_object()),
+        Ok(None)
+    );
+    assert_eq!(
+        snapshot_cursor(json!({"op":"snapshot","cursor":valid}).as_object()),
+        Ok(Some(valid.as_str()))
+    );
+    for bad in [
+        json!({"op":"snapshot","cursor":valid,"thread_id":"other"}),
+        json!({"op":"snapshot","repo":"other"}),
+        json!({"op":"open","cursor":valid}),
+        json!({"op":"snapshot","cursor":null}),
+        json!({"op":"snapshot","cursor":"a".repeat(65)}),
+        json!({"op":"snapshot","cursor":"x".repeat(64)}),
+    ] {
+        assert!(snapshot_cursor(bad.as_object()).is_err());
+    }
+}
+
 #[tool_router]
 impl PonsMcp {
     pub fn new(default_repo: PathBuf) -> Self {
@@ -6341,8 +6386,8 @@ impl ServerHandler for PonsMcp {
             if matches!(&self.enforcement, Some(Ok(_))) {
                 tools.push(serde_json::from_value(serde_json::json!({
                     "name":"pons_chat_threads",
-                    "description":"Check current conversation status and linked Git marker availability on this host. No file contents, history or project actions.",
-                    "inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["snapshot"]}},"required":["op"],"additionalProperties":false}
+                    "description":"Check current conversation status and linked Git marker availability on this host. Pass the previous cursor to check for changes within this turn. No file contents, history or project actions.",
+                    "inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["snapshot"]},"cursor":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["op"],"additionalProperties":false}
                 })).map_err(|_| McpError::internal_error("invalid snapshot schema",None))?);
             }
         } else {
@@ -6374,13 +6419,10 @@ impl ServerHandler for PonsMcp {
                 let result = match &self.enforcement {
                     Some(Ok(policy))
                         if request.name.as_ref() == "pons_chat_threads"
-                            && request.arguments.as_ref().is_some_and(|args| {
-                                args.len() == 1
-                                    && args.get("op").and_then(|op| op.as_str()) == Some("snapshot")
-                            })
                             && !context.ct.is_cancelled() =>
                     {
-                        policy.own_snapshot()
+                        snapshot_cursor(request.arguments.as_ref())
+                            .and_then(|cursor| policy.own_snapshot_since(cursor))
                     }
                     _ => Err("project tools are unavailable in standalone conversations".into()),
                 };
