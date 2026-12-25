@@ -52,6 +52,7 @@ export function ConversationRows({ threads, route, query, go }: {
     return (
       <button type="button" key={t.thread_id} className={`side-item ${active ? "active" : ""}`} onClick={select} title={t.title}>
         <span className="grow">{t.title}</span>
+        {t.held && <span className="meta" title="New operations on hold">On hold</span>}
         {t.blocked && <span className="meta" title="Waiting for you">Waiting</span>}
         {t.running && <span className="dot acc pulse" title="Running" />}
         {unread && <span className="dot acc" title="Unread" />}
@@ -66,6 +67,56 @@ export function ConversationRows({ threads, route, query, go }: {
       {matches.filter((t) => !t.archived).map(row)}
       {archived.length > 0 && <details><summary className="side-sub small-text muted">Archived</summary>{archived.map(row)}</details>}
     </div>
+  );
+}
+
+function OperationDetails({ thread, reload }: { thread: Conversation; reload: () => Promise<void> }) {
+  const [report, setReport] = useState<Awaited<ReturnType<typeof api.threadEvidence>>>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const alive = useRef(true);
+  useLayoutEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+  const inspect = async (op: "checkpoint" | "hold") => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (op === "hold" && !(await confirmDialog(
+        "Place new operations in “" + thread.title + "” on hold? Active processes continue. Only the owner can release the hold through Pons CLI or MCP.",
+        "Place hold",
+      ))) return;
+      if (!alive.current) return;
+      setError(null);
+      setReport(undefined);
+      const next = await api.threadEvidence(thread.thread_id, op);
+      setReport(next);
+    } catch {
+      setError("Could not verify the checkpoint. Refresh to check the current hold.");
+    } finally {
+      setBusy(false);
+      if (op === "hold" && alive.current) void reload();
+    }
+  };
+  return (
+    <details className="small-text" onToggle={(e) => { if (e.currentTarget.open) void inspect("checkpoint"); }}>
+      <summary>{thread.held ? "Operations on hold" : thread.held === null ? "Hold status unknown" : "Operation details"}</summary>
+      <div style={{ maxHeight: "24vh", overflowY: "auto" }} aria-live="polite">
+        {report && thread.held !== report.held && <div>Hold status differs from the chat list. Refresh to check.</div>}
+        {report && <>
+          <strong>{report.held ? "On hold" : "No owner hold"}</strong>
+          <span className="muted"> · Checked {new Date(report.at).toLocaleString()}</span>
+          {report.lines.map((line, i) => <div key={i}>{line}</div>)}
+        </>}
+        <ErrorBox error={error} />
+        <div className="row">
+          <button type="button" className="btn small ghost" disabled={busy} onClick={() => inspect("checkpoint")}>Refresh evidence</button>
+          {report && !report.held && !thread.held &&
+            <button type="button" className="btn small" disabled={busy} onClick={() => inspect("hold")}>Hold new operations</button>}
+        </div>
+      </div>
+    </details>
   );
 }
 
@@ -160,6 +211,7 @@ export function ConversationView({ thread, repos, reload, go }: {
           onClick={() => update(thread.archived ? "restore" : "archive")}>{thread.archived ? "Restore" : "Archive"}</button>
       </TopBar>
       <div className="thread-actions chat-column">
+        <OperationDetails key={id} thread={thread} reload={reload} />
         {thread.origin === "discord" && (
           <details className="muted small-text">
             <summary>Started in Discord · Private replies</summary>

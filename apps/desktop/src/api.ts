@@ -1,3 +1,4 @@
+import { describeEvidence, type ThreadEvidence } from "./threadEvidence";
 import { answerThread } from "./threadAnswers";
 import type { DecisionResponse } from "./decisionFollowUp";
 import type { Conversation, ThreadAction } from "./threadRules";
@@ -1957,6 +1958,8 @@ function onMachineOf(repo: string | undefined): Record<string, unknown> {
 }
 
 export const api = {
+  threadEvidence: async (thread_id: string, op: "checkpoint" | "hold") =>
+    describeEvidence(thread_id, await request<ThreadEvidence>("", "chat_threads", { operation: { op, thread_id } })),
   threads: () => request<Conversation[]>("", "chat_threads", { operation: { op: "list" } }),
   thread: (operation: Exclude<ThreadAction, { op: "send" }>) => request<Conversation>("", "chat_threads", { operation }),
   threadOpen: (thread_id: string, since?: number) =>

@@ -9,6 +9,7 @@ export interface Conversation {
   archived: boolean;
   running?: boolean;
   blocked?: boolean;
+  held?: boolean | null;
   last_seq?: number;
 }
 

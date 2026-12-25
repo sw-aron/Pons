@@ -2386,6 +2386,13 @@ Release requires explicit owner action and never resumes a job. Operations
 remain blocked when the deployed revision cannot be established. Proposal
 and answer indexes are separate. Free-text answers are never copied.
 
+The desktop catalog reports holds separately from pending owner requests.
+Opening Operation details reads a timestamped checkpoint for that thread.
+Refresh reads again without saving or resuming. Each reply identifies its
+thread. The desktop shows only option numbers, local landing outcomes and
+known blocker descriptions. Placing a hold requires confirmation. Owner
+release remains available through CLI and MCP after reviewing evidence.
+
 The desktop Activity panel remembers visibility per chat and becomes a
 sheet below 850px. Events, reported workers, captured logs, checks and
 sources come only from the loaded conversation. Routine events move to

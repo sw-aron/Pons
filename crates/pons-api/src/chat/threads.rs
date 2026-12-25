@@ -110,6 +110,9 @@ impl Record {
         }
         let root = self.root(base);
         let state = read_state(&chat_dir(&root), &root);
+        if self.legacy_root.is_none() {
+            v["held"] = json!(checkpoint::held(&root).ok());
+        }
         v["last_seq"] = json!(state.last_seq);
         v["running"] = json!(state.running.is_some() || !state.queue.is_empty());
         v["blocked"] = json!(
@@ -505,13 +508,15 @@ pub fn dispatch(
             if actor.is_some() && record.legacy_root.is_some() {
                 return Err("legacy decisions require the original project route".into());
             }
-            return match op {
+            let mut evidence = match op {
                 Operation::Checkpoint { .. } => checkpoint::read(&root, repo),
                 Operation::Observe { .. } => checkpoint::observe(&root, repo),
                 Operation::Hold { .. } => checkpoint::hold(&root, repo),
                 Operation::ReleaseHold { .. } => checkpoint::release_hold(&root, repo),
                 _ => unreachable!(),
-            };
+            }?;
+            evidence["thread_id"] = json!(record.thread.thread_id);
+            return Ok(evidence);
         }
         Operation::Preflight {
             state_root,
@@ -944,6 +949,23 @@ mod tests {
         })
         .unwrap();
         assert_ne!(a["thread_id"], b["thread_id"]);
+        let evidence = serve(Operation::Hold {
+            thread_id: thread_id.clone(),
+        })
+        .unwrap();
+        assert_eq!(evidence["thread_id"], thread_id);
+        assert_eq!(evidence["current"]["held"], true);
+        let rows = serve(Operation::List).unwrap();
+        for expected in [&a, &b] {
+            let row = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["thread_id"] == expected["thread_id"])
+                .unwrap();
+            assert_eq!(row["held"], expected["thread_id"] == thread_id);
+            assert_eq!(row["blocked"], false);
+        }
         for (id, yes, no) in [
             (thread_id, "private-alpha", "private-beta"),
             (
