@@ -1898,8 +1898,11 @@ charges. Pons removes both from the environment of every agent run, auto-fix,
 `pons ask` and main-chat turn it starts (after secrets are injected, so a
 granted secret of that name doesn't get through either), unless
 `PONS_ALLOW_API_BILLING=1` (or `true`/`yes`) is set in the environment of the
-Pons process that starts them (`ponsd`'s for daemon-run turns). `pons secret
-run` and checks are unaffected.
+Pons process that starts them (`ponsd`'s for daemon-run turns). Codex lane
+agents and Codex Ask also remove `OPENAI_API_KEY` and `CODEX_API_KEY` after
+injection under that same opt-in rule. The Codex chat adapter always removes
+these keys. This environment filter leaves stored credentials, provider
+configuration, `pons secret run` and checks unchanged.
 
 ### Agent settings (#90)
 

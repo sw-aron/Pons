@@ -39,6 +39,8 @@ if [ "$1" = login ]; then echo "Logged in using ChatGPT"; exit 0; fi
 n=0
 while ! mkdir "$FAKE_OUT/claim-codex-$n" 2>/dev/null; do n=$((n+1)); done
 for a; do echo "$a"; done > "$FAKE_OUT/codex-$n.txt"
+printf '%s/%s' "${OPENAI_API_KEY+set}" "${CODEX_API_KEY+set}" > "$FAKE_OUT/billing-$n"
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Done."}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 "#;
 
@@ -157,6 +159,47 @@ fn after(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1).cloned())
+}
+
+#[test]
+fn codex_billing_keys_require_explicit_opt_in_for_lanes_and_ask() {
+    let env = Env::new();
+    let launch = |args: &[&str], allowed: &str| {
+        let out = env
+            .command()
+            .args(args)
+            .env("PONS_ALLOW_API_BILLING", allowed)
+            .env("OPENAI_API_KEY", "synthetic")
+            .env("CODEX_API_KEY", "synthetic")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    for (i, (setting, expected)) in [("false", "/"), ("yes", "set/set")].iter().enumerate() {
+        let lane = format!("billing-{i}");
+        launch(
+            &[
+                "agent",
+                "start",
+                &lane,
+                "-t",
+                "local fixture",
+                "--agent",
+                "codex",
+            ],
+            setting,
+        );
+        env.wait_for(&lane);
+        launch(&["ask", "--agent", "codex", "What changed?"], setting);
+        for n in [2 * i, 2 * i + 1] {
+            let seen = std::fs::read_to_string(env.out.join(format!("billing-{n}"))).unwrap();
+            assert_eq!(seen, *expected);
+        }
+    }
 }
 
 #[test]

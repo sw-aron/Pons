@@ -854,7 +854,7 @@ pub(crate) fn spawn_reserved(
     if approvals {
         crate::chat::approvals::claude_env(&mut command);
     }
-    guard_api_billing(&mut command);
+    guard_agent_billing(&mut command, agent_name);
     crate::agent_guard::check_command(&command, OsStr::new(&argv[0]))?;
     let reserved_id = reserve()?;
     let child = process::spawn_detached(&mut command)
@@ -1050,11 +1050,25 @@ pub fn api_billing_allowed() -> bool {
 /// everything else that sets the environment. Opt out with
 /// `PONS_ALLOW_API_BILLING=1`.
 pub(crate) fn guard_api_billing(command: &mut Command) {
+    guard_agent_billing(command, "claude");
+}
+
+/// Apply after injection and before launching the background wrapper. A
+/// Codex process also inherits OpenAI billing keys unless explicitly cleared.
+/// Keep unrelated application secrets available to non-Codex workflows.
+pub(crate) fn guard_agent_billing(command: &mut Command, agent: &str) {
     if api_billing_allowed() {
         return;
     }
+    // An injected variable cannot opt a nested Pons process into billing.
+    command.env_remove("PONS_ALLOW_API_BILLING");
     for var in API_BILLING_VARS {
         command.env_remove(var);
+    }
+    if agent == "codex" {
+        command
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_API_KEY");
     }
 }
 
@@ -1720,6 +1734,21 @@ mod tests {
         let gone = removed(&c);
         assert!(gone.contains(&"ANTHROPIC_API_KEY".to_owned()), "{gone:?}");
         assert!(gone.contains(&"ANTHROPIC_AUTH_TOKEN".to_owned()));
+        for agent in ["claude", "codex"] {
+            let mut launch = Command::new("true");
+            launch
+                .env("PONS_ALLOW_API_BILLING", "yes")
+                .env("CODEX_API_KEY", "synthetic")
+                .env("OPENAI_API_KEY", "synthetic");
+            guard_agent_billing(&mut launch, agent);
+            assert!(removed(&launch).contains(&"PONS_ALLOW_API_BILLING".to_owned()));
+            for name in ["CODEX_API_KEY", "OPENAI_API_KEY"] {
+                assert_eq!(
+                    removed(&launch).iter().any(|key| key == name),
+                    agent == "codex"
+                );
+            }
+        }
         let (shell, show) = if cfg!(windows) {
             let show = "if defined ANTHROPIC_API_KEY (echo %ANTHROPIC_API_KEY%) else echo unset";
             ("cmd", ["/d", "/c", show])
@@ -1745,7 +1774,7 @@ mod tests {
         unsafe { std::env::set_var("PONS_ALLOW_API_BILLING", "1") };
         assert!(api_billing_allowed());
         let mut c = Command::new("true");
-        guard_api_billing(&mut c);
+        guard_agent_billing(&mut c, "codex");
         assert!(removed(&c).is_empty());
         unsafe { std::env::remove_var("PONS_ALLOW_API_BILLING") };
     }

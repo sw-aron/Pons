@@ -238,7 +238,7 @@ fn run_with_timeout(
         .current_dir(dir)
         .env("PONS_ACTOR", format!("agent:{program}"));
     pons_platform::run_env::clear(&mut command);
-    crate::agents::guard_api_billing(&mut command);
+    crate::agents::guard_agent_billing(&mut command, program);
     crate::agent_guard::check_command(&command, std::ffi::OsStr::new(program))?;
     // It changes nothing: in the sandbox, when agents' runs are. Codex
     // keeps its own read-only one (one doesn't start inside another), but
