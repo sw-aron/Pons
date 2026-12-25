@@ -85,7 +85,7 @@ function CodeBlock({ lang, text, actions }: { lang: string; text: string; action
 type Block =
   | { kind: "p"; text: string }
   | { kind: "h"; level: number; text: string }
-  | { kind: "code"; lang: string; text: string }
+  | { kind: "code"; lang: string; text: string; closed: boolean }
   | { kind: "quote"; text: string }
   | { kind: "list"; ordered: boolean; start: number; items: string[] }
   | { kind: "table"; head: string[]; rows: string[][] }
@@ -139,9 +139,12 @@ export function parseBlocks(src: string): Block[] {
     if (fence) {
       const body: string[] = [];
       i++;
-      while (i < lines.length && !lines[i].trim().startsWith(fence[1])) body.push(lines[i++]);
-      i++;
-      blocks.push({ kind: "code", lang: fence[2], text: body.join("\n") });
+      // A trailer such as ```sh inside a longer example is not a closing fence.
+      const close = new RegExp(`^${fence[1][0]}{${fence[1].length},}$`);
+      while (i < lines.length && !close.test(lines[i].trim())) body.push(lines[i++]);
+      const closed = i < lines.length;
+      if (closed) i++;
+      blocks.push({ kind: "code", lang: fence[2], text: body.join("\n"), closed });
       continue;
     }
     const h = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
@@ -165,15 +168,21 @@ export function parseBlocks(src: string): Block[] {
       const indent = li[1].length;
       const items: string[] = [];
       while (i < lines.length) {
-        const m = lines[i].match(LIST_ITEM);
-        if (m && m[1].length <= indent + 1) { items.push(m[3]); i++; continue; }
-        // Continuation lines (and nested items) join the current item.
-        if (lines[i].trim() && (/^\s+/.test(lines[i]) || m) && items.length) {
-          items[items.length - 1] += "\n" + lines[i].trim();
+        const marker = lines[i].match(LIST_ITEM);
+        if (!marker || marker[1].length !== indent || /\d/.test(marker[2]) !== ordered) break;
+        // Reparse each item as Markdown. Strip only its marker's width,
+        // retaining deeper indentation and blank lines between paragraphs.
+        const contentAt = lines[i].length - marker[3].length;
+        const body = [marker[3]];
+        i++;
+        while (i < lines.length) {
+          const continuation = lines[i];
+          const spaces = continuation.search(/\S/);
+          if (spaces !== -1 && spaces <= indent) break;
+          body.push(spaces === -1 ? "" : continuation.slice(Math.min(spaces, contentAt)));
           i++;
-          continue;
         }
-        break;
+        items.push(body.join("\n").trimEnd());
       }
       blocks.push({ kind: "list", ordered, start: ordered ? parseInt(li[2], 10) : 1, items });
       continue;
@@ -239,7 +248,7 @@ export function Markdown({ text, className, actions }: { text: string; className
             return <Tag key={i}>{inline(b.text)}</Tag>;
           }
           case "code":
-            return <CodeBlock key={i} lang={b.lang} text={b.text} actions={actions} />;
+            return <CodeBlock key={i} lang={b.lang} text={b.text} actions={b.closed ? actions : undefined} />;
           case "quote":
             return <blockquote key={i}><Markdown text={b.text} actions={actions} /></blockquote>;
           case "hr":
