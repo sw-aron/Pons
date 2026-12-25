@@ -2,6 +2,7 @@
 //! Repository association is metadata, never the storage key or a permission.
 use super::*;
 mod inbox;
+pub use super::preflight::Candidate;
 use pons_core::registry;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -41,6 +42,7 @@ pub enum Operation {
         thread_id: String,
         state_root: Option<String>,
         expected_revision: Option<String>,
+        candidates: Option<Vec<Candidate>>,
     },
     Snapshot {
         thread_id: String,
@@ -126,7 +128,7 @@ impl Record {
     }
 }
 
-fn fingerprint(value: &str) -> String {
+pub(super) fn fingerprint(value: &str) -> String {
     Sha256::digest(value.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -514,6 +516,7 @@ pub fn dispatch(
         Operation::Preflight {
             state_root,
             expected_revision,
+            candidates,
             ..
         } => {
             let held = checkpoint::held(&record.root(&base)).ok();
@@ -524,12 +527,19 @@ pub fn dispatch(
             {
                 return Err("repository is no longer registered".into());
             }
-            return preflight::scoped(
+            let mut report = preflight::scoped(
                 repo.as_deref().map(Path::new),
                 state_root.as_deref(),
                 expected_revision.as_deref(),
                 held,
-            );
+            )?;
+            preflight::reconcile(
+                &mut report,
+                state_root.as_deref(),
+                expected_revision.as_deref(),
+                candidates.as_deref(),
+            )?;
+            return Ok(report);
         }
         Operation::Snapshot { cursor, .. } => {
             let thread = record.thread.clone();

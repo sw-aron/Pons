@@ -12,6 +12,7 @@ pons-engine.workspace = true
 pons-platform.workspace = true
 image.workspace = true
 
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

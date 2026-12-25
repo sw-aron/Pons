@@ -2341,6 +2341,25 @@ optional full `expected_revision` compares against HEAD only. A match
 cannot establish review, provenance or permission. A hold takes priority
 while independent read-only observations remain available.
 
+To compare observations across hosts, call `preflight` on each candidate
+with the same relative module selector. The returned `module_key` identifies
+only that selector. Pass `candidates` to a fresh preflight for the connected
+conversation, with one record per device and at most 16 records. The CLI
+accepts repeated `--candidate` JSON arguments. All records must match the
+selected module and name the same logical destination, including workspace.
+Use lowercase SHA-256 tags for non-secret identifiers. Never supply state
+files, credentials or provider output.
+
+The comparison distinguishes inaccessible resources from an observed
+resource and flags suspected recreation, different backends or lineages,
+serial differences within a lineage and different snapshots at one serial.
+`read_indexes_to_recheck` gives zero-based positions in the supplied array
+where a single device reports both visibility and the expected HEAD.
+Check that device's live permissions and identity again before proceeding.
+An empty conflict list, matching snapshots or a higher serial cannot
+establish authority. Supplied observations are advisory and transient.
+They cannot clear a local blocker, authorize a write or release a hold.
+
 Checkpoint reads reconcile the current thread’s canonical decisions and
 cached check evidence. Observe persists a redacted record. Hold records
 a stop on future operational work. It does not interrupt active processes.

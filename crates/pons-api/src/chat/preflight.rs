@@ -1,6 +1,8 @@
 //! Read-only observations for the device handling a conversation request.
 //! The caller has already authorized the registered checkout. Never run a
 //! tool, contact a provider, read state contents, or infer a grant here.
+mod candidates;
+pub use candidates::Candidate;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, Read};
@@ -172,6 +174,32 @@ fn file_status(dir: &Path, name: &str, present: &'static str) -> &'static str {
     }
 }
 
+fn valid_revision(hash: &str) -> bool {
+    matches!(hash.len(), 40 | 64)
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && !hash.bytes().all(|b| b == b'0')
+}
+
+pub(super) fn reconcile(
+    report: &mut Value,
+    selector: Option<&str>,
+    expected: Option<&str>,
+    rows: Option<&[Candidate]>,
+) -> Result<(), String> {
+    // The module key identifies the relative selector only. Devices can
+    // have different checkout paths. Destination identity is separate.
+    let key =
+        super::threads::fingerprint(&format!("pons-module-v1/{}", selector.unwrap_or_default()));
+    if let Some(rows) = rows {
+        if report["scope"] != "repository" {
+            return Err("comparison requires a connected repository".into());
+        }
+        report["comparison"] = candidates::compare(rows, &key, expected)?;
+    }
+    report["module_key"] = json!(key);
+    Ok(())
+}
+
 /// The caller's expected revision is a comparison, never proof of review.
 /// Report module-local evidence even on a mismatched or held candidate.
 pub(super) fn scoped(
@@ -196,11 +224,7 @@ pub(super) fn scoped(
     }) {
         return Err("invalid checkout-relative module directory".into());
     }
-    if expected.is_some_and(|hash| {
-        !matches!(hash.len(), 40 | 64)
-            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-            || hash.bytes().all(|b| b == b'0')
-    }) {
+    if expected.is_some_and(|hash| !valid_revision(hash)) {
         return Err("expected a full Git revision".into());
     }
     let mut report = inspect(repo);
