@@ -2288,7 +2288,10 @@ first React prose commit and completion without storing conversation text.
 
 A committed queue addition wakes its own in-process Claude live runner.
 Hints coalesce, and the normal 150 ms poll still covers external writes
-and provider logs. The runner rechecks eligibility under the chat lock.
+and provider logs. After dispatch to an idle live provider, the runner
+checks for input acknowledgement after 10, 30 and 110 ms of successive
+waiting. It resumes normal polling as soon as a turn starts or the three
+checks are exhausted. The runner rechecks eligibility under the chat lock.
 With PONS_CHAT_TIMING=1 the host replaces a private dispatch-timing.json
 in that chat directory after a successful live stdin write. The latest
 sample separates the oldest owner and event queue waits in milliseconds

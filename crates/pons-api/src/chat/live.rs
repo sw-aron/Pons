@@ -444,6 +444,7 @@ pub(crate) fn run(
 ) -> Result<(), String> {
     let dir = chat_dir(root);
     let waiter = Waiter::register(&dir);
+    let mut probes = 0;
     let mut tail: Option<Tail> = None;
     // Processes this runner started, with a handle on their FIFO: until the
     // wrapper has opened it too, ours keeps what's written in it (a FIFO
@@ -549,6 +550,7 @@ pub(crate) fn run(
                 } else {
                     None
                 };
+                probes = 3;
                 if let Some(child) = send(root, batch, briefing, emit)? {
                     children.insert(child.0, child.1);
                 }
@@ -558,8 +560,26 @@ pub(crate) fn run(
         if state.live.is_none() && state.queue.is_empty() && state.running.is_none() {
             return Ok(());
         }
-        let _ = waiter.rx.recv_timeout(POLL);
+        let awaiting =
+            state.running.is_none() && state.live.as_ref().is_some_and(|p| !p.sent.is_empty());
+        let _ = waiter.rx.recv_timeout(ack_wait(&mut probes, awaiting));
     }
+}
+
+// A warm provider can already have acknowledged input and started
+// writing prose before the next regular poll. Bound extra reads per
+// dispatch even if the child never acknowledges or the clock changes.
+fn ack_wait(probes: &mut u8, awaiting: bool) -> Duration {
+    if !awaiting || *probes == 0 {
+        *probes = 0;
+        return POLL;
+    }
+    *probes -= 1;
+    Duration::from_millis(match *probes {
+        2 => 10,
+        1 => 30,
+        _ => 110,
+    })
 }
 
 /// Idle exit, the stop deadline, and killing a process that won't close.
@@ -1216,6 +1236,19 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use std::process::Command;
+
+    #[test]
+    fn prompt_ack_checks_stop_on_acceptance_or_after_three_probes() {
+        let mut probes = 3;
+        for ms in [10, 30, 110] {
+            assert_eq!(ack_wait(&mut probes, true), Duration::from_millis(ms));
+        }
+        assert_eq!(ack_wait(&mut probes, true), POLL);
+        probes = 3;
+        assert!(ack_wait(&mut probes, true) < POLL);
+        assert_eq!(ack_wait(&mut probes, false), POLL);
+        assert_eq!(ack_wait(&mut probes, true), POLL);
+    }
 
     fn q(id: u64, source: &str, sent: bool) -> QueuedMessage {
         QueuedMessage {
