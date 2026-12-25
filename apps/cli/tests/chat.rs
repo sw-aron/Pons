@@ -3197,6 +3197,42 @@ fn some_tools_ask_the_owner_first_in_runs() {
     child.kill().unwrap();
 }
 
+#[test]
+fn nested_landing_approval_cannot_outlive_a_hold_and_release() {
+    let env = Env::new();
+    std::fs::write(
+        env.root.join("pons.toml"),
+        "[protect]\npaths = [\"safe/**\"]\n",
+    )
+    .unwrap();
+    git(&env.root, &["add", "pons.toml"]);
+    git(&env.root, &["commit", "--quiet", "-m", "protect"]);
+    env.ok(&["lane", "new", "guard", "--intent", "protected"]);
+    let lane = env.root.parent().unwrap().join("lanes/guard");
+    std::fs::create_dir_all(lane.join("safe")).unwrap();
+    std::fs::write(lane.join("safe/file"), "reviewed\n").unwrap();
+    env.ok(&["chat", "open"]);
+    let catalog = env.json(&["chat", "threads", "list"]);
+    let id = catalog[0]["thread_id"].as_str().unwrap();
+    let root = env.root.to_string_lossy().into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    let before = git(&env.root, &["rev-parse", "main"]);
+    let land = || ("pons_land", json!({"lane":"guard"}));
+    let (failed, text) = call_and_answer(&env, &mut mcp, land(), 1, "allow", |card| {
+        assert_eq!(card["category"], "protected_paths");
+        assert_eq!(card["input"]["trunk_commit_id"], before);
+        env.ok(&["chat", "threads", "hold", "--thread-id", id]);
+        env.ok(&["chat", "threads", "release_hold", "--thread-id", id]);
+    });
+    assert!(failed && text.contains("changed the hold"), "{text}");
+    assert_eq!(git(&env.root, &["rev-parse", "main"]), before);
+    assert!(env.json(&["review", "guard"])["approval"].is_null());
+    let (failed, text) = call_and_answer(&env, &mut mcp, land(), 2, "allow", |_| {});
+    assert!(!failed, "{text}");
+    assert_eq!(git(&env.root, &["show", "main:safe/file"]), "reviewed");
+    child.kill().unwrap();
+}
+
 /// A yes to protected paths is for the version on the card.
 #[test]
 fn approving_protected_paths_covers_the_version_shown() {

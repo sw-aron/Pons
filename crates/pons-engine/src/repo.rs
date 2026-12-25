@@ -1018,9 +1018,9 @@ impl PonsRepo {
         if project.land.require_checks && !project.checks.is_empty() {
             self.enforce_check_gate(&project, name, &wc_commit, &trunk)?;
         }
-        if !options.allow_secrets.is_empty() {
-            self.check_version(name, &wc_commit, options.waived_version.as_ref())?;
-        }
+        // A protected-path approval also pins the version, including when
+        // a later edit removes all protected paths from the diff.
+        self.check_version(name, &wc_commit, options.waived_version.as_ref())?;
         self.enforce_secret_scan(name, &wc_commit, &project, &options.allow_secrets)?;
         let mut tx = repo.start_transaction();
         tx.set_attribute("pons.lane".into(), name.into());

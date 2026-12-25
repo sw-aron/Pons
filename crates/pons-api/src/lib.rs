@@ -2790,6 +2790,7 @@ pub async fn land_tested_with(
     waivers: &chat::approvals::Waivers,
     fix: Option<&FixOptions>,
 ) -> Result<TestedLanding, String> {
+    waivers.recheck()?;
     let sync: pons_engine::SyncOutcome = decode(
         dispatch(
             repo,
@@ -2804,11 +2805,14 @@ pub async fn land_tested_with(
             "lane {lane:?} conflicts with trunk after syncing; resolve the conflicts in the lane, then land again"
         );
         if let Some(options) = fix {
+            waivers.recheck()?;
             message.push_str(&conflict_fix_note(fix_conflicts(repo, lane, options).await));
         }
         return Err(message);
     }
+    waivers.recheck()?;
     let test = test(repo, lane).await?;
+    waivers.recheck()?;
     let land = if test.passed {
         Some(decode(
             dispatch(
@@ -2848,6 +2852,7 @@ pub async fn land_fixing(
     waivers: &chat::approvals::Waivers,
     fix: Option<&FixOptions>,
 ) -> Result<Value, String> {
+    waivers.recheck()?;
     let landed = dispatch(
         repo,
         Request::Land {
@@ -2875,6 +2880,7 @@ pub async fn land_fixing(
     if !conflicted {
         return landed;
     }
+    waivers.recheck()?;
     Err(format!(
         "{message}{}",
         conflict_fix_note(fix_conflicts(repo, lane, options).await)

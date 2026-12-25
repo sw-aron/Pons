@@ -74,6 +74,7 @@ async fn land_tested(
     waived_version: Option<pons_engine::LaneVersion>,
 ) -> Reply {
     let waivers = pons_api::chat::approvals::Waivers {
+        guard: None,
         allow_secrets: allow_secrets.unwrap_or_default(),
         version: waived_version,
         drop_frozen_edits: false,

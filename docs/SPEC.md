@@ -2265,6 +2265,15 @@ approval. Releasing a hold invalidates calls still waiting for approval.
 Local status reads remain available. This check does not cancel work
 already dispatched or grant authority to a worker.
 
+Run-initiated landing also checks the original hold generation inside
+protected-path and secret approval waits and after lane checks. Each
+answered card is claimed once under the chat lock before use. The earliest
+approval deadline applies throughout the attempt. A changed lane version,
+change ID or trunk while waiting requires a new review. The recorded
+protected-path sign-off must match the approver, lane, change, tree and
+parent. A claimed card records consumption only. It cannot prove that
+landing succeeded or authorize a retry after an interruption.
+
 A private Discord thread uses a stable creation request ID with the
 `discord:v1:` prefix and a 64-digit hex digest. The catalog exposes only
 `origin: "discord"` for display. This owner-supplied hint does not verify

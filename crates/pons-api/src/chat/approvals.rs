@@ -2105,9 +2105,69 @@ fn take_grant(key: &DoorGrant) -> bool {
     }
 }
 
+/// Captured once for a run, including while it waits for nested approvals.
+/// Never serialized into an RPC or accepted as authority.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LandingGuard {
+    root: PathBuf,
+    generation: Option<String>,
+    deadline: Option<i64>,
+}
+
+impl LandingGuard {
+    fn capture(root: &Path) -> Result<Self, String> {
+        Ok(Self {
+            root: root.to_owned(),
+            generation: super::checkpoint::dispatch_generation(root)?,
+            deadline: None,
+        })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if super::checkpoint::dispatch_generation(&self.root)? != self.generation {
+            return Err(
+                "The owner changed the hold during landing. Review the operation again.".into(),
+            );
+        }
+        if self.deadline.is_some_and(|at| now_ms() >= at) {
+            return Err("Landing approval expired. Review the operation again.".into());
+        }
+        Ok(())
+    }
+
+    /// Claim the exact answered card under the chat lock. A crash or a
+    /// downstream error never makes an already claimed card reusable.
+    fn claim(&mut self, shown: &Approval) -> Result<(), String> {
+        self.deadline = Some(self.deadline.unwrap_or(i64::MAX).min(shown.expires_at));
+        update(&self.root, |chat| {
+            self.check()?;
+            let current = chat
+                .state
+                .approvals
+                .iter_mut()
+                .find(|a| a.id == shown.id)
+                .ok_or("landing approval disappeared")?;
+            if current != shown
+                || current.status != ApprovalStatus::Allowed
+                || current.used_at.is_some()
+                || current.waiter_pid != std::process::id()
+                || current.tool != "pons_land"
+                || !matches!(current.category.as_str(), "protected_paths" | "secrets")
+            {
+                return Err("landing approval changed or already used".into());
+            }
+            current.used_at = Some(now_ms());
+            Ok(())
+        })?;
+        self.check()
+    }
+}
+
 /// Secret findings a person waives for a landing.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Waivers {
+    /// Run-local hold and approval validity checks. Absent for direct owner actions.
+    pub guard: Option<LandingGuard>,
     /// `path:line` or `path`.
     pub allow_secrets: Vec<String>,
     /// The version they were shown in; the landing is refused if the lane
@@ -2118,6 +2178,12 @@ pub struct Waivers {
     /// only by case, on a file system that ignores case). Only a person's
     /// own `--drop-frozen-edits`: never a run's.
     pub drop_frozen_edits: bool,
+}
+
+impl Waivers {
+    pub(crate) fn recheck(&self) -> Result<(), String> {
+        self.guard.as_ref().map_or(Ok(()), LandingGuard::check)
+    }
 }
 
 impl From<Vec<String>> for Waivers {
@@ -2151,6 +2217,7 @@ where
 {
     let Some(ctx) = ctx else {
         return land(Waivers {
+            guard: None,
             allow_secrets,
             version: None,
             drop_frozen_edits,
@@ -2163,8 +2230,13 @@ where
              to run `pons land {lane} --drop-frozen-edits`"
         ));
     }
+    let mut guard = LandingGuard::capture(ctx.root())?;
     let mut waivers = Waivers::default();
-    for _ in 0..4 {
+    let mut approved_change = None;
+    let mut gates = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        guard.check()?;
+        waivers.guard = Some(guard.clone());
         let error = match land(waivers.clone()).await {
             Ok(v) => return Ok(v),
             Err(e) => e,
@@ -2189,6 +2261,19 @@ where
                 "{error}\n(ponsd is older than this pons; run `pons daemon restart`, then land again)"
             ));
         };
+        let change = &review.view.lane.change_id;
+        if approved_change.as_ref().is_some_and(|id| id != change)
+            || waivers
+                .version
+                .as_ref()
+                .is_some_and(|prior| prior != &version)
+        {
+            return Err("lane changed after it was shown to the owner".into());
+        }
+        if !gates.insert(protected) {
+            return Err("landing still requires the same approval. Review the lane again.".into());
+        }
+        guard.check()?;
         let found: Vec<String> = review.secrets.iter().map(|f| f.location()).collect();
         let (category, summary, detail) = if protected {
             let files = &review.rules.protected_files;
@@ -2234,6 +2319,8 @@ where
                     "lane": lane,
                     "error": detail,
                     "allow_secrets": allow_secrets,
+                    "change_id": change,
+                    "trunk_commit_id": review.trunk_commit_id,
                     "version": version,
                 }),
                 summary,
@@ -2254,27 +2341,55 @@ where
                 }
             ));
         }
-        if protected {
-            let by = approval
-                .answered_by
-                .clone()
-                .ok_or("the approval has no approver")?;
+        guard.check()?;
+        let current: pons_engine::Review = crate::decode(
             crate::dispatch(
                 repo,
-                crate::Request::Approve {
+                crate::Request::Review {
                     lane: lane.to_owned(),
-                    actor: by,
-                    version: Some(version),
                 },
             )
-            .await?;
-        } else {
-            waivers = Waivers {
-                allow_secrets,
-                version: Some(version),
-                drop_frozen_edits: false,
-            };
+            .await?,
+        )?;
+        if &current.view.lane.change_id != change
+            || current.version().as_ref() != Some(&version)
+            || current.trunk_commit_id != review.trunk_commit_id
+            || current.rules.protected_files != review.rules.protected_files
+        {
+            return Err("lane or trunk changed after it was shown to the owner".into());
         }
+        let by = approval
+            .answered_by
+            .clone()
+            .ok_or("the approval has no approver")?;
+        guard.claim(&approval)?;
+        if protected {
+            let recorded: pons_core::scope::Approval = crate::decode(
+                crate::dispatch(
+                    repo,
+                    crate::Request::Approve {
+                        lane: lane.to_owned(),
+                        actor: by.clone(),
+                        version: Some(version.clone()),
+                    },
+                )
+                .await?,
+            )?;
+            if recorded.actor.to_string() != by
+                || recorded.lane != lane
+                || recorded.change_id != *change
+                || recorded.tree_id != version.tree_id
+                || recorded.parent_id != version.parent_id
+            {
+                return Err(
+                    "could not verify the recorded approval. Review the lane again.".into(),
+                );
+            }
+        } else {
+            waivers.allow_secrets = allow_secrets;
+        }
+        approved_change = Some(change.clone());
+        waivers.version = Some(version);
     }
     Err("landing kept needing approvals; try again".into())
 }
@@ -2291,6 +2406,51 @@ pub fn prompt_reply(allow: bool, input: &Value, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landing_claim_is_exact_expiring_and_single_use() {
+        let _lock = crate::chat::tests::general_lock();
+        let root = crate::chat::tests::temp_home().join("claim");
+        std::fs::create_dir_all(&root).unwrap();
+        crate::chat::open(&root, None).unwrap();
+        let pending = request(
+            &root,
+            &ApprovalRequest {
+                tool: "pons_land".into(),
+                category: "protected_paths".into(),
+                requester: "chat".into(),
+                waiter_pid: std::process::id(),
+                input: json!({"lane":"fixture"}),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let allowed = answer(
+            &root,
+            &ApprovalAnswer {
+                id: pending.id,
+                allow: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut guard = LandingGuard::capture(&root).unwrap();
+        let mut wrong = allowed.clone();
+        wrong.input = json!({"lane":"another"});
+        assert!(guard.claim(&wrong).is_err());
+        let mut expired = guard.clone();
+        expired.deadline = Some(now_ms() - 1);
+        assert!(expired.claim(&allowed).is_err());
+        assert!(get(&root, allowed.id).unwrap().used_at.is_none());
+        guard.claim(&allowed).unwrap();
+        assert!(get(&root, allowed.id).unwrap().used_at.is_some());
+        assert!(
+            LandingGuard::capture(&root)
+                .unwrap()
+                .claim(&allowed)
+                .is_err()
+        );
+    }
 
     fn chat() -> Requester {
         Requester::Chat {
