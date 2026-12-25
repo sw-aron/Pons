@@ -152,6 +152,7 @@ export function createMockChats(ctx: Ctx): Extras {
     if (!d) throw new Error(`no token with id or name "${id}"`);
     return d;
   };
+  const clarifications = new Map<string, { question: string; seq: number }>();
   let approvalId = 100;
 
   const add = (c: ChatState, entry: Record<string, unknown>) => {
@@ -459,6 +460,24 @@ export function createMockChats(ctx: Ctx): Extras {
     },
     async decisionAnswer(repo, id, choice) {
       const d = openDecision(repo, id);
+      if (choice.expected_rev !== undefined && choice.expected_rev !== (d.rev ?? 0)) throw new Error("Decision changed. Review it again.");
+      if ("clarify" in choice) {
+        const question = choice.clarify.trim();
+        if (!question || !choice.request_id.trim()) throw new Error("Missing question or request ID");
+        const key = JSON.stringify([repo, d.id, d.created_at, choice.request_id]);
+        const previous = clarifications.get(key);
+        if (previous && previous.question !== question) throw new Error("Request ID already used");
+        const c = chat(repo);
+        const seq = previous?.seq ?? add(c, { kind: "notice", text: `Decision ${id} · You asked: ${question}` }).seq;
+        if (!previous) {
+          const lines = [d.question, ...d.options.map((o, i) => `${i + 1}. ${o.label}${o.description ? " — " + o.description : ""}`)];
+          if (d.recommended) lines.push(`Recommended: ${d.recommended}${d.reason ? " — " + d.reason : ""}`);
+          lines.push("This decision is still open.");
+          add(c, { kind: "notice", text: `Decision ${id} · Explanation: ${lines.join("\n")}` });
+          clarifications.set(key, { question, seq });
+        }
+        return { id: seq, queued: false, status: status(repo), decision: { ...d } };
+      }
       d.state = "answered";
       d.answer = "option" in choice ? choice.option : choice.text;
       d.closed_at = Date.now();

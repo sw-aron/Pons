@@ -2755,6 +2755,47 @@ fn decisions_wait_for_a_person() {
         "{briefing}"
     );
 
+    // Both owner interfaces ask in the original chat without sending a
+    // choice. Losing the first response must not duplicate the notices.
+    let rev = open[0]["rev"].as_u64().unwrap().to_string();
+    let args = [
+        "chat",
+        "decision",
+        "answer",
+        "1",
+        "--clarify",
+        "ELI5",
+        "--request-id",
+        "ask-cli",
+        "--expected-rev",
+        &rev,
+    ];
+    let question = env.json(&args);
+    assert_eq!(question["decision"], open[0]);
+    assert_eq!(env.json(&args)["id"], question["id"]);
+    let (mut child, mut mcp) = start_mcp(&env, &[]);
+    let (err, text) = mcp.call_tool(
+        "pons_decision_answer",
+        json!({
+            "id":1,"clarify":"What if I pick option two?","request_id":"ask-mcp",
+            "actor":"human:owner","expected_rev":open[0]["rev"]
+        }),
+    );
+    assert!(!err, "{text}");
+    child.kill().unwrap();
+    assert_eq!(env.json(&["chat", "decisions"]), open);
+    assert_eq!(env.json(&["chat", "status"])["turns"], 0);
+    assert_eq!(
+        env.entries()
+            .iter()
+            .filter(|e| e["kind"] == "notice"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("Decision 1 · ")))
+            .count(),
+        4
+    );
+
     // A person's answer runs as their message, once.
     let sent = env.json(&["chat", "decision", "answer", "1", "2"]);
     assert_eq!(sent["decision"]["answer"], "No");

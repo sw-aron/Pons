@@ -62,7 +62,7 @@ type Item =
   | { key: string; kind: "user"; text: string; from: string; ts: number; attachments: ChatAttachment[] }
   | Step
   | { key: string; kind: "progress"; steps: Step[]; title: string }
-  | { key: string; kind: "line"; text: string; strong?: boolean }
+  | { key: string; kind: "line"; text: string; strong?: boolean; decision?: number }
   | { key: string; kind: "event"; text: string; source: string }
   | { key: string; kind: "approval"; approval: ChatApproval }
   | { key: string; kind: "shell"; shell: ShellItem }
@@ -174,9 +174,11 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[], agent =
       case "event":
         out.push({ key, kind: "event", text: e.text, source: e.source });
         break;
-      case "notice":
-        out.push({ key, kind: "line", text: e.text });
+      case "notice": {
+        const followUp = /^Decision (\d+) · (?:You asked|Explanation): /.exec(e.text);
+        out.push({ key, kind: "line", text: e.text, decision: followUp ? Number(followUp[1]) : undefined });
         break;
+      }
       case "turn_end": {
         if ((e.turn === undefined || !spoken.has(e.turn)) && e.result?.trim()) out.push({ key: key + "-result", kind: "assistant", text: e.result });
         if (agent && !e.stopped && !e.error && e.exit_code === 0) foldAgentSteps(out);
@@ -563,6 +565,7 @@ export interface ChatViewProps {
   header?: ReactNode;
   /** Above the composer, whatever the scroll position (decisions, L116). */
   aboveComposer?: ReactNode;
+  onDecision?(id: number): void;
   placeholder?: string;
   empty?: string;
   /** Prefilled message (e.g. "Work on issue #12"). */
@@ -1021,6 +1024,14 @@ export function ChatView(p: ChatViewProps) {
       case "event":
         return <EventRow text={item.text} source={item.source} />;
       case "line":
+        if (item.decision !== undefined) {
+          const id = item.decision;
+          return <View style={{ gap: space.xs, paddingVertical: space.sm }}>
+            <Text selectable style={{ color: t.text, fontSize: 16, lineHeight: 23 }}>{item.text}</Text>
+            {p.onDecision && p.status?.decisions?.some(d => d.id === id) &&
+              <Button title={`View decision ${id}`} onPress={() => p.onDecision?.(id)} />}
+          </View>;
+        }
         return <Text style={[s.line, { color: item.strong ? t.text : t.text3, fontWeight: item.strong ? "600" : "400" }]}>{item.text}</Text>;
       case "shell":
         return (

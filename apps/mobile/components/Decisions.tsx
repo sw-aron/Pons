@@ -3,16 +3,19 @@
 // sends it to the chat as your message, after a few seconds to take it back;
 // taps just after the panel changed are ignored (L138). The questions are the
 // agent's: always plain text.
-import type { Decision } from "@pons/client";
+import type { Decision, DecisionChoice } from "@pons/client";
 import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AppState, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { AppState, Pressable, ScrollView, type ScrollViewInstance, StyleSheet, Text, TextInput, View } from "react-native";
 import { CLOSED_PANEL, decisionKey, newestDecision, panelRead, stillSend, tapAllowed, UNDO_MS } from "../lib/decisionRules";
+import { clarify, decisionDraft } from "../lib/decisionDraft";
+import { requestId } from "../lib/threadMemory";
+import { useClient } from "../lib/session";
 import { space, useTheme } from "../lib/theme";
 import { Button, ErrorBox } from "./ui";
 
 export interface DecisionActions {
-  answer(id: number, choice: { option: string } | { text: string }): Promise<void>;
+  answer(id: number, choice: DecisionChoice): Promise<void>;
   dismiss(id: number): Promise<void>;
 }
 
@@ -87,19 +90,23 @@ function useOutbox(keys: string[]) {
   return { items, send, undo };
 }
 
-export function Decisions({ decisions, answer, dismiss }: { decisions: Decision[] } & DecisionActions) {
+export function Decisions({ repo, decisions, answer, dismiss, focusRequest, inline = false }: {
+  repo: string;
+  decisions: Decision[];
+  focusRequest?: { id: number };
+  inline?: boolean;
+} & DecisionActions) {
   const t = useTheme();
   const [saved, setPanel] = useState(CLOSED_PANEL);
   // Set while rendering, so a new one never shows up in an open panel.
   const panel = panelRead(saved, decisions);
   if (panel !== saved) setPanel(panel);
-  const outbox = useOutbox(panel.keys);
-  // Here, so what's typed survives the panel closing.
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const keyOf = (d: Decision) => `${decisionKey(d)}:${d.rev ?? 0}`;
+  const outbox = useOutbox(decisions.map(keyOf));
 
   // When the panel last appeared or moved its options.
   const changedAt = useRef(0);
-  const layout = [panel.open, ...panel.keys, ...Object.entries(outbox.items).map(([k, o]) => `${k} ${o.phase}`)].join();
+  const layout = [panel.open, focusRequest?.id, ...decisions.map(keyOf), ...Object.entries(outbox.items).map(([k, o]) => `${k} ${o.phase}`)].join();
   useLayoutEffect(() => { changedAt.current = Date.now(); }, [layout]);
   // Coming back to the app shifts the layout too.
   useEffect(() => {
@@ -107,30 +114,45 @@ export function Decisions({ decisions, answer, dismiss }: { decisions: Decision[
     return () => sub.remove();
   }, []);
 
+  const scroll = useRef<ScrollViewInstance>(null);
+  useLayoutEffect(() => {
+    if (!focusRequest) return;
+    setPanel(current => ({ ...current, open: true }));
+    scroll.current?.scrollTo({ y: 0, animated: false });
+  }, [focusRequest]);
   const latest = newestDecision(decisions);
   if (!latest) return null;
+  const ordered = focusRequest
+    ? [...decisions].sort((a, b) => Number(b.id === focusRequest.id) - Number(a.id === focusRequest.id))
+    : decisions;
+  const cards = ordered.map((d) => {
+    const key = keyOf(d);
+    const tap = (said: string | null, run: () => Promise<void>) => {
+      if (tapAllowed(changedAt.current, Date.now())) outbox.send(key, said, run);
+    };
+    return (
+      <DecisionItem key={key} decision={d} outgoing={outbox.items[key]} undo={() => outbox.undo(key)}
+        repo={repo}
+        onAsk={async choice => {
+          await answer(d.id, choice);
+          if (!inline) setPanel(current => ({ ...current, open: false }));
+        }}
+        onOption={(label) => tap(label, () => answer(d.id, { option: label, expected_rev: d.rev ?? 0 }))}
+        onText={(text) => tap(text, () => answer(d.id, { text, expected_rev: d.rev ?? 0 }))}
+        onDismiss={() => tap(null, () => dismiss(d.id))} />
+    );
+  });
+  if (inline) return <>{cards}</>;
   return (
     <>
       {panel.open && (
-        <ScrollView style={s.panel} keyboardShouldPersistTaps="handled">
-          {decisions.map((d) => {
-            const key = decisionKey(d);
-            const tap = (said: string | null, run: () => Promise<void>) => {
-              if (tapAllowed(changedAt.current, Date.now())) outbox.send(key, said, run);
-            };
-            return (
-              <DecisionItem key={key} decision={d} outgoing={outbox.items[key]} undo={() => outbox.undo(key)}
-                other={drafts[key] ?? ""} setOther={(text) => setDrafts((all) => ({ ...all, [key]: text }))}
-                onOption={(label) => tap(label, () => answer(d.id, { option: label }))}
-                onText={(text) => tap(text, () => answer(d.id, { text }))}
-                onDismiss={() => tap(null, () => dismiss(d.id))} />
-            );
-          })}
+        <ScrollView ref={scroll} style={s.panel} keyboardShouldPersistTaps="handled">
+          {cards}
         </ScrollView>
       )}
       {/* With the panel closed (a new one closes it), Undo stays in reach. */}
       {!panel.open && decisions.map((d) => {
-        const key = decisionKey(d);
+        const key = keyOf(d);
         const outgoing = outbox.items[key];
         return outgoing ? <OutgoingRow key={key} question={d.question} outgoing={outgoing} undo={() => outbox.undo(key)} /> : null;
       })}
@@ -161,47 +183,70 @@ function OutgoingRow({ question, outgoing: o, undo }: { question?: string; outgo
   );
 }
 
-function DecisionItem({ decision: d, outgoing, undo, other, setOther, onOption, onText, onDismiss }: {
+function DecisionItem({ repo, decision: d, outgoing, undo, onAsk, onOption, onText, onDismiss }: {
   decision: Decision;
   outgoing?: Outgoing;
   undo: () => void;
-  other: string;
-  setOther: (text: string) => void;
+  repo: string;
+  onAsk: (choice: DecisionChoice) => Promise<void>;
   onOption: (label: string) => void;
   onText: (text: string) => void;
   onDismiss: () => void;
 }) {
   const t = useTheme();
   const held = outgoing?.phase === "waiting" || outgoing?.phase === "sending";
-  // The recommended one first.
-  const options = [...d.options].sort((a, b) => Number(b.label === d.recommended) - Number(a.label === d.recommended));
+  const draft = decisionDraft(useClient(), repo, d);
+  const [other, setOther] = useState(draft.text);
+  const [asking, setAsking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useFocusEffect(useCallback(() => { setOther(draft.text); }, [draft]));
+  const ask = async (shortcut = false) => {
+    if (draft.busy || asking || held) return;
+    setAsking(true);
+    setError(null);
+    try {
+      await clarify(draft, d.rev ?? 0, shortcut, requestId, onAsk);
+      setOther(draft.text);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAsking(false);
+    }
+  };
   return (
     <View style={[s.item, { borderBottomColor: t.border }]}>
       <Text selectable style={{ color: t.text, fontSize: 15, lineHeight: 21, fontWeight: "600" }}>{d.question}</Text>
       {!!d.context && <Text selectable style={{ color: t.text2, fontSize: 13, lineHeight: 18 }}>{d.context}</Text>}
-      {!held && options.map((o) => {
+      {!held && d.options.map((o, i) => {
         const recommended = o.label === d.recommended;
         return (
-          <Pressable key={o.label} accessibilityRole="button" onPress={() => onOption(o.label)}
+          <Pressable key={o.label} accessibilityRole="button" disabled={asking} onPress={() => { if (!draft.busy) onOption(o.label); }}
             style={({ pressed }) => [
               s.option,
               { borderColor: recommended ? t.acc : t.border, backgroundColor: recommended ? t.accSoft : "transparent", opacity: pressed ? 0.75 : 1 },
             ]}>
-            <Text style={{ color: t.text, fontSize: 15 }}>{o.label}</Text>
+            <Text style={{ color: t.text, fontSize: 15 }}>{i + 1}. {o.label}</Text>
             {recommended && <Text style={{ color: t.accText, fontSize: 12 }}>Recommended{d.reason ? `: ${d.reason}` : ""}</Text>}
             {!!o.description && <Text style={{ color: t.text2, fontSize: 12 }}>{o.description}</Text>}
           </Pressable>
         );
       })}
-      {!held && (
+      {!held && <>
         <View style={s.row}>
-          <TextInput value={other} onChangeText={setOther} placeholder="Something else…" placeholderTextColor={t.text3}
-            style={[s.other, { color: t.text, borderColor: t.border }]} />
-          {other.trim()
-            ? <Button title="Send" kind="primary" onPress={() => onText(other.trim())} />
-            : <Button title="Dismiss" kind="ghost" onPress={onDismiss} />}
+          <TextInput value={other} onChangeText={text => { draft.text = text; setOther(text); }}
+            placeholder="Ask a follow-up…" accessibilityLabel="Ask about this decision"
+            returnKeyType="send" onSubmitEditing={() => void ask()} editable={!asking}
+            placeholderTextColor={t.text3} style={[s.other, { color: t.text, borderColor: t.border }]} />
+          <Button title="Ask" kind="primary" busy={asking} disabled={!other.trim()} onPress={() => void ask()} />
         </View>
-      )}
+        <View style={[s.row, { flexWrap: "wrap" }]}>
+          <Button title="Explain simply" disabled={asking} onPress={() => void ask(true)} />
+          {other.trim()
+            ? <Button title="Use as my answer" disabled={asking} onPress={() => { if (!draft.busy) onText(other.trim()); }} />
+            : <Button title="Dismiss" disabled={asking} onPress={() => { if (!draft.busy) onDismiss(); }} />}
+        </View>
+        {error && <ErrorBox message={error} />}
+      </>}
       {outgoing && <OutgoingRow outgoing={outgoing} undo={undo} />}
     </View>
   );

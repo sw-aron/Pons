@@ -6,18 +6,18 @@
 // The page and its sidebar row also have what blocks work, approvals and
 // waiting questions (L119): WaitingList's, answered its way, never decisions.
 
-import { useCallback, useEffect, useId, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { api, errorText, type ChatStatus, type Decision } from "../api";
 import type { Go } from "../App";
 import { chatRead, decisionClosed, decisionKey, newestDecision, NO_DECISIONS, type ChatDecisionsState, type DecisionsByChat } from "../decisionRules";
-import { useGeneral } from "../generalHome";
+import { askDecision, draftKey, readQuestion, saveQuestion } from "../decisionFollowUp";
 import { DecisionIcon, FoldIcon } from "../icons";
 import { isGeneral } from "../machineRoute";
 import { Empty, ErrorBox } from "../ui";
 import { justMoved, moved, useWaiting, waitingCount } from "../waiting";
 import { decisionsCount } from "../waitingRules";
 import { TopBar } from "./LaneView";
-import { generalRoute, WaitingList } from "./WaitingList";
+import { WaitingList } from "./WaitingList";
 
 /** Told after a decision is answered or dismissed: the decision as the reply
  * gave it (with its `rev`), and the chat's status when answered. */
@@ -27,16 +27,48 @@ type OnDone = (decision: Decision, status: ChatStatus | null) => void;
 // a double click's second half must not answer it too.
 let lastDone = 0;
 
-function DecisionItem({ repo, decision: d, onDone }: { repo: string; decision: Decision; onDone: OnDone }) {
+function DecisionItem({ repo, decision: d, onDone, onAsked, focus }: {
+  repo: string; decision: Decision; onDone: OnDone; onAsked?: () => void; focus?: { id: number };
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [other, setOther] = useState("");
+  const key = draftKey(repo, d);
+  const [other, setOther] = useState(() => readQuestion(key));
+  const field = useRef<HTMLInputElement>(null);
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  useLayoutEffect(() => {
+    if (focus?.id === d.id) field.current?.focus();
+  }, [focus, d.id]);
+  const edit = (value: string) => {
+    setOther(value);
+    saveQuestion(key, value);
+  };
+  const ask = async (shortcut = false) => {
+    if (busy || (!shortcut && !other.trim())) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await askDecision(repo, d, shortcut ? "ELI5" : other, api.decisionAnswer);
+      if (!active.current) return;
+      if (!shortcut) edit("");
+      onAsked?.();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
   const act = async (f: () => Promise<{ decision: Decision; status: ChatStatus | null }>) => {
-    if (Date.now() - lastDone < 500 || justMoved()) return;
+    if (busy || Date.now() - lastDone < 500 || justMoved()) return;
     setBusy(true);
     setError(null);
     try {
       const { decision, status } = await f();
+      if (readQuestion(key) === other) saveQuestion(key, "");
       lastDone = Date.now();
       // An older host's reply may lack what's needed to key it.
       onDone({ ...d, ...decision, id: d.id, created_at: d.created_at }, status);
@@ -46,10 +78,9 @@ function DecisionItem({ repo, decision: d, onDone }: { repo: string; decision: D
     }
   };
   const answer = (choice: { option: string } | { text: string }) =>
-    void act(() => api.decisionAnswer(repo, d.id, choice));
+    void act(() => api.decisionAnswer(repo, d.id, { ...choice, expected_rev: d.rev ?? 0 }));
   const dismiss = () => void act(async () => ({ decision: await api.decisionDismiss(repo, d.id), status: null }));
-  // The recommended one first.
-  const options = [...d.options].sort((a, b) => Number(b.label === d.recommended) - Number(a.label === d.recommended));
+  // Keep the same numbering as the explanation in the owning chat.
   return (
     <div className="decision" role="group" aria-label={d.question}>
       <div className="row decision-head">
@@ -58,21 +89,29 @@ function DecisionItem({ repo, decision: d, onDone }: { repo: string; decision: D
           onClick={dismiss}>Dismiss</button>
       </div>
       {d.context && <div className="decision-context small-text muted selectable">{d.context}</div>}
-      {options.map((o) => {
+      {d.options.map((o, i) => {
         const recommended = o.label === d.recommended;
         return (
           <button key={o.label} type="button" className={`decision-option ${recommended ? "recommended" : ""}`} disabled={busy}
             title="Send this answer to the chat" onClick={() => answer({ option: o.label })}>
-            <span className="decision-label">{o.label}</span>
+            <span className="decision-label">{i + 1}. {o.label}</span>
             {o.description && <span className="muted small-text">{o.description}</span>}
             {recommended && <span className="decision-mark small-text">Recommended{d.reason ? `: ${d.reason}` : ""}</span>}
           </button>
         );
       })}
-      <form className="row" onSubmit={(e) => { e.preventDefault(); if (other.trim() && !busy) answer({ text: other.trim() }); }}>
-        <input className="chat-question-other grow" placeholder="Something else…" aria-label={`Something else: ${d.question}`}
-          value={other} disabled={busy} onChange={(e) => setOther(e.target.value)} />
-        {other.trim() && <button type="submit" className="btn small" disabled={busy}>Send</button>}
+      <form className="decision-follow-up" onSubmit={(e) => { e.preventDefault(); void ask(); }}>
+        <div className="row">
+          <input ref={field} className="chat-question-other grow" placeholder="Ask about these choices…"
+            aria-label={`Follow-up question: ${d.question}`} value={other} disabled={busy} onChange={(e) => edit(e.target.value)} />
+          <button type="submit" className="btn small" disabled={busy || !other.trim()}>Ask in chat</button>
+        </div>
+        <div className="row">
+          <button type="button" className="btn ghost small" disabled={busy} onClick={() => void ask(true)}>Explain simply</button>
+          <span className="grow" />
+          {other.trim() && <button type="button" className="btn ghost small" disabled={busy}
+            onClick={() => answer({ text: other.trim() })}>Submit as my answer</button>}
+        </div>
       </form>
       <ErrorBox error={error} />
     </div>
@@ -81,11 +120,14 @@ function DecisionItem({ repo, decision: d, onDone }: { repo: string; decision: D
 
 /** By the composer: "Decisions · N" and, while closed, the newest question.
  * It opens the chat's open ones. */
-export function ChatDecisions({ repo, decisions, onDone }: { repo: string; decisions: Decision[]; onDone: OnDone }) {
+export function ChatDecisions({ repo, decisions, onDone, focus }: {
+  repo: string; decisions: Decision[]; onDone: OnDone; focus?: { id: number };
+}) {
   const [open, setOpen] = useState(false);
   const id = useId();
   const latest = newestDecision(decisions);
   const none = !latest;
+  useLayoutEffect(() => { if (focus) setOpen(true); }, [focus]);
   useEffect(() => { if (none) setOpen(false); }, [none]);
   // The General chat's waiting approvals are above this: it moves them.
   useLayoutEffect(moved, [decisions.map((d) => d.id).join()]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -94,7 +136,7 @@ export function ChatDecisions({ repo, decisions, onDone }: { repo: string; decis
     <div className="decisions" onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>
       {open && (
         <div id={id} className="decisions-panel">
-          {decisions.map((d) => <DecisionItem key={d.id} repo={repo} decision={d} onDone={onDone} />)}
+          {decisions.map((d) => <DecisionItem key={`${decisionKey(d)}:${d.rev ?? 0}`} repo={repo} decision={d} onDone={onDone} focus={focus} onAsked={() => setOpen(false)} />)}
         </div>
       )}
       <button type="button" className="decisions-toggle small-text" aria-expanded={open} aria-controls={id}
@@ -167,8 +209,7 @@ export function DecisionsPage({ chats, byChat, onDone, go }: {
     const error = byChat[c.repo]?.error ?? waiting.failed.find((p) => p.repo === c.repo)?.error;
     return error ? [{ ...c, error }] : [];
   });
-  const general = useGeneral()?.repo;
-  const openChat = (repo: string) => go(isGeneral(repo) ? generalRoute(repo, general) : { kind: "repo", repo, tab: "chat" });
+  const openChat = (repo: string) => go(isGeneral(repo) ? { kind: "general", chat: repo } : { kind: "repo", repo, tab: "chat" });
   return (
     <>
       <TopBar title="Inbox" tip="Everything that needs your answer" />
@@ -190,7 +231,7 @@ export function DecisionsPage({ chats, byChat, onDone, go }: {
                 <button type="button" className="btn ghost small" onClick={() => openChat(c.repo)}>Open chat</button>
               </div>
               {byChat[c.repo].decisions.map((d) => (
-                <DecisionItem key={d.id} repo={c.repo} decision={d} onDone={(done) => onDone(c.repo, done)} />
+                <DecisionItem key={`${decisionKey(d)}:${d.rev ?? 0}`} repo={c.repo} decision={d} onAsked={() => openChat(c.repo)} onDone={(done) => onDone(c.repo, done)} />
               ))}
             </section>
           ))}

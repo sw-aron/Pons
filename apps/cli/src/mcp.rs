@@ -424,8 +424,14 @@ pub struct DecisionAnswerArgs {
     pub id: u64,
     /// The chosen option's label (or its number, from 1).
     pub option: Option<String>,
-    /// Or the person's own words.
+    /// Or an explicit custom answer in the person's own words.
     pub text: Option<String>,
+    /// Ask about this card without submitting a choice. Omit text and option.
+    pub clarify: Option<String>,
+    /// Stable ID for retries of this clarification. Required with clarify.
+    pub request_id: Option<String>,
+    /// Revision of the decision on the card. Required with clarify.
+    pub expected_rev: Option<u64>,
     /// Who answers: human:<name>. Required unless $PONS_ACTOR names a person; never assumed.
     pub actor: Option<String>,
     /// Path inside the repo, or "@general".
@@ -4645,8 +4651,7 @@ for one on another computer, tell its chat with pons_general_send",
     }
 
     #[tool(
-        description = "Answer a decision as a PERSON (L116): an option, or their own words. It closes, and the question and \
-answer are sent to the chat as that person's message. Only for apps acting on a human's click; refused for chats and agents."
+        description = "Owner only. Ask about an open decision with clarify, request_id and expected_rev. This records the question and explanation without submitting an answer or running work. To close the decision, explicitly send option or text instead. Refused for chats and agents."
     )]
     async fn pons_decision_answer(
         &self,
@@ -4659,6 +4664,9 @@ answer are sent to the chat as that person's message. Only for apps acting on a 
                     id: args.id,
                     option: args.option,
                     text: args.text,
+                    clarify: args.clarify,
+                    request_id: args.request_id,
+                    expected_rev: args.expected_rev,
                     // The server's own identity wins (an agent harness sets it).
                     // Nothing else is assumed (L138).
                     by: Self::env_actor().or(args.actor),

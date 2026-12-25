@@ -213,6 +213,12 @@ async function chat(m: Machine, repo: string, method: string, p: Obj): Promise<u
     case "chat_decision_answer": {
       const d = c.decisions.find((x) => x.id === p.id);
       if (!d) throw `no decision ${String(p.id)} in this chat`;
+      if (d.state !== "open" || (p.expected_rev !== undefined && p.expected_rev !== (d.rev ?? 0))) throw "Decision changed";
+      if (typeof p.clarify === "string") {
+        const id = push(m, repo, c, { kind: "notice", text: `Decision ${d.id} · You asked: ${p.clarify}` });
+        push(m, repo, c, { kind: "notice", text: `Decision ${d.id} · Explanation: ${d.question}\n${d.options.map((o, i) => `${i + 1}. ${o.label} ${o.description ?? ""}`).join("\n")}` });
+        return { id, queued: false, decision: { ...d }, status: st() };
+      }
       d.state = method === "chat_decision_answer" ? "answered" : "dismissed";
       d.closed_at = Date.now();
       if (d.state === "dismissed") return { ...d };

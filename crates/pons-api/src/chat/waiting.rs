@@ -529,6 +529,7 @@ mod tests {
             text: None,
             by: Some("human:me".into()),
             via: Some(crate::via::Via::said(crate::via::ClientKind::Desktop)),
+            ..Default::default()
         };
         // A message from the person to point a mark at.
         let sent = crate::chat::send(

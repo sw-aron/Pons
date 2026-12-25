@@ -20,6 +20,7 @@ import { describeTool, toolName, type ActionLink } from "./chatActions";
 import { UserMessage, type ReadAttachment } from "./ChatAttachments";
 import { Composer, type ComposerHandle } from "./ChatComposer";
 import { useAgentOptions } from "./ModelPicker";
+import { decisionNotice } from "../decisionFollowUp";
 import { ChatDecisions } from "./Decisions";
 import { ApprovalCard, QuestionCard, type AnswerEntry } from "./ApprovalCards";
 import { callKey, suggestions, turnActivity, type Activity } from "../chatTurns";
@@ -132,6 +133,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   };
   useEffect(() => { if (status?.decisions_rev !== undefined) decisionsRev.current = status.decisions_rev; }, [status]);
   useEffect(() => { if (keeps && status) lastSeen.set(repo, { entries, status }); }, [keeps, repo, entries, status]);
+  const [focusedDecision, focusDecision] = useState<{ id: number }>();
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [connError, setConnError] = useState<string | null>(null);
@@ -293,14 +295,14 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     <ActivityLayout key={draftKey} chat={draftKey} entries={entries} unsent={unsentHere}>
       <div className="chat">
         {header?.({ status, setError, clear: () => setEntries([]) })}
-        <Transcript repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={machine && !status ? null : empty} historyHint={historyHint}
+        <Transcript focusDecision={kind === "main" ? focusDecision : undefined} repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={machine && !status ? null : empty} historyHint={historyHint}
           away={!!away} actions={codeActions} source={source} setError={setError} unsentHere={unsentHere}
           takeBack={locked || away ? undefined : takeBack} onStop={() => void stop(false)} />
         <div className="chat-bottom">
           <div className="chat-column">
             {isGeneral(repo) && <WaitingList go={go} chat={repo} />}
             {kind === "main" && (
-              <ChatDecisions key={repo} repo={repo} decisions={status?.decisions ?? []}
+              <ChatDecisions focus={focusedDecision} key={`decisions:${repo}`} repo={repo} decisions={status?.decisions ?? []}
                 onDone={(done, next) => {
                   if (next) setStatus(next as S);
                   else setShown((s) => closeDecisionStatus(s, done));
@@ -351,6 +353,7 @@ function atEnd(el: HTMLElement) {
 }
 
 function Transcript(props: {
+  focusDecision?: (focus: { id: number }) => void;
   repo: string; go: Go; entries: ChatEntry[]; status: ChatStatus | null; loaded: boolean; empty: ReactNode; historyHint: string;
   /** The chat's computer is offline (L117). */
   away: boolean;
@@ -489,6 +492,23 @@ function Transcript(props: {
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
     if (e.kind === "message_unsent") continue;
+    if (e.kind === "notice") {
+      const notice = decisionNotice(e.text);
+      if (notice) {
+        const open = status?.decisions?.some((d) => d.id === notice.id && d.state === "open" && d.created_at <= e.ts);
+        rows.push(
+          <div key={e.seq} className="decision-explanation selectable">
+            <div className="row small-text muted">
+              <b>{notice.heading}</b>
+              {open && props.focusDecision && <button type="button" className="btn ghost small"
+                onClick={() => props.focusDecision?.({ id: notice.id })}>Open decision {notice.id}</button>}
+            </div>
+            {notice.text}
+          </div>,
+        );
+        continue;
+      }
+    }
     if (e.kind === "user" && unsent.has(e.seq)) continue;
     if (e.kind === "event" && hidden.has(e.seq)) continue;
     if (e.kind === "user" || e.kind === "event") {

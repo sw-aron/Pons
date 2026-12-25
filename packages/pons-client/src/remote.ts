@@ -224,7 +224,14 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     chatRunOutput: (repo, id, lane = null) => request<ShellOutput>(repo, "chat_run_output", defined({ id, lane })),
     chatTaskStop: (repo, id) => request<ChatTaskStopped>(repo, "chat_task_stop", { id, by: actor }),
     chatMode: (repo, mode) => request<ChatStatus>(repo, "chat_mode", { mode }),
-    decisionAnswer: (repo, id, choice) => request<DecisionSent>(repo, "chat_decision_answer", { id, ...choice, by: actor }),
+    decisionAnswer: (repo, id, choice) => {
+      // Whitelist the wire fields. Never let an older host interpret a
+      // clarification as the owner's answer, even for an untyped caller.
+      const payload = "clarify" in choice
+        ? { clarify: choice.clarify, request_id: choice.request_id }
+        : "option" in choice ? { option: choice.option } : { text: choice.text };
+      return request<DecisionSent>(repo, "chat_decision_answer", { id, ...payload, expected_rev: choice.expected_rev, by: actor });
+    },
     decisionDismiss: (repo, id) => request<Decision>(repo, "chat_decision_dismiss", { id, by: actor }),
     // Secret requests (L120): the value goes to the host once, in this request.
     chatSecretFill: (repo, fill) =>

@@ -1126,3 +1126,9 @@ dialog.activity-panel::backdrop { background: rgb(0 0 0 / 30%); }
 .activity-panel details > .selectable { white-space: pre-wrap; margin-block: 5px; }
 .activity-panel ul { margin: 0; padding-inline-start: 16px; }
 .activity-panel li + li { margin-top: 6px; }
+
+.decision-follow-up { display: grid; gap: 8px; margin-top: 5px; }
+.decision-follow-up .row { flex-wrap: wrap; }
+.decision-follow-up .chat-question-other { min-width: 0; }
+.decision-explanation { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 1rem; line-height: 1.55; }
+.decision-explanation .row { margin-bottom: 4px; }

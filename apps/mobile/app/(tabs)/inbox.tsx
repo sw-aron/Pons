@@ -2,20 +2,23 @@
 // for, lanes whose protected files need an approval, and the notifications
 // that came in while the app was open. Answering is the human path: agents
 // never answer approvals.
-import { errorText, timeAgo, type ChatApproval, type RepoEntry, type Review } from "@pons/client";
+import { errorText, timeAgo, type ChatApproval, type Decision, type RepoEntry, type Review } from "@pons/client";
 import { useFocusEffect, useRouter } from "expo-router";
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import { StyleSheet, Text, View } from "react-native";
+import { Decisions } from "../../components/Decisions";
+import { sessionKey } from "../../lib/threadMemory";
 import { ApprovalCard } from "../../components/Chat";
 import { ConnectionNote } from "../../components/HostBar";
 import { Screen } from "../../components/Screen";
 import { Button, Card, Empty, ErrorBox, Label, Row, Spinner } from "../../components/ui";
 import { confirm } from "../../lib/confirm";
 import { anyChange, usePoll } from "../../lib/hooks";
-import { canAdmin, useClient, useSession } from "../../lib/session";
+import { canAdmin, canWrite, useClient, useSession } from "../../lib/session";
 import { space, useTheme } from "../../lib/theme";
 
 interface Waiting {
+  decisions: { repo: RepoEntry; cards: Decision[] }[];
   approvals: { repo: RepoEntry; approval: ChatApproval }[];
   protectedLanes: { repo: RepoEntry; review: Review }[];
   /** Repos whose lanes couldn't be read (moved or deleted on the Mac, say). */
@@ -23,11 +26,21 @@ interface Waiting {
 }
 
 export default function Inbox() {
+  const { client, me } = useSession();
+  return <HostInbox key={JSON.stringify([sessionKey(client), me?.effective])} />;
+}
+
+function HostInbox() {
   const t = useTheme();
   const router = useRouter();
   const client = useClient();
   const { me, demo, feed, markFeedRead } = useSession();
   const admin = canAdmin(me, demo);
+  const generation = useRef(0);
+  useFocusEffect(useCallback(() => {
+    generation.current++;
+    return () => { generation.current++; };
+  }, []));
 
   useFocusEffect(
     useCallback(() => {
@@ -42,19 +55,23 @@ export default function Inbox() {
         repos.map(async (repo) => {
           // One unreadable repo mustn't hide what the others are waiting for.
           let failed: string | null = null;
-          const [approvals, lanes] = await Promise.all([
-            client.chatApprovals(repo.path).catch(() => []),
+          const [status, lanes] = await Promise.all([
+            client.chatStatus(repo.path).catch(() => null),
             client.lanes(repo.path).catch((e) => {
               failed = errorText(e);
               return [];
             }),
           ]);
+          // One status read serves both cards. Older hosts may expose only
+          // the dedicated approvals endpoint.
+          const approvals = status?.approvals ?? await client.chatApprovals(repo.path).catch(() => []);
           const reviews = await Promise.all(
             lanes.filter((l) => l.files.length > 0).map((l) => client.review(repo.path, l.name).catch(() => null)),
           );
           return {
             repo,
             failed: failed as string | null,
+            decisions: status?.decisions ?? [],
             approvals: approvals.filter((a) => a.status === "pending").map((approval) => ({ repo, approval })),
             protectedLanes: reviews
               .filter((r): r is Review => !!r && (r.protected_files?.length ?? 0) > 0 && !r.approval)
@@ -65,6 +82,7 @@ export default function Inbox() {
       // All of them: more likely the connection, so keep the last good list.
       if (per.length > 0 && per.every((p) => p.failed !== null)) throw new Error(per[0].failed ?? "");
       return {
+        decisions: per.filter(p => p.decisions.length).map(p => ({ repo: p.repo, cards: p.decisions })),
         approvals: per.flatMap((p) => p.approvals),
         protectedLanes: per.flatMap((p) => p.protectedLanes),
         unavailable: per.filter((p) => p.failed !== null).map((p) => p.repo),
@@ -86,7 +104,7 @@ export default function Inbox() {
     await reload();
   };
 
-  const count = (data?.approvals.length ?? 0) + (data?.protectedLanes.length ?? 0);
+  const count = (data?.decisions.reduce((n, row) => n + row.cards.length, 0) ?? 0) + (data?.approvals.length ?? 0) + (data?.protectedLanes.length ?? 0);
   return (
     <Screen onRefresh={reload}>
       <ConnectionNote />
@@ -96,8 +114,29 @@ export default function Inbox() {
       )}
       {loading && !data && <Spinner />}
       <Label>Waiting for you{count ? ` · ${count}` : ""}</Label>
-      {data && count === 0 && <Empty>Nothing to approve.</Empty>}
+      {data && count === 0 && <Empty>Nothing waiting for you.</Empty>}
       <View style={{ gap: space.md }}>
+        {data?.decisions.map(({ repo, cards }) => (
+          <View key={repo.path} style={[s.card, { backgroundColor: t.raised, borderColor: t.border }]}>
+            <View style={s.row}>
+              <Text style={{ flex: 1, color: t.text2 }}>{repo.name}</Text>
+              <Button title="Open chat" onPress={() => router.push({ pathname: "/chat", params: { repo: repo.path } })} />
+            </View>
+            {canWrite(me, demo) ? <Decisions inline repo={repo.path} decisions={cards}
+              answer={async (id, choice) => {
+                const active = generation.current;
+                await client.decisionAnswer(repo.path, id, choice);
+                if (active !== generation.current) return;
+                if ("clarify" in choice) router.push({ pathname: "/chat", params: { repo: repo.path } });
+                else await reload();
+              }}
+              dismiss={async id => {
+                await client.decisionDismiss(repo.path, id);
+                await reload();
+              }} />
+              : cards.map(d => <Text key={d.id} style={{ color: t.text }}>{d.question}</Text>)}
+          </View>
+        ))}
         {data?.approvals.map(({ repo, approval }) => (
           <ApprovalCard
             key={`${repo.path}-${approval.id}`}

@@ -1729,17 +1729,25 @@ enum ChatTaskCommand {
 
 #[derive(Subcommand)]
 enum DecisionCommand {
-    /// Answer it: the answer goes to the chat as your message. Only you can:
-    /// refused inside the chat and agents.
+    /// Answer a decision or ask for clarification without closing it. Owner only.
     Answer {
         /// The decision's id (`pons chat decisions`).
         id: u64,
         /// The option: its number or label.
-        #[arg(required_unless_present = "message", conflicts_with = "message")]
+        #[arg(required_unless_present_any = ["message", "clarify"], conflicts_with_all = ["message", "clarify"])]
         option: Option<String>,
-        /// Something else, in your own words.
-        #[arg(long, short)]
+        /// An explicit custom answer in your own words.
+        #[arg(long, short, conflicts_with = "clarify")]
         message: Option<String>,
+        /// Ask about the decision. No answer or work is submitted.
+        #[arg(long, requires_all = ["request_id", "expected_rev"])]
+        clarify: Option<String>,
+        /// Unique ID to reuse when retrying this clarification.
+        #[arg(long, requires = "clarify")]
+        request_id: Option<String>,
+        /// Decision revision seen on the card. Reject an outdated response.
+        #[arg(long)]
+        expected_rev: Option<u64>,
     },
     /// Close it without answering; nothing is sent. Only you can.
     Dismiss { id: u64 },
@@ -9079,7 +9087,11 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
             id,
             option,
             message,
+            clarify,
+            request_id,
+            expected_rev,
         } => {
+            let asking = clarify.is_some();
             let sent: DecisionSent = call(
                 cwd,
                 Request::ChatDecisionAnswer {
@@ -9087,6 +9099,9 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
                         id,
                         option,
                         text: message,
+                        clarify,
+                        request_id,
+                        expected_rev,
                         by: person(),
                         via: cli(),
                     },
@@ -9094,6 +9109,9 @@ async fn decision(command: DecisionCommand, cwd: &Path, out: &Output) -> Result<
             )
             .await?;
             out.print(&sent, || {
+                if asking {
+                    return format!("Decision {id} is still open. See the question and explanation starting at entry {}.", sent.sent.id);
+                }
                 format!(
                     "Answered decision {id}: {} (sent as message {})",
                     sent.decision.answer.as_deref().unwrap_or_default(),

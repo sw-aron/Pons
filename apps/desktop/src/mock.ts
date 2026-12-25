@@ -1635,6 +1635,7 @@ function secretOf(repo: string, id: unknown): SecretRequest {
   if (!r) throw `no secret request #${String(id)} in this chat`;
   return r;
 }
+const previewQuestions = new Map<number, string>();
 const chatMock = {
   entries: [] as MockChatEntry[],
   /** The live process's background tasks (#163). */
@@ -1891,11 +1892,11 @@ function previewThread(op: Record<string, unknown>) {
 }
 
 async function mockChat(method: string, p: Record<string, unknown>, repo: string): Promise<unknown> {
+  const history = () => chatMock.entries.filter((e) => !previewQuestions.has(e.seq) || previewQuestions.get(e.seq) === repo);
   switch (method) {
     case "chat_threads": return previewThread(p.operation as Record<string, unknown>);
     case "chat_decisions":
       return (decisionMock[repo] ?? []).filter((d) => p.all || d.state === "open").map((d) => ({ ...d }));
-    case "chat_decision_answer":
     case "chat_secret_fill": {
       const r = secretOf(repo, p.id);
       if (r.status !== "open") throw `secret request #${r.id} is already ${r.status}`;
@@ -1920,10 +1921,19 @@ async function mockChat(method: string, p: Record<string, unknown>, repo: string
       if (r.status === "saved") Object.assign(r, { status: "gone", gone_reason: "deleted", gone_at: Date.now(), closed_by: "human:you" });
       return { request: { ...r } };
     }
+    case "chat_decision_answer":
     case "chat_decision_dismiss": {
       const d = decisionMock[repo]?.find((x) => x.id === p.id);
       if (!d) throw `no decision ${String(p.id)} in this chat`;
       if (d.state !== "open") throw d.answer ? `decision ${d.id} is already answered: ${d.answer}` : `decision ${d.id} is already ${d.state}`;
+      if (p.expected_rev !== undefined && p.expected_rev !== (d.rev ?? 0)) throw "Decision changed";
+      if (typeof p.clarify === "string") {
+        const id = chatPush({ kind: "notice", text: `Decision ${d.id} · You asked: ${p.clarify}` });
+        const next = chatPush({ kind: "notice", text: `Decision ${d.id} · Explanation: ${d.question}\n${d.options.map((o, i) => `${i + 1}. ${o.label} ${o.description ?? ""}`).join("\n")}` });
+        previewQuestions.set(id, repo);
+        previewQuestions.set(next, repo);
+        return { id, queued: false, decision: { ...d }, status: chatStatusMock(repo) };
+      }
       d.closed_at = Date.now();
       if (method === "chat_decision_dismiss") {
         d.state = "dismissed";
@@ -1940,12 +1950,12 @@ async function mockChat(method: string, p: Record<string, unknown>, repo: string
       return chatStatusMock(repo);
     case "chat_open": {
       const limit = typeof p.limit === "number" ? p.limit : 200;
-      return { created: false, entries: chatMock.entries.slice(-limit), status: chatStatusMock(repo) };
+      return { created: false, entries: history().slice(-limit), status: chatStatusMock(repo) };
     }
     case "chat_log": {
       const since = typeof p.since === "number" ? p.since : null;
       const pick = () => {
-        let es = since === null ? chatMock.entries : chatMock.entries.filter((e) => e.seq > since);
+        let es = since === null ? history() : history().filter((e) => e.seq > since);
         const limit = typeof p.limit === "number" ? p.limit : since === null ? 200 : Infinity;
         if (es.length > limit) es = es.slice(es.length - limit);
         return es;

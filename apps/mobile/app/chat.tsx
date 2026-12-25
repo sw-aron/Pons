@@ -19,7 +19,7 @@ import { Running } from "../components/Running";
 import { active as exitActive, ask as askExit, ExitRow } from "../components/Exit";
 import { headerAction } from "../components/ui";
 import { choose, confirm } from "../lib/confirm";
-import { threadMemory } from "../lib/threadMemory";
+import { sessionKey, threadMemory } from "../lib/threadMemory";
 import { useFollowChat } from "../lib/chat";
 import { usePoll } from "../lib/hooks";
 import { canAdmin, canWrite, useClient, useSession } from "../lib/session";
@@ -27,6 +27,7 @@ import { space, useTheme } from "../lib/theme";
 
 export default function MainChat() {
   const t = useTheme();
+  const [focusRequest, setFocusRequest] = useState<{ id: number }>();
   const [details, setDetails] = useState(false);
   const router = useRouter();
   const client = useClient();
@@ -250,6 +251,7 @@ export default function MainChat() {
           await chat.refresh();
         }}
         secrets={canAdmin(me, demo) ? secretActions(client, repo, chat.refresh) : undefined}
+        onDecision={canWrite(me, demo) ? id => setFocusRequest({ id }) : undefined}
         aboveComposer={
           <>
             {/* What it runs now, each with Stop (#247): stopping one is the owner's, like `!`. */}
@@ -264,6 +266,9 @@ export default function MainChat() {
             />
             {canWrite(me, demo) && (
               <Decisions
+                key={JSON.stringify([sessionKey(client), repo])}
+                repo={repo}
+                focusRequest={focusRequest}
                 decisions={st?.decisions ?? []}
                 answer={async (id, choice) => {
                   chat.setStatus((await client.decisionAnswer(repo, id, choice)).status);

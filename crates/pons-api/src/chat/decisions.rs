@@ -206,6 +206,15 @@ pub struct DecisionAnswer {
     /// Something else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Ask about the current card without answering it or starting work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarify: Option<String>,
+    /// Stable across retries of one clarification, scoped to the owning chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Revision of this decision, not the whole list. Required for clarification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rev: Option<u64>,
     /// Who answers, `human:<name>`: required, never assumed. Agents can't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
@@ -215,7 +224,8 @@ pub struct DecisionAnswer {
     pub via: Option<Via>,
 }
 
-/// The answered decision and the message that was sent.
+/// An answer and its queued message, or the unchanged card and the first
+/// clarification notice's sequence number (never queued).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionSent {
     pub decision: Decision,
@@ -493,14 +503,109 @@ pub fn withdraw(
     Ok(done)
 }
 
-/// Answer a decision as a person: it closes, and the question and the choice
-/// go to the chat as that person's message (queued like any other). A caller
-/// must then start the chat's runner.
+/// Quote only the current card, in its original option order. A missing
+/// consequence is unknown. Never let the wording imply anything ran.
+fn explanation(d: &Decision, question: &str) -> String {
+    let mut text = format!("Decision {} · Explanation: {}", d.id, d.ask.question);
+    if let Some(context) = &d.ask.context {
+        text.push_str(&format!("\n{context}"));
+    }
+    for (n, option) in d.ask.options.iter().enumerate() {
+        let consequence = option
+            .description
+            .as_deref()
+            .unwrap_or("No further consequence is recorded.");
+        text.push_str(&format!("\n{}. {} — {consequence}", n + 1, option.label));
+    }
+    if let Some(label) = &d.ask.recommended {
+        let why = d.ask.reason.as_deref().unwrap_or("No reason is recorded.");
+        text.push_str(&format!("\nRecommended: {label} — {why}"));
+    }
+    let lower = question.to_lowercase();
+    if ["undo", "revers", "roll back"]
+        .iter()
+        .any(|word| lower.contains(word))
+    {
+        text.push_str("\nAsking here changes nothing. Check the option details before assuming a later choice can be undone.");
+    }
+    text.push_str("\nThis decision is still open.");
+    text
+}
+
+/// Notices are deliberately neither user messages nor model output. They
+/// cannot authorize a mark, enter provider history or wake an idle worker.
+/// The receipt and both notices commit with the same chat state update.
+fn clarify(
+    chat: &mut Chat,
+    d: &Decision,
+    request: &DecisionAnswer,
+    question: &str,
+) -> Result<u64, String> {
+    use sha2::{Digest, Sha256};
+    let hash = |s: &str| {
+        Sha256::digest(s.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    if request.text.is_some() || request.option.is_some() {
+        return Err("ask a question separately from choosing an answer".into());
+    }
+    let key = request
+        .request_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+        .ok_or("a clarification needs a stable request ID")?;
+    if request.expected_rev.is_none() {
+        return Err("a clarification needs the decision revision".into());
+    }
+    let question = one_line("the clarification", question, CONTEXT_MAX)?;
+    if question.is_empty() {
+        return Err("ask a nonempty question".into());
+    }
+    let key = format!("clarify:{}", hash(key));
+    let digest = hash(&format!("{}:{}:{question}", d.id, d.rev));
+    if let Some((original, seq)) = chat.state.thread_receipts.get(&key) {
+        if *original != digest {
+            return Err(
+                "clarification request ID already used for a different question or decision".into(),
+            );
+        }
+        return Ok(*seq);
+    }
+    let seq = chat.push(
+        None,
+        None,
+        ChatEntryKind::Notice {
+            text: format!("Decision {} · You asked: {question}", d.id),
+        },
+    );
+    chat.push(
+        None,
+        None,
+        ChatEntryKind::Notice {
+            text: explanation(d, &question),
+        },
+    );
+    chat.state.thread_receipts.insert(key, (digest, seq));
+    Ok(seq)
+}
+
+/// Answer a decision as a person, or ask for clarification without closing it.
+/// Only an explicit answer needs the chat runner.
 pub fn answer(root: &Path, answer: &DecisionAnswer) -> Result<DecisionSent, String> {
     let (by, via) = person(answer.by.as_deref(), answer.via.as_ref(), "answer")?;
     let text = answer.text.as_deref().map(str::trim).unwrap_or_default();
     let ((decision, id, queued), _) = update(root, |chat| {
         let d = open_mut(&mut chat.state, answer.id)?;
+        if answer.expected_rev.is_some_and(|rev| rev != d.rev) {
+            return Err("decision changed, refresh the card before responding".into());
+        }
+        if let Some(question) = &answer.clarify {
+            let d = d.clone();
+            let seq = clarify(chat, &d, answer, question)?;
+            return Ok((d, seq, false));
+        }
         let choice = match (answer.option.as_deref().map(str::trim), text) {
             (Some(o), "") => pick(d, o)?,
             (None, t) if !t.is_empty() => t.to_owned(),
@@ -1354,6 +1459,129 @@ mod tests {
         assert_eq!(d[0].state, DecisionState::Withdrawn);
         assert!(list(&root, false).is_empty());
         assert_eq!(list(&root, true).len(), 2);
+    }
+
+    #[test]
+    fn clarification_stays_in_the_owning_chat_and_never_supplies_an_answer() {
+        let a = root("clarification-a");
+        let b = root("clarification-b");
+        let mut card = ask("Keep the logs?");
+        card.options[1].description = Some("Delete them after seven days".into());
+        card.reason = Some("Support can investigate failures".into());
+        let first = add(&a, &[card], None).unwrap().remove(0);
+        let other = add(&b, &[ask("Change the font?")], None).unwrap().remove(0);
+        assert_eq!(first.id, other.id);
+        let mut question = DecisionAnswer {
+            id: first.id,
+            clarify: Some("ELI5".into()),
+            request_id: Some("retry-id".into()),
+            expected_rev: Some(first.rev),
+            by: Some("human:owner".into()),
+            via: app(),
+            ..Default::default()
+        };
+        let request = crate::Request::ChatDecisionAnswer {
+            answer: question.clone(),
+        };
+        let result = crate::execute_chat(&a, request, &|_| {
+            panic!("a clarification must not start a provider")
+        })
+        .unwrap();
+        let sent: DecisionSent = serde_json::from_value(result).unwrap();
+        assert_eq!(sent.decision, first);
+        assert!(!sent.sent.queued);
+        let duplicate = answer(&a, &question).unwrap();
+        assert_eq!(sent.sent.id, duplicate.sent.id);
+        let entries = read_entries(&chat_dir(&a));
+        assert_eq!(entries.len(), 2);
+        assert!(
+            matches!(&entries[0].entry, ChatEntryKind::Notice {text} if text=="Decision 1 · You asked: ELI5")
+        );
+        assert!(matches!(&entries[1].entry, ChatEntryKind::Notice {text}
+           if text.contains("Keep the logs?") && text.contains("2. No — Delete them after seven days")
+              && text.contains("Recommended: Yes — Support can investigate failures")));
+        for message in [None, Some(entries[0].seq), Some(entries[1].seq)] {
+            assert!(mark(&a, 1, "Yes", message, Some("agent:main-chat"), None).is_err());
+        }
+        assert!(read_entries(&chat_dir(&b)).is_empty());
+        assert_eq!(list(&b, false), vec![other]);
+        question.clarify = Some("Can I undo that?".into());
+        assert!(
+            answer(&a, &question).is_err(),
+            "reused request ID with different data"
+        );
+        question.request_id = Some("another-question".into());
+        answer(&a, &question).unwrap();
+        assert_eq!(list(&a, false), vec![first.clone()]);
+        assert!(status(&a).queue.is_empty());
+        assert!(said(&a).is_empty());
+        let explicit = DecisionAnswer {
+            expected_rev: Some(first.rev),
+            ..pick_by(1, "2", "human:owner")
+        };
+        assert_eq!(
+            answer(&a, &explicit).unwrap().decision.answer.as_deref(),
+            Some("No")
+        );
+        assert!(answer(&a, &explicit).is_err());
+        assert!(answer(&a, &question).is_err());
+        assert_eq!(said(&a).len(), 1);
+        assert_eq!(status(&a).queue.len(), 1);
+    }
+
+    #[test]
+    fn refuse_mixed_stale_or_unauthorized_decision_questions() {
+        let root = root("clarification-validation");
+        let card = add(&root, &[ask("Deploy?")], None).unwrap().remove(0);
+        let question = DecisionAnswer {
+            id: card.id,
+            request_id: Some("key".into()),
+            expected_rev: Some(card.rev),
+            clarify: Some("Why?".into()),
+            by: Some("human:me".into()),
+            via: app(),
+            ..Default::default()
+        };
+        for bad in [
+            DecisionAnswer {
+                option: Some("Yes".into()),
+                ..question.clone()
+            },
+            DecisionAnswer {
+                text: Some("No".into()),
+                ..question.clone()
+            },
+            DecisionAnswer {
+                by: Some("agent:worker".into()),
+                ..question.clone()
+            },
+            DecisionAnswer {
+                expected_rev: None,
+                ..question.clone()
+            },
+            DecisionAnswer {
+                request_id: None,
+                ..question.clone()
+            },
+            DecisionAnswer {
+                clarify: Some(" ".into()),
+                ..question.clone()
+            },
+            DecisionAnswer {
+                expected_rev: Some(card.rev - 1),
+                ..question.clone()
+            },
+            DecisionAnswer {
+                expected_rev: Some(card.rev - 1),
+                ..pick_by(1, "Yes", "human:owner")
+            },
+        ] {
+            assert!(answer(&root, &bad).is_err());
+        }
+        assert_eq!(list(&root, false), vec![card]);
+        withdraw(&root, &[1], None, None, None).unwrap();
+        assert!(answer(&root, &question).is_err());
+        assert!(read_entries(&chat_dir(&root)).is_empty());
     }
 
     #[test]

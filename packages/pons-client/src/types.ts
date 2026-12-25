@@ -771,7 +771,13 @@ export interface ChatSent {
   queued: boolean;
   status: ChatStatus;
 }
-/** `decisionAnswer` (L116): the closed decision and the message that was sent. */
+/** A clarification carries no answer fields, even for hosts that predate it. */
+export type DecisionChoice =
+  | { option: string; expected_rev?: number }
+  | { text: string; expected_rev?: number }
+  | { clarify: string; request_id: string; expected_rev: number };
+
+/** A closed decision and sent message, or an open card and first clarification notice. */
 export interface DecisionSent extends ChatSent {
   decision: Decision;
 }

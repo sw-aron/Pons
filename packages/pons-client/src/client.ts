@@ -50,6 +50,7 @@ import type {
   WhoAmI,
   Decision,
   DecisionSent,
+  DecisionChoice,
   SecretAnswered,
   SecretFillInput,
   GeneralWatch,
@@ -162,8 +163,8 @@ export interface PonsClient {
   chatTaskStop(repo: string, id: string): Promise<ChatTaskStopped>;
   /** The owner's choice of approval mode (#144); "default" follows the agent settings. Needs owner. */
   chatMode(repo: string, mode: ApprovalMode | "default"): Promise<ChatStatus>;
-  /** Answer a decision (L116) with an option or in your own words: sent to the chat as your message. */
-  decisionAnswer(repo: string, id: number, choice: { option: string } | { text: string }): Promise<DecisionSent>;
+  /** Ask about the open card, or explicitly answer with an option or custom text. */
+  decisionAnswer(repo: string, id: number, choice: DecisionChoice): Promise<DecisionSent>;
   /** Close a decision unanswered; nothing is sent. */
   decisionDismiss(repo: string, id: number): Promise<Decision>;
   /**

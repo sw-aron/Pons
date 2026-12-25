@@ -1,3 +1,4 @@
+import type { DecisionResponse } from "./decisionFollowUp";
 import type { Conversation, ThreadAction } from "./threadRules";
 import type { Progress } from "./progressRules";
 // Typed access to the Pons backend. Every call goes through pons-api, the
@@ -2289,8 +2290,8 @@ export const api = {
     request<GeneralWatch[]>(repo, "general_unwatch", opts),
   /** A chat's decisions (L116): the open ones, with `all` the latest closed ones too. */
   decisions: (repo: string, all = false) => request<Decision[]>(repo, "chat_decisions", all ? { all: true } : {}),
-  /** The person's answer, sent to the chat as their message (only on their click). */
-  decisionAnswer: (repo: string, id: number, choice: { option: string } | { text: string }) =>
+  /** Explicit choices close the decision. Clarifications leave it open. */
+  decisionAnswer: (repo: string, id: number, choice: DecisionResponse) =>
     request<ChatSent & { decision: Decision }>(repo, "chat_decision_answer", { id, ...choice }),
   /** Only on the person's click; nothing is sent. */
   decisionDismiss: (repo: string, id: number) => request<Decision>(repo, "chat_decision_dismiss", { id }),

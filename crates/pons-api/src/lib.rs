@@ -769,8 +769,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_general: bool,
     },
-    /// Answer a decision as a person: it closes and the answer is sent to the
-    /// chat as that person's message, at once. Needs `by` (a person) and a
+    /// An explicit answer closes the decision and sends a message. A clarification
+    /// adds two notices and leaves the card open. Needs `by` (a person) and a
     /// person's client in `via`; refused for agent actors and inside runs.
     ChatDecisionAnswer {
         #[serde(flatten)]
@@ -1384,7 +1384,9 @@ pub fn execute_chat(
         }
         Request::ChatDecisionAnswer { answer } => {
             let sent = chat::decisions::answer(root, &answer)?;
-            ensure_runner(root)?;
+            if answer.clarify.is_none() {
+                ensure_runner(root)?;
+            }
             json(&sent)
         }
         Request::ChatDecisionDismiss { id, by, via } => json(&chat::decisions::dismiss(

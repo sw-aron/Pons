@@ -2169,6 +2169,17 @@ checks, on every system, that `pons ask`, a saved queue entry and a fixer
 (with Codex in its own sandbox) don't start while the settings can't be read,
 and do once they can.
 
+## Decision follow-ups (#310)
+
+Ask and Enter on a decision send a clarification to the originating project
+and host. Explain simply leaves the local draft intact. Each clarification
+requires the open card's revision and a stable retry ID. The service records
+a pair of notices using the card's original choices and explanation. This
+does not enqueue a turn, change the decision or supply evidence of consent.
+A repeated request returns the first receipt. Mixing answer and clarification
+fields is invalid. Selecting an option or submitting a custom answer is a
+separate action. Phone drafts and retry IDs stay in memory.
+
 ## Conversation storage (#312)
 
 The local owner can use `pons_chat_threads` or `pons chat threads` with
