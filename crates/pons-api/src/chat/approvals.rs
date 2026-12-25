@@ -420,6 +420,14 @@ fn close(
 /// Answer a pending approval as a person. Refused for agent actors (no run
 /// approves its own request), and for approvals already settled.
 pub fn answer(root: &Path, answer: &ApprovalAnswer) -> Result<Approval, String> {
+    answer_exact(root, answer, None)
+}
+
+pub(super) fn answer_exact(
+    root: &Path,
+    answer: &ApprovalAnswer,
+    expected: Option<&Approval>,
+) -> Result<Approval, String> {
     let by = answer
         .by
         .clone()
@@ -440,7 +448,9 @@ pub fn answer(root: &Path, answer: &ApprovalAnswer) -> Result<Approval, String> 
                 format!("no approval {}", answer.id)
             });
         };
-        if answer.asked_at.is_some_and(|at| at != current.created_at) {
+        if answer.asked_at.is_some_and(|at| at != current.created_at)
+            || expected.is_some_and(|shown| !current.same_request(shown))
+        {
             return Err(format!(
                 "approval {} was already answered or expired (this is another one)",
                 answer.id

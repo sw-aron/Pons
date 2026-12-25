@@ -1,6 +1,7 @@
 //! Owner conversation catalog. Paired devices also need per-project access.
 //! Repository association is metadata, never the storage key or a permission.
 use super::*;
+mod inbox;
 use pons_core::registry;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -14,6 +15,16 @@ pub enum Operation {
         message: Option<String>,
     },
     List,
+    Waiting {
+        thread_id: String,
+    },
+    Answer {
+        thread_id: String,
+        id: u64,
+        receipt: String,
+        allow: bool,
+        answers: Option<std::collections::BTreeMap<String, String>>,
+    },
     Checkpoint {
         thread_id: String,
     },
@@ -448,7 +459,9 @@ pub fn dispatch(
         return Ok(result);
     }
     let id = match &op {
-        Operation::Checkpoint { thread_id }
+        Operation::Waiting { thread_id }
+        | Operation::Answer { thread_id, .. }
+        | Operation::Checkpoint { thread_id }
         | Operation::Observe { thread_id }
         | Operation::Hold { thread_id }
         | Operation::ReleaseHold { thread_id }
@@ -468,6 +481,17 @@ pub fn dispatch(
         .find(|r| &r.thread.thread_id == id && allowed(r))
         .ok_or("unknown conversation")?;
     match op {
+        Operation::Waiting { .. } | Operation::Answer { .. } => {
+            if record.legacy_root.is_some() {
+                return Err("use the original project for earlier conversations".into());
+            }
+            if let Some(path) = &record.thread.repo
+                && registered(path)? != *path
+            {
+                return Err("repository is no longer registered".into());
+            }
+            return inbox::handle(&record.root(&base), op, actor, &record.thread);
+        }
         Operation::Checkpoint { .. }
         | Operation::Observe { .. }
         | Operation::Hold { .. }
@@ -760,12 +784,7 @@ pub(super) fn own_snapshot(root: &Path, binding: &str) -> Result<Value, String> 
     snapshot(&record.thread, root, None, Some(binding))
 }
 
-fn snapshot(
-    thread: &Thread,
-    root: &Path,
-    cursor: Option<&str>,
-    binding: Option<&str>,
-) -> Result<Value, String> {
+fn checked_state(root: &Path) -> Result<ChatState, String> {
     let state: ChatState = serde_json::from_slice(
         &fs::read(chat_dir(root).join("chat.json"))
             .map_err(|_| "conversation state unavailable")?,
@@ -774,6 +793,16 @@ fn snapshot(
     if state.repo != root_string(root) {
         return Err("conversation owner mismatch".into());
     }
+    Ok(state)
+}
+
+fn snapshot(
+    thread: &Thread,
+    root: &Path,
+    cursor: Option<&str>,
+    binding: Option<&str>,
+) -> Result<Value, String> {
+    let state = checked_state(root)?;
     if let Some(session) = binding {
         active_turn(&state, session)?;
     }

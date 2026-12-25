@@ -2193,6 +2193,14 @@ rename is preserved verbatim.
 Retrying the same request returns the current thread, even after a rename or
 connection. Reusing a key for different inputs fails. The daemon runs a queued opening message. Offline creation stores it
 without dispatch. Send requires the daemon and a per-message retry key.
+For independent chats, owner devices can read up to 16 pending approvals
+and questions with `waiting`. The reply omits transcript entries and tool
+arguments. Questions over 32 KiB can only be dismissed from this view.
+The app's one-time `answer` requires the conversation ID, request ID and
+receipt for the displayed request and repository association. Ownership
+and answer permissions still apply. Holds and archived chats permit
+dismissal only. The MCP thread tool exposes no answer fields.
+
 Open can take a sequence cursor. Stop interrupts only the selected turn.
 Archive hides a thread without stopping its work. Restore brings it back.
 The daemon recovers active workspaces under the existing runner lock.

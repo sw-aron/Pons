@@ -1073,6 +1073,16 @@ impl Remote {
                 "conversation access requires an owner device",
             );
         }
+        let thread_answer = matches!(
+            &envelope.request,
+            Request::ChatThreads {
+                operation: pons_api::chat::threads::Operation::Answer { .. }
+            }
+        );
+        // Preserve the existing ChatAnswer permission in addition to catalog ownership.
+        if thread_answer && let Err(response) = authorize(caller, None, Action::Land) {
+            return response;
+        }
         let root = if envelope.request.is_daemon_info() || general.is_some() || catalog {
             None
         } else {
@@ -1246,7 +1256,11 @@ impl Remote {
                     operation,
                     Some(&|root| owner.ensure_chat_runner(&runtime, root)),
                     Some(&device.human()),
-                    &|repo| authorize(&device, Some(Path::new(repo)), Action::Settings).is_ok(),
+                    &|repo| {
+                        authorize(&device, Some(Path::new(repo)), Action::Settings).is_ok()
+                            && (!thread_answer
+                                || authorize(&device, Some(Path::new(repo)), Action::Land).is_ok())
+                    },
                 )
             })
             .await

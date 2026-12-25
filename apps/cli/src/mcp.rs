@@ -266,7 +266,7 @@ pub struct ChatLogArgs {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadArgs {
-    /// create, list, open, snapshot, preflight, checkpoint, observe, hold, release_hold, send, stop, archive, restore, rename or connect.
+    /// create, list, open, waiting, snapshot, preflight, checkpoint, observe, hold, release_hold, send, stop, archive, restore, rename or connect.
     op: String,
     /// Stable retry key for create or send. Use a fresh key per intentional chat.
     #[arg(long)]
