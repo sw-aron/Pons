@@ -454,6 +454,7 @@ mod tests {
 
     fn message(kind: NotifyKind) -> PushMessage {
         pons_core::push::push_text(&Notification {
+            completion_id: None,
             kind,
             repo: "/src/app".into(),
             repo_name: "app".into(),

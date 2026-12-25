@@ -2291,6 +2291,10 @@ lane and notification body becomes a task_progress activity entry.
 A bounded replay cursor coalesces repeated activity without creating
 model input. Unknown events, failures and final results keep the normal
 delivery path. Repeated stall observations coalesce by run.
+Project chats retain the last 256 worker completion receipts by repository,
+lane and run in the same state write as the queued event or paused notice.
+Replaying a retained completion skips only that result. Other runs, alerts
+and notifications without local run identity remain eligible for delivery.
 
 For project chats, a hold vetoes new MCP landing, publication, push,
 queued exit, trunk revert, deployment configuration changes and external

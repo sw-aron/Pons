@@ -430,6 +430,7 @@ pub fn chat_turn_notification(
         return None;
     }
     Some(Notification {
+        completion_id: None,
         kind: NotifyKind::ChatReply,
         repo: repo.to_owned(),
         repo_name: repo_name.to_owned(),
@@ -474,6 +475,7 @@ pub fn chat_approval_notification(
         _ => format!("{who} wants to use {tool}"),
     };
     Notification {
+        completion_id: None,
         kind: NotifyKind::ChatApproval,
         repo: repo.to_owned(),
         repo_name: repo_name.to_owned(),
@@ -663,6 +665,7 @@ mod tests {
 
     fn note(kind: NotifyKind, title: &str, body: &str) -> Notification {
         Notification {
+            completion_id: None,
             kind,
             repo: "/src/app".into(),
             repo_name: "app".into(),

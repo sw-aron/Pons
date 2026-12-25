@@ -536,24 +536,50 @@ pub fn deliver(
     if events.is_empty() && alerts.is_empty() {
         return Ok(None);
     }
-    if chain_paused(root)? {
-        // The loop guard limits inference, not visibility of new failures.
-        super::notice(
-            root,
-            &format!(
-                "Pons event while wakeups are paused: {}",
-                render(&events, alerts)
-            ),
-        )?;
-        return Ok(None);
-    }
-    let mut kinds: BTreeSet<&str> = events.iter().map(|n| n.kind.as_str()).collect();
-    if !alerts.is_empty() {
-        kinds.insert(failures::KIND);
-    }
-    let sent = super::send(
-        root,
-        &ChatSendOptions {
+    let paused = chain_paused(root)?;
+    let (sent, _) = update(root, |chat| {
+        // Keep replay detection and the transcript/queue write under one lock.
+        // Workers can reuse a lane, title and exit code across distinct runs.
+        let recent = &mut chat.state.recent_completions;
+        events.retain(|n| {
+            let Some(id) = n.completion_id.as_deref().filter(|id| !id.is_empty()) else {
+                return true;
+            };
+            if n.kind != NotifyKind::AgentFinished || n.lane.as_deref().is_none_or(str::is_empty) {
+                return true;
+            }
+            let key =
+                super::threads::fingerprint(&serde_json::json!([n.repo, n.lane, id]).to_string());
+            if recent.contains(&key) {
+                return false;
+            }
+            recent.push_back(key);
+            true
+        });
+        while recent.len() > 256 {
+            recent.pop_front();
+        }
+        if events.is_empty() && alerts.is_empty() {
+            return Ok(None);
+        }
+        if paused {
+            chat.push(
+                None,
+                None,
+                ChatEntryKind::Notice {
+                    text: format!(
+                        "Pons event while wakeups are paused: {}",
+                        render(&events, alerts)
+                    ),
+                },
+            );
+            return Ok(None);
+        }
+        let mut kinds: BTreeSet<&str> = events.iter().map(|n| n.kind.as_str()).collect();
+        if !alerts.is_empty() {
+            kinds.insert(failures::KIND);
+        }
+        let options = ChatSendOptions {
             subscription: None,
             text: render(&events, alerts),
             from: Some(EVENT_SENDER.to_owned()),
@@ -563,9 +589,21 @@ pub fn deliver(
             event: Some(kinds.into_iter().collect::<Vec<_>>().join(",")),
             general_relay: false,
             via: None,
-        },
-    )?;
-    Ok(Some(sent))
+        };
+        if options.text.trim().is_empty() {
+            return Err("the message is empty".into());
+        }
+        let grant = super::general::check_message(root, EVENT_SENDER, &options)?;
+        super::selection::select(chat, root, &options, EVENT_SENDER)
+            .and_then(|_| super::send_in(chat, &options, EVENT_SENDER, Vec::new()))
+            .inspect_err(|_| super::general::give_back(grant))
+            .map(Some)
+    })?;
+    Ok(sent.map(|(id, queued)| ChatSent {
+        id,
+        queued,
+        status: super::status(root),
+    }))
 }
 
 /// Whether too many event messages came in a row (no message from a person
@@ -625,6 +663,7 @@ mod tests {
 
     fn note(kind: NotifyKind, lane: &str) -> Notification {
         Notification {
+            completion_id: None,
             kind,
             repo: "/r".into(),
             repo_name: "r".into(),
@@ -696,6 +735,61 @@ mod tests {
             render(&[a, b], &[]),
             "2 things happened:\n- agent_finished x: claude finished\n- landed y"
         );
+    }
+
+    #[test]
+    fn worker_replay_is_atomic_and_preserves_other_events() {
+        use crate::chat;
+        let home = chat::tests::temp_home();
+        let root = home.join("worker-replay");
+        std::fs::create_dir_all(root.join(".pons")).unwrap();
+        std::fs::write(root.join(".pons/config.toml"), "").unwrap();
+        let root = pons_platform::paths::canonicalize(&root).unwrap();
+        chat::open(&root, None).unwrap();
+        let mut n = note(NotifyKind::AgentFinished, "x");
+        n.repo = root.to_string_lossy().into_owned();
+        n.completion_id = Some("r1".into());
+        let burst = vec![n.clone(); 128];
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| deliver(&root, &burst, &[]).unwrap().is_some()))
+                .collect();
+            assert_eq!(
+                threads
+                    .into_iter()
+                    .map(|t| t.join().unwrap())
+                    .filter(|&sent| sent)
+                    .count(),
+                1
+            );
+        });
+        chat::open(&root, None).unwrap();
+        n.body = "updated duration".into();
+        assert!(
+            deliver(&root, std::slice::from_ref(&n), &[])
+                .unwrap()
+                .is_none()
+        );
+        let mut next = n.clone();
+        next.completion_id = Some("r2".into());
+        next.body = "failed".into();
+        let mut unknown = n.clone();
+        unknown.completion_id = None;
+        unknown.body = "unknown".into();
+        let mut approval = n.clone();
+        approval.kind = NotifyKind::ApprovalNeeded;
+        approval.title = "Approval needed".into();
+        approval.body.clear();
+        let sent = deliver(&root, &[n, next, unknown, approval], &[])
+            .unwrap()
+            .unwrap();
+        let queue = sent.status.queue;
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].text, "agent_finished x");
+        assert!(!queue[1].text.contains("updated duration"));
+        for cue in ["failed", "unknown", "Approval needed"] {
+            assert!(queue[1].text.contains(cue));
+        }
     }
 
     #[test]

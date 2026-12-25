@@ -1246,6 +1246,7 @@ mod tests {
         crate::chat::open(&ws, None).unwrap();
         let path = repo.to_string_lossy().into_owned();
         let landed = Notification {
+            completion_id: None,
             kind: NotifyKind::Landed,
             repo: path.clone(),
             repo_name: "wr".into(),

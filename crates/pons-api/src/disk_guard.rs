@@ -387,6 +387,7 @@ pub struct GuardEvent {
 impl GuardEvent {
     fn notification(&self) -> Notification {
         Notification {
+            completion_id: None,
             kind: NotifyKind::DiskSpace,
             repo: String::new(),
             repo_name: String::new(),

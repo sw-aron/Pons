@@ -384,6 +384,9 @@ pub struct RepoSnapshot {
 /// Something worth telling a person.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Notification {
+    /// Local run identity from the watcher. Never accept it from the wire.
+    #[serde(skip)]
+    pub completion_id: Option<String>,
     pub kind: NotifyKind,
     /// The repo root.
     pub repo: String,
@@ -441,6 +444,7 @@ fn lane_label(lane: &LaneState) -> &str {
 pub fn derive(prev: &RepoSnapshot, next: &RepoSnapshot) -> Vec<Notification> {
     let mut out = Vec::new();
     let make = |kind, lane: Option<&str>, title: String, body: String| Notification {
+        completion_id: None,
         kind,
         repo: next.repo.clone(),
         repo_name: next.name.clone(),
@@ -472,12 +476,14 @@ pub fn derive(prev: &RepoSnapshot, next: &RepoSnapshot) -> Vec<Notification> {
             if failed { "failed" } else { "finished" },
             agent.lane
         );
-        out.push(make(
+        let mut finished = make(
             NotifyKind::AgentFinished,
             Some(&agent.lane),
             title,
             agent_line(agent),
-        ));
+        );
+        finished.completion_id = Some(agent.id.clone());
+        out.push(finished);
     }
 
     let running: BTreeSet<&str> = next
@@ -688,6 +694,7 @@ pub fn sample(kind: NotifyKind) -> Notification {
         ),
     };
     Notification {
+        completion_id: None,
         kind,
         repo: String::new(),
         repo_name: "example".into(),
@@ -780,6 +787,16 @@ mod tests {
         assert_eq!(kinds(&n), [NotifyKind::AgentFinished]);
         assert_eq!(n[0].lane.as_deref(), Some("a"));
         assert_eq!(n[0].title, "Agent finished in a");
+        assert_eq!(n[0].completion_id.as_deref(), Some("r1"));
+        let mut wire = serde_json::to_value(&n[0]).unwrap();
+        assert!(wire.get("completion_id").is_none());
+        wire["completion_id"] = "forged".into();
+        assert!(
+            serde_json::from_value::<Notification>(wire)
+                .unwrap()
+                .completion_id
+                .is_none()
+        );
         assert_eq!(n[0].body, "claude finished · $0.42 · 6 min");
         // Reported once.
         assert!(derive(&next, &next).is_empty());

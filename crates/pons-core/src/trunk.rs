@@ -333,6 +333,7 @@ impl TrunkAlert {
             body.push_str(" The owner can revert it as a new landing: pons trunk revert.");
         }
         Notification {
+            completion_id: None,
             kind: NotifyKind::TrunkRed,
             repo: if local {
                 self.repo.clone()
