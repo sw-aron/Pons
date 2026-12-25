@@ -8037,3 +8037,13 @@ native one. `pons cli install` and desktop notifications don't work. The desktop
 | 2026-12-14 | Agent completion latency (L162): split file-only exit polling and its bounded one-second batches from the full repository notification loop. A slow repository snapshot or review previously held up completions for every repo and prevented due batches from flushing. Keep notification switches, self-cause filtering and live-input semantics; queued steps and their recent history use the same exit-file path. |
 | 2026-12-14 | MCP approval lifetimes (#274 F12): pin Codex's per-Pons tool timeout to the card lifetime plus 120 seconds and verify it on every start/resume, since 0.159.2's outer timeout drops the request without notifying the server. Also cancel an enforced call's card on MCP cancellation and refuse dispatch after the waiter stops. Keep Claude's per-Pons total and idle deadlines beyond the card too. Fake clients cover timeout/retry, late Allow and cold-resume drift; no real agents were run and the release gates stay open. |
 | 2026-12-14 | Self handoff end (L163): a separate, argument-free chat tool schedules archival at successful completion of the current turn, reusing the shared settle archive and briefing path for Claude and Codex. Pons derives authorization from the running turn’s recorded user messages (human, or General’s checked send to a project), records the message seq and sender, and uses the final answer as the summary. Event-only and agent-only turns cannot discard their context. Chosen over relaxing `pons_chat_end`, which still queues the owner’s separate settle turn. |
+
+### Desktop project worker controls (#299, #314)
+
+Opening Activity in a local project chat resolves its unique legacy route.
+While visible, it refreshes the latest bounded owner snapshot every five
+seconds. Each matched worker includes its lane for display. Stop requires
+inline confirmation for the same thread and dispatch identity. A lost
+response triggers a fresh read and never repeats the command. Transcript
+reports remain historical. Agent, independent and remote chats never
+inherit controls from a project association.

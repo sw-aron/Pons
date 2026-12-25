@@ -1,10 +1,11 @@
+import { ProjectWorkers } from "./ProjectWorkers";
 import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { duration, type ChatEntry } from "../api";
 import { chatActivity } from "../chatActivity";
 import { ExternalLink } from "../ui";
 
-export function ActivityLayout({ chat, entries, unsent, children }: {
-  chat: string; entries: ChatEntry[]; unsent: ReadonlySet<number>; children: ReactNode;
+export function ActivityLayout({ project, chat, entries, unsent, children }: {
+  project?: string; chat: string; entries: ChatEntry[]; unsent: ReadonlySet<number>; children: ReactNode;
 }) {
   const preference = `pons.chat.activity:${chat}`;
   const [open, setOpen] = useState(() => {
@@ -40,7 +41,7 @@ export function ActivityLayout({ chat, entries, unsent, children }: {
     }
   }
   const panel = open && (
-    <ActivityPanel entries={entries} unsent={unsent} close={() => change(false)} />
+    <ActivityPanel project={project} entries={entries} unsent={unsent} close={() => change(false)} />
   );
   return (
     <div ref={host} className="activity-layout">
@@ -65,7 +66,7 @@ export function ActivityLayout({ chat, entries, unsent, children }: {
   );
 }
 
-function ActivityPanel({ entries, unsent, close }: { entries: ChatEntry[]; unsent: ReadonlySet<number>; close: () => void }) {
+function ActivityPanel({ project, entries, unsent, close }: { project?: string; entries: ChatEntry[]; unsent: ReadonlySet<number>; close: () => void }) {
   const { updates, workers, checks, sources } = useMemo(() => chatActivity(entries, unsent), [entries, unsent]);
   const counts = new Map<string, number>();
   for (const w of workers) counts.set(w.state, (counts.get(w.state) ?? 0) + 1);
@@ -75,6 +76,7 @@ function ActivityPanel({ entries, unsent, close }: { entries: ChatEntry[]; unsen
         <h3 className="grow">Activity</h3>
         <button type="button" className="btn ghost small" onClick={close}>Close activity</button>
       </div>
+      {project && <ProjectWorkers key={project} project={project} />}
       {!updates.size && !workers.length && !checks.size && !sources.length &&
         <p className="muted">Updates and sources will appear here as this chat progresses.</p>}
       {[...updates].map(([label, group]) => (

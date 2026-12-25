@@ -296,7 +296,8 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   const followUps = useMemo(() => loaded && !away && !connError ? suggestions(entries, status) : null, [loaded, away, connError, entries, status]);
   const locked = status && readOnly ? readOnly(status) : null;
   return (
-    <ActivityLayout key={draftKey} chat={draftKey} entries={entries} unsent={unsentHere}>
+    <ActivityLayout key={draftKey} chat={draftKey}
+      project={kind === "main" && !isGeneral(repo) && !isRemote(repo) ? repo : undefined} entries={entries} unsent={unsentHere}>
       <div className="chat">
         {header?.({ status, setError, clear: () => setEntries([]) })}
         <Transcript focusDecision={kind === "main" ? focusDecision : undefined} repo={repo} go={go} entries={entries} status={status} loaded={loaded} empty={machine && !status ? null : empty} historyHint={historyHint}

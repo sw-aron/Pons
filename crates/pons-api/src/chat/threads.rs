@@ -937,8 +937,10 @@ fn snapshot(
                 run.lane == receipt.lane
                     && worker_identity(root, run).as_ref() == Some(&receipt.identity)
             }) {
-                workers.push(json!({"worker_id":receipt.identity,"running":run.running,
-                    "exit_code":run.exit_code,"ended_at":run.ended_at}));
+                workers.push(
+                    json!({"worker_id":receipt.identity,"lane":receipt.lane,"running":run.running,
+                    "exit_code":run.exit_code,"ended_at":run.ended_at}),
+                );
             }
         }
     }
@@ -1300,6 +1302,7 @@ mod tests {
         let result = workers();
         assert_eq!(result.as_array().unwrap().len(), 1);
         assert_eq!(result[0]["running"], true);
+        assert_eq!(result[0]["lane"], "shared");
         assert!(!result.to_string().contains("private"));
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("worker.exit"), "3").unwrap();
