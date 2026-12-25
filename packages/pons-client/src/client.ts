@@ -52,6 +52,7 @@ import type {
   DecisionSent,
   DecisionChoice,
   SecretAnswered,
+  SecretRequest,
   SecretFillInput,
   GeneralWatch,
   StorageSummary,
@@ -167,6 +168,8 @@ export interface PonsClient {
   decisionAnswer(repo: string, id: number, choice: DecisionChoice): Promise<DecisionSent>;
   /** Close a decision unanswered; nothing is sent. */
   decisionDismiss(repo: string, id: number): Promise<Decision>;
+  /** Request metadata across the project's chats, including lane agents. Never values. */
+  chatSecrets(repo: string): Promise<SecretRequest[]>;
   /**
    * Save the secret a request (L120) asks for, into the host's keychain. The value goes in this one request and is
    * never returned or kept. Needs the owner (`secrets`).

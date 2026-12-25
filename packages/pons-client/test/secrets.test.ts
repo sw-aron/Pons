@@ -91,6 +91,7 @@ test("the mock keeps names and status, never the value", async () => {
   const c = createMockClient();
   const repo = (await c.repos())[0].path;
   const status = await c.chatStatus(repo);
+  assert.deepEqual(await c.chatSecrets(repo), status.secret_requests);
   const open = status.secret_requests?.find((r) => r.status === "open");
   assert.ok(open, "the mock has a request to fill in");
   await assert.rejects(c.chatSecretFill(repo, { id: open.id, value: "short" }), /8 characters/);
@@ -98,6 +99,20 @@ test("the mock keeps names and status, never the value", async () => {
   assert.equal(saved.request.status, "saved");
   const after = await c.chatStatus(repo);
   assert.ok(!JSON.stringify(after).includes(VALUE));
+  const requests = await c.chatSecrets(repo);
+  assert.equal(requests.find(r => r.id === open.id)?.status, "saved");
+  assert.ok(!JSON.stringify(requests).includes(VALUE));
   const gone = await c.chatSecretDelete(repo, open.id);
   assert.equal(gone.request.status, "gone");
+});
+
+test("Inbox metadata uses the asking project and includes lane requests", async () => {
+  const fetch = (async (_url: string, init: RequestInit) => {
+    assert.deepEqual(JSON.parse(String(init.body)), {
+      id: 1, repo: "/asking", method: "chat_secrets", params: { all: true },
+    });
+    return { ok: true, status: 200, json: async () => ({ result: [{ id: 4, lane: "fix" }] }) };
+  }) as unknown as typeof globalThis.fetch;
+  const client = remoteClient("https://h.example", "pons_t", { fetch });
+  assert.deepEqual(await client.chatSecrets("/asking"), [{ id: 4, lane: "fix" }]);
 });

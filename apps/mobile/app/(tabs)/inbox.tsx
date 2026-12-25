@@ -2,10 +2,12 @@
 // for, lanes whose protected files need an approval, and the notifications
 // that came in while the app was open. Answering is the human path: agents
 // never answer approvals.
-import { errorText, timeAgo, type ChatApproval, type Decision, type RepoEntry, type Review } from "@pons/client";
+import { GENERAL_CHAT, type SecretRequest, timeAgo, type ChatApproval, type Decision, type RepoEntry, type Review } from "@pons/client";
 import { useFocusEffect, useRouter } from "expo-router";
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
+import { SecretRequestCard, secretActions } from "../../components/Secrets";
+import { hasEarlierChat, inboxRequests, requestExpiry, requestKey } from "../../lib/inboxRequests";
 import { Decisions } from "../../components/Decisions";
 import { sessionKey } from "../../lib/threadMemory";
 import { ApprovalCard } from "../../components/Chat";
@@ -18,8 +20,10 @@ import { canAdmin, canWrite, useClient, useSession } from "../../lib/session";
 import { space, useTheme } from "../../lib/theme";
 
 interface Waiting {
+  generation: number;
   decisions: { repo: RepoEntry; cards: Decision[] }[];
-  approvals: { repo: RepoEntry; approval: ChatApproval }[];
+  approvals: { repo: RepoEntry; approval: ChatApproval; offset: number }[];
+  secrets: { repo: RepoEntry; request: SecretRequest; offset: number }[];
   protectedLanes: { repo: RepoEntry; review: Review }[];
   /** Repos whose lanes couldn't be read (moved or deleted on the Mac, say). */
   unavailable: RepoEntry[];
@@ -34,12 +38,16 @@ function HostInbox() {
   const t = useTheme();
   const router = useRouter();
   const client = useClient();
-  const { me, demo, feed, markFeedRead } = useSession();
+  const { me, demo, host, feed, markFeedRead } = useSession();
   const admin = canAdmin(me, demo);
   const generation = useRef(0);
+  const [focused, setFocused] = useState(false);
+  const [now, setNow] = useState(Date.now);
   useFocusEffect(useCallback(() => {
     generation.current++;
-    return () => { generation.current++; };
+    setFocused(true);
+    setNow(Date.now());
+    return () => { generation.current++; setFocused(false); };
   }, []));
 
   useFocusEffect(
@@ -50,42 +58,43 @@ function HostInbox() {
 
   const { data, error, loading, reload } = usePoll(
     async (): Promise<Waiting> => {
-      const repos = await client.repos();
+      const active = generation.current;
+      const [repos, earlier] = await Promise.all([
+        client.repos(), admin && hasEarlierChat(client, GENERAL_CHAT),
+      ]);
+      // The old host chat can still have pending cards. It has no lanes.
+      const routes = repos.filter(repo => repo.path !== GENERAL_CHAT);
+      if (earlier) routes.push({ path: GENERAL_CHAT, name: "Earlier conversations", added_at: 0 });
       const per = await Promise.all(
-        repos.map(async (repo) => {
-          // One unreadable repo mustn't hide what the others are waiting for.
-          let failed: string | null = null;
-          const [status, lanes] = await Promise.all([
-            client.chatStatus(repo.path).catch(() => null),
-            client.lanes(repo.path).catch((e) => {
-              failed = errorText(e);
-              return [];
-            }),
+        routes.map(async (repo) => {
+          const legacy = repo.path === GENERAL_CHAT;
+          const [requests, lanes] = await Promise.all([
+            inboxRequests(client, repo.path, admin, legacy),
+            legacy ? [] : client.lanes(repo.path).catch(() => null),
           ]);
-          // One status read serves both cards. Older hosts may expose only
-          // the dedicated approvals endpoint.
-          const approvals = status?.approvals ?? await client.chatApprovals(repo.path).catch(() => []);
+          const { approvals, secrets, decisions, offset } = requests;
           const reviews = await Promise.all(
-            lanes.filter((l) => l.files.length > 0).map((l) => client.review(repo.path, l.name).catch(() => null)),
+            (lanes ?? []).filter((l) => l.files.length > 0).map((l) => client.review(repo.path, l.name).catch(() => null)),
           );
           return {
             repo,
-            failed: failed as string | null,
-            decisions: status?.decisions ?? [],
-            approvals: approvals.filter((a) => a.status === "pending").map((approval) => ({ repo, approval })),
+            failed: !lanes || requests.incomplete || reviews.some(r => !r),
+            decisions,
+            approvals: approvals.map(approval => ({ repo, approval, offset })),
+            secrets: secrets.map(request => ({ repo, request, offset })),
             protectedLanes: reviews
               .filter((r): r is Review => !!r && (r.protected_files?.length ?? 0) > 0 && !r.approval)
               .map((review) => ({ repo, review })),
           };
         }),
       );
-      // All of them: more likely the connection, so keep the last good list.
-      if (per.length > 0 && per.every((p) => p.failed !== null)) throw new Error(per[0].failed ?? "");
       return {
+        generation: active,
         decisions: per.filter(p => p.decisions.length).map(p => ({ repo: p.repo, cards: p.decisions })),
+        secrets: per.flatMap(p => p.secrets),
         approvals: per.flatMap((p) => p.approvals),
         protectedLanes: per.flatMap((p) => p.protectedLanes),
-        unavailable: per.filter((p) => p.failed !== null).map((p) => p.repo),
+        unavailable: per.filter((p) => p.failed).map((p) => p.repo),
       };
     },
     [],
@@ -93,18 +102,40 @@ function HostInbox() {
     anyChange,
   );
 
+  const fresh = focused && !error && data?.generation === generation.current;
+  const timed = !!(data?.approvals.length || data?.secrets.length);
+  useEffect(() => {
+    if (!focused || !timed) return;
+    const timer = setInterval(() => setNow(Date.now()), 10_000);
+    return () => clearInterval(timer);
+  }, [focused, timed]);
+  const visible = (row: { offset: number }, expires?: number | null) =>
+    !requestExpiry(expires, now + row.offset).expired;
+  const approvals = data?.approvals.filter(row => visible(row, row.approval.expires_at)) ?? [];
+  const secrets = data?.secrets.filter(row => visible(row, row.request.expires_at)) ?? [];
+  const origin = (repo: RepoEntry, lane: string | null | undefined, expiry: string) => (
+    <View style={s.row}>
+      <Text style={{ flex: 1, color: t.text2 }}>{[host?.label ?? "Demo", repo.name, lane].filter(Boolean).join(" · ")}</Text>
+      {!!expiry && <Text style={{ color: t.accText }}>{expiry}</Text>}
+      <Button title="Open chat" onPress={() => router.push(lane
+        ? { pathname: "/agent", params: { repo: repo.path, lane } }
+        : { pathname: "/chat", params: { repo: repo.path } })} />
+    </View>
+  );
+
   const approveLane = async (repo: string, review: Review) => {
+    const active = generation.current;
     const ok = await confirm(
       "Approve these protected files?",
       `${review.name}: ${review.protected_files?.join(", ")}\n\nThis version may then land. You're recorded as the approver.`,
       "Approve",
     );
-    if (!ok) return;
+    if (!ok || active !== generation.current) return;
     await client.approve(repo, review.name, review);
     await reload();
   };
 
-  const count = (data?.decisions.reduce((n, row) => n + row.cards.length, 0) ?? 0) + (data?.approvals.length ?? 0) + (data?.protectedLanes.length ?? 0);
+  const count = (data?.decisions.reduce((n, row) => n + row.cards.length, 0) ?? 0) + approvals.length + secrets.length + (data?.protectedLanes.length ?? 0);
   return (
     <Screen onRefresh={reload}>
       <ConnectionNote />
@@ -114,7 +145,7 @@ function HostInbox() {
       )}
       {loading && !data && <Spinner />}
       <Label>Waiting for you{count ? ` · ${count}` : ""}</Label>
-      {data && count === 0 && <Empty>Nothing waiting for you.</Empty>}
+      {data && !error && !data.unavailable.length && count === 0 && <Empty>Nothing waiting for you.</Empty>}
       <View style={{ gap: space.md }}>
         {data?.decisions.map(({ repo, cards }) => (
           <View key={repo.path} style={[s.card, { backgroundColor: t.raised, borderColor: t.border }]}>
@@ -137,22 +168,31 @@ function HostInbox() {
               : cards.map(d => <Text key={d.id} style={{ color: t.text }}>{d.question}</Text>)}
           </View>
         ))}
-        {data?.approvals.map(({ repo, approval }) => (
-          <ApprovalCard
-            key={`${repo.path}-${approval.id}`}
-            approval={approval}
-            showRepo={repo.name}
-            canAnswer={admin}
-            cantWhy="Answering needs an admin token. Pair again with Admin access."
-            onAnswer={async (allow, always) => {
-              await client.chatAnswer(repo.path, approval.id, allow, always);
-              await reload();
-            }}
-            onReply={async (answers) => {
-              await client.chatReply(repo.path, approval.id, answers);
-              await reload();
-            }}
-          />
+        {fresh && secrets.map(({ repo, request, offset }) => (
+          <View key={requestKey(repo.path, request)} style={{ gap: space.xs }}>
+            {origin(repo, request.lane, requestExpiry(request.expires_at, now + offset).label)}
+            <SecretRequestCard entry={request} request={request}
+              chat={{ lane: request.lane ?? null, general: repo.path === GENERAL_CHAT }}
+              actions={admin ? secretActions(client, repo.path, reload) : undefined} />
+          </View>
+        ))}
+        {fresh && approvals.map(({ repo, approval, offset }) => (
+          <View key={requestKey(repo.path, approval)} style={{ gap: space.xs }}>
+            {origin(repo, approval.lane, requestExpiry(approval.expires_at, now + offset).label)}
+            <ApprovalCard
+              approval={approval}
+              canAnswer={admin}
+              cantWhy="Answering needs an admin token. Pair again with Admin access."
+              onAnswer={async (allow, always) => {
+                await client.chatAnswer(repo.path, approval.id, allow, always);
+                await reload();
+              }}
+              onReply={async (answers) => {
+                await client.chatReply(repo.path, approval.id, answers);
+                await reload();
+              }}
+            />
+          </View>
         ))}
         {data?.protectedLanes.map(({ repo, review }) => (
           <View key={`${repo.path}-${review.name}`} style={[s.card, { backgroundColor: t.accSoft, borderColor: t.accBorder }]}>

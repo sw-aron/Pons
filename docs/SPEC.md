@@ -2265,6 +2265,12 @@ that scope. Explicit requests to start another conversation in the desktop
 and phone composers copy only the requested brief. Legacy entries keep their original
 controls. A linked repository is metadata until worker dispatch is enabled.
 
+The phone owner Inbox reads secret request metadata for each authorized
+project, including lane requests. Earlier host chat cards use the existing
+host route. The asking route stays with each card across refreshes. Secret
+values use the masked form and dedicated fill request only. Leaving the
+Inbox unmounts secret fields. A partial read leaves other requests usable.
+
 On phone, host selection publishes the paired URL and its credentials
 together. An older read cannot overwrite a subsequent host choice. Missing
 credentials leave the app disconnected. An explicit disconnect stays in

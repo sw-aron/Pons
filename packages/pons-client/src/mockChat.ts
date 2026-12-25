@@ -56,6 +56,7 @@ type Extras = Pick<
   | "generalUnwatch"
   | "decisionAnswer"
   | "decisionDismiss"
+  | "chatSecrets"
   | "chatSecretFill"
   | "chatSecretDecline"
   | "chatSecretDelete"
@@ -483,6 +484,10 @@ export function createMockChats(ctx: Ctx): Extras {
       d.closed_at = Date.now();
       const sent = await this.chatSend(repo, `Decision ${d.id}: ${d.question}\nMy answer: ${d.answer}`);
       return { ...sent, decision: { ...d } };
+    },
+    async chatSecrets(repo) {
+      await delay(80);
+      return chat(repo).secrets.map((request) => ({ ...request }));
     },
     async chatSecretFill(repo, fill) {
       await delay(150);

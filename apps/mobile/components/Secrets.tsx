@@ -91,7 +91,7 @@ function Choices<T extends string>({ label, value, options, onChange, disabled }
           const on = o.key === value;
           return (
             <Pressable key={o.key} onPress={() => onChange(o.key)} disabled={disabled} hitSlop={4}
-              accessibilityRole="radio" accessibilityState={{ checked: on, disabled }}
+              accessibilityRole="radio" aria-checked={on} accessibilityState={{ checked: on, disabled }}
               style={[s.choice, { borderColor: on ? t.accBorder : t.border, backgroundColor: on ? t.accSoft : "transparent", opacity: disabled ? 0.5 : 1 }]}>
               <Text style={{ color: on ? t.accText : t.text2, fontSize: 13, fontWeight: on ? "600" : "400" }}>{o.label}</Text>
             </Pressable>
@@ -100,6 +100,15 @@ function Choices<T extends string>({ label, value, options, onChange, disabled }
       </View>
     </View>
   );
+}
+
+function useMountedCard() {
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  return mounted;
 }
 
 function SecretForm({ request, chat, actions, onDone }: {
@@ -114,6 +123,7 @@ function SecretForm({ request, chat, actions, onDone }: {
   const [lasts, setLasts] = useState<SecretLasts>(DEFAULT_SECRET_LASTS);
   const [busy, setBusy] = useState<"save" | "decline" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const mounted = useMountedCard();
   const field = useRef<TextInputInstance>(null);
   // Gone with the card: nothing of it stays in the native field.
   useEffect(() => {
@@ -123,7 +133,7 @@ function SecretForm({ request, chat, actions, onDone }: {
   const tooShort = secretValueProblem(value);
   const scopes = secretScopes(chat);
   const save = async () => {
-    if (busy) return;
+    if (!mounted.current || busy) return;
     if (!value) { setError("Paste the secret first."); return; }
     if (tooShort) { setError(tooShort); return; }
     const sending = value;
@@ -134,15 +144,16 @@ function SecretForm({ request, chat, actions, onDone }: {
     setError(null);
     try {
       onDone((await actions.fill({ id: request.id, value: sending, scope, lasts })).request);
-    } catch (e) {
-      setError(errorText(e));
+    } catch {
+      // Never display a transport error that might echo request data.
+      setError("Couldn’t confirm the save. Check the request before trying again.");
     } finally {
       setBusy(null);
     }
   };
   const decline = async () => {
-    if (busy) return;
-    if (!(await confirm("Decline?", `The agent hears you won't give it ${request.name}.`, "Decline", true))) return;
+    if (!mounted.current || busy) return;
+    if (!(await confirm("Decline?", `The agent hears you won't give it ${request.name}.`, "Decline", true)) || !mounted.current) return;
     setValue("");
     field.current?.clear();
     setBusy("decline");
@@ -191,7 +202,7 @@ function SecretForm({ request, chat, actions, onDone }: {
 
 /** An agent's request for a secret: open until the owner saves or declines it, or it expires. */
 export function SecretRequestCard({ entry: e, request, chat, actions }: {
-  entry: SecretRequestEntry;
+  entry: Pick<SecretRequestEntry, "id" | "name" | "reason" | "asked_by">;
   /** Its record from the chat's status; missing once it's old and closed. */
   request: SecretRequest | undefined;
   chat: { lane: string | null; general: boolean };
@@ -199,6 +210,7 @@ export function SecretRequestCard({ entry: e, request, chat, actions }: {
 }) {
   const t = useTheme();
   const now = useNow();
+  const mounted = useMountedCard();
   const [mine, setMine] = useState<SecretRequest | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -207,7 +219,7 @@ export function SecretRequestCard({ entry: e, request, chat, actions }: {
   const who = e.asked_by.startsWith("agent:") ? (chat.lane ? "The agent" : "The chat") : e.asked_by.replace(/^human:/, "");
   const remove = async () => {
     if (!actions || busy || !r) return;
-    if (!(await confirm(`Delete ${r.name}?`, "No command gets it after this.", "Delete", true))) return;
+    if (!(await confirm(`Delete ${r.name}?`, "No command gets it after this.", "Delete", true)) || !mounted.current) return;
     setBusy(true);
     setError(null);
     try {

@@ -46,6 +46,7 @@ import type {
   Decision,
   DecisionSent,
   SecretAnswered,
+  SecretRequest,
   GeneralWatch,
   StorageSummary,
 } from "./types";
@@ -234,6 +235,7 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     },
     decisionDismiss: (repo, id) => request<Decision>(repo, "chat_decision_dismiss", { id, by: actor }),
     // Secret requests (L120): the value goes to the host once, in this request.
+    chatSecrets: (repo) => request<SecretRequest[]>(repo, "chat_secrets", { all: true }),
     chatSecretFill: (repo, fill) =>
       request<SecretAnswered>(repo, "chat_secret_fill", defined({ id: fill.id, value: fill.value, scope: fill.scope, lasts: fill.lasts, by: actor })),
     chatSecretDecline: (repo, id) => request<SecretAnswered>(repo, "chat_secret_decline", { id, by: actor }),
