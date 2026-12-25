@@ -275,12 +275,39 @@ fn work_target(
     }
     let path = Path::new(&candidates[0].path);
     // Offline registrations stay in the candidate set for ambiguity checks.
-    if !path.join(".git").exists()
-        || !pons_platform::paths::canonicalize(path).is_ok_and(|p| p == path)
-    {
+    if !has_checkout_marker(path) {
         return Ok(None);
     }
     Ok(Some(candidates[0].path.clone()))
+}
+
+// Metadata only. Never follow a substituted checkout or .git symlink,
+// open a worktree pointer, run git, or infer authority from this probe.
+fn has_checkout_marker(path: &Path) -> bool {
+    path.is_absolute()
+        && pons_platform::paths::canonicalize(path).is_ok_and(|p| p == path)
+        && fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir() || m.is_file())
+}
+
+fn checkout_status(repo: Option<&str>) -> &'static str {
+    let Some(repo) = repo else {
+        return "not_connected";
+    };
+    let Ok(entries) = registry::list() else {
+        return "unknown";
+    };
+    let mut matches = entries.iter().filter(|entry| entry.path == repo);
+    if matches.next().is_none() {
+        return "unregistered";
+    }
+    if matches.next().is_some() {
+        return "unknown";
+    }
+    if has_checkout_marker(Path::new(repo)) {
+        "git_marker_present"
+    } else {
+        "unavailable"
+    }
 }
 
 fn import(records: &mut Vec<Record>, root: PathBuf, title: String, repo: Option<String>) {
@@ -319,7 +346,7 @@ pub fn workspace(root: &Path) -> bool {
     root.parent() == Some(registry::pons_home().join("threads").as_path())
 }
 
-pub(crate) const PROMPT: &str = "Answer the person directly. Lead with the answer and match the requested detail. This is an independent conversation. If available, use pons_chat_threads with op snapshot for current conversation status. It cannot inspect files, other chats or unrelated workers. You have no project actions in this session. Never claim to have inspected a repository or performed an action without evidence.";
+pub(crate) const PROMPT: &str = "Answer the person directly. Lead with the answer and match the requested detail. This is an independent conversation. If available, use pons_chat_threads with op snapshot to check conversation status or whether a linked checkout is present on this host. git_marker_present only confirms a registered path with a Git marker. It does not verify repository identity, permissions, changes or CI. It cannot inspect file contents, other chats or unrelated workers. You have no project actions in this session. Never claim to have inspected a repository or performed an action without evidence.";
 
 pub fn recover() -> Result<Vec<PathBuf>, String> {
     let base = registry::pons_home().join("threads");
@@ -944,7 +971,8 @@ fn snapshot(
             }
         }
     }
-    let mut view = json!({"thread_id":thread.thread_id,"project":thread.repo.as_deref().map(fingerprint),
+    let checkout = checkout_status(thread.repo.as_deref());
+    let mut view = json!({"thread_id":thread.thread_id,"checkout":checkout,"project":thread.repo.as_deref().map(fingerprint),
         "held":held,"source":"chat_state","phase":phase,"archived":thread.archived,
         "turn":state.running.as_ref().map(|t|t.turn),"last_seq":state.last_seq,
         "queued":state.queue.len(),"decisions_rev":state.decisions_rev,
@@ -956,7 +984,7 @@ fn snapshot(
         // Do not return cross-thread correlation keys or approval handles.
         return Ok(json!({"source":"chat_state","phase":phase,"held":held,
             "queued":state.queue.len(),"pending_approvals":approvals.len(),
-            "pending_decisions":decisions.len(),"connected":thread.repo.is_some(),
+            "pending_decisions":decisions.len(),"connected":thread.repo.is_some(),"checkout":checkout,
             "worker_status":"unknown", "observed_at_ms":now_ms()}));
     }
     if let Some(summary) = landings {
@@ -1115,6 +1143,26 @@ mod tests {
         assert_eq!(automatic_title("What is Pons?"), "What is Pons?");
         assert_eq!(automatic_title("Chat: travel ideas"), "Chat: travel ideas");
         assert_eq!(automatic_title(&"界".repeat(100)).chars().count(), 64);
+    }
+
+    #[test]
+    fn checkout_probe_is_current_and_limited_to_the_exact_registration() {
+        let _guard = super::super::tests::general_lock();
+        super::super::tests::temp_home();
+        let dir = tempfile::tempdir().unwrap();
+        let root = pons_platform::paths::canonicalize(dir.path()).unwrap();
+        let repo = registry::add(&root, Some("MarkerFixture")).unwrap().path;
+        let status = || checkout_status(Some(&repo));
+        assert_eq!(checkout_status(None), "not_connected");
+        assert_eq!(status(), "unavailable");
+        let marker = root.join(".git");
+        fs::write(&marker, "gitdir: never-open-this").unwrap();
+        assert_eq!(status(), "git_marker_present");
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert_eq!(status(), "git_marker_present");
+        registry::remove(&root).unwrap();
+        assert_eq!(status(), "unregistered");
     }
 
     #[test]

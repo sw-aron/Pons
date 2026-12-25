@@ -2229,6 +2229,14 @@ An independent chat with a bound MCP server sees just
 `pons_chat_threads` with `op=snapshot`. It accepts no thread selector.
 The current session and running turn must still match. The projection
 includes queue size, pending counts, phase, hold and connection status.
+Both owner and active chat snapshots distinguish a saved connection
+from local checkout availability. The checkout field reports
+`not_connected`, `unregistered`, `unknown`, `unavailable` or
+`git_marker_present`. Only a unique exact registry path that still
+resolves to itself is probed. A regular .git file or directory suffices
+for presence. No pointer contents are read. This never establishes
+repository identity, permissions or a clean tree. Changes invalidate the
+owner snapshot cursor.
 It omits transcript, identifiers, paths, approval handles and worker data.
 Claude under the external sandbox retains an empty tool set until a
 dedicated sandbox channel can enforce this scope.

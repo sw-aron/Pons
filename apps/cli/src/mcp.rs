@@ -6341,7 +6341,7 @@ impl ServerHandler for PonsMcp {
             if matches!(&self.enforcement, Some(Ok(_))) {
                 tools.push(serde_json::from_value(serde_json::json!({
                     "name":"pons_chat_threads",
-                    "description":"Read current conversation status only. No repository, history or action access.",
+                    "description":"Check current conversation status and linked Git marker availability on this host. No file contents, history or project actions.",
                     "inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["snapshot"]}},"required":["op"],"additionalProperties":false}
                 })).map_err(|_| McpError::internal_error("invalid snapshot schema",None))?);
             }
