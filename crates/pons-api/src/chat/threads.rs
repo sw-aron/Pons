@@ -912,7 +912,17 @@ fn snapshot(
         if summary.history_truncated {
             view["truncated"] = json!(true);
         }
-        if let Some(outcome) = summary.latest {
+        if let Some(outcome @ landing::Outcome::RecordedLocally { commit_id, .. }) = summary.latest
+        {
+            // Read only the owner's existing cache. Do not run git, contact
+            // a provider or substitute a different commit's CI status.
+            if let Some((health, checked_at)) = checkpoint::cached_ci(root, commit_id) {
+                view["checks"] = json!(health);
+                view["check_evidence"] = json!({
+                    "source": "trunk_cache", "commit_id": commit_id,
+                    "checked_at_secs": checked_at, "scope": "last_verified_result"
+                });
+            }
             view["last_verified_result"] = json!(outcome);
             view["last_verified_result"]["kind"] = json!("local_landing");
         }

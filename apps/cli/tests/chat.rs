@@ -3260,6 +3260,37 @@ fn nested_landing_approval_cannot_outlive_a_hold_and_release() {
     ]);
     assert_eq!(unchanged["unchanged"], true);
     assert!(unchanged.get("last_verified_result").is_none());
+    let checked = pons_core::trunk::now();
+    let cache = |at: i64| {
+        let state = json!({(catalog[0]["repo"].as_str().unwrap()): {
+            "head":last["commit_id"], "health":"red", "checked_at":at,
+            "failed_checks":["private check name"]
+        }});
+        std::fs::write(env.home.join("trunk.json"), state.to_string()).unwrap();
+    };
+    let poll = |prev: &Value| {
+        env.json(&[
+            "chat",
+            "threads",
+            "snapshot",
+            "--thread-id",
+            id,
+            "--cursor",
+            prev["cursor"].as_str().unwrap(),
+        ])
+    };
+    cache(checked);
+    let fresh = poll(&snapshot);
+    assert_eq!(fresh["checks"], "red");
+    assert_eq!(fresh["check_evidence"]["commit_id"], last["commit_id"]);
+    assert_eq!(fresh["check_evidence"]["checked_at_secs"], checked);
+    assert!(!fresh.to_string().contains("private check name"));
+    assert_eq!(poll(&fresh)["unchanged"], true);
+    cache(checked - 121);
+    let stale = poll(&fresh);
+    assert_eq!(stale["checks"], "unknown");
+    assert!(stale.get("check_evidence").is_none());
+    assert_eq!(stale["last_verified_result"], *last);
     child.kill().unwrap();
 }
 

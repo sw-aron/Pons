@@ -118,6 +118,27 @@ fn head(repo: &str) -> Option<String> {
     (out.status.success() && revision(value)).then(|| value.to_owned())
 }
 
+// Allow two one-minute trunk watcher intervals. A cached observation is
+// evidence for this revision alone, never an authorization to proceed.
+const MAX_CI_AGE_SECS: i64 = 120;
+
+fn recent_ci(report: &trunk::RepoTrunk, sha: &str, now: i64) -> Option<(trunk::Health, i64)> {
+    let checked = report.checked_at?;
+    if report.error.is_some()
+        || (!report.failed_checks.is_empty() && report.health != Some(trunk::Health::Red))
+        || report.head.as_deref() != Some(sha)
+        || checked <= 0
+        || !(0..=MAX_CI_AGE_SECS).contains(&now.checked_sub(checked)?)
+    {
+        return None;
+    }
+    Some((report.health?, checked))
+}
+
+pub(super) fn cached_ci(repo: &Path, sha: &str) -> Option<(trunk::Health, i64)> {
+    recent_ci(&trunk::read_state(repo), sha, trunk::now())
+}
+
 fn current(root: &Path, repo: Option<&str>) -> Result<Snapshot, String> {
     // read_state() defaults on errors, which could incorrectly erase a hold
     // or report no pending decisions. Require a complete canonical snapshot.
@@ -129,13 +150,7 @@ fn current(root: &Path, repo: Option<&str>) -> Result<Snapshot, String> {
     let source_revision = repo.and_then(head);
     let ci = repo
         .zip(source_revision.as_deref())
-        .and_then(|(repo, sha)| {
-            let report = trunk::read_state(Path::new(repo));
-            (report.error.is_none()
-                && report.head.as_deref() == Some(sha)
-                && report.checked_at.is_some())
-            .then_some(report)
-        });
+        .and_then(|(repo, sha)| cached_ci(Path::new(repo), sha));
     let scope = digest(&state.repo);
     if state.landing_receipts.iter().any(|r| !r.valid(&scope)) {
         return Err("invalid landing evidence, preserve for recovery".into());
@@ -151,8 +166,8 @@ fn current(root: &Path, repo: Option<&str>) -> Result<Snapshot, String> {
         observed_ms: now_ms(),
         target: repo.map(digest),
         source_revision,
-        cached_ci: ci.as_ref().and_then(|c| c.health),
-        ci_checked_at: ci.and_then(|c| c.checked_at),
+        cached_ci: ci.map(|(health, _)| health),
+        ci_checked_at: ci.map(|(_, time)| time),
         decisions_rev: state.decisions_rev,
         decisions: state.decisions.iter().map(Choice::from).collect(),
         held: held(root)?,
@@ -430,6 +445,35 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         chat::open(&root, None).unwrap();
         root
+    }
+
+    #[test]
+    fn cached_checks_require_same_revision_and_recent_successful_observation() {
+        let sha = "a".repeat(40);
+        let mut report = trunk::RepoTrunk {
+            head: Some(sha.clone()),
+            checked_at: Some(1000),
+            health: Some(trunk::Health::Red),
+            ..Default::default()
+        };
+        assert_eq!(
+            recent_ci(&report, &sha, 1120),
+            Some((trunk::Health::Red, 1000))
+        );
+        assert_eq!(recent_ci(&report, &sha, 1121), None);
+        assert_eq!(recent_ci(&report, &sha, 999), None);
+        assert_eq!(recent_ci(&report, &"b".repeat(40), 1001), None);
+        report.error = Some("unavailable".into());
+        assert_eq!(recent_ci(&report, &sha, 1001), None);
+        report.error = None;
+        report.health = Some(trunk::Health::Green);
+        report.failed_checks.push("contradictory failure".into());
+        assert_eq!(recent_ci(&report, &sha, 1001), None);
+        report.failed_checks.clear();
+        report.checked_at = Some(i64::MIN);
+        assert_eq!(recent_ci(&report, &sha, 1001), None);
+        report.checked_at = None;
+        assert_eq!(recent_ci(&report, &sha, 1001), None);
     }
 
     #[test]

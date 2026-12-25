@@ -2339,6 +2339,14 @@ project or conversation invalidates that report. This historical result
 cannot establish current HEAD, CI, publication or deployment. A repository
 link in another chat conveys no access to these results.
 
+Snapshot checks refer only to that last verified landing. Checkpoint checks
+refer to the observed checkout revision. Both require a matching commit in
+the local trunk watcher cache, a successful read and a timestamp within
+the past 120 seconds (two watcher intervals). Future, stale, failed or
+mismatched observations leave checks unknown. Snapshot evidence names
+the source, commit, scope and observation time in Unix seconds. Expiry
+changes the cursor. A status read never triggers a network refresh.
+
 New queued steps retain a private fingerprint of the item, lane, repository
 and change. Enforced project calls also bind the originating chat and hold
 generation. The advancing process checks these before launch. A changed
