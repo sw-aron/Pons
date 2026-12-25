@@ -79,6 +79,7 @@ pub mod progress;
 pub mod secrets;
 pub mod shell;
 pub mod tasks;
+pub mod threads;
 pub mod tool_policy;
 pub mod waiting;
 
@@ -2044,6 +2045,79 @@ pub(crate) fn read_entries(dir: &Path) -> Vec<ChatEntry> {
         .collect()
 }
 
+/// Most opens need just the last page. Read backwards from a fixed EOF,
+/// skipping an incomplete final line. A line can span several chunks.
+fn recent_entries(dir: &Path, limit: usize) -> std::io::Result<Vec<ChatEntry>> {
+    let mut entries = Vec::new();
+    if limit == 0 {
+        return Ok(entries);
+    }
+    let mut file = File::open(dir.join("transcript.jsonl"))?;
+    let mut pos = file.seek(SeekFrom::End(0))?;
+    let mut block = vec![0; 65536];
+    let mut reversed = Vec::new();
+    let mut complete = false;
+    while pos > 0 && entries.len() < limit {
+        let size = pos.min(block.len() as u64) as usize;
+        pos -= size as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut block[..size])?;
+        for &b in block[..size].iter().rev() {
+            if b == b'\n' {
+                if complete {
+                    reversed.reverse();
+                    if let Ok(entry) = serde_json::from_slice(&reversed) {
+                        entries.push(entry);
+                        if entries.len() == limit {
+                            break;
+                        }
+                    }
+                    reversed.clear();
+                }
+                complete = true;
+            } else if complete {
+                reversed.push(b)
+            }
+        }
+    }
+    if entries.len() < limit {
+        reversed.reverse();
+        if let Ok(entry) = serde_json::from_slice(&reversed) {
+            entries.push(entry)
+        }
+    }
+    entries.reverse();
+    Ok(entries)
+}
+
+#[test]
+fn recent_entries_match_full_read_across_chunk_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries: Vec<_> = (1..=6)
+        .map(|seq| ChatEntry {
+            seq,
+            ts: 0,
+            turn: None,
+            line: None,
+            entry: ChatEntryKind::Notice {
+                text: "語".repeat(if seq == 4 { 50000 } else { 3 }),
+            },
+        })
+        .collect();
+    append_entries(dir.path(), &entries).unwrap();
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("transcript.jsonl"))
+        .unwrap();
+    file.write_all(b"bad line\npartial").unwrap();
+    for n in [0, 1, 2, 3, 6, 20] {
+        assert_eq!(
+            recent_entries(dir.path(), n).unwrap(),
+            entries[entries.len().saturating_sub(n)..]
+        );
+    }
+}
+
 /// Entries after `since` that were archived with ended sessions (newest
 /// sessions first, stopping at one that has none), oldest first. A cursor
 /// taken before a session ended still sees the end of that session (its
@@ -2097,7 +2171,11 @@ pub fn log(
     let mut decisions_then = decisions_rev;
     loop {
         shell::try_catch_up(&target);
-        let mut entries = read_entries(&dir);
+        let mut entries = if since.is_none() {
+            recent_entries(&dir, limit.unwrap_or(200)).unwrap_or_else(|_| read_entries(&dir))
+        } else {
+            read_entries(&dir)
+        };
         if let Some(since) = since {
             entries.retain(|e| e.seq > since);
             if entries.first().is_none_or(|e| e.seq > since + 1) {
@@ -3323,7 +3401,7 @@ pub(crate) mod tests {
     #[test]
     fn prompt_has_the_sizing_rules_and_guardrails() {
         for rule in [
-            "state a one-line sizing plan",
+            "Keep sizing internal",
             "**Small**",
             "No tester, reviewer or retries",
             "**Medium**",
@@ -3346,7 +3424,7 @@ pub(crate) mod tests {
             "Open in\nTerminal",
             "Never tell them to use Claude Code's\nTerminal panel",
             // Decisions are recorded, not only asked in the reply (L116).
-            "Still ask in your reply",
+            "Ask once on the card",
             "`AskUserQuestion` only when you can't go on",
         ] {
             assert!(PROMPT.contains(rule), "prompt lacks {rule:?}");

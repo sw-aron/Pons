@@ -1784,6 +1784,8 @@ enum DecisionCommand {
 
 #[derive(Subcommand)]
 enum ChatCommand {
+    /// Manage local conversations. Create queues a message without starting a provider.
+    Threads(mcp::ThreadArgs),
     /// Send the main chat a message. It runs now, or after the running turn.
     Send {
         #[arg(default_value = "")]
@@ -8336,6 +8338,12 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
             let last = log.status.last_seq.max(since.unwrap_or(0));
             follow_chat(cwd, out, last, None).await.map(|_| ())
         }
+        ChatCommand::Threads(args) => {
+            let view: serde_json::Value = call(cwd, args.request()?).await?;
+            out.print(&view, || {
+                serde_json::to_string_pretty(&view).unwrap_or_default()
+            })
+        }
         ChatCommand::Open { limit } => {
             let opened: pons_api::ChatOpened =
                 call(cwd, Request::ChatOpen { limit: Some(limit) }).await?;
@@ -9964,6 +9972,7 @@ mod tests {
             ("chat send", "pons_chat_send"),
             ("chat log", "pons_chat_log"),
             ("chat open", "pons_chat_open"),
+            ("chat threads", "pons_chat_threads"),
             ("chat status", "pons_chat_status"),
             ("chat stop", "pons_chat_stop"),
             ("chat unsend", "pons_chat_unsend"),

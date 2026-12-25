@@ -911,6 +911,7 @@ pub const CHAT_SESSION_TOOLS: &[&str] = &["pons_chat_handoff_end"];
 /// The policy ([`decide`]), the deny rules of chats and agents, and `pons
 /// mcp` itself all refuse what's in this list.
 pub const OWNER_ONLY: &[&str] = &[
+    "pons_chat_threads",
     // Approvals, questions and the approval mode (#144).
     "pons_approve",
     "pons_chat_answer",

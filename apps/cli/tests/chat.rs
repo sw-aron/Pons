@@ -3310,3 +3310,45 @@ fn handoff_end_is_self_only_and_next_turn_is_briefed() {
     assert!(env.prompt(1).contains("done"));
     assert!(!env.args(1).contains(&"--resume".to_owned()));
 }
+
+#[test]
+fn thread_catalog_retries_across_clients_and_refuses_run_access() {
+    let env = Env::new();
+    let (mut server, mut mcp) = start_mcp(&env, &[]);
+    let (error, result) = mcp.call_tool(
+        "pons_chat_threads",
+        json!({"op":"create","request_id":"first","message":"private fixture"}),
+    );
+    assert!(!error, "{result}");
+    let created: Value = serde_json::from_str(&result).unwrap();
+    drop(mcp);
+    server.wait().unwrap();
+    let retry = env.json(&[
+        "chat",
+        "threads",
+        "create",
+        "--request-id",
+        "first",
+        "--message",
+        "private fixture",
+    ]);
+    assert_eq!(created, retry);
+    assert_eq!(
+        env.json(&["chat", "threads", "list"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(env.processes(), 0);
+    let (mut server, mut mcp) = start_mcp(&env, &[("PONS_CHAT", env.root.to_str().unwrap())]);
+    for request in [
+        json!({"op":"list"}),
+        json!({"op":"open","thread_id":created["thread_id"]}),
+    ] {
+        let (error, result) = mcp.call_tool("pons_chat_threads", request);
+        assert!(error && !result.contains("private fixture"), "{result}");
+    }
+    drop(mcp);
+    server.wait().unwrap();
+}

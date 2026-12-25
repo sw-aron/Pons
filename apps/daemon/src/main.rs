@@ -571,7 +571,12 @@ async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
                 // MCP connections' servers (L127): ponsd calls them, with
                 // their tokens, for runs on this machine; only from here.
                 // General reaching another machine (L117): the same.
-                let result = if envelope.request.is_mcp_connection() {
+                let result = if let Request::ChatThreads { operation } = envelope.request {
+                    tokio::task::spawn_blocking(move || pons_api::chat::threads::serve(operation))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r)
+                } else if envelope.request.is_mcp_connection() {
                     mcp_connection(envelope).await
                 } else if envelope.request.is_connector() {
                     connector(envelope).await

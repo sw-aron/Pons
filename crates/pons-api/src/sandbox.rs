@@ -823,7 +823,7 @@ mod tests {
         let mut places = places(&home);
         places.path = [
             "/usr/bin",
-            "/opt/homebrew/bin",
+            "/opt/homebrew/pons-test-empty/bin",
             "/opt/homebrew/var/bin",
             "/Applications/Pons.app/Contents/MacOS",
         ]

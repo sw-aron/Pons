@@ -502,6 +502,8 @@ pub enum Request {
         cursor: Option<String>,
         issues: Vec<pons_core::issues::SyncedIssue>,
     },
+    /// Local owner socket only. A repo grant cannot enumerate personal threads.
+    ChatThreads { operation: chat::threads::Operation },
     /// Send the repo's main chat a message. It runs as the next turn, queued
     /// behind a running one (see `chat`). Never handled by the repo's owner
     /// thread: `ponsd` runs chat turns itself, else a `pons chat worker`.
@@ -1665,6 +1667,9 @@ impl Request {
     /// a client guard for an intact run environment, not authentication of
     /// a person against a same-user process that controls its environment.
     fn refuse_in_runs(&self) -> Result<(), String> {
+        if matches!(self, Request::ChatThreads { .. }) && chat::approvals::in_run() {
+            return Err("the conversation catalog is only available to the owner".into());
+        }
         if matches!(
             self,
             Request::ChatDecisionAnswer { .. } | Request::ChatDecisionDismiss { .. }
@@ -1701,6 +1706,7 @@ impl Request {
         use pons_core::permissions::Action;
         match self {
             r if !r.is_write() => Action::Read,
+            Request::ChatThreads { .. } => Action::Settings,
             Request::Approve { .. } => Action::Approve,
             Request::ChatSend { subscription, model, effort, .. }
                 if subscription.is_some() || model.is_some() || effort.is_some() => Action::Settings,
@@ -1965,6 +1971,9 @@ pub async fn execute(repo: &PonsRepo, request: Request) -> Result<Value, String>
     }
     let err = |e: pons_engine::Error| e.to_string();
     match request {
+        Request::ChatThreads { .. } => {
+            Err("conversation catalog requires the local owner socket".into())
+        }
         Request::Ping => json(ping_info()),
         // ponsd's socket takes these first; anywhere else no token is read.
         Request::McpConnectionTools
@@ -3162,6 +3171,7 @@ pub async fn run_local(repo: PathBuf, mut request: Request) -> Result<Value, Str
             .map_err(|e| e.to_string())?;
         runtime.block_on(async move {
             match request {
+                Request::ChatThreads { operation } => return chat::threads::serve(operation),
                 Request::Ping => return Ok(ping_info()),
                 Request::Version => return Ok(version_info()),
                 Request::Init { lanes_dir } => return init(&repo, lanes_dir).await,

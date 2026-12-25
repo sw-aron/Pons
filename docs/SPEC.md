@@ -2169,6 +2169,23 @@ checks, on every system, that `pons ask`, a saved queue entry and a fixer
 (with Codex in its own sandbox) don't start while the settings can't be read,
 and do once they can.
 
+## Conversation storage (#312)
+
+The local owner can use `pons_chat_threads` or `pons chat threads` with
+`create`, `list`, `open`, `connect` and `rename`. The daemon's local socket
+and the offline fallback share a locked catalog under `$PONS_HOME/threads`.
+Create takes a unique request ID and optional registered repository and message.
+Retrying the same request returns the current thread, even after a rename or
+connection. Reusing a key for different inputs fails. The opening message
+is queued durably. This catalog operation alone starts no provider.
+
+A thread has a durable ID independent of its provider sessions. Its private
+workspace needs no Git checkout. Connecting a repository preserves the
+workspace and conveys no grants. List discovers existing General and
+registered project histories in place. Legacy runners, decisions, watches
+and sessions keep their existing roots. The catalog is unavailable to
+agent runs and remote repository callers pending scoped routing.
+
 ## Pons chat (M8)
 
 Each registered repo has one **main chat**: a Claude Code or opt-in Codex conversation that
@@ -2214,8 +2231,7 @@ answer questions from the code without a lane; for small changes create its
 own lane (`pons_lane_new`, the request as intent or `issue=`), edit inside the
 lane path, review, `pons_land test=true`, leave a `pons_note`; ask when
 unclear; use issues; never approve protected paths or waive secrets. Work is
-**sized first** (#82): before doing anything the chat states a one-line
-sizing plan, so overkill is visible, then:
+**sized first** (#82): the chat sizes work internally and leads with the outcome.
 
 | Size | Shape |
 |---|---|
@@ -2748,8 +2764,10 @@ round Stop (the only red in the app, a state colour) while a turn runs;
 "Stop and drop queue" (`clear_queue`, after a confirmDialog) shows while
 messages are queued, and New session (`chat_reset`, after a confirmDialog)
 sits in the header. A new-session notice ("started session N", "session N ended") clears what came
-before it. Unknown entry kinds render as notices. The chat fills the width it
-has. A sent message has its
+before it. Unknown entry kinds render as notices. The transcript and composer share a centered column with a 40rem
+reading measure and 1rem prose. Controls retain compact type. Nested lists
+preserve paragraphs. An unfinished fence allows copying. Shell actions
+require a closed fence and the existing password checks. A sent message has its
 time to its right (with the date if it wasn't today), in the margin so
 messages line up; without room there, on hover. The transcript ends above
 the composer however tall it gets (text, chips, window size): a reader at the
@@ -4056,8 +4074,8 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   person's message with the answer, `after` the chat's last `seq` when it was
   recorded. At most 30 open; the 50 latest closed are kept. The question,
   labels and reasons are cut to one line (so they can't pose as more of the
-  message that quotes them), `recommended` must be one of the labels, and a
-  question that's already open is refused.
+  message that quotes them), `recommended` must be one of the labels, and an
+  identical normalized retry by the same named caller returns its existing open card. Conflicting duplicates are refused.
 - **Across sessions (L156).** Ending, resetting or handing off a session
   closes no decisions: the person may still want to answer them. They're
   carried over instead, and the session that inherits them owns them. A
@@ -4159,7 +4177,7 @@ what needs deciding in their answer). `crates/pons-api/src/chat/decisions.rs`.
   protected paths, waive secrets or answer a permission request. Everything
   the agent wrote renders as plain text.
 - **Prompts.** Both chats are told to record every real decision they leave
-  with the person, still ask in the reply, mark what's answered there,
+  with the person once on a card with consequences and a recommendation, mark what's answered in chat,
   withdraw what's stale, and keep `AskUserQuestion` for when they can't go
   on. A fresh session's briefing lists the open ones.
 - **Hard to miss (L138).** On desktop and phone the toggle is marked in the
@@ -7000,6 +7018,10 @@ and push notifications are easier in Expo. The desktop stays on Tauri
 because it needs the Rust engine in-process; the phone never runs it.
 
 ### Phone chat navigation and activity
+
+Switching chat or host retires outstanding and queued polls and callbacks.
+The new client opens its own session with a fresh cursor and decision revision.
+
 
 In Chats, General stays above a divider and the scrolling project threads.
 Idle chats show only their names. A project name opens its main chat and

@@ -54,6 +54,7 @@ pons_chat_show	allow	allow
 pons_chat_status	allow	allow
 pons_chat_stop	deny	deny
 pons_chat_task_stop	deny	deny
+pons_chat_threads	deny	deny
 pons_chat_unsend	deny	deny
 pons_checkpoints	allow	allow
 pons_cli_install	deny	deny

@@ -263,6 +263,39 @@ pub struct ChatLogArgs {
     pub repo: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema, clap::Args, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadArgs {
+    /// create, list, open, rename or connect.
+    op: String,
+    /// Stable retry key for create. Use a fresh key per intentional chat.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+    /// ID returned by create or list.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+    /// Existing registered repository name or path for create or connect.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    /// Opening message to queue on creation.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    /// Exact replacement title for rename.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+impl ThreadArgs {
+    pub fn request(self) -> serde_json::Result<Request> {
+        let operation = serde_json::from_value(serde_json::to_value(self)?)?;
+        Ok(Request::ChatThreads { operation })
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChatOpenArgs {
     /// How many of the session's last entries to return (default 200).
@@ -4156,6 +4189,24 @@ repo through Pons); every pons_chat_* tool takes it."
     }
 
     #[tool(
+        description = "Local owner conversation catalog. Create, list, open, rename or connect a thread. Creation queues an optional opening message without starting a provider."
+    )]
+    async fn pons_chat_threads(
+        &self,
+        Parameters(args): Parameters<ThreadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if self.enforcement.is_some() || std::env::var_os("PONS_DOOR").is_some() {
+            return Self::reply::<()>(Err("owner only".into()));
+        }
+        self.run(
+            None,
+            args.request()
+                .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Open the main chat: creates its current session if there isn't one (created=true) and returns the \
 session's last `limit` entries (default 200) and status. Doesn't start the agent or cost anything: the selected provider runs when the \
 first message is sent with pons_chat_send (status.agent_started says whether it has run this session). repo=\"@general\" \
@@ -4458,8 +4509,7 @@ is recommended and why. all=true adds the latest closed ones with their state (a
 
     #[tool(
         description = "Record decisions you're asking the owner for (L116), so they don't get lost in the chat: each shows by \
-the composer and on the Decisions page until it's answered, with your options as buttons. Doesn't wait: carry on, and ask in \
-your reply too. The owner's click arrives as their message (\"Decision <id>: ... My answer: ...\"); if they answer in the chat \
+the composer and on the Decisions page until it's answered, with your options as buttons. Doesn't wait: carry on without repeating the question in prose. The owner's click arrives as their message (\"Decision <id>: ... My answer: ...\"); if they answer in the chat \
 instead, use pons_decision_mark."
     )]
     async fn pons_decision_add(
