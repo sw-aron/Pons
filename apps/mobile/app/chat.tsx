@@ -9,7 +9,7 @@
 // chat (L112, repo = GENERAL_CHAT) is this screen without the queued exit.
 import { chatCost, type ChatChoice, approvalModeLabel, GENERAL_CHAT, type ApprovalMode } from "@pons/client";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
-import { useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { ChatModelPicker } from "../components/ChatModelPicker";
 import { ChatView } from "../components/Chat";
@@ -34,18 +34,17 @@ export default function MainChat() {
   const general = repo === GENERAL_CHAT;
   const name = general ? "General" : (repo.split("/").pop() ?? repo);
   // The first load opens the session; later ones (even before any entry) only read.
-  const opened = useRef<string | null>(null);
-  const chat = useFollowChat(
-    `main:${repo}`,
-    async (since) => {
+  const load = useMemo(() => {
+    let opened = false;
+    return async (since: number | undefined) => {
       if (since !== undefined) return client.chatLog(repo, { since });
-      if (opened.current === repo) return client.chatLog(repo, { limit: 300 });
+      if (opened) return client.chatLog(repo, { limit: 300 });
       const log = await client.chatOpen(repo, { limit: 300 });
-      opened.current = repo;
+      opened = true;
       return log;
-    },
-    repo,
-  );
+    };
+  }, [client, repo]);
+  const chat = useFollowChat(`main:${repo}`, load, repo);
   const st = chat.status;
   const options = usePoll(() => client.chatAgentOptions(repo), [repo], 60000);
   const [choice, setChoice] = useState<ChatChoice>({});

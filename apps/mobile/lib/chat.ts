@@ -3,8 +3,9 @@
 // slower while the stream is up).
 import { errorText, GENERAL_CHAT, type ChatEntry, type ChatStatus, type Decision } from "@pons/client";
 import { useFocusEffect } from "expo-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { closeDecisionStatus, readDecisionStatus, type DecisionStatus } from "./decisionRules";
+import { chatPoll } from "./chatPoll";
 import { useSession } from "./session";
 
 export interface Followed<S extends ChatStatus> {
@@ -39,52 +40,54 @@ export function useFollowChat<S extends ChatStatus>(
   // Polls, events and replies to what's done here race; decisions come only
   // from a status at least as new as the one shown (`decisions_rev`,
   // decision-sync), so an overtaken poll can't bring back a dismissed one.
-  const setStatus = useCallback((next: S) => setShown((shown) => readDecisionStatus(shown, next)), []);
-  const closeDecision = useCallback((done: Decision) => setShown((shown) => closeDecisionStatus(shown, done)), []);
+  // A new identity even across A -> B -> A. Replies to actions on the
+  // previous screen (e.g. a dismissal with the same local id) expire too.
+  const scope = useMemo(() => Symbol(key), [key, client]);
+  const active = useRef<symbol | null>(null);
+  const lastSeq = useRef<number | undefined>(undefined);
+  useLayoutEffect(() => { lastSeq.current = entries.at(-1)?.seq; }, [entries]);
+  const setStatus = useCallback((next: S) => {
+    if (active.current === scope) setShown((shown) => readDecisionStatus(shown, next));
+  }, [scope]);
+  const closeDecision = useCallback((done: Decision) => {
+    if (active.current === scope) setShown((shown) => closeDecisionStatus(shown, done));
+  }, [scope]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const lastSeq = useRef<number | undefined>(undefined);
   const loadRef = useRef(load);
-  loadRef.current = load;
-  const busy = useRef(false);
-  const queued = useRef<boolean | null>(null);
+  useLayoutEffect(() => { loadRef.current = load; }, [load]);
+  const poll = useRef<{ refresh(full?: boolean): Promise<void> } | null>(null);
+  const fetchNew = useCallback(async () => {
+    if (active.current === scope) await poll.current?.refresh();
+  }, [scope]);
 
-  const fetchNew = useCallback(async (full = false) => {
-    if (busy.current) {
-      queued.current = full || queued.current === true;
-      return;
-    }
-    busy.current = true;
-    try {
-      const since = full ? undefined : lastSeq.current;
-      const log = await loadRef.current(since);
-      setStatus(log.status);
-      setEntries((have) => {
-        const next = full ? log.entries : mergeEntries(have, log.entries);
-        lastSeq.current = next.length ? next[next.length - 1].seq : lastSeq.current;
-        return next;
-      });
-      setError(null);
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      busy.current = false;
-      setLoading(false);
-      if (queued.current !== null) {
-        const full = queued.current;
-        queued.current = null;
-        void fetchNew(full);
-      }
-    }
-  }, [setStatus]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
+    active.current = scope;
+    lastSeq.current = undefined;
     setEntries([]);
     setShown({ status: null, closed: new Map() });
+    setError(null);
     setLoading(true);
-    lastSeq.current = undefined;
-    void fetchNew(true);
-  }, [key, client, fetchNew]);
+    const current = chatPoll(
+      (full) => loadRef.current(full ? undefined : lastSeq.current),
+      (log, full) => {
+        setStatus(log.status);
+        setEntries((have) => full ? log.entries : mergeEntries(have, log.entries));
+        setError(null);
+        setLoading(false);
+      },
+      (e) => {
+        setError(errorText(e));
+        setLoading(false);
+      },
+    );
+    poll.current = current;
+    void current.refresh(true);
+    return () => {
+      active.current = null;
+      current.dispose();
+    };
+  }, [scope, setStatus]);
 
   // General is addressed by an id, but chat events keep the host's
   // workspace path, as returned in status (the same shape as repo chats).
@@ -100,22 +103,18 @@ export function useFollowChat<S extends ChatStatus>(
   useEffect(() => {
     if (!eventRepo) return;
     return subscribe((e) => {
-      if (e.type !== "chat" || (e as { repo?: string }).repo !== eventRepo) return;
+      if (active.current !== scope || e.type !== "chat" || (e as { repo?: string }).repo !== eventRepo) return;
       const ev = e as { event: string; entry?: ChatEntry; status?: S };
       if (ev.event === "entry" && ev.entry) {
         const entry = ev.entry;
-        setEntries((have) => {
-          const next = mergeEntries(have, [entry]);
-          lastSeq.current = next.length ? next[next.length - 1].seq : lastSeq.current;
-          return next;
-        });
+        setEntries((have) => mergeEntries(have, [entry]));
       } else if (ev.event === "status" && ev.status) {
         setStatus(ev.status);
       } else {
         void fetchNew();
       }
     });
-  }, [eventRepo, subscribe, fetchNew, setStatus]);
+  }, [eventRepo, subscribe, fetchNew, setStatus, scope]);
 
   return { entries, status, error, loading, refresh: () => fetchNew(), setStatus, closeDecision };
 }
