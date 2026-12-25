@@ -2332,6 +2332,15 @@ local checkout evidence for an authorized thread. File presence establishes
 neither authority nor a deployment baseline. Unknown visibility, access or
 state provenance blocks a change. Preflight reads no state contents.
 
+For a nested Terraform root, pass a checkout-relative `state_root` to
+preflight. Each directory must be a real directory beneath the registered
+checkout. The report covers only that directory's local state, backup and
+lock markers. Missing local files cannot establish deletion or justify
+recreation. A backup without a primary requires a recovery check. The
+optional full `expected_revision` compares against HEAD only. A match
+cannot establish review, provenance or permission. A hold takes priority
+while independent read-only observations remain available.
+
 Checkpoint reads reconcile the current thread’s canonical decisions and
 cached check evidence. Observe persists a redacted record. Hold records
 a stop on future operational work. It does not interrupt active processes.

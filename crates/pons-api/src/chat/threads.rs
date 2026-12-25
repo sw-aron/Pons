@@ -39,6 +39,8 @@ pub enum Operation {
     },
     Preflight {
         thread_id: String,
+        state_root: Option<String>,
+        expected_revision: Option<String>,
     },
     Snapshot {
         thread_id: String,
@@ -465,7 +467,7 @@ pub fn dispatch(
         | Operation::Observe { thread_id }
         | Operation::Hold { thread_id }
         | Operation::ReleaseHold { thread_id }
-        | Operation::Preflight { thread_id }
+        | Operation::Preflight { thread_id, .. }
         | Operation::Snapshot { thread_id, .. }
         | Operation::Send { thread_id, .. }
         | Operation::Stop { thread_id }
@@ -509,7 +511,12 @@ pub fn dispatch(
                 _ => unreachable!(),
             };
         }
-        Operation::Preflight { .. } => {
+        Operation::Preflight {
+            state_root,
+            expected_revision,
+            ..
+        } => {
+            let held = checkpoint::held(&record.root(&base)).ok();
             let repo = record.thread.repo.clone();
             drop(lock);
             if let Some(path) = &repo
@@ -517,7 +524,12 @@ pub fn dispatch(
             {
                 return Err("repository is no longer registered".into());
             }
-            return Ok(preflight::inspect(repo.as_deref().map(Path::new)));
+            return preflight::scoped(
+                repo.as_deref().map(Path::new),
+                state_root.as_deref(),
+                expected_revision.as_deref(),
+                held,
+            );
         }
         Operation::Snapshot { cursor, .. } => {
             let thread = record.thread.clone();

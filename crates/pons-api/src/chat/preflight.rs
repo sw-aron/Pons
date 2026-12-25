@@ -84,7 +84,7 @@ fn revision(root: &Path) -> io::Result<String> {
 
 /// Unverified candidates must never route a write. Missing local files say
 /// nothing about remote state, nested roots, resources, or permission to act.
-pub fn inspect(repo: Option<&Path>) -> Value {
+fn inspect(repo: Option<&Path>) -> Value {
     let path = std::env::var_os("PATH").and_then(|paths| {
         std::env::join_paths(
             std::env::split_paths(&paths)
@@ -132,12 +132,6 @@ pub fn inspect(repo: Option<&Path>) -> Value {
         }
     }
     report["execution_identity"]["owns_checkout"] = json!(pons_platform::fs::is_mine(root).ok());
-    report["state"]["root_file"] =
-        json!(match fs::symlink_metadata(root.join("terraform.tfstate")) {
-            Ok(m) if m.is_file() => "local_candidate",
-            Ok(_) => "unknown",
-            Err(e) => visibility(&e),
-        });
     match revision(root) {
         Ok(hash) => {
             report["revision"] = json!(hash);
@@ -150,6 +144,118 @@ pub fn inspect(repo: Option<&Path>) -> Value {
         }
     }
     report
+}
+
+// Keep selectors portable, bounded and outside hidden metadata trees.
+// A denied or unreadable ancestor must not become "the state is absent".
+fn module_dir(root: &Path, selector: Option<&str>) -> io::Result<std::path::PathBuf> {
+    let mut current = root.to_owned();
+    if let Some(relative) = selector {
+        for part in relative.split('/') {
+            current.push(part);
+            if !fs::symlink_metadata(&current)?.is_dir()
+                || pons_platform::paths::canonicalize(&current)? != current
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        fs::read_dir(&current)?;
+    }
+    Ok(current)
+}
+
+fn file_status(dir: &Path, name: &str, present: &'static str) -> &'static str {
+    match fs::symlink_metadata(dir.join(name)) {
+        Ok(m) if m.is_file() => present,
+        Ok(_) => "unknown",
+        Err(e) => visibility(&e),
+    }
+}
+
+/// The caller's expected revision is a comparison, never proof of review.
+/// Report module-local evidence even on a mismatched or held candidate.
+pub(super) fn scoped(
+    repo: Option<&Path>,
+    selector: Option<&str>,
+    expected: Option<&str>,
+    held: Option<bool>,
+) -> Result<Value, String> {
+    if selector.is_some_and(|path| {
+        path.len() > 512
+            || path.split('/').count() > 16
+            || path.split('/').any(|part| {
+                part.is_empty()
+                    || part.starts_with('.')
+                    || part.ends_with('.')
+                    || part.len() > 128
+                    || !pons_platform::paths::usable_name(part)
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+    }) {
+        return Err("invalid checkout-relative module directory".into());
+    }
+    if expected.is_some_and(|hash| {
+        !matches!(hash.len(), 40 | 64)
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || hash.bytes().all(|b| b == b'0')
+    }) {
+        return Err("expected a full Git revision".into());
+    }
+    let mut report = inspect(repo);
+    report["held"] = json!(held);
+    let comparison = match (expected, report["revision"].as_str()) {
+        (None, _) => "not_requested",
+        (Some(_), None) => "unknown",
+        (Some(want), Some(actual)) if want.eq_ignore_ascii_case(actual) => "matches_head",
+        _ => "mismatch",
+    };
+    report["revision_comparison"] = json!(comparison);
+    report["state"]["scope"] = json!(if selector.is_some() {
+        "module"
+    } else {
+        "checkout"
+    });
+    report["state"]["directory"] = json!("unknown");
+    if let Some(root) = repo
+        && report["checkout"] == "readable"
+    {
+        match module_dir(root, selector) {
+            Err(e) => {
+                report["state"]["directory"] = json!(visibility(&e));
+                report["missing_capability"] = json!("module_read");
+            }
+            Ok(dir) => {
+                let state = file_status(&dir, "terraform.tfstate", "local_candidate");
+                let backup = file_status(&dir, "terraform.tfstate.backup", "present");
+                let lock = file_status(&dir, ".terraform.tfstate.lock.info", "present");
+                report["state"]["directory"] = json!("readable");
+                report["state"]["root_file"] = json!(state);
+                report["state"]["backup"] = json!(backup);
+                report["state"]["lock_marker"] = json!(lock);
+                if [state, backup, lock]
+                    .iter()
+                    .any(|v| matches!(*v, "denied" | "unknown"))
+                {
+                    report["missing_capability"] = json!("state_metadata_read");
+                } else if lock == "present" {
+                    report["missing_capability"] = json!("verify_state_lock");
+                } else if state == "not_found" && backup == "present" {
+                    report["missing_capability"] = json!("verify_state_recovery");
+                }
+            }
+        }
+    }
+    if comparison == "mismatch" {
+        report["missing_capability"] = json!("reviewed_revision");
+    }
+    match held {
+        Some(true) => report["missing_capability"] = json!("owner_release"),
+        None => report["missing_capability"] = json!("hold_visibility"),
+        Some(false) => {}
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -184,7 +290,7 @@ mod tests {
             let state =
                 json!({"lineage": "private-marker", "serial": serial, "outputs": "never-return"});
             fs::write(tmp.path().join("terraform.tfstate"), state.to_string()).unwrap();
-            let report = inspect(Some(tmp.path()));
+            let report = scoped(Some(tmp.path()), None, None, Some(false)).unwrap();
             assert_eq!(report["state"]["root_file"], "local_candidate");
             assert_eq!(report["state"]["authority"], "unknown");
             assert_eq!(report["permissions"]["resource_read"], "unknown");
@@ -219,10 +325,79 @@ mod tests {
             &"a".repeat(4096),
         ] {
             fs::write(tmp.path().join(".git/HEAD"), bad).unwrap();
-            let report = inspect(Some(tmp.path()));
+            let report = scoped(Some(tmp.path()), None, None, Some(false)).unwrap();
             assert_eq!(report["revision"], Value::Null);
             assert_eq!(report["changes_allowed"], false);
             assert!(!report.to_string().contains("private-marker"));
         }
+    }
+
+    #[test]
+    fn nested_evidence_is_local_to_each_module_and_never_a_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = pons_platform::paths::canonicalize(tmp.path()).unwrap();
+        let module = root.join("ops/blue");
+        fs::create_dir_all(&module).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        let hash = "a".repeat(40);
+        fs::write(root.join(".git/HEAD"), &hash).unwrap();
+        fs::write(root.join("terraform.tfstate"), "private-marker").unwrap();
+        fs::write(module.join("terraform.tfstate.backup"), "private-backup").unwrap();
+        let check = |revision: &str, held: Option<bool>| {
+            scoped(Some(&root), Some("ops/blue"), Some(revision), held).unwrap()
+        };
+        let report = check(&hash.to_uppercase(), Some(false));
+        assert_eq!(report["state"]["root_file"], "not_found");
+        assert_eq!(report["state"]["backup"], "present");
+        assert_eq!(report["revision_comparison"], "matches_head");
+        assert_eq!(report["missing_capability"], "verify_state_recovery");
+        assert_eq!(report["changes_allowed"], false);
+        for marker in ["private", "blue", root.to_str().unwrap()] {
+            assert!(!report.to_string().contains(marker));
+        }
+        fs::write(module.join(".terraform.tfstate.lock.info"), "private-lock").unwrap();
+        assert_eq!(
+            check(&hash, Some(false))["missing_capability"],
+            "verify_state_lock"
+        );
+        let other = "b".repeat(40);
+        assert_eq!(
+            check(&other, Some(false))["missing_capability"],
+            "reviewed_revision"
+        );
+        assert_eq!(
+            check(&other, Some(true))["missing_capability"],
+            "owner_release"
+        );
+        assert_eq!(check(&hash, None)["missing_capability"], "hold_visibility");
+    }
+
+    #[test]
+    fn unsupported_selectors_and_inaccessible_modules_never_fall_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = pons_platform::paths::canonicalize(tmp.path()).unwrap();
+        for path in [
+            "",
+            "/outside",
+            "../private",
+            "ops/../blue",
+            "ops//blue",
+            "ops/.terraform",
+            "C:/ops",
+            r"ops\blue",
+            "x.",
+        ] {
+            assert!(scoped(Some(&root), Some(path), None, Some(false)).is_err());
+        }
+        assert!(scoped(Some(&root), None, Some("HEAD"), Some(false)).is_err());
+        fs::write(root.join("terraform.tfstate"), "private-marker").unwrap();
+        let missing = scoped(Some(&root), Some("missing"), None, Some(false)).unwrap();
+        assert_eq!(missing["state"]["directory"], "not_found");
+        assert_eq!(missing["state"]["root_file"], "unknown");
+        assert_eq!(missing["missing_capability"], "module_read");
+        fs::write(root.join("invalid"), "private-marker").unwrap();
+        let invalid = scoped(Some(&root), Some("invalid"), None, Some(false)).unwrap();
+        assert_eq!(invalid["state"]["directory"], "unknown");
+        assert_eq!(invalid["changes_allowed"], false);
     }
 }

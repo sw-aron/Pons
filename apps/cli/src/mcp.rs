@@ -276,6 +276,14 @@ pub struct ThreadArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     thread_id: Option<String>,
+    /// Preflight only. Slash-separated module directory beneath the checkout. Omit for the checkout root.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_root: Option<String>,
+    /// Preflight only. Full Git revision to compare with the observed HEAD.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_revision: Option<String>,
     /// Existing registered repository name or path for create or connect.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
