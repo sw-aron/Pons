@@ -8,6 +8,17 @@ fn receipt(thread: &Thread, card: &approvals::Approval) -> String {
     fingerprint(&json!([thread.thread_id, thread.repo, "approval", card]).to_string())
 }
 
+fn can_allow(thread: &Thread, card: &approvals::Approval, held: bool) -> bool {
+    !held
+        && !thread.archived
+        && (card.category != approvals::QUESTION
+            || card.input.to_string().len() <= MAX_QUESTION_BYTES)
+}
+
+pub(super) fn binding(thread: &Thread, card: &approvals::Approval, held: bool) -> Value {
+    json!({"thread_id":thread.thread_id, "receipt":receipt(thread,card),"can_allow":can_allow(thread,card,held)})
+}
+
 pub(super) fn handle(
     root: &Path,
     op: Operation,
@@ -50,12 +61,7 @@ pub(super) fn handle(
                 .iter()
                 .find(|a| a.id == id && receipt(thread, a) == shown)
                 .ok_or("request changed or expired")?;
-            if allow
-                && (held
-                    || thread.archived
-                    || (card.category == approvals::QUESTION
-                        && card.input.to_string().len() > MAX_QUESTION_BYTES))
-            {
+            if allow && !can_allow(thread, card, held) {
                 return Err("request cannot be approved".into());
             }
             let result = approvals::answer_exact(
@@ -124,6 +130,22 @@ mod tests {
             .unwrap()
         };
         let view = waiting(&a);
+        let displayed = || {
+            serve(Operation::Open {
+                thread_id: a.clone(),
+                since: Some(u64::MAX),
+            })
+            .unwrap()["log"]["status"]["approvals"][0]
+                .clone()
+        };
+        let shown = displayed();
+        assert_eq!(shown["input"]["private"], "marker");
+        assert_eq!(
+            shown["thread_request"]["receipt"],
+            view["approvals"][0]["receipt"]
+        );
+        assert_eq!(shown["thread_request"]["thread_id"], a);
+        assert_eq!(shown["thread_request"]["can_allow"], true);
         assert!(!view.to_string().contains("marker"));
         let answer = |id: &String, allow: bool| Operation::Answer {
             thread_id: id.clone(),
@@ -141,6 +163,7 @@ mod tests {
         .unwrap();
         assert!(serve(answer(&a, true)).is_err());
         assert_eq!(waiting(&a)["approvals"][0]["can_allow"], false);
+        assert_eq!(displayed()["thread_request"]["can_allow"], false);
         assert_eq!(serve(answer(&a, false)).unwrap()["status"], "denied");
         assert!(serve(answer(&a, false)).is_err());
         assert_eq!(waiting(&b)["approvals"].as_array().unwrap().len(), 1);

@@ -2201,6 +2201,12 @@ receipt for the displayed request and repository association. Ownership
 and answer permissions still apply. Holds and archived chats permit
 dismissal only. The MCP thread tool exposes no answer fields.
 
+Desktop chat reads the receipt and one-time permission from the same
+`open` snapshot as the full request. This avoids an additional poll.
+Requests older than the loaded history still appear until answered.
+Missing or mismatched receipts disable response controls. An independent
+conversation never sends its answer to the project approval route.
+
 The phone Inbox reads pending cards only for blocked independent chats.
 An owner can answer questions or deny requests there. Allowing a tool
 once requires opening that conversation and reviewing its arguments.

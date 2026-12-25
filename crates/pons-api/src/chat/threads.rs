@@ -602,7 +602,21 @@ pub fn dispatch(
             let root = record.root(&base);
             let thread = record.thread.clone();
             drop(lock);
-            return Ok(json!({"thread":thread,"log":log(&root,since,None,None,None)}));
+            let log = log(&root, since, None, None, None);
+            let mut result = json!({"thread":thread,"log":log});
+            if record.legacy_root.is_none()
+                && !log.status.approvals.is_empty()
+                && log.status.repo == root_string(&root)
+            {
+                // Bind actions to the very same snapshot as the displayed input.
+                // No extra call, or lookup by the project's current thread.
+                let held = checkpoint::held(&root).unwrap_or(true);
+                for (i, card) in log.status.approvals.iter().enumerate() {
+                    result["log"]["status"]["approvals"][i]["thread_request"] =
+                        inbox::binding(&thread, card, held);
+                }
+            }
+            return Ok(result);
         }
         Operation::Connect { repo, .. } => {
             if record.legacy_root.is_some() {

@@ -14,7 +14,7 @@ const mocks = {
     export const useMemo = f => f(); export const useEffect = () => {};
     export const useLayoutEffect = () => {}; export const useId = () => 'card';`,
   'react/jsx-runtime': `export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx; export const Fragment = 'fragment';`,
-  '../api': 'export const api = { chatAnswer: (...args) => globalThis.answerCard(...args) }; export const errorText = String;',
+  '../api': 'export const api = { threadAnswer: (...args) => globalThis.threadAnswer(...args), chatAnswer: (...args) => globalThis.answerCard(...args) }; export const errorText = String;',
   '../questions': 'export const askQuestions = () => []; export const emptyPick = () => ({}); export const questionAnswers = () => ({}); export const togglePick = () => {}; export const typeOther = () => {};',
   '../hostClock': 'export const msLeft = (_repo, at) => at - Date.now();',
   '../ui': 'export const confirmDialog = async () => true; export const ErrorBox = "error"; export const Spinner = "spinner";',
@@ -34,6 +34,9 @@ const hooks = registerHooks({
   resolve(specifier, context, next) {
     if ([desktop, mobile].includes(context.parentURL) && Object.hasOwn(mocks, specifier)) {
       return { url: `data:text/javascript,${encodeURIComponent(mocks[specifier])}`, shortCircuit: true };
+    }
+    if (context.parentURL === desktop && specifier === '../threadAnswers') {
+      return { url: new URL('./threadAnswers.ts', import.meta.url).href, shortCircuit: true };
     }
     if (context.parentURL === desktop && specifier === '../waitingRules') {
       return { url: new URL('./waitingRules.ts', import.meta.url).href, shortCircuit: true };
@@ -109,3 +112,23 @@ for (const always of [false, true]) {
     assert.equal(buttons(render(waiting)).length, 3, 'unanswered card retains its choices');
   });
 }
+
+test('independent desktop cards never send project requests or persistent grants', async () => {
+  const sent = [];
+  globalThis.reloaded = [];
+  globalThis.threadAnswer = async (...args) => { sent.push(args); return { status: 'allowed' }; };
+  const card = { ...pending, thread_request: { thread_id: 'one', receipt: 'a'.repeat(64), can_allow: true } };
+  const render = (threadId, approval) => buttons(ApprovalCard({ repo: '@thread:one', entry: request, threadId, pending: approval }));
+  assert.ok(render('two', card).every(x => x.props.disabled));
+  assert.ok(render('one', pending).every(x => x.props.disabled));
+  const held = render('one', { ...card, thread_request: { ...card.thread_request, can_allow: false } });
+  assert.deepEqual(held.map(x => x.props.disabled), [true, false]);
+  const actions = render('one', card);
+  assert.equal(actions.length, 2);
+  actions[0].props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, [['one', card, true]]);
+  assert.deepEqual(globalThis.reloaded, []);
+  delete globalThis.reloaded;
+  delete globalThis.threadAnswer;
+});

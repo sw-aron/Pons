@@ -1,3 +1,4 @@
+import { boundRequest } from "../threadAnswers";
 // The cards for what a chat or one of its agents asks the person: to allow
 // something (#68), or a question (#157). In the chat that asked, and in the
 // General chat for every project (L119). Wherever it's clicked, the answer is
@@ -16,6 +17,7 @@ export type RequestEntry = Extract<ChatEntry, { kind: "approval_request" }>;
 export type AnswerEntry = Extract<ChatEntry, { kind: "approval_answer" }>;
 
 export interface CardProps {
+  threadId?: string;
   /** The project whose chat or agent asked: where the answer goes. */
   repo: string;
   entry: RequestEntry;
@@ -84,22 +86,26 @@ const OUTCOME: Record<ApprovalStatus, string> = {
 
 // A permission request from the chat or one of its agents. The buttons are
 // the person's answer; the chat itself can't answer its own requests.
-export function ApprovalCard({ repo, entry: e, answer, pending, onAnswered }: CardProps) {
+export function ApprovalCard({ repo, entry: e, answer, pending, onAnswered, threadId }: CardProps) {
   const sending = useRef(false);
   useCountdown();
-  const active = matchesApproval(e, pending) && msLeft(repo, pending!.expires_at) > 0;
+  const scoped = threadId !== undefined;
+  const binding = scoped ? boundRequest(threadId, pending) : undefined;
+  const active = (!scoped || !!binding) && matchesApproval(e, pending) && msLeft(repo, pending!.expires_at) > 0;
+  const canAllow = active && (!scoped || binding?.can_allow === true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mine, setMine] = useState<AnswerEntry | null>(null);
   const done = answer ?? mine;
   useLayoutEffect(moved, [done, active]);
   const reply = async (allow: boolean, always = false) => {
-    if (!active || done || sending.current || justMoved()) return;
+    if (!active || done || sending.current || justMoved() || (allow && !canAllow)) return;
     sending.current = true;
     setBusy(true);
     setError(null);
     try {
-      const a = await api.chatAnswer(repo, e.id, allow, always, pending?.created_at);
+      const a = scoped ? await api.threadAnswer(threadId, pending!, allow)
+        : await api.chatAnswer(repo, e.id, allow, always, pending?.created_at);
       setMine({ kind: "approval_answer", id: e.id, status: a.status, always: a.always, by: a.answered_by, message: a.message, seq: e.seq, ts: Date.now() } as AnswerEntry);
       onAnswered?.(null);
     } catch (err) {
@@ -108,7 +114,7 @@ export function ApprovalCard({ repo, entry: e, answer, pending, onAnswered }: Ca
     } finally {
       sending.current = false;
       setBusy(false);
-      void reloadWaiting(repo);
+      if (!scoped) void reloadWaiting(repo);
     }
   };
   return (
@@ -131,14 +137,15 @@ export function ApprovalCard({ repo, entry: e, answer, pending, onAnswered }: Ca
         </div>
       ) : (
         <div className="chat-approval-actions">
-          <button className="btn small" disabled={busy || !active} onClick={() => void reply(true)}>{busy ? <Spinner /> : null} Allow</button>
-          {e.category === "tool" && (
+          <button className="btn small" disabled={busy || !canAllow} onClick={() => void reply(true)}>{busy ? <Spinner /> : null} {scoped ? "Allow once" : "Allow"}</button>
+          {!scoped && e.category === "tool" && (
             <button className="btn ghost small" disabled={busy || !active} title={`Don't ask again about ${literal(e.tool)} this session`}
               onClick={() => void reply(true, true)}>Always allow</button>
           )}
           <button className="btn ghost small" disabled={busy || !active} onClick={() => void reply(false)}>Deny</button>
         </div>
       )}
+      {scoped && !done && active && !canAllow && <div className="muted small-text">Only dismissal is available for this request.</div>}
       {error && <ErrorBox error={error} />}
     </div>
   );
@@ -155,10 +162,13 @@ const QUESTION_OUTCOME: Record<ApprovalStatus, string> = {
 // A question the chat or one of its agents asked (AskUserQuestion, #157):
 // options (one, or any for multi-select), an Other field, then Submit. Only
 // the person answers; Dismiss tells the run they didn't.
-export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: CardProps) {
+export function QuestionCard({ repo, entry: e, answer, pending, onAnswered, threadId }: CardProps) {
   const sending = useRef(false);
   useCountdown();
-  const active = matchesApproval(e, pending) && msLeft(repo, pending!.expires_at) > 0;
+  const scoped = threadId !== undefined;
+  const binding = scoped ? boundRequest(threadId, pending) : undefined;
+  const active = (!scoped || !!binding) && matchesApproval(e, pending) && msLeft(repo, pending!.expires_at) > 0;
+  const canAllow = active && (!scoped || binding?.can_allow === true);
   // Ids repeat between projects, and several cards can be on one page.
   const group = useId();
   const questions = useMemo(() => askQuestions(e.input), [e.input]);
@@ -172,13 +182,14 @@ export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: Ca
   const answers = questionAnswers(questions, picks);
   const setPick = (i: number, p: QuestionPick) => setPicks((all) => all.map((x, j) => (j === i ? p : x)));
   const send = async (value: Record<string, string> | null) => {
-    if (!active || done || sending.current || justMoved()) return;
+    if (!active || done || sending.current || justMoved() || (value && !canAllow)) return;
     sending.current = true;
     setBusy(true);
     setError(null);
     try {
       if (!value && !(await confirmDialog(`Dismiss the question? ${who} hears you didn't answer.`, "Dismiss"))) return;
-      const a = await api.chatReply(repo, e.id, value, pending?.created_at);
+      const a = scoped ? await api.threadAnswer(threadId, pending!, !!value, value ?? undefined)
+        : await api.chatReply(repo, e.id, value, pending?.created_at);
       setMine({ kind: "approval_answer", id: e.id, status: a.status, by: a.answered_by, message: a.message, answers: a.answers, seq: e.seq, ts: Date.now() } as AnswerEntry);
       onAnswered?.(null);
     } catch (err) {
@@ -187,7 +198,7 @@ export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: Ca
     } finally {
       sending.current = false;
       setBusy(false);
-      void reloadWaiting(repo);
+      if (!scoped) void reloadWaiting(repo);
     }
   };
   return (
@@ -212,7 +223,7 @@ export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: Ca
                   const on = pick.labels.includes(o.label);
                   return (
                     <label key={o.label} className={`chat-question-option ${on ? "on" : ""}`}>
-                      <input type={q.multiSelect ? "checkbox" : "radio"} name={`${group}-${i}`} checked={on} disabled={busy || !active}
+                      <input type={q.multiSelect ? "checkbox" : "radio"} name={`${group}-${i}`} checked={on} disabled={busy || !canAllow}
                         onChange={() => setPick(i, togglePick(q, pick, o.label))}
                         onClick={() => { if (!q.multiSelect && on) setPick(i, togglePick(q, pick, o.label)); }} />
                       <span>
@@ -222,7 +233,7 @@ export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: Ca
                     </label>
                   );
                 })}
-                <input type={q.isSecret ? "password" : "text"} className="chat-question-other" placeholder="Other…" value={pick.other} disabled={busy || !active}
+                <input type={q.isSecret ? "password" : "text"} className="chat-question-other" placeholder="Other…" value={pick.other} disabled={busy || !canAllow}
                   onChange={(ev) => setPick(i, typeOther(q, pick, ev.target.value))}
                   onKeyDown={(ev) => { if (ev.key === "Enter" && answers) void send(answers); }} />
               </div>
@@ -240,11 +251,12 @@ export function QuestionCard({ repo, entry: e, answer, pending, onAnswered }: Ca
         )
       ) : (
         <div className="chat-approval-actions">
-          <button className="btn small" disabled={busy || !active || !answers} title={answers ? undefined : "Answer every question first"}
+          <button className="btn small" disabled={busy || !canAllow || !answers} title={answers ? undefined : "Answer every question first"}
             onClick={() => answers && void send(answers)}>{busy ? <Spinner /> : null} Submit</button>
           <button className="btn ghost small" disabled={busy || !active} onClick={() => void send(null)}>Dismiss</button>
         </div>
       )}
+      {scoped && !done && active && !canAllow && <div className="muted small-text">Only dismissal is available for this request.</div>}
       {error && <ErrorBox error={error} />}
     </div>
   );

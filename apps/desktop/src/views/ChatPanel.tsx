@@ -22,7 +22,7 @@ import { Composer, type ComposerHandle } from "./ChatComposer";
 import { useAgentOptions } from "./ModelPicker";
 import { decisionNotice } from "../decisionFollowUp";
 import { ChatDecisions } from "./Decisions";
-import { ApprovalCard, QuestionCard, type AnswerEntry } from "./ApprovalCards";
+import { ApprovalCard, QuestionCard, requestEntry, type AnswerEntry } from "./ApprovalCards";
 import { callKey, suggestions, turnActivity, type Activity } from "../chatTurns";
 import { useWaiting } from "../waiting";
 import { WaitingList } from "./WaitingList";
@@ -42,6 +42,7 @@ type ResultEntry = Extract<ChatEntry, { kind: "tool_result" }>;
 
 /** Where a chat panel's transcript comes from and goes to. */
 export interface ChatSource<S extends ChatStatus = ChatStatus> {
+  thread?: { id: string; answered(): void };
   /** `decisionsRev`: the decisions' revision shown (decision-sync), so a wait returns once they change. */
   log: (opts: { since?: number; limit?: number; waitMs?: number; decisionsRev?: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
   /** Content-free timing of client commits for locally submitted turns. */
@@ -543,12 +544,23 @@ function Transcript(props: {
         live={liveTurn !== null && e.turn === liveTurn} />);
     }
     if (hidden.has(e.seq) || e.kind === "turn_input") continue;
-    if (e.kind === "approval_answer" && entries.some((x) => x.kind === "approval_request" && x.id === e.id)) continue;
+    if (e.kind === "approval_answer") {
+      if (entries.some((x) => x.kind === "approval_request" && x.id === e.id)) continue;
+      // The original question may be off this page. Without its schema
+      // we cannot tell which answers must be masked.
+      const label = e.answers ? "Question answered" : ({
+        allowed: "Request allowed", denied: "Request denied", cancelled: "Request cancelled",
+        expired: "Request expired", pending: "Request pending",
+      })[e.status];
+      rows.push(<div key={e.seq} className="chat-notice">{label} · #{e.id}</div>);
+      continue;
+    }
     if (e.kind === "approval_request") {
       if (byComposer.has(e.id) && !answers.has(e.id)) continue;
-      rows.push(e.category === "question"
-        ? <QuestionCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} pending={asking.get(e.id)} />
-        : <ApprovalCard key={e.seq} repo={repo} entry={e} answer={answers.get(e.id)} pending={asking.get(e.id)} />);
+      const pending = asking.get(e.id);
+      const Card = e.category === "question" ? QuestionCard : ApprovalCard;
+      rows.push(<Card key={pending?.thread_request?.receipt ?? e.seq} repo={repo} entry={e}
+        threadId={source.thread?.id} onAnswered={source.thread?.answered} answer={answers.get(e.id)} pending={pending} />);
       continue;
     }
     if (e.kind === "secret_request") {
@@ -587,10 +599,22 @@ function Transcript(props: {
     );
   }
 
+  // A still-open request may predate this history page. Its full input
+  // and answer receipt arrive together in the independent thread status.
+  if (source.thread && asking.size) {
+    const visible = new Set(entries.flatMap(e => e.kind === "approval_request" ? [e.id] : []));
+    for (const pending of asking.values()) {
+      if (visible.has(pending.id) || answers.has(pending.id) || pending.status !== "pending") continue;
+      const Card = pending.category === "question" ? QuestionCard : ApprovalCard;
+      rows.push(<Card key={pending.thread_request?.receipt ?? "pending-" + pending.id} repo={repo}
+        threadId={source.thread.id} onAnswered={source.thread.answered} entry={requestEntry(pending)} pending={pending} />);
+    }
+  }
+
   return (
     <div className="chat-scroll" ref={scroller} onScroll={onScroll}>
       <div className="chat-column chat-log" ref={log}>
-        {loaded && !entries.length && empty}
+        {loaded && !entries.length && !rows.length && empty}
         {!loaded && <div className="faint row"><Spinner /> Loading the chat…</div>}
         {entries.length >= HISTORY && entries[0]?.seq > 1 && (
           <div className="chat-notice">Showing the latest {HISTORY} entries. {historyHint}</div>

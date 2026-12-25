@@ -96,6 +96,11 @@ export function ConversationView({ thread, repos, reload, go }: {
       return next.log;
     };
     return {
+      thread: { id, answered: () => {
+        if (!alive.current) return;
+        poll.wake();
+        void reload();
+      } },
       committed: timings.committed,
       open: () => read(),
       log: async ({ since }) => {

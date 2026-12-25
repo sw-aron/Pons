@@ -1,3 +1,4 @@
+import { answerThread } from "./threadAnswers";
 import type { DecisionResponse } from "./decisionFollowUp";
 import type { Conversation, ThreadAction } from "./threadRules";
 import type { Progress } from "./progressRules";
@@ -1252,6 +1253,7 @@ export interface ChatQueued {
 }
 /** A permission request waiting for (or given) a person's answer. */
 export interface ChatApproval {
+  thread_request?: { thread_id: string; receipt: string; can_allow: boolean };
   id: number;
   /** "tool", "protected_paths", "secrets" or "question" (AskUserQuestion, #157). */
   category: string;
@@ -1961,6 +1963,8 @@ export const api = {
     request<{ thread: Conversation; log: ChatLog }>("", "chat_threads", { operation: { op: "open", thread_id, since } }),
   threadSend: (operation: Extract<ThreadAction, { op: "send" }>) =>
     request<{ message_id: number }>("", "chat_threads", { operation }),
+  threadAnswer: (threadId: string, card: ChatApproval, allow: boolean, answers?: Record<string, string>) =>
+    answerThread(operation => request("", "chat_threads", { operation }), threadId, card, allow, answers),
   threadStop: (thread_id: string) => request<ChatStatus>("", "chat_threads", { operation: { op: "stop", thread_id } }),
   /** MCP tool pons_disk_guard (this machine). */
   diskGuard: (reclaimable = false) => call<DiskGuardReport>("disk_guard_status", { reclaimable }),
