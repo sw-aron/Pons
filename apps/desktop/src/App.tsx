@@ -6,6 +6,7 @@ import { listsProjects, repoMachine, useMachineAgents, useMachines, useRepoEvent
 import { ConfirmHost, Logo, overlayTitleBar, remoteChanged, repoLabels, usePoll } from "./ui";
 import { LaneView } from "./views/LaneView";
 import { NewLane } from "./views/NewLane";
+import { ConversationRows, ConversationView, NewChat } from "./views/Conversations";
 import { GeneralChat } from "./views/ChatTab";
 import { openCount, type ChatDecisionsState } from "./decisionRules";
 import { useGeneral } from "./generalHome";
@@ -39,6 +40,7 @@ import { shortMachineName } from "./sidePanelRules";
 import { sortByOrder, useRepoDrag, useRepoOrder, type DropTarget } from "./repoOrder";
 
 export type Route =
+  | { kind: "thread"; id: string }
   | { kind: "lane"; repo: string; lane: string }
   | { kind: "new"; repo: string; issue?: string }
   | { kind: "repo"; repo: string; tab: RepoTab; section?: ActivitySection; /** Activity › Landed: the commit to scroll to. */ focus?: string }
@@ -66,6 +68,7 @@ function loadRoute(): Route | null {
 }
 
 export function App() {
+  const catalog = usePoll(() => api.threads(), [], 5000);
   const repos = usePoll(() => api.repos(), [], 15000);
   const agents = usePoll(() => api.agents(null), [], 4000);
   // The owner's other computers (L117) and their projects, whose `path` says which one they're on.
@@ -93,9 +96,16 @@ export function App() {
     }
   }, [route]);
 
+  const threads = catalog.data ?? [];
+  const selected = route?.kind === "thread" ? threads.find((t) => t.thread_id === route.id) : null;
   // Start somewhere useful once repos load.
   useEffect(() => {
-    if (!repos.data) return;
+    if (!repos.data || catalog.loading) return;
+    if (!route && catalog.data) {
+      const recent = threads.find((t) => !t.archived && !t.legacy_route);
+      if (recent) setRoute({ kind: "thread", id: recent.thread_id });
+      return;
+    }
     const known = (repo: string) => {
       const { machine, path } = parseRepo(repo);
       if (!machine) return repos.data!.some((r) => r.path === path);
@@ -109,7 +119,7 @@ export function App() {
       const first = [...repos.data, ...elsewhere.flat()][0];
       setRoute(first ? { kind: "repo", repo: first.path, tab: "chat" } : { kind: "add" });
     }
-  }, [repos.data, machines]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [repos.data, machines, catalog.loading]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const go = (r: Route) => setRoute(r);
   useNotificationClicks(go);
@@ -154,6 +164,14 @@ export function App() {
           <span className="grow" data-tauri-drag-region />
           <SidebarToggle {...sidebar} />
         </div>
+        <NewChat route={route} created={(thread) => {
+          setQuery("");
+          go({ kind: "thread", id: thread.thread_id });
+          void catalog.reload();
+        }} />
+        {catalog.error && <div className="side-sub small-text muted" title={catalog.error}>
+          Conversations unavailable. Check that the Pons service is up to date.
+        </div>}
         <SidebarTopRow
           query={query}
           setQuery={setQuery}
@@ -165,10 +183,16 @@ export function App() {
         <div className="side-scroll" data-tour="projects">
           {[...new Set([generalRepo, ...generalChats.map((g) => g.repo)])].map((repo) => (
             <GeneralRow key={repo} repo={repo} one={repo === generalRepo} known={!!general} active={route?.kind === "general"}
-              chat={route?.kind === "general" ? route.chat : undefined} go={go} hidden={!!query.trim()} reportDecisions={decisions.report} />
+              chat={route?.kind === "general" ? route.chat : undefined} go={go} hidden={!!query.trim() || !!catalog.data} reportDecisions={decisions.report} />
           ))}
-          {!query.trim() && <DecisionsRow open={undecided} active={route?.kind === "decisions"} go={go} />}
+          <DecisionsRow open={undecided} active={route?.kind === "decisions"} go={go} />
           <div className="side-results">
+          <ConversationRows threads={threads} route={route} query={query} go={go} />
+          {catalog.data && generalChats.filter((g) => isRemote(g.repo) && matchesSearch(g.name, query)).map((g) => (
+            <button key={g.repo} className="side-item" onClick={() => go({ kind: "general", chat: g.repo })}>
+              <span className="grow">Earlier conversations · {repoMachine(machines, g.repo)?.name}</span>
+            </button>
+          ))}
           {sorted.map((repo, i) => (
             <RepoGroup
               dragging={drag.dragging === repo.path}
@@ -193,7 +217,7 @@ export function App() {
             />
           ))}
           </div>
-          {query.trim() && <div className="side-no-match faint small-text">No projects, tasks or lanes match “{query.trim()}”.</div>}
+          {query.trim() && <div className="side-no-match faint small-text">No chats, projects, tasks or lanes match “{query.trim()}”.</div>}
           {repos.error && <div className="side-sub faint">{repos.error}</div>}
         </div>
         <div className="side-bottom">
@@ -229,6 +253,12 @@ export function App() {
         <ResizeHandle label="Sidebar width" width={sidebar.width} size={SIDEBAR} onResize={sidebar.resize} onHide={() => sidebar.setHidden(true)} />
       </aside>
       <main className="main">
+        {!route && catalog.data && <div className="chat-empty"><h3>Start a conversation</h3>
+          <p className="muted">Choose New Chat or open an earlier conversation from the sidebar.</p>
+        </div>}
+        {route?.kind === "thread" && (selected
+          ? <ConversationView key={selected.thread_id} thread={selected} go={go} repos={repos.data ?? []} reload={catalog.reload} />
+          : <div className="chat-empty muted">{catalog.error ?? "Opening conversation…"}</div>)}
         {route?.kind === "lane" && (
           <LaneView key={`${route.repo}/${route.lane}`} repo={route.repo} lane={route.lane} go={go}
             agent={(agentsOf(route.repo) ?? []).find((a) => a.lane === route.lane) ?? null}

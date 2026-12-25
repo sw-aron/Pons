@@ -44,7 +44,7 @@ export interface ChatSource<S extends ChatStatus = ChatStatus> {
   log: (opts: { since?: number; limit?: number; waitMs?: number; decisionsRev?: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
   /** The first load, when opening also makes the session (the main chat's `chat_open`, #128). */
   open?: (opts: { limit: number }) => Promise<{ entries: ChatEntry[]; status: S }>;
-  send: (text: string, extras: SendExtras) => Promise<{ status: S }>;
+  send: (text: string, extras: SendExtras) => Promise<{ status: S } | void>;
   /** Stop the running turn; `clearQueue` also drops queued messages. */
   stop: (clearQueue: boolean) => Promise<S | void>;
   /** Whether `stop` can drop the queue. */
@@ -80,7 +80,7 @@ export interface ChatPanelProps<S extends ChatStatus> {
   /** "the chat", "the agent": used in the composer. */
   noun: string;
   /** The main chat (orchestrator defaults) or a lane agent's (worker defaults). */
-  kind: "main" | "agent";
+  kind: "main" | "agent" | "thread";
   /** The lane whose files `@` completes (lane agent chats). */
   lane?: string | null;
   /** Shown above the transcript. */
@@ -105,7 +105,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   // stays and nothing can be sent; the loop below picks up again by itself.
   const machine = useRepoMachine(repo);
   const away = machine?.away ?? null;
-  const agentOptions = useAgentOptions(repo);
+  const agentOptions = useAgentOptions(kind === "thread" ? "" : repo);
   const defaults = useMemo(() => {
     const s = agentOptions?.settings;
     if (!s) return { model: null, effort: null };
@@ -228,7 +228,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
     setError(null);
     try {
       const sent = await source.send(text, extras);
-      setStatus(sent.status);
+      if (sent) setStatus(sent.status);
       return true;
     } catch (err) {
       setError(errorText(err));
@@ -315,11 +315,11 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           {locked ? (
             <div className="chat-notice">{locked}</div>
           ) : (
-            <Composer key={draftKey} followUps={followUps} repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
+            <Composer thread={kind === "thread"} key={draftKey} followUps={followUps} repo={repo} lane={lane ?? null} draftKey={draftKey} noun={noun} status={status}
               canClearQueue={source.canClearQueue} defaults={defaults} mode={mode}
               onSend={send} onStop={(clear) => void stop(clear)}
               onRun={source.run ? run : undefined} runDir={cwd} handle={composer}
-              machine={machine} textOnly={!!machine && kind === "agent"} />
+              machine={machine} textOnly={kind === "thread" || (!!machine && kind === "agent")} />
           )}
         </div>
       </div>
@@ -337,6 +337,10 @@ function pause(ms: number) {
 }
 
 // ---------- transcript ----------
+
+// A reader at the end follows new messages. Otherwise restore the same
+// offset after the selected conversation has loaded, never during polling.
+const scrollPositions = new Map<string, number>();
 
 /** Scrolled to the end, give or take the log's bottom padding. */
 function atEnd(el: HTMLElement) {
@@ -440,6 +444,20 @@ function Transcript(props: {
     el.scrollTop = el.scrollHeight;
     lastTop.current = el.scrollTop;
   };
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || !loaded) return;
+    const saved = scrollPositions.get(repo);
+    if (saved !== undefined) {
+      stick.current = false;
+      el.scrollTop = saved;
+      lastTop.current = el.scrollTop;
+    }
+    return () => {
+      if (stick.current) scrollPositions.delete(repo);
+      else scrollPositions.set(repo, el.scrollTop);
+    };
+  }, [repo, loaded]);
   useLayoutEffect(follow);
   // The composer (text, chips) and the window change the view's height: stay
   // at the end if the reader was there. A row they opened or closed changes

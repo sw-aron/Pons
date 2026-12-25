@@ -1,3 +1,4 @@
+import type { Conversation, ThreadAction } from "./threadRules";
 import type { Progress } from "./progressRules";
 // Typed access to the Pons backend. Every call goes through pons-api, the
 // same layer the CLI and MCP server use. Outside Tauri (plain `npm run dev`
@@ -1953,6 +1954,13 @@ function onMachineOf(repo: string | undefined): Record<string, unknown> {
 }
 
 export const api = {
+  threads: () => request<Conversation[]>("", "chat_threads", { operation: { op: "list" } }),
+  thread: (operation: Exclude<ThreadAction, { op: "send" }>) => request<Conversation>("", "chat_threads", { operation }),
+  threadOpen: (thread_id: string, since?: number) =>
+    request<{ thread: Conversation; log: ChatLog }>("", "chat_threads", { operation: { op: "open", thread_id, since } }),
+  threadSend: (operation: Extract<ThreadAction, { op: "send" }>) =>
+    request<{ message_id: number }>("", "chat_threads", { operation }),
+  threadStop: (thread_id: string) => request<ChatStatus>("", "chat_threads", { operation: { op: "stop", thread_id } }),
   /** MCP tool pons_disk_guard (this machine). */
   diskGuard: (reclaimable = false) => call<DiskGuardReport>("disk_guard_status", { reclaimable }),
   /** MCP tool pons_disk_guard_clean: clean finished lanes where space is low. */

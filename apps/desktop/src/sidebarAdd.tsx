@@ -101,7 +101,7 @@ export function SidebarTopRow(props: {
 
   return (
     <div className="side-search-row">
-      <label className="side-search" title="Search projects and lanes (⌘K)">
+      <label className="side-search" title="Search chats, projects and lanes (⌘K)">
         <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden>
           <circle cx="7" cy="7" r="4.75" fill="none" stroke="currentColor" strokeWidth="1.5" />
           <path d="M10.5 10.5 14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
@@ -110,7 +110,7 @@ export function SidebarTopRow(props: {
           ref={input}
           type="text"
           placeholder="Search"
-          aria-label="Search projects and lanes"
+          aria-label="Search chats, projects and lanes"
           spellCheck={false}
           autoComplete="off"
           value={query}

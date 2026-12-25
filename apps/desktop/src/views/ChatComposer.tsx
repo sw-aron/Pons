@@ -37,7 +37,7 @@ const MENTION_ROWS = 8;
 /** The tallest the textarea gets, in px, before it scrolls (as in styles.css). */
 const INPUT_MAX = 220;
 
-const TEXT_ONLY = "Files can't go to a lane's agent on another computer yet.";
+const TEXT_ONLY = "This chat accepts text only.";
 
 interface Pending {
   key: string;
@@ -51,6 +51,7 @@ interface Pending {
 
 export interface ComposerProps {
   followUps?: Suggestions | null;
+  thread?: boolean;
   repo: string;
   /** The lane whose files `@` completes (null: the repo's trunk). */
   lane: string | null;
@@ -267,7 +268,8 @@ export function Composer(props: ComposerProps) {
           setDragging(false);
           if (!inside(p.position)) return;
           // A path here means nothing there, and the webview can't read it.
-          if (machine) setNote(textOnly ? TEXT_ONLY : `Use the paperclip or paste to attach files to a chat on ${machine.name}.`);
+          if (textOnly) setNote(TEXT_ONLY);
+          else if (machine) setNote(`Use the paperclip or paste to attach files to a chat on ${machine.name}.`);
           else addPaths(p.paths);
         }
       })).then((u) => { if (cancelled) u(); else unlisten = u; }, () => {});
@@ -306,10 +308,18 @@ export function Composer(props: ComposerProps) {
     if (choice.model) extras.model = choice.model;
     if (choice.effort !== null) extras.effort = choice.effort;
     const keep = { text, files };
-    setText("");
+    // Thread sends can outlive this view. Keep the draft until the daemon
+    // acknowledges it and never submit again just because the chat reopened.
+    if (!props.thread) setText("");
     setFiles([]);
     const ok = await onSend(msg, extras);
-    if (ok) setChoice({ model: null, effort: null });
+    if (ok) {
+      if (props.thread) {
+        setText("");
+        if (readDraft(draftKey) === keep.text) writeDraft(draftKey, "");
+      }
+      setChoice({ model: null, effort: null });
+    }
     else { setText(keep.text); setFiles(keep.files); }
     setSending(false);
     area.current?.focus();
@@ -319,8 +329,9 @@ export function Composer(props: ComposerProps) {
   const [caret, setCaret] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
-  const repoFiles = useRepoFiles(repo, lane, text.includes("@"));
+  const repoFiles = useRepoFiles(repo, lane, !textOnly && text.includes("@"));
   const mention = useMemo(() => {
+    if (textOnly) return null;
     const before = text.slice(0, caret);
     const m = before.match(/(^|\s)@([^\s@]*)$/);
     if (!m) return null;
@@ -382,7 +393,7 @@ export function Composer(props: ComposerProps) {
   const canSend = (shell ? text.trim().length > 1 : !!text.trim() || files.length > 0) && !sending && !away;
   const placeholder = running && status?.live
     ? `Message ${noun} (it sees this at its next step)`
-    : running ? `Message ${noun} (queued until this turn ends)` : `Ask anything. @ files, / commands${onRun ? ", ! to run a command" : ""}`;
+    : running ? `Message ${noun} (queued until this turn ends)` : textOnly ? "Ask anything" : `Ask anything. @ files, / commands${onRun ? ", ! to run a command" : ""}`;
 
   return (
     <div ref={box} className={`chat-composer ${dragging ? "dragging" : ""} ${shell ? "shell" : ""}`}
@@ -436,6 +447,8 @@ export function Composer(props: ComposerProps) {
         </div>
       )}
       <textarea
+        autoFocus={props.thread}
+        readOnly={props.thread && sending}
         ref={area}
         className="chat-input"
         rows={1}

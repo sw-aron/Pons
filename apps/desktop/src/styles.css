@@ -1091,3 +1091,14 @@ button.attachment-chip:hover { color: var(--text); border-color: var(--text-3, v
 
 .chat-progress { display: flex; flex-direction: column; gap: 4px; margin: 0 0 8px; padding: 6px 10px; overflow-wrap: anywhere; }
 .chat-progress .warning-text { color: var(--text-2); font-weight: 600; }
+
+/* Independent conversations */
+.thread-new { margin: 0 8px 6px; }
+.thread-new .side-item { min-height: 32px; }
+.thread-list { margin: 8px 0; }
+.thread-list summary { cursor: pointer; }
+.thread-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.thread-actions:not(:empty) { padding-block: 8px; }
+.thread-actions form, .thread-actions .row { max-width: 100%; }
+.thread-actions input { min-width: 0; }
+.thread-actions select { max-width: 100%; color: var(--text-2); font-size: 12px; background: var(--bg-side); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; }

@@ -137,17 +137,16 @@ export interface DecisionChat {
   name: string;
 }
 
-/** The sidebar's Decisions row: there only when something is open or waits. */
+/** The Inbox remains reachable when all decisions have been handled. */
 export function DecisionsRow({ open, active, go }: { open: number; active: boolean; go: Go }) {
   const waiting = waitingCount(useWaiting());
   const count = decisionsCount(waiting, open);
-  if (!count) return null;
   return (
     <button className={`side-item repo-row decisions-row ${active ? "active" : ""}`} onClick={() => go({ kind: "decisions" })}
       title={[waiting && `${waiting} blocking work until you answer`, open && `${open} open decision${open === 1 ? "" : "s"}`].filter(Boolean).join(", ")}>
       <span className="side-icon faint"><DecisionIcon /></span>
-      <span className="grow">Decisions</span>
-      <span className={`meta ${waiting ? "waiting-mark" : ""}`}>{count}</span>
+      <span className="grow">Inbox</span>
+      <span className={`meta ${waiting ? "waiting-mark" : ""}`}>{count || ""}</span>
     </button>
   );
 }
@@ -172,7 +171,7 @@ export function DecisionsPage({ chats, byChat, onDone, go }: {
   const openChat = (repo: string) => go(isGeneral(repo) ? generalRoute(repo, general) : { kind: "repo", repo, tab: "chat" });
   return (
     <>
-      <TopBar title="Decisions" tip="Everything that needs your answer" />
+      <TopBar title="Inbox" tip="Everything that needs your answer" />
       <div className="content">
         <div className="page decisions-page">
           <WaitingList go={go} page />

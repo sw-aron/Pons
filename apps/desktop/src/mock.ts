@@ -1,6 +1,7 @@
 // A sample repo for running the UI in a plain browser (no Tauri). Only used
 // when `inTauri` is false.
 
+import type { Conversation } from "./threadRules";
 import type { AgentSetup } from "./generalSetupRules";
 import type {
   PairedDevice, Connector, ConnectorClient, ConnectorList, ConnectorSignIn,
@@ -1854,8 +1855,44 @@ function chatRun() {
   };
   tick();
 }
+// Independent, preview-only conversations cannot see the sample project's log.
+const previewThreads = new Map<string, { thread: Conversation; entries: MockChatEntry[] }>();
+function previewThread(op: Record<string, unknown>) {
+  if (op.op === "list") return [...previewThreads.values()].reverse().map(({ thread }) => ({ ...thread }));
+  const id = String(op.op === "create" ? op.request_id : op.thread_id);
+  if (op.op === "create" && !previewThreads.has(id)) {
+    previewThreads.set(id, { thread: { thread_id: id, title: "New chat", repo: null, archived: false, created_ms: Date.now() }, entries: [] });
+  }
+  const data = previewThreads.get(id);
+  if (!data) throw new Error("No such conversation in this preview.");
+  const { thread, entries } = data;
+  const status = { repo: id, session_id: id, running: false, turn: null, queued: 0, queue: [], last_seq: entries.length };
+  switch (op.op) {
+    case "open": return { thread, log: { status, entries: entries.filter((e) => e.seq > Number(op.since ?? 0)) } };
+    case "rename": thread.title = String(op.title); break;
+    case "archive": thread.archived = true; break;
+    case "restore": thread.archived = false; break;
+    case "connect": thread.repo = String(op.repo); break;
+    case "stop": return status;
+    case "send":
+    case "create": {
+      if (!op.message || (op.op === "create" && entries.length)) break;
+      const text = String(op.message);
+      if (!entries.length && thread.title === "New chat") thread.title = text.slice(0, 64);
+      const message_id = entries.length + 1;
+      entries.push({ kind: "user", seq: message_id, ts: Date.now(), from: "human:you", text },
+        { kind: "assistant", seq: message_id + 1, ts: Date.now(), text: "This browser preview does not contact a model." });
+      thread.last_seq = entries.length;
+      if (op.op === "send") return { message_id };
+      break;
+    }
+  }
+  return { ...thread };
+}
+
 async function mockChat(method: string, p: Record<string, unknown>, repo: string): Promise<unknown> {
   switch (method) {
+    case "chat_threads": return previewThread(p.operation as Record<string, unknown>);
     case "chat_decisions":
       return (decisionMock[repo] ?? []).filter((d) => p.all || d.state === "open").map((d) => ({ ...d }));
     case "chat_decision_answer":
