@@ -20,6 +20,7 @@ use std::{
 
 const FILE: &str = "checkpoint.json";
 const PENDING: &str = "checkpoint.pending";
+const GENERATION: &str = "checkpoint.generation";
 const HOLD: &str = "checkpoint.hold";
 
 fn digest(value: &str) -> String {
@@ -153,6 +154,20 @@ fn exists(path: &Path) -> Result<bool, String> {
 /// contains no user data. Only explicit owner release removes this marker.
 pub(crate) fn held(root: &Path) -> Result<bool, String> {
     exists(&chat_dir(root).join(HOLD))
+}
+
+/// Detect holds placed and then released while a card was awaiting the
+/// owner. A fresh action still requires the normal policy and approval.
+pub(super) fn dispatch_generation(root: &Path) -> Result<Option<String>, String> {
+    let generation = match fs::read_to_string(chat_dir(root).join(GENERATION)) {
+        Ok(id) if id.len() == 64 && revision(&id) => Some(id),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        _ => return Err("cannot verify operation hold history".into()),
+    };
+    if held(root)? {
+        return Err("The owner put operations in this conversation on hold.".into());
+    }
+    Ok(generation)
 }
 
 fn previous(dir: &Path, current: &Snapshot) -> Result<Option<Snapshot>, String> {
@@ -291,6 +306,13 @@ fn project(root: &Path, repo: Option<&str>, action: Action) -> Result<Value, Str
     if persist {
         save(&dir, &now)?;
         if releasing {
+            // Publish the new generation before clearing the stop marker.
+            let mut generation = pons_platform::private::create(&dir.join(GENERATION))
+                .map_err(|_| "hold retained: cannot record release")?;
+            generation
+                .write_all(digest(&super::new_session_id()).as_bytes())
+                .and_then(|_| generation.sync_all())
+                .map_err(|_| "hold retained: cannot sync release")?;
             fs::remove_file(dir.join(HOLD)).map_err(|_| "hold retained: could not clear marker")?;
         }
     }
@@ -336,6 +358,24 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         chat::open(&root, None).unwrap();
         root
+    }
+
+    #[test]
+    fn releasing_a_hold_does_not_revive_pending_dispatches() {
+        let root = conversation("held-dispatch");
+        let other = conversation("unrelated-dispatch");
+        let before = dispatch_generation(&root).unwrap();
+        hold(&root, None).unwrap();
+        assert!(dispatch_generation(&root).is_err());
+        assert_eq!(dispatch_generation(&other).unwrap(), None);
+        release_hold(&root, None).unwrap();
+        let after = dispatch_generation(&root).unwrap();
+        assert_ne!(before, after);
+        hold(&root, None).unwrap();
+        release_hold(&root, None).unwrap();
+        assert_ne!(after, dispatch_generation(&root).unwrap());
+        fs::write(chat_dir(&root).join(GENERATION), b"partial").unwrap();
+        assert!(dispatch_generation(&root).is_err());
     }
 
     #[test]

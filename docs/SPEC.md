@@ -2223,6 +2223,13 @@ A bounded replay cursor coalesces repeated activity without creating
 model input. Unknown events, failures and final results keep the normal
 delivery path. Repeated stall observations coalesce by run.
 
+For project chats, a hold vetoes new MCP landing, publication, push,
+queued exit, trunk revert, deployment configuration changes and external
+connection calls. Pons checks before policy evaluation and again after
+approval. Releasing a hold invalidates calls still waiting for approval.
+Local status reads remain available. This check does not cancel work
+already dispatched or grant authority to a worker.
+
 Desktop groups routine tools and successful events into one expandable
 row per turn. Failures and actionable cards stay visible. Local follow-ups
 can fill an empty draft without sending it. Approval waiters check the

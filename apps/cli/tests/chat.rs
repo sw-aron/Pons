@@ -931,6 +931,31 @@ fn prompt(mcp: &mut Mcp, tool: &str, input: Value) -> Value {
 }
 
 #[test]
+fn held_chat_refuses_protected_mcp_operations_but_can_still_read() {
+    let env = Env::new();
+    env.ok(&["chat", "open"]);
+    let catalog = env.json(&["chat", "threads", "list"]);
+    let id = catalog[0]["thread_id"].as_str().unwrap();
+    env.ok(&["chat", "threads", "hold", "--thread-id", id]);
+    let root = env
+        .root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (mut child, mut mcp) = start_mcp(&env, &[("PONS_CHAT", &root)]);
+    for tool in ["pons_land", "pons_publish", "pons_push", "pons_queue_run"] {
+        let (failed, text) = mcp.call_tool(tool, json!({}));
+        assert!(failed && text.contains("on hold"), "{tool} {text}");
+    }
+    let (failed, text) = mcp.call_tool("pons_exit_queue", json!({}));
+    assert!(failed && text.contains("a person does that"), "{text}");
+    let (failed, text) = mcp.call_tool("pons_lanes", json!({}));
+    assert!(!failed, "{text}");
+    child.kill().unwrap();
+}
+
+#[test]
 fn approvals_round_trip_through_the_permission_prompt_tool() {
     let env = Env::new();
     let root = env.root.to_string_lossy().into_owned();

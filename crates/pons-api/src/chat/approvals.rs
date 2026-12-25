@@ -1641,6 +1641,44 @@ impl RunVars {
     }
 }
 
+/// Additional veto on protected chat operations. Never replaces a policy
+/// decision. Keep the original chat identity throughout the approval wait.
+pub struct DispatchHold(Option<(PathBuf, Option<String>)>);
+
+impl DispatchHold {
+    pub fn check(tool: &str, input: &Value, connection: bool) -> Result<Self, String> {
+        let protected = connection
+            || matches!(
+                tool,
+                "pons_land"
+                    | "pons_unland"
+                    | "pons_set_land"
+                    | "pons_task_land"
+                    | "pons_queue_add"
+                    | "pons_queue_run"
+                    | "pons_exit_queue"
+                    | "pons_push"
+                    | "pons_publish"
+                    | "pons_trunk_revert"
+            )
+            || (tool == "pons_deploy" && (input["set"].is_string() || input["clear"] == true));
+        if protected && let Some(RunVars::Chat(root)) = RunVars::from_env() {
+            let generation = super::checkpoint::dispatch_generation(&root)?;
+            return Ok(Self(Some((root, generation))));
+        }
+        Ok(Self(None))
+    }
+
+    pub fn recheck(self) -> Result<(), String> {
+        if let Some((root, original)) = self.0
+            && super::checkpoint::dispatch_generation(&root)? != original
+        {
+            return Err("The owner changed the hold while this request was pending. Review the operation again.".into());
+        }
+        Ok(())
+    }
+}
+
 impl RunContext {
     pub fn from_env(cwd: &Path) -> Option<Self> {
         // The repo root as requests resolve it (canonical), so the chat

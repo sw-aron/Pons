@@ -6361,6 +6361,10 @@ impl ServerHandler for PonsMcp {
             {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
             }
+            let hold = match approvals::DispatchHold::check(tool, &input, connection_tool) {
+                Ok(hold) => hold,
+                Err(why) => return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into()),
+            };
             let door = pons_api::door::served();
             let checked = if door {
                 approvals::door_check(&self.default_repo, tool, &input).await
@@ -6386,6 +6390,9 @@ impl ServerHandler for PonsMcp {
                 .into());
             }
             if connection_tool {
+                if let Err(why) = hold.recheck() {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+                }
                 return Ok(self.call_connection_tool(tool, input).await.into());
             }
             // Enforcement already includes owner questions. The door and legacy
@@ -6393,6 +6400,9 @@ impl ServerHandler for PonsMcp {
             if (door || self.enforcement.is_none())
                 && let Err(why) = approvals::ask_owner_first(&self.default_repo, tool, &input).await
             {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+            }
+            if let Err(why) = hold.recheck() {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
             }
             let call = ToolCallContext::new(self, request, context);
