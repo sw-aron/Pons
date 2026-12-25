@@ -2197,7 +2197,14 @@ A thread has a durable ID independent of its provider sessions. Its private
 workspace needs no Git checkout. Connecting a repository preserves the
 workspace and conveys no grants. List discovers existing General and
 registered project histories in place. Legacy runners, decisions, watches
-and sessions keep their existing roots. The catalog is unavailable to agent runs and repository tokens.
+and sessions keep their existing roots. Agent runs and repository tokens cannot browse the catalog.
+An independent chat with a bound MCP server sees just
+`pons_chat_threads` with `op=snapshot`. It accepts no thread selector.
+The current session and running turn must still match. The projection
+includes queue size, pending counts, phase, hold and connection status.
+It omits transcript, identifiers, paths, approval handles and worker data.
+Claude under the external sandbox retains an empty tool set until a
+dedicated sandbox channel can enforce this scope.
 Peer and phone callers require owner rights on the host and each connected
 repository. Legacy history still opens through its original authorized route.
 Thread entries never go to the shared event feed. New conversations use

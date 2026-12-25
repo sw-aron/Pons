@@ -901,8 +901,20 @@ impl Mcp {
 
 /// `pons mcp` with extra environment (e.g. `PONS_CHAT` to be the chat's).
 fn start_mcp(env: &Env, vars: &[(&str, &str)]) -> (std::process::Child, Mcp) {
+    start_bound_mcp(env, vars, None)
+}
+
+fn start_bound_mcp(
+    env: &Env,
+    vars: &[(&str, &str)],
+    binding: Option<&str>,
+) -> (std::process::Child, Mcp) {
     let mut cmd = env.command();
-    cmd.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped());
+    cmd.arg("mcp");
+    if let Some(session) = binding {
+        cmd.args(["--enforce", session]);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in vars {
         cmd.env(k, v);
     }
@@ -928,6 +940,80 @@ fn prompt(mcp: &mut Mcp, tool: &str, input: Value) -> Value {
     );
     assert!(!is_error, "{text}");
     serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn independent_chat_can_only_read_its_own_active_snapshot() {
+    let env = Env::new();
+    let thread = env.json(&[
+        "chat",
+        "threads",
+        "create",
+        "--request-id",
+        "fixture",
+        "--message",
+        "private-marker",
+    ]);
+    let dir = env
+        .home
+        .join("threads")
+        .join(thread["thread_id"].as_str().unwrap());
+    let path = std::fs::read_dir(env.home.join("chat"))
+        .unwrap()
+        .flatten()
+        .map(|d| d.path().join("chat.json"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["session_id"] = json!("current-session");
+    state["running"] = json!({"turn":1,"pid":0,"started_at":1,"messages":[1],"session_id":"current-session","resumed":false});
+    let save = |v: &Value| std::fs::write(&path, serde_json::to_vec(v).unwrap()).unwrap();
+    save(&state);
+    let vars = [
+        ("PONS_CHAT", dir.to_str().unwrap()),
+        ("PONS_ACTOR", "agent:main-chat"),
+    ];
+    for binding in [None, Some("stale"), Some("current-session")] {
+        let (mut child, mut mcp) = start_bound_mcp(&env, &vars, binding);
+        let tools = mcp.request("tools/list", json!({}));
+        assert_eq!(
+            tools["tools"].as_array().unwrap().len(),
+            usize::from(binding.is_some())
+        );
+        let name = "pons_chat_threads";
+        for input in [
+            json!({"op":"list"}),
+            json!({"op":"snapshot","thread_id":"other"}),
+            json!({"op":"send"}),
+            json!({"op":"release_hold"}),
+        ] {
+            assert!(mcp.call_tool(name, input).0);
+        }
+        assert!(mcp.call_tool("pons_lanes", json!({})).0);
+        let (err, reply) = mcp.call_tool(name, json!({"op":"snapshot"}));
+        assert_eq!(err, binding != Some("current-session"), "{reply}");
+        if !err {
+            let view: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(view["phase"], "running");
+            for private in [
+                "private-marker",
+                "session_id",
+                "thread_id",
+                "approval_ids",
+                "decision_ids",
+            ] {
+                assert!(!reply.contains(private));
+            }
+            state["running"]["stop_requested"] = json!(true);
+            save(&state);
+            assert!(mcp.call_tool(name, json!({"op":"snapshot"})).0);
+            state["running"] = Value::Null;
+            save(&state);
+            assert!(mcp.call_tool(name, json!({"op":"snapshot"})).0);
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }
 
 #[test]

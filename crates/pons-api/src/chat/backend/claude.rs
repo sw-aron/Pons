@@ -42,6 +42,12 @@ pub(crate) fn claude_settings(
         .map(str::to_owned)
         .to_vec();
     let in_general = general::is_general(root);
+    if crate::chat::threads::workspace(root) {
+        return Ok(
+            json!({"permissions":{"defaultMode":mode.claude_permission_mode(),
+            "allow":["mcp__pons__pons_chat_threads"],"deny":approvals::pons_state_denies()?}}),
+        );
+    }
     let mut deny = Vec::new();
     let mut ask = vec![approvals::QUESTION_TOOL.to_owned()];
     let mut general_allow = Vec::new();
@@ -184,7 +190,13 @@ pub(crate) fn claude_args(
     args.push("--strict-mcp-config".into());
     args.push("--mcp-config".into());
     args.push(if standalone {
-        json!({"mcpServers":{}}).to_string()
+        if sandboxed.is_some() || turn.session_id.is_empty() {
+            json!({"mcpServers":{}}).to_string()
+        } else {
+            let mut config = mcp_config(root, turn.model.as_deref());
+            config["mcpServers"]["pons"]["args"] = json!(["mcp", "--enforce", turn.session_id]);
+            config.to_string()
+        }
     } else {
         match sandboxed {
             Some(sandboxed) => sandboxed.mcp_config().to_string(),

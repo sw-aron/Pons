@@ -300,6 +300,12 @@ fn edit_at(root: &Path, path: &str, old: Option<&str>, text: &str) -> Result<(),
 }
 
 impl Enforcement {
+    /// The independent chat has no repo authority. Its entire MCP surface is
+    /// a read of its own currently bound state, with no caller-selected inputs.
+    pub fn own_snapshot(&self) -> Result<Value, String> {
+        super::threads::own_snapshot(&self.root, &self.session)
+    }
+
     /// The tools below are bound to a live orchestrator session. They take
     /// neither a caller-supplied repo root nor a caller-supplied actor.
     fn active(&self) -> Result<(), String> {

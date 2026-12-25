@@ -1959,6 +1959,11 @@ pub struct LogArgs {
     pub repo: Option<String>,
 }
 
+fn independent_chat() -> bool {
+    std::env::var_os("PONS_CHAT")
+        .is_some_and(|root| pons_api::chat::threads::workspace(Path::new(&root)))
+}
+
 #[tool_router]
 impl PonsMcp {
     pub fn new(default_repo: PathBuf) -> Self {
@@ -6315,7 +6320,18 @@ impl ServerHandler for PonsMcp {
                 )
             });
         }
-        tools.extend(self.connection_tools().await);
+        if independent_chat() {
+            tools.clear();
+            if matches!(&self.enforcement, Some(Ok(_))) {
+                tools.push(serde_json::from_value(serde_json::json!({
+                    "name":"pons_chat_threads",
+                    "description":"Read current conversation status only. No repository, history or action access.",
+                    "inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["snapshot"]}},"required":["op"],"additionalProperties":false}
+                })).map_err(|_| McpError::internal_error("invalid snapshot schema",None))?);
+            }
+        } else {
+            tools.extend(self.connection_tools().await);
+        }
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
             tools,
@@ -6338,6 +6354,22 @@ impl ServerHandler for PonsMcp {
     ) -> Result<CallToolResponse, McpError> {
         let cancellation = context.ct.clone();
         let operation = async {
+            if independent_chat() {
+                let result = match &self.enforcement {
+                    Some(Ok(policy))
+                        if request.name.as_ref() == "pons_chat_threads"
+                            && request.arguments.as_ref().is_some_and(|args| {
+                                args.len() == 1
+                                    && args.get("op").and_then(|op| op.as_str()) == Some("snapshot")
+                            })
+                            && !context.ct.is_cancelled() =>
+                    {
+                        policy.own_snapshot()
+                    }
+                    _ => Err("project tools are unavailable in standalone conversations".into()),
+                };
+                return Ok(Self::reply(result)?.into());
+            }
             // An MCP connection's tool (L127): its arguments are the server's.
             let connection_tool = connections::split_tool(&request.name).is_some();
             if approvals::in_run()
@@ -6345,14 +6377,6 @@ impl ServerHandler for PonsMcp {
                 && let Some(args) = request.arguments.as_mut()
             {
                 approvals::own_actor(args);
-            }
-            if std::env::var_os("PONS_CHAT")
-                .is_some_and(|root| pons_api::chat::threads::workspace(Path::new(&root)))
-            {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    "project tools are unavailable in standalone conversations",
-                )])
-                .into());
             }
             let tool = request.name.as_ref();
             let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());

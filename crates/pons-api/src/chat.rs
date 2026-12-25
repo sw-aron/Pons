@@ -3772,6 +3772,33 @@ warning: something on stderr
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn standalone_snapshot_is_bound_without_native_tools_or_connector_access() {
+        let _guard = general_lock();
+        let home = temp_home();
+        let root = home.join("threads").join(new_session_id());
+        let turn = fake_running_turn(&root, ChatBackend::Claude);
+        for mode in [ApprovalMode::Ask, ApprovalMode::Auto, ApprovalMode::Full] {
+            let args = claude_args(&root, &turn, mode, None).unwrap();
+            let value = |key: &str| &args[args.iter().position(|a| a == key).unwrap() + 1];
+            assert!(value("--tools").is_empty());
+            let settings: Value = serde_json::from_str(value("--settings")).unwrap();
+            assert_eq!(
+                settings["permissions"]["allow"],
+                json!(["mcp__pons__pons_chat_threads"])
+            );
+            let config: Value = serde_json::from_str(value("--mcp-config")).unwrap();
+            let servers = &config["mcpServers"];
+            assert_eq!(servers.as_object().unwrap().len(), 1);
+            assert_eq!(
+                servers["pons"]["args"],
+                json!(["mcp", "--enforce", turn.session_id])
+            );
+            assert_eq!(servers["pons"]["env"]["PONS_CHAT"], root_string(&root));
+        }
+    }
+
     /// Point `PONS_HOME` at a temp dir for the tests that store chats (only
     /// these tests in this crate read it).
     /// The general chat is one per home, and the tests share a home: hold

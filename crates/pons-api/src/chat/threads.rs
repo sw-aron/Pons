@@ -233,7 +233,7 @@ pub fn workspace(root: &Path) -> bool {
     root.parent() == Some(registry::pons_home().join("threads").as_path())
 }
 
-pub(crate) const PROMPT: &str = "Answer the person directly. Lead with the answer and match the requested detail. This is an independent conversation. You have no project tools in this session. Never claim to have inspected a repository or performed an action without evidence.";
+pub(crate) const PROMPT: &str = "Answer the person directly. Lead with the answer and match the requested detail. This is an independent conversation. If available, use pons_chat_threads with op snapshot for current conversation status. It cannot inspect files, other chats or unrelated workers. You have no project actions in this session. Never claim to have inspected a repository or performed an action without evidence.";
 
 pub fn recover() -> Result<Vec<PathBuf>, String> {
     let base = registry::pons_home().join("threads");
@@ -449,7 +449,7 @@ pub fn dispatch(
             let thread = record.thread.clone();
             let root = record.root(&base);
             drop(lock);
-            return snapshot(&thread, &root, cursor.as_deref());
+            return snapshot(&thread, &root, cursor.as_deref(), None);
         }
         Operation::Send {
             message,
@@ -560,7 +560,30 @@ pub fn dispatch(
 
 /// Bounded status projection from committed state. No transcript, provider
 /// session identifier, approval inputs, lane names or worker output.
-fn snapshot(thread: &Thread, root: &Path, cursor: Option<&str>) -> Result<Value, String> {
+/// A model may only inspect the currently running chat. Resolve the
+/// thread from the trusted launch directory, never from model input.
+pub(super) fn own_snapshot(root: &Path, binding: &str) -> Result<Value, String> {
+    if !workspace(root) || root.file_name().is_none() {
+        return Err("not an independent chat".into());
+    }
+    let base = registry::pons_home().join("threads");
+    let records: Vec<Record> = serde_json::from_slice(
+        &fs::read(base.join("catalog.json")).map_err(|_| "conversation catalog unavailable")?,
+    )
+    .map_err(|_| "conversation catalog unreadable")?;
+    let record = records
+        .iter()
+        .find(|r| r.legacy_root.is_none() && r.root(&base) == root)
+        .ok_or("conversation unavailable")?;
+    snapshot(&record.thread, root, None, Some(binding))
+}
+
+fn snapshot(
+    thread: &Thread,
+    root: &Path,
+    cursor: Option<&str>,
+    binding: Option<&str>,
+) -> Result<Value, String> {
     let state: ChatState = serde_json::from_slice(
         &fs::read(chat_dir(root).join("chat.json"))
             .map_err(|_| "conversation state unavailable")?,
@@ -568,6 +591,17 @@ fn snapshot(thread: &Thread, root: &Path, cursor: Option<&str>) -> Result<Value,
     .map_err(|_| "conversation state unreadable")?;
     if state.repo != root_string(root) {
         return Err("conversation owner mismatch".into());
+    }
+    if let Some(session) = binding {
+        tool_policy::require_session(&state, session)?;
+        let turn = state.running.as_ref().ok_or("no active turn")?;
+        if turn.stop_requested
+            || turn.spawn_error.is_some()
+            || turn.backend != state.backend
+            || (turn.backend == ChatBackend::Claude && turn.session_id != session)
+        {
+            return Err("turn no longer active".into());
+        }
     }
     let approvals = approvals::pending(&state);
     let decisions = decisions::open(&state);
@@ -587,7 +621,10 @@ fn snapshot(thread: &Thread, root: &Path, cursor: Option<&str>) -> Result<Value,
         "idle"
     };
     let mut workers = Vec::new();
-    if let Some(repo) = thread.repo.as_deref() {
+    // A linked checkout alone does not confer access to its agent records.
+    if binding.is_none()
+        && let Some(repo) = thread.repo.as_deref()
+    {
         // Do not enumerate unrelated lanes, even in the same repository.
         for lane in state.session_lanes.iter().take(16) {
             if let Some(run) = agents::current_run(repo, lane)
@@ -610,6 +647,13 @@ fn snapshot(thread: &Thread, root: &Path, cursor: Option<&str>) -> Result<Value,
         "approval_ids":approvals.iter().take(16).map(|a|a.id).collect::<Vec<_>>(),
         "workers":workers,"truncated":state.session_lanes.len()>16||decisions.len()>16||approvals.len()>16,
         "checks":"unknown","last_verified_result":null});
+    if binding.is_some() {
+        // Do not return cross-thread correlation keys or approval handles.
+        return Ok(json!({"source":"chat_state","phase":phase,"held":held,
+            "queued":state.queue.len(),"pending_approvals":approvals.len(),
+            "pending_decisions":decisions.len(),"connected":thread.repo.is_some(),
+            "worker_status":"unknown", "observed_at_ms":now_ms()}));
+    }
     let next = fingerprint(&view.to_string());
     if cursor == Some(next.as_str()) {
         view = json!({"thread_id":thread.thread_id,"unchanged":true});
