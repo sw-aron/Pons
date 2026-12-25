@@ -435,10 +435,15 @@ pub(crate) fn unsupported(
     }
     let text = stderr.join("\n");
     let lower = text.to_lowercase();
-    ["input-format", "replay-user-messages", "unknown option"]
-        .iter()
-        .any(|flag| lower.contains(flag))
-        .then(|| text.trim().to_owned())
+    [
+        "input-format",
+        "replay-user-messages",
+        "include-partial-messages",
+        "unknown option",
+    ]
+    .iter()
+    .any(|flag| lower.contains(flag))
+    .then(|| text.trim().to_owned())
 }
 
 /// Start the live process (under the chat's lock): a FIFO for stdin, the
@@ -507,6 +512,11 @@ pub(crate) fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
             .into_iter()
             .map(Into::into),
     );
+    let filter =
+        crate::chat::live::preview::executable().filter(|_| crate::chat::threads::workspace(root));
+    if filter.is_some() {
+        run.push("--include-partial-messages".into());
+    }
     // In the sandbox, Pons's wrapper runs it: its input is the FIFO, read
     // only, as for claude itself.
     let run = match &sandboxed {
@@ -514,10 +524,13 @@ pub(crate) fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
         None => run,
     };
     let mut command = Command::new("sh");
+    command.arg("-c").arg(WRAPPER).arg("sh");
+    if let Some(exe) = filter {
+        command.arg(exe).arg(n.to_string()).arg(&session_id);
+    } else {
+        command.arg("");
+    }
     command
-        .arg("-c")
-        .arg(WRAPPER)
-        .arg("sh")
         .args(&run)
         .current_dir(root)
         .env("PONS_CHAT_FIFO", &fifo)
@@ -570,11 +583,19 @@ pub(crate) fn spawn(root: &Path, chat: &mut Chat) -> Result<Started, String> {
 /// (`spawn_detached`), so `kill 0` reaches only the process's own. Once
 /// claude has ended the wrapper's stderr goes, so the shell's notice that the
 /// watcher was stopped doesn't end up in the log.
+/// The optional filter belongs to the detached wrapper so daemon restarts
+/// never break its pipe. Preserve the provider's exit status across the
+/// pipeline, and publish the exit marker only after the filter drains.
 const WRAPPER: &str = concat!(
     "pons_fifo=\"$PONS_CHAT_FIFO\"; pons_exit=\"$PONS_AGENT_EXIT\"; unset PONS_CHAT_FIFO PONS_AGENT_EXIT; ",
     "exec 3<>\"$pons_fifo\"; ",
     "(while [ -p \"$pons_fifo\" ]; do sleep 2; done; kill -TERM 0) 3<&- </dev/null >/dev/null 2>&1 & pons_watch=$!; ",
-    "\"$@\" < \"$pons_fifo\" 3<&-; pons_status=$?; exec 2>/dev/null; kill \"$pons_watch\"; ",
+    r#"filter="$1"; shift; if [ -n "$filter" ]; then "#,
+    r#"n="$1"; session="$2"; shift 2; "#,
+    r#"( "$@" < "$pons_fifo" 3<&- 2>&1; echo $? > "$pons_exit.tmp" ) | "#,
+    r#""$filter" --filter-live-prose "$n" "$session" 3<&-; filtered=$?; "#,
+    r#"pons_status=1; if [ "$filtered" = 0 ]; then read -r pons_status < "$pons_exit.tmp" || pons_status=1; fi; "#,
+    r#"else "$@" < "$pons_fifo" 3<&-; pons_status=$?; fi; exec 2>/dev/null; kill "$pons_watch"; "#,
     "echo $pons_status > \"$pons_exit.tmp\" && mv \"$pons_exit.tmp\" \"$pons_exit\"",
 );
 

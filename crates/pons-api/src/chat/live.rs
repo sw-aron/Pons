@@ -48,6 +48,7 @@
 //!   and goes back to one process per turn. `PONS_CHAT_LIVE=0` forces that,
 //!   and Windows, which has no FIFOs, always works that way.
 
+pub mod preview;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -894,6 +895,7 @@ fn taken_in(chat: &mut Chat, t: &mut Tail, uuid: &str, line: &str, no: u64) -> b
 /// The live process ended: record its turn (if one was running) and put
 /// back what it hadn't taken in.
 fn exited(root: &Path, t: &mut Tail, emit: &dyn Fn(Value)) -> Result<(), String> {
+    let _ = std::fs::remove_file(preview::location(&chat_dir(root), t.n));
     let (_, entries) = update(root, |chat| {
         let dir = chat.dir.clone();
         let Some(p) = chat.state.live.take().filter(|p| p.n == t.n) else {

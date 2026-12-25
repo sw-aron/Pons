@@ -2305,6 +2305,17 @@ boundary, cancellation or disconnect from the provider. Only completed
 items enter history. Reopening a running chat reads the latest prefix
 without replaying individual deltas.
 
+Independent Claude conversations started by ponsd use the same preview
+field. The detached wrapper filters partial messages before journaling
+and preserves the provider's exit status. Only top-level text from the
+current session and text block can enter the owner-only temporary preview.
+The live process number and acknowledged input line bind it to a turn.
+The prefix is capped at 64 KiB and removed on a block change, completed
+assistant message, result or process exit. A stop hides it immediately.
+Partial messages never release held input or count as a completed reply.
+Existing live processes keep their launch options until they close.
+Unsupported live flags use the existing one-process-per-turn fallback.
+
 A running task transition that matches its local task, stage, repository,
 lane and notification body becomes a task_progress activity entry.
 A bounded replay cursor coalesces repeated activity without creating

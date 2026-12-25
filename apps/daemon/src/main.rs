@@ -250,6 +250,9 @@ impl Daemon {
 }
 
 fn main() -> Result<()> {
+    if pons_api::chat::live::preview::daemon_entry()? {
+        return Ok(());
+    }
     let args = Args::parse();
     let socket = args.socket.clone().unwrap_or_else(socket_path);
     // Helpers that run in this process (remote ops like `test`) send their
