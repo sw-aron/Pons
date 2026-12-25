@@ -2061,7 +2061,7 @@ pub(crate) fn read_entries(dir: &Path) -> Vec<ChatEntry> {
 
 /// Most opens need just the last page. Read backwards from a fixed EOF,
 /// skipping an incomplete final line. A line can span several chunks.
-fn recent_entries(dir: &Path, limit: usize) -> std::io::Result<Vec<ChatEntry>> {
+fn recent_entries(dir: &Path, limit: usize, since: Option<u64>) -> std::io::Result<Vec<ChatEntry>> {
     let mut entries = Vec::new();
     if limit == 0 {
         return Ok(entries);
@@ -2071,7 +2071,9 @@ fn recent_entries(dir: &Path, limit: usize) -> std::io::Result<Vec<ChatEntry>> {
     let mut block = vec![0; 65536];
     let mut reversed = Vec::new();
     let mut complete = false;
-    while pos > 0 && entries.len() < limit {
+    // Sequence numbers increase across session boundaries. The first
+    // complete entry at or before the cursor ends this scan.
+    'scan: while pos > 0 && entries.len() < limit {
         let size = pos.min(block.len() as u64) as usize;
         pos -= size as u64;
         file.seek(SeekFrom::Start(pos))?;
@@ -2080,7 +2082,11 @@ fn recent_entries(dir: &Path, limit: usize) -> std::io::Result<Vec<ChatEntry>> {
             if b == b'\n' {
                 if complete {
                     reversed.reverse();
-                    if let Ok(entry) = serde_json::from_slice(&reversed) {
+                    if let Ok(entry) = serde_json::from_slice::<ChatEntry>(&reversed) {
+                        if since.is_some_and(|cursor| entry.seq <= cursor) {
+                            reversed.clear();
+                            break 'scan;
+                        }
                         entries.push(entry);
                         if entries.len() == limit {
                             break;
@@ -2096,7 +2102,9 @@ fn recent_entries(dir: &Path, limit: usize) -> std::io::Result<Vec<ChatEntry>> {
     }
     if entries.len() < limit {
         reversed.reverse();
-        if let Ok(entry) = serde_json::from_slice(&reversed) {
+        if let Ok(entry) = serde_json::from_slice::<ChatEntry>(&reversed)
+            && since.is_none_or(|cursor| entry.seq > cursor)
+        {
             entries.push(entry)
         }
     }
@@ -2124,9 +2132,31 @@ fn recent_entries_match_full_read_across_chunk_boundaries() {
         .open(dir.path().join("transcript.jsonl"))
         .unwrap();
     file.write_all(b"bad line\npartial").unwrap();
+    for (index, chunk) in entries.chunks(2).enumerate() {
+        let archive = sessions_dir(dir.path()).join((index + 1).to_string());
+        std::fs::create_dir_all(&archive).unwrap();
+        append_entries(&archive, chunk).unwrap();
+    }
+    for cursor in [0, 1, 3, 4, 5, 6, 7, u64::MAX] {
+        assert_eq!(
+            archived_since(dir.path(), cursor),
+            entries
+                .iter()
+                .filter(|e| e.seq > cursor)
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        for limit in [0, 1, 2, 3, 6, usize::MAX] {
+            let expected: Vec<_> = entries.iter().filter(|e| e.seq > cursor).cloned().collect();
+            assert_eq!(
+                recent_entries(dir.path(), limit, Some(cursor)).unwrap(),
+                expected[expected.len().saturating_sub(limit)..]
+            );
+        }
+    }
     for n in [0, 1, 2, 3, 6, 20] {
         assert_eq!(
-            recent_entries(dir.path(), n).unwrap(),
+            recent_entries(dir.path(), n, None).unwrap(),
             entries[entries.len().saturating_sub(n)..]
         );
     }
@@ -2146,7 +2176,9 @@ fn archived_since(dir: &Path, since: u64) -> Vec<ChatEntry> {
     ids.sort_unstable_by(|a, b| b.cmp(a));
     let mut out = Vec::new();
     for id in ids {
-        let mut entries = read_entries(&sessions_dir(dir).join(id.to_string()));
+        let archive = sessions_dir(dir).join(id.to_string());
+        let mut entries = recent_entries(&archive, usize::MAX, Some(since))
+            .unwrap_or_else(|_| read_entries(&archive));
         entries.retain(|e| e.seq > since);
         if entries.is_empty() {
             break;
@@ -2185,20 +2217,20 @@ pub fn log(
     let mut decisions_then = decisions_rev;
     loop {
         shell::try_catch_up(&target);
-        let mut entries = if since.is_none() {
-            recent_entries(&dir, limit.unwrap_or(200)).unwrap_or_else(|_| read_entries(&dir))
-        } else {
-            read_entries(&dir)
-        };
+        let limit = limit.unwrap_or(if since.is_some() { usize::MAX } else { 200 });
+        let mut entries = recent_entries(&dir, limit, since).unwrap_or_else(|_| read_entries(&dir));
         if let Some(since) = since {
             entries.retain(|e| e.seq > since);
-            if entries.first().is_none_or(|e| e.seq > since + 1) {
+            if entries.len() < limit
+                && entries
+                    .first()
+                    .is_none_or(|e| e.seq > since.saturating_add(1))
+            {
                 let mut archived = archived_since(&dir, since);
                 archived.append(&mut entries);
                 entries = archived;
             }
         }
-        let limit = limit.unwrap_or(if since.is_some() { usize::MAX } else { 200 });
         if entries.len() > limit {
             entries.drain(..entries.len() - limit);
         }

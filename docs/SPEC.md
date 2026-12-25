@@ -2203,6 +2203,9 @@ repository. Legacy history still opens through its original authorized route.
 Thread entries never go to the shared event feed. New conversations use
 the selected provider with project tools withheld until scoped dispatch.
 A bounded open reads complete JSONL records backwards from a fixed EOF.
+Cursor reads stop at the last sequence already delivered. When a session
+ends between polls, the same scan includes newer entries in archived
+sessions and returns them in chronological order.
 
 A direct “work on NAME” instruction on create or send can associate an
 existing checkout by exact, case-insensitive registry name on that host.
