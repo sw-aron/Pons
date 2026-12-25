@@ -76,6 +76,7 @@ pub mod decisions;
 pub mod events;
 pub mod failures;
 pub mod general;
+mod landing;
 pub mod live;
 mod preflight;
 pub mod progress;
@@ -278,6 +279,10 @@ pub struct ChatState {
     /// Direct launch receipts are observations only, never permission grants.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     worker_receipts: Vec<threads::WorkerReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    landing_receipts: Vec<landing::Receipt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    landing_history_truncated: bool,
     /// Internal identity for delayed launches. Never an authorization token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_owner: Option<String>,

@@ -3230,6 +3230,17 @@ fn nested_landing_approval_cannot_outlive_a_hold_and_release() {
     let (failed, text) = call_and_answer(&env, &mut mcp, land(), 2, "allow", |_| {});
     assert!(!failed, "{text}");
     assert_eq!(git(&env.root, &["show", "main:safe/file"]), "reviewed");
+    let evidence = env.json(&["chat", "threads", "checkpoint", "--thread-id", id]);
+    let receipts = evidence["current"]["landing_receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["approval_ids"], json!([2]));
+    assert_eq!(receipts[0]["outcome"]["status"], "recorded_locally");
+    assert_eq!(
+        receipts[0]["outcome"]["commit_id"],
+        git(&env.root, &["rev-parse", "main"])
+    );
+    assert!(!evidence.to_string().contains("safe/file"));
+    assert_eq!(evidence["can_resume"], false);
     child.kill().unwrap();
 }
 

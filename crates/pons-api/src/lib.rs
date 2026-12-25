@@ -2790,7 +2790,7 @@ pub async fn land_tested_with(
     waivers: &chat::approvals::Waivers,
     fix: Option<&FixOptions>,
 ) -> Result<TestedLanding, String> {
-    waivers.recheck()?;
+    waivers.recheck(repo, lane)?;
     let sync: pons_engine::SyncOutcome = decode(
         dispatch(
             repo,
@@ -2805,16 +2805,16 @@ pub async fn land_tested_with(
             "lane {lane:?} conflicts with trunk after syncing; resolve the conflicts in the lane, then land again"
         );
         if let Some(options) = fix {
-            waivers.recheck()?;
+            waivers.recheck(repo, lane)?;
             message.push_str(&conflict_fix_note(fix_conflicts(repo, lane, options).await));
         }
         return Err(message);
     }
-    waivers.recheck()?;
+    waivers.recheck(repo, lane)?;
     let test = test(repo, lane).await?;
-    waivers.recheck()?;
+    waivers.recheck(repo, lane)?;
     let land = if test.passed {
-        Some(decode(
+        let result: pons_engine::LandOutcome = decode(
             dispatch(
                 repo,
                 Request::Land {
@@ -2826,7 +2826,9 @@ pub async fn land_tested_with(
                 },
             )
             .await?,
-        )?)
+        )?;
+        waivers.confirm(repo, &result)?;
+        Some(result)
     } else {
         None
     };
@@ -2852,7 +2854,7 @@ pub async fn land_fixing(
     waivers: &chat::approvals::Waivers,
     fix: Option<&FixOptions>,
 ) -> Result<Value, String> {
-    waivers.recheck()?;
+    waivers.recheck(repo, lane)?;
     let landed = dispatch(
         repo,
         Request::Land {
@@ -2864,6 +2866,13 @@ pub async fn land_fixing(
         },
     )
     .await;
+    if let Ok(value) = &landed
+        && waivers.tracked()
+    {
+        let result: pons_engine::LandOutcome = serde_json::from_value(value.clone())
+            .map_err(|_| "Landing returned an unknown result. Inspect it before retrying.")?;
+        waivers.confirm(repo, &result)?;
+    }
     let (Err(message), Some(options)) = (&landed, fix) else {
         return landed;
     };
@@ -2880,7 +2889,7 @@ pub async fn land_fixing(
     if !conflicted {
         return landed;
     }
-    waivers.recheck()?;
+    waivers.recheck(repo, lane)?;
     Err(format!(
         "{message}{}",
         conflict_fix_note(fix_conflicts(repo, lane, options).await)

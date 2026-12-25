@@ -329,6 +329,22 @@ impl MetaStore {
         Ok(())
     }
 
+    /// Read back one local landing without opening a writable store, running
+    /// migrations or loading the intent and author into a checkpoint.
+    pub fn recorded_landing(
+        path: &Path,
+        commit: &str,
+        change: &str,
+        lane: &str,
+    ) -> Result<bool, MetaError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM landings WHERE commit_id=?1 AND change_id=?2 AND lane=?3)",
+            params![commit, change, lane],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The landing that produced a given trunk commit, if Pons landed it.
     pub fn landing_for_commit(&self, commit_id: &str) -> Result<Option<Landing>, MetaError> {
         let row = self
@@ -921,6 +937,14 @@ mod tests {
             landed_at: 2,
         };
         store.insert_landing(&landing).unwrap();
+        let db = dir.path().join("pons.db");
+        assert!(MetaStore::recorded_landing(&db, "abc", "zzzz", "rate-limit").unwrap());
+        assert!(!MetaStore::recorded_landing(&db, "abc", "other", "rate-limit").unwrap());
+        assert!(!MetaStore::recorded_landing(&db, "abc", "zzzz", "other").unwrap());
+        assert!(!MetaStore::recorded_landing(&db, "other", "zzzz", "rate-limit").unwrap());
+        let absent = dir.path().join("missing.db");
+        assert!(MetaStore::recorded_landing(&absent, "abc", "zzzz", "rate-limit").is_err());
+        assert!(!absent.exists());
         assert_eq!(
             store.landing_for_commit("abc").unwrap(),
             Some(landing.clone())

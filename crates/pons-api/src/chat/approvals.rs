@@ -2109,6 +2109,7 @@ fn take_grant(key: &DoorGrant) -> bool {
 /// Never serialized into an RPC or accepted as authority.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LandingGuard {
+    receipt: Option<super::landing::Receipt>,
     root: PathBuf,
     generation: Option<String>,
     deadline: Option<i64>,
@@ -2118,6 +2119,7 @@ impl LandingGuard {
     fn capture(root: &Path) -> Result<Self, String> {
         Ok(Self {
             root: root.to_owned(),
+            receipt: None,
             generation: super::checkpoint::dispatch_generation(root)?,
             deadline: None,
         })
@@ -2137,7 +2139,7 @@ impl LandingGuard {
 
     /// Claim the exact answered card under the chat lock. A crash or a
     /// downstream error never makes an already claimed card reusable.
-    fn claim(&mut self, shown: &Approval) -> Result<(), String> {
+    fn claim(&mut self, shown: &Approval, next: super::landing::Receipt) -> Result<(), String> {
         self.deadline = Some(self.deadline.unwrap_or(i64::MAX).min(shown.expires_at));
         update(&self.root, |chat| {
             self.check()?;
@@ -2157,8 +2159,9 @@ impl LandingGuard {
                 return Err("landing approval changed or already used".into());
             }
             current.used_at = Some(now_ms());
-            Ok(())
+            next.record(&mut chat.state, self.receipt.as_ref())
         })?;
+        self.receipt = Some(next);
         self.check()
     }
 }
@@ -2181,8 +2184,30 @@ pub struct Waivers {
 }
 
 impl Waivers {
-    pub(crate) fn recheck(&self) -> Result<(), String> {
-        self.guard.as_ref().map_or(Ok(()), LandingGuard::check)
+    pub(crate) fn confirm(
+        &self,
+        repo: &Path,
+        result: &pons_engine::LandOutcome,
+    ) -> Result<(), String> {
+        if let Some(guard) = &self.guard
+            && let Some(receipt) = &guard.receipt
+        {
+            receipt.confirm(&guard.root, repo, result)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn tracked(&self) -> bool {
+        self.guard.as_ref().is_some_and(|g| g.receipt.is_some())
+    }
+
+    pub(crate) fn recheck(&self, repo: &Path, lane: &str) -> Result<(), String> {
+        if let Some(guard) = &self.guard {
+            if let Some(receipt) = &guard.receipt {
+                receipt.check_target(repo, lane)?;
+            }
+            guard.check()?;
+        }
+        Ok(())
     }
 }
 
@@ -2362,7 +2387,9 @@ where
             .answered_by
             .clone()
             .ok_or("the approval has no approver")?;
-        guard.claim(&approval)?;
+        let receipt =
+            super::landing::Receipt::prepare(ctx.root(), repo, &approval, guard.receipt.as_ref())?;
+        guard.claim(&approval, receipt)?;
         if protected {
             let recorded: pons_core::scope::Approval = crate::decode(
                 crate::dispatch(
@@ -2420,7 +2447,7 @@ mod tests {
                 category: "protected_paths".into(),
                 requester: "chat".into(),
                 waiter_pid: std::process::id(),
-                input: json!({"lane":"fixture"}),
+                input: json!({"lane":"fixture","change_id":"fixture-change"}),
                 ..Default::default()
             },
         )
@@ -2435,19 +2462,35 @@ mod tests {
         )
         .unwrap();
         let mut guard = LandingGuard::capture(&root).unwrap();
+        std::fs::create_dir_all(root.join(".pons")).unwrap();
+        std::fs::write(root.join(".pons/config.toml"), "").unwrap();
+        let next = crate::chat::landing::Receipt::prepare(&root, &root, &allowed, None).unwrap();
         let mut wrong = allowed.clone();
         wrong.input = json!({"lane":"another"});
-        assert!(guard.claim(&wrong).is_err());
+        assert!(guard.claim(&wrong, next.clone()).is_err());
         let mut expired = guard.clone();
         expired.deadline = Some(now_ms() - 1);
-        assert!(expired.claim(&allowed).is_err());
+        assert!(expired.claim(&allowed, next.clone()).is_err());
         assert!(get(&root, allowed.id).unwrap().used_at.is_none());
-        guard.claim(&allowed).unwrap();
+        guard.claim(&allowed, next.clone()).unwrap();
         assert!(get(&root, allowed.id).unwrap().used_at.is_some());
+        let evidence = crate::chat::checkpoint::read(&root, None).unwrap();
+        let receipt = &evidence["current"]["landing_receipts"][0];
+        assert_eq!(receipt["outcome"]["status"], "unverified");
+        assert_eq!(receipt["approval_ids"], json!([allowed.id]));
+        assert!(
+            evidence["blockers"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("unverified_landing"))
+        );
+        assert!(!evidence.to_string().contains("fixture"));
+        assert!(next.check_target(&root, "fixture").is_ok());
+        assert!(next.check_target(&root, "different").is_err());
         assert!(
             LandingGuard::capture(&root)
                 .unwrap()
-                .claim(&allowed)
+                .claim(&allowed, next.clone())
                 .is_err()
         );
     }

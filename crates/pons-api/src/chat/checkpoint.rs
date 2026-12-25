@@ -71,6 +71,10 @@ impl From<&Decision> for Choice {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    landing_receipts: Vec<super::landing::Receipt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    landing_history_truncated: bool,
     version: u8,
     scope: String,
     observed_ms: i64,
@@ -130,9 +134,16 @@ fn current(root: &Path, repo: Option<&str>) -> Result<Snapshot, String> {
                 && report.checked_at.is_some())
             .then_some(report)
         });
+    let scope = digest(&state.repo);
+    if state.landing_receipts.iter().any(|r| !r.valid(&scope)) {
+        return Err("invalid landing evidence, preserve for recovery".into());
+    }
     Ok(Snapshot {
+        pending_approvals: approvals::pending(&state).len(),
+        landing_receipts: state.landing_receipts,
+        landing_history_truncated: state.landing_history_truncated,
         version: 1,
-        scope: digest(&state.repo),
+        scope,
         observed_ms: now_ms(),
         target: repo.map(digest),
         source_revision,
@@ -140,7 +151,6 @@ fn current(root: &Path, repo: Option<&str>) -> Result<Snapshot, String> {
         ci_checked_at: ci.and_then(|c| c.checked_at),
         decisions_rev: state.decisions_rev,
         decisions: state.decisions.iter().map(Choice::from).collect(),
-        pending_approvals: approvals::pending(&state).len(),
         held: held(root)?,
     })
 }
@@ -180,6 +190,10 @@ fn previous(dir: &Path, current: &Snapshot) -> Result<Option<Snapshot>, String> 
         serde_json::from_slice(&bytes).map_err(|_| "invalid checkpoint, preserve for recovery")?;
     if prior.version != 1
         || prior.scope != current.scope
+        || prior
+            .landing_receipts
+            .iter()
+            .any(|r| !r.valid(&current.scope))
         || prior
             .target
             .as_deref()
@@ -236,6 +250,9 @@ fn project(root: &Path, repo: Option<&str>, action: Action) -> Result<Value, Str
         old.target != now.target
             || old.source_revision != now.source_revision
             || old.decisions_rev > now.decisions_rev
+            // Loss of a confirmed outcome is a discrepancy even if HEAD
+            // still matches. Preserve the prior evidence on explicit refresh.
+            || old.landing_receipts.iter().any(|r| !r.unverified() && !now.landing_receipts.contains(r))
             || old.held && !now.held
     });
     // Release clears a manual stop only. Never consume an approval, alter a
@@ -248,6 +265,7 @@ fn project(root: &Path, repo: Option<&str>, action: Action) -> Result<Value, Str
             || prior.as_ref().is_none_or(|old| {
                 old.decisions_rev != now.decisions_rev
                     || old.pending_approvals != now.pending_approvals
+                    || old.landing_receipts != now.landing_receipts
                     || old.cached_ci != now.cached_ci
                     || old.ci_checked_at != now.ci_checked_at
             })
@@ -268,6 +286,13 @@ fn project(root: &Path, repo: Option<&str>, action: Action) -> Result<Value, Str
     }
     if now.source_revision.is_none() {
         blockers.push("unknown_source_revision");
+    }
+    if now
+        .landing_receipts
+        .iter()
+        .any(super::landing::Receipt::unverified)
+    {
+        blockers.push("unverified_landing");
     }
     if now.pending_approvals > 0 {
         blockers.push("pending_approval");

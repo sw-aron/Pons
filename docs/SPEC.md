@@ -2274,6 +2274,16 @@ protected-path sign-off must match the approver, lane, change, tree and
 parent. A claimed card records consumption only. It cannot prove that
 landing succeeded or authorize a retry after an interruption.
 
+The chat records a protected landing attempt atomically with the first
+claimed card. A second gate for the same plan adds its approval ID to that
+attempt. Checkpoints expose the latest 16 attempts and flag truncation.
+The target, lane, change, conversation and reviewed plan are fingerprints.
+A local landing is recorded only when the returned commit, change and
+lane match the local landing database. This is historical local evidence.
+It says nothing about publication, a PR merge or deployment. Interrupted
+or unverifiable outcomes stay unverified. Reading a checkpoint never
+repeats an operation.
+
 A private Discord thread uses a stable creation request ID with the
 `discord:v1:` prefix and a 64-digit hex digest. The catalog exposes only
 `origin: "discord"` for display. This owner-supplied hint does not verify
