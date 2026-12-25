@@ -755,7 +755,17 @@ export interface ThreadWaiting {
   truncated: boolean;
 }
 
+export interface ThreadWorker {
+  readonly thread_id: string;
+  readonly worker_id: string;
+  readonly lane: string;
+  readonly running: boolean;
+  readonly exit_code: number | null;
+}
+
 export interface ChatThreads {
+  projectWorkers(repo: string): Promise<ThreadWorker[]>;
+  stopWorker(worker: ThreadWorker): Promise<void>;
   waiting(id: string): Promise<ThreadWaiting>;
   /** Read tool details on demand and recheck the original receipt. */
   review(card: ThreadApproval): Promise<unknown>;

@@ -14,6 +14,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { ChatModelPicker } from "../components/ChatModelPicker";
 import { ChatView } from "../components/Chat";
 import { secretActions } from "../components/Secrets";
+import { ProjectWorkers } from "../components/ProjectWorkers";
 import { Decisions } from "../components/Decisions";
 import { Running } from "../components/Running";
 import { active as exitActive, ask as askExit, ExitRow } from "../components/Exit";
@@ -167,6 +168,9 @@ export default function MainChat() {
                 </Pressable>
               </>} />
           <ScrollView keyboardShouldPersistTaps="handled" style={{ flexGrow: 0 }}>
+            {details && owner && !general && client.threads && (
+              <ProjectWorkers key={JSON.stringify([sessionKey(client), repo])} threads={client.threads} repo={repo} />
+            )}
             {details && general && (st.watches ?? []).map((w) => (
               <View key={w.id} style={[s.head, { borderBottomColor: t.border }]}>
                 <Text style={{ color: t.text2, fontSize: 12, flex: 1, marginRight: space.sm }} >

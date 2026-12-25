@@ -311,3 +311,44 @@ test("thread requests fail closed for wrong destinations and held questions", as
   assert.equal(calls.length, 2);
   await assert.rejects(api.answer(card!, false), /Unexpected reply/);
 });
+
+test("project workers require one active route and a one-use row from this paired host", async () => {
+  const route = { thread_id: "a", legacy_route: "/r", repo: "/r", archived: false };
+  const row = { lane: "test", worker_id: "a".repeat(64), running: true, exit_code: null };
+  let catalog: unknown[] = [{ ...route, legacy_route: null }];
+  let view = { thread_id: "a", workers: [row, { ...row, running: false, worker_id: "b".repeat(64) }] };
+  let reply = { thread_id: "a", worker_id: row.worker_id, running: false };
+  const { f, calls } = fakeFetch((_, init) => {
+    const envelope = JSON.parse(String(init.body));
+    assert.equal(envelope.repo, "");
+    assert.equal(envelope.method, "chat_threads");
+    const op = envelope.params.operation;
+    if (op.op === "stop_worker") assert.deepEqual(op, { op: "stop_worker", thread_id: "a", worker_id: row.worker_id });
+    return { status: 200, body: { result: op.op === "list" ? catalog : op.op === "snapshot" ? view : reply } };
+  });
+  const a = remoteClient("https://a.example", "pons_a", { fetch: f }).threads!;
+  const b = remoteClient("https://b.example", "pons_b", { fetch: f }).threads!;
+  assert.deepEqual(await a.projectWorkers(GENERAL_CHAT), []);
+  assert.deepEqual(await a.projectWorkers("/r"), []);
+  catalog = [route, route];
+  assert.deepEqual(await a.projectWorkers("/r"), []);
+  assert.equal(calls.length, 2);
+  catalog = [route];
+  const [worker, ended] = await a.projectWorkers("/r");
+  assert.ok(Object.isFrozen(worker));
+  await assert.rejects(b.stopWorker(worker));
+  await assert.rejects(a.stopWorker({ ...worker }));
+  await assert.rejects(a.stopWorker(ended));
+  assert.equal(calls.length, 4);
+  await a.stopWorker(worker);
+  await assert.rejects(a.stopWorker(worker));
+  assert.equal(calls.length, 5);
+  reply = { ...reply, thread_id: "other" };
+  const [again] = await a.projectWorkers("/r");
+  await assert.rejects(a.stopWorker(again), /unconfirmed/);
+  await assert.rejects(a.stopWorker(again), /Refresh/);
+  view = { ...view, thread_id: "other" };
+  await assert.rejects(a.projectWorkers("/r"), /snapshot/);
+  view = { thread_id: "a", workers: [{ ...row, worker_id: "test" }] };
+  await assert.rejects(a.projectWorkers("/r"), /status/);
+});

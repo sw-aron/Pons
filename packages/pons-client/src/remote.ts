@@ -14,6 +14,7 @@ import type {
   ChatThread,
   ThreadApproval,
   ThreadWaiting,
+  ThreadWorker,
   ChatOpened,
   ChatSent,
   ChatUnsent,
@@ -165,8 +166,37 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
     if (!issued.has(card)) throw new Error("Refresh requests on the originating host");
   };
 
+  const stoppable = new WeakSet<ThreadWorker>();
   return {
     threads: {
+      async projectWorkers(repo) {
+        if (!repo || repo === GENERAL_CHAT) return [];
+        const catalog = await thread<ChatThread[]>({ op: "list" });
+        const routes = catalog.filter(t => t.legacy_route === repo);
+        const route = routes[0];
+        if (routes.length !== 1 || route.archived || route.repo !== repo || !route.thread_id) return [];
+        const { thread_id } = route;
+        const view = await thread<{ thread_id: string; workers: ThreadWorker[] }>({ op: "snapshot", thread_id });
+        if (view.thread_id !== thread_id || !Array.isArray(view.workers)) throw new Error("Invalid worker snapshot");
+        return view.workers.map(({ worker_id, lane, running, exit_code }) => {
+          if (typeof worker_id !== "string" || !/^[a-f0-9]{64}$/.test(worker_id) ||
+              typeof lane !== "string" || !lane || typeof running !== "boolean" ||
+              !(exit_code === null || Number.isInteger(exit_code))) throw new Error("Invalid worker status");
+          const row = Object.freeze({ thread_id, worker_id, lane, running, exit_code });
+          if (running) stoppable.add(row);
+          return row;
+        });
+      },
+      async stopWorker(worker) {
+        if (!stoppable.delete(worker)) throw new Error("Refresh workers on the originating host");
+        const { thread_id, worker_id } = worker;
+        const reply = await thread<{ thread_id: string; worker_id: string; running: boolean }>({
+          op: "stop_worker", thread_id, worker_id,
+        });
+        if (reply.thread_id !== thread_id || reply.worker_id !== worker_id || reply.running !== false) {
+          throw new Error("Worker stop unconfirmed");
+        }
+      },
       waiting,
       review: async card => {
         requireCard(card);

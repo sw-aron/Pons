@@ -8047,3 +8047,10 @@ inline confirmation for the same thread and dispatch identity. A lost
 response triggers a fresh read and never repeats the command. Transcript
 reports remain historical. Agent, independent and remote chats never
 inherit controls from a project association.
+
+The paired phone shows recent workers in Details for owner project chats.
+Each inspection resolves the unique project chat from the paired catalog.
+Only a running row issued by that client can request a stop. The row is
+consumed before sending, including on transport failure. A different host
+or route remounts the panel and drops pending confirmations. The daemon
+still revalidates the exact dispatch and current permissions.
