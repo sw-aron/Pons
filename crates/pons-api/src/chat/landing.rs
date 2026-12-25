@@ -12,7 +12,7 @@ const UNKNOWN: &str = "Landing outcome uncertain. Check the recorded change befo
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status")]
-enum Outcome {
+pub(super) enum Outcome {
     Unverified,
     RecordedLocally { commit_id: String, verified_ms: i64 },
 }
@@ -158,6 +158,47 @@ impl Receipt {
     }
 }
 
+/// Only the project owner's snapshot has access to this projection. Do not
+/// expose receipt internals (plans, lane fingerprints, approval handles).
+#[derive(Serialize)]
+pub(super) struct Summary<'a> {
+    retained: usize,
+    pub(super) unverified: usize,
+    pub(super) history_truncated: bool,
+    #[serde(skip)]
+    pub(super) latest: Option<&'a Outcome>,
+}
+
+/// Attempts are stored in claim order. Parallel landings can finish in
+/// another order, so use confirmation time for the last verified result.
+pub(super) fn summary(state: &ChatState) -> Result<Summary<'_>, String> {
+    let scope = fingerprint(&state.repo);
+    let rows = &state.landing_receipts;
+    let mut attempts = std::collections::HashSet::new();
+    if rows.len() > KEEP
+        || rows
+            .iter()
+            .any(|r| !r.valid(&scope) || r.target != scope || !attempts.insert(&r.attempt))
+    {
+        return Err("Cannot verify project landing evidence".into());
+    }
+    let latest = rows
+        .iter()
+        .rev()
+        .filter_map(|r| match &r.outcome {
+            Outcome::RecordedLocally { verified_ms, .. } => Some((*verified_ms, &r.outcome)),
+            Outcome::Unverified => None,
+        })
+        .max_by_key(|(time, _)| *time)
+        .map(|(_, result)| result);
+    Ok(Summary {
+        retained: rows.len(),
+        unverified: rows.iter().filter(|r| r.unverified()).count(),
+        history_truncated: state.landing_history_truncated,
+        latest,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +241,47 @@ mod tests {
         assert_eq!(state.landing_receipts.len(), KEEP);
         assert_eq!(state.landing_receipts[0], receipt(18));
         assert!(second.record(&mut state, Some(&second)).is_err());
+    }
+
+    #[test]
+    fn summary_uses_completion_order_and_retains_uncertainty() {
+        let mut state = ChatState {
+            repo: "origin".into(),
+            ..Default::default()
+        };
+        let mut first = receipt(1);
+        first.target = first.conversation.clone();
+        let mut second = receipt(2);
+        second.target = first.target.clone();
+        let mut third = receipt(3);
+        third.target = first.target.clone();
+        first.outcome = Outcome::RecordedLocally {
+            commit_id: "a".repeat(40),
+            verified_ms: 10,
+        };
+        second.outcome = Outcome::RecordedLocally {
+            commit_id: "b".repeat(40),
+            verified_ms: 9,
+        };
+        state.landing_receipts = vec![third, second, first.clone()];
+        let view = summary(&state).unwrap();
+        assert_eq!(view.latest, Some(&first.outcome));
+        assert_eq!(view.unverified, 1);
+        assert_eq!(
+            serde_json::to_value(view).unwrap(),
+            serde_json::json!({
+                "retained":3,"unverified":1,"history_truncated":false
+            })
+        );
+        state.landing_receipts.push(first);
+        assert!(summary(&state).is_err());
+        state.landing_receipts.pop();
+        state.landing_receipts[0].target = fingerprint("elsewhere");
+        assert!(summary(&state).is_err());
+        state.landing_receipts[0] = receipt(4);
+        state.landing_receipts[0].target = fingerprint("origin");
+        state.landing_receipts[0].conversation = fingerprint("different");
+        assert!(summary(&state).is_err());
     }
 
     #[test]

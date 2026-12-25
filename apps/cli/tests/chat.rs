@@ -3241,6 +3241,25 @@ fn nested_landing_approval_cannot_outlive_a_hold_and_release() {
     );
     assert!(!evidence.to_string().contains("safe/file"));
     assert_eq!(evidence["can_resume"], false);
+    let snapshot = env.json(&["chat", "threads", "snapshot", "--thread-id", id]);
+    let last = &snapshot["last_verified_result"];
+    assert_eq!(last["kind"], "local_landing");
+    assert_eq!(last["commit_id"], receipts[0]["outcome"]["commit_id"]);
+    assert_eq!(last["verified_ms"], receipts[0]["outcome"]["verified_ms"]);
+    assert_eq!(snapshot["checks"], "unknown");
+    assert_eq!(snapshot["landing_summary"]["unverified"], 0);
+    assert!(!snapshot.to_string().contains("safe/file"));
+    let unchanged = env.json(&[
+        "chat",
+        "threads",
+        "snapshot",
+        "--thread-id",
+        id,
+        "--cursor",
+        snapshot["cursor"].as_str().unwrap(),
+    ]);
+    assert_eq!(unchanged["unchanged"], true);
+    assert!(unchanged.get("last_verified_result").is_none());
     child.kill().unwrap();
 }
 

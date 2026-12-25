@@ -859,7 +859,14 @@ fn snapshot(
     let approvals = approvals::pending(&state);
     let decisions = decisions::open(&state);
     let held = checkpoint::held(root)?;
+    // A linked checkout alone grants neither worker nor landing visibility.
+    let project = thread
+        .repo
+        .as_deref()
+        .filter(|repo| binding.is_none() && *repo == state.repo && !workspace(root));
+    let landings = project.map(|_| landing::summary(&state)).transpose()?;
     let blocked = held
+        || landings.as_ref().is_some_and(|l| l.unverified > 0)
         || !approvals.is_empty()
         || !decisions.is_empty()
         || !secrets::for_chat(root, None).is_empty()
@@ -874,12 +881,7 @@ fn snapshot(
         "idle"
     };
     let mut workers = Vec::new();
-    // A linked checkout alone does not confer access to its agent records.
-    if binding.is_none()
-        && let Some(repo) = thread.repo.as_deref()
-        && repo == state.repo
-        && !workspace(root)
-    {
+    if let Some(repo) = project {
         // Do not enumerate unrelated lanes, even in the same repository.
         for receipt in state.worker_receipts.iter().take(16) {
             if let Some(run) = agents::observed_run(repo, &receipt.lane, |run| {
@@ -905,6 +907,16 @@ fn snapshot(
             "queued":state.queue.len(),"pending_approvals":approvals.len(),
             "pending_decisions":decisions.len(),"connected":thread.repo.is_some(),
             "worker_status":"unknown", "observed_at_ms":now_ms()}));
+    }
+    if let Some(summary) = landings {
+        if summary.history_truncated {
+            view["truncated"] = json!(true);
+        }
+        if let Some(outcome) = summary.latest {
+            view["last_verified_result"] = json!(outcome);
+            view["last_verified_result"]["kind"] = json!("local_landing");
+        }
+        view["landing_summary"] = json!(summary);
     }
     let next = fingerprint(&view.to_string());
     if cursor == Some(next.as_str()) {

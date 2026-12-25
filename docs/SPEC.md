@@ -2331,6 +2331,14 @@ survive session rotation. A reused lane, unbound start or
 historical lane name alone gives no status or control. Missing receipts never
 trigger a retry of a successful launch. The response contains no conversation text, tool inputs or provider session IDs. An unchanged cursor returns just identity and freshness. Unknown checks stay unknown.
 
+For the owning project chat, snapshots summarize up to 16 retained
+protected landing attempts and report the local commit with the latest
+confirmation time. Unverified attempts keep the phase blocked even when
+an earlier success exists. Truncation is explicit. A receipt for a different
+project or conversation invalidates that report. This historical result
+cannot establish current HEAD, CI, publication or deployment. A repository
+link in another chat conveys no access to these results.
+
 New queued steps retain a private fingerprint of the item, lane, repository
 and change. Enforced project calls also bind the originating chat and hold
 generation. The advancing process checks these before launch. A changed
