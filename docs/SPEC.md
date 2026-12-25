@@ -2204,6 +2204,13 @@ Thread entries never go to the shared event feed. New conversations use
 the selected provider with project tools withheld until scoped dispatch.
 A bounded open reads complete JSONL records backwards from a fixed EOF.
 
+A direct “work on NAME” instruction on create or send can associate an
+existing checkout by exact, case-insensitive registry name on that host.
+Only authorized entries participate. Offline duplicates count toward
+ambiguity. A missing checkout leaves planning available. Conflicts and
+multiple matches require explicit selection. A receipt retry never reroutes
+the original request. This association conveys no execution authority.
+
 Desktop groups routine tools and successful events into one expandable
 row per turn. Failures and actionable cards stay visible. Local follow-ups
 can fill an empty draft without sending it. Approval waiters check the

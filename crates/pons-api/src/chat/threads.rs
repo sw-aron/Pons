@@ -134,6 +134,66 @@ fn registered(name: &str) -> Result<String, String> {
     Ok(root.path.clone())
 }
 
+/// Only a direct instruction can associate a registered checkout. A display
+/// name never proves an account, so a qualified reference must match in full.
+/// This selects metadata only and cannot authorize any subsequent tool call.
+fn work_target(
+    text: &str,
+    connected: Option<&str>,
+    authorized: &dyn Fn(&str) -> bool,
+) -> Result<Option<String>, String> {
+    let Some(prefix) = text.get(..8).filter(|s| s.eq_ignore_ascii_case("work on ")) else {
+        return Ok(None);
+    };
+    let name = text[prefix.len()..]
+        .split([':', ',', '\n'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('.');
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+    {
+        return Ok(None);
+    }
+    let repos = registry::list().map_err(|_| "cannot read repository registry")?;
+    let candidates: Vec<_> = repos
+        .iter()
+        .filter(|r| r.name.eq_ignore_ascii_case(name) && authorized(&r.path))
+        .collect();
+    if candidates.is_empty()
+        || candidates
+            .iter()
+            .any(|r| Some(r.path.as_str()) == connected)
+    {
+        return Ok(None);
+    }
+    if connected.is_some() {
+        return Err("This chat is already connected to another repository. Choose a different chat or keep the current connection.".into());
+    }
+    if candidates.len() > 1 {
+        let paths = candidates
+            .iter()
+            .take(4)
+            .map(|r| r.path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Multiple repositories match. Connect the intended checkout first ({paths})."
+        ));
+    }
+    let path = Path::new(&candidates[0].path);
+    // Offline registrations stay in the candidate set for ambiguity checks.
+    if !path.join(".git").exists()
+        || !pons_platform::paths::canonicalize(path).is_ok_and(|p| p == path)
+    {
+        return Ok(None);
+    }
+    Ok(Some(candidates[0].path.clone()))
+}
+
 fn import(records: &mut Vec<Record>, root: PathBuf, title: String, repo: Option<String>) {
     if records
         .iter()
@@ -275,6 +335,7 @@ pub fn dispatch(
             return Err("repository permission required".into());
         }
         let text = message.as_deref().unwrap_or("").trim();
+        let repo = work_target(text, repo.as_deref(), authorized)?.or(repo);
         let title = if text.is_empty() {
             "New chat".into()
         } else {
@@ -410,6 +471,7 @@ pub fn dispatch(
                 .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string());
             let key = fingerprint(&request_id);
             let digest = fingerprint(text);
+            let mut inferred = None;
             let (id, _) = update(&root, |chat| {
                 if let Some((original, id)) = chat.state.thread_receipts.get(&key) {
                     if original != &digest {
@@ -417,11 +479,15 @@ pub fn dispatch(
                     }
                     return Ok(*id);
                 }
+                inferred = work_target(text, record.thread.repo.as_deref(), authorized)?;
                 selection::select(chat, &root, &options, &from)?;
                 let (id, _) = send_in(chat, &options, &from, vec![])?;
                 chat.state.thread_receipts.insert(key, (digest, id));
                 Ok(id)
             })?;
+            if let Some(path) = inferred {
+                record.thread.repo = Some(path);
+            }
             if !record.custom_title && record.thread.title == "New chat" && id == 1 {
                 record.thread.title = text
                     .split_whitespace()
@@ -613,6 +679,46 @@ mod tests {
             .is_err()
         );
         registry::remove(repo.path()).unwrap();
+    }
+
+    #[test]
+    fn explicit_work_uses_only_unique_authorized_checkouts() {
+        let _guard = super::super::tests::general_lock();
+        super::super::tests::temp_home();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let a_path = fs::canonicalize(a.path()).unwrap();
+        let b_path = fs::canonicalize(b.path()).unwrap();
+        fs::create_dir(a_path.join(".git")).unwrap();
+        let path = registry::add(&a_path, Some("UniqueFixture")).unwrap().path;
+        let msg = "Work on uniquefixture: inspect the diff";
+        for text in [
+            "Tell me about UniqueFixture",
+            "work on other/UniqueFixture",
+            "work on UniqueFixture and another project",
+        ] {
+            assert_eq!(work_target(text, None, &|_| true).unwrap(), None);
+        }
+        assert_eq!(work_target(msg, None, &|_| false).unwrap(), None);
+        let op = Operation::Create {
+            request_id: new_session_id(),
+            repo: None,
+            message: Some(msg.into()),
+        };
+        let response = serve(op.clone()).unwrap();
+        assert_eq!(response["repo"], path);
+        let offline = registry::add(&b_path, Some("UniqueFixture")).unwrap().path;
+        assert_eq!(serve(op).unwrap(), response);
+        assert!(work_target(msg, None, &|_| true).is_err());
+        assert_eq!(work_target(msg, None, &|p| p == offline).unwrap(), None);
+        assert_eq!(
+            work_target(msg, None, &|p| p == path).unwrap(),
+            Some(path.clone())
+        );
+        assert_eq!(work_target(msg, Some(&path), &|_| true).unwrap(), None);
+        assert!(work_target(msg, Some("/other"), &|_| true).is_err());
+        registry::remove(&a_path).unwrap();
+        registry::remove(&b_path).unwrap();
     }
 
     #[test]
