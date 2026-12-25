@@ -86,7 +86,12 @@ impl Daemon {
         let root = root.to_owned();
         runtime.spawn_blocking(move || {
             log(&format!("chat: running turns for {}", root.display()));
-            let drained = pons_api::chat::drain(&root, &events::emit);
+            // The shared event feed has no per-conversation authorization.
+            let drained = if pons_api::chat::threads::workspace(&root) {
+                pons_api::chat::drain(&root, &|_| {})
+            } else {
+                pons_api::chat::drain(&root, &events::emit)
+            };
             if let Err(e) = &drained {
                 log(&format!("chat: {}: {e}", root.display()));
             }
@@ -299,6 +304,14 @@ async fn serve(args: Args, socket: PathBuf) -> Result<()> {
     }
     for repo in pons_api::registered_repos().unwrap_or_default() {
         daemon.ensure_chat_runner(&runtime, Path::new(&repo.path));
+    }
+    match pons_api::chat::threads::recover() {
+        Ok(roots) => {
+            for root in roots {
+                daemon.ensure_chat_runner(&runtime, &root);
+            }
+        }
+        Err(e) => log(&format!("thread recovery: {e}")),
     }
     let general = pons_api::chat::general::dir();
     if general.is_dir()
@@ -572,10 +585,19 @@ async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
                 // their tokens, for runs on this machine; only from here.
                 // General reaching another machine (L117): the same.
                 let result = if let Request::ChatThreads { operation } = envelope.request {
-                    tokio::task::spawn_blocking(move || pons_api::chat::threads::serve(operation))
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r)
+                    let owner = daemon.clone();
+                    let runtime = tokio::runtime::Handle::current();
+                    tokio::task::spawn_blocking(move || {
+                        pons_api::chat::threads::dispatch(
+                            operation,
+                            Some(&|root| owner.ensure_chat_runner(&runtime, root)),
+                            None,
+                            &|_| true,
+                        )
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r)
                 } else if envelope.request.is_mcp_connection() {
                     mcp_connection(envelope).await
                 } else if envelope.request.is_connector() {

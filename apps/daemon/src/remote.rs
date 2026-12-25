@@ -1063,7 +1063,17 @@ impl Remote {
                 "what waits in every project is the general chat's to list",
             );
         }
-        let root = if envelope.request.is_daemon_info() || general.is_some() {
+        let catalog = matches!(envelope.request, Request::ChatThreads { .. });
+        if catalog
+            && !caller.token.is_peer()
+            && caller.token.purpose.as_deref() != Some(pons_core::remote::PURPOSE_PHONE)
+        {
+            return error(
+                StatusCode::FORBIDDEN,
+                "conversation access requires an owner device",
+            );
+        }
+        let root = if envelope.request.is_daemon_info() || general.is_some() || catalog {
             None
         } else {
             match registered(&envelope.repo) {
@@ -1224,7 +1234,27 @@ impl Remote {
             caller.set_via(via);
         }
         let id = envelope.id;
-        let mut result = crate::handle(&self.daemon, envelope).await;
+        let mut result = if let Request::ChatThreads { operation } = envelope.request {
+            let owner = self.daemon.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let device = Caller {
+                token: caller.token.clone(),
+                principal: caller.principal.clone(),
+            };
+            tokio::task::spawn_blocking(move || {
+                pons_api::chat::threads::dispatch(
+                    operation,
+                    Some(&|root| owner.ensure_chat_runner(&runtime, root)),
+                    Some(&device.human()),
+                    &|repo| authorize(&device, Some(Path::new(repo)), Action::Settings).is_ok(),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+        } else {
+            crate::handle(&self.daemon, envelope).await
+        };
         if waiting && let Ok(Value::Array(projects)) = &mut result {
             projects.retain(|p| may_see_waiting(caller, p));
         }

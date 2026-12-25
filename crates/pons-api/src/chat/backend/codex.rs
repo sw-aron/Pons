@@ -55,6 +55,9 @@ pub(crate) fn prepare(dir: &Path, turn: &RunningTurn, prompt: &str) -> Result<(u
 }
 
 pub(crate) fn developer_prompt(root: &Path) -> String {
+    if chat::threads::workspace(root) {
+        return chat::threads::PROMPT.to_owned();
+    }
     let tools = "Use pons_edit for direct edits in your own session lanes (General: workspace only). For a blocking question call pons_question and wait for the card answer. Use pons_background for slow read-only commands and pons_background_output to inspect or stop them. Never use native subagents. Follow steering messages.";
     if chat::general::is_general(root) {
         let mut prompt = chat::general::prompt(root);
@@ -190,7 +193,9 @@ fn git_root(root: &Path) -> Result<std::path::PathBuf, String> {
         .output()
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
-        if chat::general::is_general(root) && !root.ancestors().any(|p| p.join(".git").exists()) {
+        if (chat::threads::workspace(root) || chat::general::is_general(root))
+            && !root.ancestors().any(|p| p.join(".git").exists())
+        {
             return Ok(root.to_owned());
         }
         return Err("Cannot determine git root for Codex config isolation".into());

@@ -266,9 +266,9 @@ pub struct ChatLogArgs {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadArgs {
-    /// create, list, open, rename or connect.
+    /// create, list, open, send, stop, archive, restore, rename or connect.
     op: String,
-    /// Stable retry key for create. Use a fresh key per intentional chat.
+    /// Stable retry key for create or send. Use a fresh key per intentional chat.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<String>,
@@ -284,6 +284,10 @@ pub struct ThreadArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    /// Return entries after this sequence number when opening.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: Option<u64>,
     /// Exact replacement title for rename.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4189,7 +4193,7 @@ repo through Pons); every pons_chat_* tool takes it."
     }
 
     #[tool(
-        description = "Local owner conversation catalog. Create, list, open, rename or connect a thread. Creation queues an optional opening message without starting a provider."
+        description = "Local owner conversation catalog. Create, list, open, send, stop, archive, restore, rename or connect. Messages run on the local daemon. Archiving preserves work."
     )]
     async fn pons_chat_threads(
         &self,
@@ -6329,6 +6333,14 @@ impl ServerHandler for PonsMcp {
                 && let Some(args) = request.arguments.as_mut()
             {
                 approvals::own_actor(args);
+            }
+            if std::env::var_os("PONS_CHAT")
+                .is_some_and(|root| pons_api::chat::threads::workspace(Path::new(&root)))
+            {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "project tools are unavailable in standalone conversations",
+                )])
+                .into());
             }
             let tool = request.name.as_ref();
             let input = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());

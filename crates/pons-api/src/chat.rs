@@ -192,6 +192,8 @@ pub struct RunningTurn {
 /// `chat.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatState {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub thread_receipts: std::collections::BTreeMap<String, (String, u64)>,
     #[serde(default)]
     pub progress_marks: std::collections::BTreeMap<String, progress::Mark>,
     #[serde(default)]
@@ -2566,6 +2568,9 @@ pub fn pons_bin() -> PathBuf {
 /// The repo's lanes directory (created, so Claude Code can be given it).
 /// The general chat (L112) has none: its workspace stands in.
 pub(crate) fn lanes_dir(root: &Path) -> PathBuf {
+    if threads::workspace(root) {
+        return root.to_owned();
+    }
     if general::is_general(root) {
         return root.to_owned();
     }
@@ -2624,7 +2629,11 @@ pub(crate) fn chat_sandbox(
     model: Option<&str>,
 ) -> Result<Option<crate::sandbox::Sandboxed>, String> {
     crate::sandbox::for_agent(
-        crate::sandbox::Work::Chat(root),
+        if threads::workspace(root) {
+            crate::sandbox::Work::Nothing
+        } else {
+            crate::sandbox::Work::Chat(root)
+        },
         &chat_identity(root, model),
     )
 }

@@ -114,7 +114,10 @@ pub(crate) fn claude_args(
     sandboxed: Option<&crate::sandbox::Sandboxed>,
 ) -> Result<Vec<String>, String> {
     let lanes = lanes_dir(root);
-    let mut prompt = if general::is_general(root) {
+    let standalone = crate::chat::threads::workspace(root);
+    let mut prompt = if standalone {
+        crate::chat::threads::PROMPT.to_owned()
+    } else if general::is_general(root) {
         general::prompt(root)
     } else {
         PROMPT
@@ -140,6 +143,10 @@ pub(crate) fn claude_args(
     ]
     .map(str::to_owned)
     .to_vec();
+    if standalone {
+        args.truncate(args.len() - 2);
+        args.extend(["--tools".to_owned(), String::new()]);
+    }
     if turn.live.is_some() {
         args.extend(["--input-format", "stream-json", "--replay-user-messages"].map(str::to_owned));
     }
@@ -176,9 +183,13 @@ pub(crate) fn claude_args(
     // Variadic, so it goes last: nothing after it can be taken for a config.
     args.push("--strict-mcp-config".into());
     args.push("--mcp-config".into());
-    args.push(match sandboxed {
-        Some(sandboxed) => sandboxed.mcp_config().to_string(),
-        None => mcp_config(root, turn.model.as_deref()).to_string(),
+    args.push(if standalone {
+        json!({"mcpServers":{}}).to_string()
+    } else {
+        match sandboxed {
+            Some(sandboxed) => sandboxed.mcp_config().to_string(),
+            None => mcp_config(root, turn.model.as_deref()).to_string(),
+        }
     });
     Ok(args)
 }

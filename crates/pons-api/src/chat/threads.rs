@@ -1,4 +1,4 @@
-//! Local conversation catalog. Only the local owner transport may enumerate it.
+//! Owner conversation catalog. Paired devices also need per-project access.
 //! Repository association is metadata, never the storage key or a permission.
 use super::*;
 use pons_core::registry;
@@ -14,8 +14,23 @@ pub enum Operation {
         message: Option<String>,
     },
     List,
+    Send {
+        thread_id: String,
+        request_id: String,
+        message: String,
+    },
+    Stop {
+        thread_id: String,
+    },
+    Archive {
+        thread_id: String,
+    },
+    Restore {
+        thread_id: String,
+    },
     Open {
         thread_id: String,
+        since: Option<u64>,
     },
     Connect {
         thread_id: String,
@@ -33,6 +48,8 @@ struct Thread {
     title: String,
     repo: Option<String>,
     created_ms: i64,
+    #[serde(default)]
+    archived: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -42,9 +59,31 @@ struct Record {
     creation: Option<(String, String)>,
     // Existing histories retain their storage and all pending work in place.
     legacy_root: Option<PathBuf>,
+    #[serde(default)]
+    activated: bool,
+    #[serde(default)]
+    custom_title: bool,
 }
 
 impl Record {
+    fn summary(&self, base: &Path) -> Value {
+        let mut v = json!(self.thread);
+        if self.legacy_root.is_some() {
+            v["legacy_route"] = json!(self.thread.repo.as_deref().unwrap_or(general::GENERAL_ID));
+        }
+        let root = self.root(base);
+        let state = read_state(&chat_dir(&root), &root);
+        v["last_seq"] = json!(state.last_seq);
+        v["running"] = json!(state.running.is_some() || !state.queue.is_empty());
+        v["blocked"] = json!(
+            !approvals::pending(&state).is_empty()
+                || !decisions::open(&state).is_empty()
+                || !secrets::for_chat(&root, None).is_empty()
+                || !connector_requests::for_chat(&root, None).is_empty()
+        );
+        v
+    }
+
     fn root(&self, base: &Path) -> PathBuf {
         self.legacy_root
             .clone()
@@ -96,14 +135,49 @@ fn import(records: &mut Vec<Record>, root: PathBuf, title: String, repo: Option<
             thread_id: new_session_id(),
             title,
             repo,
+            archived: false,
             created_ms: state.created_at.saturating_mul(1000),
         },
         creation: None,
         legacy_root: Some(root),
+        activated: false,
+        custom_title: false,
     });
 }
 
+/// Separate provider working directories and no repository briefing or lane access.
+pub fn workspace(root: &Path) -> bool {
+    root.parent() == Some(registry::pons_home().join("threads").as_path())
+}
+
+pub(crate) const PROMPT: &str = "Answer the person directly. Lead with the answer and match the requested detail. This is an independent conversation. You have no project tools in this session. Never claim to have inspected a repository or performed an action without evidence.";
+
+pub fn recover() -> Result<Vec<PathBuf>, String> {
+    let base = registry::pons_home().join("threads");
+    let records: Vec<Record> = match fs::read(base.join("catalog.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.to_string()),
+    };
+    Ok(records
+        .iter()
+        .filter(|r| r.activated && r.legacy_root.is_none())
+        .map(|r| r.root(&base))
+        .filter(|root| workspace(root) && root.is_dir())
+        .collect())
+}
+
 pub fn serve(op: Operation) -> Result<Value, String> {
+    dispatch(op, None, None, &|_| true)
+}
+
+pub fn dispatch(
+    op: Operation,
+    run: Option<&dyn Fn(&Path)>,
+    actor: Option<&str>,
+    authorized: &dyn Fn(&str) -> bool,
+) -> Result<Value, String> {
+    let allowed = |r: &Record| r.thread.repo.as_deref().is_none_or(authorized);
     let base = registry::pons_home().join("threads");
     fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     let lock = OpenOptions::new()
@@ -136,7 +210,14 @@ pub fn serve(op: Operation) -> Result<Value, String> {
             persist(&path, &records)?
         }
         records.sort_by_key(|r| std::cmp::Reverse(r.thread.created_ms));
-        return Ok(json!(records.iter().map(|r| &r.thread).collect::<Vec<_>>()));
+        drop(lock);
+        return Ok(json!(
+            records
+                .iter()
+                .filter(|r| allowed(r))
+                .map(|r| r.summary(&base))
+                .collect::<Vec<_>>()
+        ));
     }
     if let Operation::Create {
         request_id,
@@ -153,13 +234,27 @@ pub fn serve(op: Operation) -> Result<Value, String> {
             if let Some((id, original)) = &r.creation
                 && id == &key
             {
+                if !allowed(r) {
+                    return Err("unknown conversation".into());
+                }
                 if original != &args {
                     return Err("creation request already used with different arguments".into());
                 }
-                return Ok(json!(r.thread));
+                let result = json!(r.thread);
+                if r.activated
+                    && let Some(start) = run
+                {
+                    let root = r.root(&base);
+                    drop(lock);
+                    start(&root);
+                }
+                return Ok(result);
             }
         }
         let repo = repo.as_deref().map(registered).transpose()?;
+        if !repo.as_deref().is_none_or(authorized) {
+            return Err("repository permission required".into());
+        }
         let text = message.as_deref().unwrap_or("").trim();
         let title = if text.is_empty() {
             "New chat".into()
@@ -177,10 +272,13 @@ pub fn serve(op: Operation) -> Result<Value, String> {
                 thread_id: new_session_id(),
                 title,
                 repo,
+                archived: false,
                 created_ms: now_ms(),
             },
             creation: Some((key, args)),
             legacy_root: None,
+            activated: run.is_some(),
+            custom_title: false,
         };
         let root = record.root(&base);
         fs::create_dir(&root).map_err(|e| e.to_string())?;
@@ -195,6 +293,7 @@ pub fn serve(op: Operation) -> Result<Value, String> {
                 &root,
                 &ChatSendOptions {
                     text: text.into(),
+                    from: actor.map(str::to_owned),
                     ..Default::default()
                 },
             )?;
@@ -202,30 +301,112 @@ pub fn serve(op: Operation) -> Result<Value, String> {
         let result = json!(record.thread);
         records.push(record);
         persist(&path, &records)?;
+        drop(lock);
+        if let Some(start) = run
+            && !text.is_empty()
+        {
+            start(&root)
+        }
         return Ok(result);
     }
     let id = match &op {
-        Operation::Open { thread_id }
+        Operation::Send { thread_id, .. }
+        | Operation::Stop { thread_id }
+        | Operation::Archive { thread_id }
+        | Operation::Restore { thread_id }
+        | Operation::Open { thread_id, .. }
         | Operation::Rename { thread_id, .. }
         | Operation::Connect { thread_id, .. } => thread_id,
         _ => unreachable!(),
     };
     let record = records
         .iter_mut()
-        .find(|r| &r.thread.thread_id == id)
+        .find(|r| &r.thread.thread_id == id && allowed(r))
         .ok_or("unknown conversation")?;
     match op {
-        Operation::Open { .. } => {
+        Operation::Send {
+            message,
+            request_id,
+            ..
+        } => {
+            let start = run.ok_or("sending requires the local daemon")?;
+            if record.thread.archived || record.legacy_root.is_some() {
+                return Err(
+                    "restore this thread or use the original project route for legacy work".into(),
+                );
+            }
+            let text = message.trim();
+            if text.is_empty() || request_id.trim().is_empty() || request_id.len() > 256 {
+                return Err("provide a message and stable request ID".into());
+            }
+            let root = record.root(&base);
+            if !workspace(&root) || !root.is_dir() {
+                return Err("conversation workspace missing".into());
+            }
+            let options = ChatSendOptions {
+                text: text.to_owned(),
+                ..Default::default()
+            };
+            let from = actor
+                .map(str::to_owned)
+                .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string());
+            let key = fingerprint(&request_id);
+            let digest = fingerprint(text);
+            let (id, _) = update(&root, |chat| {
+                if let Some((original, id)) = chat.state.thread_receipts.get(&key) {
+                    if original != &digest {
+                        return Err("message request ID already used".into());
+                    }
+                    return Ok(*id);
+                }
+                selection::select(chat, &root, &options, &from)?;
+                let (id, _) = send_in(chat, &options, &from, vec![])?;
+                chat.state.thread_receipts.insert(key, (digest, id));
+                Ok(id)
+            })?;
+            if !record.custom_title && record.thread.title == "New chat" && id == 1 {
+                record.thread.title = text
+                    .split_whitespace()
+                    .take(9)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(64)
+                    .collect();
+            }
+            record.activated = true;
+            persist(&path, &records)?;
+            drop(lock);
+            start(&root);
+            return Ok(json!({"message_id":id}));
+        }
+        Operation::Stop { .. } => {
+            if record.legacy_root.is_some() {
+                return Err("use the original route for legacy work".into());
+            }
+            let root = record.root(&base);
+            drop(lock);
+            return Ok(json!(stop(&root, false, false)?));
+        }
+        Operation::Archive { .. } => record.thread.archived = true,
+        Operation::Restore { .. } => record.thread.archived = false,
+        Operation::Open { since, .. } => {
+            if actor.is_some() && record.legacy_root.is_some() {
+                return Err("open the original route for legacy history".into());
+            }
             let root = record.root(&base);
             let thread = record.thread.clone();
             drop(lock);
-            return Ok(json!({"thread":thread,"log":log(&root,None,Some(200),None,None)}));
+            return Ok(json!({"thread":thread,"log":log(&root,since,None,None,None)}));
         }
         Operation::Connect { repo, .. } => {
             if record.legacy_root.is_some() {
                 return Err("cannot rebind a legacy workspace".into());
             }
             let path = registered(&repo)?;
+            if !authorized(&path) {
+                return Err("repository permission required".into());
+            }
             if record.thread.repo.as_ref().is_some_and(|old| old != &path) {
                 return Err("already connected to a different repository".into());
             }
@@ -236,6 +417,7 @@ pub fn serve(op: Operation) -> Result<Value, String> {
                 return Err("invalid title".into());
             }
             record.thread.title = title;
+            record.custom_title = true;
         }
         _ => unreachable!(),
     }
@@ -295,14 +477,19 @@ mod tests {
                 "private-alpha",
             ),
         ] {
-            let view = serve(Operation::Open { thread_id: id }).unwrap();
+            let view = serve(Operation::Open {
+                thread_id: id,
+                since: None,
+            })
+            .unwrap();
             assert_eq!(view["log"]["entries"].as_array().unwrap().len(), 1);
             assert!(view["log"].to_string().contains(yes));
             assert!(!view.to_string().contains(no));
         }
         assert!(
             serve(Operation::Open {
-                thread_id: "../general".into()
+                thread_id: "../general".into(),
+                since: None
             })
             .is_err()
         );
@@ -340,7 +527,11 @@ mod tests {
         };
         let thread_id = find();
         assert_eq!(find(), thread_id);
-        let view = serve(Operation::Open { thread_id }).unwrap();
+        let view = serve(Operation::Open {
+            thread_id,
+            since: None,
+        })
+        .unwrap();
         assert_eq!(view["log"]["status"]["queued"], 1);
         assert!(
             view["log"]["entries"]

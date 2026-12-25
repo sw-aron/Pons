@@ -152,6 +152,30 @@ async fn remote_transport_authenticates_and_enforces_scopes() {
     assert_eq!(status, 200);
     assert_eq!(health["name"], "ponsd");
 
+    // Repository clients cannot enumerate private threads. Paired phones
+    // need an owner grant in addition to the device label.
+    let paired = |name, scope| {
+        pons_core::remote::create_token_with(name, scope, Some(pons_core::remote::PURPOSE_PHONE))
+            .unwrap()
+    };
+    let viewer = paired("guest-phone", Scope::Read);
+    let owner = paired("owner-phone", Scope::Admin);
+    let params = json!({"operation":{"op":"list"}});
+    for token in [&viewer.token, &admin.token] {
+        let (status, _) = rpc(addr, Some(token), &root, "chat_threads", params.clone()).await;
+        assert_eq!(status, 403);
+    }
+    let (status, body) = rpc(
+        addr,
+        Some(&owner.token),
+        Path::new(""),
+        "chat_threads",
+        params,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["result"].is_array(), "{body}");
+
     // No token, or a wrong one: 401.
     let (status, body) = rpc(addr, None, &root, "lanes", Value::Null).await;
     assert_eq!(status, 401, "{body}");

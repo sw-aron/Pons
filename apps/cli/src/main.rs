@@ -1784,7 +1784,7 @@ enum DecisionCommand {
 
 #[derive(Subcommand)]
 enum ChatCommand {
-    /// Manage local conversations. Create queues a message without starting a provider.
+    /// Manage local conversations. Messages run through ponsd. Archiving leaves work running.
     Threads(mcp::ThreadArgs),
     /// Send the main chat a message. It runs now, or after the running turn.
     Send {

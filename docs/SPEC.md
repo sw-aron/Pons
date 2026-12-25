@@ -2176,15 +2176,28 @@ The local owner can use `pons_chat_threads` or `pons chat threads` with
 and the offline fallback share a locked catalog under `$PONS_HOME/threads`.
 Create takes a unique request ID and optional registered repository and message.
 Retrying the same request returns the current thread, even after a rename or
-connection. Reusing a key for different inputs fails. The opening message
-is queued durably. This catalog operation alone starts no provider.
+connection. Reusing a key for different inputs fails. The daemon runs a queued opening message. Offline creation stores it
+without dispatch. Send requires the daemon and a per-message retry key.
+Open can take a sequence cursor. Stop interrupts only the selected turn.
+Archive hides a thread without stopping its work. Restore brings it back.
+The daemon recovers active workspaces under the existing runner lock.
 
 A thread has a durable ID independent of its provider sessions. Its private
 workspace needs no Git checkout. Connecting a repository preserves the
 workspace and conveys no grants. List discovers existing General and
 registered project histories in place. Legacy runners, decisions, watches
-and sessions keep their existing roots. The catalog is unavailable to
-agent runs and remote repository callers pending scoped routing.
+and sessions keep their existing roots. The catalog is unavailable to agent runs and repository tokens.
+Peer and phone callers require owner rights on the host and each connected
+repository. Legacy history still opens through its original authorized route.
+Thread entries never go to the shared event feed. New conversations use
+the selected provider with project tools withheld until scoped dispatch.
+A bounded open reads complete JSONL records backwards from a fixed EOF.
+
+Desktop groups routine tools and successful events into one expandable
+row per turn. Failures and actionable cards stay visible. Local follow-ups
+can fill an empty draft without sending it. Approval waiters check the
+original caller, action and target before accepting an answer. One-use
+sandbox grants bind the run, actor, working directory, tool and input digest.
 
 ## Pons chat (M8)
 
