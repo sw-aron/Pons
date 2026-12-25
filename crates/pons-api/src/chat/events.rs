@@ -2,7 +2,8 @@
 //!
 //! `ponsd` watches the registered repos for notifications (the same
 //! [`Notification`]s the app and `/v1/events` get, see `pons_core::notify`)
-//! and hands each repo's to its chat as one `event` message per batch, which
+//! and records verified running-task transitions as activity only.
+//! The remaining notifications form one `event` message per batch, which
 //! starts a turn like any other message (queued behind a running one, merged
 //! with whatever else is queued).
 //!
@@ -22,8 +23,7 @@
 //! - **No loops.** Since everything the chat does is filtered out, a turn
 //!   started by events can't wake the chat with events it caused. As a
 //!   backstop, after [`MAX_EVENT_CHAIN`] event messages in a row without a
-//!   person's message, events are dropped (with one notice) until someone
-//!   writes to the chat.
+//!   person's message, model wakeups pause until someone writes to the chat.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -394,6 +394,117 @@ fn max_chain() -> usize {
 
 const PAUSED: &str = "Pons events paused";
 
+/// A task is routine only while it is actually running. Never infer this
+/// from keywords in a goal, failure, agent reply or user-supplied text.
+const TASK_PROGRESS: &str = "task_progress";
+const RECENT_TASKS: usize = 256;
+
+fn running_task(root: &Path, n: &Notification) -> Option<String> {
+    if n.kind != NotifyKind::TaskStatus || Path::new(&n.repo) != root {
+        return None;
+    }
+    let id = n.title.strip_prefix("Task ")?.split_once(' ')?.0;
+    let task = crate::tasks::task_get(root, id).ok()?;
+    if task.id != id
+        || task.status != crate::tasks::TaskStatus::Running
+        || task.lane != n.lane
+        || task.reason.is_some()
+        || task.goal.lines().next().unwrap_or_default() != n.body
+    {
+        return None;
+    }
+    // Match the exact notification shape in pons_core::notify::derive.
+    // In particular a delayed failure for a previous attempt stays actionable.
+    let transition = match task.step.as_deref()? {
+        "subtasks" => "sub-tasks running",
+        "coder" => "coder running",
+        "tester" => "tester running",
+        "reviewer" => "reviewer running",
+        _ => return None,
+    };
+    if n.title != format!("Task {id} {transition}") {
+        return None;
+    }
+    let run = task
+        .step_runs
+        .last()
+        .map(|s| s.run_id.as_str())
+        .or_else(|| task.attempts.last()?.run_id.as_deref())
+        .unwrap_or_default();
+    Some(format!(
+        "{id}:{}:{}:{}:{transition}:{run}",
+        task.created_at,
+        task.updated_at,
+        task.attempt()
+    ))
+}
+
+/// Remove only independently verified housekeeping from inference. The
+/// transcript and its bounded replay cursor are committed together. The
+/// real queue keeps its order, including pending owner input and final
+/// results. No activity entry consumes the event-chain budget.
+fn record_progress(root: &Path, events: &mut Vec<Notification>) -> Result<(), String> {
+    if !events.iter().any(|n| n.kind == NotifyKind::TaskStatus) {
+        return Ok(());
+    }
+    let mut updates = Vec::new();
+    let mut seen = BTreeSet::new();
+    events.retain(|n| {
+        if n.kind != NotifyKind::TaskStatus {
+            return true;
+        }
+        let key = (
+            n.repo.clone(),
+            n.lane.clone(),
+            n.title.clone(),
+            n.body.clone(),
+        );
+        if seen.contains(&key) {
+            return false;
+        }
+        let Some(cursor) = running_task(root, n) else {
+            return true;
+        };
+        seen.insert(key);
+        updates.push((cursor, n.title.clone()));
+        false
+    });
+    if updates.is_empty() {
+        return Ok(());
+    }
+    // A replay of already committed entries needs no write. If there is
+    // unfinished transcript work, let update repair it before deduplicating.
+    let state = super::read_state(&chat_dir(root), root);
+    if state.unflushed.is_empty()
+        && updates
+            .iter()
+            .all(|(id, _)| state.task_progress.contains(id))
+    {
+        return Ok(());
+    }
+    update(root, |chat| {
+        for (cursor, text) in updates {
+            if chat.state.task_progress.contains(&cursor) {
+                continue;
+            }
+            chat.state.task_progress.push_back(cursor);
+            while chat.state.task_progress.len() > RECENT_TASKS {
+                chat.state.task_progress.pop_front();
+            }
+            chat.push(
+                None,
+                None,
+                ChatEntryKind::Event {
+                    source: TASK_PROGRESS.into(),
+                    text,
+                },
+            );
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// Hand a batch of events, and failure alerts from the repo's agents
 /// (#244, lines from [`failures::render`]), to the chat as one `event`
 /// message. Nothing happens when the chat no longer wants them, or (with a
@@ -405,7 +516,7 @@ pub fn deliver(
     alerts: &[String],
 ) -> Result<Option<ChatSent>, String> {
     let settings = settings(root);
-    let events: Vec<Notification> = events
+    let mut events: Vec<Notification> = events
         .iter()
         .filter(|n| settings.wakes(n.kind))
         .cloned()
@@ -415,7 +526,25 @@ pub fn deliver(
     } else {
         &[]
     };
-    if (events.is_empty() && alerts.is_empty()) || !wanted(root) || chain_paused(root)? {
+    if !wanted(root) {
+        return Ok(None);
+    }
+    if events.iter().any(|n| Path::new(&n.repo) != root) {
+        return Err("event does not belong to this conversation's project".into());
+    }
+    record_progress(root, &mut events)?;
+    if events.is_empty() && alerts.is_empty() {
+        return Ok(None);
+    }
+    if chain_paused(root)? {
+        // The loop guard limits inference, not visibility of new failures.
+        super::notice(
+            root,
+            &format!(
+                "Pons event while wakeups are paused: {}",
+                render(&events, alerts)
+            ),
+        )?;
         return Ok(None);
     }
     let mut kinds: BTreeSet<&str> = events.iter().map(|n| n.kind.as_str()).collect();
@@ -440,7 +569,7 @@ pub fn deliver(
 }
 
 /// Whether too many event messages came in a row (no message from a person
-/// in between): then events are dropped, with one notice.
+/// in between): then wakeups are suspended, with one notice.
 pub(crate) fn chain_paused(root: &Path) -> Result<bool, String> {
     let entries = tail_entries(root);
     let since_person = entries
@@ -450,7 +579,9 @@ pub(crate) fn chain_paused(root: &Path) -> Result<bool, String> {
         .unwrap_or(&entries[..]);
     let chain = since_person
         .iter()
-        .filter(|e| matches!(e.entry, ChatEntryKind::Event { .. }))
+        .filter(
+            |e| matches!(&e.entry, ChatEntryKind::Event { source,.. } if source != TASK_PROGRESS),
+        )
         .count();
     let limit = max_chain();
     if chain >= limit {
@@ -565,6 +696,85 @@ mod tests {
             render(&[a, b], &[]),
             "2 things happened:\n- agent_finished x: claude finished\n- landed y"
         );
+    }
+
+    #[test]
+    fn routine_bursts_leave_the_owner_first_and_preserve_actionable_work() {
+        use crate::chat;
+        let home = chat::tests::temp_home();
+        let root = home.join("routine-burst");
+        let other = home.join("unrelated-thread");
+        std::fs::create_dir_all(root.join(".pons")).unwrap();
+        std::fs::write(root.join(".pons/config.toml"), "").unwrap();
+        let root = pons_platform::paths::canonicalize(&root).unwrap();
+        let tasks = home.join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let key = crate::agents::key(&root.to_string_lossy(), "tasks");
+        std::fs::write(
+            tasks.join(format!("{key}.json")),
+            json!({"tasks":[{
+                "id":"t1","goal":"Review changes","layer":1,"kind":"root","lane":"x",
+                "max_attempts":2,"status":"running","step":"reviewer","created_by":"human:owner",
+                "created_at":42,"updated_at":100,
+                "step_runs":[{"run_id":"r1","started_at":100,"lane":"x","role":"reviewer"}]
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        chat::open(&root, None).unwrap();
+        chat::open(&other, None).unwrap();
+        let mut n = note(NotifyKind::TaskStatus, "x");
+        n.repo = root.to_string_lossy().into_owned();
+        n.title = "Task t1 reviewer running".into();
+        n.body = "Review changes".into();
+        assert!(
+            deliver(&root, &vec![n.clone(); 128], &[])
+                .unwrap()
+                .is_none()
+        );
+        // Repeat after reopening the persisted chat.
+        chat::open(&root, None).unwrap();
+        assert!(
+            deliver(&root, std::slice::from_ref(&n), &[])
+                .unwrap()
+                .is_none()
+        );
+        let entries = chat::read_entries(&chat_dir(&root));
+        assert_eq!(entries.len(), 1);
+        assert!(
+            matches!(&entries[0].entry,ChatEntryKind::Event{source,..} if source==TASK_PROGRESS)
+        );
+        assert!(chat::status(&root).queue.is_empty());
+        assert!(deliver(&other, std::slice::from_ref(&n), &[]).is_err());
+        assert!(chat::read_entries(&chat_dir(&other)).is_empty());
+        let owner = chat::send(
+            &root,
+            &ChatSendOptions {
+                text: "Quick update".into(),
+                from: Some("human:owner".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut failed = n.clone();
+        failed.title = "Task t1 failed".into();
+        let mut unknown = n.clone();
+        unknown.title = "Task t1 unusual transition".into();
+        let mut urgent = n.clone();
+        urgent.kind = NotifyKind::ApprovalNeeded;
+        urgent.title = "Approval needed".into();
+        let mut done = n.clone();
+        done.title = "Task t1 done".into();
+        let sent = deliver(&root, &[n, failed, urgent, unknown, done], &[])
+            .unwrap()
+            .unwrap();
+        let queue = &sent.status.queue;
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].id, owner.id);
+        for cue in ["failed", "Approval needed", "unusual transition", "done"] {
+            assert!(queue[1].text.contains(cue));
+        }
+        assert!(!queue[1].text.contains("reviewer running"));
     }
 
     #[test]

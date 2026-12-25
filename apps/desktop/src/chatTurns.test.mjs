@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { callKey, turnActivity, suggestions } from './chatTurns.ts';
+import { chatActivity } from "./chatActivity.ts";
 
 const event = { kind: 'event', source: 'agent_finished', text: 'Agent finished in build', seq: 1 };
 const user = { kind: 'user', seq: 1, from: 'human:owner', text: 'Status?' };
@@ -66,4 +67,24 @@ test('suggestions are local, bounded, and reconstructed on reconnect only for th
   assert.equal(suggestions([user, start, answer, end, { kind: 'notice', seq: 11 }], status), null);
   const many = { ...end, result: 'Checks failed. Tests failed. Blocked by a dependency. Two options.' };
   assert.equal(suggestions([user, start, many], status).items.length, 3);
+});
+
+test('verified task progress stays in the activity panel on stream and replay', () => {
+  const updates = ['sub-tasks', 'coder', 'tester', 'reviewer'].map((step, seq) =>
+    ({ kind: 'event', source: 'task_progress', seq: seq + 11, text: `Task t7 ${step} running` }));
+  const visible = [
+    { ...updates[0], seq: 15, source: 'task_status' },
+    { ...updates[0], seq: 16, source: 'task_progress,checks_failed' },
+    { ...updates[0], seq: 17, text: 'Task t7 failed' },
+    { ...updates[0], seq: 18, turn: 5 },
+    { ...updates[0], seq: 19, text: 'Task t7 reviewer running\nApproval needed' },
+  ];
+  const entries = [user, start, answer, end, ...updates, ...visible];
+  for (const history of [entries, structuredClone(entries)]) {
+    const { hidden, groups } = turnActivity(history);
+    assert.deepEqual([...hidden], updates.map(e => e.seq));
+    assert.equal(groups.size, 0);
+    const panel = chatActivity(history).updates.get("task progress");
+    assert.deepEqual(panel.slice(0, updates.length), updates);
+  }
 });

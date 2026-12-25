@@ -51,7 +51,7 @@ import { ActivityIndicator, FlatList, Image, KeyboardAvoidingView, Modal, Platfo
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { ThreadMemory } from "../lib/threadMemory";
 import { choose, confirm } from "../lib/confirm";
-import { activity, brief, eventSummary, stepSummary, type Activity } from "../lib/chatActivity";
+import { activity, brief, eventSummary, stepSummary, taskProgress, type Activity } from "../lib/chatActivity";
 import { mono, space, useTheme } from "../lib/theme";
 import { Markdown, type CodeActions } from "./Markdown";
 import { SecretRequestCard, type SecretActions, type SecretRequestEntry } from "./Secrets";
@@ -172,7 +172,7 @@ export function chatItems(entries: ChatEntry[], pending: ChatApproval[], agent =
         break;
       }
       case "event":
-        out.push({ key, kind: "event", text: e.text, source: e.source });
+        if (!taskProgress(e)) out.push({ key, kind: "event", text: e.text, source: e.source });
         break;
       case "notice": {
         const followUp = /^Decision (\d+) · (?:You asked|Explanation): /.exec(e.text);
@@ -702,6 +702,7 @@ export function ChatView(p: ChatViewProps) {
   const input = useRef<TextInputInstance>(null);
   const focused = useRef(false);
   const pending = useMemo(() => (p.status?.approvals ?? []).filter((a) => a.status === "pending"), [p.status]);
+  const progress = useMemo(() => p.entries.filter((e): e is Extract<ChatEntry, { kind: "event" }> => taskProgress(e)), [p.entries]);
   const items = useMemo(() => chatItems(p.entries, pending, !!p.lane), [p.entries, pending, p.lane]);
   useEffect(() => { if (atBottom.current) seen.current = items.length; }, [items.length]);
   useEffect(() => () => { if (settleTimer.current) clearTimeout(settleTimer.current); }, []);
@@ -1082,6 +1083,9 @@ export function ChatView(p: ChatViewProps) {
         ListHeaderComponent={
           <>
             {p.header}
+            {progress.length > 0 && <Disclosure title={`Task activity · ${progress.length}`}>
+              {progress.map(e => <Text key={e.seq} selectable style={[s.toolsText, { color: t.text2 }]}>{e.text}</Text>)}
+            </Disclosure>}
             {p.error && <ErrorBox message={p.error} />}
           </>
         }

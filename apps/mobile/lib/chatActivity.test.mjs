@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activity, eventSummary, chatReport, stepSummary } from './chatActivity.ts';
+import { taskProgress, activity, eventSummary, chatReport, stepSummary } from './chatActivity.ts';
 
 test('project notices separate repeated instructions from the update', () => {
   const result = eventSummary("From the projects you're watching:\n- api: its main chat answered your message 123: Checks passed\n\nThe owner's instructions:\n- notify me", 'watch');
@@ -38,4 +38,19 @@ test('agent summary counts paths once and uses only reported test totals', () =>
   const edit = activity('Edit', {file_path:'src/main.ts'});
   assert.equal(stepSummary([read, read, edit], ['14 passed, 0 failed']), 'Files · 1 read, 1 edited · 14 passed, 0 failed');
   assert.equal(stepSummary([edit], ['Run 7 tests']), 'Files · 1 edited');
+});
+
+test('only standalone progress belongs outside the conversation', () => {
+  const progress = { kind: 'event', source: 'task_progress', text: 'Task t7 tester running' };
+  for (const step of ['sub-tasks', 'coder', 'tester', 'reviewer']) {
+    assert.equal(taskProgress({ ...progress, text: `Task t7 ${step} running` }), true);
+  }
+  for (const e of [
+    { ...progress, kind: 'user' },
+    { ...progress, turn: 3 },
+    { ...progress, source: 'task_status' },
+    { ...progress, source: 'task_progress,approval_needed' },
+    { ...progress, text: 'Task t7 failed' },
+    { ...progress, text: 'Task t7 tester running\nNeeds approval' },
+  ]) assert.equal(taskProgress(e), false);
 });

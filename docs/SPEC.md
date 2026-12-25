@@ -2217,6 +2217,12 @@ are 60, 100, 160 and 250 ms. Normal active and idle reads follow at 400
 and 2500 ms. Local User Timing measures submit to acknowledgement,
 first React prose commit and completion without storing conversation text.
 
+A running task transition that matches its local task, stage, repository,
+lane and notification body becomes a task_progress activity entry.
+A bounded replay cursor coalesces repeated activity without creating
+model input. Unknown events, failures and final results keep the normal
+delivery path. Repeated stall observations coalesce by run.
+
 Desktop groups routine tools and successful events into one expandable
 row per turn. Failures and actionable cards stay visible. Local follow-ups
 can fill an empty draft without sending it. Approval waiters check the

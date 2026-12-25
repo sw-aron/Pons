@@ -462,13 +462,15 @@ pub fn poll(root: &Path) -> Result<Polled, String> {
     }
     let settings = settings();
     let state = read_state(&chat_dir(root), root);
-    if state.running.is_none()
-        && state.awaiting.is_empty()
-        && state.progress_marks.is_empty()
-        && state.progress_steps.is_empty()
-        && collect(&state, &settings, now_ms()).is_empty()
-    {
-        return Ok(Polled::default());
+    // No-change polls are common while workers run. They must not take
+    // the write lock ahead of owner input or read the event-chain tail.
+    // A pending transcript repair still goes through update().
+    let snapshot = collect(&state, &settings, now_ms());
+    if state.unflushed.is_empty() && unchanged(&state, &snapshot) {
+        return Ok(Polled {
+            pending: !snapshot.is_empty(),
+            ..Default::default()
+        });
     }
     let wake = super::events::wanted(root)
         && !super::events::chain_paused(root)?
@@ -476,6 +478,56 @@ pub fn poll(root: &Path) -> Result<Polled, String> {
     deliver(root, &settings, state.session_number(), wake, |state| {
         collect(state, &settings, now_ms())
     })
+}
+
+/// A heartbeat can arrive both live and through replay. Prefer the newest
+/// underlying activity. At the same activity time use the latest sample.
+/// The order of unrelated runs is the order in which they first appeared.
+fn coalesce(items: Vec<Progress>) -> Vec<Progress> {
+    let mut positions = BTreeMap::new();
+    let mut result: Vec<Progress> = Vec::new();
+    for p in items {
+        let index = *positions.entry(p.id.clone()).or_insert(result.len());
+        if let Some(previous) = result.get_mut(index) {
+            if (p.last_activity_at, p.observed_at)
+                > (previous.last_activity_at, previous.observed_at)
+            {
+                *previous = p;
+            }
+        } else {
+            result.push(p);
+        }
+    }
+    result
+}
+
+fn unchanged(state: &ChatState, items: &[Progress]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    for p in items.iter().filter(|p| p.kind != Kind::ChatTurn) {
+        if !seen.insert(&p.id)
+            || !state.progress_marks.get(&p.id).is_some_and(|m| {
+                m.last_activity_at == p.last_activity_at
+                    && m.state == p.state
+                    && (p.state != State::Stalled || m.stalled)
+            })
+        {
+            return false;
+        }
+        if p.kind == Kind::LaneAgent
+            && let Some(lane) = &p.lane
+            && !state
+                .progress_steps
+                .get(lane)
+                .is_some_and(|m| m.id == p.id && m.started_at == p.started_at && m.step == p.step)
+        {
+            return false;
+        }
+    }
+    seen.len() == state.progress_marks.len()
+        && state
+            .progress_steps
+            .keys()
+            .all(|lane| items.iter().any(|p| p.lane.as_ref() == Some(lane)))
 }
 
 fn deliver(
@@ -490,7 +542,7 @@ fn deliver(
         if chat.state.session_number() != session {
             return Ok((false, false));
         }
-        let progress = facts(&chat.state);
+        let progress = coalesce(facts(&chat.state));
         let mut notices = Vec::new();
         let mut marks = BTreeMap::new();
         for p in progress.iter().filter(|p| p.kind != Kind::ChatTurn) {
@@ -682,6 +734,33 @@ mod tests {
         assert_eq!(p.last_activity_at, 2000);
         assert_eq!(p.last_activity, "pons_test");
         assert!(!serde_json::to_string(&p).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn repeated_facts_do_not_queue_duplicate_stalls_or_replay_stale_progress() {
+        let root = root("progress-replay-burst");
+        let settings = ProgressSettings {
+            notify: ProgressNotify::Changes,
+            ..Default::default()
+        };
+        let active = record(10_000, 10_000);
+        let stalled = record(610_000, 10_000);
+        let recovered = record(620_000, 619_000);
+        let active_batch = vec![active.clone(); 128];
+        assert!(!apply(&root, &active_batch, &settings, 1, true).unwrap());
+        let state = read_state(&chat_dir(&root), &root);
+        assert!(unchanged(&state, std::slice::from_ref(&active)));
+        assert!(!unchanged(&state, std::slice::from_ref(&stalled)));
+        assert!(state.queue.is_empty());
+        assert!(apply(&root, &vec![stalled.clone(); 128], &settings, 1, true).unwrap());
+        let state = read_state(&chat_dir(&root), &root);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue[0].text.matches("looks stalled").count(), 1);
+        assert!(!apply(&root, &[recovered.clone(), stalled], &settings, 1, true).unwrap());
+        let state = read_state(&chat_dir(&root), &root);
+        assert_eq!(state.queue.len(), 1);
+        assert!(unchanged(&state, &[recovered]));
+        assert!(!unchanged(&state, &[]));
     }
 
     #[test]

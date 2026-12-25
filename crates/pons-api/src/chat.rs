@@ -197,6 +197,9 @@ pub struct RunningTurn {
 pub struct ChatState {
     #[serde(default)]
     pub(crate) focus: context::Focus,
+    /// Recent routine task transitions recorded without a provider turn.
+    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    pub(crate) task_progress: std::collections::VecDeque<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub thread_receipts: std::collections::BTreeMap<String, (String, u64)>,
     #[serde(default)]

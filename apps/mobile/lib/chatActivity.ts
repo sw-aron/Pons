@@ -1,3 +1,12 @@
+import type { ChatEntry } from "@pons/client";
+
+/** Standalone running transitions belong in Activity. Keep terminal, mixed
+ * and unknown events in the transcript, even if they mention progress. */
+export function taskProgress(entry: ChatEntry): boolean {
+  return entry.kind === "event" && entry.source === "task_progress" && entry.turn === undefined
+    && /^Task t\d+ (sub-tasks|coder|tester|reviewer) running$/.test(entry.text);
+}
+
 /** Local transcript summaries. Never interpret a successful launch as a completed assignment. */
 export interface Activity {
   title: string;
