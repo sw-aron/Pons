@@ -1854,6 +1854,16 @@ agent's messages, one line per tool call (`→ Edit src/x.rs`, `→ Bash cargo
 test`), errors, and the result (`— finished: success, 6 turns, $0.42, 38k
 tokens, 6 min`). Lines that aren't JSON pass through. The raw file is kept.
 
+Codex lane launches keep owner settings and approval flags. They disable
+apps, plugins, automatic MCP dependency installation and other servers
+declared in the user config, and mark the project and lane untrusted in
+the child config. One nested TOML map per key keeps server names literal.
+Only an existing standard Pons stdio entry or the sandbox door supplies
+Pons. Disabled Pons stays disabled. Required third-party servers, ambiguous Pons transports and unreadable
+configuration stop launch before run archival. Config values and parse
+errors stay out of diagnostics. This narrows inheritance but does not
+attest the effective inventory of a running Codex process (#271).
+
 When a run ends, its start and end time, duration, exit code and usage are
 parsed from the log: for Claude Code the final `result` event's
 `total_cost_usd`, `usage` (input, output, cache read and cache write tokens)

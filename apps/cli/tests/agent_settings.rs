@@ -325,6 +325,16 @@ fn config_round_trip_and_agent_start_flags() {
     let args = env.args("codex", 0);
     assert_eq!(after(&args, "-m").as_deref(), Some("gpt-6-sol"));
     assert!(
+        args.iter()
+            .any(|arg| arg.starts_with("features=") && arg.contains("apps = false"))
+    );
+    assert!(
+        args.iter()
+            .any(|arg| arg.starts_with("projects=") && arg.contains("untrusted"))
+    );
+    assert!(args.iter().any(|arg| arg.starts_with("mcp_servers=")));
+    assert!(args.iter().any(|arg| arg == "--"));
+    assert!(
         args.contains(&"model_reasoning_effort=\"high\"".to_owned()),
         "{args:?}"
     );

@@ -15,6 +15,7 @@
 //! metadata against the change it worked on (see [`sync_runs`]), which is how
 //! landings, reviews and `pons cost` know what a change cost.
 
+mod codex_lane;
 use crate::titles::short_intent;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
@@ -743,14 +744,6 @@ pub(crate) fn spawn_reserved(
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let key = key(&repo_str, lane);
     let _slot = lock_slot(&dir, &key)?;
-    archive_previous(&dir, &repo_str, lane)?;
-    let log = dir.join(format!("{key}.log"));
-    let exit_file = dir.join(format!("{key}.exit"));
-    let _ = std::fs::remove_file(&exit_file);
-    let log_file =
-        pons_platform::private::create(&log).map_err(|e| format!("creating log: {e}"))?;
-    let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
-
     let model = spec.model.as_deref();
     let actor = actor_for(&spec.agent, model);
     let injection = agent_injection(&root, &actor, lane)?;
@@ -844,13 +837,29 @@ pub(crate) fn spawn_reserved(
             argv.push("--mcp-config".to_owned());
             argv.push(sandboxed.mcp_config().to_string());
         }
-        (Some(sandboxed), _) => argv.extend(codex_mcp_args(sandboxed)),
+        (sandbox, "codex") => {
+            if injection
+                .names()
+                .iter()
+                .any(|key| matches!(key.as_str(), "HOME" | "CODEX_HOME"))
+            {
+                return Err("A lane secret cannot change the Codex configuration directory".into());
+            }
+            argv.extend(codex_lane::args(
+                &codex_lane::inventory()?,
+                Path::new(&view.lane.path),
+                &root,
+                sandbox.as_ref().map(|s| s.mcp_command()),
+            )?);
+            argv.push("--".into());
+        }
         // The `pons` server gets the agent's identity and lane.
         (None, _) if approvals => {
             argv.push("--mcp-config".to_owned());
             argv.push(crate::chat::approvals::pons_mcp_config(&identity).to_string());
         }
         (None, _) => {}
+        (Some(_), _) => return Err("unsupported sandbox agent".into()),
     }
     if spec.agent == "claude" {
         argv.push("-p".to_owned());
@@ -876,6 +885,14 @@ pub(crate) fn spawn_reserved(
         Some(sandboxed) => sandboxed.argv(&run)?,
         None => run,
     };
+    archive_previous(&dir, &repo_str, lane)?;
+    let log = dir.join(format!("{key}.log"));
+    let exit_file = dir.join(format!("{key}.exit"));
+    let _ = std::fs::remove_file(&exit_file);
+    let log_file =
+        pons_platform::private::create(&log).map_err(|e| format!("creating log: {e}"))?;
+    let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
+
     let args = &run[1..];
     let mut command = Background {
         run: Run::Program(&run[0], args),
@@ -949,21 +966,6 @@ pub(crate) fn spawn_reserved(
     };
     write_state(&dir.join(format!("{key}.json")), &run)?;
     Ok(run)
-}
-
-/// Codex's settings for its Pons tools in the sandbox: this run's own
-/// connection, as overrides of its `pons` MCP server. The values are TOML,
-/// which JSON's strings and lists of them are.
-fn codex_mcp_args(sandboxed: &crate::sandbox::Sandboxed) -> Vec<String> {
-    let (command, args) = sandboxed.mcp_command();
-    let command = Value::from(command.to_string_lossy().into_owned());
-    let args = Value::from(args);
-    vec![
-        "-c".to_owned(),
-        format!("mcp_servers.pons.command={command}"),
-        "-c".to_owned(),
-        format!("mcp_servers.pons.args={args}"),
-    ]
 }
 
 fn write_state(path: &Path, run: &AgentRun) -> Result<(), String> {
