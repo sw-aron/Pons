@@ -513,7 +513,7 @@ pub async fn agent_start_with(
         ..run
     };
     if run.picked.is_some() || !run.warnings.is_empty() {
-        save_run(&run)?;
+        save_launch_metadata(&run)?;
     }
     // A new agent in the lane starts a new chat (an older one, from a lane
     // of the same name, moves to history).
@@ -533,7 +533,58 @@ fn refuse_without_sandbox_in_runs() -> Result<(), String> {
     Ok(())
 }
 
-/// Save a lane's current run after changing it.
+// All processes using one lane share the same live log, exit marker and
+// state file. The build cleanup hold is shared between launches, so it
+// cannot serialize replacement of these files.
+fn slot_file(dir: &Path, key: &str) -> Result<std::fs::File, String> {
+    if key.contains(['/', '\\']) {
+        return Err("invalid worker key".into());
+    }
+    pons_platform::private::append(&dir.join(format!("{key}.lock")))
+        .map_err(|e| format!("opening worker lock: {e}"))
+}
+
+fn lock_slot(dir: &Path, key: &str) -> Result<std::fs::File, String> {
+    let file = slot_file(dir, key)?;
+    file.lock().map_err(|e| format!("locking worker: {e}"))?;
+    Ok(file)
+}
+
+fn same_launch(a: &AgentRun, b: &AgentRun) -> bool {
+    a.id == b.id
+        && a.pid == b.pid
+        && a.repo == b.repo
+        && a.lane == b.lane
+        && a.change_id == b.change_id
+        && a.log == b.log
+}
+
+fn lock_current(run: &AgentRun) -> Result<(std::fs::File, AgentRun), String> {
+    let dir = agents_dir();
+    let key = key(&run.repo, &run.lane);
+    let lock = lock_slot(&dir, &key)?;
+    let current = read_state(&dir.join(format!("{key}.json")))
+        .filter(|r| same_launch(r, run))
+        .ok_or("worker changed, refresh the lane")?;
+    Ok((lock, current))
+}
+
+/// Late launch metadata must not overwrite a completed run or its successor.
+/// Returning success on replacement avoids retrying an already started job.
+pub(crate) fn save_launch_metadata(run: &AgentRun) -> Result<(), String> {
+    let dir = agents_dir();
+    let key = key(&run.repo, &run.lane);
+    let _lock = lock_slot(&dir, &key)?;
+    let path = dir.join(format!("{key}.json"));
+    let Some(mut current) = read_state(&path).filter(|r| same_launch(r, run)) else {
+        return Ok(());
+    };
+    current.picked.clone_from(&run.picked);
+    current.warnings.clone_from(&run.warnings);
+    write_state(&path, &current)
+}
+
+#[cfg(test)]
 pub(crate) fn save_run(run: &AgentRun) -> Result<(), String> {
     let state = agents_dir().join(format!("{}.json", key(&run.repo, &run.lane)));
     write_state(&state, run)
@@ -605,7 +656,7 @@ pub(crate) async fn spawn_in_lane(
 pub(crate) fn with_warnings(mut run: AgentRun, warnings: Vec<String>) -> Result<AgentRun, String> {
     if !warnings.is_empty() {
         run.warnings.extend(warnings);
-        save_run(&run)?;
+        save_launch_metadata(&run)?;
     }
     Ok(run)
 }
@@ -691,7 +742,8 @@ pub(crate) fn spawn_reserved(
     let dir = agents_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let key = key(&repo_str, lane);
-    archive_previous(&dir, &key, lane)?;
+    let _slot = lock_slot(&dir, &key)?;
+    archive_previous(&dir, &repo_str, lane)?;
     let log = dir.join(format!("{key}.log"));
     let exit_file = dir.join(format!("{key}.exit"));
     let _ = std::fs::remove_file(&exit_file);
@@ -922,11 +974,20 @@ fn write_state(path: &Path, run: &AgentRun) -> Result<(), String> {
 }
 
 /// Move a lane's earlier run out of the way, refusing if it's still going.
-fn archive_previous(dir: &Path, key: &str, lane: &str) -> Result<(), String> {
+fn archive_previous(dir: &Path, repo: &str, lane: &str) -> Result<(), String> {
+    let key = key(repo, lane);
     let state = dir.join(format!("{key}.json"));
-    let Some(old) = read_state(&state) else {
+    if !state
+        .try_exists()
+        .map_err(|e| format!("checking worker state: {e}"))?
+    {
         return Ok(());
-    };
+    }
+    let old =
+        read_state(&state).ok_or("cannot verify the previous worker, preserving its files")?;
+    if old.lane != lane || old.repo != repo {
+        return Err("previous worker belongs to a different lane".into());
+    }
     let old = with_live_state(old);
     if old.running {
         return Err(format!(
@@ -936,7 +997,8 @@ fn archive_previous(dir: &Path, key: &str, lane: &str) -> Result<(), String> {
     let history = history_dir();
     std::fs::create_dir_all(&history)
         .map_err(|e| format!("creating {}: {e}", history.display()))?;
-    let stem = format!("{key}.{}", old.started_at);
+    // Multiple short steps can finish in the same second.
+    let stem = format!("{key}.{}.{}", old.started_at, crate::chat::new_session_id());
     for ext in ["log", "exit"] {
         let _ = std::fs::rename(
             dir.join(format!("{key}.{ext}")),
@@ -977,9 +1039,12 @@ pub(crate) fn observed_run(
     lane: &str,
     owns: impl FnOnce(&AgentRun) -> bool,
 ) -> Option<AgentRun> {
-    read_state(&agents_dir().join(format!("{}.json", key(repo, lane))))
-        .filter(owns)
-        .map(|run| refresh_run(run, false))
+    let path = agents_dir().join(format!("{}.json", key(repo, lane)));
+    let run = read_state(&path).filter(owns)?;
+    let refreshed = refresh_run(run, false);
+    // A fast replacement can reuse the exit file during a status poll.
+    // Keep reads nonblocking and discard observations across that boundary.
+    same_launch(&refreshed, &read_state(&path)?).then_some(refreshed)
 }
 
 fn with_live_state(run: AgentRun) -> AgentRun {
@@ -1197,7 +1262,8 @@ fn find(repo: &Path, lane: &str) -> Result<AgentRun, String> {
 /// text: the agent's messages, one line per tool call, and the result. The
 /// raw JSON events stay in the file at `log`.
 pub fn agent_log(repo: &Path, lane: &str, max_bytes: usize) -> Result<AgentLog, String> {
-    let mut run = find(repo, lane)?;
+    let (_slot, current) = lock_current(&find(repo, lane)?)?;
+    let mut run = with_live_state(current);
     // Injected values are replaced with `[secret:NAME]`, in what we show
     // and, once the run is over, in the raw file too.
     let injected = run_injection(&run)?;
@@ -1273,7 +1339,8 @@ pub struct AgentLog {
 
 /// Stop a running agent (and anything it started). Its lane and edits stay.
 pub fn agent_stop(repo: &Path, lane: &str) -> Result<AgentRun, String> {
-    stop_run(find(repo, lane)?, process::terminate)
+    let (_slot, current) = lock_current(&find(repo, lane)?)?;
+    stop_run(with_live_state(current), process::terminate)
 }
 
 /// [`agent_stop`] with `end` ending the run's processes. If that fails the
@@ -1369,7 +1436,21 @@ pub(crate) fn sync_runs(repo: &pons_engine::PonsRepo) {
         if run.repo != root || run.recorded {
             continue;
         }
-        let mut run = with_live_state(run);
+        // Called under the repository lock. Skip a busy slot rather than
+        // waiting for a launcher that may itself need repository access.
+        let Ok(slot) = slot_file(&agents_dir(), &key(&run.repo, &run.lane)) else {
+            continue;
+        };
+        if slot.try_lock().is_err() {
+            continue;
+        }
+        let Some(current) = read_state(&path).filter(|r| same_launch(r, &run)) else {
+            continue;
+        };
+        if current.recorded {
+            continue;
+        }
+        let mut run = with_live_state(current);
         if run.running {
             continue;
         }
@@ -1830,6 +1911,72 @@ plain text from stderr
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         assert!(deny.contains(&serde_json::json!("mcp__pons__pons_chat_answer")));
         assert!(deny.contains(&serde_json::json!("mcp__pons__pons_chat_mode")));
+    }
+
+    #[test]
+    fn worker_slots_serialize_one_lane_and_ignore_late_metadata() {
+        let root = crate::chat::tests::temp_home().join(crate::chat::new_session_id());
+        let repo = root.to_string_lossy();
+        let dir = agents_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let k = key(&repo, "one");
+        let lock = lock_slot(&dir, &k).unwrap();
+        assert!(slot_file(&dir, &k).unwrap().try_lock().is_err());
+        assert!(
+            slot_file(&dir, &key(&repo, "two"))
+                .unwrap()
+                .try_lock()
+                .is_ok()
+        );
+        drop(lock);
+        let log = dir.join(format!("{k}.log"));
+        let state = dir.join(format!("{k}.json"));
+        let first: AgentRun = serde_json::from_value(serde_json::json!({
+            "repo": root, "lane": "one", "lane_path": root, "agent": "codex",
+            "task": "test", "pid": std::process::id(), "log": log, "started_at": 1,
+            "id":"first", "change_id":"change"
+        }))
+        .unwrap();
+        std::fs::write(&state, "incomplete").unwrap();
+        assert!(archive_previous(&dir, &repo, "one").is_err());
+        for id in ["first", "second"] {
+            let mut run = first.clone();
+            run.id = id.into();
+            write_state(&state, &run).unwrap();
+            std::fs::write(&log, id).unwrap();
+            assert!(archive_previous(&dir, &repo, "one").is_err());
+            std::fs::write(log.with_extension("exit"), "0").unwrap();
+            archive_previous(&dir, &repo, "one").unwrap();
+        }
+        let history: Vec<_> = states_in(&history_dir())
+            .into_iter()
+            .filter(|(_, r)| r.repo == repo)
+            .collect();
+        assert_eq!(history.len(), 2);
+        for (_, r) in history {
+            assert_eq!(std::fs::read_to_string(r.log).unwrap(), r.id);
+        }
+        let mut replacement = first.clone();
+        replacement.id = "third".into();
+        replacement.recorded = true;
+        write_state(&state, &first).unwrap();
+        assert!(
+            observed_run(&repo, "one", |_| {
+                write_state(&state, &replacement).unwrap();
+                true
+            })
+            .is_none()
+        );
+        assert!(lock_current(&first).is_err());
+        save_launch_metadata(&first).unwrap();
+        assert_eq!(read_state(&state).unwrap().id, "third");
+        replacement.warnings.push("late".into());
+        replacement.recorded = false;
+        save_launch_metadata(&replacement).unwrap();
+        let saved = read_state(&state).unwrap();
+        assert!(saved.recorded);
+        assert_eq!(saved.warnings, ["late"]);
+        std::fs::remove_file(state).unwrap();
     }
 
     /// A run whose processes couldn't be stopped still counts as running, and

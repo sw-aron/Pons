@@ -830,7 +830,7 @@ pub(crate) async fn advance(root: &Path, lane: &str) -> Option<AgentRun> {
                         picked: step.item.picked.clone(),
                         ..run
                     };
-                    agents::save_run(&run)?;
+                    agents::save_launch_metadata(&run)?;
                     run
                 } else {
                     run

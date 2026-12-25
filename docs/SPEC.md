@@ -2350,6 +2350,13 @@ mismatched observations leave checks unknown. Snapshot evidence names
 the source, commit, scope and observation time in Unix seconds. Expiry
 changes the cursor. A status read never triggers a network refresh.
 
+Worker launches serialize replacement of the current state, log and exit
+marker per repository and lane across processes. Different lanes can run
+in parallel. A stop or log read rechecks the exact launch under that lock.
+Late launch metadata merges only into that same run. Cost synchronization
+skips busy workers and retries on the next read. Archived runs have distinct
+file names even if they started in the same second.
+
 New queued steps retain a private fingerprint of the item, lane, repository
 and change. Enforced project calls also bind the originating chat and hold
 generation. The advancing process checks these before launch. A changed
