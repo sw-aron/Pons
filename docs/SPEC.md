@@ -2458,7 +2458,16 @@ The comparison distinguishes inaccessible resources from an observed
 resource and flags suspected recreation, different backends or lineages,
 serial differences within a lineage and different snapshots at one serial.
 `read_indexes_to_recheck` gives zero-based positions in the supplied array
-where a single device reports both visibility and the expected HEAD.
+where a single device reports both visibility and the expected HEAD
+without a known denial or unavailable prerequisite. Each candidate may
+include a read_path object with device_policy, repository_policy,
+execution_identity, resource_permission, required_tool and target_reachability.
+Each value is available, denied, unavailable or unknown. Omitted checks
+remain unknown. The read_gaps array gives one missing check per incomplete
+device, prioritizing denials, then unavailable prerequisites, then unknowns.
+Only complete_read_indexes_to_recheck identifies devices reporting every
+read prerequisite together. No check transfers between devices. No serial
+number breaks ties. Conflicting state still blocks changes.
 Check that device's live permissions and identity again before proceeding.
 An empty conflict list, matching snapshots or a higher serial cannot
 establish authority. Supplied observations are advisory and transient.

@@ -288,7 +288,7 @@ pub struct ThreadArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     expected_revision: Option<String>,
-    /// Preflight only. Compare 1–16 redacted reports for one module and destination. Advisory only.
+    /// Preflight only. Compare 1–16 redacted reports for one module and destination. Optional read_path checks are advisory. Recheck on the device before use.
     #[arg(long = "candidate")]
     #[serde(skip_serializing_if = "Option::is_none")]
     candidates: Option<Vec<pons_api::chat::threads::Candidate>>,
