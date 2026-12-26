@@ -21,3 +21,12 @@ test('retries retain an id until acknowledged without affecting another thread',
     assert.notEqual(await requestKey('A', 'Hi'), key);
   } finally { delete globalThis.sessionStorage; }
 });
+
+test("only an anchored instruction opens a fresh chat", () => {
+  assert.equal(newBrief(" New chat:  Check logs\nthen summarize "), "Check logs\nthen summarize");
+  assert.equal(newBrief("Please create a new conversation about maps"), "maps");
+  assert.equal(newBrief("Open a thread:\nWork on Pons"), "Work on Pons");
+  for (const prompt of ["New chat:", "Use New Chat: maps", "> New chat: maps", "New chat?", "Please\nstart a chat to test"]) {
+    assert.equal(newBrief(prompt), undefined);
+  }
+});

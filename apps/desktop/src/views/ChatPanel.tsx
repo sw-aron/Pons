@@ -10,6 +10,7 @@ import {
   api, duration, errorText, inTauri, MACHINE_BACK, terminalApp, type ApprovalMode, type ChatEntry, type ChatQueued,
   type AttachmentInput, type ChatAttachmentData, type ChatStatus, type SendExtras, type ShellOutput,
 } from "../api";
+import { acknowledge, newBrief, requestKey } from "../threadRules";
 import type { Go } from "../App";
 import { closeDecisionStatus, readDecisionStatus, type DecisionStatus } from "../decisionRules";
 import { isGeneral, isRemote } from "../machineRoute";
@@ -236,9 +237,25 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
       : undefined,
   }), [source, cwd, machine?.name, away]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // A late creation response must not steal focus after navigation.
+  const selection = useRef(0);
+  useLayoutEffect(() => () => { selection.current++; }, [draftKey, reloadKey]);
   const send = async (text: string, extras: SendExtras) => {
     setError(null);
     try {
+      const brief = kind !== "agent" && newBrief(text);
+      if (brief) {
+        if (isRemote(repo)) throw new Error("Start a new chat on the connected computer to keep the request there.");
+        if (extras.attachments?.length) throw new Error("Remove attachments to start a new chat. Only the written brief will be sent.");
+        const generation = selection.current;
+        const scope = source.thread?.id ?? draftKey;
+        const request_id = await requestKey(scope, text);
+        const child = await api.thread({ op: "create", request_id, message: brief });
+        if (!child.thread_id) throw new Error("Missing conversation ID. Retry to recover this chat.");
+        acknowledge(scope, request_id);
+        if (generation === selection.current) go({ kind: "thread", id: child.thread_id });
+        return true;
+      }
       const sent = await source.send(text, extras);
       if (sent) setStatus(sent.status);
       return true;

@@ -1,3 +1,4 @@
+import { newBrief } from "../../../packages/pons-client/src/newBrief.ts";
 import type { ChatThreads } from "@pons/client";
 
 // Keep unsent text and request receipts in this paired session only.
@@ -50,10 +51,7 @@ export async function sendOnce(memory: ThreadMemory, text: string, send: (id: st
   return sent.message_id;
 }
 
-// Match desktop threadRules.newBrief. A mention or a question stays here.
-export function newBrief(text: string): string | undefined {
-  return text.match(/^(?:please\s+)?(?:start|open|create) (?:a |a new |another |new )(?:thread|chat|conversation) (?:to|for) (\S[\s\S]*)$/i)?.[1];
-}
+export { newBrief };
 
 /** A false result means the current chat should handle the message.
  * Never fall back to sending a failed handoff to the original conversation. */

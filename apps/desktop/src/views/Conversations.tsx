@@ -3,7 +3,7 @@ import type { Go, Route } from "../App";
 import { api, errorText, GENERAL_CHAT, type RepoEntry } from "../api";
 import { PlusIcon } from "../icons";
 import { matchesSearch } from "../sidebarAdd";
-import { acknowledge, newBrief, requestKey, type Conversation } from "../threadRules";
+import { acknowledge, requestKey, type Conversation } from "../threadRules";
 import { confirmDialog, ErrorBox } from "../ui";
 import { ChatPanel, type ChatSource } from "./ChatPanel";
 import { threadPolling, threadTimings } from "../threadPolling";
@@ -142,8 +142,6 @@ export function ConversationView({ thread, repos, reload, go }: {
     alive.current = true;
     return () => { alive.current = false; };
   }, []);
-  const state = useRef({ go });
-  state.current = { go };
   const source = useMemo<ChatSource>(() => {
     const poll = threadPolling();
     const timings = threadTimings();
@@ -171,22 +169,14 @@ export function ConversationView({ thread, repos, reload, go }: {
       send: async (message) => {
         const started = performance.now();
         const request_id = await requestKey(id, message);
-        const brief = newBrief(message);
-        if (brief) {
-          const child = await api.thread({ op: "create", request_id, message: brief });
-          acknowledge(id, request_id);
-          await reload();
-          if (alive.current) state.current.go({ kind: "thread", id: child.thread_id });
-        } else {
-          // The daemon resolves intent against the current authorized registry
-          // in the same operation as send, including retries and handoffs.
-          const receipt = await api.threadSend({ op: "send", request_id, thread_id: id, message });
-          timings.acknowledged(receipt.message_id, started);
-          acknowledge(id, request_id);
-          active = true;
-          poll.wake();
-          void reload();
-        }
+        // The daemon resolves intent against the current authorized registry
+        // in the same operation as send, including retries and handoffs.
+        const receipt = await api.threadSend({ op: "send", request_id, thread_id: id, message });
+        timings.acknowledged(receipt.message_id, started);
+        acknowledge(id, request_id);
+        active = true;
+        poll.wake();
+        void reload();
       },
       canClearQueue: false,
       stop: async () => {

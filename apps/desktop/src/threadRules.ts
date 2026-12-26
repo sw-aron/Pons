@@ -20,11 +20,7 @@ export type ThreadAction =
   | { op: "connect"; thread_id: string; repo: string }
   | { op: "archive" | "restore"; thread_id: string };
 
-/** Only an explicit standalone imperative transfers a brief. Neither the
- * original conversation nor its repository accompanies that brief. */
-export function newBrief(text: string): string | undefined {
-  return text.match(/^(?:please\s+)?(?:start|open|create) (?:a |a new |another |new )(?:thread|chat|conversation) (?:to|for) (\S[\s\S]*)$/i)?.[1];
-}
+export { newBrief } from "../../../packages/pons-client/src/newBrief.ts";
 
 /** Reuse a key only for a retry of the same unacknowledged request. */
 export async function requestKey(scope: string, text: string) {

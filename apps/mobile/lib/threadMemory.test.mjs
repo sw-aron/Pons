@@ -90,3 +90,12 @@ test("unsupported transfer keeps attachments and text in the original draft", as
   await assert.rejects(handoff(memory, text, 0, undefined, () => true, assert.fail), /owner device/);
   assert.deepEqual(memory, { text });
 });
+
+test("only an anchored instruction opens a fresh chat", () => {
+  assert.equal(newBrief(" New chat:  Check logs\nthen summarize "), "Check logs\nthen summarize");
+  assert.equal(newBrief("Please create a new conversation about maps"), "maps");
+  assert.equal(newBrief("Open a thread:\nWork on Pons"), "Work on Pons");
+  for (const prompt of ["New chat:", "Use New Chat: maps", "> New chat: maps", "New chat?", "Please\nstart a chat to test"]) {
+    assert.equal(newBrief(prompt), undefined);
+  }
+});

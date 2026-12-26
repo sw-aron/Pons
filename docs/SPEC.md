@@ -2406,7 +2406,11 @@ Desktop and paired owner phones use New Chat, Recents, Search and Inbox.
 Opening another thread leaves the runner alone. Drafts and scroll positions
 are scoped to the conversation. The phone includes the selected client in
 that scope. Explicit requests to start another conversation in the desktop
-and phone composers copy only the requested brief. Legacy entries keep their original
+and phone composers copy only the requested brief. “New chat: Check logs”
+and “Open a new conversation about maps” use the same creation request
+as New Chat, even in earlier local project chats. The source receives no
+message or worker updates. Attachments block transfer. A remote legacy
+desktop chat cannot redirect its text onto the local computer. Legacy entries keep their original
 controls. Linking a repository conveys no permission to launch workers.
 
 The phone owner Inbox reads secret request metadata for each authorized

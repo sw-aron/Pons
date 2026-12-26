@@ -98,6 +98,9 @@ export function App() {
 
   const threads = catalog.data ?? [];
   const selected = route?.kind === "thread" ? threads.find((t) => t.thread_id === route.id) : null;
+  useEffect(() => {
+    if (route?.kind === "thread" && !selected) void catalog.reload();
+  }, [route, selected, catalog.reload]);
   // Start somewhere useful once repos load.
   useEffect(() => {
     if (!repos.data || catalog.loading) return;
