@@ -117,6 +117,7 @@ pub async fn watch_notifications(interval: std::time::Duration, daemon: crate::D
 /// count as interested too. File reads run off the async executor.
 pub async fn watch_agent_notifications(interval: std::time::Duration, daemon: crate::Daemon) {
     let mut watcher = pons_api::AgentNotifyWatcher::default();
+    let mut returns = pons_api::chat::threads::ReturnScheduler::default();
     let mut chats = tokio::task::spawn_blocking(crate::chat_events::Batcher::for_agents)
         .await
         .expect("worker batch recovery panicked");
@@ -135,10 +136,10 @@ pub async fn watch_agent_notifications(interval: std::time::Duration, daemon: cr
             } => false,
         };
         let daemon = daemon.clone();
-        (watcher, chats, previous) = tokio::task::spawn_blocking(move || {
+        (watcher, chats, previous, returns) = tokio::task::spawn_blocking(move || {
             let started = if poll { now_ms() } else { previous };
             if poll {
-                pons_api::chat::threads::poll_returns();
+                returns.poll();
                 let listening = has_subscribers();
                 let pushing = crate::push::has_devices();
                 let repos = crate::chat_events::Batcher::wanted_repos();
@@ -167,7 +168,7 @@ pub async fn watch_agent_notifications(interval: std::time::Duration, daemon: cr
                 chats.reconcile_workers(&watcher, &repos, started);
             }
             chats.flush_due(&daemon);
-            (watcher, chats, started)
+            (watcher, chats, started, returns)
         })
         .await
         .expect("agent notification watcher panicked");

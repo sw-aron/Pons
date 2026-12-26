@@ -1,3 +1,4 @@
+import { workerNotice } from "../../../packages/pons-client/src/workerNotice.ts";
 // A chat transcript and composer, shared by the main chat (orchestrator) and
 // lane agent chats. Mirrors the desktop's ChatPanel at phone size: replies as
 // text, tool calls folded into one line per run, approval cards inline with
@@ -1040,7 +1041,12 @@ export function ChatView(p: ChatViewProps) {
         return <ToolLine calls={item.calls} />;
       case "event":
         return <EventRow text={item.text} source={item.source} />;
-      case "line":
+      case "line": {
+        const result = workerNotice(item.text);
+        if (result) return <View style={{ gap: space.xs, paddingVertical: space.sm }}>
+          <Text selectable style={{ color: t.text, fontSize: 16, fontWeight: "600" }}>{result.heading}</Text>
+          {!!result.body && <Text selectable style={{ color: t.text, fontSize: 16, lineHeight: 23 }}>{result.body}</Text>}
+        </View>;
         if (item.decision !== undefined) {
           const id = item.decision;
           return <View style={{ gap: space.xs, paddingVertical: space.sm }}>
@@ -1050,6 +1056,7 @@ export function ChatView(p: ChatViewProps) {
           </View>;
         }
         return <Text style={[s.line, { color: item.strong ? t.text : t.text3, fontWeight: item.strong ? "600" : "400" }]}>{item.text}</Text>;
+      }
       case "shell":
         return (
           <ShellRow

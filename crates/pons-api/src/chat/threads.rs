@@ -9,7 +9,7 @@ pub use super::preflight::Candidate;
 pub use dispatch::start_worker;
 pub(crate) use dispatch::{Launch, independent};
 use pons_core::registry;
-pub use returns::poll_returns;
+pub use returns::ReturnScheduler;
 pub(crate) use returns::{abandon as abandon_worker, deliver as deliver_worker};
 use sha2::{Digest, Sha256};
 use std::fs;

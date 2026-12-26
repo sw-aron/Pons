@@ -2491,6 +2491,11 @@ and registration, reads at most the last 512 KiB of the log and posts
 the exit status and up to 4,000 characters of the redacted final answer
 as a notice in that conversation. The notice and delivery flag commit
 together. A restart or a repeated scan cannot post a second copy.
+Each poll checks up to eight conversations in round-robin order. New
+arrivals join behind waiting conversations. A busy slot is skipped until
+a later pass. Finished workers in the same chat and pass share one
+notice, with individual exit statuses and answers in launch order. The
+daemon never waits for a running sibling to complete a summary.
 No extra provider turn runs. Completion alone does not establish
 verification, landing or deployment.
 

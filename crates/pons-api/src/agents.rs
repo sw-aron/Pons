@@ -1083,12 +1083,15 @@ pub(crate) fn observed_run(
     same_launch(&refreshed, &read_state(&path)?).then_some(refreshed)
 }
 
-pub(crate) fn return_finished(run: &AgentRun) -> Result<(), String> {
+pub(crate) fn lock_finished(run: &AgentRun) -> Result<(std::fs::File, AgentRun), String> {
     let slot = slot_file(&agents_dir(), &key(&run.repo, &run.lane))?;
     slot.try_lock().map_err(|_| "worker busy")?;
     let current =
         observed_run(&run.repo, &run.lane, |r| same_launch(run, r)).ok_or("worker changed")?;
-    crate::chat::threads::deliver_worker(&current)
+    if current.running {
+        return Err("worker still running".into());
+    }
+    Ok((slot, current))
 }
 
 // Only the provider's final answer. Never copy stderr, tool calls or raw logs.

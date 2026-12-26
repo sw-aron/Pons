@@ -1,3 +1,4 @@
+import { workerNotice } from "../../../../packages/pons-client/src/workerNotice.ts";
 // The chat panel shared by the repo's main chat (ChatTab, #66) and lane
 // agent chats (the lane view, #67): a transcript of `ChatEntry`s that loads
 // with `log {limit}` (or `open`) and follows with `log {since, waitMs}` long-polls, and a
@@ -806,8 +807,14 @@ function EntryRow(props: {
           <TurnEnd entry={e} />
         </>
       );
-    case "notice":
+    case "notice": {
+      const result = workerNotice(e.text);
+      if (result) return <div className="chat-worker-result">
+        <strong>{result.heading}</strong>
+        {result.body && <div>{result.body}</div>}
+      </div>;
       return <div className="chat-notice">{e.text}</div>;
+    }
     case "message_unsent":
       return null;
     default: {

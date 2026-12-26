@@ -1,6 +1,7 @@
 //! Small private outbox. Its only routing hint is a conversation ID and lane.
 //! The locked worker slot and the conversation's own receipt are authoritative.
 use super::*;
+use std::collections::{BTreeMap, VecDeque};
 
 fn outbox() -> PathBuf {
     registry::pons_home().join("threads/worker-returns")
@@ -31,10 +32,12 @@ pub(super) fn reserve(
     result
 }
 
+fn route(path: &Path) -> Result<(String, String), String> {
+    serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
 fn owner(path: &Path) -> Result<(PathBuf, String, String), String> {
-    let (thread, lane): (String, String) =
-        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let (thread, lane) = route(path)?;
     let base = registry::pons_home().join("threads");
     let records: Vec<Record> =
         serde_json::from_slice(&fs::read(base.join("catalog.json")).map_err(|e| e.to_string())?)
@@ -96,6 +99,17 @@ pub(crate) fn deliver(run: &agents::AgentRun) -> Result<(), String> {
     if !owns(&checked_state(&root)?) {
         return Err("worker receipt unavailable".into());
     }
+    commit(&root, &[completion(run, key, path)])
+}
+
+struct Completion {
+    identity: String,
+    path: PathBuf,
+    success: bool,
+    text: String,
+}
+
+fn completion(run: &agents::AgentRun, identity: String, path: PathBuf) -> Completion {
     let status = match run.exit_code {
         Some(0) => "finished".to_string(),
         Some(code) => format!("exited with code {code}"),
@@ -109,61 +123,209 @@ pub(crate) fn deliver(run: &agents::AgentRun) -> Result<(), String> {
             text.push('…');
         }
     }
-    update(&root, |chat| {
-        if !owns(&chat.state) {
+    Completion {
+        identity,
+        path,
+        success: run.exit_code == Some(0),
+        text,
+    }
+}
+
+// Hold all selected slots through this one durable update. Replay can
+// remove leftover files without repeating any already committed answers.
+fn commit(root: &Path, results: &[Completion]) -> Result<(), String> {
+    update(root, |chat| {
+        if chat.state.repo != root_string(root) {
             return Err("worker owner changed".into());
         }
-        let receipt = chat
-            .state
-            .worker_receipts
-            .iter_mut()
-            .find(|r| r.identity == key)
-            .ok_or("missing receipt")?;
-        if !receipt.delivered {
-            receipt.delivered = true;
+        let mut lines = Vec::new();
+        let mut failed = 0;
+        for result in results {
+            let receipt = chat
+                .state
+                .worker_receipts
+                .iter_mut()
+                .find(|r| r.identity == result.identity)
+                .ok_or("missing receipt")?;
+            if !receipt.delivered {
+                receipt.delivered = true;
+                failed += usize::from(!result.success);
+                lines.push(result.text.as_str());
+            }
+        }
+        if !lines.is_empty() {
+            let count = lines.len();
+            let heading = match (count, failed) {
+                (1, _) => String::new(),
+                (_, 0) => format!("{count} workers finished successfully.\n\n"),
+                (_, 1) => format!("{count} worker results · 1 needs attention.\n\n"),
+                _ => format!("{count} worker results · {failed} need attention.\n\n"),
+            };
+            let text = heading + &lines.join("\n\n");
             chat.push(None, None, ChatEntryKind::Notice { text });
         }
         Ok(())
     })?;
-    fs::remove_file(path).map_err(|e| e.to_string())
+    for result in results {
+        fs::remove_file(&result.path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
-/// No transcript scans, provider calls or project wakeups. Retry on restart.
-pub fn poll_returns() {
-    let Ok(entries) = fs::read_dir(outbox()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok((root, repo, lane)) = owner(&path) else {
-            continue;
+/// Round-robin by conversation, independent of directory order or run count.
+/// New arrivals wait behind owners already queued. A restart rebuilds from disk.
+#[derive(Default)]
+pub struct ReturnScheduler {
+    pending: VecDeque<String>,
+}
+
+impl ReturnScheduler {
+    fn next(&mut self, mut groups: BTreeMap<String, Vec<PathBuf>>) -> Vec<Vec<PathBuf>> {
+        let mut selected = Vec::new();
+        self.pending.retain(|id| groups.contains_key(id));
+        let known: std::collections::BTreeSet<_> = self.pending.iter().cloned().collect();
+        self.pending
+            .extend(groups.keys().filter(|id| !known.contains(*id)).cloned());
+        for _ in 0..self.pending.len().min(8) {
+            let id = self.pending.pop_front().unwrap();
+            selected.push(groups.remove(&id).unwrap());
+            self.pending.push_back(id);
+        }
+        selected
+    }
+
+    pub fn poll(&mut self) {
+        let Ok(entries) = fs::read_dir(outbox()) else {
+            return;
         };
-        let Ok(state) = checked_state(&root) else {
-            continue;
-        };
-        for r in state
-            .worker_receipts
-            .iter()
-            .take(16)
-            .filter(|r| r.lane == lane)
-        {
-            if let Some(run) = agents::observed_run(&repo, &r.lane, |run| {
-                run.repo == repo
-                    && run.lane == r.lane
-                    && path == outbox().join(fingerprint(&run.id))
-                    && worker_identity(&root, run).as_ref() == Some(&r.identity)
-            }) && !run.running
-            {
-                let _ = agents::return_finished(&run);
-                break;
+        let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok((thread, _)) = route(&path) {
+                groups.entry(thread).or_default().push(path);
             }
         }
+        for paths in self.next(groups) {
+            let _ = deliver_ready(&paths);
+        }
     }
+}
+
+fn deliver_ready(paths: &[PathBuf]) -> Result<(), String> {
+    let (root, repo, _) = owner(&paths[0])?;
+    let state = checked_state(&root)?;
+    let mut locks = Vec::new();
+    let mut results = Vec::new();
+    for receipt in state.worker_receipts.iter().take(16).rev() {
+        let Some(run) = agents::observed_run(&repo, &receipt.lane, |run| {
+            run.repo == repo
+                && run.lane == receipt.lane
+                && independent(run)
+                && paths.contains(&outbox().join(fingerprint(&run.id)))
+                && worker_identity(&root, run).as_ref() == Some(&receipt.identity)
+        }) else {
+            continue;
+        };
+        if run.running {
+            continue;
+        }
+        let Ok((lock, current)) = agents::lock_finished(&run) else {
+            continue;
+        };
+        let path = outbox().join(fingerprint(&current.id));
+        let Ok((assigned, project, lane)) = owner(&path) else {
+            continue;
+        };
+        if assigned != root || project != repo || lane != current.lane {
+            continue;
+        }
+        locks.push(lock);
+        results.push(completion(&current, receipt.identity.clone(), path));
+    }
+    if !results.is_empty() {
+        commit(&root, &results)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mixed_summary_preserves_answers_and_excludes_replayed_results() {
+        let _guard = super::super::super::tests::general_lock();
+        let root = super::super::super::tests::temp_home().join(new_session_id());
+        let results = ["already delivered", "check passed", "check failed"].map(|text| {
+            let identity = new_session_id();
+            let path = root.join(&identity);
+            Completion {
+                identity,
+                path,
+                text: text.into(),
+                success: text != "check failed",
+            }
+        });
+        fs::create_dir_all(&root).unwrap();
+        update(&root, |chat| {
+            for (i, item) in results.iter().enumerate() {
+                chat.state.worker_receipts.push(WorkerReceipt {
+                    lane: i.to_string(),
+                    identity: item.identity.clone(),
+                    delivered: i == 0,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        for _ in 0..2 {
+            for result in &results {
+                fs::write(&result.path, "").unwrap();
+            }
+            commit(&root, &results).unwrap();
+        }
+        let entries = read_entries(&chat_dir(&root));
+        assert_eq!(entries.len(), 1);
+        let ChatEntryKind::Notice { text } = &entries[0].entry else {
+            panic!("expected a summary")
+        };
+        assert_eq!(
+            text,
+            "2 worker results · 1 needs attention.\n\ncheck passed\n\ncheck failed"
+        );
+        assert!(checked_state(&root).unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn newcomers_and_busy_conversations_cannot_starve_waiting_owners() {
+        let groups = |start| {
+            (start..19)
+                .map(|n| {
+                    let id = format!("{n:02}");
+                    (
+                        id.clone(),
+                        vec![PathBuf::from(id); if n == 1 { 16 } else { 1 }],
+                    )
+                })
+                .collect()
+        };
+        let mut scheduler = ReturnScheduler::default();
+        let first = scheduler.next(groups(1));
+        assert_eq!(first.len(), 8);
+        assert_eq!(first[0].len(), 16);
+        let second = scheduler.next(groups(0));
+        assert_eq!(second[0][0], PathBuf::from("09"));
+        let third = scheduler.next(groups(0));
+        assert_eq!(third[0][0], PathBuf::from("17"));
+        assert!(!third.iter().any(|g| g[0] == Path::new("00")));
+        assert!(
+            scheduler
+                .next(groups(0))
+                .iter()
+                .any(|g| g[0] == Path::new("00"))
+        );
+        assert_eq!(scheduler.next(groups(18)).len(), 1);
+    }
 
     #[test]
     fn unavailable_route_cannot_consume_a_worker_slot() {
