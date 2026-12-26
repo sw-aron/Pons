@@ -2478,7 +2478,12 @@ the task and one to eight relative file paths come from the caller.
 The enforced session supplies the turn, conversation and linked project.
 Pons generates a deterministic lane for that proposal within the turn
 and uses the project's worker settings. The owner sees the task, checkout
-and scope on a one-use approval. An allowed card is claimed under the
+and scope on a one-use approval. Concurrent copies of the same proposal
+in one turn return `already_pending` while the first caller owns the
+request. The duplicate receives no card, grant or confirmation of a
+launch. A denial blocks identical proposals for the rest of that turn.
+A later turn still needs its own authorization.
+An allowed card is claimed under the
 conversation lock. Cancellation, a changed turn, an expired grant or a
 hold generation change vetoes dispatch. The owner does not have to
 run a command. Up to four returns can be outstanding before the model

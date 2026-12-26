@@ -230,6 +230,20 @@ impl Proposal {
     }
 }
 
+// Hold through approval and publication. Different MCP processes may serve
+// the same turn. Never share the winning waiter's card or its one-use grant.
+// Keep the inode stable across retries. The OS releases it on process exit.
+fn claim_proposal(root: &Path, key: &str) -> Result<Option<fs::File>, String> {
+    let path = chat_dir(root).join(format!("delegate-{key}.lock"));
+    let file = pons_platform::private::append(&path)
+        .map_err(|_| "cannot open the conversation delegation lock")?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(_)) => Err("cannot lock the conversation proposal".into()),
+    }
+}
+
 pub(in crate::chat) async fn delegate(
     root: &Path,
     session: &str,
@@ -261,6 +275,15 @@ pub(in crate::chat) async fn delegate(
     let Proposal { scope, task, .. } = proposal;
     let key = fingerprint(&json!([id, session, turn, repo, scope, task]).to_string());
     let lane = format!("work-{}", &key[..20]);
+    let Some(_claim) = claim_proposal(root, &key)? else {
+        return Ok(json!({"status":"already_pending"}));
+    };
+    // The prior waiter could have finished since the initial session read.
+    let state = checked_state(root)?;
+    if active_turn(&state, session)? != turn {
+        return Err("delegation turn changed".into());
+    }
+    launch.check(project)?;
     if let Some(receipt) = state.worker_receipts.iter().find(|r| r.lane == lane) {
         if agents::observed_run(&repo, &lane, |run| {
             run.repo == repo
@@ -286,6 +309,22 @@ pub(in crate::chat) async fn delegate(
         return Err("wait for a worker to finish".into());
     }
     let input = json!({"task":task,"scope":scope,"repo":repo,"lane":lane,"exclusive":true});
+    let matches_proposal = |a: &approvals::Approval| {
+        a.turn == Some(turn)
+            && a.tool == "pons_delegate"
+            && a.requester == "chat"
+            && a.input == input
+    };
+    if state
+        .approvals
+        .iter()
+        .any(|a| matches_proposal(a) && a.status == approvals::ApprovalStatus::Denied)
+    {
+        return Err("the owner denied this delegation for the current turn".into());
+    }
+    if approvals::pending(&state).iter().any(matches_proposal) {
+        return Ok(json!({"status":"already_pending"}));
+    }
     let approval = approvals::ask(
         &approvals::RunContext::Chat {
             root: root.to_owned(),
@@ -346,6 +385,23 @@ pub(in crate::chat) async fn delegate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_proposals_do_not_block_other_tasks_or_conversations() {
+        let _guard = super::super::super::tests::general_lock();
+        let home = super::super::super::tests::temp_home();
+        let a = home.join(new_session_id());
+        let b = home.join(new_session_id());
+        for root in [&a, &b] {
+            fs::create_dir_all(chat_dir(root)).unwrap();
+        }
+        let claim = claim_proposal(&a, "first").unwrap().unwrap();
+        assert!(claim_proposal(&a, "first").unwrap().is_none());
+        assert!(claim_proposal(&a, "second").unwrap().is_some());
+        assert!(claim_proposal(&b, "first").unwrap().is_some());
+        drop(claim);
+        assert!(claim_proposal(&a, "first").unwrap().is_some());
+    }
 
     #[test]
     fn proposals_cannot_select_authority_or_broaden_scope() {
