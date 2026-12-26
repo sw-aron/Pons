@@ -168,6 +168,19 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
   };
 
   const stoppable = new WeakSet<ThreadWorker>();
+  const workers = async (thread_id: string): Promise<ThreadWorker[]> => {
+    if (!thread_id) throw new Error("Missing worker conversation");
+    const view = await thread<{ thread_id: string; workers: ThreadWorker[] }>({ op: "snapshot", thread_id });
+    if (view.thread_id !== thread_id || !Array.isArray(view.workers)) throw new Error("Invalid worker snapshot");
+    return view.workers.map(({ worker_id, lane, running, exit_code }) => {
+      if (typeof worker_id !== "string" || !/^[a-f0-9]{64}$/.test(worker_id) ||
+          typeof lane !== "string" || !lane || typeof running !== "boolean" ||
+          !(exit_code === null || Number.isInteger(exit_code))) throw new Error("Invalid worker status");
+      const row = Object.freeze({ thread_id, worker_id, lane, running, exit_code });
+      if (running) stoppable.add(row);
+      return row;
+    });
+  };
   return {
     threads: {
       async checkpoint(thread_id) {
@@ -175,6 +188,7 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
         const { held, at, lines } = describeEvidence(thread_id, reply);
         return { held, at, lines };
       },
+      workers,
       async projectWorkers(repo) {
         if (!repo || repo === GENERAL_CHAT) return [];
         const catalog = await thread<ChatThread[]>({ op: "list" });
@@ -182,16 +196,7 @@ export function remoteClient(baseUrl: string, token: string, options: RemoteOpti
         const route = routes[0];
         if (routes.length !== 1 || route.archived || route.repo !== repo || !route.thread_id) return [];
         const { thread_id } = route;
-        const view = await thread<{ thread_id: string; workers: ThreadWorker[] }>({ op: "snapshot", thread_id });
-        if (view.thread_id !== thread_id || !Array.isArray(view.workers)) throw new Error("Invalid worker snapshot");
-        return view.workers.map(({ worker_id, lane, running, exit_code }) => {
-          if (typeof worker_id !== "string" || !/^[a-f0-9]{64}$/.test(worker_id) ||
-              typeof lane !== "string" || !lane || typeof running !== "boolean" ||
-              !(exit_code === null || Number.isInteger(exit_code))) throw new Error("Invalid worker status");
-          const row = Object.freeze({ thread_id, worker_id, lane, running, exit_code });
-          if (running) stoppable.add(row);
-          return row;
-        });
+        return workers(thread_id);
       },
       async stopWorker(worker) {
         if (!stoppable.delete(worker)) throw new Error("Refresh workers on the originating host");

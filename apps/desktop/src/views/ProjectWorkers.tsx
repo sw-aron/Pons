@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import { confirmedStop, projectThread, readWorkers, type Worker } from "../threadWorkers";
 
-export function ProjectWorkers({ project }: { project: string }) {
+type Source = { project: string; threadId?: never } | { threadId: string; project?: never };
+
+export function ProjectWorkers({ project, threadId }: Source) {
   const [view, setView] = useState<{ thread: string; workers: Worker[] }>();
   const [confirm, setConfirm] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -13,11 +15,11 @@ export function ProjectWorkers({ project }: { project: string }) {
     if (busy) return;
     let disposed = false;
     let timer: number;
-    let thread: string | undefined;
+    let thread = threadId;
     async function refresh() {
       if (document.hidden) return;
       try {
-        thread ??= projectThread(project, await api.threads());
+        if (!thread && project) thread = projectThread(project, await api.threads());
         if (disposed || !thread) return;
         const workers = readWorkers(thread, await api.workerSnapshot(thread));
         if (disposed) return;
@@ -37,7 +39,7 @@ export function ProjectWorkers({ project }: { project: string }) {
     }
     void poll();
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [project, busy]);
+  }, [project, threadId, busy]);
 
   async function stop(id: string) {
     if (busy || !view || confirm !== id) return;

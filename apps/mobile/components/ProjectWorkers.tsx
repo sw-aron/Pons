@@ -4,12 +4,15 @@ import { Pressable, Text, View } from "react-native";
 import { usePoll } from "../lib/hooks";
 import { space, useTheme } from "../lib/theme";
 
-export function ProjectWorkers({ threads, repo }: { threads: ChatThreads; repo: string }) {
+type Source = { repo: string; threadId?: never } | { threadId: string; repo?: never };
+
+export function ProjectWorkers({ threads, repo, threadId }: { threads: ChatThreads } & Source) {
   const t = useTheme();
   const [selected, setSelected] = useState<ThreadWorker>();
   const [busy, setBusy] = useState(false);
   const [uncertain, setUncertain] = useState(false);
-  const workers = usePoll(() => threads.projectWorkers(repo), [repo], 10000);
+  const workers = usePoll(() => threadId === undefined ? threads.projectWorkers(repo) : threads.workers(threadId),
+    [threads, repo, threadId], 10000);
 
   async function stop(worker: ThreadWorker) {
     if (busy || !selected || selected.thread_id !== worker.thread_id || selected.worker_id !== worker.worker_id) return;

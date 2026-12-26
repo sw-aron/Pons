@@ -245,13 +245,13 @@ export function ConversationView({ thread, repos, reload, go }: {
         {thread.repo && (
           <div className="row muted small-text">
             <span className="ellipsis" title={thread.repo}>{repos.find((r) => r.path === thread.repo)?.name ?? thread.repo}</span>
-            <span>Linked for reference. Project tools are unavailable in this chat.</span>
+            <span>Review worker requests here. Manage workers in Activity.</span>
           </div>
         )}
         <ErrorBox error={error} />
       </div>
       <div className="content">
-        <ChatPanel kind="thread" repo={`@thread:${id}`} reloadKey={id} draftKey={`thread:${id}`} source={source}
+        <ChatPanel kind="thread" workerThread={thread.repo ? id : undefined} repo={`@thread:${id}`} reloadKey={id} draftKey={`thread:${id}`} source={source}
           go={go} noun="this chat" historyHint="Showing recent messages."
           readOnly={() => thread.archived ? "Restore this chat to continue." : null}
           empty={<div className="chat-empty"><h3>What would you like to work on?</h3></div>} />

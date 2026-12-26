@@ -2481,6 +2481,12 @@ together. A restart or a repeated scan cannot post a second copy.
 No extra provider turn runs. Completion alone does not establish
 verification, landing or deployment.
 
+For a connected independent conversation, desktop Activity and phone
+Options read workers directly by conversation ID. These controls poll
+only while open. They never fall back to the project's original chat.
+The paired client accepts a stop only from a running row issued by that
+same host session. A confirmation names the lane and preserves its edits.
+
 The owner can use `stop_worker` with the originating conversation
 ID and a worker ID from its snapshot. Under the lane lock, Pons checks the
 same launch, receipt, registration and access again. Remote stops require

@@ -2,6 +2,7 @@ import type { ChatStatus, ChatThread, ChatThreads, ThreadApproval, RepoEntry } f
 import { Stack, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
 import { ScrollView, Text, TextInput, View } from "react-native";
+import { ProjectWorkers } from "../components/ProjectWorkers";
 import { OperationDetails } from "../components/OperationDetails";
 import { ThreadRequest } from "../components/ThreadRequest";
 import { ChatView } from "../components/Chat";
@@ -78,10 +79,11 @@ function Conversation({ api, id, memory }: { api: ChatThreads; id: string; memor
         <Button title="Connect repository" disabled={!!action.busy}
           onPress={() => void action.run("repos", async () => setRepos(await client.repos()))} />}
       {repos && <>
-        <Text style={{ color: t.text2 }}>{repos.length ? "Connecting keeps this conversation in place. Project tools are unavailable here." : "No repositories registered on this host."}</Text>
+        <Text style={{ color: t.text2 }}>{repos.length ? "Connecting keeps your chat here. You’ll review each worker request." : "No repositories registered on this host."}</Text>
         {repos.map(repo => <Button key={repo.path} title={repo.path} disabled={!!action.busy}
           onPress={() => void update(() => api.connect(id, repo.path))} />)}
       </>}
+      {thread.repo && <ProjectWorkers threads={api} threadId={id} />}
       <OperationDetails api={api} id={id} />
       <Button title={thread.archived ? "Restore" : "Archive"} disabled={!!action.busy} onPress={() => void archive()} />
       {action.error && <ErrorBox message={action.error} />}

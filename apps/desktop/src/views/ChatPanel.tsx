@@ -86,6 +86,7 @@ export interface ChatPanelProps<S extends ChatStatus> {
   noun: string;
   /** The main chat (orchestrator defaults) or a lane agent's (worker defaults). */
   kind: "main" | "agent" | "thread";
+  workerThread?: string;
   /** The lane whose files `@` completes (lane agent chats). */
   lane?: string | null;
   /** Shown above the transcript. */
@@ -300,7 +301,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   const followUps = useMemo(() => loaded && !away && !connError ? suggestions(entries, status) : null, [loaded, away, connError, entries, status]);
   const locked = status && readOnly ? readOnly(status) : null;
   return (
-    <ActivityLayout key={draftKey} chat={draftKey}
+    <ActivityLayout key={draftKey} chat={draftKey} workerThread={kind === "thread" ? props.workerThread : undefined}
       project={kind === "main" && !isGeneral(repo) && !isRemote(repo) ? repo : undefined} entries={entries} unsent={unsentHere}>
       <div className="chat">
         {header?.({ status, setError, clear: () => setEntries([]) })}

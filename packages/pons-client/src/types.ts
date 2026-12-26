@@ -774,6 +774,7 @@ export interface ThreadCheckpoint {
 export interface ChatThreads {
   /** Display-only checkpoint for this independent conversation. */
   checkpoint(id: string): Promise<ThreadCheckpoint>;
+  workers(thread_id: string): Promise<ThreadWorker[]>;
   projectWorkers(repo: string): Promise<ThreadWorker[]>;
   stopWorker(worker: ThreadWorker): Promise<void>;
   waiting(id: string): Promise<ThreadWaiting>;

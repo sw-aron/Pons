@@ -374,3 +374,25 @@ test("phone checkpoints only expose display evidence for the requested conversat
   await assert.rejects(api.checkpoint("one"), /verify/);
   assert.equal(calls.length, 2);
 });
+
+test("independent worker controls never look up a project or transfer between hosts", async () => {
+  const worker_id = "a".repeat(64);
+  const { f, calls } = fakeFetch((_, init) => {
+    const op = JSON.parse(String(init.body)).params.operation;
+    assert.ok(["snapshot", "stop_worker"].includes(op.op));
+    assert.equal(op.thread_id, "origin");
+    const result = op.op === "snapshot"
+      ? { thread_id: "origin", workers: [{ worker_id, lane: "parser", running: true, exit_code: null }] }
+      : { thread_id: "origin", worker_id, running: false };
+    return { status: 200, body: { result } };
+  });
+  const a = remoteClient("https://a.example", "pons_a", { fetch: f }).threads!;
+  const b = remoteClient("https://b.example", "pons_b", { fetch: f }).threads!;
+  const [row] = await a.workers("origin");
+  assert.equal(row.thread_id, "origin");
+  await assert.rejects(b.stopWorker(row));
+  await assert.rejects(a.stopWorker({ ...row, thread_id: "other" }));
+  await a.stopWorker(row);
+  await assert.rejects(a.stopWorker(row));
+  assert.equal(calls.length, 2);
+});
