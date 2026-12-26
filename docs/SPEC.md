@@ -2486,8 +2486,12 @@ A later turn still needs its own authorization.
 An allowed card is claimed under the
 conversation lock. Cancellation, a changed turn, an expired grant or a
 hold generation change vetoes dispatch. The owner does not have to
-run a command. Up to four returns can be outstanding before the model
-must wait. Queued steps and automatic retries are unavailable.
+run a command. Each independent chat has four slots for model proposals
+awaiting approval, launches and outstanding worker results combined.
+Capacity is reserved before an approval appears and rechecked before
+spawn. Declining a request or losing the waiting process releases its
+reservation. A running worker counts until its result is delivered.
+Other conversations retain their own capacity. Queued steps and automatic retries are unavailable.
 
 Pons prepares a private return route before committing
 the worker receipt. An unavailable route consumes no conversation slot.

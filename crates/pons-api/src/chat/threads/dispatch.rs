@@ -2,6 +2,47 @@
 //! or approval context through its independent-chat snapshot tool.
 use super::*;
 
+const WORKER_LIMIT: usize = 4;
+const BUSY: &str =
+    "conversation at capacity. Wait for a worker result or a pending approval to resolve";
+
+// Reserve only this conversation's budget. Serialize the short count and
+// claim, never the wait for a human or a worker. The OS releases claims on
+// process exit. A committed receipt then accounts for the running worker.
+fn admit(root: &Path) -> Result<fs::File, String> {
+    let dir = chat_dir(root);
+    let open = |name: &str| {
+        pons_platform::private::append(&dir.join(name))
+            .map_err(|_| "cannot open worker capacity lock")
+    };
+    let gate = open("admission.lock")?;
+    gate.lock().map_err(|_| "cannot check worker capacity")?;
+    let mut pending = 0;
+    let mut claim = None;
+    for index in 0..WORKER_LIMIT {
+        let file = open(&format!("admission-{index}.lock"))?;
+        match file.try_lock() {
+            Ok(()) if claim.is_none() => claim = Some(file),
+            Ok(()) => (),
+            Err(std::fs::TryLockError::WouldBlock) => pending += 1,
+            Err(std::fs::TryLockError::Error(_)) => {
+                return Err("cannot reserve worker capacity".into());
+            }
+        }
+    }
+    // Read after probing so a concurrent transition from claim to receipt
+    // cannot be missed. A brief overlap is conservatively counted twice.
+    let active = checked_state(root)?
+        .worker_receipts
+        .iter()
+        .filter(|r| !r.delivered)
+        .count();
+    if pending + active >= WORKER_LIMIT {
+        return Err(BUSY.into());
+    }
+    claim.ok_or_else(|| BUSY.into())
+}
+
 pub(crate) struct Launch {
     root: PathBuf,
     project: PathBuf,
@@ -121,8 +162,10 @@ impl Launch {
             update(&self.root, |chat| {
                 self.check(&repo)?;
                 let receipts = &mut chat.state.worker_receipts;
-                if self.binding.is_some() && receipts.iter().filter(|r| !r.delivered).count() >= 4 {
-                    return Err("wait for a worker to finish".into());
+                if self.binding.is_some()
+                    && receipts.iter().filter(|r| !r.delivered).count() >= WORKER_LIMIT
+                {
+                    return Err(BUSY.into());
                 }
                 receipts.retain(|r| r.lane != *lane);
                 if receipts.len() >= 16 {
@@ -299,15 +342,6 @@ pub(in crate::chat) async fn delegate(
         }
         return Ok(json!({"status":"already_dispatched"}));
     }
-    if state
-        .worker_receipts
-        .iter()
-        .filter(|r| !r.delivered)
-        .count()
-        >= 4
-    {
-        return Err("wait for a worker to finish".into());
-    }
     let input = json!({"task":task,"scope":scope,"repo":repo,"lane":lane,"exclusive":true});
     let matches_proposal = |a: &approvals::Approval| {
         a.turn == Some(turn)
@@ -325,6 +359,7 @@ pub(in crate::chat) async fn delegate(
     if approvals::pending(&state).iter().any(matches_proposal) {
         return Ok(json!({"status":"already_pending"}));
     }
+    let _slot = admit(root)?;
     let approval = approvals::ask(
         &approvals::RunContext::Chat {
             root: root.to_owned(),
@@ -385,6 +420,37 @@ pub(in crate::chat) async fn delegate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_admissions_and_live_receipts_share_only_their_own_budget() {
+        let _guard = super::super::super::tests::general_lock();
+        let home = super::super::super::tests::temp_home();
+        let first = home.join(new_session_id());
+        let other = home.join(new_session_id());
+        for root in [&first, &other] {
+            update(root, |_| Ok(())).unwrap();
+        }
+        let mut claims: Vec<_> = (0..WORKER_LIMIT).map(|_| admit(&first).unwrap()).collect();
+        assert_eq!(admit(&first).unwrap_err(), BUSY);
+        assert!(admit(&other).is_ok());
+        update(&first, |chat| {
+            chat.state.worker_receipts.push(WorkerReceipt {
+                identity: "active".into(),
+                lane: "active".into(),
+                delivered: false,
+            });
+            Ok(())
+        })
+        .unwrap();
+        claims.pop();
+        assert_eq!(admit(&first).unwrap_err(), BUSY);
+        update(&first, |chat| {
+            chat.state.worker_receipts[0].delivered = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(admit(&first).is_ok());
+    }
 
     #[test]
     fn duplicate_proposals_do_not_block_other_tasks_or_conversations() {
