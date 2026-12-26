@@ -606,6 +606,15 @@ async fn serve_connection(daemon: Daemon, stream: Stream) -> Result<()> {
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|r| r)
+                } else if pons_api::chat::threads::workspace(&envelope.repo) {
+                    // Only the local enforced approval waiter. No project
+                    // lookup, remote route or general chat event broadcast.
+                    tokio::task::spawn_blocking(move || {
+                        pons_api::chat::threads::worker_approval(&envelope.repo, envelope.request)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r)
                 } else if envelope.request.is_mcp_connection() {
                     mcp_connection(envelope).await
                 } else if envelope.request.is_connector() {

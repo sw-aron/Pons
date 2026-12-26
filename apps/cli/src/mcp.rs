@@ -6397,8 +6397,8 @@ impl ServerHandler for PonsMcp {
             if matches!(&self.enforcement, Some(Ok(_))) {
                 tools.push(serde_json::from_value(serde_json::json!({
                     "name":"pons_chat_threads",
-                    "description":"Check current conversation status and linked Git marker availability on this host. Pass the previous cursor to check for changes within this turn. No file contents, history or project actions.",
-                    "inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["snapshot"]},"cursor":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["op"],"additionalProperties":false}
+                    "description":"Snapshot this conversation or request one owner-approved coding worker in the linked project. Delegate takes a task and an exclusive scope of relative file paths. No history transfer.",
+                    "inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["snapshot","delegate"]},"task":{"type":"string","maxLength":1200},"scope":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}},"cursor":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["op"],"additionalProperties":false}
                 })).map_err(|_| McpError::internal_error("invalid snapshot schema",None))?);
             }
         } else {
@@ -6432,8 +6432,22 @@ impl ServerHandler for PonsMcp {
                         if request.name.as_ref() == "pons_chat_threads"
                             && !context.ct.is_cancelled() =>
                     {
-                        snapshot_cursor(request.arguments.as_ref())
-                            .and_then(|cursor| policy.own_snapshot_since(cursor))
+                        if request
+                            .arguments
+                            .as_ref()
+                            .and_then(|m| m.get("op"))
+                            .and_then(|op| op.as_str())
+                            == Some("delegate")
+                        {
+                            policy
+                                .delegate(serde_json::Value::Object(
+                                    request.arguments.clone().unwrap_or_default(),
+                                ))
+                                .await
+                        } else {
+                            snapshot_cursor(request.arguments.as_ref())
+                                .and_then(|cursor| policy.own_snapshot_since(cursor))
+                        }
                     }
                     _ => Err("project tools are unavailable in standalone conversations".into()),
                 };

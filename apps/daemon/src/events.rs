@@ -138,6 +138,7 @@ pub async fn watch_agent_notifications(interval: std::time::Duration, daemon: cr
         (watcher, chats, previous) = tokio::task::spawn_blocking(move || {
             let started = if poll { now_ms() } else { previous };
             if poll {
+                pons_api::chat::threads::poll_returns();
                 let listening = has_subscribers();
                 let pushing = crate::push::has_devices();
                 let repos = crate::chat_events::Batcher::wanted_repos();

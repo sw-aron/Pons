@@ -952,8 +952,15 @@ pub(crate) fn spawn_reserved(
         // Also cover the interval before the worker slot is published.
         command.env("PONS_CONVERSATION_WORKER", "1");
     }
-    let child = process::spawn_detached(&mut command)
-        .map_err(|e| format!("could not start {}: {e}", spec.agent))?;
+    let child = process::spawn_detached(&mut command).map_err(|e| {
+        if let Some(id) = reserved_id
+            .as_deref()
+            .filter(|id| id.starts_with("thread-v1-"))
+        {
+            crate::chat::threads::abandon_worker(id);
+        }
+        format!("could not start {}: {e}", spec.agent)
+    })?;
 
     let started_at = now();
     let run = AgentRun {
@@ -1022,6 +1029,7 @@ fn archive_previous(dir: &Path, repo: &str, lane: &str) -> Result<(), String> {
             "an agent is still running in lane {lane:?}; wait for it or stop it with `pons agent stop {lane}`"
         ));
     }
+    crate::chat::threads::deliver_worker(&old)?;
     let history = history_dir();
     std::fs::create_dir_all(&history)
         .map_err(|e| format!("creating {}: {e}", history.display()))?;
@@ -1073,6 +1081,36 @@ pub(crate) fn observed_run(
     // A fast replacement can reuse the exit file during a status poll.
     // Keep reads nonblocking and discard observations across that boundary.
     same_launch(&refreshed, &read_state(&path)?).then_some(refreshed)
+}
+
+pub(crate) fn return_finished(run: &AgentRun) -> Result<(), String> {
+    let slot = slot_file(&agents_dir(), &key(&run.repo, &run.lane))?;
+    slot.try_lock().map_err(|_| "worker busy")?;
+    let current =
+        observed_run(&run.repo, &run.lane, |r| same_launch(run, r)).ok_or("worker changed")?;
+    crate::chat::threads::deliver_worker(&current)
+}
+
+// Only the provider's final answer. Never copy stderr, tool calls or raw logs.
+pub(crate) fn worker_answer(run: &AgentRun) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = agents_dir().join(format!("{}.log", key(&run.repo, &run.lane)));
+    if path != Path::new(&run.log) || !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let offset = file.metadata().ok()?.len().saturating_sub(512 * 1024);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(512 * 1024).read_to_end(&mut bytes).ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let raw = if offset == 0 {
+        &raw
+    } else {
+        raw.split_once('\n')?.1
+    };
+    let answer = parse_usage(raw).answer?;
+    Some(run_injection(run).ok()?.redact(answer.trim()))
 }
 
 fn with_live_state(run: AgentRun) -> AgentRun {

@@ -318,8 +318,12 @@ pub(crate) fn queue_owner(root: &Path) -> Result<Option<String>, String> {
 }
 
 impl Enforcement {
-    /// The independent chat has no repo authority. Its entire MCP surface is
-    /// a read of its own currently bound state, with no caller-selected scope.
+    /// The model supplies work, never the conversation or repository identity.
+    pub async fn delegate(&self, input: Value) -> Result<Value, String> {
+        super::threads::delegate(&self.root, &self.session, input).await
+    }
+
+    /// A read of the currently bound state with no caller-selected scope.
     pub fn own_snapshot(&self) -> Result<Value, String> {
         self.own_snapshot_since(None)
     }

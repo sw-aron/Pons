@@ -2249,8 +2249,9 @@ workspace needs no Git checkout. Connecting a repository preserves the
 workspace and conveys no grants. List discovers existing General and
 registered project histories in place. Legacy runners, decisions, watches
 and sessions keep their existing roots. Agent runs and repository tokens cannot browse the catalog.
-An independent chat with a bound MCP server sees just
-`pons_chat_threads` with `op=snapshot`. It accepts no thread selector.
+An independent chat with a bound MCP server sees only
+`pons_chat_threads` with `op=snapshot` or `op=delegate`. Neither
+accepts a thread selector.
 The current session and running turn must still match. The projection
 includes queue size, pending counts, phase, hold and connection status.
 Both owner and active chat snapshots distinguish a saved connection
@@ -2402,7 +2403,7 @@ Opening another thread leaves the runner alone. Drafts and scroll positions
 are scoped to the conversation. The phone includes the selected client in
 that scope. Explicit requests to start another conversation in the desktop
 and phone composers copy only the requested brief. Legacy entries keep their original
-controls. A linked repository is metadata until worker dispatch is enabled.
+controls. Linking a repository conveys no permission to launch workers.
 
 The phone owner Inbox reads secret request metadata for each authorized
 project, including lane requests. Earlier host chat cards use the existing
@@ -2458,8 +2459,27 @@ Each independent conversation retains up to 16 receipts. A new launch
 can displace only a confirmed finished run on another lane. Its status
 and exit code are available in the owning snapshot. These launches skip
 legacy project completion notifications. Protected MCP operations remain
-unavailable to these workers. This path does not authorize model-initiated
-launches, queued steps or automatic follow-ups.
+unavailable to these workers.
+
+A live independent chat can propose a worker through `op=delegate`. Only
+the task and one to eight relative file paths come from the caller.
+The enforced session supplies the turn, conversation and linked project.
+Pons generates a deterministic lane for that proposal within the turn
+and uses the project's worker settings. The owner sees the task, checkout
+and scope on a one-use approval. An allowed card is claimed under the
+conversation lock. Cancellation, a changed turn, an expired grant or a
+hold generation change vetoes dispatch. The owner does not have to
+run a command. Up to four returns can be outstanding before the model
+must wait. Queued steps and automatic retries are unavailable.
+
+The daemon checks a private directory of pending returns even without
+subscribers. With the worker slot locked it verifies the launch receipt
+and registration, reads at most the last 512 KiB of the log and posts
+the exit status and up to 4,000 characters of the redacted final answer
+as a notice in that conversation. The notice and delivery flag commit
+together. A restart or a repeated scan cannot post a second copy.
+No extra provider turn runs. Completion alone does not establish
+verification, landing or deployment.
 
 The owner can use `stop_worker` with the originating conversation
 ID and a worker ID from its snapshot. Under the lane lock, Pons checks the

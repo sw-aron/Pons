@@ -6,6 +6,7 @@ pub(crate) struct Launch {
     root: PathBuf,
     project: PathBuf,
     project_id: String,
+    binding: Option<Binding>,
     generations: (Option<String>, Option<String>),
 }
 
@@ -78,6 +79,7 @@ impl Launch {
             root,
             project,
             project_id,
+            binding: None,
             generations,
         })
     }
@@ -89,6 +91,9 @@ impl Launch {
             .and_then(|n| n.to_str())
             .ok_or("invalid conversation")?;
         let current = Self::capture(repo, id)?;
+        if let Some(binding) = &self.binding {
+            binding.check(&checked_state(&self.root)?)?;
+        }
         if repo != self.project
             || current.project_id != self.project_id
             || current.generations != self.generations
@@ -115,29 +120,36 @@ impl Launch {
         update(&self.root, |chat| {
             self.check(&repo)?;
             let receipts = &mut chat.state.worker_receipts;
+            if self.binding.is_some() && receipts.iter().filter(|r| !r.delivered).count() >= 4 {
+                return Err("wait for a worker to finish".into());
+            }
             receipts.retain(|r| r.lane != *lane);
             if receipts.len() >= 16 {
                 // Never evict a live or not-yet-published launch.
                 let old = receipts
                     .iter()
-                    .rposition(|r| {
-                        agents::observed_run(&root_string(&repo), &r.lane, |run| {
-                            worker_identity(&self.root, run).as_ref() == Some(&r.identity)
-                        })
-                        .is_some_and(|run| !run.running)
-                    })
+                    .rposition(|r| r.delivered)
                     .ok_or("conversation worker limit reached")?;
                 receipts.remove(old);
             }
             receipts.insert(
                 0,
                 WorkerReceipt {
+                    delivered: false,
                     lane: lane.clone(),
                     identity,
                 },
             );
             Ok(())
         })?;
+        returns::observe(
+            &id,
+            self.root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or("invalid owner")?,
+            lane,
+        )?;
         Ok(Some(id))
     }
 }
@@ -156,9 +168,217 @@ pub(super) fn receipt(root: &Path, run: &agents::AgentRun) -> Option<String> {
         .then(|| identity(root, &run.repo, &run.lane, change, &run.id))
 }
 
+struct Binding {
+    session: String,
+    turn: u64,
+    deadline: i64,
+    cancelled: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Binding {
+    fn check(&self, state: &ChatState) -> Result<(), String> {
+        if *self.cancelled.borrow()
+            || self.cancelled.has_changed().is_err()
+            || now_ms() >= self.deadline
+            || active_turn(state, &self.session)? != self.turn
+        {
+            return Err("delegation expired or cancelled".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Proposal {
+    op: String,
+    task: String,
+    scope: Vec<String>,
+}
+
+impl Proposal {
+    fn parse(input: Value) -> Result<Self, String> {
+        let mut proposal: Self =
+            serde_json::from_value(input).map_err(|_| "expected delegate, task and scope")?;
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 180
+                && s.split('/').all(|part| {
+                    !part.is_empty()
+                        && !part.starts_with('.')
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                })
+        };
+        if proposal.op != "delegate"
+            || proposal.task.trim().is_empty()
+            || proposal.task.len() > 1200
+            || proposal.task.chars().any(char::is_control)
+            || !(1..=8).contains(&proposal.scope.len())
+            || !proposal.scope.iter().all(|s| valid(s))
+        {
+            return Err("provide a short task and one to eight relative file paths outside hidden directories".into());
+        }
+        proposal.scope.sort();
+        proposal.scope.dedup();
+        Ok(proposal)
+    }
+}
+
+pub(in crate::chat) async fn delegate(
+    root: &Path,
+    session: &str,
+    input: Value,
+) -> Result<Value, String> {
+    let proposal = Proposal::parse(input)?;
+    if !workspace(root) {
+        return Err("expected independent conversation".into());
+    }
+    let (_, cancelled) = tool_policy::current_waiter().ok_or("missing enforced caller")?;
+    let state = checked_state(root)?;
+    let turn = active_turn(&state, session)?;
+    let id = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid conversation")?;
+    let records: Vec<Record> = serde_json::from_slice(
+        &fs::read(registry::pons_home().join("threads/catalog.json"))
+            .map_err(|_| "catalog unavailable")?,
+    )
+    .map_err(|_| "invalid catalog")?;
+    let repo = records
+        .into_iter()
+        .find(|r| r.thread.thread_id == id)
+        .and_then(|r| r.thread.repo)
+        .ok_or("connect a repository first")?;
+    let project = Path::new(&repo);
+    let mut launch = Launch::capture(project, id)?;
+    let Proposal { scope, task, .. } = proposal;
+    let key = fingerprint(&json!([id, session, turn, repo, scope, task]).to_string());
+    let lane = format!("work-{}", &key[..20]);
+    if let Some(receipt) = state.worker_receipts.iter().find(|r| r.lane == lane) {
+        if agents::observed_run(&repo, &lane, |run| {
+            run.repo == repo
+                && run.lane == lane
+                && worker_identity(root, run).as_ref() == Some(&receipt.identity)
+        })
+        .is_none()
+        {
+            return Err(
+                "previous launch outcome is uncertain. Check the conversation before retrying."
+                    .into(),
+            );
+        }
+        return Ok(json!({"status":"already_dispatched"}));
+    }
+    if state
+        .worker_receipts
+        .iter()
+        .filter(|r| !r.delivered)
+        .count()
+        >= 4
+    {
+        return Err("wait for a worker to finish".into());
+    }
+    let input = json!({"task":task,"scope":scope,"repo":repo,"lane":lane,"exclusive":true});
+    let approval = approvals::ask(
+        &approvals::RunContext::Chat {
+            root: root.to_owned(),
+        },
+        approvals::ApprovalRequest {
+            category: "tool".into(),
+            tool: "pons_delegate".into(),
+            summary: format!(
+                "start one worker in {repo} using project settings. The worker may edit {}. Requested task — {task}",
+                scope.join(", ")
+            ),
+            input: input.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    launch.binding = Some(Binding {
+        turn,
+        session: session.into(),
+        deadline: approval.expires_at,
+        cancelled,
+    });
+    launch.check(project)?;
+    update(root, |chat| {
+        let current = chat
+            .state
+            .approvals
+            .iter_mut()
+            .find(|a| a.id == approval.id)
+            .ok_or("delegation no longer pending")?;
+        if current != &approval
+            || current.status != approvals::ApprovalStatus::Allowed
+            || current.turn != Some(turn)
+            || current.input != input
+            || current.tool != "pons_delegate"
+            || current.waiter_pid != std::process::id()
+            || current.used_at.is_some()
+        {
+            return Err("delegation was denied or changed".into());
+        }
+        current.used_at = Some(now_ms());
+        Ok(())
+    })?;
+    let options = agents::AgentStartOptions {
+        task,
+        lane,
+        scope,
+        exclusive: true,
+        role: Some("worker".into()),
+        ..Default::default()
+    };
+    agents::start_bound(project, &options, Some(&launch))
+        .await
+        .map_err(|_| "worker launch not confirmed. Check the conversation before retrying.")?;
+    Ok(json!({"status":"started"}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposals_cannot_select_authority_or_broaden_scope() {
+        let request = json!({"op":"delegate","task":"Add a test","scope":["src/a.rs","src/a.rs"]});
+        assert_eq!(
+            Proposal::parse(request.clone()).unwrap().scope,
+            vec!["src/a.rs"]
+        );
+        for field in [
+            "thread_id",
+            "lane",
+            "agent",
+            "repo",
+            "role",
+            "without_sandbox",
+            "actor",
+            "cursor",
+        ] {
+            let mut input = request.clone();
+            input[field] = json!("override");
+            assert!(Proposal::parse(input).is_err());
+        }
+        for path in [
+            "/abs",
+            "../outside",
+            ".git/config",
+            "src/**",
+            "src//test",
+            "src/.env",
+            "src/../test",
+            "",
+        ] {
+            let mut input = request.clone();
+            input["scope"] = json!([path]);
+            assert!(Proposal::parse(input).is_err());
+        }
+    }
 
     #[test]
     fn same_checkout_receipts_are_private_to_the_assigning_conversation() {

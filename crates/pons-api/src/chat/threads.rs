@@ -2,11 +2,15 @@
 //! Repository association is metadata, never the storage key or a permission.
 use super::*;
 mod dispatch;
+pub(super) use dispatch::delegate;
 mod inbox;
+mod returns;
 pub use super::preflight::Candidate;
 pub use dispatch::start_worker;
 pub(crate) use dispatch::{Launch, independent};
 use pons_core::registry;
+pub use returns::poll_returns;
+pub(crate) use returns::{abandon as abandon_worker, deliver as deliver_worker};
 use sha2::{Digest, Sha256};
 use std::fs;
 
@@ -407,7 +411,30 @@ pub fn workspace(root: &Path) -> bool {
     root.parent() == Some(registry::pons_home().join("threads").as_path())
 }
 
-pub(crate) const PROMPT: &str = "Answer the person directly. Lead with the answer and match the requested detail. This is an independent conversation. If available, use pons_chat_threads with op snapshot to check conversation status or whether a linked checkout is present on this host. git_marker_present only confirms a registered path with a Git marker. It does not verify repository identity, permissions, changes or CI. It cannot inspect file contents, other chats or unrelated workers. You have no project actions in this session. Never claim to have inspected a repository or performed an action without evidence.";
+pub(crate) const PROMPT: &str = "Answer the person directly. Lead with the answer and match the requested detail. This is an independent conversation. If available, use pons_chat_threads with op snapshot to check conversation status or whether a linked checkout is present on this host. git_marker_present only confirms a registered path with a Git marker. It does not verify repository identity, permissions, changes or CI. It cannot inspect file contents, other chats or unrelated workers. For an explicit request for independent coding work on the linked project, use op delegate with a self-contained task and a narrow list of relative file paths. Each worker requires owner approval. Do not include conversation history or secrets. Delegate unrelated tasks separately. A launch is not completion. The owner receives the worker result here. Never claim to have inspected a repository or performed an action without evidence.";
+
+pub fn worker_approval(root: &Path, request: crate::Request) -> Result<Value, String> {
+    use crate::Request;
+    if !workspace(root) || !root.is_dir() || checked_state(root)?.running.is_none() {
+        return Err("no active conversation".into());
+    }
+    match &request {
+        Request::ChatApprovalRequest { request }
+            if request.tool == "pons_delegate"
+                && request.requester == "chat"
+                && request.lane.is_none() => {}
+        Request::ChatToolPolicy { tool, .. } if tool == "pons_delegate" => {}
+        Request::ChatApprovals { all } => {
+            let mut cards = approvals::list(root, *all);
+            cards.retain(|card| card.tool == "pons_delegate");
+            return Ok(json!(cards));
+        }
+        Request::ChatApprovalCancel { id, .. }
+            if approvals::get(root, *id).is_some_and(|a| a.tool == "pons_delegate") => {}
+        _ => return Err("unsupported conversation operation".into()),
+    }
+    crate::execute_chat(root, request, &|_| Err("unexpected chat start".into()))
+}
 
 pub fn recover() -> Result<Vec<PathBuf>, String> {
     let base = registry::pons_home().join("threads");
@@ -826,8 +853,15 @@ pub fn dispatch(
 /// The enclosing chat file owns the receipt across provider session changes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct WorkerReceipt {
+    #[serde(default = "legacy_receipt")]
+    delivered: bool,
     lane: String,
     identity: String,
+}
+
+// Older launches had no outbox and must not occupy pending slots forever.
+fn legacy_receipt() -> bool {
+    true
 }
 
 fn worker_identity(root: &Path, run: &agents::AgentRun) -> Option<String> {
@@ -911,6 +945,7 @@ fn remember_worker(state: &mut ChatState, run: &agents::AgentRun, identity: Stri
     receipts.insert(
         0,
         WorkerReceipt {
+            delivered: true,
             lane: run.lane.clone(),
             identity,
         },
