@@ -1276,6 +1276,7 @@ mod tests {
         assert!(send(&ws, "@machine:nOther:/p", "hi", None).is_err());
 
         let w = watch(&ws, &["wr".into()], "land green lanes", Some("human:me")).unwrap();
+        assert!(!crate::chat::status(&ws).history_only);
         assert_eq!(w.repos[0].path, path);
         assert!(is_watched("wr") && is_watched(&path));
         assert_eq!(crate::chat::status(&ws).watches.len(), 1);

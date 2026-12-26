@@ -671,6 +671,9 @@ pub struct ChatStatus {
     /// then its workspace (`~/.pons/general`).
     #[serde(default)]
     pub general: bool,
+    /// Settled legacy history. This presentation hint never grants access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_only: bool,
     /// The general chat's watches (L112): the projects whose events it
     /// gets, with the owner's instructions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1047,7 +1050,8 @@ fn status_of(state: &ChatState) -> ChatStatus {
         || !approvals.is_empty()
         || !background_tasks.is_empty()
         || !foreground_tasks.is_empty();
-    ChatStatus {
+    let mut status = ChatStatus {
+        history_only: false,
         progress,
         backend: state.backend,
         repo: state.repo.clone(),
@@ -1094,7 +1098,29 @@ fn status_of(state: &ChatState) -> ChatStatus {
             Some(p) => p.sandboxed,
             None => state.running.as_ref().is_some_and(|t| t.sandboxed),
         },
-    }
+    };
+    // Keep controls at their original owner until both local and relayed
+    // work settle. A late event can make the same history active again.
+    status.history_only = status.general
+        && !status.running
+        && status.queued == 0
+        && !status.ending
+        && state.awaiting.is_empty()
+        && status.watches.is_empty()
+        && status.approvals.is_empty()
+        && status.decisions.is_empty()
+        && status.shells.is_empty()
+        && status.background_tasks.is_empty()
+        && status.foreground_tasks.is_empty()
+        && !status
+            .secret_requests
+            .iter()
+            .any(|r| r.status == secrets::RequestStatus::Open)
+        && !status
+            .connector_requests
+            .iter()
+            .any(|r| r.status == connector_requests::RequestStatus::Open);
+    status
 }
 
 /// The default approval mode from the global agent settings (#144); Auto

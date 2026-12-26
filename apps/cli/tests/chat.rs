@@ -2112,6 +2112,12 @@ fn bang_commands_run_for_people_only() {
 #[test]
 fn the_general_chat_runs_outside_every_repo() {
     let env = Env::new();
+    let history = env.json(&["chat", "--general", "status"]);
+    assert_eq!(history["history_only"], true);
+    env.json(&["chat", "--general", "log"]);
+    env.json(&["general", "watches"]);
+    env.json(&["general", "status"]);
+    assert!(!env.home.join("general").exists());
     let opened = env.json(&["chat", "--general", "open"]);
     assert_eq!(opened["created"], true);
     let status = &opened["status"];

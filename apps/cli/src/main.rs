@@ -498,9 +498,8 @@ enum Command {
     /// `--general` talks to the general chat instead: one not tied to a
     /// repo (its workspace is ~/.pons/general).
     Chat(ChatArgs),
-    /// The general chat as the top-level orchestrator (L112): every repo
-    /// chat's state, its watches (the projects whose events it gets, with
-    /// your instructions), and messaging a repo's chat as it.
+    /// Compatibility controls for existing cross-project watches and messages.
+    /// Use `pons chat threads` for independent conversations.
     #[command(subcommand)]
     General(GeneralCommand),
     /// Lane previews: run a lane's dev server on its own port to try a
@@ -1709,10 +1708,8 @@ enum GeneralCommand {
 
 #[derive(clap::Args)]
 struct ChatArgs {
-    /// The general chat (L112), not this repo's: a main chat for things
-    /// that aren't tied to one project, working in ~/.pons/general and
-    /// reaching any registered repo through Pons. Same commands; it has no
-    /// queued exit and no lanes of its own. MCP: `repo: "@general"`.
+    /// Access earlier conversations and their outstanding work (MCP: @general).
+    /// Use `pons chat threads` to start a new independent conversation.
     #[arg(long, global = true)]
     general: bool,
     #[command(subcommand)]
@@ -3614,10 +3611,22 @@ async fn run(cli: Cli) -> Result<()> {
                     *path = cwd.join(&*path);
                 }
             }
-            let dir = if general {
-                pons_api::chat::general::ensure().map_err(|e| anyhow!(e))?
-            } else {
+            let dir = if !general || matches!(command, ChatCommand::Threads(_)) {
                 cwd.clone()
+            } else if matches!(
+                command,
+                ChatCommand::Log { .. }
+                    | ChatCommand::Status
+                    | ChatCommand::Sessions
+                    | ChatCommand::Show { .. }
+                    | ChatCommand::Approvals { .. }
+                    | ChatCommand::Decisions { .. }
+                    | ChatCommand::Briefing
+                    | ChatCommand::Attachment { .. }
+            ) {
+                PathBuf::from(pons_api::chat::general::GENERAL_ID)
+            } else {
+                pons_api::chat::general::ensure().map_err(|e| anyhow!(e))?
             };
             chat_command(&dir, &out, command).await
         }
@@ -8890,7 +8899,12 @@ fn refuse_elsewhere<'a>(repos: impl IntoIterator<Item = &'a str>) -> Result<()> 
 
 async fn general_command(out: &Output, command: GeneralCommand) -> Result<()> {
     use pons_api::chat::general::{GeneralSent, Overview, Watch};
-    let dir = pons_api::chat::general::ensure().map_err(|e| anyhow!(e))?;
+    let dir = match command {
+        GeneralCommand::Status | GeneralCommand::Watches => {
+            PathBuf::from(pons_api::chat::general::GENERAL_ID)
+        }
+        _ => pons_api::chat::general::ensure().map_err(|e| anyhow!(e))?,
+    };
     let watch_lines = |watches: &[Watch]| {
         if watches.is_empty() {
             return "No watches: the general chat gets nothing from the projects.".to_owned();

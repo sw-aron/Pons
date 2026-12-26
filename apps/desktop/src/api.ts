@@ -1479,6 +1479,8 @@ export interface ConnectorRequest {
 }
 
 export interface ChatStatus {
+  /** Settled earlier history, without outstanding owner controls. */
+  history_only?: boolean;
   /** Replaceable in-progress prose, never part of history. */
   prose_preview?: { turn: number; text: string };
   progress?: Progress[];

@@ -8273,3 +8273,13 @@ local status policy, checks the exact registered checkout and both hold
 generations, then revalidates the binding and active turn after the read.
 The result reports the effective worker mode and the local Git HEAD if
 observable. It grants no writes, starts no worker and does not query CI.
+
+### Earlier conversations (#312)
+
+Desktop and phone load legacy General history through chat_log. The daemon
+returns history_only for a settled legacy session. A running or queued turn,
+session handoff, watch, relay awaiting a reply, task, shell, decision, approval,
+secret request or connector request keeps its original controls. This flag
+only affects presentation. It conveys no authority, stops no work and moves
+no credentials. Explicit compatibility operations remain available to old
+clients. New Chat creates a separate conversation without importing history.

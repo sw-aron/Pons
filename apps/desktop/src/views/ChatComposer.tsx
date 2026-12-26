@@ -578,7 +578,7 @@ export function size(n: number) {
 }
 
 // An unsent draft survives switching tabs (per-viewer convenience only).
-function readDraft(key: string): string {
+export function readDraft(key: string): string {
   try { return sessionStorage.getItem(`pons.chat.draft:${key}`) ?? ""; } catch { return ""; }
 }
 function writeDraft(key: string, text: string) {

@@ -20,8 +20,8 @@ import { MachineChip, useRepoEvents, useRepoMachine } from "../machines";
 import { confirmDialog, usePoll } from "../ui";
 import type { GeneralWatch } from "../api";
 import { TopBar } from "./LaneView";
-import { rememberGeneralChat, useGeneralSetup, useSetupHold } from "../generalSetup";
-import { GeneralSetup, SetupNotice } from "./GeneralSetup";
+import { rememberGeneralChat } from "../generalSetup";
+import { readDraft } from "./ChatComposer";
 import { ChatPanel, COST_NOTE, type ChatSource } from "./ChatPanel";
 import { ProjectConnections } from "./McpConnections";
 
@@ -47,8 +47,6 @@ function GeneralPage({ repo, general, go }: { repo: string; general: General<Mac
   // This computer's own, from before General lived elsewhere or while that was away.
   const own = usePoll(() => (here ? Promise.resolve(null) : api.chatStatus(GENERAL_CHAT)), [], 0).data;
   const [error, setError] = useState<string | null>(null);
-  const { view } = useGeneralSetup();
-  const hold = useSetupHold();
   const stop = async (w: GeneralWatch) => {
     if (!(await confirmDialog(
       `Stop watching ${w.repos.map((r) => r.name).join(", ")}? The general chat stops getting their events.`,
@@ -66,19 +64,17 @@ function GeneralPage({ repo, general, go }: { repo: string; general: General<Mac
       {one ? (
         machine && own && (own.turns > 0 || own.queued > 0) && (
           <button type="button" className="link-btn faint small-text" title={`The chat this computer had of its own. General is on ${machine.name}.`}
-            onClick={() => go({ kind: "general", chat: GENERAL_CHAT })}>This computer's General</button>
+            onClick={() => go({ kind: "general", chat: GENERAL_CHAT })}>Local history</button>
         )
       ) : (
         <>
           {here && <span className="chip">This computer's</span>}
-          <button type="button" className="link-btn small-text" onClick={() => go({ kind: "general" })}>Back to General</button>
+          <button type="button" className="link-btn small-text" onClick={() => go({ kind: "general" })}>Back to history</button>
         </>
       )}
     </>
   );
   const line = one ? <ForNowLine general={general} /> : null;
-  // This computer needs nothing to show a chat that runs on another.
-  if (here && view === "setup") return <GeneralSetup bar={bar} line={line} />;
   return (
     <>
       <TopBar title="Earlier conversations" tip={status.data?.repo ?? "A chat not tied to a project"}>
@@ -93,16 +89,13 @@ function GeneralPage({ repo, general, go }: { repo: string; general: General<Mac
       </TopBar>
       {line}
       <div className="content general-content">
-        {here && view === "notice" && <SetupNotice />}
         <div className="general-chat">
-          {!(here && hold) && (
             <ChatTab repo={repo} go={go} cwd={status.data?.repo ?? null}
               whileAway={one && machine && (
                 <button type="button" className="btn small general-for-now" onClick={() => stayOnThis(machine.id)}>
                   Use this computer's General for now
                 </button>
               )} />
-          )}
         </div>
       </div>
     </>
@@ -135,7 +128,7 @@ export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: s
   };
   const source = useMemo<ChatSource>(() => ({
     log: (opts) => api.chatLog(repo, opts).then(remember),
-    open: (opts) => api.chatOpen(repo, opts).then(remember),
+    open: (opts) => (general ? api.chatLog(repo, opts) : api.chatOpen(repo, opts)).then(remember),
     send: (text, extras) => api.chatSend(repo, text, extras).then(remember),
     stop: (clearQueue) => api.chatStop(repo, clearQueue),
     canClearQueue: true,
@@ -159,7 +152,7 @@ export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: s
       decline: (id) => api.chatSecretDecline(repo, id),
       remove: (id) => api.chatSecretDelete(repo, id),
     },
-  }), [repo, cwd]);
+  }), [repo, cwd, general]);
 
   return (
     <ChatPanel
@@ -170,9 +163,17 @@ export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: s
       draftKey={repo}
       noun="the chat"
       kind="main"
+      readOnly={(s) => general && s.history_only ? "This is saved history. Use New Chat to start with a clean context." : null}
       historyHint="`pons chat log` has the rest."
       whileAway={whileAway}
       header={({ status, setError, clear }) => {
+        if (general && status?.history_only) {
+          const draft = readDraft(repo);
+          return draft ? <details className="chat-column small-text">
+            <summary>Unsent draft</summary>
+            <pre style={{ whiteSpace: "pre-wrap", maxHeight: "25vh", overflow: "auto" }}>{draft}</pre>
+          </details> : null;
+        }
         const reset = async () => {
           if (!(await confirmDialog(
             "Start a new chat session? The chat forgets this conversation (the transcript is archived, not deleted). Queued messages go to the new session.",
@@ -185,20 +186,15 @@ export function ChatTab({ repo, go, cwd = repoPath(repo), whileAway }: { repo: s
             setGeneration((g) => g + 1);
           } catch (err) { setError(errorText(err)); }
         };
-        return <ChatHeader status={status} label={general ? "General chat" : "Main chat"}
+        return <ChatHeader status={status} label={general ? "Earlier work" : "Main chat"}
           onReset={() => void reset()}
           connections={<ProjectConnections repo={repo} general={general}
             open={() => go({ kind: "assets", section: "mcp-connections", at: Date.now() })} />} />;
       }}
       empty={general ? (
         <div className="chat-empty">
-          <h3>Ask the general chat</h3>
-          <p className="muted">
-            For things that aren't tied to one project: general questions, looking across your projects, or starting
-            lanes and agents in a named repo. It works in its own folder, ~/.pons/general, and never edits a
-            project's main checkout.
-          </p>
-          <p className="muted">The session is open; the agent starts when you send your first message.</p>
+          <h3>Earlier conversations</h3>
+          <p className="muted">No messages in this session. Start a new conversation with New Chat.</p>
         </div>
       ) : (
         <div className="chat-empty">

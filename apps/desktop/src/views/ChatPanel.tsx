@@ -317,7 +317,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
   } : null;
 
   const followUps = useMemo(() => loaded && !away && !connError ? suggestions(entries, status) : null, [loaded, away, connError, entries, status]);
-  const locked = status && readOnly ? readOnly(status) : null;
+  const locked = !status && isGeneral(repo) ? "Loading history…" : status && readOnly ? readOnly(status) : null;
   return (
     <ActivityLayout key={draftKey} chat={draftKey} workerThread={kind === "thread" ? props.workerThread : undefined}
       project={kind === "main" && !isGeneral(repo) && !isRemote(repo) ? repo : undefined} entries={entries} unsent={unsentHere}>
@@ -328,7 +328,7 @@ export function ChatPanel<S extends ChatStatus>(props: ChatPanelProps<S>) {
           takeBack={locked || away ? undefined : takeBack} onStop={() => void stop(false)} />
         <div className="chat-bottom">
           <div className="chat-column">
-            {isGeneral(repo) && <WaitingList go={go} chat={repo} />}
+            {isGeneral(repo) && status && !status.history_only && <WaitingList go={go} chat={repo} />}
             {kind === "main" && (
               <ChatDecisions focus={focusedDecision} key={`decisions:${repo}`} repo={repo} decisions={status?.decisions ?? []}
                 onDone={(done, next) => {

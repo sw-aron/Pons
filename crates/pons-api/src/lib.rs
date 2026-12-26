@@ -1131,6 +1131,9 @@ pub fn general_chat_root(repo: &Path, request: &Request) -> Result<Option<PathBu
         Request::ChatStatus
             | Request::ChatLog { .. }
             | Request::ChatSessions
+            | Request::ChatShow { .. }
+            | Request::ChatAttachment { .. }
+            | Request::ChatBriefing
             | Request::ChatApprovals { .. }
             | Request::ChatDecisions { .. }
             | Request::ChatSecrets { .. }

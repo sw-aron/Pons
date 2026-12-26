@@ -44,14 +44,15 @@ export default function MainChat() {
     let opened = false;
     return async (since: number | undefined) => {
       if (since !== undefined) return client.chatLog(repo, { since });
-      if (opened) return client.chatLog(repo, { limit: 300 });
+      if (opened || general) return client.chatLog(repo, { limit: 300 });
       const log = await client.chatOpen(repo, { limit: 300 });
       opened = true;
       return log;
     };
-  }, [client, repo]);
+  }, [client, repo, general]);
   const chat = useFollowChat(`main:${repo}`, load, repo);
   const st = chat.status;
+  const history = general && st?.history_only === true;
   const options = usePoll(() => client.chatAgentOptions(repo), [repo], 60000);
   const [choice, setChoice] = useState<ChatChoice>({});
   const provider = choice.subscription ?? st?.backend ?? options.data?.settings?.orchestrator.subscription ?? "claude";
@@ -144,7 +145,7 @@ export default function MainChat() {
       />
       {st && (
         <View style={{ paddingHorizontal: space.md, backgroundColor: t.bg, maxHeight: "42%" }}>
-            <ChatModelPicker options={options.data} error={options.error} reload={options.reload} owner={owner} provider={provider}
+            {!history && <ChatModelPicker options={options.data} error={options.error} reload={options.reload} owner={owner} provider={provider}
               model={choice.model ?? st.model} effort={choice.effort ?? st.effort}
               onChange={(c) => setChoice((old) => ({ ...old, ...c }))}
               controls={<>
@@ -166,7 +167,7 @@ export default function MainChat() {
                   style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setDetails(!details)}>
                   <Text style={{ color: t.accText, fontWeight: "500", fontSize: 14 }}>{details ? "Less ▴" : "Details ▾"}</Text>
                 </Pressable>
-              </>} />
+              </>} />}
           <ScrollView keyboardShouldPersistTaps="handled" style={{ flexGrow: 0 }}>
             {details && owner && !general && client.threads && (
               <ProjectWorkers key={JSON.stringify([sessionKey(client), repo])} threads={client.threads} repo={repo} />
@@ -214,7 +215,7 @@ export default function MainChat() {
         status={st}
         error={chat.error ?? modeError}
         canAnswer={canAdmin(me, demo)}
-        cantSend={canWrite(me, demo) ? null : "Talking to the chat needs a write token (it starts agents and lands)."}
+        cantSend={general && !st ? "Loading history…" : history ? "Saved history. Use New Chat for a new conversation." : canWrite(me, demo) ? null : "Talking to the chat needs a write token (it starts agents and lands)."}
         canAttach
         chatKey={JSON.stringify([demo ? "demo" : host?.id, "main", repo])}
         onSend={async (text, attachments) => {
@@ -239,7 +240,7 @@ export default function MainChat() {
           await client.chatAnswer(repo, approval, allow, always);
           await chat.refresh();
         }}
-        {...(canAdmin(me, demo)
+        {...(!history && canAdmin(me, demo)
           ? {
               onRun: async (command: string) => {
                 await client.chatRun(repo, command);
@@ -292,7 +293,7 @@ export default function MainChat() {
         initialText={draft}
         autoFocus
         empty={general
-          ? "Ask a question or start work across your projects."
+          ? "No messages in this session. Use New Chat for new work."
           : "What would you like to work on in this project?"}
       />
     </>

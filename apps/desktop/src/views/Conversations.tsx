@@ -42,7 +42,8 @@ export function ConversationRows({ threads, route, query, go }: {
 }) {
   const matches = threads.filter((t) => matchesSearch(t.title, query));
   const row = (t: Conversation) => {
-    const active = route?.kind === "thread" && route.id === t.thread_id;
+    const active = (route?.kind === "thread" && route.id === t.thread_id)
+      || (route?.kind === "general" && route.chat === GENERAL_CHAT && t.legacy_route === GENERAL_CHAT);
     const unread = !active && !t.legacy_route && (t.last_seq ?? 0) > (readSeq.get(t.thread_id) ?? 0);
     const select = () => {
       if (t.legacy_route === GENERAL_CHAT) go({ kind: "general", chat: GENERAL_CHAT });
