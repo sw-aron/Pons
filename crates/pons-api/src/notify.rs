@@ -150,7 +150,8 @@ fn agent_states_of<'a>(
     runs: impl Iterator<Item = &'a crate::agents::AgentRun>,
 ) -> Vec<AgentState> {
     let mut seen = BTreeSet::new();
-    runs.filter(|run| run.repo == root)
+    // Independently owned launches never wake the legacy project chat.
+    runs.filter(|run| run.repo == root && !crate::chat::threads::independent(run))
         // A queue handoff can archive the run between the two reads.
         .filter(|run| seen.insert(run.id.clone()))
         .map(|a| AgentState {

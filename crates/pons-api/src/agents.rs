@@ -435,6 +435,14 @@ pub async fn agent_start_with(
     repo: &Path,
     options: &AgentStartOptions,
 ) -> Result<AgentRun, String> {
+    start_bound(repo, options, None).await
+}
+
+pub(crate) async fn start_bound(
+    repo: &Path,
+    options: &AgentStartOptions,
+    owner: Option<&crate::chat::threads::Launch>,
+) -> Result<AgentRun, String> {
     let receipt = crate::chat::tool_policy::worker_launch();
     let task = options.task.trim();
     let issue: Option<pons_core::issues::Issue> = match &options.issue {
@@ -475,6 +483,9 @@ pub async fn agent_start_with(
         // form of it (L114).
         _ => short_intent(task),
     };
+    if let Some(owner) = owner {
+        owner.check(repo)?;
+    }
     let view: pons_engine::LaneView = crate::decode(
         dispatch(
             repo,
@@ -495,7 +506,7 @@ pub async fn agent_start_with(
         None => task.to_owned(),
     };
     let needs = crate::fix::trunk_project(repo).await.secrets.needs;
-    let run = spawn(
+    let run = spawn_reserved(
         &view,
         &needs,
         SpawnSpec {
@@ -507,6 +518,11 @@ pub async fn agent_start_with(
             effort: options.effort.clone(),
             step: options.step(),
             without_sandbox: options.without_sandbox,
+        },
+        None,
+        || match owner {
+            Some(owner) => owner.reserve(&view),
+            None => Ok(None),
         },
     )?;
     let run = AgentRun {
@@ -929,6 +945,13 @@ pub(crate) fn spawn_reserved(
     guard_agent_billing(&mut command, agent_name);
     crate::agent_guard::check_command(&command, OsStr::new(&argv[0]))?;
     let reserved_id = reserve()?;
+    if reserved_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("thread-v1-"))
+    {
+        // Also cover the interval before the worker slot is published.
+        command.env("PONS_CONVERSATION_WORKER", "1");
+    }
     let child = process::spawn_detached(&mut command)
         .map_err(|e| format!("could not start {}: {e}", spec.agent))?;
 

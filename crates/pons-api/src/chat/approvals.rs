@@ -1687,6 +1687,17 @@ impl DispatchHold {
         // Use the launcher's project even when the worker names another
         // target. The caller's arguments cannot select the governing hold.
         match RunContext::current(cwd)? {
+            Some(RunContext::Agent { ref root, ref lane })
+                if std::env::var_os("PONS_CONVERSATION_WORKER").is_some()
+                    || crate::agents::observed_run(
+                        &super::root_string(root),
+                        lane,
+                        super::threads::independent,
+                    )
+                    .is_some() =>
+            {
+                Err("conversation workers cannot perform protected project operations".into())
+            }
             Some(ctx) => Self::capture(ctx.root()),
             None => Ok(Self(None)),
         }

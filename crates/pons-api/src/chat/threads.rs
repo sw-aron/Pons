@@ -1,8 +1,11 @@
 //! Owner conversation catalog. Paired devices also need per-project access.
 //! Repository association is metadata, never the storage key or a permission.
 use super::*;
+mod dispatch;
 mod inbox;
 pub use super::preflight::Candidate;
+pub use dispatch::start_worker;
+pub(crate) use dispatch::{Launch, independent};
 use pons_core::registry;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -828,6 +831,12 @@ pub(super) struct WorkerReceipt {
 }
 
 fn worker_identity(root: &Path, run: &agents::AgentRun) -> Option<String> {
+    if workspace(root) {
+        return dispatch::receipt(root, run);
+    }
+    if independent(run) {
+        return None;
+    }
     let change = run.change_id.as_deref()?;
     if change.is_empty()
         || run.repo != root_string(root)
@@ -1044,7 +1053,7 @@ fn stop_worker(
     let repo = thread
         .repo
         .as_deref()
-        .filter(|r| Path::new(r) == root && !workspace(root))
+        .filter(|r| Path::new(r) == root || workspace(root))
         .ok_or(UNAVAILABLE)?;
     let permitted = || authorized(repo) && registered(repo).as_deref() == Ok(repo);
     if !permitted() || worker_id.len() != 64 || !worker_id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1060,7 +1069,9 @@ fn stop_worker(
     };
     let owner = receipt().ok_or(UNAVAILABLE)?;
     let run = agents::observed_run(repo, &owner.lane, |run| {
-        run.lane == owner.lane && worker_identity(root, run).as_deref() == Some(worker_id)
+        run.repo == repo
+            && run.lane == owner.lane
+            && worker_identity(root, run).as_deref() == Some(worker_id)
     })
     .ok_or(UNAVAILABLE)?;
     let stopped = agents::stop_observed(&run, || {
@@ -1117,11 +1128,17 @@ fn snapshot(
         "idle"
     };
     let mut workers = Vec::new();
-    if let Some(repo) = project {
+    let owned = thread.repo.as_deref().filter(|repo| {
+        workspace(root)
+            && registered(repo).as_deref() == Ok(*repo)
+            && has_checkout_marker(Path::new(repo))
+    });
+    if let Some(repo) = project.or(owned) {
         // Do not enumerate unrelated lanes, even in the same repository.
         for receipt in state.worker_receipts.iter().take(16) {
             if let Some(run) = agents::observed_run(repo, &receipt.lane, |run| {
-                run.lane == receipt.lane
+                run.repo == repo
+                    && run.lane == receipt.lane
                     && worker_identity(root, run).as_ref() == Some(&receipt.identity)
             }) {
                 workers.push(
@@ -1142,10 +1159,13 @@ fn snapshot(
         "checks":"unknown","last_verified_result":null});
     if let Some(turn) = bound_turn {
         // Compare only the projection the active chat is allowed to see.
-        let visible = json!({"source":"chat_state","phase":phase,"held":held,
+        let mut visible = json!({"source":"chat_state","phase":phase,"held":held,
             "queued":state.queue.len(),"pending_approvals":approvals.len(),
             "pending_decisions":decisions.len(),"connected":thread.repo.is_some(),"checkout":checkout,
             "worker_status":"unknown"});
+        if !workers.is_empty() {
+            visible["worker_status"] = json!({"running":workers.iter().filter(|w|w["running"]==true).count(),"finished":workers.iter().filter(|w|w["running"]==false).count()});
+        }
         return Ok(bound_status(&thread.thread_id, turn, visible, cursor));
     }
     if let Some(summary) = landings {

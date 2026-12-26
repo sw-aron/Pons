@@ -2261,7 +2261,8 @@ resolves to itself is probed. A regular .git file or directory suffices
 for presence. No pointer contents are read. This never establishes
 repository identity, permissions or a clean tree. Changes invalidate the
 owner snapshot cursor. The active chat projection omits transcript,
-identifiers, paths, approval handles and worker data. Its optional cursor
+identifiers, paths, approval handles and worker details. For explicitly
+assigned workers it returns only running and finished counts. Its optional cursor
 compares that redacted view within one turn. Every call rechecks the
 session and state. A match returns only unchanged, cursor and observation
 time. A different turn or chat receives its own full redacted view.
@@ -2446,7 +2447,21 @@ mismatched observations leave checks unknown. Snapshot evidence names
 the source, commit, scope and observation time in Unix seconds. Expiry
 changes the cursor. A status read never triggers a network refresh.
 
-The owner can use `stop_worker` with the originating project conversation
+A local owner can supply an independent `thread_id` to `pons_agent_start`
+with the exact registered repository, a new lane, nonempty scope and
+`exclusive=true`. Only immediate worker launches qualify. Models and lane
+agents cannot designate an owner. Before lane creation and again before
+process creation Pons checks the connection, project identity, archive
+state and both hold generations. A private receipt binds the conversation
+workspace, checkout, lane, change and reserved run ID before spawning.
+Each independent conversation retains up to 16 receipts. A new launch
+can displace only a confirmed finished run on another lane. Its status
+and exit code are available in the owning snapshot. These launches skip
+legacy project completion notifications. Protected MCP operations remain
+unavailable to these workers. This path does not authorize model-initiated
+launches, queued steps or automatic follow-ups.
+
+The owner can use `stop_worker` with the originating conversation
 ID and a worker ID from its snapshot. Under the lane lock, Pons checks the
 same launch, receipt, registration and access again. Remote stops require
 both conversation ownership and the project permission used for agent

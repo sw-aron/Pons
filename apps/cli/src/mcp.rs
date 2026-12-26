@@ -1386,6 +1386,9 @@ pub struct SecretRunArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AgentStartArgs {
+    /// Local owner only. Bind a new, exclusively scoped worker to this
+    /// independent conversation on the exact registered checkout.
+    pub thread_id: Option<String>,
     /// Name for the new lane the agent works in.
     pub lane: String,
     /// What the agent should do. The lane's intent is the task, or for a long or multi-line
@@ -3848,6 +3851,14 @@ with role=...), starting when the lane is idle; a failed step pauses the queue u
             // The owner's, in the app or their own terminal: not a tool's.
             without_sandbox: false,
         };
+        if let Some(id) = args.thread_id {
+            if self.enforcement.is_some() || approvals::in_run() {
+                return Self::reply::<()>(Err(
+                    "conversation dispatch requires the local owner".into()
+                ));
+            }
+            return Self::reply(pons_api::chat::threads::start_worker(&repo, &id, &options).await);
+        }
         if queue {
             return Self::reply(pons_api::agent_start_queued(&repo, &options).await);
         }
