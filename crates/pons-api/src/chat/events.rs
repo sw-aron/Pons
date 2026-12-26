@@ -326,6 +326,20 @@ pub fn caused_by_chat(root: &Path, since_ms: i64, n: &Notification) -> bool {
     caused(&actions(root, &tail_entries(root)), since_ms, n)
 }
 
+/// Recheck a single project's due batch against one fresh transcript tail.
+/// Preserve each poll's own cutoff and keep the original batch for retries.
+pub fn external_events(root: &Path, batch: &[(Notification, i64)]) -> Vec<Notification> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    let recent = actions(root, &tail_entries(root));
+    batch
+        .iter()
+        .filter(|(n, window)| !caused(&recent, window.saturating_sub(ATTRIBUTION_SLACK_MS), n))
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
 /// The events from one poll that should wake `root`'s chat: kinds switched
 /// on, and not caused by the chat. `window_start` is when the previous poll
 /// started (unix ms); [`ATTRIBUTION_SLACK_MS`] is taken off it.
@@ -671,6 +685,83 @@ mod tests {
             title: format!("{kind} {lane}"),
             body: String::new(),
         }
+    }
+
+    #[test]
+    fn batch_recheck_keeps_poll_boundaries_and_delivery_order() {
+        let root = super::super::tests::temp_home().join("attribution-burst");
+        let dir = chat_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut transcript = String::new();
+        for i in 1..=128 {
+            let item = entry(
+                i,
+                100,
+                ChatEntryKind::Notice {
+                    text: "x".repeat(1024),
+                },
+            );
+            transcript.push_str(&serde_json::to_string(&item).unwrap());
+            transcript.push('\n');
+        }
+        let add = |kind, window| (note(kind, "fix"), window);
+        let mut batch = vec![add(NotifyKind::Landed, 7000); 128];
+        batch.extend([
+            add(NotifyKind::Landed, 7001),
+            (note(NotifyKind::ApprovalNeeded, "other"), 7000),
+            add(NotifyKind::AgentFinished, 7000),
+        ]);
+        let path = dir.join("transcript.jsonl");
+        std::fs::write(&path, &transcript).unwrap();
+        assert_eq!(external_events(&root, &batch).len(), batch.len());
+        for item in [
+            entry(
+                129,
+                1000,
+                ChatEntryKind::ToolCall {
+                    id: "a".into(),
+                    name: "pons_land".into(),
+                    input: json!({"lane":"fix"}),
+                },
+            ),
+            entry(
+                130,
+                2000,
+                ChatEntryKind::ToolResult {
+                    id: "a".into(),
+                    name: None,
+                    is_error: false,
+                    text: String::new(),
+                    truncated: false,
+                },
+            ),
+        ] {
+            transcript.push_str(&serde_json::to_string(&item).unwrap());
+            transcript.push('\n');
+        }
+        std::fs::write(&path, transcript).unwrap();
+        let start = std::time::Instant::now();
+        let expected: Vec<_> = batch
+            .iter()
+            .filter(|(n, window)| !caused_by_chat(&root, window - ATTRIBUTION_SLACK_MS, n))
+            .map(|(n, _)| n.title.clone())
+            .collect();
+        let baseline = start.elapsed();
+        let start = std::time::Instant::now();
+        let actual = external_events(&root, &batch);
+        eprintln!(
+            "131-event recheck: per-event {baseline:?}, batched {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            expected,
+            ["landed fix", "approval_needed other", "agent_finished fix"]
+        );
+        assert_eq!(
+            actual.iter().map(|n| n.title.clone()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(batch.len(), 131);
     }
 
     #[test]

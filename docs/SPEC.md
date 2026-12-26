@@ -4735,6 +4735,9 @@ way CI results wake an agent.
   lane (or any lane, for calls without one), was still in progress at or
   after the start of the poll window that saw it, minus 5 s of slack; it is
   checked when the poll sees the event and again when the batch is sent.
+  Each delivery attempt reads one fresh transcript tail per nonempty
+  project batch. Events retain their own poll windows and delivery order.
+  A retry rechecks the original batch against the latest transcript.
   `pons_land` → landed, checks_failed, lane_ready, approval_needed;
   `pons_set_land`, `pons_queue_run` → landed, checks_failed, lane_ready,
   queue_failed; `pons_queue_add` → queue_failed; `pons_test` → checks_failed,

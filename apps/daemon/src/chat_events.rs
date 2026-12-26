@@ -394,14 +394,7 @@ impl Batcher {
             }
             // Look again: the chat's record of a tool call can land in its
             // transcript just after the poll that saw the call's effect.
-            let events: Vec<Notification> = batch
-                .events
-                .iter()
-                .filter(|(n, window)| {
-                    !events::caused_by_chat(&root, window - events::ATTRIBUTION_SLACK_MS, n)
-                })
-                .map(|(n, _)| n.clone())
-                .collect();
+            let events = events::external_events(&root, &batch.events);
             if events.is_empty() && batch.alerts.is_empty() {
                 if self.worker_batches {
                     completions::clear(&root);
