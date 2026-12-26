@@ -15,6 +15,22 @@ pub(super) fn observe(id: &str, thread: &str, lane: &str) -> Result<(), String> 
     .map_err(|e| e.to_string())
 }
 
+// The caller owns the worker slot and has not yet attempted a spawn.
+// A failed route must never count against the chat's pending worker limit.
+pub(super) fn reserve(
+    id: &str,
+    thread: &str,
+    lane: &str,
+    save_receipt: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    observe(id, thread, lane)?;
+    let result = save_receipt();
+    if result.is_err() {
+        let _ = fs::remove_file(outbox().join(fingerprint(id)));
+    }
+    result
+}
+
 fn owner(path: &Path) -> Result<(PathBuf, String, String), String> {
     let (thread, lane): (String, String) =
         serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
@@ -148,6 +164,37 @@ pub fn poll_returns() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_route_cannot_consume_a_worker_slot() {
+        let _guard = super::super::super::tests::general_lock();
+        super::super::super::tests::temp_home();
+        let id = new_session_id();
+        let blocked = outbox().join(fingerprint(&id));
+        fs::create_dir_all(&blocked).unwrap();
+        let result = reserve(&id, "thread", "lane", || panic!("saved without a route"));
+        assert!(result.is_err());
+        fs::remove_dir(blocked).unwrap();
+    }
+
+    #[test]
+    fn failed_receipt_save_removes_only_the_new_route() {
+        let _guard = super::super::super::tests::general_lock();
+        super::super::super::tests::temp_home();
+        let other = new_session_id();
+        let id = new_session_id();
+        let previous = outbox().join(fingerprint(&other));
+        let pending = outbox().join(fingerprint(&id));
+        reserve(&other, "thread", "existing", || Ok(())).unwrap();
+        let result = reserve(&id, "thread", "new", || {
+            assert!(pending.exists());
+            Err("save failed".into())
+        });
+        assert_eq!(result.unwrap_err(), "save failed");
+        assert!(!pending.exists());
+        assert!(previous.exists());
+        fs::remove_file(previous).unwrap();
+    }
 
     #[test]
     fn result_survives_replay_and_rejects_misdirected_outbox_entry() {

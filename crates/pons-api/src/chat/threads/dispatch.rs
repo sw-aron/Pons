@@ -117,38 +117,42 @@ impl Launch {
             &view.lane.change_id,
             &id,
         );
-        update(&self.root, |chat| {
-            self.check(&repo)?;
-            let receipts = &mut chat.state.worker_receipts;
-            if self.binding.is_some() && receipts.iter().filter(|r| !r.delivered).count() >= 4 {
-                return Err("wait for a worker to finish".into());
-            }
-            receipts.retain(|r| r.lane != *lane);
-            if receipts.len() >= 16 {
-                // Never evict a live or not-yet-published launch.
-                let old = receipts
-                    .iter()
-                    .rposition(|r| r.delivered)
-                    .ok_or("conversation worker limit reached")?;
-                receipts.remove(old);
-            }
-            receipts.insert(
-                0,
-                WorkerReceipt {
-                    delivered: false,
-                    lane: lane.clone(),
-                    identity,
-                },
-            );
-            Ok(())
-        })?;
-        returns::observe(
+        let save_receipt = || {
+            update(&self.root, |chat| {
+                self.check(&repo)?;
+                let receipts = &mut chat.state.worker_receipts;
+                if self.binding.is_some() && receipts.iter().filter(|r| !r.delivered).count() >= 4 {
+                    return Err("wait for a worker to finish".into());
+                }
+                receipts.retain(|r| r.lane != *lane);
+                if receipts.len() >= 16 {
+                    // Never evict a live or not-yet-published launch.
+                    let old = receipts
+                        .iter()
+                        .rposition(|r| r.delivered)
+                        .ok_or("conversation worker limit reached")?;
+                    receipts.remove(old);
+                }
+                receipts.insert(
+                    0,
+                    WorkerReceipt {
+                        delivered: false,
+                        lane: lane.clone(),
+                        identity,
+                    },
+                );
+                Ok(())
+            })
+            .map(|_| ())
+        };
+        returns::reserve(
             &id,
             self.root
                 .file_name()
                 .and_then(|s| s.to_str())
                 .ok_or("invalid owner")?,
             lane,
+            save_receipt,
         )?;
         Ok(Some(id))
     }

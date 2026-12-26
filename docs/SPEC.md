@@ -2476,6 +2476,11 @@ hold generation change vetoes dispatch. The owner does not have to
 run a command. Up to four returns can be outstanding before the model
 must wait. Queued steps and automatic retries are unavailable.
 
+Pons prepares a private return route before committing
+the worker receipt. An unavailable route consumes no conversation slot.
+If the receipt cannot be saved, Pons removes the new route. A route
+alone cannot authorize delivery.
+
 The daemon checks a private directory of pending returns even without
 subscribers. With the worker slot locked it verifies the launch receipt
 and registration, reads at most the last 512 KiB of the log and posts
