@@ -108,9 +108,66 @@ struct Record {
     activated: bool,
     #[serde(default)]
     custom_title: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_send: Option<PendingSend>,
+}
+
+/// Written before committing a message that also changes catalog metadata.
+/// Only the matching receipt in chat.json commits these changes. Never
+/// resolve a name again after a crash or copy the message into this record.
+#[derive(Serialize, Deserialize)]
+struct PendingSend {
+    key: String,
+    digest: String,
+    id: u64,
+    repo: Option<String>,
+    title: Option<String>,
 }
 
 impl Record {
+    fn first_title(&self, id: u64, text: &str) -> Option<String> {
+        (!self.custom_title
+            && id == 1
+            && matches!(
+                self.thread.title.as_str(),
+                "New chat" | "Untitled conversation"
+            ))
+        .then(|| automatic_title(text))
+    }
+
+    fn finish_send(&mut self) {
+        if let Some(pending) = self.pending_send.take() {
+            if pending.repo.is_some() {
+                self.thread.repo = pending.repo;
+            }
+            if let Some(title) = pending.title {
+                self.thread.title = title;
+            }
+            self.activated = true;
+        }
+    }
+
+    // Resolve before checking access, including on a list or a duplicate
+    // create. A damaged chat stays unavailable without hiding other chats.
+    fn reconcile(&mut self, base: &Path) {
+        let Some(pending) = &self.pending_send else {
+            return;
+        };
+        if self.legacy_root.is_some() {
+            return;
+        }
+        let Ok(state) = checked_state(&self.root(base)) else {
+            return;
+        };
+        match state.thread_receipts.get(&pending.key) {
+            Some((digest, id)) if digest == &pending.digest && *id == pending.id => {
+                self.finish_send()
+            }
+            None => self.pending_send = None,
+            Some(_) => {}
+        }
+    }
+
     fn summary(&self, base: &Path) -> Value {
         let mut v = json!(self.thread);
         if self.legacy_root.is_some() {
@@ -338,6 +395,7 @@ fn import(records: &mut Vec<Record>, root: PathBuf, title: String, repo: Option<
         legacy_root: Some(root),
         activated: false,
         custom_title: false,
+        pending_send: None,
     });
 }
 
@@ -350,14 +408,17 @@ pub(crate) const PROMPT: &str = "Answer the person directly. Lead with the answe
 
 pub fn recover() -> Result<Vec<PathBuf>, String> {
     let base = registry::pons_home().join("threads");
-    let records: Vec<Record> = match fs::read(base.join("catalog.json")) {
+    let mut records: Vec<Record> = match fs::read(base.join("catalog.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e.to_string()),
     };
+    for record in &mut records {
+        record.reconcile(&base);
+    }
     Ok(records
         .iter()
-        .filter(|r| r.activated && r.legacy_root.is_none())
+        .filter(|r| r.pending_send.is_none() && r.activated && r.legacy_root.is_none())
         .map(|r| r.root(&base))
         .filter(|root| workspace(root) && root.is_dir())
         .collect())
@@ -373,7 +434,8 @@ pub fn dispatch(
     actor: Option<&str>,
     authorized: &dyn Fn(&str) -> bool,
 ) -> Result<Value, String> {
-    let allowed = |r: &Record| r.thread.repo.as_deref().is_none_or(authorized);
+    let allowed =
+        |r: &Record| r.pending_send.is_none() && r.thread.repo.as_deref().is_none_or(authorized);
     let base = registry::pons_home().join("threads");
     fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     let lock = OpenOptions::new()
@@ -391,6 +453,18 @@ pub fn dispatch(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
         Err(e) => return Err(e.to_string()),
     };
+    let mut repaired = false;
+    for record in &mut records {
+        if record.pending_send.is_some() {
+            record.reconcile(&base);
+            repaired |= record.pending_send.is_none();
+        }
+    }
+    if repaired {
+        // A read-only catalog can still serve unrelated conversations.
+        // The durable proposal is safe to reconcile again on the next read.
+        let _ = persist(&path, &records);
+    }
     if matches!(op, Operation::List) {
         let before = records.len();
         import(
@@ -470,6 +544,7 @@ pub fn dispatch(
             legacy_root: None,
             activated: run.is_some(),
             custom_title: false,
+            pending_send: None,
         };
         let root = record.root(&base);
         fs::create_dir(&root).map_err(|e| e.to_string())?;
@@ -520,10 +595,11 @@ pub fn dispatch(
         | Operation::Connect { thread_id, .. } => thread_id,
         _ => unreachable!(),
     };
-    let record = records
-        .iter_mut()
-        .find(|r| &r.thread.thread_id == id && allowed(r))
+    let index = records
+        .iter()
+        .position(|r| &r.thread.thread_id == id && allowed(r))
         .ok_or("unknown conversation")?;
+    let record = &mut records[index];
     match op {
         Operation::Waiting { .. } | Operation::Answer { .. } => {
             if record.legacy_root.is_some() {
@@ -628,7 +704,6 @@ pub fn dispatch(
                 .unwrap_or_else(|| pons_core::Actor::human(pons_platform::user_name()).to_string());
             let key = fingerprint(&request_id);
             let digest = fingerprint(text);
-            let mut inferred = None;
             let (id, _) = update(&root, |chat| {
                 if let Some((original, id)) = chat.state.thread_receipts.get(&key) {
                     if original != &digest {
@@ -636,26 +711,35 @@ pub fn dispatch(
                     }
                     return Ok(*id);
                 }
-                inferred = work_target(text, record.thread.repo.as_deref(), authorized)?;
+                let record = &mut records[index];
+                let repo = work_target(text, record.thread.repo.as_deref(), authorized)?;
                 selection::select(chat, &root, &options, &from)?;
                 let (id, _) = send_in(chat, &options, &from, vec![])?;
+                let title = record.first_title(id, text);
+                if !record.activated || repo.is_some() || title.is_some() {
+                    record.pending_send = Some(PendingSend {
+                        key: key.clone(),
+                        digest: digest.clone(),
+                        id,
+                        repo,
+                        title,
+                    });
+                    persist(&path, &records)?;
+                }
                 chat.state.thread_receipts.insert(key, (digest, id));
                 Ok(id)
             })?;
-            if let Some(path) = inferred {
-                record.thread.repo = Some(path);
+            let record = &mut records[index];
+            // Older catalogs may already have a receipt without a staged title.
+            let fallback = record.first_title(id, text);
+            if record.pending_send.is_some() || !record.activated || fallback.is_some() {
+                if let Some(title) = fallback {
+                    record.thread.title = title;
+                }
+                record.finish_send();
+                record.activated = true;
+                persist(&path, &records)?;
             }
-            if !record.custom_title
-                && id == 1
-                && matches!(
-                    record.thread.title.as_str(),
-                    "New chat" | "Untitled conversation"
-                )
-            {
-                record.thread.title = automatic_title(text);
-            }
-            record.activated = true;
-            persist(&path, &records)?;
             drop(lock);
             start(&root);
             return Ok(json!({"message_id":id}));
@@ -923,14 +1007,18 @@ pub(super) fn own_snapshot(
         return Err("not an independent chat".into());
     }
     let base = registry::pons_home().join("threads");
-    let records: Vec<Record> = serde_json::from_slice(
+    let mut records: Vec<Record> = serde_json::from_slice(
         &fs::read(base.join("catalog.json")).map_err(|_| "conversation catalog unavailable")?,
     )
     .map_err(|_| "conversation catalog unreadable")?;
     let record = records
-        .iter()
+        .iter_mut()
         .find(|r| r.legacy_root.is_none() && r.root(&base) == root)
         .ok_or("conversation unavailable")?;
+    record.reconcile(&base);
+    if record.pending_send.is_some() {
+        return Err("conversation metadata unavailable".into());
+    }
     snapshot(&record.thread, root, cursor, Some(binding))
 }
 
@@ -1235,6 +1323,91 @@ mod tests {
         assert_eq!(automatic_title("What is Pons?"), "What is Pons?");
         assert_eq!(automatic_title("Chat: travel ideas"), "Chat: travel ideas");
         assert_eq!(automatic_title(&"界".repeat(100)).chars().count(), 64);
+    }
+
+    #[test]
+    fn first_send_recovers_only_committed_scope_before_access_checks() {
+        let _guard = super::super::tests::general_lock();
+        super::super::tests::temp_home();
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = pons_platform::paths::canonicalize(dir.path()).unwrap();
+        fs::create_dir(checkout.join(".git")).unwrap();
+        let repo = registry::add(&checkout, Some("RecoveryFixture"))
+            .unwrap()
+            .path;
+        let blank = || {
+            serve(Operation::Create {
+                request_id: new_session_id(),
+                message: None,
+                repo: None,
+            })
+            .unwrap()["thread_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let sibling = blank();
+        let thread_id = blank();
+        let base = registry::pons_home().join("threads");
+        let root = base.join(&thread_id);
+        let path = base.join("catalog.json");
+        let read = || -> Vec<Record> { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+        let mut staged = read();
+        let request_id = new_session_id();
+        let message = "Work on RecoveryFixture. Preserve the target.";
+        let open = Operation::Open {
+            thread_id: thread_id.clone(),
+            since: None,
+        };
+        staged.last_mut().unwrap().pending_send = Some(PendingSend {
+            key: fingerprint(&request_id),
+            digest: fingerprint(message),
+            id: 1,
+            repo: Some(repo.clone()),
+            title: Some(automatic_title(message)),
+        });
+        // Crash before saving chat.json.
+        persist(&path, &staged).unwrap();
+        assert!(!recover().unwrap().contains(&root));
+        assert!(serve(open.clone()).unwrap()["thread"]["repo"].is_null());
+        assert!(read().last().unwrap().pending_send.is_none());
+        let send = Operation::Send {
+            thread_id,
+            request_id,
+            message: message.into(),
+        };
+        let enqueue = || dispatch(send.clone(), Some(&|_| {}), None, &|_| true).unwrap();
+        let receipt = enqueue();
+        // Crash after saving chat.json but before publishing the new scope.
+        persist(&path, &staged).unwrap();
+        assert!(recover().unwrap().contains(&root));
+        assert!(dispatch(open.clone(), None, None, &|_| false).is_err());
+        assert!(read().last().unwrap().pending_send.is_none());
+        assert_eq!(receipt, enqueue());
+        let view = serve(open.clone()).unwrap();
+        assert_eq!(view["thread"]["repo"], repo);
+        assert_eq!(view["thread"]["title"], "Preserve the target");
+        assert_eq!(view["log"]["entries"].as_array().unwrap().len(), 1);
+        let good = read();
+        staged
+            .last_mut()
+            .unwrap()
+            .pending_send
+            .as_mut()
+            .unwrap()
+            .digest = fingerprint("different");
+        persist(&path, &staged).unwrap();
+        assert!(!recover().unwrap().contains(&root));
+        assert!(serve(open).is_err());
+        assert!(
+            serve(Operation::Open {
+                thread_id: sibling,
+                since: None
+            })
+            .is_ok()
+        );
+        persist(&path, &good).unwrap();
+        registry::remove(&checkout).unwrap();
     }
 
     #[test]

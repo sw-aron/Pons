@@ -2214,6 +2214,12 @@ rename is preserved verbatim.
 Retrying the same request returns the current thread, even after a rename or
 connection. Reusing a key for different inputs fails. The daemon runs a queued opening message. Offline creation stores it
 without dispatch. Send requires the daemon and a per-message retry key.
+A send that changes the title, connected checkout or activation stages
+the metadata under the catalog lock. The matching message receipt in
+chat.json commits it. Restart and catalog reads reconcile the exact
+request, digest and sequence before permission filtering. A missing
+receipt discards the proposal. An inconsistent receipt blocks only that
+record. Ordinary follow-ups leave the catalog file untouched.
 For independent chats, owner devices can read up to 16 pending approvals
 and questions with `waiting`. The reply omits transcript entries and tool
 arguments. Questions over 32 KiB can only be dismissed from this view.
