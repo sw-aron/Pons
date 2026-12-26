@@ -411,7 +411,7 @@ pub fn workspace(root: &Path) -> bool {
     root.parent() == Some(registry::pons_home().join("threads").as_path())
 }
 
-pub(crate) const PROMPT: &str = "Answer the person directly. Lead with the answer and match the requested detail. This is an independent conversation. If available, use pons_chat_threads with op snapshot to check conversation status or whether a linked checkout is present on this host. git_marker_present only confirms a registered path with a Git marker. It does not verify repository identity, permissions, changes or CI. It cannot inspect file contents, other chats or unrelated workers. For an explicit request for independent coding work on the linked project, use op delegate with a self-contained task and a narrow list of relative file paths. Each worker requires owner approval. Do not include conversation history or secrets. Delegate unrelated tasks separately. A launch is not completion. The owner receives the worker result here. Never claim to have inspected a repository or performed an action without evidence.";
+pub(crate) const PROMPT: &str = "Answer the person directly. Lead with the answer and match the requested detail. This is an independent conversation. If available, use pons_chat_threads with op snapshot to check conversation status or whether a linked checkout is present on this host. git_marker_present only confirms a registered path with a Git marker. It does not verify repository identity, permissions, changes or CI. It cannot inspect file contents, other chats or unrelated workers. For an explicit request for independent coding work on the linked project, use op delegate with a self-contained task and a narrow list of relative file paths. Each worker requires owner approval. Do not include conversation history or secrets. Delegate unrelated tasks separately. A launch is not completion. Worker counts describe recent visible runs. Finished includes failed and unconfirmed exits. A zero exit alone does not verify checks or landing. The owner receives the worker result here. Never claim to have inspected a repository or performed an action without evidence.";
 
 pub fn worker_approval(root: &Path, request: crate::Request) -> Result<Value, String> {
     use crate::Request;
@@ -1211,6 +1211,37 @@ fn bound_status(thread: &str, turn: u64, mut visible: Value, cursor: Option<&str
     visible
 }
 
+/// Aggregate only receipt-matched runs. A stopped process without a
+/// recorded exit code supplies no evidence of success or failure.
+#[derive(Default)]
+struct WorkerCounts {
+    running: usize,
+    succeeded: usize,
+    failed: usize,
+    unconfirmed: usize,
+}
+
+impl WorkerCounts {
+    fn observe(&mut self, running: bool, exit_code: Option<i32>) {
+        match (running, exit_code) {
+            (true, _) => self.running += 1,
+            (false, Some(0)) => self.succeeded += 1,
+            (false, Some(_)) => self.failed += 1,
+            (false, None) => self.unconfirmed += 1,
+        }
+    }
+
+    fn status(&self, receipts: usize) -> Value {
+        let finished = self.succeeded + self.failed + self.unconfirmed;
+        let observed = self.running + finished;
+        if observed == 0 {
+            return json!("unknown");
+        }
+        json!({"running":self.running, "finished":finished, "succeeded":self.succeeded,
+            "failed":self.failed, "unconfirmed":self.unconfirmed, "partial":observed < receipts})
+    }
+}
+
 fn snapshot(
     thread: &Thread,
     root: &Path,
@@ -1252,6 +1283,7 @@ fn snapshot(
         "idle"
     };
     let mut workers = Vec::new();
+    let mut counts = WorkerCounts::default();
     let owned = thread.repo.as_deref().filter(|repo| {
         workspace(root)
             && registered(repo).as_deref() == Ok(*repo)
@@ -1265,6 +1297,10 @@ fn snapshot(
                     && run.lane == receipt.lane
                     && worker_identity(root, run).as_ref() == Some(&receipt.identity)
             }) {
+                if bound_turn.is_some() {
+                    counts.observe(run.running, run.exit_code);
+                    continue;
+                }
                 workers.push(
                     json!({"worker_id":receipt.identity,"lane":receipt.lane,"running":run.running,
                     "exit_code":run.exit_code,"ended_at":run.ended_at}),
@@ -1273,6 +1309,15 @@ fn snapshot(
         }
     }
     let checkout = checkout_status(thread.repo.as_deref());
+    if let Some(turn) = bound_turn {
+        // Never build owner-only rows, approval IDs or project identifiers
+        // for a model. Only the redacted projection contributes to its cursor.
+        let visible = json!({"source":"chat_state","phase":phase,"held":held,
+            "queued":state.queue.len(),"pending_approvals":approvals.len(),
+            "pending_decisions":decisions.len(),"connected":thread.repo.is_some(),"checkout":checkout,
+            "worker_status":counts.status(state.worker_receipts.len())});
+        return Ok(bound_status(&thread.thread_id, turn, visible, cursor));
+    }
     let mut view = json!({"thread_id":thread.thread_id,"checkout":checkout,"project":thread.repo.as_deref().map(fingerprint),
         "held":held,"source":"chat_state","phase":phase,"archived":thread.archived,
         "turn":state.running.as_ref().map(|t|t.turn),"last_seq":state.last_seq,
@@ -1281,17 +1326,6 @@ fn snapshot(
         "approval_ids":approvals.iter().take(16).map(|a|a.id).collect::<Vec<_>>(),
         "workers":workers,"truncated":state.worker_receipts.len()>16||decisions.len()>16||approvals.len()>16,
         "checks":"unknown","last_verified_result":null});
-    if let Some(turn) = bound_turn {
-        // Compare only the projection the active chat is allowed to see.
-        let mut visible = json!({"source":"chat_state","phase":phase,"held":held,
-            "queued":state.queue.len(),"pending_approvals":approvals.len(),
-            "pending_decisions":decisions.len(),"connected":thread.repo.is_some(),"checkout":checkout,
-            "worker_status":"unknown"});
-        if !workers.is_empty() {
-            visible["worker_status"] = json!({"running":workers.iter().filter(|w|w["running"]==true).count(),"finished":workers.iter().filter(|w|w["running"]==false).count()});
-        }
-        return Ok(bound_status(&thread.thread_id, turn, visible, cursor));
-    }
     if let Some(summary) = landings {
         if summary.history_truncated {
             view["truncated"] = json!(true);
@@ -1324,6 +1358,22 @@ fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_counts_keep_missing_receipts_and_unknown_exits_distinct() {
+        let mut counts = WorkerCounts::default();
+        assert_eq!(counts.status(1), json!("unknown"));
+        counts.observe(true, Some(0));
+        counts.observe(false, Some(0));
+        counts.observe(false, Some(9));
+        counts.observe(false, None);
+        assert_eq!(
+            counts.status(5),
+            json!({"running":1,"finished":3,"succeeded":1,
+            "failed":1,"unconfirmed":1,"partial":true})
+        );
+        assert_eq!(counts.status(4)["partial"], false);
+    }
+
     #[test]
     fn early_mcp_call_waits_only_for_its_dispatched_batch() {
         let _guard = super::super::tests::general_lock();

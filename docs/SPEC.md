@@ -2267,7 +2267,11 @@ for presence. No pointer contents are read. This never establishes
 repository identity, permissions or a clean tree. Changes invalidate the
 owner snapshot cursor. The active chat projection omits transcript,
 identifiers, paths, approval handles and worker details. For explicitly
-assigned workers it returns only running and finished counts. Its optional cursor
+assigned workers it returns counts from up to 16 recent receipts.
+Finished includes successful, failed and unconfirmed exits. A missing
+exit code cannot establish success. A partial observation flags missing
+runs, and no matching runs yields unknown. Exit codes alone establish
+neither passing checks nor a verified landing. Its optional cursor
 compares that redacted view within one turn. Every call rechecks the
 session and state. A match returns only unchanged, cursor and observation
 time. A different turn or chat receives its own full redacted view.

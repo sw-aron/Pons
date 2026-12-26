@@ -444,9 +444,41 @@ mod tests {
             })
             .is_err()
         );
+        update(&root, |chat| {
+            chat.state.session_id = Some("bound".into());
+            chat.state.running = Some(
+                serde_json::from_value(json!({
+                    "turn":1,"pid":2147483646,"started_at":1,"messages":[1],
+                    "session_id":"bound","resumed":false
+                }))
+                .unwrap(),
+            );
+            Ok(())
+        })
+        .unwrap();
+        let read = |cursor: Option<&str>| own_snapshot(&root, "bound", cursor).unwrap();
+        let before = read(None);
+        assert_eq!(before["worker_status"]["succeeded"], 1);
+        let cursor = before["cursor"].as_str();
+        assert_eq!(read(cursor)["unchanged"], true);
+        run.exit_code = Some(9);
+        agents::save_run(&run).unwrap();
+        let after = read(cursor);
+        assert_eq!(after["worker_status"]["failed"], 1);
+        assert_eq!(after["worker_status"]["finished"], 1);
+        assert_ne!(before["cursor"], after["cursor"]);
+        for private in ["private-lane", "exit_code", "worker_id", &repo, &run.id] {
+            assert!(!after.to_string().contains(private));
+        }
         run.change_id = Some("replacement".into());
         agents::save_run(&run).unwrap();
         assert_eq!(snapshot_for(&first), json!([]));
+        assert_eq!(read(None)["worker_status"], "unknown");
+        update(&root, |chat| {
+            chat.state.running = None;
+            Ok(())
+        })
+        .unwrap();
         registry::remove(&project).unwrap();
     }
 }
