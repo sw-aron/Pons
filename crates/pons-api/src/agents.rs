@@ -506,7 +506,7 @@ pub(crate) async fn start_bound(
         None => task.to_owned(),
     };
     let needs = crate::fix::trunk_project(repo).await.secrets.needs;
-    let run = spawn_reserved(
+    let run = spawn_with_policy(
         &view,
         &needs,
         SpawnSpec {
@@ -520,6 +520,7 @@ pub(crate) async fn start_bound(
             without_sandbox: options.without_sandbox,
         },
         None,
+        owner.map(|launch| launch.worker_mode()),
         || match owner {
             Some(owner) => owner.reserve(&view),
             None => Ok(None),
@@ -744,6 +745,17 @@ pub(crate) fn spawn_reserved(
     resume: Option<&str>,
     reserve: impl FnOnce() -> Result<Option<String>, String>,
 ) -> Result<AgentRun, String> {
+    spawn_with_policy(view, needs, spec, resume, None, reserve)
+}
+
+fn spawn_with_policy(
+    view: &pons_engine::LaneView,
+    needs: &[String],
+    spec: SpawnSpec,
+    resume: Option<&str>,
+    worker_mode: Option<ApprovalMode>,
+    reserve: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<AgentRun, String> {
     // Also check saved queues and follow-ups, before archiving an earlier run.
     check_agent(&spec.agent)?;
     // Whether it runs in the sandbox, read for every run, Codex's in its
@@ -765,8 +777,8 @@ pub(crate) fn spawn_reserved(
     let actor = actor_for(&spec.agent, model);
     let injection = agent_injection(&root, &actor, lane)?;
     let scope = lane_scope(view);
-    // The repo chat's approval mode (the owner's choice, else the default).
-    let mode = crate::chat::approval_mode(&root);
+    // Conversation launches carry their reviewed mode through reservation.
+    let mode = worker_mode.unwrap_or_else(|| crate::chat::approval_mode(&root));
     let agent_name = if spec.agent == "claude" {
         "claude"
     } else {

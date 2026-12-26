@@ -1687,15 +1687,7 @@ impl DispatchHold {
         // Use the launcher's project even when the worker names another
         // target. The caller's arguments cannot select the governing hold.
         match RunContext::current(cwd)? {
-            Some(RunContext::Agent { ref root, ref lane })
-                if std::env::var_os("PONS_CONVERSATION_WORKER").is_some()
-                    || crate::agents::observed_run(
-                        &super::root_string(root),
-                        lane,
-                        super::threads::independent,
-                    )
-                    .is_some() =>
-            {
+            Some(ctx) if ctx.conversation_worker() => {
                 Err("conversation workers cannot perform protected project operations".into())
             }
             Some(ctx) => Self::capture(ctx.root()),
@@ -1714,6 +1706,19 @@ impl DispatchHold {
 }
 
 impl RunContext {
+    fn conversation_worker(&self) -> bool {
+        let Self::Agent { root, lane } = self else {
+            return false;
+        };
+        std::env::var_os("PONS_CONVERSATION_WORKER").is_some()
+            || crate::agents::observed_run(
+                &super::root_string(root),
+                lane,
+                super::threads::independent,
+            )
+            .is_some()
+    }
+
     pub fn from_env(cwd: &Path) -> Option<Self> {
         // The repo root as requests resolve it (canonical), so the chat
         // state found here is the one requests write.
@@ -1920,7 +1925,13 @@ pub async fn run_decision(ctx: &RunContext, cwd: &Path, tool: &str, input: &Valu
     let decision = decide(ctx.root(), &requester, tool, input, &always);
     match tool.strip_prefix("mcp__pons__") {
         Some(pons) if crate::door::served() => {
-            let mode = super::approval_mode(ctx.root());
+            // The sandbox door treats Ask and Auto alike. Never promote
+            // a conversation worker's Ask decision via the project's Full.
+            let mode = if ctx.conversation_worker() {
+                super::ApprovalMode::Ask
+            } else {
+                super::approval_mode(ctx.root())
+            };
             door_decision(ctx, cwd, pons, input, &always, mode, decision)
         }
         _ => decision,

@@ -43,11 +43,52 @@ fn admit(root: &Path) -> Result<fs::File, String> {
     claim.ok_or_else(|| BUSY.into())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkerPolicy {
+    conversation: ApprovalMode,
+    project: ApprovalMode,
+}
+
+impl WorkerPolicy {
+    fn capture(root: &Path, repo: &Path) -> Result<Self, String> {
+        let conversation = checked_state(root)?.approval_mode;
+        let project = if chat_dir(repo)
+            .join("chat.json")
+            .try_exists()
+            .map_err(|_| "cannot check project permissions")?
+        {
+            checked_state(repo)?.approval_mode
+        } else {
+            None
+        };
+        let default = if conversation.is_none() || project.is_none() {
+            pons_core::agent_settings::load(None)
+                .map_err(|_| "cannot verify default worker permissions")?
+                .approval_mode
+        } else {
+            ApprovalMode::Ask
+        };
+        Ok(Self {
+            conversation: conversation.unwrap_or(default),
+            project: project.unwrap_or(default),
+        })
+    }
+
+    fn mode(self) -> ApprovalMode {
+        if self.conversation == ApprovalMode::Ask || self.project == ApprovalMode::Ask {
+            ApprovalMode::Ask
+        } else {
+            ApprovalMode::Auto
+        }
+    }
+}
+
 pub(crate) struct Launch {
     root: PathBuf,
     project: PathBuf,
     project_id: String,
     binding: Option<Binding>,
+    policy: WorkerPolicy,
     generations: (Option<String>, Option<String>),
 }
 
@@ -77,6 +118,10 @@ pub async fn start_worker(
 }
 
 impl Launch {
+    pub(crate) fn worker_mode(&self) -> ApprovalMode {
+        self.policy.mode()
+    }
+
     fn capture(repo: &Path, thread_id: &str) -> Result<Self, String> {
         let project = repo.to_owned();
         let name = root_string(repo);
@@ -111,7 +156,7 @@ impl Launch {
         if !workspace(&root) || !root.is_dir() {
             return Err("conversation unavailable".into());
         }
-        checked_state(&root)?;
+        let policy = WorkerPolicy::capture(&root, repo)?;
         let generations = (
             checkpoint::dispatch_generation(&root)?,
             checkpoint::dispatch_generation(repo)?,
@@ -121,6 +166,7 @@ impl Launch {
             project,
             project_id,
             binding: None,
+            policy,
             generations,
         })
     }
@@ -134,6 +180,11 @@ impl Launch {
         let current = Self::capture(repo, id)?;
         if let Some(binding) = &self.binding {
             binding.check(&checked_state(&self.root)?)?;
+        }
+        if self.policy != current.policy {
+            return Err(
+                "worker permissions changed. Request a fresh review before starting".into(),
+            );
         }
         if repo != self.project
             || current.project_id != self.project_id
@@ -360,6 +411,7 @@ pub(in crate::chat) async fn delegate(
         return Ok(json!({"status":"already_pending"}));
     }
     let _slot = admit(root)?;
+    let mode = approval_mode_label(launch.worker_mode());
     let approval = approvals::ask(
         &approvals::RunContext::Chat {
             root: root.to_owned(),
@@ -368,7 +420,7 @@ pub(in crate::chat) async fn delegate(
             category: "tool".into(),
             tool: "pons_delegate".into(),
             summary: format!(
-                "start one worker in {repo} using project settings. The worker may edit {}. Requested task — {task}",
+                "Start one worker in {repo} with {mode} permissions. The worker may edit {}. Requested task — {task}",
                 scope.join(", ")
             ),
             input: input.clone(),
@@ -420,6 +472,27 @@ pub(in crate::chat) async fn delegate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_policy_never_inherits_full_or_exceeds_either_ask_setting() {
+        use ApprovalMode::*;
+        for conversation in [Ask, Auto, Full] {
+            for project in [Ask, Auto, Full] {
+                let policy = WorkerPolicy {
+                    conversation,
+                    project,
+                };
+                assert_eq!(
+                    policy.mode(),
+                    if conversation == Ask || project == Ask {
+                        Ask
+                    } else {
+                        Auto
+                    }
+                );
+            }
+        }
+    }
 
     #[test]
     fn pending_admissions_and_live_receipts_share_only_their_own_budget() {

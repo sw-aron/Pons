@@ -2477,7 +2477,13 @@ A live independent chat can propose a worker through `op=delegate`. Only
 the task and one to eight relative file paths come from the caller.
 The enforced session supplies the turn, conversation and linked project.
 Pons generates a deterministic lane for that proposal within the turn
-and uses the project's worker settings. The owner sees the task, checkout
+and uses the project's worker settings, with the approval mode limited by
+both the originating conversation and the project. Ask on either side
+means Ask. Otherwise workers use Auto, even when both sides are Full.
+The sandbox door cannot upgrade an owner question to an implicit allow
+through the project's Full setting. Pons checks both effective modes
+before creating the lane and again before spawning. A changed mode
+invalidates the proposal. The owner sees the effective mode, task, checkout
 and scope on a one-use approval. Concurrent copies of the same proposal
 in one turn return `already_pending` while the first caller owns the
 request. The duplicate receives no card, grant or confirmation of a
