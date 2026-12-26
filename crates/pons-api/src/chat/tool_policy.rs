@@ -323,6 +323,10 @@ impl Enforcement {
         super::threads::delegate(&self.root, &self.session, input).await
     }
 
+    pub async fn project_check(&self, expected: Option<&str>) -> Result<Value, String> {
+        super::threads::project_check(&self.root, &self.session, expected).await
+    }
+
     pub async fn live_snapshot(&self, cursor: Option<&str>) -> Result<Value, String> {
         super::threads::live_snapshot(&self.root, &self.session, cursor).await
     }

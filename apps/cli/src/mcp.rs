@@ -1985,6 +1985,49 @@ fn independent_chat() -> bool {
 
 // Enforce the narrow independent-chat schema even for clients that
 // bypass tools/list. A cursor is only an equality hint, never a selector.
+fn project_revision(
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<&str>, String> {
+    if args.get("op").and_then(|v| v.as_str()) != Some("project_check")
+        || args
+            .keys()
+            .any(|k| !matches!(k.as_str(), "op" | "expected_revision"))
+    {
+        return Err("project check cannot select a target or action".into());
+    }
+    args.get("expected_revision")
+        .map(|v| {
+            v.as_str()
+                .filter(|s| {
+                    matches!(s.len(), 40 | 64)
+                        && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        && !s.bytes().all(|b| b == b'0')
+                })
+                .ok_or("expected a full Git revision".into())
+        })
+        .transpose()
+}
+
+#[test]
+fn project_checks_have_no_target_or_command_override() {
+    use serde_json::json;
+    let parse = |v: serde_json::Value| {
+        project_revision(v.as_object().unwrap()).map(|v| v.map(str::to_owned))
+    };
+    assert_eq!(parse(json!({"op":"project_check"})), Ok(None));
+    for key in [
+        "repo",
+        "thread_id",
+        "task",
+        "command",
+        "scope",
+        "cursor",
+        "expected_revision",
+    ] {
+        assert!(parse(json!({"op":"project_check",(key):"other"})).is_err());
+    }
+}
+
 fn snapshot_cursor(
     args: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Option<&str>, String> {
@@ -6397,8 +6440,8 @@ impl ServerHandler for PonsMcp {
             if matches!(&self.enforcement, Some(Ok(_))) {
                 tools.push(serde_json::from_value(serde_json::json!({
                     "name":"pons_chat_threads",
-                    "description":"Snapshot this conversation or request one owner-approved coding worker in the linked project. Delegate takes a task and an exclusive scope of relative file paths. No history transfer.",
-                    "inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["snapshot","delegate"]},"task":{"type":"string","maxLength":1200},"scope":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}},"cursor":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["op"],"additionalProperties":false}
+                    "description":"Snapshot this conversation, use project_check for the linked local HEAD and worker permissions without launching a worker, or request one owner-approved coding worker in the linked project. Delegate takes a task and an exclusive scope of relative file paths. No history transfer.",
+                    "inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["snapshot","project_check","delegate"]},"expected_revision":{"type":"string","pattern":"^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"},"task":{"type":"string","maxLength":1200},"scope":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}},"cursor":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["op"],"additionalProperties":false}
                 })).map_err(|_| McpError::internal_error("invalid snapshot schema",None))?);
             }
         } else {
@@ -6444,6 +6487,13 @@ impl ServerHandler for PonsMcp {
                                     request.arguments.clone().unwrap_or_default(),
                                 ))
                                 .await
+                        } else if let Some(args) = request.arguments.as_ref().filter(|args| {
+                            args.get("op").and_then(|v| v.as_str()) == Some("project_check")
+                        }) {
+                            match project_revision(args) {
+                                Ok(expected) => policy.project_check(expected).await,
+                                Err(e) => Err(e),
+                            }
                         } else {
                             match snapshot_cursor(request.arguments.as_ref()) {
                                 Ok(cursor) => policy.live_snapshot(cursor).await,

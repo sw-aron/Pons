@@ -3138,8 +3138,20 @@ fn actor_only_runs_do_not_skip_owner_questions() {
     assert_eq!(git(&env.root, &["remote"]), "");
     let lane = env.root.parent().unwrap().join("lanes/work");
     std::fs::write(lane.join("plain.txt"), "ordinary work\n").unwrap();
+    // An ordinary landing still needs a bound project to enforce the
+    // owner's hold. Actor identity alone cannot supply that binding.
+    let before = git(&env.root, &["rev-parse", "main"]);
     let (is_error, text) = mcp.call_tool("pons_land", json!({ "lane": "work" }));
-    assert!(!is_error, "{text}");
+    assert!(
+        is_error && text.contains("can't tell which repo this run is for"),
+        "{text}"
+    );
+    assert_eq!(git(&env.root, &["rev-parse", "main"]), before);
+    assert_eq!(
+        std::fs::read_to_string(lane.join("plain.txt")).unwrap(),
+        "ordinary work\n"
+    );
+    env.ok(&["land", "work"]);
     assert_eq!(git(&env.root, &["show", "main:plain.txt"]), "ordinary work");
     child.kill().unwrap();
 }

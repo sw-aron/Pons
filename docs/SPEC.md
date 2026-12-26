@@ -8264,3 +8264,12 @@ and lock numbers only. A cancelled or dead caller loses its reservation.
 The next election discards stale entries. At most 64 tickets can be active.
 The wait ends after 30 seconds or earlier on expiry or revocation. No lane
 is created on timeout. Retry explicitly. Existing work is never preempted.
+
+### Direct project checks (#302, #317)
+
+An enforced independent conversation can call pons_chat_threads with
+op project_check and an optional full expected_revision. This runs the
+local status policy, checks the exact registered checkout and both hold
+generations, then revalidates the binding and active turn after the read.
+The result reports the effective worker mode and the local Git HEAD if
+observable. It grants no writes, starts no worker and does not query CI.

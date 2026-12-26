@@ -340,6 +340,50 @@ fn claim_proposal(root: &Path, key: &str) -> Result<Option<fs::File>, String> {
     }
 }
 
+/// The model can supply a comparison value, never a path, repo or command.
+pub(in crate::chat) async fn project_check(
+    root: &Path,
+    session: &str,
+    expected: Option<&str>,
+) -> Result<Value, String> {
+    let record = own_record(root)?;
+    let state = active_state(root, session).await?;
+    let turn = active_turn(&state, session)?;
+    let repo = Path::new(
+        record
+            .thread
+            .repo
+            .as_deref()
+            .ok_or("connect a repository first")?,
+    );
+    let launch = Launch::capture(repo, &record.thread.thread_id)?;
+    let mode = launch.worker_mode();
+    if launch.root != root
+        || !matches!(
+            tool_policy::decide(repo, "pons_status", &json!({}), &[], mode),
+            approvals::Decision::Allow
+        )
+    {
+        return Err("local project status is not allowed".into());
+    }
+    let head = preflight::revision(repo).ok();
+    let comparison = match (expected, head.as_deref()) {
+        (None, _) => "not_requested",
+        (Some(_), None) => "unknown",
+        (Some(want), Some(actual)) if want.eq_ignore_ascii_case(actual) => "matches_head",
+        _ => "mismatch",
+    };
+    launch.check(repo)?;
+    if active_turn(&checked_state(root)?, session)? != turn {
+        return Err("conversation turn changed".into());
+    }
+    Ok(
+        json!({"source":"local_git_head","revision":head,"comparison":comparison,
+        "worker_mode":approval_mode_label(mode),"worker_start":"owner_approval",
+        "changes_allowed":false,"rule":"read_only_project_status"}),
+    )
+}
+
 pub(in crate::chat) async fn delegate(
     root: &Path,
     session: &str,

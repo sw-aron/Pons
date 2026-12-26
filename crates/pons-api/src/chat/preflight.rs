@@ -49,7 +49,7 @@ fn git_text(root: &Path, relative: &str, limit: u64) -> io::Result<String> {
 
 /// A ref observation only. It does not establish a clean tree, a reviewed
 /// revision, a provider's deployed version, or the existence of its object.
-fn revision(root: &Path) -> io::Result<String> {
+pub(super) fn revision(root: &Path) -> io::Result<String> {
     let head = git_text(root, "HEAD", 1024)?;
     let value = if let Some(name) = head.trim().strip_prefix("ref: ") {
         if !name.starts_with("refs/heads/") || name.split('/').count() > 16 {
