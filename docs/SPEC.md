@@ -2252,7 +2252,11 @@ and sessions keep their existing roots. Agent runs and repository tokens cannot 
 An independent chat with a bound MCP server sees only
 `pons_chat_threads` with `op=snapshot` or `op=delegate`. Neither
 accepts a thread selector.
-The current session and running turn must still match. The projection
+The current session and running turn must still match. A live Claude
+tool call arriving before the daemon records the replay may wait up to
+600 ms for the same process, session and already-sent batch. A different
+turn, cancelled input or idle conversation cannot inherit this call.
+The projection
 includes queue size, pending counts, phase, hold and connection status.
 Both owner and active chat snapshots distinguish a saved connection
 from local checkout availability. The checkout field reports

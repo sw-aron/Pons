@@ -6445,8 +6445,10 @@ impl ServerHandler for PonsMcp {
                                 ))
                                 .await
                         } else {
-                            snapshot_cursor(request.arguments.as_ref())
-                                .and_then(|cursor| policy.own_snapshot_since(cursor))
+                            match snapshot_cursor(request.arguments.as_ref()) {
+                                Ok(cursor) => policy.live_snapshot(cursor).await,
+                                Err(e) => Err(e),
+                            }
                         }
                     }
                     _ => Err("project tools are unavailable in standalone conversations".into()),

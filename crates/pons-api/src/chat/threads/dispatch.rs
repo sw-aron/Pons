@@ -236,7 +236,7 @@ pub(in crate::chat) async fn delegate(
         return Err("expected independent conversation".into());
     }
     let (_, cancelled) = tool_policy::current_waiter().ok_or("missing enforced caller")?;
-    let state = checked_state(root)?;
+    let state = active_state(root, session).await?;
     let turn = active_turn(&state, session)?;
     let id = root
         .file_name()

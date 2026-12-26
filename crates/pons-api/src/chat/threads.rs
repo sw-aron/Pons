@@ -939,6 +939,70 @@ fn active_turn(state: &ChatState, session: &str) -> Result<u64, String> {
     Ok(turn.turn)
 }
 
+// The live provider may call MCP immediately after echoing the user
+// message, before the daemon has consumed that echo. Only the exact
+// already-sent batch can cross this boundary. Never wait for a future send.
+async fn active_state(root: &Path, session: &str) -> Result<ChatState, String> {
+    let mut state = checked_state(root)?;
+    tool_policy::require_session(&state, session)?;
+    if state.running.is_some() || state.backend != ChatBackend::Claude {
+        active_turn(&state, session)?;
+        return Ok(state);
+    }
+    let pending = state
+        .live
+        .as_ref()
+        .filter(|p| p.session_id == session && p.closing.is_none())
+        .ok_or("no active turn")?;
+    let [batch] = pending.sent.as_slice() else {
+        return Err("no unambiguous live input".into());
+    };
+    if batch.messages.is_empty() || batch.uuid.is_empty() {
+        return Err("invalid live input".into());
+    }
+    let process = pending.n;
+    let messages = batch.messages.clone();
+    let uuid = batch.uuid.clone();
+    let next = state.turns.checked_add(1).ok_or("invalid turn")?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+    for delay in [5, 10, 20, 30, 50, 75, 100, 125, 150] {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        if tokio::time::Instant::now() > deadline {
+            return Err("live acknowledgement timed out".into());
+        }
+        state = checked_state(root)?;
+        tool_policy::require_session(&state, session)?;
+        let live = state
+            .live
+            .as_ref()
+            .filter(|p| {
+                state.backend == ChatBackend::Claude
+                    && p.n == process
+                    && p.session_id == session
+                    && p.closing.is_none()
+            })
+            .ok_or("live process changed")?;
+        if let Some(turn) = &state.running {
+            if active_turn(&state, session)? == next
+                && turn.live == Some(process)
+                && turn.messages.starts_with(&messages)
+                && !live.sent.iter().any(|b| b.uuid == uuid)
+            {
+                return Ok(state);
+            }
+            return Err("live turn changed".into());
+        }
+        if !live
+            .sent
+            .iter()
+            .any(|b| b.uuid == uuid && b.messages == messages)
+        {
+            return Err("live input changed".into());
+        }
+    }
+    Err("live acknowledgement timed out".into())
+}
+
 fn remember_worker(state: &mut ChatState, run: &agents::AgentRun, identity: String) {
     let receipts = &mut state.worker_receipts;
     receipts.retain(|item| item.lane != run.lane);
@@ -1042,28 +1106,47 @@ pub(super) fn worker_launch(
 
 /// A model may only inspect the currently running chat. Resolve the
 /// thread from the trusted launch directory, never from model input.
+pub(super) async fn live_snapshot(
+    root: &Path,
+    binding: &str,
+    cursor: Option<&str>,
+) -> Result<Value, String> {
+    if !workspace(root) {
+        return Err("not an independent chat".into());
+    }
+    let state = active_state(root, binding).await?;
+    let turn = active_turn(&state, binding)?;
+    let record = own_record(root)?;
+    snapshot(&record.thread, root, cursor, Some((binding, Some(turn))))
+}
+
 pub(super) fn own_snapshot(
     root: &Path,
     binding: &str,
     cursor: Option<&str>,
 ) -> Result<Value, String> {
+    let record = own_record(root)?;
+    snapshot(&record.thread, root, cursor, Some((binding, None)))
+}
+
+fn own_record(root: &Path) -> Result<Record, String> {
     if !workspace(root) || root.file_name().is_none() {
         return Err("not an independent chat".into());
     }
     let base = registry::pons_home().join("threads");
-    let mut records: Vec<Record> = serde_json::from_slice(
+    let records: Vec<Record> = serde_json::from_slice(
         &fs::read(base.join("catalog.json")).map_err(|_| "conversation catalog unavailable")?,
     )
     .map_err(|_| "conversation catalog unreadable")?;
-    let record = records
-        .iter_mut()
+    let mut record = records
+        .into_iter()
         .find(|r| r.legacy_root.is_none() && r.root(&base) == root)
         .ok_or("conversation unavailable")?;
     record.reconcile(&base);
     if record.pending_send.is_some() {
         return Err("conversation metadata unavailable".into());
     }
-    snapshot(&record.thread, root, cursor, Some(binding))
+    Ok(record)
 }
 
 fn checked_state(root: &Path) -> Result<ChatState, String> {
@@ -1132,11 +1215,17 @@ fn snapshot(
     thread: &Thread,
     root: &Path,
     cursor: Option<&str>,
-    binding: Option<&str>,
+    binding: Option<(&str, Option<u64>)>,
 ) -> Result<Value, String> {
     let state = checked_state(root)?;
     let bound_turn = binding
-        .map(|session| active_turn(&state, session))
+        .map(|(session, expected)| {
+            let turn = active_turn(&state, session)?;
+            if expected.is_some_and(|n| n != turn) {
+                return Err("live turn changed".to_string());
+            }
+            Ok(turn)
+        })
         .transpose()?;
     let approvals = approvals::pending(&state);
     let decisions = decisions::open(&state);
@@ -1235,6 +1324,73 @@ fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_mcp_call_waits_only_for_its_dispatched_batch() {
+        let _guard = super::super::tests::general_lock();
+        let root = super::super::tests::temp_home().join(new_session_id());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        for case in [
+            "accepted",
+            "message",
+            "process",
+            "session",
+            "stopped",
+            "cancelled",
+            "turn",
+        ] {
+            update(&root, |chat| {
+                chat.state.backend = ChatBackend::Claude;
+                chat.state.session_id = Some("bound".into());
+                chat.state.turns = 0;
+                chat.state.running = None;
+                chat.state.live = Some(
+                    serde_json::from_value(json!({
+                        "n":1,"pid":2147483646,"started_at":1,"session_id":"bound",
+                        "resumed":false,"idle_since":0,"sent":[{"uuid":"batch","messages":[11]}]
+                    }))
+                    .unwrap(),
+                );
+                Ok(())
+            })
+            .unwrap();
+            let result = rt.block_on(async {
+                let (result, ()) = tokio::join!(biased; active_state(&root, "bound"), async {
+                    update(&root, |chat| {
+                        let live = chat.state.live.as_mut().unwrap();
+                        live.sent.clear();
+                        if case == "cancelled" { return Ok(()); }
+                        if case == "process" { live.n += 1; }
+                        if case == "session" { chat.state.session_id = Some("other".into()); }
+                        chat.state.turns = if case == "turn" { 2 } else { 1 };
+                        chat.state.running = Some(serde_json::from_value(json!({
+                            "turn":chat.state.turns,"pid":2147483646,"started_at":1,
+                            "messages":[if case == "message" {12} else {11}],
+                            "session_id":"bound","resumed":false,"live":live.n,
+                            "stop_requested":case == "stopped"
+                        })).unwrap());
+                        Ok(())
+                    }).unwrap();
+                });
+                result
+            });
+            assert_eq!(
+                result.is_ok(),
+                case == "accepted",
+                "{case} {:?}",
+                result.err()
+            );
+        }
+        update(&root, |chat| {
+            chat.state.running = None;
+            chat.state.live = None;
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn status_cursor_is_bound_to_the_turn_and_visible_state() {
         let view = json!({"held":false});

@@ -323,6 +323,10 @@ impl Enforcement {
         super::threads::delegate(&self.root, &self.session, input).await
     }
 
+    pub async fn live_snapshot(&self, cursor: Option<&str>) -> Result<Value, String> {
+        super::threads::live_snapshot(&self.root, &self.session, cursor).await
+    }
+
     /// A read of the currently bound state with no caller-selected scope.
     pub fn own_snapshot(&self) -> Result<Value, String> {
         self.own_snapshot_since(None)
