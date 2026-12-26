@@ -340,7 +340,7 @@ fn work_target(
 
 // Metadata only. Never follow a substituted checkout or .git symlink,
 // open a worktree pointer, run git, or infer authority from this probe.
-fn has_checkout_marker(path: &Path) -> bool {
+pub(super) fn has_checkout_marker(path: &Path) -> bool {
     path.is_absolute()
         && pons_platform::paths::canonicalize(path).is_ok_and(|p| p == path)
         && fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir() || m.is_file())

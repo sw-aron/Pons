@@ -122,7 +122,10 @@ fn inspect(repo: Option<&Path>) -> Value {
     let Some(root) = repo else { return report };
     report["missing_capability"] = json!("checkout_read");
     match fs::symlink_metadata(root).and_then(|meta| {
-        if !meta.is_dir() || !root.is_absolute() {
+        if !meta.is_dir()
+            || !root.is_absolute()
+            || pons_platform::paths::canonicalize(root)? != root
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         fs::read_dir(root)
@@ -289,32 +292,34 @@ mod tests {
     #[test]
     fn detached_and_packed_heads_are_observations_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let git = tmp.path().join(".git");
+        let root = pons_platform::paths::canonicalize(tmp.path()).unwrap();
+        let git = root.join(".git");
         fs::create_dir(&git).unwrap();
         let hash = "a".repeat(40);
         fs::write(git.join("HEAD"), &hash).unwrap();
-        let first = inspect(Some(tmp.path()));
+        let first = inspect(Some(&root));
         assert_eq!(first["revision"], hash);
         assert_eq!(first["changes_allowed"], false);
         fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(git.join("packed-refs"), format!("{hash} refs/heads/main\n")).unwrap();
-        assert_eq!(inspect(Some(tmp.path()))["revision"], hash);
+        assert_eq!(inspect(Some(&root))["revision"], hash);
         fs::create_dir_all(git.join("refs/heads")).unwrap();
         let newer = "f".repeat(64);
         fs::write(git.join("refs/heads/main"), &newer).unwrap();
-        assert_eq!(inspect(Some(tmp.path()))["revision"], newer);
+        assert_eq!(inspect(Some(&root))["revision"], newer);
     }
 
     #[test]
     fn local_state_and_identical_code_do_not_establish_authority() {
         for serial in [5, 87] {
             let tmp = tempfile::tempdir().unwrap();
-            fs::create_dir(tmp.path().join(".git")).unwrap();
-            fs::write(tmp.path().join(".git/HEAD"), "f".repeat(40)).unwrap();
+            let root = pons_platform::paths::canonicalize(tmp.path()).unwrap();
+            fs::create_dir(root.join(".git")).unwrap();
+            fs::write(root.join(".git/HEAD"), "f".repeat(40)).unwrap();
             let state =
                 json!({"lineage": "private-marker", "serial": serial, "outputs": "never-return"});
-            fs::write(tmp.path().join("terraform.tfstate"), state.to_string()).unwrap();
-            let report = scoped(Some(tmp.path()), None, None, Some(false)).unwrap();
+            fs::write(root.join("terraform.tfstate"), state.to_string()).unwrap();
+            let report = scoped(Some(&root), None, None, Some(false)).unwrap();
             assert_eq!(report["state"]["root_file"], "local_candidate");
             assert_eq!(report["state"]["authority"], "unknown");
             assert_eq!(report["permissions"]["resource_read"], "unknown");
@@ -323,7 +328,7 @@ mod tests {
                 "private-marker",
                 "never-return",
                 "serial",
-                tmp.path().to_str().unwrap(),
+                root.to_str().unwrap(),
             ] {
                 assert!(!report.to_string().contains(private));
             }
@@ -333,27 +338,44 @@ mod tests {
     #[test]
     fn no_scope_missing_or_hostile_metadata_fail_closed() {
         let tmp = tempfile::tempdir().unwrap();
+        let root = pons_platform::paths::canonicalize(tmp.path()).unwrap();
         assert_eq!(inspect(None)["checkout"], "not_requested");
-        assert_eq!(
-            inspect(Some(&tmp.path().join("absent")))["checkout"],
-            "not_found"
-        );
+        assert_eq!(inspect(Some(&root.join("absent")))["checkout"], "not_found");
         assert_eq!(
             visibility(&io::ErrorKind::PermissionDenied.into()),
             "denied"
         );
-        fs::create_dir(tmp.path().join(".git")).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
         for bad in [
             "ref: refs/heads/../../../outside",
             "private-marker",
             &"a".repeat(4096),
         ] {
-            fs::write(tmp.path().join(".git/HEAD"), bad).unwrap();
-            let report = scoped(Some(tmp.path()), None, None, Some(false)).unwrap();
+            fs::write(root.join(".git/HEAD"), bad).unwrap();
+            let report = scoped(Some(&root), None, None, Some(false)).unwrap();
             assert_eq!(report["revision"], Value::Null);
             assert_eq!(report["changes_allowed"], false);
             assert!(!report.to_string().contains("private-marker"));
         }
+    }
+
+    #[test]
+    fn noncanonical_checkout_cannot_supply_evidence_even_with_matching_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = pons_platform::paths::canonicalize(tmp.path()).unwrap();
+        let path = root.join("nested").join("..");
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        let hash = "b".repeat(40);
+        fs::write(root.join(".git/HEAD"), &hash).unwrap();
+        fs::write(root.join("terraform.tfstate"), "private").unwrap();
+        assert!(super::super::threads::has_checkout_marker(&root));
+        assert!(!super::super::threads::has_checkout_marker(&path));
+        let report = scoped(Some(&path), None, Some(&hash), Some(false)).unwrap();
+        assert!(report["revision"].is_null());
+        assert_eq!(report["revision_comparison"], "unknown");
+        assert_eq!(report["state"]["root_file"], "unknown");
+        assert_eq!(report["missing_capability"], "checkout_read");
     }
 
     #[test]

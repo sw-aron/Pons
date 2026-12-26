@@ -98,7 +98,7 @@ fn revision(s: &str) -> bool {
 /// green commit when the current revision is unavailable.
 fn head(repo: &str) -> Option<String> {
     if !registry::list().ok()?.iter().any(|r| r.path == repo)
-        || !Path::new(repo).join(".git").exists()
+        || !super::threads::has_checkout_marker(Path::new(repo))
     {
         return None;
     }

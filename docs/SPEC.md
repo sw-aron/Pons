@@ -2480,6 +2480,12 @@ local checkout evidence for an authorized thread. File presence establishes
 neither authority nor a deployment baseline. Unknown visibility, access or
 state provenance blocks a change. Preflight reads no state contents.
 
+Preflight and checkpoint verification require the registered checkout path
+to resolve to itself. Redirecting an ancestor through a symlink leaves the
+revision unknown, even if the replacement has identical commits. A symlink
+in place of the Git marker also prevents checkpoint verification. Missing
+revision evidence keeps a repository hold in place.
+
 For a nested Terraform root, pass a checkout-relative `state_root` to
 preflight. Each directory must be a real directory beneath the registered
 checkout. The report covers only that directory's local state, backup and
