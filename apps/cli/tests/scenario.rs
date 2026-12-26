@@ -1153,11 +1153,18 @@ fn sets_pull_requests_and_remote_roles() {
     assert_eq!(landed["land"]["publish_pending"], true, "{landed}");
     let change = landed["land"]["change_id"].as_str().unwrap().to_owned();
     let before = git(&web_origin, &["rev-parse", "main"]);
-    // Over MCP, with no change id: the lane's most recent landing.
-    let unlanded = mcp.call(
-        "pons_unland",
-        json!({ "lane": "hotfix", "repo": web.to_string_lossy() }),
+    // An agent cannot choose a governing project by passing a repo argument.
+    // Refusal must leave the landing intact for an explicit owner rollback.
+    let args = json!({ "lane": "hotfix", "repo": web.to_string_lossy() });
+    let (refused, why) = mcp.try_call("pons_unland", args.clone());
+    assert!(
+        refused && why.contains("can't tell which repo this run is for"),
+        "{why}"
     );
+    assert!(world.json(&web, &["log"]).to_string().contains(&change));
+    assert_eq!(git(&web_origin, &["rev-parse", "main"]), before);
+    // Over owner MCP, with no change id: the lane's most recent landing.
+    let unlanded = world.mcp(&web, None).call("pons_unland", args);
     assert!(unlanded.to_string().contains(&change), "{unlanded}");
     assert!(world.json(&web, &["log"]).as_array().unwrap().is_empty());
     assert_eq!(
