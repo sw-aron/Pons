@@ -1126,6 +1126,21 @@ pub fn general_chat_root(repo: &Path, request: &Request) -> Result<Option<PathBu
     if request.is_daemon_info() {
         return Ok(None);
     }
+    if matches!(
+        request,
+        Request::ChatStatus
+            | Request::ChatLog { .. }
+            | Request::ChatSessions
+            | Request::ChatApprovals { .. }
+            | Request::ChatDecisions { .. }
+            | Request::ChatSecrets { .. }
+            | Request::GeneralStatus
+            | Request::GeneralWaiting
+            | Request::GeneralWatches
+            | Request::GeneralMachines
+    ) {
+        return Ok(chat::general::lookup(repo));
+    }
     let Some(root) = chat::general::resolve(repo) else {
         return Ok(None);
     };
@@ -1187,6 +1202,11 @@ pub fn execute_chat(
     fn json<T: Serialize>(value: &T) -> Result<Value, String> {
         serde_json::to_value(value).map_err(|e| e.to_string())
     }
+    let resume_on_read = || {
+        if !chat::general::is_general(root) || chat::chat_dir(root).join("chat.json").is_file() {
+            let _ = ensure_runner(root);
+        }
+    };
     if let Some(answer) = general_chat_request(root, &request) {
         return answer;
     }
@@ -1223,7 +1243,7 @@ pub fn execute_chat(
             wait_ms,
             decisions_rev,
         } => {
-            let _ = ensure_runner(root);
+            resume_on_read();
             let wait = wait_ms.map(|ms| std::time::Duration::from_millis(ms.min(CHAT_MAX_WAIT_MS)));
             json(&chat::log(root, since, limit, wait, decisions_rev))
         }
@@ -1234,7 +1254,7 @@ pub fn execute_chat(
             json(&opened)
         }
         Request::ChatStatus => {
-            let _ = ensure_runner(root);
+            resume_on_read();
             json(&chat::status(root))
         }
         Request::ChatStop {

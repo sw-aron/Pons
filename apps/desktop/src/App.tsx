@@ -59,7 +59,12 @@ function loadRoute(): Route | null {
     const saved = localStorage.getItem("pons.route");
     const route = saved ? (JSON.parse(saved) as Route) : null;
     if (route && "repo" in route) parseRepo(route.repo);
-    if (route?.kind === "general" && route.chat) parseRepo(route.chat);
+    // A saved local General shortcut must not create a workspace on startup.
+    // Existing transcripts remain selectable in the conversation catalog.
+    if (route?.kind === "general") {
+      if (!route.chat || route.chat === GENERAL_CHAT) return null;
+      parseRepo(route.chat);
+    }
     // A tab remembered from before #91 maps onto the new tabs.
     return route?.kind === "repo" ? { ...route, ...normalizeTab(route.tab) } : route;
   } catch {
@@ -148,6 +153,9 @@ export function App() {
   // Each has decisions of its own, so each is read, whichever the row opens.
   const generalChats = generals(machines, general);
   const generalRepo = general?.repo ?? GENERAL_CHAT;
+  // Remote histories and older hosts without a catalog still need inbox polling.
+  const pollLocalHistory = !!catalog.error || route?.kind === "general"
+    || threads.some((t) => t.legacy_route === GENERAL_CHAT);
 
   return (
     <div className={`app ${overlayTitleBar ? "overlay-titlebar" : ""} ${sidebar.hidden ? "sidebar-hidden" : ""}`}>
@@ -184,9 +192,11 @@ export function App() {
           openAddPage={() => go({ kind: "add" })}
         />
         <div className="side-scroll" data-tour="projects">
-          {[...new Set([generalRepo, ...generalChats.map((g) => g.repo)])].map((repo) => (
+          {[...new Set([generalRepo, ...generalChats.map((g) => g.repo)])]
+            .filter((repo) => repo !== GENERAL_CHAT || pollLocalHistory)
+            .map((repo) => (
             <GeneralRow key={repo} repo={repo} one={repo === generalRepo} known={!!general} active={route?.kind === "general"}
-              chat={route?.kind === "general" ? route.chat : undefined} go={go} hidden={!!query.trim() || !!catalog.data} reportDecisions={decisions.report} />
+              chat={route?.kind === "general" ? route.chat : undefined} go={go} hidden={!!query.trim() || !catalog.error || !!catalog.data} reportDecisions={decisions.report} />
           ))}
           <DecisionsRow open={undecided} active={route?.kind === "decisions"} go={go} />
           <div className="side-results">

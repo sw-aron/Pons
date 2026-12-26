@@ -31,7 +31,7 @@ import { ProjectConnections } from "./McpConnections";
 export function GeneralChat({ go, chat }: { go: Go; chat?: string }) {
   const general = useGeneral();
   // Not guessed before the computers are listed: it could be the wrong chat.
-  if (!general) return <TopBar title="General" />;
+  if (!general) return <TopBar title="Earlier conversations" />;
   const repo = chat ?? general.repo;
   return <GeneralPage key={repo} repo={repo} general={general} go={go} />;
 }
@@ -81,7 +81,7 @@ function GeneralPage({ repo, general, go }: { repo: string; general: General<Mac
   if (here && view === "setup") return <GeneralSetup bar={bar} line={line} />;
   return (
     <>
-      <TopBar title="General" tip={status.data?.repo ?? "A chat not tied to a project"}>
+      <TopBar title="Earlier conversations" tip={status.data?.repo ?? "A chat not tied to a project"}>
         {(status.data?.watches ?? []).map((w) => (
           <span key={w.id} className="chip" title={error ?? `Watch ${w.id}, by ${w.by}: ${w.instructions}`}>
             Watching: {w.repos.map(watchedName).join(", ")}

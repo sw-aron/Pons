@@ -148,10 +148,22 @@ async fn ponsd_checks_the_general_chats_messages_before_queueing() {
     let sock: PathBuf = base.join("ponsd.sock");
     let (mut daemon, addr) = ponsd(&home, &sock, &path, &out).await;
 
-    // The general chat exists (opening it starts nothing).
+    // Sidebar and inbox polling must leave a fresh profile without General.
+    for (method, params) in [
+        ("chat_status", Value::Null),
+        ("chat_log", json!({})),
+        ("general_waiting", Value::Null),
+        ("general_watches", Value::Null),
+        ("general_status", Value::Null),
+    ] {
+        socket(&sock, GENERAL, method, params).await.unwrap();
+        assert!(!home.join("general").exists(), "{method}");
+    }
+    // Explicit legacy opens remain compatible.
     socket(&sock, GENERAL, "chat_open", json!({}))
         .await
         .unwrap();
+    assert!(home.join("general").is_dir());
     let got = async |text: &str| {
         let log = socket(&sock, &project, "chat_log", json!({ "limit": 1000 }))
             .await

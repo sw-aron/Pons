@@ -92,13 +92,16 @@ pub fn is_general(root: &Path) -> bool {
 /// The general chat's workspace if `path` names it: [`GENERAL_ID`], or a
 /// path inside the workspace that isn't itself in a Pons repo.
 pub fn resolve(path: &Path) -> Option<PathBuf> {
-    if path.as_os_str() == GENERAL_ID {
-        return ensure().ok();
-    }
-    if !canonical(path).starts_with(canonical(&dir())) || pons_engine::find_root(path).is_ok() {
-        return None;
-    }
+    lookup(path)?;
     ensure().ok()
+}
+
+/// Passive clients may poll the legacy route before a chat has ever existed.
+pub(crate) fn lookup(path: &Path) -> Option<PathBuf> {
+    let root = canonical(&dir());
+    (path.as_os_str() == GENERAL_ID
+        || (canonical(path).starts_with(&root) && pons_engine::find_root(path).is_err()))
+    .then_some(root)
 }
 
 /// When this machine's general chat was first used (unix milliseconds), by
