@@ -6443,13 +6443,13 @@ impl ServerHandler for PonsMcp {
             {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
             }
-            let hold = match approvals::DispatchHold::check(tool, &input, connection_tool) {
+            let hold = match approvals::DispatchHold::check(&self.default_repo, tool, &input) {
                 Ok(hold) => hold,
                 Err(why) => return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into()),
             };
             let door = pons_api::door::served();
             let checked = if door {
-                approvals::door_check(&self.default_repo, tool, &input).await
+                approvals::door_check(&self.default_repo, tool, &input, &hold).await
             } else if let Some(enforcement) = &self.enforcement {
                 match enforcement {
                     // An unknown name never reaches the owner as a card.

@@ -1653,11 +1653,12 @@ impl RunVars {
 
 /// Additional veto on protected chat operations. Never replaces a policy
 /// decision. Keep the original chat identity throughout the approval wait.
+#[derive(Clone, PartialEq)]
 pub struct DispatchHold(Option<(PathBuf, Option<String>)>);
 
 impl DispatchHold {
-    pub fn check(tool: &str, input: &Value, connection: bool) -> Result<Self, String> {
-        let protected = connection
+    fn protected(tool: &str, input: &Value) -> bool {
+        crate::mcp_connections::split_tool(tool).is_some()
             || matches!(
                 tool,
                 "pons_land"
@@ -1671,17 +1672,29 @@ impl DispatchHold {
                     | "pons_publish"
                     | "pons_trunk_revert"
             )
-            || (tool == "pons_deploy" && (input["set"].is_string() || input["clear"] == true));
-        if protected && let Some(RunVars::Chat(root)) = RunVars::from_env() {
-            let generation = super::checkpoint::dispatch_generation(&root)?;
-            return Ok(Self(Some((root, generation))));
-        }
-        Ok(Self(None))
+            || (tool == "pons_deploy" && (input["set"].is_string() || input["clear"] == true))
     }
 
-    pub fn recheck(self) -> Result<(), String> {
-        if let Some((root, original)) = self.0
-            && super::checkpoint::dispatch_generation(&root)? != original
+    fn capture(root: &Path) -> Result<Self, String> {
+        let generation = super::checkpoint::dispatch_generation(root)?;
+        Ok(Self(Some((root.to_owned(), generation))))
+    }
+
+    pub fn check(cwd: &Path, tool: &str, input: &Value) -> Result<Self, String> {
+        if !Self::protected(tool, input) {
+            return Ok(Self(None));
+        }
+        // Use the launcher's project even when the worker names another
+        // target. The caller's arguments cannot select the governing hold.
+        match RunContext::current(cwd)? {
+            Some(ctx) => Self::capture(ctx.root()),
+            None => Ok(Self(None)),
+        }
+    }
+
+    pub fn recheck(&self) -> Result<(), String> {
+        if let Some((root, original)) = &self.0
+            && super::checkpoint::dispatch_generation(root)? != *original
         {
             return Err("The owner changed the hold while this request was pending. Review the operation again.".into());
         }
@@ -1808,6 +1821,17 @@ pub async fn permission_prompt(
     if tool == QUESTION_TOOL {
         return ask_question(ctx, input, tool_use_id).await;
     }
+    let hold = if tool
+        .strip_prefix("mcp__pons__")
+        .is_some_and(|name| DispatchHold::protected(name, input))
+    {
+        match DispatchHold::capture(ctx.root()) {
+            Ok(guard) => guard,
+            Err(why) => return prompt_reply(false, input, &why),
+        }
+    } else {
+        DispatchHold(None)
+    };
     match run_decision(ctx, cwd, tool, input).await {
         Decision::Allow => prompt_reply(true, input, ""),
         Decision::Deny(why) => prompt_reply(false, input, &why),
@@ -1827,10 +1851,13 @@ pub async fn permission_prompt(
                         ApprovalStatus::Allowed => String::new(),
                         _ => refused_message(&a),
                     };
+                    if allowed && let Err(why) = hold.recheck() {
+                        return prompt_reply(false, input, &why);
+                    }
                     // Behind a door, the tool use itself is checked again:
                     // this answer is for that one use.
                     if allowed && crate::door::served() && tool.starts_with("mcp__pons__") {
-                        grant(DoorGrant::new(ctx, cwd, tool, input));
+                        grant(DoorGrant::new(ctx, cwd, tool, input, &hold));
                     }
                     prompt_reply(allowed, input, &message)
                 }
@@ -2013,7 +2040,12 @@ fn door_repo(ctx: &RunContext, cwd: &Path, pons: &str, input: &Value) -> Result<
 /// them, and the door's own rules ([`door_decision`]). When they say ask,
 /// the owner is asked (unless the agent's permission prompt just asked
 /// about this very use). An error is what the run is told.
-pub async fn door_check(cwd: &Path, tool: &str, input: &Value) -> Result<(), String> {
+pub async fn door_check(
+    cwd: &Path,
+    tool: &str,
+    input: &Value,
+    hold: &DispatchHold,
+) -> Result<(), String> {
     // Claude Code's permission prompt applies the policy itself.
     if PROMPT_TOOLS.contains(&tool) {
         return Ok(());
@@ -2025,7 +2057,7 @@ pub async fn door_check(cwd: &Path, tool: &str, input: &Value) -> Result<(), Str
         Decision::Allow => Ok(()),
         Decision::Deny(why) => Err(why),
         Decision::Ask => {
-            if take_grant(&DoorGrant::new(&ctx, cwd, &name, input)) {
+            if take_grant(&DoorGrant::new(&ctx, cwd, &name, input, hold)) {
                 return Ok(());
             }
             // A secret's value isn't for the approval card.
@@ -2057,6 +2089,7 @@ pub async fn door_check(cwd: &Path, tool: &str, input: &Value) -> Result<(), Str
 /// door's check of that use then finds (each once, for a while).
 #[derive(PartialEq)]
 struct DoorGrant {
+    hold: DispatchHold,
     run: RunContext,
     actor: Option<String>,
     cwd: PathBuf,
@@ -2067,9 +2100,10 @@ struct DoorGrant {
 }
 
 impl DoorGrant {
-    fn new(ctx: &RunContext, cwd: &Path, tool: &str, input: &Value) -> Self {
+    fn new(ctx: &RunContext, cwd: &Path, tool: &str, input: &Value, hold: &DispatchHold) -> Self {
         use sha2::{Digest, Sha256};
         Self {
+            hold: hold.clone(),
             run: ctx.clone(),
             actor: run_actor(),
             cwd: cwd.to_owned(),
@@ -3164,14 +3198,20 @@ mod tests {
             root: root.into(),
             lane: "one".into(),
         };
-        let key = || DoorGrant::new(&run, root, "mcp__pons__pons_land", &input);
+        let original = DispatchHold(Some((root.into(), None)));
+        let key = || DoorGrant::new(&run, root, "mcp__pons__pons_land", &input, &original);
         grant(key());
         assert!(!take_grant(&DoorGrant::new(
             &run,
             root,
             "mcp__pons__pons_land",
-            &json!({"lane": "grant-test", "n": 2})
+            &json!({"lane": "grant-test", "n": 2}),
+            &original
         )));
+        assert!(!take_grant(&DoorGrant {
+            hold: DispatchHold(Some((root.into(), Some("later".into())))),
+            ..key()
+        }));
         assert!(!take_grant(&DoorGrant {
             tool: "mcp__pons__pons_publish".into(),
             ..key()

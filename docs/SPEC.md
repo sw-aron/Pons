@@ -2350,7 +2350,11 @@ or rebroadcasts the batch to subscribers, push devices or General.
 For project chats, a hold vetoes new MCP landing, publication, push,
 queued exit, trunk revert, deployment configuration changes and external
 connection calls. Pons checks before policy evaluation and again after
-approval. Releasing a hold invalidates calls still waiting for approval.
+approval. The launching project’s hold applies to its lane agents too.
+The permission prompt checks the same hold before asking and after an
+allow. A one-use approval passed from the prompt to a sandbox door is
+bound to that hold generation. Placing and releasing a hold invalidates
+both pending calls and previously issued one-use grants.
 Local status reads remain available. This check does not cancel work
 already dispatched or grant authority to a worker.
 

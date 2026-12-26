@@ -1170,3 +1170,71 @@ fn fake_codex_cancellation_reaches_landing_cards_after_the_policy_gate() {
         "# demo\n"
     );
 }
+
+#[test]
+fn project_hold_reaches_lane_prompts_and_invalidates_a_cached_allow() {
+    let world = World::new();
+    let _run = world.idle_run();
+    let mut worker = Mcp::start(world.client());
+    let mut owner = Mcp::start(world.command(&["mcp"]));
+    owner.tool("pons_chat_open", json!({})).unwrap();
+    let catalog: Vec<Value> = serde_json::from_str(
+        &owner
+            .tool("pons_chat_threads", json!({"op":"list"}))
+            .unwrap(),
+    )
+    .unwrap();
+    let id = &catalog
+        .iter()
+        .find(|row| row["legacy_route"] == json!(world.root))
+        .unwrap()["thread_id"];
+    let operation = |owner: &mut Mcp, op: &str| {
+        owner
+            .tool("pons_chat_threads", json!({"op":op,"thread_id":id}))
+            .unwrap();
+    };
+    let answer = |owner: &mut Mcp, choice: &str| {
+        let mut pending = Vec::<Value>::new();
+        wait_until("an agent approval", || {
+            pending = serde_json::from_str(&owner.tool("pons_chat_approvals", json!({})).unwrap())
+                .unwrap();
+            !pending.is_empty()
+        });
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["lane"], "mine");
+        owner
+            .tool(
+                "pons_chat_answer",
+                json!({"id":pending[0]["id"],"answer":choice}),
+            )
+            .unwrap();
+    };
+    let input = json!({"lane":"mine"});
+    let prompt = json!({"tool_name":"mcp__pons__pons_land","input":input});
+    std::thread::scope(|s| {
+        let call = s.spawn(|| worker.tool("pons_permission_prompt", prompt.clone()));
+        answer(&mut owner, "allow");
+        assert!(call.join().unwrap().unwrap().contains("allow"));
+    });
+    operation(&mut owner, "hold");
+    assert!(worker.tool("pons_status", input.clone()).is_ok());
+    assert!(
+        worker
+            .tool("pons_land", input.clone())
+            .unwrap_err()
+            .contains("on hold")
+    );
+    assert!(
+        worker
+            .tool("pons_permission_prompt", prompt)
+            .unwrap()
+            .contains("on hold")
+    );
+    operation(&mut owner, "release_hold");
+    // The earlier allow must not survive an intervening hold and release.
+    std::thread::scope(|s| {
+        let call = s.spawn(|| worker.tool("pons_land", input));
+        answer(&mut owner, "deny");
+        assert!(call.join().unwrap().is_err());
+    });
+}
