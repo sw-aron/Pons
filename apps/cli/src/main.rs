@@ -3616,6 +3616,7 @@ async fn run(cli: Cli) -> Result<()> {
             } else if matches!(
                 command,
                 ChatCommand::Log { .. }
+                    | ChatCommand::Open { .. }
                     | ChatCommand::Status
                     | ChatCommand::Sessions
                     | ChatCommand::Show { .. }
@@ -8375,6 +8376,13 @@ async fn chat_command(cwd: &Path, out: &Output, command: ChatCommand) -> Result<
                 call(cwd, Request::ChatOpen { limit: Some(limit) }).await?;
             out.print(&opened, || {
                 let text = render_chat(&opened.entries);
+                if opened.status.history_only {
+                    return if text.is_empty() {
+                        "No earlier messages. Use pons chat threads to start a conversation.".to_owned()
+                    } else {
+                        text
+                    };
+                }
                 let head = format!(
                     "{} session {}.",
                     if opened.created { "Started" } else { "Opened" },

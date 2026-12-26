@@ -2119,17 +2119,21 @@ fn the_general_chat_runs_outside_every_repo() {
     env.json(&["general", "status"]);
     assert!(!env.home.join("general").exists());
     let opened = env.json(&["chat", "--general", "open"]);
-    assert_eq!(opened["created"], true);
-    let status = &opened["status"];
-    assert_eq!(status["general"], true);
-    let workspace = PathBuf::from(status["repo"].as_str().unwrap());
-    assert!(workspace.is_dir(), "created on first use");
-    assert_eq!(
-        workspace,
-        std::fs::canonicalize(env.home.join("general")).unwrap()
-    );
+    assert_eq!(opened["created"], false);
+    assert_eq!(opened["status"]["general"], true);
+    let initial_root = opened["status"]["repo"].clone();
+    assert!(!env.home.join("general").exists());
 
     let sent = env.json(&["chat", "send", "--general", "what's up", "--wait"]);
+    let workspace = std::fs::canonicalize(env.home.join("general")).unwrap();
+    let reopened = env.json(&["chat", "--general", "open"]);
+    assert_eq!(reopened["created"], false);
+    assert_eq!(initial_root, reopened["status"]["repo"]);
+    assert_eq!(
+        reopened["status"]["repo"],
+        workspace.to_string_lossy().as_ref()
+    );
+    assert_eq!(reopened["entries"], sent["entries"]);
     assert!(!sent["entries"].as_array().unwrap().is_empty());
     assert_eq!(env.processes(), 1);
     // A fresh session's briefing lists the registered repos.

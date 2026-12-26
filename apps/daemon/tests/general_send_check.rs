@@ -159,11 +159,20 @@ async fn ponsd_checks_the_general_chats_messages_before_queueing() {
         socket(&sock, GENERAL, method, params).await.unwrap();
         assert!(!home.join("general").exists(), "{method}");
     }
-    // Explicit legacy opens remain compatible.
-    socket(&sock, GENERAL, "chat_open", json!({}))
+    // Legacy clients opening the transcript get the same non-creating read.
+    let opened = socket(&sock, GENERAL, "chat_open", json!({}))
         .await
         .unwrap();
-    assert!(home.join("general").is_dir());
+    assert_eq!(opened["created"], false);
+    assert_eq!(opened["status"]["history_only"], true);
+    let refusal = socket(&sock, GENERAL, "mcp_connection_tools", Value::Null)
+        .await
+        .unwrap_err();
+    assert!(
+        refusal.contains("history cannot use MCP connections"),
+        "{refusal}"
+    );
+    assert!(!home.join("general").exists());
     let got = async |text: &str| {
         let log = socket(&sock, &project, "chat_log", json!({ "limit": 1000 }))
             .await

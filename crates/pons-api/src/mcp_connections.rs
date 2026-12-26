@@ -543,7 +543,10 @@ pub fn serve(repo: &Path, request: crate::Request) -> Result<Value, String> {
 /// The root a request's repo resolves to, as requests resolve it: the
 /// general chat's workspace, else the repo it's in.
 fn caller_root(repo: &Path) -> Result<PathBuf, String> {
-    if let Some(root) = crate::chat::general::resolve(repo) {
+    if let Some(root) = crate::chat::general::lookup(repo) {
+        if !root.is_dir() || crate::chat::status(&root).history_only {
+            return Err("earlier conversation history cannot use MCP connections".into());
+        }
         return Ok(root);
     }
     pons_engine::find_root(repo).map_err(|_| {

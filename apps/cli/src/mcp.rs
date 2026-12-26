@@ -4757,7 +4757,7 @@ closes there and the project's chat is told the answer."
         let repo = repo.unwrap_or_default().trim();
         if !general::is_general(&root)
             || repo.is_empty()
-            || general::resolve(Path::new(repo)).is_some()
+            || general::lookup(Path::new(repo)).is_some()
         {
             return Ok(None);
         }

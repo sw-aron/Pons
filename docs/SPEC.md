@@ -8283,3 +8283,11 @@ secret request or connector request keeps its original controls. This flag
 only affects presentation. It conveys no authority, stops no work and moves
 no credentials. Explicit compatibility operations remain available to old
 clients. New Chat creates a separate conversation without importing history.
+
+### Legacy alias resolution (#312)
+
+Resolving @general never creates a workspace, including during authorization.
+Opening via MCP, the CLI or a paired client reads the old transcript and
+returns created=false. A fresh profile gets an empty history. Settled history
+cannot invoke or enumerate MCP connections. Existing watches and outstanding
+work use the original identity. Explicit legacy writes remain compatible.

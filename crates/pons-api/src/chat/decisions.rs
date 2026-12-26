@@ -756,7 +756,9 @@ pub fn mark_in_general(
         return Err("say what the person answered".into());
     }
     // Canonical, as General's chat is keyed.
-    let general_root = general::ensure()?;
+    let general_root = general::lookup(Path::new(general::GENERAL_ID))
+        .filter(|p| p.is_dir())
+        .ok_or("no earlier conversation contains an owner answer")?;
     let watched = general::is_watched(&root.to_string_lossy());
     let (decision, _) = update(root, |chat| {
         let d = open_mut(&mut chat.state, id)?;

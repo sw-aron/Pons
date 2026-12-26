@@ -1394,7 +1394,7 @@ pub fn ask_target(cwd: &Path, lane: Option<String>) -> Result<(PathBuf, Option<S
     if let Some(chat) = run {
         return Ok(chat);
     }
-    match super::general::resolve(cwd) {
+    match super::general::lookup(cwd) {
         Some(general) => Ok((general, None)),
         None => Ok((
             pons_engine::find_root(cwd).map_err(|e| e.to_string())?,

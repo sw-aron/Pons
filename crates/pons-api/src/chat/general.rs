@@ -73,7 +73,17 @@ pub fn dir() -> PathBuf {
 }
 
 fn canonical(p: &Path) -> PathBuf {
-    pons_platform::paths::canonicalize(p).unwrap_or_else(|_| p.to_owned())
+    // Resolve the existing parent before the workspace exists as well.
+    // Otherwise /var and /private/var can key a pending approval differently
+    // when an owner's first write creates the directory on macOS.
+    pons_platform::paths::canonicalize(p).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
+            && let Ok(parent) = pons_platform::paths::canonicalize(parent)
+        {
+            return parent.join(name);
+        }
+        p.to_owned()
+    })
 }
 
 /// The workspace, created if it isn't there yet (canonical, so every
@@ -97,7 +107,7 @@ pub fn resolve(path: &Path) -> Option<PathBuf> {
 }
 
 /// Passive clients may poll the legacy route before a chat has ever existed.
-pub(crate) fn lookup(path: &Path) -> Option<PathBuf> {
+pub fn lookup(path: &Path) -> Option<PathBuf> {
     let root = canonical(&dir());
     (path.as_os_str() == GENERAL_ID
         || (canonical(path).starts_with(&root) && pons_engine::find_root(path).is_err()))

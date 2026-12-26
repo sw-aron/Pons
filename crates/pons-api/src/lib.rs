@@ -1126,25 +1126,9 @@ pub fn general_chat_root(repo: &Path, request: &Request) -> Result<Option<PathBu
     if request.is_daemon_info() {
         return Ok(None);
     }
-    if matches!(
-        request,
-        Request::ChatStatus
-            | Request::ChatLog { .. }
-            | Request::ChatSessions
-            | Request::ChatShow { .. }
-            | Request::ChatAttachment { .. }
-            | Request::ChatBriefing
-            | Request::ChatApprovals { .. }
-            | Request::ChatDecisions { .. }
-            | Request::ChatSecrets { .. }
-            | Request::GeneralStatus
-            | Request::GeneralWaiting
-            | Request::GeneralWatches
-            | Request::GeneralMachines
-    ) {
-        return Ok(chat::general::lookup(repo));
-    }
-    let Some(root) = chat::general::resolve(repo) else {
+    // Resolution also runs before remote authorization. It must not create
+    // a workspace or activate a legacy grant, even for a rejected write.
+    let Some(root) = chat::general::lookup(repo) else {
         return Ok(None);
     };
     if request.is_chat() || matches!(request, Request::ChatBriefing) {
@@ -1205,6 +1189,13 @@ pub fn execute_chat(
     fn json<T: Serialize>(value: &T) -> Result<Value, String> {
         serde_json::to_value(value).map_err(|e| e.to_string())
     }
+    let workspace;
+    let root = if request.is_write() && chat::general::is_general(root) {
+        workspace = chat::general::ensure()?;
+        workspace.as_path()
+    } else {
+        root
+    };
     let resume_on_read = || {
         if !chat::general::is_general(root) || chat::chat_dir(root).join("chat.json").is_file() {
             let _ = ensure_runner(root);
@@ -1249,6 +1240,16 @@ pub fn execute_chat(
             resume_on_read();
             let wait = wait_ms.map(|ms| std::time::Duration::from_millis(ms.min(CHAT_MAX_WAIT_MS)));
             json(&chat::log(root, since, limit, wait, decisions_rev))
+        }
+        Request::ChatOpen { limit } if chat::general::is_general(root) => {
+            // Older clients use open as their initial history read.
+            resume_on_read();
+            let log = chat::log(root, None, limit, None, None);
+            json(&ChatOpened {
+                created: false,
+                entries: log.entries,
+                status: log.status,
+            })
         }
         Request::ChatOpen { limit } => {
             let opened = chat::open(root, limit)?;
