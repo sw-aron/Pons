@@ -112,6 +112,8 @@ pub async fn start_worker(
         );
     }
     let launch = Launch::capture(repo, thread_id)?;
+    let _slot = admit(&launch.root)?;
+    let _permit = schedule::acquire(&launch.root, || launch.check(repo)).await?;
     let mut worker = options.clone();
     worker.role = Some("worker".into());
     agents::start_bound(repo, &worker, Some(&launch)).await
@@ -434,6 +436,7 @@ pub(in crate::chat) async fn delegate(
         deadline: approval.expires_at,
         cancelled,
     });
+    let _permit = schedule::acquire(root, || launch.check(project)).await?;
     launch.check(project)?;
     update(root, |chat| {
         let current = chat

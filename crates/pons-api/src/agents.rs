@@ -1509,6 +1509,16 @@ pub(crate) fn scrub_all_logs(injection: &Injection) {
     }
 }
 
+/// Capacity checks need only current process liveness, never log contents.
+pub(crate) fn live_conversation_workers() -> usize {
+    states_in(&agents_dir())
+        .into_iter()
+        .filter(|(_, run)| crate::chat::threads::independent(run))
+        .map(|(_, run)| refresh_run(run, false))
+        .filter(|run| run.running)
+        .count()
+}
+
 /// Runs still going, everywhere (for stale-secret reporting).
 pub(crate) fn running_runs() -> Vec<AgentRun> {
     states_in(&agents_dir())

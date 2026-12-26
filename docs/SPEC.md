@@ -8253,3 +8253,14 @@ Only a running row issued by that client can request a stop. The row is
 consumed before sending, including on transport failure. A different host
 or route remounts the panel and drops pending confirmations. The daemon
 still revalidates the exact dispatch and current permissions.
+
+### Independent worker scheduling (#314)
+
+A conversation reserves at most four requests including pending approvals
+and outstanding results. After approval, both delegated and local owner
+starts share six launch or running slots per Pons home. Waiting chats take
+turns, FIFO within each chat. The private queue stores hashed chat identities
+and lock numbers only. A cancelled or dead caller loses its reservation.
+The next election discards stale entries. At most 64 tickets can be active.
+The wait ends after 30 seconds or earlier on expiry or revocation. No lane
+is created on timeout. Retry explicitly. Existing work is never preempted.

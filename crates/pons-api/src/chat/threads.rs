@@ -5,6 +5,7 @@ mod dispatch;
 pub(super) use dispatch::delegate;
 mod inbox;
 mod returns;
+mod schedule;
 pub use super::preflight::Candidate;
 pub use dispatch::start_worker;
 pub(crate) use dispatch::{Launch, independent};
